@@ -372,6 +372,12 @@ struct engine {
     float * ffn_cap_out = nullptr;
     int ffn_cap_layer = -1;
     int ffn_cap_slot = 0;
+    // Optional per-token residual-stream capture (research/): at the start of
+    // each layer, copy d_x into x_cap_out.  Caller pre-sizes
+    // [n_layers][x_cap_rows][n_embd] floats; x_cap_rows = nrows*nreal for the
+    // single chunk being prefilled.  x_cap_rows<=0 disables it.
+    float * x_cap_out = nullptr;
+    int x_cap_rows = 0;
     bool capture_mode = false;
     float * d_partials = nullptr;     // prefill partials [R][n_head][n_splits][2+head_dim]
     float * d_partials_dec = nullptr; // decode partials [kMaxB][n_head][dec_splits][2+head_dim]

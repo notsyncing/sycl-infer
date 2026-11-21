@@ -41,9 +41,27 @@ typedef struct syi_ffn_options {
 
 SYI_API void syi_ffn_options_init(syi_ffn_options *options);
 SYI_API syi_status syi_model_capture_ffn(syi_model *model, const syi_ffn_options *options,
-                                         const char *const *texts, size_t n_texts,
-                                         float **out_data, size_t *out_n_texts,
-                                         size_t *out_n_layers, size_t *out_n_ff);
+                                          const char *const *texts, size_t n_texts,
+                                          float **out_data, size_t *out_n_texts,
+                                          size_t *out_n_layers, size_t *out_n_ff);
+
+/* Read the (dequantized) token-embedding / unembedding row for each input's
+ * first token.  For a tied LM head this is also the output projection; the
+ * leading singular vectors of a vocabulary's embedding matrix are reported in
+ * the literature to separate broad taxonomic branches (hypernyms).  Output is
+ * [n_texts][n_embd] floats, released with syi_free().  Research probe only. */
+SYI_API syi_status syi_model_embedding(syi_model *model, const char *const *texts, size_t n_texts,
+                                        float **out_data, size_t *out_n_texts, size_t *out_n_embd);
+
+/* Per-token residual-stream (d_x) capture: an alternative signal source to the
+ * single-token FFN activation.  Each input is encoded verbatim and prefilled in
+ * one chunk; ALL inputs must have the same token count (<= prefill chunk).  The
+ * result is [n_texts][n_layers][n_tokens][n_embd] floats at every layer's input,
+ * released with syi_free().  This is a research probe, not thread-safe against
+ * generation on the same handle. */
+SYI_API syi_status syi_model_capture_hidden(syi_model *model, const char *const *texts, size_t n_texts,
+                                             float **out_data, size_t *out_n_texts, size_t *out_n_layers,
+                                             size_t *out_n_tokens, size_t *out_n_embd);
 
 /* ------------------------------------------------ FFN patterns + similarity
  * Two-layer research API for the "shared activation" analysis, built entirely
@@ -100,6 +118,96 @@ SYI_API void syi_ffn_similarity_options_init(syi_ffn_similarity_options *options
 SYI_API syi_status syi_ffn_similarity(const syi_ffn_pattern *pattern,
                                        const syi_ffn_similarity_options *options,
                                        double **out_matrix, size_t *out_n);
+
+/* ------------------------------------------- unsupervised concept discovery
+ * Pure host-side math over activation tensors (no model handle): learns a
+ * concept x neuron dictionary from a diverse background vocabulary with sparse
+ * NMF, then reports which concepts a set of inputs share and with what
+ * probability.  No concept labels are required; optional labels are used only
+ * to auto-name concepts after the fit.  All math lives in the C++ library.
+ *
+ * `syi_ffn_concepts_create` fits a dictionary from `n_texts` background texts.
+ * `activations` is the [text][layer][2*n_ff] tensor from capture_ffn;
+ * `words` has one UTF-8 string per text; `labels` may be NULL or one string per
+ * text.  `layers` selects captured layer indices (NULL = 2/5/11/19 when
+ * available, else evenly spaced).  n_concepts <= 0 defaults to 24.
+ */
+typedef struct syi_ffn_concepts syi_ffn_concepts;
+
+typedef struct syi_ffn_concepts_options {
+    size_t struct_size;    /* = sizeof(syi_ffn_concepts_options) */
+    uint32_t abi_version;  /* = SYI_ABI_VERSION */
+    int32_t n_concepts;    /* <=0 = 24 */
+    const int32_t *layers; /* NULL = default layer set */
+    size_t n_layers;       /* entries in `layers` */
+    uint32_t seed;         /* NMF RNG seed; 0 is a valid seed */
+} syi_ffn_concepts_options;
+
+SYI_API void syi_ffn_concepts_options_init(syi_ffn_concepts_options *options);
+SYI_API syi_status syi_ffn_concepts_create(const float *activations, size_t n_texts,
+                                            size_t n_layers, size_t n_ff,
+                                            const char *const *words,
+                                            const char *const *labels,
+                                            const syi_ffn_concepts_options *options,
+                                            syi_ffn_concepts **out_concepts);
+SYI_API void syi_ffn_concepts_destroy(syi_ffn_concepts *concepts);
+
+/* A shared concept: index into the dictionary, probability (sums to 1 over the
+  * returned set), the whole-set overlap (Bhattacharyya coefficient), its
+  * z-score against the background's pairwise overlaps, plus an auto-derived
+  * label and comma-separated top background words (may be empty).  `excess` is
+  * this concept's absolute shared mass (min input activation minus its
+  * background chance, floored at zero); it is the reliable magnitude, while
+  * `probability` is only meaningful when the whole-set `shared_total` is
+  * clearly above zero. */
+typedef struct syi_ffn_shared_concept {
+    int32_t index;
+    double probability;
+    double overlap;
+    double overlap_z;
+    double excess;
+    const char *label;      /* valid until concepts is destroyed */
+    const char *top_words;  /* valid until concepts is destroyed */
+} syi_ffn_shared_concept;
+
+/* Report concepts shared by the inputs at `indices` (>=2).  An input's concept
+ * distribution is its projection onto the fixed dictionary, normalized per
+ * text.  A concept is shared only when EVERY input expresses it above its
+ * background chance: score[k] = max(0, min_t p_t[k] - chance[k]).  `probability`
+ * normalizes those scores over concepts; `out_shared_total` is their sum, the
+ * overall shared magnitude (near zero for unrelated inputs — e.g. 剪刀/猫,
+ * where a plain geometric mean would instead mislabel one input's private
+ * concept as shared).  `out_overlap`/`out_overlap_z` keep the geometric-mean
+ * BC and its background z-score for whole-set similarity.  `out_results` is
+ * allocated with syi_free() and has `top` entries (or fewer), ordered by score. */
+SYI_API syi_status syi_ffn_shared(const syi_ffn_concepts *concepts,
+                                   const float *activations, size_t n_texts,
+                                   size_t n_layers, size_t n_ff,
+                                   const int32_t *indices, size_t n_indices, int32_t top,
+                                   syi_ffn_shared_concept **out_results, size_t *out_n,
+                                   double *out_overlap, double *out_overlap_z,
+                                   double *out_shared_total);
+
+/* Verify verbally-proposed candidate concepts against activation support.
+ * Each candidate is defined by a group of MEMBER texts (the concept's
+ * subordinates, e.g. apple/pear/banana for "fruit"); its direction is their
+ * mean L2-normalized activation.  The abstract category word itself is NOT a
+ * good anchor — such words cluster together and lose discriminative power.
+ * For each query pair, support is the lower of the two inputs' projections onto
+ * a direction, z-scored against all texts: a candidate is supported for a pair
+ * when BOTH inputs express it well above the background (z > ~1).
+ *
+ * `member_indices` is a flat array of text indices; `member_counts[g]` gives
+ * group g's length (n_groups entries).  `pair_indices` is flat [i0,j0,i1,j1,...].
+ * `out_scores` receives [n_pairs][n_groups] z-scores, row-major, freed with
+ * syi_free().  Uses the layers/geometry from `concepts`. */
+SYI_API syi_status syi_ffn_verify(const syi_ffn_concepts *concepts,
+                                   const float *activations, size_t n_texts,
+                                   size_t n_layers, size_t n_ff,
+                                   const int32_t *member_indices, const size_t *member_counts,
+                                   size_t n_groups,
+                                   const int32_t *pair_indices, size_t n_pairs,
+                                   double **out_scores, size_t *out_n_pairs, size_t *out_n_groups);
 
 #ifdef __cplusplus
 } /* extern "C" */

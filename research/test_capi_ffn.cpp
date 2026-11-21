@@ -165,9 +165,94 @@ int main(int argc, char **argv) {
     syi_free(mat);
     syi_ffn_pattern_destroy(pat);
 
+    // ---- unsupervised concept discovery (all layers, C++-side math) ----
+    syi_ffn_options foc; syi_ffn_options_init(&foc);
+    foc.layer = -1; foc.token_slot = -1;
+    float *bg = nullptr; size_t nbg = 0, nlbg = 0, nfbg = 0;
+    if ((st = syi_model_capture_ffn(m, &foc, words, n, &bg, &nbg, &nlbg, &nfbg)) != SYI_OK)
+        return fail("capture_ffn concepts", st);
+    syi_ffn_concepts_options co; syi_ffn_concepts_options_init(&co);
+    co.n_concepts = 8; co.seed = 1;
+    syi_ffn_concepts *cp = nullptr;
+    if ((st = syi_ffn_concepts_create(bg, nbg, nlbg, nfbg, words, nullptr, &co, &cp)) != SYI_OK)
+        return fail("concepts_create", st);
+    int32_t near_idx[2] = {I_CAT, I_DOG}, far_idx[2] = {I_SCISSOR, I_CABBAGE};
+    syi_ffn_shared_concept *sr = nullptr; size_t sn = 0;
+    double ov_near = 0, ov_far = 0, st_near = 0, st_far = 0;
+    if ((st = syi_ffn_shared(cp, bg, nbg, nlbg, nfbg, near_idx, 2, 4, &sr, &sn, &ov_near, nullptr, &st_near)) != SYI_OK)
+        return fail("shared near", st);
+    if (sn == 0 || sn > 4) { std::fprintf(stderr, "bad shared n=%zu\n", sn); return 1; }
+    double psum = 0.0;
+    for (size_t i = 0; i < sn; ++i) {
+        if (sr[i].probability < 0.0 || sr[i].probability > 1.0) {
+            std::fprintf(stderr, "shared prob out of range\n"); return 1;
+        }
+        if (i > 0 && sr[i].probability > sr[i - 1].probability) {
+            std::fprintf(stderr, "shared results not sorted\n"); return 1;
+        }
+        psum += sr[i].probability;
+        if (sr[i].excess < 0.0) { std::fprintf(stderr, "negative excess\n"); return 1; }
+    }
+    if (psum > 1.0 + 1e-9) { std::fprintf(stderr, "shared probs sum > 1\n"); return 1; }
+    syi_free(sr);
+    if ((st = syi_ffn_shared(cp, bg, nbg, nlbg, nfbg, far_idx, 2, 4, &sr, &sn, &ov_far, nullptr, &st_far)) != SYI_OK)
+        return fail("shared far", st);
+    syi_free(sr);
+    std::printf("concepts: K=8 overlap 猫/狗=%.3f (shared=%.3f)  剪刀/白菜=%.3f (shared=%.3f)\n",
+                ov_near, st_near, ov_far, st_far);
+    if (!(ov_near > ov_far)) { std::fprintf(stderr, "expected near concept overlap > far\n"); return 1; }
+    if (!(st_near > st_far)) { std::fprintf(stderr, "expected near shared_total > far\n"); return 1; }
+    // ---- verify_candidates (verbal hypernyms checked via member directions) ----
+    {
+        int32_t members[4] = {I_APPLE, I_PEAR, I_CAT, I_DOG};
+        size_t mcounts[2] = {2, 2};           // group0: apple/pear, group1: cat/dog
+        int32_t pairs[2] = {I_APPLE, I_PEAR}; // one pair
+        double *vs = nullptr; size_t vp = 0, vg = 0;
+        if ((st = syi_ffn_verify(cp, bg, nbg, nlbg, nfbg, members, mcounts, 2, pairs, 1,
+                                 &vs, &vp, &vg)) != SYI_OK)
+            return fail("verify", st);
+        if (vp != 1 || vg != 2) { std::fprintf(stderr, "bad verify geometry\n"); return 1; }
+        for (size_t i = 0; i < vp * vg; ++i) {
+            if (!std::isfinite(vs[i])) { std::fprintf(stderr, "non-finite verify score\n"); return 1; }
+        }
+        std::printf("verify: [%zu,%zu] finite (apple/pear fruit=%.2f animal=%.2f)\n",
+                    vp, vg, vs[0], vs[1]);
+        syi_free(vs);
+    }
+    syi_ffn_concepts_destroy(cp);
+    syi_free(bg);
+
+    // ---- per-token residual-stream (d_x) capture ----
+    // All texts must have equal token count; single CJK characters are 1 token.
+    const char *htexts[] = {"苹", "梨", "猫", "狗"};
+    float *hd = nullptr; size_t hnt = 0, hnl = 0, htok = 0, hne = 0;
+    if ((st = syi_model_capture_hidden(m, htexts, 4, &hd, &hnt, &hnl, &htok, &hne)) != SYI_OK)
+        return fail("capture_hidden", st);
+    if (hnt != 4 || hnl != (size_t)info.n_layer || htok == 0 || hne <= 0) {
+        std::fprintf(stderr, "bad hidden geometry nt=%zu nl=%zu tok=%zu ne=%zu\n", hnt, hnl, htok, hne);
+        return 1;
+    }
+    for (size_t i = 0; i < hnt * hnl * htok * hne; ++i) {
+        if (!std::isfinite(hd[i])) { std::fprintf(stderr, "non-finite hidden at %zu\n", i); return 1; }
+    }
+    std::printf("capture_hidden: shape=[%zu,%zu,%zu,%zu] finite\n", hnt, hnl, htok, hne);
+    syi_free(hd);
+
+    // ---- token-embedding / unembedding rows (spectral research) ----
+    const char *etexts[] = {"苹果", "猫", "剪刀"};
+    float *ed = nullptr; size_t ent = 0, edim = 0;
+    if ((st = syi_model_embedding(m, etexts, 3, &ed, &ent, &edim)) != SYI_OK)
+        return fail("embedding", st);
+    if (ent != 3 || edim == 0) { std::fprintf(stderr, "bad embedding geometry\n"); return 1; }
+    for (size_t i = 0; i < ent * edim; ++i) {
+        if (!std::isfinite(ed[i])) { std::fprintf(stderr, "non-finite embedding\n"); return 1; }
+    }
+    std::printf("embedding: [%zu,%zu] finite\n", ent, edim);
+    syi_free(ed);
+
     syi_free(data1);
     syi_free(data2);
     syi_model_destroy(m);
-    std::printf("test_capi_ffn OK (n_ff=%zu, deterministic, pattern+similarity)\n", nf1);
+    std::printf("test_capi_ffn OK (n_ff=%zu, deterministic, pattern+similarity+concepts+hidden)\n", nf1);
     return 0;
 }

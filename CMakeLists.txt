@@ -605,8 +605,10 @@ if(NOT SI_ROUTER_ONLY AND SI_C_API)
         # shared object but has its own public header and stays out of the
         # inference sources above.
         research/capi_ffn.cpp
+        research/capi_concepts.cpp
         research/ffn_capture.cpp
         research/ffn_pattern.cpp
+        research/ffn_concepts.cpp
     )
     target_include_directories(sycl_infer_c
         PUBLIC

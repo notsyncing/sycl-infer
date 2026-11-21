@@ -22,5 +22,14 @@ namespace research {
 int capture_ffn_activations(engine & e, const std::vector<std::vector<int> > & prompts, int layer, int slot,
                             std::vector<float> & out);
 
+// Per-token residual-stream (d_x) capture: for each prompt, prefill one chunk
+// and copy d_x at the INPUT of every layer for every real token.  Out layout is
+// [n_prompts][n_layers][n_tokens][n_embd] floats; `out_tokens` receives the
+// token count (all prompts in one call must have the same token count, or use
+// -1 padding — here they must match).  layer selection is all layers.  Returns
+// 0 on success, -1 on a bad prompt/length.  No generation on `e` concurrently.
+int capture_hidden_activations(engine & e, const std::vector<std::vector<int> > & prompts,
+                               std::vector<float> & out, size_t & out_tokens);
+
 } // namespace research
 } // namespace si

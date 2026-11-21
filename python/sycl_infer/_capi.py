@@ -51,6 +51,29 @@ class _FFNSimilarityOptions(ctypes.Structure):
     ]
 
 
+class _FFNConceptsOptions(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_size_t),
+        ("abi_version", ctypes.c_uint32),
+        ("n_concepts", ctypes.c_int32),
+        ("layers", ctypes.POINTER(ctypes.c_int32)),
+        ("n_layers", ctypes.c_size_t),
+        ("seed", ctypes.c_uint32),
+    ]
+
+
+class _FFNSharedConcept(ctypes.Structure):
+    _fields_ = [
+        ("index", ctypes.c_int32),
+        ("probability", ctypes.c_double),
+        ("overlap", ctypes.c_double),
+        ("overlap_z", ctypes.c_double),
+        ("excess", ctypes.c_double),
+        ("label", ctypes.c_char_p),
+        ("top_words", ctypes.c_char_p),
+    ]
+
+
 class _ModelOptions(ctypes.Structure):
     _fields_ = [
         ("struct_size", ctypes.c_size_t),
@@ -365,6 +388,19 @@ def _declare(lib) -> None:
                                           ctypes.c_size_t, P(P(ctypes.c_float)), P(ctypes.c_size_t),
                                           P(ctypes.c_size_t), P(ctypes.c_size_t)]
     lib.syi_model_capture_ffn.restype = ctypes.c_int
+    lib.syi_model_capture_hidden.argtypes = [ctypes.c_void_p, P(ctypes.c_char_p), ctypes.c_size_t,
+                                             P(P(ctypes.c_float)), P(ctypes.c_size_t), P(ctypes.c_size_t),
+                                             P(ctypes.c_size_t), P(ctypes.c_size_t)]
+    lib.syi_model_capture_hidden.restype = ctypes.c_int
+    lib.syi_model_embedding.argtypes = [ctypes.c_void_p, P(ctypes.c_char_p), ctypes.c_size_t,
+                                        P(P(ctypes.c_float)), P(ctypes.c_size_t), P(ctypes.c_size_t)]
+    lib.syi_model_embedding.restype = ctypes.c_int
+    lib.syi_ffn_verify.argtypes = [ctypes.c_void_p, P(ctypes.c_float), ctypes.c_size_t,
+                                   ctypes.c_size_t, ctypes.c_size_t, P(ctypes.c_int32),
+                                   P(ctypes.c_size_t), ctypes.c_size_t, P(ctypes.c_int32),
+                                   ctypes.c_size_t, P(P(ctypes.c_double)), P(ctypes.c_size_t),
+                                   P(ctypes.c_size_t)]
+    lib.syi_ffn_verify.restype = ctypes.c_int
     lib.syi_ffn_pattern_options_init.argtypes = [P(_FFNPatternOptions)]
     lib.syi_ffn_pattern_create.argtypes = [P(ctypes.c_float), ctypes.c_size_t, ctypes.c_size_t,
                                            ctypes.c_size_t, P(_FFNPatternOptions), P(ctypes.c_void_p)]
@@ -378,6 +414,18 @@ def _declare(lib) -> None:
     lib.syi_ffn_similarity.argtypes = [ctypes.c_void_p, P(_FFNSimilarityOptions),
                                        P(P(ctypes.c_double)), P(ctypes.c_size_t)]
     lib.syi_ffn_similarity.restype = ctypes.c_int
+    lib.syi_ffn_concepts_options_init.argtypes = [P(_FFNConceptsOptions)]
+    lib.syi_ffn_concepts_create.argtypes = [P(ctypes.c_float), ctypes.c_size_t, ctypes.c_size_t,
+                                            ctypes.c_size_t, P(ctypes.c_char_p), P(ctypes.c_char_p),
+                                            P(_FFNConceptsOptions), P(ctypes.c_void_p)]
+    lib.syi_ffn_concepts_create.restype = ctypes.c_int
+    lib.syi_ffn_concepts_destroy.argtypes = [ctypes.c_void_p]
+    lib.syi_ffn_shared.argtypes = [ctypes.c_void_p, P(ctypes.c_float), ctypes.c_size_t,
+                                   ctypes.c_size_t, ctypes.c_size_t, P(ctypes.c_int32),
+                                   ctypes.c_size_t, ctypes.c_int32, P(P(_FFNSharedConcept)),
+                                   P(ctypes.c_size_t), P(ctypes.c_double), P(ctypes.c_double),
+                                   P(ctypes.c_double)]
+    lib.syi_ffn_shared.restype = ctypes.c_int
 
 
 def status_string(status: int) -> str:

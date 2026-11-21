@@ -30,7 +30,7 @@ int capture_ffn_activations(engine & e, const std::vector<std::vector<int> > & p
         if (n > kMaxT) {
             return -1; // capture intentionally covers a single prefill chunk
         }
-        if (slot < 0 || slot >= n) {
+        if (slot < -1 || slot >= n) {
             return -1;
         }
     }
@@ -58,7 +58,7 @@ int capture_ffn_activations(engine & e, const std::vector<std::vector<int> > & p
         e.set_table(0, blocks);
         e.ffn_cap_out = out.data() + p * n_layers * per;
         e.ffn_cap_layer = layer;
-        e.ffn_cap_slot = slot;
+        e.ffn_cap_slot = (slot < 0) ? (int)toks.size() - 1 : slot;
         e.capture_mode = true;
         try {
             e.prefill_chunk(toks, 0, (int)toks.size(), 0, /*with_head=*/false);
@@ -80,5 +80,66 @@ int capture_ffn_activations(engine & e, const std::vector<std::vector<int> > & p
     return 0;
 }
 
-} // namespace research
+int capture_hidden_activations(engine & e, const std::vector<std::vector<int> > & prompts,
+                               std::vector<float> & out, size_t & out_tokens) {
+    const hparams & hp = e.m.hp;
+    if (prompts.empty()) {
+        out.clear();
+        out_tokens = 0;
+        return 0;
+    }
+    size_t nt = prompts[0].size();
+    if (nt == 0 || nt > (size_t)kMaxT) {
+        return -1;
+    }
+    for (const auto & p : prompts) {
+        if (p.size() != nt) {
+            return -1; // per-token rows require equal token counts
+        }
+    }
+    out_tokens = nt;
+    const size_t per = (size_t)hp.n_layer * nt * hp.n_embd;
+    out.assign(prompts.size() * per, 0.0f);
+
+    std::lock_guard<std::mutex> lk(e.mtx);
+    kv_scope kv_scope_(e.kv_k_, e.kv_v_);
+    for (size_t p = 0; p < prompts.size(); ++p) {
+        const auto & toks = prompts[p];
+        e.reset_single();
+        const int need = ((int)toks.size() + kBlockSize - 1) / kBlockSize;
+        std::vector<int> blocks;
+        for (int i = 0; i < need; ++i) {
+            int b = e.alloc_block();
+            if (b < 0) {
+                return -1;
+            }
+            blocks.push_back(b);
+        }
+        e.set_table(0, blocks);
+        e.x_cap_out = out.data() + p * per;
+        e.x_cap_rows = (int)nt;
+        e.capture_mode = true;
+        try {
+            e.prefill_chunk(toks, 0, (int)toks.size(), 0, /*with_head=*/false);
+        } catch (...) {
+            e.capture_mode = false;
+            e.x_cap_out = nullptr;
+            e.x_cap_rows = 0;
+            for (int b : blocks) {
+                e.free_block(b);
+            }
+            throw;
+        }
+        e.capture_mode = false;
+        e.x_cap_out = nullptr;
+        e.x_cap_rows = 0;
+        for (int b : blocks) {
+            e.free_block(b);
+        }
+    }
+    e.reset_state();
+    return 0;
+}
+
+}  // namespace research
 } // namespace si

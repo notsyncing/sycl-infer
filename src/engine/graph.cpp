@@ -1964,6 +1964,15 @@ auto moe_call = [&](size_t idx) {
         cur_dev = dev;
         dbg_layer = il;
         moe_il = il;
+        // Research hook (research/): capture the per-token residual stream d_x
+        // at the *input* of each layer, for an alternative signal source to the
+        // single-token FFN capture.  The caller pre-sizes and pins x_cap_out;
+        // x_cap_rows<=0 disables it.  No env var needed, like ffn_cap_out.
+        if (x_cap_out && x_cap_rows > 0 && d_x) {
+            dev_read_back(dev_queue(cur_dev),
+                          x_cap_out + (size_t)il * (size_t)x_cap_rows * hp.n_embd,
+                          d_x, (size_t)x_cap_rows * hp.n_embd * sizeof(float), "x capture");
+        }
         if (!phased && multi_dev && dev != prev_dev) {
             const auto a_ho = tnow();
             handoff_x(prev_dev, dev, (size_t)nrows * (size_t)nreal);
