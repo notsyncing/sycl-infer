@@ -1130,6 +1130,182 @@ void k5_expand_launch(queue & q, const uint8_t * vals, const uint8_t * hi, const
     });
 }
 
+// ---- native-width 3-bit (Q3_K) ---------------------------------------------
+// q3t::vals stores four consecutive 2-bit values per byte (bits 0,2,4,6), so a
+// 32-group is eight bytes.  One uint32 of those bytes gives two dp4a operands
+// for the even elements and two for the odd ones:
+//   even = v[0]&3, v[0]>>4&3, v[1]&3, v[1]>>4&3  (as four byte lanes)
+//   odd  = v[0]>>2&3, v[0]>>6&3, v[1]>>2&3, v[1]>>6&3
+// The high bit comes from q3t::hi in k5t's split-plane order: a 16-entry bit
+// spread table turns one nibble (four high bits of one dp4a operand) into four
+// 0/1 bytes, shifted <<2 because the low plane is 2 bits wide.  The resulting
+// byte is q_u in [0,7]; the -4 of dl*(q_u-4) is applied once per group through
+// the f16 `off` plane, so the integer dot needs no sign handling.
+static inline uint32_t q3_even_word(uint32_t v) {
+    return (v & 0x3u) | (((v >> 4) & 0x3u) << 8) | (((v >> 8) & 0x3u) << 16) | (((v >> 12) & 0x3u) << 24);
+}
+static inline uint32_t q3_odd_word(uint32_t v) {
+    return ((v >> 2) & 0x3u) | (((v >> 6) & 0x3u) << 8) | (((v >> 10) & 0x3u) << 16) | (((v >> 14) & 0x3u) << 24);
+}
+
+template <int RB>
+static void q3_gemv_impl(queue & q, const uint8_t * vals, const uint8_t * hi, const uint16_t * scale,
+                         const uint16_t * off, const int8_t * axe, const int8_t * axo, const uint16_t * asa,
+                         const float * xs, float * out, const float * residual, float alpha, int K, int N) {
+    const int ng = K / 16;  // Q3_K has one scale per 16 elements
+    const int nt = K / 32;  // 32-element tiles of the even/odd activation planes
+    constexpr int TX = RB * 32;
+    const int nwg = (N + RB - 1) / RB;
+    q.submit([&](handler & h) {
+        local_accessor<uint16_t, 1> meta((size_t)2 * RB * ng, h);
+        local_accessor<uint32_t, 1> lt(16, h);
+        h.parallel_for(nd_range<1>((size_t)nwg * TX, TX), [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+            const int lid = (int)it.get_local_id(0);
+            const int sg = lid / 32;
+            const int lane = lid % 32;
+            const int n0 = (int)it.get_group(0) * RB;
+            if (lid < 16) {
+                lt[lid] = (uint32_t)((lid >> 0) & 1) | ((uint32_t)((lid >> 1) & 1) << 8)
+                          | ((uint32_t)((lid >> 2) & 1) << 16) | ((uint32_t)((lid >> 3) & 1) << 24);
+            }
+            for (int i = lid; i < RB * ng; i += TX) {
+                const int g = i / RB;
+                const int r = i % RB;
+                const int n = n0 + r;
+                const bool ok = n < N;
+                const size_t src = (size_t)g * N + n;
+                meta[i] = ok ? scale[src] : (uint16_t)0;
+                meta[(size_t)RB * ng + i] = ok ? off[src] : (uint16_t)0;
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+            const int n = n0 + sg;
+            if (n >= N) {
+                return;
+            }
+            const uint8_t * vrow = vals + (size_t)n * (size_t)(K / 4);
+            const uint8_t * hrow = hi + (size_t)n * (size_t)(K / 8);
+            float acc = 0.f;
+            for (int g = lane; g < nt; g += 32) {
+                const uint32_t v0 = *reinterpret_cast<const uint32_t *>(vrow + (size_t)g * 8);
+                const uint32_t v1 = *reinterpret_cast<const uint32_t *>(vrow + (size_t)g * 8 + 4);
+                const uint32_t hb = *reinterpret_cast<const uint32_t *>(hrow + (size_t)g * 4);
+                uint32_t e0 = q3_even_word(v0), e1 = q3_even_word(v0 >> 16);
+                uint32_t e2 = q3_even_word(v1), e3 = q3_even_word(v1 >> 16);
+                uint32_t o0 = q3_odd_word(v0), o1 = q3_odd_word(v0 >> 16);
+                uint32_t o2 = q3_odd_word(v1), o3 = q3_odd_word(v1 >> 16);
+                e0 |= lt[(hb >> 0) & 0xFu] << 2;
+                e1 |= lt[(hb >> 4) & 0xFu] << 2;
+                e2 |= lt[(hb >> 8) & 0xFu] << 2;
+                e3 |= lt[(hb >> 12) & 0xFu] << 2;
+                o0 |= lt[(hb >> 16) & 0xFu] << 2;
+                o1 |= lt[(hb >> 20) & 0xFu] << 2;
+                o2 |= lt[(hb >> 24) & 0xFu] << 2;
+                o3 |= lt[(hb >> 28) & 0xFu] << 2;
+                const uint32_t * xe = reinterpret_cast<const uint32_t *>(axe + (size_t)g * 16);
+                const uint32_t * xo = reinterpret_cast<const uint32_t *>(axo + (size_t)g * 16);
+                // The first/second 16 elements of the tile are two *distinct*
+                // Q3_K scale groups.  Keep the two integer dots (and the two
+                // activation sums the -4 correction needs) separate.  A dp4a
+                // against 0x01010101 sums one operand's four signed bytes.
+                const uint32_t one = 0x01010101u;
+                int32_t d0 = dp4a_s8u8(xe[0], e0, 0);
+                d0 = dp4a_s8u8(xe[1], e1, d0);
+                d0 = dp4a_s8u8(xo[0], o0, d0);
+                d0 = dp4a_s8u8(xo[1], o1, d0);
+                int32_t d1 = dp4a_s8u8(xe[2], e2, 0);
+                d1 = dp4a_s8u8(xe[3], e3, d1);
+                d1 = dp4a_s8u8(xo[2], o2, d1);
+                d1 = dp4a_s8u8(xo[3], o3, d1);
+                int32_t s0 = dp4a_s8u8(xe[0], one, 0);
+                s0 = dp4a_s8u8(xe[1], one, s0);
+                s0 = dp4a_s8u8(xo[0], one, s0);
+                s0 = dp4a_s8u8(xo[1], one, s0);
+                int32_t s1 = dp4a_s8u8(xe[2], one, 0);
+                s1 = dp4a_s8u8(xe[3], one, s1);
+                s1 = dp4a_s8u8(xo[2], one, s1);
+                s1 = dp4a_s8u8(xo[3], one, s1);
+                const float sa = w4_h2f(asa[g]);
+                const size_t m0 = (size_t)(2 * g) * RB + sg;
+                const size_t m1 = m0 + RB;
+                acc += sa * (w4_h2f(meta[m0]) * (float)d0 + w4_h2f(meta[(size_t)RB * ng + m0]) * (float)s0);
+                acc += sa * (w4_h2f(meta[m1]) * (float)d1 + w4_h2f(meta[(size_t)RB * ng + m1]) * (float)s1);
+            }
+            const sub_group sgg = it.get_sub_group();
+            const float tot = reduce_over_group(sgg, acc, plus<float>());
+            if (lane == 0) {
+                float v = alpha * tot;
+                if (residual) {
+                    v += residual[n];
+                }
+                out[n] = v;
+            }
+        });
+    });
+}
+
+void q3_gemv_launch(queue & q, const uint8_t * vals, const uint8_t * hi, const uint16_t * scale, const uint16_t * off,
+                    const int8_t * axe, const int8_t * axo, const uint16_t * asa, const float * xs, float * out,
+                    const float * residual, float alpha, int K, int N) {
+    const int ng = K / 16;
+    const int rb = w4_rb_for(q); // this card's profile tile (PF_W4_RB overrides)
+    const auto fits = [&](int n) {
+        return (size_t)2 * (size_t)n * (size_t)ng * sizeof(uint16_t) + 64
+               <= (size_t)si::dev::for_queue(q).slm.budget_bytes;
+    };
+    if (rb == 8 && fits(8)) {
+        q3_gemv_impl<8>(q, vals, hi, scale, off, axe, axo, asa, xs, out, residual, alpha, K, N);
+    } else if (rb == 32 && fits(32)) {
+        q3_gemv_impl<32>(q, vals, hi, scale, off, axe, axo, asa, xs, out, residual, alpha, K, N);
+    } else if (fits(16)) {
+        q3_gemv_impl<16>(q, vals, hi, scale, off, axe, axo, asa, xs, out, residual, alpha, K, N);
+    } else {
+        q3_gemv_impl<8>(q, vals, hi, scale, off, axe, axo, asa, xs, out, residual, alpha, K, N);
+    }
+}
+
+// Expand the 2-bit + high-bit planes into int8 q_u = q2 | (bit << 2), in [0,7]
+// and element order, for the prefill matmul.  The per-(g,n) f16 `scale` is
+// already in oneDNN's grouped-scale layout and the -4 goes through `off` via
+// the offset-correction epilogue.  `bit_lut` is the 16-entry spread table the
+// decode kernel builds in SLM; the byte-spread below re-interleaves the even
+// and odd halves of each 16-element word (same as k5_expand_launch).
+void q3_expand_launch(queue & q, const uint8_t * vals, const uint8_t * hi, const uint32_t * bit_lut, int8_t * out, int K,
+                      int N) {
+    const int ng = K / 32;
+    if (ng <= 0 || N <= 0) {
+        return;
+    }
+    q.parallel_for(range<1>((size_t)N * ng), [=](id<1> i) {
+        const int n = (int)(i / (size_t)ng);
+        const int g = (int)(i % (size_t)ng);
+        const uint8_t * vrow = vals + (size_t)n * (K / 4) + (size_t)g * 8;
+        const uint32_t hb = *reinterpret_cast<const uint32_t *>(hi + (size_t)n * (K / 8) + (size_t)g * 4);
+        uint32_t w[8];
+#pragma unroll
+        for (int q4 = 0; q4 < 2; q4++) {
+            // 4 vals bytes = 16 elements = 16 high bits (one byte of each
+            // split plane).  The two 8-element halves are interleaved
+            // separately below.
+            const uint32_t v = *reinterpret_cast<const uint32_t *>(vrow + 4 * q4);
+            const uint32_t he = (hb >> (8 * q4)) & 0xFFu;
+            const uint32_t ho = (hb >> (16 + 8 * q4)) & 0xFFu;
+#pragma unroll
+            for (int half = 0; half < 2; half++) {
+                const uint32_t vh = half ? (v >> 16) : v;
+                const uint32_t ev = q3_even_word(vh) | (bit_lut[(he >> (4 * half)) & 0xFu] << 2);
+                const uint32_t od = q3_odd_word(vh) | (bit_lut[(ho >> (4 * half)) & 0xFu] << 2);
+                const uint32_t p = (ev & 0x00FF00FFu) | ((od & 0x00FF00FFu) << 8);
+                const uint32_t t = ((ev >> 8) & 0x00FF00FFu) | (((od >> 8) & 0x00FF00FFu) << 8);
+                w[4 * q4 + 2 * half] = (p & 0xFFFFu) | (t << 16);
+                w[4 * q4 + 2 * half + 1] = (p >> 16) | (t & 0xFFFF0000u);
+            }
+        }
+        uint32_t * dw = reinterpret_cast<uint32_t *>(out + (size_t)n * K + (size_t)g * 32);
+        *reinterpret_cast<uint4 *>(dw) = uint4(w[0], w[1], w[2], w[3]);
+        *reinterpret_cast<uint4 *>(dw + 4) = uint4(w[4], w[5], w[6], w[7]);
+    });
+}
+
 // ---- codebook 4-bit (IQ4_XS / IQ4_NL) --------------------------------------
 // The weights are 4-bit indices into the 16-entry int8 table `lut` plus a per-32
 // f16 scale per row.  Expanding the indices through the table inside the kernel
@@ -2498,6 +2674,91 @@ bool nat_gemm_launch(queue & q, int fmt, const void * w0, const void * w1, const
     }
 #endif
     return true;
+}
+
+// ---- BF16 store M=1 GEMV ---------------------------------------------------
+// The store is a plain f16 [N][K] plane, so a lane covers eight CONSECUTIVE
+// values: one aligned 16-byte load (or eight scalar loads for a row whose K is
+// not a multiple of 8), eight bit-shift f16->f32 conversions, and eight fmas
+// against eight fp32 activations.  The grid/segment discipline is the same as
+// gemv_dec_vt: one sub-group per output row, rows_per_wg rows per work-group.
+void bf16_gemv_launch(queue & q, const gemv_seg * segs, int n_segs, int total_rows, int nsb) {
+    (void)nsb; // the f16 plane is K-contiguous; no 256-value superblock stride
+    const int rows_per_wg = si::dev::for_queue(q).shape.gemv_rows_per_wg;
+    const int n_wg = (total_rows + rows_per_wg - 1) / rows_per_wg;
+    constexpr int wg_threads = 256;
+    q.submit([&](handler & h) {
+        h.parallel_for(nd_range<1>((size_t)n_wg * wg_threads, (size_t)wg_threads),
+                       [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+                           const int sg = (int)it.get_local_id(0) / 32;
+                           const int lane = (int)it.get_local_id(0) % 32;
+                           const int row = (int)it.get_group(0) * rows_per_wg + sg;
+                           if (row >= total_rows) {
+                               return;
+                           }
+                           int seg_idx = -1, row_in_seg = 0, acc_rows = 0;
+                           for (int s = 0; s < n_segs; s++) {
+                               if (row < acc_rows + segs[s].n_rows) {
+                                   seg_idx = s;
+                                   row_in_seg = row - acc_rows;
+                                   break;
+                               }
+                               acc_rows += segs[s].n_rows;
+                           }
+                           if (seg_idx < 0) {
+                               return;
+                           }
+                           const gemv_seg sgd = segs[seg_idx];
+                           const uint16_t * wrow = (const uint16_t *)sgd.w + (size_t)row_in_seg * (size_t)sgd.K;
+                           const bool aligned16 = (((size_t)row_in_seg * (size_t)sgd.K) % 8) == 0;
+                           float acc = 0.f;
+                           for (int base = 0; base < sgd.K; base += 256) {
+                               const int left = sgd.K - base;
+                               const int vb = left > 256 ? 256 : left;
+                               const int rem = vb - 8 * lane;
+                               if (rem <= 0) {
+                                   continue;
+                               }
+                               const uint16_t * p16 = wrow + base + 8 * lane;
+                               uint16_t q[8];
+                               if (aligned16) {
+                                   const uint4 q4 = vload<uint4, uint16_t>(p16);
+                                   q[0] = (uint16_t)(q4.x() & 0xffffu);
+                                   q[1] = (uint16_t)(q4.x() >> 16);
+                                   q[2] = (uint16_t)(q4.y() & 0xffffu);
+                                   q[3] = (uint16_t)(q4.y() >> 16);
+                                   q[4] = (uint16_t)(q4.z() & 0xffffu);
+                                   q[5] = (uint16_t)(q4.z() >> 16);
+                                   q[6] = (uint16_t)(q4.w() & 0xffffu);
+                                   q[7] = (uint16_t)(q4.w() >> 16);
+                               } else {
+#pragma unroll
+                                   for (int i = 0; i < 8; i++) {
+                                       q[i] = p16[i];
+                                   }
+                               }
+#pragma unroll
+                               for (int i = 0; i < 8; i++) {
+                                   const bool live = i < rem;
+                                   const int k = base + 8 * lane + i;
+                                   float x = live ? sgd.x[k] : 0.f;
+                                   if (sgd.act_up && live) {
+                                       x = silu_f(x) * sgd.act_up[k];
+                                   }
+                                   const float w = live ? fast_h2f(q[i]) : 0.f;
+                                   acc = sycl::fma(w, x, acc);
+                               }
+                           }
+                           acc = sg_sum(acc, it.get_sub_group());
+                           if (lane == 0) {
+                               float v = sgd.alpha * acc;
+                               if (sgd.residual) {
+                                   v += sgd.residual[row_in_seg];
+                               }
+                               sgd.out[row_in_seg] = v;
+                           }
+                       });
+    });
 }
 
 } // namespace si

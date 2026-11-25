@@ -794,6 +794,9 @@ void engine::q4_alloc_banks() {
                 && (L.moe.down_exps.type == 7 || L.moe.down_exps.type == 8)) {
                 return true;
             }
+            if (L.moe.gate_exps.type == 42 && L.moe.up_exps.type == 42 && L.moe.down_exps.type == 42) {
+                return true;
+            }
             return bank_q5k && L.moe.gate_exps.type == 13 && L.moe.up_exps.type == 13
                    && (L.moe.down_exps.type == 7 || L.moe.down_exps.type == 8);
         };
@@ -1845,7 +1848,57 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
         // the prefill's dominant cost for the dense trunk.  The head's single
         // row (nb_use == 0) and the odd shapes (HC up K=320, inject N=4) stay
         // on their own paths.
-        if (mode != 0 && nb_use > 0 && !is_cpu(d) && (w.K % 256) == 0 && w.N >= 8) {
+        // PF_Q4_Q2_0_PREFILL=1 is the A/B that routes Q2_0's dense prefill
+        // through the dedicated raw kernel instead of the converted int8 store.
+        static const bool q2_0_prefill = si::env::flag("PF_Q4_Q2_0_PREFILL");
+        // PF_Q4_DEC_NATIVE=1 is the decode A/B: use the native-width stores
+        // (u4/k5/cb4) that setup_md_dnnl already registered, instead of the
+        // raw GGUF-block fp32 GEMV.  Their decode kernels avoid the per-value
+        // bit-plane unpack that dominates Q3_K/IQ4_XS/BF16 dequantization.
+        static const bool dec_native = si::env::flag("PF_Q4_DEC_NATIVE");
+        if (dec_native && mode == 0 && !is_cpu(d) && (w.K % 32) == 0) {
+            dnnl_gemm * DN = dnnl_for(d);
+            const void * keys[2] = {w.data, wptr(d, w.data)};
+            if (DN) {
+                act_view av = DN->quantize(x, nullptr, xs, 0, n_tok, w.K, /*do_split=*/true);
+                static int dbg = 0;
+                if (!av.valid() && si::env::flag("PF_Q4_DEC_NATIVE_DEBUG") && dbg++ < 5) {
+                    si::logf("[decnat] K=%d N=%d av=invalid\n", w.K, w.N);
+                }
+                if (av.valid()) {
+                    for (const void * key : keys) {
+                        const bool w4 = DN->gemm_w4(av, key, nullptr, 1.0f, n_tok, w.K, out, os);
+                        const bool i8 = !w4 && DN->gemm(av, key, nullptr, 1.0f, n_tok, w.K, out, os);
+                        if (w4 || i8) {
+                            return;
+                        }
+                        if (si::env::flag("PF_Q4_DEC_NATIVE_DEBUG") && dbg++ < 5) {
+                            si::logf("[decnat] K=%d N=%d key=%p w4=%d i8=%d has=%d/%d/%d\n", w.K, w.N, key,
+                                     (int)w4, (int)i8, (int)DN->has_weight_w4(key), (int)DN->has_weight_k5(key),
+                                     (int)DN->has_weight_cb4(key));
+                        }
+                    }
+                }
+            }
+        }
+        // PF_Q4_DNNL_DEC=1 is the decode A/B: use the converted int8 store and
+        // oneDNN's M=1 matmul instead of the raw fp32 GEMV.  It is opt-in
+        // because qwen4exp's profile keeps raw decode weights by default.
+        static const bool dnnl_dec = si::env::flag("PF_Q4_DNNL_DEC");
+        if (dnnl_dec && mode == 0 && !is_cpu(d) && (w.K % 32) == 0) {
+            dnnl_gemm * DD = dnnl_for(d);
+            const void * keys[2] = {w.data, wptr(d, w.data)};
+            for (const void * key : keys) {
+                if (DD && DD->has_weight(key)) {
+                    act_view v = DD->quantize(x, nullptr, xs, 0, n_tok, w.K, false);
+                    if (v.valid() && DD->gemm(v, key, nullptr, 1.0f, n_tok, w.K, out, os)) {
+                        return;
+                    }
+                }
+            }
+        }
+        if (mode != 0 && nb_use > 0 && !is_cpu(d) && (w.K % 256) == 0 && w.N >= 8 &&
+            (!q2_0_prefill || w.type != 42)) {
             dnnl_gemm * D = dnnl_for(d);
             // q4exp keeps the raw device copy as well as the oneDNN conversion,
             // so wkey() resolves to the device pointer while the conversion was
@@ -2846,7 +2899,8 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             (L.moe.gate_exps.type == 12 && L.moe.up_exps.type == 12
              && (L.moe.down_exps.type == 7 || L.moe.down_exps.type == 8))
             || (bank_q5k_fwd && mode == 0 && L.moe.gate_exps.type == 13 && L.moe.up_exps.type == 13
-                && (L.moe.down_exps.type == 7 || L.moe.down_exps.type == 8));
+                && (L.moe.down_exps.type == 7 || L.moe.down_exps.type == 8))
+            || (L.moe.gate_exps.type == 42 && L.moe.up_exps.type == 42 && L.moe.down_exps.type == 42);
         if (!is_cpu(dev) && il < (int)q4x_.q4_bank_layer_.size() && q4x_.q4_bank_layer_[(size_t)il].g
             && (!q4x_.q4_hot_ || q4x_.q4_hot_ready_) && gate_ok) {
             bank = &q4x_.q4_bank_layer_[(size_t)il];

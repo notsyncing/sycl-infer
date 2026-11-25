@@ -28,6 +28,7 @@ enum ggml_type : uint32_t {
     GGML_TYPE_IQ2_S = 22,
     GGML_TYPE_IQ4_XS = 23,
     GGML_TYPE_BF16 = 30,
+    GGML_TYPE_Q2_0 = 42,
     GGML_TYPE_COUNT,
 };
 

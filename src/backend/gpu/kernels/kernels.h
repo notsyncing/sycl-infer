@@ -272,6 +272,25 @@ void k5_gemv_launch(sycl::queue & q, const uint8_t * vals, const uint8_t * hi, c
 void k5_expand_launch(sycl::queue & q, const uint8_t * vals, const uint8_t * hi, const uint32_t * bit_lut, int8_t * out,
                       int K, int N);
 
+// Native-width 3-bit (Q3_K) decode GEMV (M == 1, see common/w4.h).  The 2-bit
+// low plane holds four consecutive elements per byte, `hi` carries the high bit
+// in k5t's even/odd split order, and the 8-level integer q_u = q2 | (bit << 2)
+// is dotted against the even/odd int8 activation planes with dp4a.  The -4 of
+// w = dl*(q_u-4) lives in the `off` plane, so no per-element sign fixup is
+// needed.  Q3_K has two scales per 32 elements, so each 32-element tile is
+// accumulated as two 16-element scale groups; their activation sums for the
+// correction are computed in-kernel from the even/odd planes (`xs` is unused):
+//   y[n] = sum_{32g} asa[g] * ( dl[2g]*QDOT0 + off[2g]*XS0
+//                              + dl[2g+1]*QDOT1 + off[2g+1]*XS1 )
+void q3_gemv_launch(sycl::queue & q, const uint8_t * vals, const uint8_t * hi, const uint16_t * scale,
+                    const uint16_t * off, const int8_t * axe, const int8_t * axo, const uint16_t * asa,
+                    const float * xs, float * out, const float * residual, float alpha, int K, int N);
+// expand to int8 q_u in [0,7] in element order; a consumer applies the
+// per-16-element f16 scale and the -4 correction itself (Q3_K's native scale
+// grid is 16 wide, so oneDNN's per-32 grouped weight scales cannot serve it).
+void q3_expand_launch(sycl::queue & q, const uint8_t * vals, const uint8_t * hi, const uint32_t * bit_lut, int8_t * out,
+                      int K, int N);
+
 // Codebook 4-bit (IQ4_XS / IQ4_NL) decode GEMV (M == 1) and the index->int8
 // expansion the prefill matmul needs.  See common/w4.h and w4_gemv.cpp.
 //   y[n] = sum_g asa[g] * scale[g][n] * QDOT_g[n],  QDOT from the 16-entry int8
@@ -289,6 +308,20 @@ void cb4_expand_launch(sycl::queue & q, const uint8_t * idx, const uint16_t * lu
 
 void gemv_group_launch(sycl::queue & q, uint32_t type, const gemv_seg * segs, int n_segs, int total_rows, int TB,
                        int nsb, int n_tok_blocks = 0);
+// Exact fp32 M=1 decode GEMV for the dense-trunk GGUF types F16 (1), BF16 (30),
+// Q3_K (11) and IQ4_XS (23).  One 32-lane sub-group per output row, eight
+// consecutive values per lane; the segment type is read on the device.
+void gemv_dec_vt_launch(sycl::queue & q, const gemv_seg * segs, int n_segs, int total_rows, int nsb);
+// Exact fp32 GEMV for GGUF Q2_0 (type 42); every segment must be type 42 with
+// K a multiple of 256.  One lane owns eight consecutive values of one block.
+void q2_0_gemv_launch(sycl::queue & q, const gemv_seg * segs, int n_segs, int total_rows, int TB, int nsb,
+                      int n_tok_blocks = 0);
+// M=1 decode GEMV for the BF16 store (common/w4.h: bf16t, f16 value plane).
+// Same segment/grid discipline as gemv_dec_vt: one 32-lane sub-group per output
+// row, eight consecutive values per lane, rows_per_wg from the device profile.
+// `segs[].w` points at the f16 [n_rows][K] plane (type tag 30); f16 -> f32 is a
+// bit-shift conversion, and K need not be a multiple of 256 (tail masked).
+void bf16_gemv_launch(sycl::queue & q, const gemv_seg * segs, int n_segs, int total_rows, int nsb);
 // qwen4exp decode: one launch for a group whose segments mix Q8_0 and F32,
 // with every row keeping the arithmetic of its own type's standalone kernel
 // (see gemv.cpp).  `plan` returns false when that would not be bit-identical;

@@ -196,7 +196,7 @@ void load_qwen4exp(model & m) {
             X.ple.norm_key = bind_f32(f, pre + "ple_norm_key.weight");
             X.ple.norm_query = bind_f32(f, pre + "ple_norm_query.weight");
             X.ple.norm_conv = bind_f32(f, pre + "ple_norm_conv.weight");
-            X.ple.conv = bind_f32(f, pre + "ple_conv1d.weight");
+            X.ple.conv = bind_float(f, pre + "ple_conv1d.weight");
         }
 
         // shared expert -> the ordinary dense FFN slots, as in qwen35moe

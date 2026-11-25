@@ -174,6 +174,8 @@ add_library(sycl_infer_core STATIC
     src/backend/gpu/kernels/embed.cpp
     src/backend/gpu/kernels/copy_row.cpp
     src/backend/gpu/kernels/gemv.cpp
+    src/backend/gpu/kernels/gemv_q2_0.cpp
+    src/backend/gpu/kernels/gemv_dec_vt.cpp
     src/backend/gpu/kernels/w4_gemv.cpp
     src/backend/gpu/kernels/qk_norm_rope.cpp
     src/backend/gpu/kernels/attn.cpp
@@ -779,6 +781,8 @@ si_add_test(test_enc_own     tests/mm/test_enc_own.cpp)
 si_add_test(test_dev_profile tests/backend/cpu/test_dev_profile.cpp)
 si_add_test(test_dev_resolve tests/backend/gpu/test_dev_resolve.cpp)
 si_add_test(test_gemv        tests/backend/gpu/kernels/test_gemv.cpp)
+si_add_test(test_gemv_dec_vt tests/backend/gpu/kernels/test_gemv_dec_vt.cpp)
+si_add_test(test_q2_0_gemv   tests/backend/gpu/kernels/test_q2_0_gemv.cpp)
 si_add_test(test_iq_dequant  tests/backend/gpu/kernels/test_iq_dequant.cpp)
 si_add_test(test_gemv_stride tests/backend/gpu/kernels/test_gemv_stride.cpp)
 si_add_test(test_quant_audit tests/backend/gpu/kernels/test_quant_audit.cpp)
@@ -791,9 +795,12 @@ si_add_test(test_kv_type     tests/backend/gpu/kernels/test_kv_type.cpp)
 si_add_test(test_chat_builtin tests/server/test_chat_builtin.cpp)
 si_add_test(test_chat_deepseek tests/server/test_chat_deepseek.cpp)
 si_add_test(test_quant_synth tests/model/test_quant_synth.cpp)
+si_add_test(test_q20_bf16_pack tests/model/test_q20_bf16_pack.cpp)
 si_add_test(test_w8_layout   tests/model/test_w8_layout.cpp)
 si_add_test(test_w4_gemm     tests/backend/gpu/kernels/test_w4_gemm.cpp)
 si_add_test(test_k5_gemv     tests/backend/gpu/kernels/test_k5_gemv.cpp)
+si_add_test(test_q3_gemv     tests/backend/gpu/kernels/test_q3_gemv.cpp)
+si_add_test(test_q20_bf16_gemv tests/backend/gpu/kernels/test_q20_bf16_gemv.cpp)
 si_add_test(test_w4_vs_i8    tests/backend/gpu/kernels/test_w4_vs_i8.cpp)
 si_add_test(test_w4_vs_cpuref tests/engine/test_w4_vs_cpuref.cpp)
 si_add_test(test_w4_topk     tests/engine/test_w4_topk.cpp)
@@ -859,7 +866,7 @@ si_add_router_test(test_router_control   tests/router/test_router_control.cpp)
 
 if(BUILD_TESTING)
     if(NOT SI_ROUTER_ONLY)
-        foreach(name IN ITEMS test_response_parser test_request_parse test_response_json test_sampler test_guided test_pc_disk test_pc_ram test_cpu_gdn test_cpu_elementwise_units test_cpu_attn_units test_cpu_gemv_units test_cpu_moe_qsa_units test_cpu_q4_units test_sse_cancel test_control test_hparams test_model_profile test_f16conv test_yarn test_kv_type test_chat_builtin test_chat_deepseek test_quant_synth test_w8_layout test_dev_profile test_mm_step test_pipeline_registry test_pipeline_route test_mineru_layout test_ds41_pc test_gguf_split test_arch_ops test_embed_tokenizer)
+        foreach(name IN ITEMS test_response_parser test_request_parse test_response_json test_sampler test_guided test_pc_disk test_pc_ram test_cpu_gdn test_cpu_elementwise_units test_cpu_attn_units test_cpu_gemv_units test_cpu_moe_qsa_units test_cpu_q4_units test_sse_cancel test_control test_hparams test_model_profile test_f16conv test_yarn test_kv_type test_chat_builtin test_chat_deepseek test_quant_synth test_q20_bf16_pack test_w8_layout test_dev_profile test_mm_step test_pipeline_registry test_pipeline_route test_mineru_layout test_ds41_pc test_gguf_split test_arch_ops test_embed_tokenizer)
             add_test(NAME ${name} COMMAND ${name})
             set_tests_properties(${name} PROPERTIES LABELS "hermetic;cpu")
         endforeach()

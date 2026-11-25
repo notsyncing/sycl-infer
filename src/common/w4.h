@@ -35,6 +35,8 @@
 // w = offset + step*q, the correction coefficient is exactly offset, so it
 // needs no metadata beyond the same f16 offset the packing already stores.
 // ---------------------------------------------------------------------------
+#include "quant.h"
+
 #include <cstdint>
 #include <vector>
 
@@ -134,6 +136,54 @@ struct k5t {
 bool k5_supported(uint32_t ggml_type); // Q5_K (13)
 bool k5_pack(uint32_t ggml_type, const void * src, int K, int N, k5t & out);
 
+// ---- native-width 3-bit (Q3_K) ---------------------------------------------
+// Q3_K sits on a 3-bit grid.  A 256-element super-block holds *sixteen*
+// 16-element scale sub-blocks (the reference dequantizer reads a fresh dl for
+// each half of a 32-value pair); sub-block g uses dl = d*(s_g - 32) (s_g
+// unpacked from the 12 packed 6-bit scale bytes) and each element is
+//   q_u = q2 | (hmask_bit << 2)   in [0,7],   w = dl * (q_u - 4).
+// q2 is the 2-bit value from qs[] and the high bit is the corresponding bit of
+// hmask[] (a *set* bit selects the positive half [0,3], a clear bit the negative
+// half [-4,-1], exactly as the reference dequantizer's
+// q2 - (hmask & m ? 0 : 4) does).  Keeping all three bits keeps the native
+// integer levels exactly; the only error against the fp32 dequantization is the
+// f16 rounding of (dl, off), the same metadata class as k5t and w4t.
+//
+// 0.375 B/weight of planes (0.25 data + 0.125 high bit) plus 4 B of f16
+// metadata per 16 weights = 0.625 B/weight, against the int8 conversion's
+// 1.0625.  Note the scale/off planes are [ng][N] with ng = K/16, not K/32:
+// Q3_K has two distinct scales per 32 elements, so a K/32 plane would have to
+// merge them and would lose the native values (the same f16-only error claim
+// as k5t/w4t would no longer hold).  A
+// decode GEMV reads the two planes and expands q_u with one 16-entry bit-spread
+// LUT per dp4a operand - the 8 levels are the integer dot of q_u, with the -4
+// moved into the `off` plane so no per-element sign fixup is needed.
+//
+// Layout: `vals` holds four consecutive 2-bit elements per byte (element k at
+// bits (k&3)*2 of byte k>>2, low field first), so one 8-byte load covers a whole
+// 32-group.  `hi` carries the high bit in the *split-plane element order* of
+// k5t::hi (4 bytes per 32-group: bits 0-15 = even elements 2i -> bit i, bits
+// 16-31 = odd elements 2i+1 -> bit i), so one LUT nibble covers the four
+// elements of one dp4a operand.  Both planes are reordered from Q3_K's native
+// split-half/n-bit layout at pack time.
+struct q3t {
+    std::vector<uint8_t> vals;   // [N][K/4] 2-bit low plane, 4 elements per byte
+    std::vector<uint8_t> hi;     // [N][K/8] high bit, 4 bytes per 32-group (k5t order)
+    std::vector<uint16_t> scale; // [ng][N] f16 dl = d*(s-32), ng = K/16
+    std::vector<uint16_t> off;   // [ng][N] f16 -4*dl, ng = K/16
+    int K = 0;
+    int N = 0;
+    int ng = 0;
+    static_assert(sizeof(uint16_t) == 2, "f16 metadata planes are 16-bit");
+    static_assert(QK_K == 256 && QK_K % 16 == 0 && QK_K / 16 == 16, "Q3_K: 16 sub-blocks of 16 elements");
+    bool ok() const {
+        return !vals.empty() && !hi.empty() && !scale.empty() && !off.empty();
+    }
+};
+
+bool q3_supported(uint32_t ggml_type); // Q3_K (11)
+bool q3_pack(uint32_t ggml_type, const void * src, int K, int N, q3t & out);
+
 // ---- codebook 4-bit (IQ4_XS / IQ4_NL) --------------------------------------
 // These types are NOT a linear 4-bit grid: their values are
 //   w = scale[row][k/32] * kvalues_iq4nl[q],  q a 4-bit index
@@ -192,5 +242,42 @@ struct w2t {
 // Re-quantize any GGUF tensor onto the 2-bit per-32 grid.  Returns false for
 // shapes the store cannot hold (K not a multiple of 32).
 bool w2_pack_any(uint32_t ggml_type, const void * src, int K, int N, w2t & out);
+
+// ---- exact Q2_0 store (type 42) -------------------------------------------
+// Q2_0 is ALREADY a 2-bit grid: one f16 scale d per 64 values, code 0..3 with
+// value = d*(code-1).  w2t can hold it with no re-quantization at all: the code
+// plane is Q2_0's native qs[] byte order (element k at bits (k&3)*2 of byte
+// k>>2, low field first), and the per-32 step/off planes store d / -d with the
+// 64-value block's scale duplicated into its two 32-value groups.  Reconstruct
+// step*code + off in f32 is then bit-identical to dequantize_row(42, ...).
+// K must be a multiple of 64 (one Q2_0 block); the store keeps 0.375 B/weight.
+// Off by default: PF_Q20_NATIVE=1 routes type 42 through this pack instead of
+// the lossy generic w2_pack_any, leaving current behavior unchanged.
+bool q20_supported(uint32_t ggml_type); // Q2_0 (42)
+bool q20_enabled();                     // PF_Q20_NATIVE, default false
+bool q20_pack(const void * src, int K, int N, w2t & out);
+
+// ---- exact-when-possible BF16 store (type 30) -----------------------------
+// bf16 is the top half of an f32, so a bf16 value has 8 significant mantissa
+// bits - fewer than f16's 11 - and converts to f16 *exactly* as long as its
+// exponent fits f16's range.  bf16_pack checks the round-trip
+// ggml_float_to_half(ggml_bf16_to_float(v)) -> f32 bit-for-bit; if any value in
+// the tensor fails it returns false and the caller keeps the int8 conversion.
+// On success the store is a plain f16 [N][K] plane (2 B/weight), decoded in the
+// M=1 GEMV by a bit-shift f16->f32 conversion (fast_h2f).
+// Off by default: PF_BF16_NATIVE=1 enables the store; PF_BF16_INFO=1 logs the
+// number of tensors rejected for an inexact round-trip.
+struct bf16t {
+    std::vector<uint16_t> vals; // [N][K] bit-exact f16 images of the bf16 values
+    int K = 0;
+    int N = 0;
+    bool ok() const { return !vals.empty(); }
+};
+
+bool bf16_supported(uint32_t ggml_type); // BF16 (30)
+bool bf16_enabled();                     // PF_BF16_NATIVE, default false
+bool bf16_pack(const void * src, int K, int N, bf16t & out);
+// Number of tensors bf16_pack rejected because an f16 round-trip was inexact.
+uint64_t bf16_reject_count();
 
 } // namespace si

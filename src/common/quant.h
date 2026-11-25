@@ -7,6 +7,7 @@
 
 #define QK_K 256
 #define QK8_0 32
+#define QK2_0 64
 #define K_SCALE_SIZE 12
 
 struct block_q4_K {
@@ -62,6 +63,15 @@ struct block_q5_1 {
     uint8_t qs[QK8_0 / 2];
 };
 static_assert(sizeof(block_q5_1) == 24, "q5_1 size");
+
+// Q2_0: one f16 scale and 16 bytes of 2-bit codes per 64 values.  Value j is
+// bits 2*(j%4) of qs[j/4], low pair first, and decodes to (q-1)*d.  Codes 0..3
+// are -1, 0, +1, +2; the multiply is exact in f32 because d is f16.
+struct block_q2_0 {
+    uint16_t d;
+    uint8_t qs[QK2_0 / 4];
+};
+static_assert(sizeof(block_q2_0) == 18, "q2_0 size");
 
 // ---------------------------------------------------------------- f16 -> f32
 static inline float ggml_half_to_float(uint16_t h) {
@@ -248,6 +258,14 @@ static inline void dequantize_block_q5_1(const block_q5_1 * x, float * y) {
         const int hi = (x->qh[i / 8] >> (i % 8)) & 1;
         const int lo = (x->qs[j] >> (4 * half)) & 0xF;
         y[i] = d * (float)(lo | (hi << 4)) + m;
+    }
+}
+
+static inline void dequantize_block_q2_0(const block_q2_0 * x, float * y) {
+    const float d = ggml_half_to_float(x->d);
+    for (int i = 0; i < QK2_0; i++) {
+        const int q = (x->qs[i / 4] >> (2 * (i % 4))) & 3;
+        y[i] = d * (float)(q - 1);
     }
 }
 
@@ -1169,6 +1187,12 @@ static inline void dequantize_row(uint32_t type, const void * data, float * y, i
             dequantize_block_iq4_xs(p + i, y + i * QK_K);
         }
     } break;
+    case 42: { // Q2_0
+        auto * p = (const block_q2_0 *)data;
+        for (int64_t i = 0; i < n / QK2_0; i++) {
+            dequantize_block_q2_0(p + i, y + i * QK2_0);
+        }
+    } break;
     case 0: std::memcpy(y, data, n * 4); break;
     default: break;
     }
@@ -1192,6 +1216,7 @@ static inline size_t quant_row_bytes(uint32_t type, int64_t n) {
     case 16: return (size_t)(n / QK_K) * sizeof(block_iq2_xxs);
     case 21: return (size_t)(n / QK_K) * sizeof(block_iq3_s);
     case 23: return (size_t)(n / QK_K) * sizeof(block_iq4_xs);
+    case 42: return (size_t)(n / QK2_0) * sizeof(block_q2_0);
     case 0: return (size_t)n * 4;
     default: return 0;
     }

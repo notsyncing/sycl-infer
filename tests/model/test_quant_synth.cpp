@@ -88,6 +88,26 @@ int main() {
         check(quant_row_bytes(7, 32) == sizeof(block_q5_1), "Q5_1 row bytes");
     }
 
+    printf("Q2_0\n");
+    {
+        // Two bits per value, low pair first; codes 0..3 are -1, 0, +1, +2.
+        block_q2_0 b{};
+        b.d = kOne;
+        b.qs[0] = 0xE4; // codes 0,1,2,3 -> -1, 0, +1, +2
+        b.qs[1] = 0x1B; // codes 3,2,1,0 -> +2, +1, 0, -1
+        float y[QK2_0];
+        dequantize_row(42, &b, y, QK2_0);
+        check(y[0] == -1.f && y[1] == 0.f && y[2] == 1.f && y[3] == 2.f, "Q2_0 low-pair order");
+        check(y[4] == 2.f && y[5] == 1.f && y[6] == 0.f && y[7] == -1.f, "Q2_0 next code byte");
+        check(y[8] == -1.f, "Q2_0 zero-padded block");
+        b.d = 0x0001; // 2^-24: the f16 subnormal range must survive
+        dequantize_row(42, &b, y, QK2_0);
+        check(close(y[0], -std::ldexp(1.f, -24)) && close(y[3], std::ldexp(2.f, -24)),
+              "Q2_0 subnormal scale is not flushed");
+        check(quant_row_bytes(42, 64) == sizeof(block_q2_0), "Q2_0 row bytes");
+        check(quant_row_bytes(42, 128) == 2 * sizeof(block_q2_0), "Q2_0 multi-block row bytes");
+    }
+
     printf("F16 / BF16\n");
     {
         const uint16_t h[3] = {kOne, 0x3800, 0x0001};

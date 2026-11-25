@@ -19,6 +19,7 @@ fp32 回退：
 | **k5 原生 5-bit**（GPU，Q5_K） | `k5t`（4-bit nibble + 1-bit 平面 + 每 32 组 (step, offset)） | 同上 | `PF_K5=1`（默认） | 同上，见 §11 |
 | **codebook u4**（GPU，IQ4_XS/IQ4_NL） | `cb4t`（4-bit 索引 + 每 32 组 f16 scale） | 每 32 组对称 int8（无偶/奇平面） | `PF_CB4=1`（默认） | 同上，见 §10 |
 | **w2 原生 2-bit**（GPU，仅 MTP draft） | `w2t`（2-bit 平面 + 每 32 组 (step, offset)） | 每 32 组对称 int8 | `PF_MTP_HEAD_W2` / `PF_MTP_LAYER_W2`（**默认关**） | draft 的 head readout / MTP 层，见 §12 |
+| **GGUF Q2_0**（type 42） | 每 64 值 18 B：f16 `d` + 16 B 2-bit code，`(code-1)*d` | fp32 回退；oneDNN int8 直接存 code + scale=`d`（权重位精确） | 自动（张量是 Q2_0） | qwen4exp 的 2-bit GGUF；实测见 `PERFORMANCE.md` §4.4.3 |
 | **SIn + DP4A**（GPU） | `w8t`（GGUF 整数原值，按位宽打包） | 运行时对称 int8（`xq_launch`） | `PF_DP4A=1`（默认；**仅单设备**） | prefill GEMM + decode GEMV |
 | **CPU 整数**（`backend/cpu/kernels/i8.cpp`） | 直接读 GGUF block，AVX2 提 4/5/6-bit | 运行时对称 int8（`cpu_xq`） | CPU 分区的层（默认） | Q4_K/Q5_K/Q6_K 的 prefill/decode |
 | **oneDNN int8** | 主机转成行主序 int8 `[N][K]` + **每 32 组** f16 scale `[K/32][N]` | 每 32 组对称 int8 + f16 组 scale + 组和 | `PF_GEMM_DNNL=1`（默认） | 单设备的模式 1/2 prefill；`--layer-map` 的全部层 GEMM（含 decode） |

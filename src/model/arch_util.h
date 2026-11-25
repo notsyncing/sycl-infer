@@ -17,6 +17,9 @@ namespace arch {
 // error.
 wt bind_tensor(const gguf_file & f, const std::string & name, uint32_t expect_type = 0xFFFFFFFF);
 const float * bind_f32(const gguf_file & f, const std::string & name);
+// F32/F16/BF16 weights used as plain float arrays; non-f32 sources are
+// converted once into process-lifetime storage.
+const float * bind_float(const gguf_file & f, const std::string & name);
 
 // A 3-D routed-expert tensor [K][N][E].  `wt` cannot express it: its N is the
 // product of dims[1:], which for an expert tensor is N*E, and the stride

@@ -764,7 +764,37 @@ struct dnnl_gemm::impl {
         bool ok = false;
     };
     std::unordered_map<const void *, k5_entry> k5weights;
-    uint32_t * bit_lut = nullptr; // 16 x (4 bits -> 4 bytes of 0/1), for k5_expand
+    // Native-width 3-bit (Q3_K): 2-bit low plane (4 elements/byte), one high
+    // bit in k5t's split order, and the two per-(g,n) f16 planes (dl, -4*dl).
+    struct q3_entry {
+        int K = 0, N = 0, ng = 0;
+        uint8_t * vals = nullptr;    // [N][K/4] 2-bit, 4 elements per byte
+        uint8_t * hi = nullptr;      // [N][K/8] high bit, 4 bytes per 32-group
+        uint16_t * scales = nullptr; // [ng][N] f16 dl = d*(s-32)
+        uint16_t * off = nullptr;    // [ng][N] f16 -4*dl
+        bool ok = false;
+    };
+    std::unordered_map<const void *, q3_entry> q3weights;
+    uint32_t * bit_lut = nullptr; // 16 x (4 bits -> 4 bytes of 0/1), for k5/q3 expand
+
+    // Exact-when-possible BF16 (type 30): f16 images of the bf16 values in a
+    // plain [N][K] plane.  Only the M=1 GEMV reads it (bf16_gemv_launch);
+    // prefill falls back to the int8 store.
+    struct bf16_entry {
+        int K = 0, N = 0;
+        uint16_t * vals = nullptr; // [N][K] f16
+        bool ok = false;
+    };
+    std::unordered_map<const void *, bf16_entry> bf16weights;
+    // The float activation a quantize() call read.  The M=1 BF16 GEMV is the
+    // only store that consumes float activations rather than the int8 view, so
+    // quantize() retains the pointers (valid until the next quantize) and
+    // gemm() rebuilds a one-segment descriptor from them.
+    const float * act_x = nullptr;
+    const float * act_up = nullptr;
+    int act_x_stride = 0;
+    int act_up_stride = 0;
+    gemv_seg * seg1 = nullptr; // one-segment device scratch for the BF16 GEMV
 
     // Codebook 4-bit (IQ4_XS / IQ4_NL): the native nibble indices plus the
     // per-(g,n) f16 scale, i.e. w = scale[g][n] * kvalues_iq4nl[q].  Decode
@@ -1238,6 +1268,7 @@ bool dnnl_gemm::add_weight_rows(const void * key, const char * const * rows, uin
     case 20: // IQ4_NL
     case 21: // IQ3_S
     case 23: // IQ4_XS
+    case 42: // Q2_0
         break;
     default:
         return false;
@@ -1276,6 +1307,12 @@ bool dnnl_gemm::add_weight_rows(const void * key, const char * const * rows, uin
         for (int r = t; r < N; r += nthr) {
             dequantize_row(ggml_type, rows[(size_t)r], fr.data(), K);
             int8_t * q8 = hw + (size_t)r * K;
+            // Q2_0's codes are exactly -1..2 and its scale is the block's f16 d,
+            // so storing the code as int8 with scale d reconstructs every weight
+            // bit-for-bit.  The generic amax/127 scale would round d/127 and lose
+            // ~0.8% on the code=+-1 values.
+            const bool q2 = ggml_type == 42;
+            const uint8_t * q2row = q2 ? (const uint8_t *)rows[(size_t)r] : nullptr;
             for (int g = 0; g < ng; g++) {
                 float amax = 0.f;
                 for (int k = g * kW4Group; k < (g + 1) * kW4Group; k++) {
@@ -1285,6 +1322,10 @@ bool dnnl_gemm::add_weight_rows(const void * key, const char * const * rows, uin
                 sycl::half h(sc);
                 uint16_t bits;
                 std::memcpy(&bits, &h, sizeof(h));
+                if (q2) {
+                    // kW4Group (32) is half a Q2_0 block (64 values / 18 bytes).
+                    std::memcpy(&bits, q2row + (size_t)(g / 2) * 18, sizeof(bits));
+                }
                 hs[(size_t)g * N + r] = bits;
                 const float inv = 1.0f / sc;
                 if (p->pf_qchk && r == 0) {
@@ -1297,14 +1338,25 @@ bool dnnl_gemm::add_weight_rows(const void * key, const char * const * rows, uin
                         }
                     }
                 }
-                // Round-half-away-from-zero without the libm call: the compiler
-                // vectorises this (measured 4x on the row conversion) where
-                // std::lround left the loop scalar.
-                #pragma clang loop vectorize(enable)
-                for (int k = g * kW4Group; k < (g + 1) * kW4Group; k++) {
-                    const float t0 = fr[k] * inv;
-                    int v = (int)(t0 + (t0 >= 0.f ? 0.5f : -0.5f));
-                    q8[k] = (int8_t)(v < -127 ? -127 : (v > 127 ? 127 : v));
+                if (q2) {
+                    // Two bits per value, one f16 scale per 64 values.  Keep
+                    // this loop free of the generic branch so the compiler
+                    // can vectorise the int8 store path below unchanged.
+                    for (int k = g * kW4Group; k < (g + 1) * kW4Group; k++) {
+                        const int p = k % 64;
+                        const uint8_t byte = q2row[(size_t)(k / 64) * 18 + 2 + p / 4];
+                        q8[k] = (int8_t)(((byte >> (2 * (p & 3))) & 3) - 1);
+                    }
+                } else {
+                    // Round-half-away-from-zero without the libm call: the
+                    // compiler vectorises this (measured 4x on the row
+                    // conversion) where std::lround left the loop scalar.
+                    #pragma clang loop vectorize(enable)
+                    for (int k = g * kW4Group; k < (g + 1) * kW4Group; k++) {
+                        const float t0 = fr[k] * inv;
+                        int v = (int)(t0 + (t0 >= 0.f ? 0.5f : -0.5f));
+                        q8[k] = (int8_t)(v < -127 ? -127 : (v > 127 ? 127 : v));
+                    }
                 }
             }
         }
@@ -1444,6 +1496,13 @@ size_t dnnl_gemm::weight_bytes() const {
         n += (size_t)kv.second.K * kv.second.N / 2 + (size_t)kv.second.K * kv.second.N / 8
              + (size_t)kv.second.ng * kv.second.N * 4;
     }
+    for (const auto & kv : p->q3weights) {
+        n += (size_t)kv.second.K * kv.second.N / 4 + (size_t)kv.second.K * kv.second.N / 8
+             + (size_t)kv.second.ng * kv.second.N * 4;
+    }
+    for (const auto & kv : p->bf16weights) {
+        n += (size_t)kv.second.K * kv.second.N * 2;
+    }
     n += p->cb4_scratch_cap;
     return n;
 }
@@ -1518,6 +1577,46 @@ bool dnnl_gemm::add_weight_k5(const void * key, const void * host_data, uint32_t
     }
     e.ok = true;
     auto ins = p->k5weights.emplace(key, std::move(e));
+    return ins.first->second.ok;
+}
+
+bool dnnl_gemm::has_weight_q3(const void * key) const {
+    auto it = p->q3weights.find(key);
+    return it != p->q3weights.end() && it->second.ok;
+}
+
+bool dnnl_gemm::add_weight_q3(const void * key, const void * host_data, uint32_t ggml_type, int K, int N) {
+    if (!key || !host_data || !si::q3_supported(ggml_type)) {
+        return false;
+    }
+    if (K <= 0 || N <= 0 || (K % QK_K) != 0 || K > kActMaxK) {
+        return false;
+    }
+    auto found = p->q3weights.find(key);
+    if (found != p->q3weights.end()) {
+        return found->second.ok;
+    }
+    si::q3t b;
+    if (!si::q3_pack(ggml_type, host_data, K, N, b)) {
+        return false;
+    }
+    impl::q3_entry e;
+    e.K = K;
+    e.N = N;
+    e.ng = K / 16; // Q3_K: two scales per 32 elements
+    e.vals = p->dev_alloc<uint8_t>(b.vals.size());
+    e.hi = p->dev_alloc<uint8_t>(b.hi.size());
+    e.scales = p->dev_alloc<uint16_t>(b.scale.size());
+    e.off = p->dev_alloc<uint16_t>(b.off.size());
+    if (!e.vals || !e.hi || !e.scales || !e.off) {
+        return false;
+    }
+    p->q.memcpy(e.vals, b.vals.data(), b.vals.size()).wait();
+    p->q.memcpy(e.hi, b.hi.data(), b.hi.size()).wait();
+    p->q.memcpy(e.scales, b.scale.data(), b.scale.size() * sizeof(uint16_t)).wait();
+    p->q.memcpy(e.off, b.off.data(), b.off.size() * sizeof(uint16_t)).wait();
+    e.ok = true;
+    auto ins = p->q3weights.emplace(key, std::move(e));
     return ins.first->second.ok;
 }
 
@@ -1895,7 +1994,12 @@ bool dnnl_gemm::add_weight_w2(const void * key, const void * host_data, uint32_t
         return found->second.ok;
     }
     si::w2t w;
-    if (!si::w2_pack_any(ggml_type, host_data, K, N, w)) {
+    // Q2_0 (42) is a native 2-bit grid: with PF_Q20_NATIVE=1 it goes through
+    // q20_pack, which copies the codes and the block scale exactly instead of
+    // fitting a lossy per-32 min/max grid.  Both packs produce the same w2t
+    // layout, so gemm_w2 consumes either one unchanged.
+    const bool exact_q20 = si::q20_supported(ggml_type) && si::q20_enabled();
+    if (!(exact_q20 ? si::q20_pack(host_data, K, N, w) : si::w2_pack_any(ggml_type, host_data, K, N, w))) {
         return false;
     }
     impl::w4_entry e;
@@ -1925,6 +2029,56 @@ bool dnnl_gemm::add_weight_w2(const void * key, const void * host_data, uint32_t
 bool dnnl_gemm::has_weight_w2(const void * key) const {
     auto it = p->w2weights.find(key);
     return it != p->w2weights.end() && it->second.ok;
+}
+
+bool dnnl_gemm::has_weight_q20(const void * key) const {
+    // Both the exact Q2_0 pack and the generic 2-bit pack produce the same w2t
+    // layout in the same table, so the query is the w2 query; the name exists
+    // for callers that want to state the type they expect.
+    return has_weight_w2(key);
+}
+
+bool dnnl_gemm::has_weight_bf16(const void * key) const {
+    auto it = p->bf16weights.find(key);
+    return it != p->bf16weights.end() && it->second.ok;
+}
+
+// BF16 (30): hold only the values whose bf16->f16->f32 round-trip is bit-exact.
+// A single inexact value rejects the whole tensor and the caller keeps the
+// int8 conversion, so enabling the store can never silently change a weight.
+bool dnnl_gemm::add_weight_bf16(const void * key, const void * host_data, uint32_t ggml_type, int K, int N) {
+    static const bool info = si::env::flag("PF_BF16_INFO");
+    if (!key || !host_data || !si::bf16_supported(ggml_type) || !si::bf16_enabled() || K <= 0 || N <= 0
+        || K > kActMaxK) {
+        return false;
+    }
+    auto found = p->bf16weights.find(key);
+    if (found != p->bf16weights.end()) {
+        return found->second.ok;
+    }
+    si::bf16t b;
+    if (!si::bf16_pack(host_data, K, N, b)) {
+        if (info) {
+            si::logf("[bf16] rejected tensor key=%p type=%u K=%d N=%d (round-trip not exact; rejects=%llu)\n", key,
+                     ggml_type, K, N, (unsigned long long)si::bf16_reject_count());
+        }
+        return false;
+    }
+    impl::bf16_entry e;
+    e.K = K;
+    e.N = N;
+    e.vals = p->dev_alloc<uint16_t>(b.vals.size());
+    if (!e.vals) {
+        return false;
+    }
+    p->q.memcpy(e.vals, b.vals.data(), b.vals.size() * sizeof(uint16_t)).wait();
+    e.ok = true;
+    auto ins = p->bf16weights.emplace(key, std::move(e));
+    if (info) {
+        si::logf("[bf16] stored key=%p K=%d N=%d (%.3f B/weight)\n", key, K, N,
+                 (double)b.vals.size() * 2 / ((double)K * N));
+    }
+    return ins.first->second.ok;
 }
 
 // out[n] = sum_g asa[g] * (scale[g][n] * qd[g] + off[g][n] * xs[g]), qd the
@@ -2112,6 +2266,12 @@ act_view dnnl_gemm::quantize(const float * x, const float * up, int x_stride, in
     if (p->has_w4 && M > 1 && si::w4_group() > kW4Group) {
         w4_corr_group_launch(p->q, p->corrsrc, p->corrsrcG, si::w4_group() / kW4Group, M, K / kW4Group);
     }
+    // The M=1 BF16 store consumes float activations (not the int8 view), so
+    // keep the source pointers for gemm(); they live until the next quantize().
+    p->act_x = x;
+    p->act_up = up;
+    p->act_x_stride = x_stride;
+    p->act_up_stride = up_stride;
     p->cur_M = M;
     p->cur_K = K;
     p->acts_valid = true;
@@ -2124,10 +2284,12 @@ act_view dnnl_gemm::quantize(const float * x, const float * up, int x_stride, in
 }
 
 act_view dnnl_gemm::quantize_gathered(const int8_t * xq, const uint16_t * asa, const float * xs,
-                                      const int32_t * pair, int p0, int n, int top_k, int tile_m, int K) {
+                                       const int32_t * pair, int p0, int n, int top_k, int tile_m, int K) {
     act_view v;
     p->acts_valid = false;
     ++p->act_gen;
+    p->act_x = nullptr; // no float activation exists for a gathered view
+
     // pair == nullptr: a linear gather (rows p0 .. p0+n-1), which the banked
     // prefill's down projection uses because its activation plane is already in
     // CSR order.
@@ -2164,6 +2326,62 @@ bool dnnl_gemm::view_is_current(const act_view & v) const {
 
 bool dnnl_gemm::gemm(const act_view & v, const void * key, const float * residual, float alpha, int M, int K, float * out, int out_stride) {
     if (!view_is_current(v) || M != v.m || K != v.k) {
+        return false;
+    }
+    if (auto bit = p->bf16weights.find(key); bit != p->bf16weights.end() && bit->second.ok) {
+        impl::bf16_entry & e = bit->second;
+        if (e.K != K) {
+            return false;
+        }
+        if (M != 1 || !p->act_x) {
+            // No exact oneDNN prefill path for the f16 store: keep the caller's
+            // int8 fallback (or its own M>1 path) instead of re-quantizing.
+            return false;
+        }
+        if (!p->seg1) {
+            p->seg1 = p->dev_alloc<gemv_seg>(1);
+            if (!p->seg1) {
+                return false;
+            }
+        }
+        gemv_seg s{};
+        s.w = e.vals;
+        s.type = 30; // f16 image plane; the kernel reads uint16 directly
+        s.K = K;
+        s.n_rows = e.N;
+        s.x = p->act_x;
+        s.x_stride = p->act_x_stride > 0 ? p->act_x_stride : K;
+        if (p->act_up && p->act_up_stride != s.x_stride) {
+            return false; // gemv_seg has one stride for x and up
+        }
+        s.act_up = p->act_up;
+        s.out = out;
+        s.out_stride = out_stride;
+        s.residual = residual;
+        s.alpha = alpha;
+        // The descriptor comes from a stack address: wait for the H2D before
+        // the kernel reads it (a pageable-source copy is not a graph-safe
+        // producer on this backend).
+        p->q.memcpy(p->seg1, &s, sizeof(s)).wait();
+        bf16_gemv_launch(p->q, p->seg1, 1, e.N, 0);
+        return true;
+    }
+    if (auto qit = p->q3weights.find(key); qit != p->q3weights.end() && qit->second.ok) {
+        impl::q3_entry & e = qit->second;
+        if (e.K != K) {
+            return false;
+        }
+        if (M == 1) {
+            // decode: the two 3-bit planes are expanded in-kernel (0.625 B/weight)
+            q3_gemv_launch(p->q, e.vals, e.hi, e.scales, e.off, p->axe, p->axo, p->asa, p->xs, out, residual, alpha, K,
+                           e.N);
+            return true;
+        }
+        // Prefill has no bit-exact oneDNN path here: Q3_K's 16-element scale
+        // grid does not fit oneDNN's per-32-group weight scale layout, and
+        // broadening the grid would add an error beyond the f16 metadata
+        // rounding.  q3_expand_launch still materializes the exact q_u planes
+        // for a caller that wants them; let gemm() fall back to the int8 store.
         return false;
     }
     if (auto kit = p->k5weights.find(key); kit != p->k5weights.end() && kit->second.ok) {

@@ -3132,11 +3132,18 @@ bool engine::setup_md_dnnl() {
         // bandwidth the card has relative to its compute -- a per-device
         // measurement, hence the profile default.  PF_W4=0 restores pure int8.
         const bool w4_on = si::dev::profile_flag(dq, "PF_W4", si::dev::for_queue(dq).wt.w4 != 0);
-        int n_w4 = 0, n_i8 = 0, n_cb = 0, n_k5 = 0;
+        int n_w4 = 0, n_i8 = 0, n_cb = 0, n_k5 = 0, n_q3 = 0, n_q20 = 0, n_bf16 = 0;
         // PF_K5=0 keeps Q5_K on the int8 conversion (A/B knob)
         const bool add_k5 = si::dev::profile_flag(dq, "PF_K5", si::dev::for_queue(dq).wt.k5 != 0);
         // PF_CB4=0 keeps IQ4_XS/IQ4_NL on the int8 conversion (A/B knob)
         const bool add_cb = si::dev::profile_flag(dq, "PF_CB4", si::dev::for_queue(dq).wt.cb4 != 0);
+        // PF_Q3=0 keeps Q3_K on the int8 conversion; the native q3 store keeps
+        // the 16-wide ggml grid (2-bit + high bit with f16 step/offset).
+        const bool add_q3 = si::env::i32("PF_Q3", 0) != 0;
+        // The Q2_0 and BF16 native stores are exact-when-possible A/B paths;
+        // both are off by default until their end-to-end numbers are measured.
+        const bool add_q20 = si::q20_enabled();
+        const bool add_bf16 = si::bf16_enabled();
         // PF_W4_ALL_LAYER=<il>[,PF_W4_ALL_SLOT=<i>]: convert only that layer's
         // tensors through PF_W4_ALL (slot = lay_wts index).  Diagnostic
         // bisection; both unset = convert every eligible tensor (the flag's
@@ -3174,6 +3181,18 @@ bool engine::setup_md_dnnl() {
             } else if (add_cb && D->add_weight_cb4(t.data, t.data, t.type, t.K, t.N)) {
                 dev_ok = true;
                 n_cb++;
+                converted = true;
+            } else if (add_q3 && D->add_weight_q3(t.data, t.data, t.type, t.K, t.N)) {
+                dev_ok = true;
+                n_q3++;
+                converted = true;
+            } else if (add_q20 && D->add_weight_w2(t.data, t.data, t.type, t.K, t.N)) {
+                dev_ok = true;
+                n_q20++;
+                converted = true;
+            } else if (add_bf16 && D->add_weight_bf16(t.data, t.data, t.type, t.K, t.N)) {
+                dev_ok = true;
+                n_bf16++;
                 converted = true;
             } else if (t.type != 0 && t.type != 1 && t.type != 30 &&
                        D->add_weight(t.data, t.data, t.type, t.K, t.N, /*eager=*/true, lazy_dnnl)) {
@@ -3444,8 +3463,9 @@ bool engine::setup_md_dnnl() {
             lt.lap(lb);
         }
         if (dev_ok) {
-            si::logf("[dev] device %zu weights: %d u4, %d k5, %d codebook, %d int8, %.1f MiB on device\n", d,
-                    n_w4, n_k5, n_cb, n_i8, (double)D->weight_bytes() / (1024.0 * 1024.0));
+            si::logf("[dev] device %zu weights: %d u4, %d k5, %d codebook, %d q3, %d q20, %d bf16, %d int8, %.1f MiB on device\n",
+                     d, n_w4, n_k5, n_cb, n_q3, n_q20, n_bf16, n_i8,
+                     (double)D->weight_bytes() / (1024.0 * 1024.0));
             // The stores live in the oneDNN partition, which allocates them
             // itself, so the engine's own allocation counter does not see
             // them.  Add them here: they are this model's footprint on that

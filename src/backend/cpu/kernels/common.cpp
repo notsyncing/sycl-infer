@@ -577,6 +577,7 @@ int sb_bytes(uint32_t type) {
     case 20: return 8 * 18; // 8 IQ4_NL blocks per 256-value superblock
     case 21: return 110;
     case 23: return 136;
+    case 42: return 4 * 18; // 4 Q2_0 blocks per 256-value superblock
     case 8: return 8 * 34; // 8 Q8_0 blocks per 256-value superblock
     case 7: return 8 * 24; // 8 Q5_1 blocks per 256-value superblock
     case 1:
@@ -635,6 +636,11 @@ int dequant_sb(uint32_t type, const char * p, float * dst) {
         return 256;
     case 23:
         dequantize_block_iq4_xs((const block_iq4_xs *)p, dst);
+        return 256;
+    case 42:
+        for (int b = 0; b < 4; b++) {
+            dequantize_block_q2_0((const block_q2_0 *)(p + b * 18), dst + b * 64);
+        }
         return 256;
     case 0:
         std::memcpy(dst, p, 256 * 4);

@@ -772,6 +772,24 @@ static void gemv_group_impl(queue & q, uint32_t type, const gemv_seg * segs, int
         si::logf("[gemv] type=%u n_segs=%d total_rows=%d TB=%d nsb=%d segs=%p\n", type, n_segs,
                 total_rows, TB, nsb, (const void *)segs);
     }
+    static const bool q2_0_fast = [] {
+        const char * e = si::env::str("PF_Q4_Q2_0_GEMV");
+        return e && atoi(e) != 0;
+    }();
+    if (q2_0_fast && type == 42 && n_segs > 0 && (TB == 1 || TB == 8 || TB == 16 || TB == 32)) {
+        q2_0_gemv_launch(q, segs, n_segs, total_rows, TB, nsb, n_tok_blocks);
+        return;
+    }
+    // The dense trunk's remaining GGUF types used to fall through the scalar
+    // lane = k-position dequant here.  PF_Q4_VT_GEMV=0 restores that path.
+    static const bool vt_gemv = [] {
+        const char * e = si::env::str("PF_Q4_VT_GEMV");
+        return e && atoi(e) != 0;
+    }();
+    if (vt_gemv && TB == 1 && n_segs > 0 && (type == 1 || type == 30 || type == 11 || type == 23)) {
+        gemv_dec_vt_launch(q, segs, n_segs, total_rows, nsb);
+        return;
+    }
     static const int cfg1 = gemv_env_cfg("GEMV_CFG1");
     // single-token decode: use the vectorized-dequant kernels for Q4_K/Q5_K
     static const bool dec_vec = [] {
@@ -856,6 +874,7 @@ static void gemv_group_impl(queue & q, uint32_t type, const gemv_seg * segs, int
     case 21: GEMV_DISPATCH_CFG(21, TB_, CFG); break;                                                                   \
     case 18: GEMV_DISPATCH_CFG(18, TB_, CFG); break;                                                                   \
     case 23: GEMV_DISPATCH_CFG(23, TB_, CFG); break;                                                                   \
+    case 42: GEMV_DISPATCH_CFG(42, TB_, CFG); break;                                                                   \
     case 8: GEMV_DISPATCH_CFG(8, TB_, CFG); break;                                                                     \
     case 7: GEMV_DISPATCH_CFG(7, TB_, CFG); break;                                                                     \
     case 30: GEMV_DISPATCH_CFG(30, TB_, CFG); break;                                                                   \
@@ -921,6 +940,9 @@ static void gemv_group_impl(queue & q, uint32_t type, const gemv_seg * segs, int
         break;
     case 23:
         GEMV_TB_SWITCH(23);
+        break;
+    case 42:
+        GEMV_TB_SWITCH(42);
         break;
     case 8:
         if (TB == 1) {

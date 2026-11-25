@@ -7,8 +7,12 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <map>
 #include <stdexcept>
 #include <string>
+#include <vector>
+
+#include "quant.h"
 
 #include "common/env.h"
 #include "arch/registry.h"
@@ -44,6 +48,33 @@ const float * bind_f32(const gguf_file & f, const std::string & name) {
         throw std::runtime_error("expected f32 for " + name);
     }
     return (const float *)ti->data;
+}
+
+const float * bind_float(const gguf_file & f, const std::string & name) {
+    const gguf_tensor_info * ti = f.find(name);
+    if (!ti) {
+        throw std::runtime_error("missing tensor: " + name);
+    }
+    if (ti->type == GGML_TYPE_F32) {
+        return (const float *)ti->data;
+    }
+    if (ti->type != GGML_TYPE_F16 && ti->type != GGML_TYPE_BF16) {
+        throw std::runtime_error("expected f32/f16/bf16 for " + name);
+    }
+    static std::map<const void *, std::vector<float>> cache;
+    auto it = cache.find(ti->data);
+    if (it != cache.end()) {
+        return it->second.data();
+    }
+    const size_t n = (size_t)ti->n_elements();
+    std::vector<float> v(n);
+    const uint16_t * src = (const uint16_t *)ti->data;
+    for (size_t i = 0; i < n; i++) {
+        v[i] = ti->type == GGML_TYPE_F16 ? ggml_half_to_float(src[i]) : ggml_bf16_to_float(src[i]);
+    }
+    const float * p = v.data();
+    cache.emplace(ti->data, std::move(v));
+    return p;
 }
 
 } // namespace arch

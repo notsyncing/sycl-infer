@@ -157,8 +157,24 @@ struct dnnl_gemm {
     // no oneDNN memory object - just the three planes plus a GEMV entry point.
     bool add_weight_w2(const void * key, const void * host_data, uint32_t ggml_type, int K, int N);
     bool has_weight_w2(const void * key) const;
+    // Type 42 (Q2_0) does not need re-quantization: with PF_Q20_NATIVE=1
+    // add_weight_w2 stores its native 2-bit codes + d/-d planes exactly
+    // (q20_pack).  The store is still a w2t, so has_weight_w2/gemm_w2 consume
+    // it; this name is the explicit capability query for callers that want to
+    // distinguish the exact Q2_0 store from a generic 2-bit re-quantization.
+    bool has_weight_q20(const void * key) const;
     // Same contract as gemm_w4 but on the 2-bit store and M == 1 only.
     bool gemm_w2(const act_view & v, const void * key, const float * residual, float alpha, int M, int K, float * out, int out_stride);
+
+    // ---- exact-when-possible BF16 store (type 30, see common/w4.h) ---------
+    // bf16 values that survive an f16 round-trip bit-for-bit are held as a
+    // plain f16 [N][K] plane (2 B/weight).  A tensor with any out-of-range
+    // value is rejected and keeps the int8 conversion.  Off by default
+    // (PF_BF16_NATIVE=1); only the M=1 decode consumes this store, via
+    // bf16_gemv_launch, which converts f16->f32 with a bit shift.  M>1 falls
+    // back (the int8 prefill primitive).
+    bool add_weight_bf16(const void * key, const void * host_data, uint32_t ggml_type, int K, int N);
+    bool has_weight_bf16(const void * key) const;
 
     // ---- native-width 5-bit weights (Q5_K, see common/w4.h) ---------------
     // The 4-bit nibble plane plus a 1-bit fifth-bit plane and the same two
@@ -170,6 +186,16 @@ struct dnnl_gemm {
     // offset-correction epilogue.
     bool add_weight_k5(const void * key, const void * host_data, uint32_t ggml_type, int K, int N);
     bool has_weight_k5(const void * key) const;
+
+    // ---- native-width 3-bit weights (Q3_K, see common/w4.h) ---------------
+    // A 2-bit low plane (4 elements per byte) plus one high-bit plane in k5t's
+    // split order: 0.625 B/weight, keeping the native 8 integer levels (the
+    // -4 offset lives in the f16 `off` plane).  Decode runs q3_gemv_launch.
+    // Q3_K has one scale per 16 elements, so a bit-exact oneDNN prefill is not
+    // available (its grouped weight scales are per 32); q3_expand_launch can
+    // still materialize the exact integer levels for other consumers.
+    bool add_weight_q3(const void * key, const void * host_data, uint32_t ggml_type, int K, int N);
+    bool has_weight_q3(const void * key) const;
 
     // ---- codebook 4-bit weights (IQ4_XS / IQ4_NL, see common/w4.h) ---------
     // The native nibble indices plus one f16 scale per (32-value group, row):

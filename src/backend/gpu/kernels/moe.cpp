@@ -3020,6 +3020,8 @@ void moe_gate_up_launch(queue & q, const void * gbank, const void * ubank, const
         SI_MOE_GU(13, 13);
     } else if (gtype == 14 && utype == 14) {
         SI_MOE_GU(14, 14);
+    } else if (gtype == 42 && utype == 42) {
+        SI_MOE_GU(42, 42);
     } else if (gtype == 8 && utype == 8) {
         SI_MOE_GU(8, 8);
     } else if (gtype == 0 && utype == 0) {
@@ -3149,6 +3151,7 @@ void moe_down_launch(queue & q, const void * dbank, const int32_t * slot_map, si
     case 12: SI_MOE_D(12); break;
     case 13: SI_MOE_D(13); break;
     case 14: SI_MOE_D(14); break;
+    case 42: SI_MOE_D(42); break;
     case 8: SI_MOE_D(8); break;
     case 7: SI_MOE_D(7); break;
     case 0: SI_MOE_D(0); break;

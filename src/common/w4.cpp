@@ -413,6 +413,88 @@ bool k5_pack(uint32_t ggml_type, const void * src, int K, int N, k5t & out) {
     return pack_q5_K(src, K, N, out);
 }
 
+// Q3_K: unpack the same 16 six-bit scales the reference dequantizer reads (its
+// bit-twiddling over the 12-byte scales[]), into one signed byte per 32-group.
+static void q3_unpack_scales(const uint8_t * src, int8_t * out) {
+    const uint32_t kmask1 = 0x03030303u, kmask2 = 0x0f0f0f0fu;
+    uint32_t aux[4];
+    std::memcpy(aux, src, 12);
+    const uint32_t tmp = aux[2];
+    aux[2] = ((aux[0] >> 4) & kmask2) | (((tmp >> 4) & kmask1) << 4);
+    aux[3] = ((aux[1] >> 4) & kmask2) | (((tmp >> 6) & kmask1) << 4);
+    aux[0] = (aux[0] & kmask2) | (((tmp >> 0) & kmask1) << 4);
+    aux[1] = (aux[1] & kmask2) | (((tmp >> 2) & kmask1) << 4);
+    std::memcpy(out, aux, 16);
+}
+
+// Q3_K: 256-element super-block, 16 sub-blocks of 16 elements.  The reference
+// dequantizer reads two scales per 32-value pair (one for each 16-element half),
+// so the metadata planes are [K/16][N], not [K/32][N].  Per sub-block sg the
+// scale is dl = d*(s_sg - 32) and the element is q_u = q2 | (hmask_bit << 2)
+// with the value dl*(q_u-4).  qs holds the 2-bit fields of four 32-pairs per
+// byte at shifts 0/2/4/6, split into two halves of 16; hmask[e] holds bit sg/2
+// for element e of every sub-block (see dequantize_block_q3_K).  `vals` is
+// repacked to 4 consecutive elements per byte and `hi` takes k5t's even/odd
+// bit order, so the decode GEMV reads one 8-byte and one 4-byte word per 32 elems.
+static bool pack_q3_K(const void * src, int K, int N, q3t & out) {
+    if (K % QK_K != 0) {
+        return false;
+    }
+    const int ng = K / 16;
+    out.vals.assign((size_t)N * (K / 4), 0);
+    out.hi.assign((size_t)N * (K / 8), 0);
+    out.scale.assign((size_t)ng * N, 0);
+    out.off.assign((size_t)ng * N, 0);
+    const size_t row_bytes = quant_row_bytes(11, K);
+    for (int n = 0; n < N; n++) {
+        const uint8_t * row = (const uint8_t *)src + (size_t)n * row_bytes;
+        uint8_t * vrow = out.vals.data() + (size_t)n * (K / 4);
+        uint8_t * hrow = out.hi.data() + (size_t)n * (K / 8);
+        for (int b = 0; b < K / QK_K; b++) {
+            const block_q3_K * x = (const block_q3_K *)row + b;
+            const float d = ggml_half_to_float(x->d);
+            int8_t s[16];
+            q3_unpack_scales(x->scales, s);
+            for (int sg = 0; sg < QK_K / 16; sg++) {
+                const int gb = b * (QK_K / 16) + sg; // global 16-element scale group
+                const float dl = d * (float)(s[sg] - 32);
+                out.scale[(size_t)gb * N + n] = ggml_float_to_half(dl);
+                out.off[(size_t)gb * N + n] = (uint16_t)ggml_float_to_half(-4.f * dl);
+                const int chunk = sg / 8;             // 0/1: which 128-element half
+                const int j = (sg % 8) / 2;          // which 32-value pair
+                const int half = sg % 2;             // first/second 16 elements
+                const int qbase = chunk * 32 + half * 16;
+                const int shift = j * 2;
+                const int mbit = sg / 2;             // hmask bit for this pair
+                for (int e = 0; e < 16; e++) {
+                    const int q2 = (x->qs[qbase + e] >> shift) & 3;
+                    const int hi = (x->hmask[half * 16 + e] >> mbit) & 1; // set = positive half
+                    const size_t k = (size_t)gb * 16 + e;
+                    vrow[k >> 2] |= (uint8_t)(q2 << ((k & 3) * 2));
+                    const int p = (int)((k >> 1) & 15); // bit 0..15 of this 32-tile's half
+                    const size_t hb = (size_t)(k >> 5) * 4 + ((k & 1) ? 2 : 0) + (size_t)(p >> 3);
+                    hrow[hb] |= (uint8_t)(hi << (p & 7));
+                }
+            }
+        }
+    }
+    out.K = K;
+    out.N = N;
+    out.ng = ng;
+    return true;
+}
+
+bool q3_supported(uint32_t ggml_type) {
+    return ggml_type == 11; // Q3_K
+}
+
+bool q3_pack(uint32_t ggml_type, const void * src, int K, int N, q3t & out) {
+    if (!src || !q3_supported(ggml_type) || K <= 0 || N <= 0 || (K % QK_K) != 0) {
+        return false;
+    }
+    return pack_q3_K(src, K, N, out);
+}
+
 bool w4_pack(uint32_t ggml_type, const void * src, int K, int N, w4t & out) {
     if (!src || K <= 0 || N <= 0) {
         return false;
@@ -491,6 +573,110 @@ bool w2_pack_any(uint32_t ggml_type, const void * src, int K, int N, w2t & out) 
         }
     }
     out.rel_l2 = den > 0.0 ? std::sqrt(num / den) : 0.0;
+    out.K = K;
+    out.N = N;
+    return true;
+}
+
+bool q20_supported(uint32_t ggml_type) {
+    return ggml_type == 42; // Q2_0
+}
+
+bool q20_enabled() {
+    static const bool on = [] {
+        const char * e = si::env::str("PF_Q20_NATIVE");
+        return e && atoi(e) != 0;
+    }();
+    return on;
+}
+
+// Q2_0's qs[] byte order is exactly w2t's 2-bit plane order, so this is a copy
+// of the code bytes plus a duplication of each block's f16 d into the step and
+// offset planes of its two 32-value groups.  No min/max fit, no rounding: the
+// reconstructed step*code + off is bit-identical to dequantize_row(42, ...).
+bool q20_pack(const void * src, int K, int N, w2t & out) {
+    if (!src || K <= 0 || N <= 0 || (K % QK2_0) != 0) {
+        return false;
+    }
+    const size_t row_bytes = quant_row_bytes(42, K);
+    if (row_bytes == 0) {
+        return false;
+    }
+    out.vals.assign((size_t)N * (K / 4), 0);
+    out.scale.assign((size_t)(K / kW4Group) * N, 0);
+    out.off.assign((size_t)(K / kW4Group) * N, 0);
+    for (int n = 0; n < N; n++) {
+        const char * row = (const char *)src + (size_t)n * row_bytes;
+        for (int b = 0; b < K / QK2_0; b++) {
+            const block_q2_0 * blk = (const block_q2_0 *)(row + (size_t)b * sizeof(block_q2_0));
+            const uint16_t d = blk->d;
+            const int g0 = (b * QK2_0) / kW4Group;
+            const int g1 = g0 + 1;
+            // Negating an f16 is a sign-bit flip, so -d is exact.  Storing the
+            // raw bits avoids any float->half rounding on the offset plane.
+            out.scale[(size_t)g0 * N + n] = d;
+            out.off[(size_t)g0 * N + n] = (uint16_t)(d ^ 0x8000u);
+            out.scale[(size_t)g1 * N + n] = d;
+            out.off[(size_t)g1 * N + n] = (uint16_t)(d ^ 0x8000u);
+            std::memcpy(out.vals.data() + (size_t)n * (K / 4) + (size_t)b * (QK2_0 / 4), blk->qs, QK2_0 / 4);
+        }
+    }
+    out.rel_l2 = 0.0;
+    out.K = K;
+    out.N = N;
+    return true;
+}
+
+static uint64_t g_bf16_rejects = 0;
+
+uint64_t bf16_reject_count() {
+    return g_bf16_rejects;
+}
+
+bool bf16_supported(uint32_t ggml_type) {
+    return ggml_type == 30; // BF16
+}
+
+bool bf16_enabled() {
+    static const bool on = [] {
+        const char * e = si::env::str("PF_BF16_NATIVE");
+        return e && atoi(e) != 0;
+    }();
+    return on;
+}
+
+// bf16 has fewer significant mantissa bits than f16; the only way the f16
+// store can lose a value is an exponent outside f16's range (or a NaN/Inf
+// encoding whose bits do not survive the round-trip).  Check every value of
+// the tensor before committing to the store: one rejection keeps the whole
+// tensor on the int8 conversion path rather than silently degrading it.
+bool bf16_pack(const void * src, int K, int N, bf16t & out) {
+    if (!src || !bf16_supported(30) || K <= 0 || N <= 0) {
+        return false;
+    }
+    const size_t row_bytes = quant_row_bytes(30, K);
+    if (row_bytes == 0) {
+        return false;
+    }
+    std::vector<uint16_t> vals((size_t)N * K);
+    for (int n = 0; n < N; n++) {
+        const uint16_t * row = (const uint16_t *)((const char *)src + (size_t)n * row_bytes);
+        for (int k = 0; k < K; k++) {
+            const uint16_t v = row[k];
+            const float f = ggml_bf16_to_float(v);
+            const uint16_t h = ggml_float_to_half(f);
+            const float back = ggml_half_to_float(h);
+            uint32_t a = 0, b = 0;
+            std::memcpy(&a, &f, 4);
+            std::memcpy(&b, &back, 4);
+            if (a != b) {
+                ++g_bf16_rejects;
+                return false; // leave `out` untouched
+            }
+            vals[(size_t)n * K + k] = h;
+        }
+    }
+    out.vals = std::move(vals);
     out.K = K;
     out.N = N;
     return true;

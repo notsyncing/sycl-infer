@@ -234,6 +234,12 @@ inline float dequant_elem_iq(uint32_t type, const char * sb, int e) {
         const int nib = (lane < 16) ? (byte & 0xf) : (byte >> 4);
         return fast_h2f(x->d) * (float)(ls - 32) * (float)kvalues_iq4nl[nib];
     }
+    case 42: { // Q2_0: 64-value blocks, two per 64-lane half-superblock
+        const auto * blk = (const block_q2_0 *)(sb + (b >> 1) * (int)sizeof(block_q2_0));
+        const int p = ((b & 1) << 5) + lane;
+        const int q = (blk->qs[p >> 2] >> (2 * (p & 3))) & 3;
+        return fast_h2f(blk->d) * (float)(q - 1);
+    }
     default: return 0.f;
     }
 }
@@ -370,6 +376,15 @@ template <uint32_t TYPE> inline void dequant_sb_lane_impl(const char * sb, int l
             const uint8_t byte = x->qs[16 * b + (lane & 15)];
             const int nib = (lane < 16) ? (byte & 0xf) : (byte >> 4);
             w[b] = d * (float)(ls - 32) * (float)kvalues_iq4nl[nib];
+        }
+    } break;
+    case 42: { // Q2_0: 4 blocks of 64 values per 256-value superblock
+#pragma unroll
+        for (int b = 0; b < 8; b++) {
+            const auto * blk = (const block_q2_0 *)(sb + (b >> 1) * (int)sizeof(block_q2_0));
+            const int p = ((b & 1) << 5) + lane;
+            const int q = (blk->qs[p >> 2] >> (2 * (p & 3))) & 3;
+            w[b] = fast_h2f(blk->d) * (float)(q - 1);
         }
     } break;
     case 12: { // Q4_K
@@ -509,6 +524,7 @@ inline void dequant_sb_lane(uint32_t type, const char * sb, int lane, float w[8]
     case 20: dequant_sb_lane_typed<20>(sb, lane, w); break;
     case 21: dequant_sb_lane_typed<21>(sb, lane, w); break;
     case 23: dequant_sb_lane_typed<23>(sb, lane, w); break;
+    case 42: dequant_sb_lane_typed<42>(sb, lane, w); break;
     case 8: dequant_sb_lane_typed<8>(sb, lane, w); break;
     case 6: dequant_sb_lane_typed<6>(sb, lane, w); break;
     case 7: dequant_sb_lane_typed<7>(sb, lane, w); break;
@@ -524,7 +540,8 @@ inline float dequant_elem_sb(uint32_t type, const char * sb, int e) {
     case 11:
     case 20:
     case 21:
-    case 23: return dequant_elem_iq(type, sb, e);
+    case 23:
+    case 42: return dequant_elem_iq(type, sb, e);
     case 12: {
         auto * b = (const block_q4_K *)sb;
         const int chunk = e / 64, l = e % 64; // 4 chunks x 64 elems
@@ -603,7 +620,8 @@ inline float dequant_lane_w(uint32_t type, const char * sb, int b, int lane) {
     case 11:
     case 20:
     case 21:
-    case 23: return dequant_elem_iq(type, sb, 32 * b + lane);
+    case 23:
+    case 42: return dequant_elem_iq(type, sb, 32 * b + lane);
     case 12: {
         auto * blk = (const block_q4_K *)sb;
         const int chunk = b / 2, part = b % 2;
@@ -680,6 +698,7 @@ inline int superblock_bytes(uint32_t type) {
     case 21: return 110;
     case 18: return 98; // IQ3_XXS: f16 d + 96 code/sign/scale bytes
     case 23: return 136;
+    case 42: return 4 * 18; // four Q2_0 blocks per superblock
     case 8: return 8 * 34;
     case 6: return 8 * 22;
     case 7: return 8 * 24;
