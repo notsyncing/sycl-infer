@@ -629,9 +629,9 @@ token，慢 6 倍）。
 
 > **这些图只服务 `n_rows == 1`。** 批式 decode（`n_rows > 1`）走的是桶 plan 的**直放**，没有图：
 > oneDNN 的 `prim.execute` 不能被录进 SYCL command graph（`dnnl_capture_guard` 会在录制期间从每次
-> `prim.execute` 抛出来）。`nat_gemm_launch` 现在接受 M = 2..32（14/16/20/24/28/32 走
-> `nat_gemm_big`，只有 u4/int8 两种存储），所以批式 decode 的 u4/int8 段在 13 以上仍可走原生路径；
-> k5/cb4 没有 big 实例化，`nat_gemm_launch` 在 M > 13 对它们返回 false，调用方回落 oneDNN。
+> `prim.execute` 抛出来）。`nat_gemm_launch` 现在接受 M = 2..32（14/16/20/24/28/32 走 `nat_gemm_big`，默认 `PF_NAT_BIG_ALL=1` 时
+> u4/k5/cb4/int8 四种存储都实例化；`=0` 时仅 u4/int8，k5/cb4 在 M > 13 回落 oneDNN），所以批式 decode
+> 的所有存储段在 13 以上仍可走原生路径；
 > per-M 的原生率仍在 13 附近与 oneDNN 交叉（u4 91.8 GB/s @ M=7 → 36.0 @ M=16 → 7.0 @ M=32，
 > oneDNN int8 在 head 形状稳在 ~110 GB/s）；dense **prefill** 仍走 oneDNN，是因为模式 2 不产生
 > even/odd 拆分激活、`nat_gemm` 的入口不成立，而不是因为 M 本身。
@@ -1129,7 +1129,7 @@ bonus 行播种，`PF_MTP_CANDDBG=1` 打印逐步命中率，`PF_MTP_CANDV=1` �
 * **`d_segs_dec`**：曾分配 1024 个 segment 但没有任何读写点，已删除。
 * **MTP 的 `PF_MTP_ARGMAX_CPU`**：主机扫描曾是 verify 的 24%（33.7 ms/cycle），设备
   `mtp_argmax_launch` 取代它（1.2 ms/cycle）；该环境变量已不存在。
-* **`nat_gemm_launch` 的 M<=13**：现在 u4/int8 有 M=14..32 的 big 路径，k5/cb4 仍停在 13。
+* **`nat_gemm_launch` 的 M<=13**：默认 `PF_NAT_BIG_ALL=1` 时 u4/k5/cb4/int8 都有 M=14..32 的 big 路径（`=0` 恢复旧集合，k5/cb4 停在 13）。
 * **`PF_MTP_DEV` 的旧分配**：MTP 缓冲的 `[layer][slot]` stride 曾用 `kMaxB` 而不是
   `state_slots_`，在 ceiling 从 16 提到 32 后越界（USM copy 在 enqueue 处 SIGSEGV）；
   现在所有 stride 都用 `state_slots_`（§13 不变量）。

@@ -69,6 +69,7 @@ moe_i8_gemv_down_launch = tests/backend/gpu/kernels/test_kernel_units_moe2.cpp
 moe_reduce_csr_launch = tests/backend/gpu/kernels/test_kernel_units.cpp
 moe_reduce_launch = tests/backend/gpu/kernels/test_moe_kernels.cpp
 moe_router_launch = tests/backend/gpu/kernels/test_moe_kernels.cpp
+moe_router_softmax_topk_split_launch = tests/backend/gpu/kernels/test_moe_kernels.cpp
 moe_row_gemv_down_launch = tests/backend/gpu/kernels/test_kernel_units_moe2.cpp
 moe_row_gemv_gate_up_launch = tests/backend/gpu/kernels/test_kernel_units_moe2.cpp
 moe_scatter_launch = tests/backend/gpu/kernels/test_kernel_units.cpp

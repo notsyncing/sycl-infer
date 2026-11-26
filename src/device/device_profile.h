@@ -160,6 +160,15 @@ struct profile {
         // free parameter.  16 is the measured A770 value.
         int w4_rows_per_wg;
 
+        // Base activation stride (bytes) for nat_gemm's SLM tile: one 16-byte
+        // aligned slot per staged 32-byte activation group.  MEASURED 32 on the
+        // A770 (48 -> 32 made u4 M=8 0.360 -> 0.240 ms; 48 spills the larger
+        // accumulator set at M>=8).  The u4 M=12/13 override back to 48 is a
+        // shape rule and stays in the kernel.  SLM sizing is constexpr, so this
+        // must be a template parameter; the launcher selects the specialization
+        // from for_queue(q).shape.nat_gemm_apad.
+        int nat_gemm_apad;
+
         // Narrow-shape thresholds for the two K-split decode GEMVs.  Above
         // these output-row counts the generic (unsplit) kernel wins; below
         // them the split pays because the row count cannot fill the machine.

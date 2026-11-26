@@ -9,10 +9,14 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <string>
 #include <vector>
 
+#include "dnnl_gemm.h"
 #include "kernels.h"
 #include "quant.h"
 #include "w4.h"
@@ -440,15 +444,619 @@ static void test_i8grp(queue & q) {
     free(d_xq2, q); free(d_asa2, q); free(d_xs2, q); free(d_out2, q); free(d_xf, q);
 }
 
+// M=12 is the only shape where nat_gemm's u4 activation stride leaves the
+// profile base (48 instead of 32).  Pin it so the profile move cannot silently
+// change that specialization.
+static void test_nat_wide(queue & q) {
+    const int K = 512, N = 3, M = 12;
+    auto blocks = make_q4k(N, K);
+    w4t w;
+    if (!w4_pack(12, blocks.data(), K, N, w)) return fail("w4_pack(m12)", "false");
+    std::vector<act> a(M);
+    std::vector<int8_t> axe((size_t)M * (K / 2)), axo((size_t)M * (K / 2));
+    std::vector<uint16_t> asa;
+    std::vector<float> xs;
+    for (int m = 0; m < M; m++) {
+        std::vector<float> xr((size_t)K);
+        for (int k = 0; k < K; k++) xr[k] = rnd(m * K + k + 700);
+        a[m] = make_act(xr, K);
+        std::memcpy(axe.data() + (size_t)m * (K / 2), a[m].axe.data(), (size_t)K / 2);
+        std::memcpy(axo.data() + (size_t)m * (K / 2), a[m].axo.data(), (size_t)K / 2);
+        asa.insert(asa.end(), a[m].asa.begin(), a[m].asa.end());
+        xs.insert(xs.end(), a[m].xs.begin(), a[m].xs.end());
+    }
+    uint8_t * d_vals = dev<uint8_t>(q, w.vals.size());
+    uint16_t * d_scale = dev<uint16_t>(q, w.scale.size()), *d_off = dev<uint16_t>(q, w.off.size());
+    int8_t * d_axe = dev<int8_t>(q, axe.size()), *d_axo = dev<int8_t>(q, axo.size());
+    uint16_t * d_asa = dev<uint16_t>(q, asa.size());
+    float * d_xs = dev<float>(q, xs.size());
+    float * d_out = dev<float>(q, (size_t)M * N);
+    up(q, d_vals, w.vals); up(q, d_scale, w.scale); up(q, d_off, w.off);
+    up(q, d_axe, axe); up(q, d_axo, axo); up(q, d_asa, asa); up(q, d_xs, xs);
+    const bool ok = nat_gemm_launch(q, 0, d_vals, nullptr, nullptr, d_scale, d_off, nullptr, nullptr, d_axe, d_axo,
+                                    nullptr, d_asa, d_xs, d_out, N, nullptr, 1.f, M, K, N);
+    if (!ok) return fail("nat_gemm_launch fmt0 M=12", "declined");
+    std::vector<float> got((size_t)M * N), exp((size_t)M * N);
+    q.memcpy(got.data(), d_out, got.size() * 4).wait();
+    std::vector<float> wrow;
+    for (int m = 0; m < M; m++) {
+        for (int n = 0; n < N; n++) {
+            ref_row(blocks.data(), 12, K, n, wrow);
+            double s = 0;
+            for (int k = 0; k < K; k++) s += (double)wrow[k] * ggml_half_to_float(a[m].asa[k / 32]) * a[m].xq[k];
+            exp[(size_t)m * N + n] = (float)s;
+        }
+    }
+    check_f32("nat_gemm_launch fmt0 M=12", got, exp, 2e-3, 1e-3);
+    free(d_vals, q); free(d_scale, q); free(d_off, q); free(d_axe, q); free(d_axo, q);
+    free(d_asa, q); free(d_xs, q); free(d_out, q);
+}
+
+// FNV-1a over the float bits.  The two modes must produce byte-identical
+// output for FMT 0/3; the test binary is run twice (knob off/on) and these
+// hashes are compared across the runs.
+static uint64_t f32_hash(const std::vector<float> & v) {
+    uint64_t h = 1469598103934665603ull;
+    for (float f : v) {
+        uint32_t b;
+        std::memcpy(&b, &f, sizeof(b));
+        for (int i = 0; i < 4; i++) {
+            h ^= (uint32_t)((b >> (8 * i)) & 0xffu);
+            h *= 1099511628211ull;
+        }
+    }
+    return h;
+}
+
+static void test_nat_big_all(queue & q) {
+    // M=16 is the first shape that used to decline k5/cb4.  K=1280 gives 40
+    // groups (KT=32 -> an 8-group tail tile); N=20 is a partial RB tile for
+    // both SG=8 (RB=16) and SG=16 (RB=8).  N is kept even: the VECST=1 scale
+    // staging in nat_gemm_impl misreads odd N with more than one workgroup
+    // (pre-existing, reproduces on FMT 0/3 with the knob off too).  Row 7's
+    // activations are all zero (inactive row); the reference must be zero there.
+    const int M = 16, K = 1280, N = 20, ng = K / 32, inactive = 7;
+    // Mirror nat_gemm_launch: default-on, exact "1" enables, "0" opts out.
+    // The launcher caches the knob once per process, so the two runs of this
+    // binary (unset => big path, PF_NAT_BIG_ALL=0 => old path) cover both modes.
+    const char * ev = std::getenv("PF_NAT_BIG_ALL");
+    const bool big = !ev || std::atoi(ev) == 1;
+    std::printf("%-32s %s\n", "nat_big_all mode", big ? "default-on" : "PF_NAT_BIG_ALL=0");
+
+    std::vector<float> x((size_t)M * K);
+    std::vector<act> aa(M);
+    std::vector<int8_t> axe((size_t)M * (K / 2)), axo((size_t)M * (K / 2)), axg((size_t)M * K);
+    std::vector<uint16_t> asa;
+    std::vector<float> xs;
+    for (int m = 0; m < M; m++) {
+        std::vector<float> xr((size_t)K);
+        for (int k = 0; k < K; k++) {
+            xr[k] = (m == inactive) ? 0.f : rnd(m * K + k + 3000);
+        }
+        std::memcpy(x.data() + (size_t)m * K, xr.data(), (size_t)K * sizeof(float));
+        aa[m] = make_act(xr, K);
+        std::memcpy(axe.data() + (size_t)m * (K / 2), aa[m].axe.data(), (size_t)K / 2);
+        std::memcpy(axo.data() + (size_t)m * (K / 2), aa[m].axo.data(), (size_t)K / 2);
+        std::memcpy(axg.data() + (size_t)m * K, aa[m].xq.data(), (size_t)K);
+        asa.insert(asa.end(), aa[m].asa.begin(), aa[m].asa.end());
+        xs.insert(xs.end(), aa[m].xs.begin(), aa[m].xs.end());
+    }
+
+    int8_t * d_axe = dev<int8_t>(q, axe.size()), *d_axo = dev<int8_t>(q, axo.size()), *d_axg = dev<int8_t>(q, axg.size());
+    uint16_t * d_asa = dev<uint16_t>(q, asa.size());
+    float * d_xs = dev<float>(q, xs.size());
+    float * d_out = dev<float>(q, (size_t)M * N);
+    up(q, d_axe, axe); up(q, d_axo, axo); up(q, d_axg, axg); up(q, d_asa, asa); up(q, d_xs, xs);
+
+    auto reset_out = [&]() {
+        std::vector<float> sentinel((size_t)M * N, -777.f);
+        q.memcpy(d_out, sentinel.data(), sentinel.size() * sizeof(float)).wait();
+    };
+    auto unchanged = [&]() {
+        std::vector<float> got((size_t)M * N);
+        q.memcpy(got.data(), d_out, got.size() * sizeof(float)).wait();
+        for (float v : got) {
+            if (v != -777.f) return false;
+        }
+        return true;
+    };
+    auto dump = [&]() {
+        std::vector<float> got((size_t)M * N);
+        q.memcpy(got.data(), d_out, got.size() * sizeof(float)).wait();
+        return got;
+    };
+    auto ref_dot = [&](const std::vector<float> & wrow) {
+        std::vector<float> exp((size_t)M * N, 0.f);
+        for (int m = 0; m < M; m++) {
+            for (int n = 0; n < N; n++) {
+                double s = 0;
+                for (int k = 0; k < K; k++) {
+                    s += (double)wrow[(size_t)n * K + k] * ggml_half_to_float(asa[(size_t)m * ng + k / 32]) *
+                         aa[m].xq[k];
+                }
+                exp[(size_t)m * N + n] = (float)s;
+            }
+        }
+        return exp;
+    };
+
+    // ---- FMT 1: Q5_K, native 5-bit planes + identity high-bit LUT ----------
+    {
+        std::vector<block_q5_K> src((size_t)N * (K / QK_K));
+        for (size_t j = 0; j < src.size(); j++) {
+            src[j].d = ggml_float_to_half(0.003f * (float)((j % 5) + 1));
+            src[j].dmin = ggml_float_to_half(0.001f * (float)((j % 3) + 1));
+            for (int i = 0; i < K_SCALE_SIZE; i++) src[j].scales[i] = (uint8_t)(0x12 + 5 * i + j);
+            for (int i = 0; i < QK_K / 8; i++) src[j].qh[i] = (uint8_t)((j * 17 + i * 31) & 0xFF);
+            for (int i = 0; i < QK_K / 2; i++) src[j].qs[i] = (uint8_t)((j * 23 + i * 9) & 0xFF);
+        }
+        k5t w;
+        if (!k5_pack(13, src.data(), K, N, w)) fail("k5_pack(big)", "false");
+        std::vector<uint32_t> bit_lut(16);
+        for (int i = 0; i < 16; i++) {
+            bit_lut[i] = (uint32_t)(i & 1) | ((uint32_t)((i >> 1) & 1) << 8) | ((uint32_t)((i >> 2) & 1) << 16) |
+                         ((uint32_t)((i >> 3) & 1) << 24);
+        }
+        uint8_t * d_v = dev<uint8_t>(q, w.vals.size()), * d_h = dev<uint8_t>(q, w.hi.size());
+        uint16_t * d_sc = dev<uint16_t>(q, w.scale.size()), * d_of = dev<uint16_t>(q, w.off.size());
+        uint32_t * d_bl = dev<uint32_t>(q, bit_lut.size());
+        up(q, d_v, w.vals); up(q, d_h, w.hi); up(q, d_sc, w.scale); up(q, d_of, w.off); up(q, d_bl, bit_lut);
+        reset_out();
+        const bool ok = nat_gemm_launch(q, 1, d_v, d_h, nullptr, d_sc, d_of, nullptr, d_bl, d_axe, d_axo, d_axg, d_asa,
+                                        d_xs, d_out, N, nullptr, 1.f, M, K, N);
+        if (big) {
+            if (!ok) {
+                fail("nat_big fmt1 M=16", "declined");
+            } else {
+                std::vector<float> wrow((size_t)N * K), exp;
+                dequantize_row(13, src.data(), wrow.data(), K * N);
+                exp = ref_dot(wrow);
+                check_f32("nat_big fmt1 M=16", dump(), exp, 2e-3, 1e-3);
+            }
+        } else if (ok || !unchanged()) {
+            fail("nat_big fmt1 off", "must decline, output untouched");
+        } else {
+            std::printf("%-32s OK (declined, output untouched)\n", "nat_big fmt1 off");
+        }
+        free(d_v, q); free(d_h, q); free(d_sc, q); free(d_of, q); free(d_bl, q);
+    }
+
+    // ---- FMT 2: IQ4_NL codebook + 256-entry byte-pair LUT ------------------
+    {
+        std::vector<block_iq4_nl> src((size_t)N * ng);
+        for (size_t j = 0; j < src.size(); j++) {
+            src[j].d = ggml_float_to_half(0.003f * (float)((j % 5) + 1));
+            for (int i = 0; i < 16; i++) src[j].qs[i] = (uint8_t)((j * 29 + i * 7) & 0xFF);
+        }
+        cb4t w;
+        if (!cb4_pack(20, src.data(), K, N, w)) fail("cb4_pack(big)", "false");
+        std::vector<uint16_t> lut16(256);
+        for (int b = 0; b < 256; b++) {
+            lut16[b] = (uint16_t)((uint8_t)kvalues_iq4nl[b & 0xF] | ((uint16_t)(uint8_t)kvalues_iq4nl[b >> 4] << 8));
+        }
+        uint8_t * d_idx = dev<uint8_t>(q, w.idx.size());
+        uint16_t * d_sc = dev<uint16_t>(q, w.scale.size()), * d_lut = dev<uint16_t>(q, lut16.size());
+        up(q, d_idx, w.idx); up(q, d_sc, w.scale); up(q, d_lut, lut16);
+        reset_out();
+        const bool ok = nat_gemm_launch(q, 2, d_idx, nullptr, nullptr, d_sc, nullptr, d_lut, nullptr, d_axe, d_axo,
+                                        d_axg, d_asa, d_xs, d_out, N, nullptr, 1.f, M, K, N);
+        if (big) {
+            if (!ok) {
+                fail("nat_big fmt2 M=16", "declined");
+            } else {
+                std::vector<float> wrow((size_t)N * K), exp;
+                dequantize_row(20, src.data(), wrow.data(), K * N);
+                exp = ref_dot(wrow);
+                check_f32("nat_big fmt2 M=16", dump(), exp, 1e-4, 1e-3);
+            }
+        } else if (ok || !unchanged()) {
+            fail("nat_big fmt2 off", "must decline, output untouched");
+        } else {
+            std::printf("%-32s OK (declined, output untouched)\n", "nat_big fmt2 off");
+        }
+        free(d_idx, q); free(d_sc, q); free(d_lut, q);
+    }
+
+    // ---- FMT 0/3: the default big path, hashed in both modes ---------------
+    {
+        auto blocks = make_q4k(N, K);
+        w4t w;
+        if (!w4_pack(12, blocks.data(), K, N, w)) fail("w4_pack(big)", "false");
+        uint8_t * d_v = dev<uint8_t>(q, w.vals.size());
+        uint16_t * d_sc = dev<uint16_t>(q, w.scale.size()), * d_of = dev<uint16_t>(q, w.off.size());
+        up(q, d_v, w.vals); up(q, d_sc, w.scale); up(q, d_of, w.off);
+        reset_out();
+        const bool ok = nat_gemm_launch(q, 0, d_v, nullptr, nullptr, d_sc, d_of, nullptr, nullptr, d_axe, d_axo, nullptr,
+                                        d_asa, d_xs, d_out, N, nullptr, 1.f, M, K, N);
+        if (!ok) {
+            fail("nat_big fmt0 M=16", "declined");
+        } else {
+            {
+                std::vector<float> g0 = dump(), wrow((size_t)N * K), exp0;
+                dequantize_row(12, blocks.data(), wrow.data(), K * N);
+                exp0 = ref_dot(wrow);
+                check_f32("nat_big fmt0 ref M=16", g0, exp0, 2e-3, 1e-3);
+                std::printf("nat_big fmt0 M=16 hash=%016llx\n", (unsigned long long)f32_hash(g0));
+            }
+        }
+        free(d_v, q); free(d_sc, q); free(d_of, q);
+    }
+    {
+        std::vector<int8_t> wi((size_t)N * K);
+        std::vector<uint16_t> wsc((size_t)ng * N);
+        for (size_t i = 0; i < wi.size(); i++) wi[i] = (int8_t)((int)(i * 13) % 255 - 127);
+        for (int g = 0; g < ng; g++) {
+            for (int n = 0; n < N; n++) wsc[(size_t)g * N + n] = ggml_float_to_half(0.002f * (float)((g + n) % 5 + 1));
+        }
+        int8_t * d_w = dev<int8_t>(q, wi.size());
+        uint16_t * d_wsc = dev<uint16_t>(q, wsc.size());
+        up(q, d_w, wi); up(q, d_wsc, wsc);
+        reset_out();
+        const bool ok = nat_gemm_launch(q, 3, nullptr, nullptr, d_w, d_wsc, nullptr, nullptr, nullptr, nullptr, nullptr,
+                                        d_axg, d_asa, d_xs, d_out, N, nullptr, 1.f, M, K, N);
+        if (!ok) {
+            fail("nat_big fmt3 M=16", "declined");
+        } else {
+            std::printf("nat_big fmt3 M=16 hash=%016llx\n", (unsigned long long)f32_hash(dump()));
+        }
+        free(d_w, q); free(d_wsc, q);
+    }
+
+    free(d_axe, q); free(d_axo, q); free(d_axg, q); free(d_asa, q); free(d_xs, q); free(d_out, q);
+}
+
+// The VECST=1 scale staging in nat_gemm_impl used a 16-byte vector load as
+// soon as eight columns fit (n + 8 <= N), but &scale[s] is 16-byte aligned only
+// when s is even.  With odd N and more than one K-scale row, s = group*N+n can
+// be odd and the load read the wrong scales.  N=19 leaves a partial RB tile
+// (RB=16 on SG=16, 32 on SG=8) and row 5 is inactive (all-zero activations).
+static void test_nat_odd_n(queue & q) {
+    const int M = 8, K = 1280, ng = K / 32, inactive = 5;
+    // Filled from a pre-fix run; the even-N path is bit-identical across the
+    // guard change, so these hashes must stay exactly the same.
+    const uint64_t even_hash_fmt0 = 0x0440d1abc088cdf9ull;
+    const uint64_t even_hash_fmt3 = 0x4cfbf5748b308daaull;
+
+    std::vector<act> aa(M);
+    std::vector<int8_t> axe((size_t)M * (K / 2)), axo((size_t)M * (K / 2)), axg((size_t)M * K);
+    std::vector<uint16_t> asa;
+    std::vector<float> xs;
+    for (int m = 0; m < M; m++) {
+        std::vector<float> xr((size_t)K);
+        for (int k = 0; k < K; k++) xr[k] = (m == inactive) ? 0.f : rnd(m * K + k + 4100);
+        aa[m] = make_act(xr, K);
+        std::memcpy(axe.data() + (size_t)m * (K / 2), aa[m].axe.data(), (size_t)K / 2);
+        std::memcpy(axo.data() + (size_t)m * (K / 2), aa[m].axo.data(), (size_t)K / 2);
+        std::memcpy(axg.data() + (size_t)m * K, aa[m].xq.data(), (size_t)K);
+        asa.insert(asa.end(), aa[m].asa.begin(), aa[m].asa.end());
+        xs.insert(xs.end(), aa[m].xs.begin(), aa[m].xs.end());
+    }
+    int8_t * d_axe = dev<int8_t>(q, axe.size()), *d_axo = dev<int8_t>(q, axo.size()), *d_axg = dev<int8_t>(q, axg.size());
+    uint16_t * d_asa = dev<uint16_t>(q, asa.size());
+    float * d_xs = dev<float>(q, xs.size());
+    up(q, d_axe, axe); up(q, d_axo, axo); up(q, d_axg, axg); up(q, d_asa, asa); up(q, d_xs, xs);
+
+    auto ref_dot = [&](const std::vector<float> & wrow, int N) {
+        std::vector<float> exp((size_t)M * N, 0.f);
+        for (int m = 0; m < M; m++) {
+            for (int n = 0; n < N; n++) {
+                double s = 0;
+                for (int k = 0; k < K; k++) {
+                    s += (double)wrow[(size_t)n * K + k] * ggml_half_to_float(asa[(size_t)m * ng + k / 32]) *
+                         aa[m].xq[k];
+                }
+                exp[(size_t)m * N + n] = (float)s;
+            }
+        }
+        return exp;
+    };
+    auto ref_i8 = [&](const std::vector<int8_t> & w, const std::vector<uint16_t> & wsc, int N) {
+        std::vector<float> exp((size_t)M * N, 0.f);
+        for (int m = 0; m < M; m++) {
+            for (int n = 0; n < N; n++) {
+                double s = 0;
+                for (int gi = 0; gi < ng; gi++) {
+                    int32_t qd = 0;
+                    for (int i = 0; i < 32; i++) {
+                        qd += (int32_t)w[(size_t)n * K + (size_t)gi * 32 + i] * aa[m].xq[(size_t)gi * 32 + i];
+                    }
+                    s += (double)ggml_half_to_float(asa[(size_t)m * ng + gi]) *
+                         ggml_half_to_float(wsc[(size_t)gi * N + n]) * qd;
+                }
+                exp[(size_t)m * N + n] = (float)s;
+            }
+        }
+        return exp;
+    };
+
+    for (int ni = 0; ni < 2; ni++) {
+        const int N = (ni == 0) ? 19 : 20;
+        float * d_out = dev<float>(q, (size_t)M * N);
+
+        // FMT 0: Q4_K packed onto the native u4 grid.
+        {
+            auto blocks = make_q4k(N, K);
+            w4t w;
+            if (!w4_pack(12, blocks.data(), K, N, w)) fail("w4_pack(odd)", "false");
+            uint8_t * d_v = dev<uint8_t>(q, w.vals.size());
+            uint16_t * d_sc = dev<uint16_t>(q, w.scale.size()), * d_of = dev<uint16_t>(q, w.off.size());
+            up(q, d_v, w.vals); up(q, d_sc, w.scale); up(q, d_of, w.off);
+            const bool ok = nat_gemm_launch(q, 0, d_v, nullptr, nullptr, d_sc, d_of, nullptr, nullptr, d_axe, d_axo,
+                                            nullptr, d_asa, d_xs, d_out, N, nullptr, 1.f, M, K, N);
+            char name[40];
+            std::snprintf(name, sizeof(name), "nat_odd_n fmt0 N=%d", N);
+            if (!ok) {
+                fail(name, "declined");
+            } else {
+                std::vector<float> got((size_t)M * N);
+                q.memcpy(got.data(), d_out, got.size() * sizeof(float)).wait();
+                std::vector<float> wrow((size_t)N * K);
+                dequantize_row(12, blocks.data(), wrow.data(), K * N);
+                check_f32(name, got, ref_dot(wrow, N), 2e-3, 1e-3);
+                if (ni == 1) {
+                    const uint64_t h = f32_hash(got);
+                    std::printf("nat_odd_n fmt0 N=20 hash=%016llx (expect %016llx)\n", (unsigned long long)h,
+                                (unsigned long long)even_hash_fmt0);
+                    if (h != even_hash_fmt0) fail("nat_odd_n fmt0 N=20 hash", "changed");
+                }
+            }
+            free(d_v, q); free(d_sc, q); free(d_of, q);
+        }
+
+        // FMT 3: per-32 grouped int8 store.
+        {
+            std::vector<int8_t> wi((size_t)N * K);
+            std::vector<uint16_t> wsc((size_t)ng * N);
+            for (size_t i = 0; i < wi.size(); i++) wi[i] = (int8_t)((int)(i * 17) % 255 - 127);
+            for (int gi = 0; gi < ng; gi++) {
+                for (int n = 0; n < N; n++) wsc[(size_t)gi * N + n] = ggml_float_to_half(0.003f * (float)((gi + n) % 7 + 1));
+            }
+            int8_t * d_w = dev<int8_t>(q, wi.size());
+            uint16_t * d_wsc = dev<uint16_t>(q, wsc.size());
+            up(q, d_w, wi); up(q, d_wsc, wsc);
+            const bool ok = nat_gemm_launch(q, 3, nullptr, nullptr, d_w, d_wsc, nullptr, nullptr, nullptr, nullptr,
+                                            nullptr, d_axg, d_asa, d_xs, d_out, N, nullptr, 1.f, M, K, N);
+            char name[40];
+            std::snprintf(name, sizeof(name), "nat_odd_n fmt3 N=%d", N);
+            if (!ok) {
+                fail(name, "declined");
+            } else {
+                std::vector<float> got((size_t)M * N);
+                q.memcpy(got.data(), d_out, got.size() * sizeof(float)).wait();
+                check_f32(name, got, ref_i8(wi, wsc, N), 2e-3, 1e-3);
+                if (ni == 1) {
+                    const uint64_t h = f32_hash(got);
+                    std::printf("nat_odd_n fmt3 N=20 hash=%016llx (expect %016llx)\n", (unsigned long long)h,
+                                (unsigned long long)even_hash_fmt3);
+                    if (h != even_hash_fmt3) fail("nat_odd_n fmt3 N=20 hash", "changed");
+                }
+            }
+            free(d_w, q); free(d_wsc, q);
+        }
+        free(d_out, q);
+    }
+    free(d_axe, q); free(d_axo, q); free(d_axg, q); free(d_asa, q); free(d_xs, q);
+}
+
+// PF_DNNL_EXPAND_CACHE: build two dnnl_gemm instances over identical synthetic
+// k5/cb4 tensors - knob off (shared scratch, expansion on every call) and knob
+// on (one expansion per entry at load) - and require identical GEMM output and
+// a byte-identical expanded int8 plane.  K is a non-power-of-two group tail,
+// N a partial tile, and one activation row is all zero.
+static void test_expand_cache(queue & q) {
+    const int M = 16, inactive = 7;
+    struct env_restore {
+        const char * prev;
+        std::string saved;
+        env_restore() : prev(std::getenv("PF_DNNL_EXPAND_CACHE")), saved(prev ? prev : "") {}
+        ~env_restore() {
+            if (prev) {
+                setenv("PF_DNNL_EXPAND_CACHE", saved.c_str(), 1);
+            } else {
+                unsetenv("PF_DNNL_EXPAND_CACHE");
+            }
+        }
+    } guard;
+    auto make_x = [&](int K) {
+        std::vector<float> x((size_t)M * K);
+        for (int m = 0; m < M; m++) {
+            for (int k = 0; k < K; k++) {
+                x[(size_t)m * K + k] = (m == inactive) ? 0.f : rnd(m * K + k + 4242);
+            }
+        }
+        return x;
+    };
+    auto inactive_zero = [&](const std::vector<float> & out, int N) {
+        for (int n = 0; n < N; n++) {
+            if (out[(size_t)inactive * N + n] != 0.f) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    // ---- Q5_K (FMT 1): K = 5*256 is a tail tile, N = 5 a partial tile -------
+    {
+        const int K = 1280, N = 5;
+        std::vector<block_q5_K> src((size_t)N * (K / QK_K));
+        for (size_t j = 0; j < src.size(); j++) {
+            src[j].d = ggml_float_to_half(0.003f * (float)((j % 5) + 1));
+            src[j].dmin = ggml_float_to_half(0.001f * (float)((j % 3) + 1));
+            for (int i = 0; i < K_SCALE_SIZE; i++) src[j].scales[i] = (uint8_t)(0x12 + 5 * i + j);
+            for (int i = 0; i < QK_K / 8; i++) src[j].qh[i] = (uint8_t)((j * 17 + i * 31) & 0xFF);
+            for (int i = 0; i < QK_K / 2; i++) src[j].qs[i] = (uint8_t)((j * 23 + i * 9) & 0xFF);
+        }
+        k5t w;
+        if (!k5_pack(13, src.data(), K, N, w)) {
+            return fail("expand_cache k5", "k5_pack false");
+        }
+        const std::vector<float> x = make_x(K);
+        const void * key = src.data();
+        std::vector<float> out_off, out_on;
+        std::vector<int8_t> plane;
+        size_t bytes_off = 0, bytes_on = 0;
+        bool ok_off = false, ok_on = false, cached_off = true, cached_on = false;
+        setenv("PF_DNNL_EXPAND_CACHE", "0", 1);
+        {
+            dnnl_gemm G(q);
+            ok_off = G.add_weight_k5(key, src.data(), 13, K, N);
+            float * dx = dev<float>(q, x.size()), * dout = dev<float>(q, (size_t)M * N);
+            up(q, dx, x);
+            act_view av = G.quantize(dx, nullptr, K, 0, M, K, false);
+            if (ok_off && av.valid()) ok_off = G.gemm(av, key, nullptr, 1.f, M, K, dout, N);
+            out_off.resize((size_t)M * N);
+            q.memcpy(out_off.data(), dout, out_off.size() * sizeof(float)).wait();
+            bytes_off = G.weight_bytes();
+            cached_off = G.expand_data(key) != nullptr;
+            free(dx, q); free(dout, q);
+        }
+        setenv("PF_DNNL_EXPAND_CACHE", "1", 1);
+        {
+            dnnl_gemm G(q);
+            ok_on = G.add_weight_k5(key, src.data(), 13, K, N);
+            float * dx = dev<float>(q, x.size()), * dout = dev<float>(q, (size_t)M * N);
+            up(q, dx, x);
+            act_view av = G.quantize(dx, nullptr, K, 0, M, K, false);
+            if (ok_on && av.valid()) ok_on = G.gemm(av, key, nullptr, 1.f, M, K, dout, N);
+            out_on.resize((size_t)M * N);
+            q.memcpy(out_on.data(), dout, out_on.size() * sizeof(float)).wait();
+            bytes_on = G.weight_bytes();
+            const int8_t * dp = G.expand_data(key);
+            cached_on = dp != nullptr;
+            if (dp) {
+                plane.resize((size_t)N * K);
+                q.memcpy(plane.data(), dp, plane.size()).wait();
+            }
+            free(dx, q); free(dout, q);
+        }
+        if (!ok_off) fail("expand_cache k5 off", "gemm declined");
+        if (!ok_on) fail("expand_cache k5 on", "gemm declined");
+        if (cached_off || !cached_on) fail("expand_cache k5 knob", "wrong plane presence");
+        if (bytes_on != bytes_off + (size_t)K * N) {
+            fail("expand_cache k5 bytes", "VRAM accounting");
+            std::printf("  k5 bytes off=%zu on=%zu delta=%zu want=%zu\n", bytes_off, bytes_on, bytes_on - bytes_off,
+                        (size_t)K * N);
+        } else {
+            std::printf("%-32s OK (delta=%zu bytes)\n", "expand_cache k5 bytes", bytes_on - bytes_off);
+        }
+        check_f32("expand_cache k5 gemm", out_on, out_off, 1e-5, 1e-3);
+        if (!inactive_zero(out_off, N) || !inactive_zero(out_on, N)) {
+            fail("expand_cache k5 inactive row", "nonzero");
+        } else {
+            std::printf("%-32s OK\n", "expand_cache k5 inactive row");
+        }
+        std::vector<uint32_t> bl(16);
+        for (int i = 0; i < 16; i++) {
+            bl[i] = (uint32_t)(i & 1) | ((uint32_t)((i >> 1) & 1) << 8) | ((uint32_t)((i >> 2) & 1) << 16)
+                    | ((uint32_t)((i >> 3) & 1) << 24);
+        }
+        uint8_t * dv = dev<uint8_t>(q, w.vals.size()), * dh = dev<uint8_t>(q, w.hi.size());
+        uint32_t * dbl = dev<uint32_t>(q, bl.size());
+        int8_t * dexp = dev<int8_t>(q, (size_t)N * K);
+        up(q, dv, w.vals); up(q, dh, w.hi); up(q, dbl, bl);
+        k5_expand_launch(q, dv, dh, dbl, dexp, K, N);
+        std::vector<int8_t> expect((size_t)N * K);
+        q.memcpy(expect.data(), dexp, expect.size()).wait();
+        check_i8("expand_cache k5 plane", plane, expect);
+        free(dv, q); free(dh, q); free(dbl, q); free(dexp, q);
+    }
+
+    // ---- IQ4_NL (FMT 2): K = 9*32 is a short tail, N = 5 a partial tile -----
+    {
+        const int K = 288, N = 5, ng = K / 32;
+        std::vector<block_iq4_nl> src((size_t)N * ng);
+        for (size_t j = 0; j < src.size(); j++) {
+            src[j].d = ggml_float_to_half(0.003f * (float)((j % 5) + 1));
+            for (int i = 0; i < 16; i++) src[j].qs[i] = (uint8_t)((j * 29 + i * 7) & 0xFF);
+        }
+        cb4t w;
+        if (!cb4_pack(20, src.data(), K, N, w)) {
+            return fail("expand_cache cb4", "cb4_pack false");
+        }
+        const std::vector<float> x = make_x(K);
+        const void * key = src.data();
+        std::vector<float> out_off, out_on;
+        std::vector<int8_t> plane;
+        size_t bytes_off = 0, bytes_on = 0;
+        bool ok_off = false, ok_on = false, cached_off = true, cached_on = false;
+        setenv("PF_DNNL_EXPAND_CACHE", "0", 1);
+        {
+            dnnl_gemm G(q);
+            ok_off = G.add_weight_cb4(key, src.data(), 20, K, N);
+            float * dx = dev<float>(q, x.size()), * dout = dev<float>(q, (size_t)M * N);
+            up(q, dx, x);
+            act_view av = G.quantize(dx, nullptr, K, 0, M, K, false);
+            if (ok_off && av.valid()) ok_off = G.gemm(av, key, nullptr, 1.f, M, K, dout, N);
+            out_off.resize((size_t)M * N);
+            q.memcpy(out_off.data(), dout, out_off.size() * sizeof(float)).wait();
+            bytes_off = G.weight_bytes();
+            cached_off = G.expand_data(key) != nullptr;
+            free(dx, q); free(dout, q);
+        }
+        setenv("PF_DNNL_EXPAND_CACHE", "1", 1);
+        {
+            dnnl_gemm G(q);
+            ok_on = G.add_weight_cb4(key, src.data(), 20, K, N);
+            float * dx = dev<float>(q, x.size()), * dout = dev<float>(q, (size_t)M * N);
+            up(q, dx, x);
+            act_view av = G.quantize(dx, nullptr, K, 0, M, K, false);
+            if (ok_on && av.valid()) ok_on = G.gemm(av, key, nullptr, 1.f, M, K, dout, N);
+            out_on.resize((size_t)M * N);
+            q.memcpy(out_on.data(), dout, out_on.size() * sizeof(float)).wait();
+            bytes_on = G.weight_bytes();
+            const int8_t * dp = G.expand_data(key);
+            cached_on = dp != nullptr;
+            if (dp) {
+                plane.resize((size_t)N * K);
+                q.memcpy(plane.data(), dp, plane.size()).wait();
+            }
+            free(dx, q); free(dout, q);
+        }
+        if (!ok_off) fail("expand_cache cb4 off", "gemm declined");
+        if (!ok_on) fail("expand_cache cb4 on", "gemm declined");
+        if (cached_off || !cached_on) fail("expand_cache cb4 knob", "wrong plane presence");
+        if (bytes_on != bytes_off + (size_t)K * N) {
+            fail("expand_cache cb4 bytes", "VRAM accounting");
+            std::printf("  cb4 bytes off=%zu on=%zu delta=%zu want=%zu\n", bytes_off, bytes_on, bytes_on - bytes_off,
+                        (size_t)K * N);
+        } else {
+            std::printf("%-32s OK (delta=%zu bytes)\n", "expand_cache cb4 bytes", bytes_on - bytes_off);
+        }
+        check_f32("expand_cache cb4 gemm", out_on, out_off, 1e-5, 1e-3);
+        if (!inactive_zero(out_off, N) || !inactive_zero(out_on, N)) {
+            fail("expand_cache cb4 inactive row", "nonzero");
+        } else {
+            std::printf("%-32s OK\n", "expand_cache cb4 inactive row");
+        }
+        std::vector<uint16_t> lut16(256);
+        for (int b = 0; b < 256; b++) {
+            lut16[b] = (uint16_t)((uint8_t)kvalues_iq4nl[b & 0xF] | ((uint16_t)(uint8_t)kvalues_iq4nl[b >> 4] << 8));
+        }
+        uint8_t * didx = dev<uint8_t>(q, w.idx.size());
+        uint16_t * dlut = dev<uint16_t>(q, lut16.size());
+        int8_t * dexp = dev<int8_t>(q, (size_t)N * K);
+        up(q, didx, w.idx); up(q, dlut, lut16);
+        cb4_expand_launch(q, didx, dlut, dexp, K, N);
+        std::vector<int8_t> expect((size_t)N * K);
+        q.memcpy(expect.data(), dexp, expect.size()).wait();
+        check_i8("expand_cache cb4 plane", plane, expect);
+        free(didx, q); free(dlut, q); free(dexp, q);
+    }
+}
+
 int main() {
     try {
         queue q{sycl::gpu_selector_v, sycl::property::queue::in_order()};
         std::printf("device: %s\n", q.get_device().get_info<sycl::info::device::name>().c_str());
         test_w4(q);
+        test_nat_wide(q);
+        test_nat_big_all(q);
+        test_nat_odd_n(q);
         test_k5_expand(q);
         test_w2(q);
         test_cb4(q);
         test_i8grp(q);
+        test_expand_cache(q);
     } catch (const sycl::exception & e) {
         std::printf("SYCL exception: %s\n", e.what());
         return 1;

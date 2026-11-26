@@ -279,6 +279,11 @@ struct dnnl_gemm {
     // layout i8_grp_gemv_launch and the MTP candidate head read); null for the
     // u4/k5/cb4 entries, which carry their own scale planes.
     const uint16_t * weight_group_scales(const void * key) const;
+    // PF_DNNL_EXPAND_CACHE: the per-entry [N][K] int8 expansion (k5/cb4 only),
+    // null on the default path or for other store kinds.  Diagnostic only; the
+    // plane stays owned by this object.  Lets a model-free test check that the
+    // load-time expansion is bit-identical to the per-call one.
+    const int8_t * expand_data(const void * key) const;
     // One launch for a whole call group of *narrow* int8 (grouped-scale)
     // segments: they share the quantized activation and the K, and each of them
     // is small enough that a per-segment launch's latency dominates its 0.26 MB

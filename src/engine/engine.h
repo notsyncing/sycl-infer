@@ -796,6 +796,13 @@ struct engine {
     // waits for it.
     bool dec_argmax_dev_ = false;
     int32_t * d_dec_argmax_ = nullptr;
+    // Separate scratch for the server scheduler's device greedy readout
+    // (PF_GREEDY_DEV_ARGMAX).  NOT the drafters' verify_scratch (mtp.verify.d_argmax
+    // / d_argval, shared by MTP and DFlash2) and NOT d_dec_argmax_ (qwen4exp's
+    // generate_impl, enqueued inside its model-owned forward).  The scheduler
+    // owns this one and launches it after decode_batch has synced, so no
+    // forward or drafter can overwrite it between launch and readout.
+    int32_t * d_greedy_argmax_ = nullptr;
 
     std::unique_ptr<sx::command_graph<sx::graph_state::modifiable>> g_pf;
     // prefill graph using the SI8/DP4A int8 path
@@ -1023,6 +1030,15 @@ struct engine {
     // avoids the 993 KB D2H fetch and the host scan).  Same tie rule as the
     // host scan: the lowest token id wins.
     int fetch_argmax(int row);
+    // Default PF_GREEDY_DEV_ARGMAX path for the scheduler (opt out with =0): argmax logits row `row`
+    // on the device and return the token id, or -1 when the caller must take the
+    // host path (NaN at index 0, an invalid id, or no GPU on the primary device).
+    // Uses d_greedy_argmax_, not the forward's/drafters' argmax scratch.
+    int fetch_greedy_argmax(int row);
+    // True when d_logits is a device allocation on a GPU primary device.  A CPU
+    // partition's scratch is host USM, so a device kernel there would read the
+    // wrong address space.
+    bool can_greedy_dev_argmax() const;
     // LM head on the last prefill hidden (tests/diagnostics; generate_mtp uses
     // it for the prompt's first token after its multi-batch prefill).
     std::vector<float> run_head();

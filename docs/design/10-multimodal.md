@@ -235,7 +235,7 @@ primitive，页面里各 crop 的 patch 数都不同）注册每个线性层与 
 int8 路径在合成的 ds41 塔上既慢又超精度门限，不能作为 CPU 前向的替代）。校验：`qwen2vl`
 的页面输出 md5 不变、自检 cos 0.9991（host 参考与 fp32 device 路径本身是 0.9994），见
 `docs/PERFORMANCE.md` §7.4；`deepseek41v` 的 17.6 s -> ~1.7 s、cos 0.9996 是 **GPU 队列上的
-塔级测量**，见 `docs/PERFORMANCE.md` §5.5。CPU 文本 + CPU 塔的整页路径实测视觉 18.3 s、
+塔级测量**，见 `docs/PERFORMANCE.md` §5.4。CPU 文本 + CPU 塔的整页路径实测视觉 18.3 s、
 全页 728 s、输出仍是 `HELLO 123`（2026-11-15，640x320，`--device cpu --cpu-threads 28`）。
 
 **`qwen3vl` 仍是 opt-in，理由是测量而不是"未测"（2026-11-14，27B / 2x A770，Release JIT

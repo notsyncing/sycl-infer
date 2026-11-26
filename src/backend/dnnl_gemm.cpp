@@ -488,6 +488,17 @@ static bool dnnl_qwait_env() {
     return on;
 }
 
+// PF_DNNL_EXPAND_CACHE: 1 = materialize the k5/cb4 -> int8 expansion once at
+// add_weight time and reuse that per-entry plane in every prefill GEMM; 0 or
+// unset = today's per-call expansion into the shared cb4_scratch.  Raw read
+// with a -1 sentinel for "unset" so an explicit 0 is distinguishable (the unit
+// test toggles the knob between two instances in one process).  Read at
+// registration only: gemm() keys off the entry's plane, never off the env.
+static int expand_cache_env() {
+    const char * e = si::env::str("PF_DNNL_EXPAND_CACHE");
+    return e ? std::atoi(e) : -1;
+}
+
 // ---------------------------------------------------------------------------
 // PF_ATTN_STREAM=1 puts the attention matmuls back on the separate `st_a`, which
 // is the racy arrangement; it exists only to re-measure the race.  Unset/0 runs
@@ -761,6 +772,10 @@ struct dnnl_gemm::impl {
         uint8_t * hi = nullptr;      // [N][K/8] fifth bit, 4 bytes per 32-group
         uint16_t * scales = nullptr; // [ng][N] f16 step = d*sc
         uint16_t * off = nullptr;    // [ng][N] f16 additive constant = -dmin*m
+        // PF_DNNL_EXPAND_CACHE: this entry's own [N][K] int8 expansion, built
+        // once at registration.  Null on the default path, where gemm()
+        // expands into the shared scratch on every call.
+        int8_t * expand = nullptr;
         bool ok = false;
     };
     std::unordered_map<const void *, k5_entry> k5weights;
@@ -805,6 +820,9 @@ struct dnnl_gemm::impl {
         int K = 0, N = 0, ng = 0;
         uint8_t * idx = nullptr;     // [N][K/2] nibble indices, native order
         uint16_t * scales = nullptr; // [ng][N] f16, oneDNN grouped scale layout
+        // PF_DNNL_EXPAND_CACHE: this entry's own [N][K] int8 expansion, built
+        // once at registration (see k5_entry::expand).
+        int8_t * expand = nullptr;
         bool ok = false;
     };
     std::unordered_map<const void *, cb4_entry> cb4weights;
@@ -1491,10 +1509,18 @@ size_t dnnl_gemm::weight_bytes() const {
     }
     for (const auto & kv : p->cb4weights) {
         n += (size_t)kv.second.K * kv.second.N / 2 + (size_t)kv.second.ng * kv.second.N * 2;
+        // PF_DNNL_EXPAND_CACHE adds a live [N][K] int8 plane per entry, on top
+        // of the still-allocated shared scratch counted at the end.
+        if (kv.second.expand) {
+            n += (size_t)kv.second.K * kv.second.N;
+        }
     }
     for (const auto & kv : p->k5weights) {
         n += (size_t)kv.second.K * kv.second.N / 2 + (size_t)kv.second.K * kv.second.N / 8
              + (size_t)kv.second.ng * kv.second.N * 4;
+        if (kv.second.expand) {
+            n += (size_t)kv.second.K * kv.second.N;
+        }
     }
     for (const auto & kv : p->q3weights) {
         n += (size_t)kv.second.K * kv.second.N / 4 + (size_t)kv.second.K * kv.second.N / 8
@@ -1574,6 +1600,16 @@ bool dnnl_gemm::add_weight_k5(const void * key, const void * host_data, uint32_t
             }
             p->cb4_scratch_cap = need;
         }
+    }
+    if (expand_cache_env() == 1 && !p->decode_only) {
+        // One expansion per tensor, at load: gemm() may run under a SYCL graph
+        // capture, where a launch would be recorded (or rejected) per call.
+        e.expand = p->dev_alloc<int8_t>((size_t)K * (size_t)N);
+        if (!e.expand) {
+            return false;
+        }
+        k5_expand_launch(p->q, e.vals, e.hi, p->bit_lut, e.expand, K, N);
+        p->q.wait(); // the cached plane must be complete before any GEMM reads it
     }
     e.ok = true;
     auto ins = p->k5weights.emplace(key, std::move(e));
@@ -1686,6 +1722,16 @@ bool dnnl_gemm::add_weight_cb4(const void * key, const void * host_data, uint32_
             }
             p->cb4_scratch_cap = need;
         }
+    }
+    if (expand_cache_env() == 1 && !p->decode_only) {
+        // Same as k5: the LUT is already on the device and the shared scratch
+        // was grown above; neither is touched by gemm() once this plane exists.
+        e.expand = p->dev_alloc<int8_t>((size_t)K * (size_t)N);
+        if (!e.expand) {
+            return false;
+        }
+        cb4_expand_launch(p->q, e.idx, p->lut16, e.expand, K, N);
+        p->q.wait();
     }
     e.ok = true;
     auto ins = p->cb4weights.emplace(key, std::move(e));
@@ -2404,9 +2450,15 @@ bool dnnl_gemm::gemm(const act_view & v, const void * key, const float * residua
         // prefill: expand q5 to int8 into the shared scratch, then the ordinary
         // grouped-scale int8 primitive with the u4 offset-correction epilogue
         // (the step plane is already in the grouped [g][N] f16 layout oneDNN
-        // wants, so only the values need materializing).
-        if (!p->cb4_scratch || (size_t)K * (size_t)e.N > p->cb4_scratch_cap) {
-            return false;
+        // wants, so only the values need materializing).  PF_DNNL_EXPAND_CACHE
+        // already materialized them into e.expand at registration, so that case
+        // needs neither the scratch nor a per-call launch under a graph capture.
+        int8_t * wptr = e.expand;
+        if (!wptr) {
+            if (!p->cb4_scratch || (size_t)K * (size_t)e.N > p->cb4_scratch_cap) {
+                return false;
+            }
+            wptr = p->cb4_scratch;
         }
         impl::prim_entry * pe = nullptr;
         try {
@@ -2417,10 +2469,12 @@ bool dnnl_gemm::gemm(const act_view & v, const void * key, const float * residua
         if (!pe) {
             return false;
         }
-        k5_expand_launch(p->q, e.vals, e.hi, p->bit_lut, p->cb4_scratch, K, e.N);
+        if (!e.expand) {
+            k5_expand_launch(p->q, e.vals, e.hi, p->bit_lut, wptr, K, e.N);
+        }
         auto wmem = sycl_interop::make_memory(
             memory::desc({K, e.N}, memory::data_type::s8, memory::format_tag::ba), p->eng,
-            sycl_interop::memory_kind::usm, (void *)p->cb4_scratch);
+            sycl_interop::memory_kind::usm, (void *)wptr);
         auto scmem = sycl_interop::make_memory(
             memory::desc({1, e.ng * e.N}, memory::data_type::f16, memory::format_tag::ab), p->eng,
             sycl_interop::memory_kind::usm, (void *)e.scales);
@@ -2483,9 +2537,14 @@ bool dnnl_gemm::gemm(const act_view & v, const void * key, const float * residua
         // prefill: materialize this tensor's indices as int8 into the shared
         // scratch, then run the ordinary int8 primitive over it.  oneDNN reads
         // the weight memory at every execute (verified), so the scratch can be
-        // reused by every codebook tensor in turn.
-        if (!p->cb4_scratch || (size_t)K * (size_t)e.N > p->cb4_scratch_cap) {
-            return false;
+        // reused by every codebook tensor in turn.  PF_DNNL_EXPAND_CACHE keeps
+        // this tensor's own plane instead and removes the per-call expansion.
+        int8_t * wptr = e.expand;
+        if (!wptr) {
+            if (!p->cb4_scratch || (size_t)K * (size_t)e.N > p->cb4_scratch_cap) {
+                return false;
+            }
+            wptr = p->cb4_scratch;
         }
         impl::prim_entry * pe = nullptr;
         try {
@@ -2496,10 +2555,12 @@ bool dnnl_gemm::gemm(const act_view & v, const void * key, const float * residua
         if (!pe) {
             return false;
         }
-        cb4_expand_launch(p->q, e.idx, p->lut16, p->cb4_scratch, K, e.N);
+        if (!e.expand) {
+            cb4_expand_launch(p->q, e.idx, p->lut16, wptr, K, e.N);
+        }
         auto wmem = sycl_interop::make_memory(
             memory::desc({K, e.N}, memory::data_type::s8, memory::format_tag::ba), p->eng,
-            sycl_interop::memory_kind::usm, (void *)p->cb4_scratch);
+            sycl_interop::memory_kind::usm, (void *)wptr);
         auto scmem = sycl_interop::make_memory(
             memory::desc({1, e.ng * e.N}, memory::data_type::f16, memory::format_tag::ab), p->eng,
             sycl_interop::memory_kind::usm, (void *)e.scales);
@@ -3161,6 +3222,16 @@ bool dnnl_gemm::gemm_w4_quant_group(const float * x, const float * up, const voi
 const int8_t * dnnl_gemm::weight_data(const void * key) const {
     auto it = p->weights.find(key);
     return it == p->weights.end() ? nullptr : it->second.dev;
+}
+
+const int8_t * dnnl_gemm::expand_data(const void * key) const {
+    if (auto it = p->k5weights.find(key); it != p->k5weights.end()) {
+        return it->second.expand;
+    }
+    if (auto it = p->cb4weights.find(key); it != p->cb4weights.end()) {
+        return it->second.expand;
+    }
+    return nullptr;
 }
 
 // Narrow-int8 group fusion.  kNarrowRows is where the per-launch latency stops

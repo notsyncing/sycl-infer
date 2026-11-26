@@ -460,10 +460,8 @@ MTP 推测 verify 的形状是 `M = k+1` 行、`K`/`N` 与解码同阶。§5.4 �
 （激活流量 ~`N*K*M` 字节，是权重流的 `N/RB` 倍），所以按行展开的 `w4_gemm_batched` 以 `1/M` 衰减
 （M=5 时 43 GB/s）。`nat_gemm_launch` 保持同样的 `lane = 组 / 子组 = 输出列` 映射，但**把整个调用的
 K-tile 激活一次 stage 进 SLM**，于是权重流对全部 M 行只读一遍、激活重读留在 SLM 里；scale/offset/
-residual 的 epilogue 在同一个 kernel 内完成，`M <= 13` 时取代 `gemm_w4`/`gemm`；`M` 为 14/16/20/24/28/32 时另有一条 `nat_gemm_big`（只实例化 u4 与 grouped-int8 两种存储，C=1、APAD=32）。
-它返回 `false` 表示调用方要回落：`M < 2 || M > 32 || K % 32 != 0`，且 `M > 13` 只对 u4/int8 成立
-（`w4_gemv.cpp:2418-2426`）；k5/cb4 在 `M > 13` 返回 `false`，调用方回落 oneDNN 的 expand + int8
-primitive；`PF_NAT=0` 则整条路径关闭、回落 oneDNN 分组-scale matmul + epilogue。
+residual 的 epilogue 在同一个 kernel 内完成，`M <= 13` 时取代 `gemm_w4`/`gemm`；`M` 为 14/16/20/24/28/32 时走 `nat_gemm_big`（C=1、APAD=32）：默认 `PF_NAT_BIG_ALL=1` 时 u4、k5、codebook、grouped-int8 四种存储都实例化，`PF_NAT_BIG_ALL=0` 时只有 u4/int8（旧路径）。
+它返回 `false` 表示调用方要回落：`M < 2 || M > 32 || K % 32 != 0`；`=0` 时 `M > 13` 只对 u4/int8 成立，k5/cb4 回落 oneDNN 的 expand + int8 primitive（这正是 27B N=8→16 cliff 的根因，默认路径已消除）；`PF_NAT=0` 则整条路径关闭、回落 oneDNN 分组-scale matmul + epilogue。另一条正确性约束：dense `N` 为奇数且 `>= 9`、K-scale 多于一行时，`nat_gemm_impl` 在 `w4_gemv.cpp:2127` 的 16 字节向量加载会读错 scale；现在奇数 `s` 回落标量路径，偶数 `N` 的输出逐位不变。
 
 > **为什么通用边界是 13，而不是把每个格式都扩到 32。** `M` 是模板参数，所以每个行数都是一份独立的实例化，而
 > `nat_gemm_impl` 的累加器是 `acc[M*C]` 个寄存器、激活 tile 是 `M*KT*APAD` 字节的 SLM——**M 大了
@@ -483,11 +481,7 @@ primitive；`PF_NAT=0` 则整条路径关闭、回落 oneDNN 分组-scale matmul
 > 格式都扩到 32 被实现过、逐位精确（每个 M、每个格式都 `ok=1 maxdiff=0.0000`），但**每字节慢
 > 2-6 倍**，N=32 的 decode 步从 191.96 变成 210.34 ms/step，所以那个通用扩展被撤回。
 >
-> **现在的例外是窄的、有明确形状的**：`nat_gemm_big` 只实例化 u4 与 grouped int8，只覆盖
-> 14/16/20/24/28/32，用 `C=1`（32 个累加器）和 `APAD=32`，服务的是 **banked 路由专家的 32-row
-> prefill tile**（`graph.cpp:2874-2884` 的 `gemm_w4` M=32）。k5/cb4 没有 big 实例化，
-> `nat_gemm_launch` 在 `M > 13` 返回 `false`，调用方回落 oneDNN 的 expand + int8 primitive；
-> 它不是一个“所有格式都能扩到 32”的开关。**逐位精确但更慢的通用开关仍然是不该存在的开关。**
+> **现在的例外是窄的、有明确形状的**：`nat_gemm_big` 覆盖 14/16/20/24/28/32，`C=1`、`APAD=32`，默认（`PF_NAT_BIG_ALL=1`）u4/k5/cb4/grouped int8 四种存储都实例化；`=0` 时只有 u4/int8（旧路径），k5/cb4 在 `M>13` 回落 oneDNN 的 expand + int8 primitive。它服务 banked 路由专家的 32-row prefill tile（`graph.cpp:2874-2884` 的 `gemm_w4` M=32）与当前默认的密集 batched decode 大 M 段，不是“所有格式都能扩到 32”的通用开关。逐位精确但更慢的通用开关仍然是不该存在的开关。
 
 **SLM 预算与模板参数**（`nat_gemm_impl<FMT,M,C,KT,SG,ORDER,TX,OPQ,TREE,ABL,VECST,VECA,NOX,DIRECT>`，
 `w4_gemv.cpp:1840-2275`）：
@@ -520,10 +514,10 @@ primitive；`PF_NAT=0` 则整条路径关闭、回落 oneDNN 分组-scale matmul
 * **SIMD8 子组**（`SG=8`）。SIMD16/SIMD32 的一个 float 占 2/4 个 GRF，而 `M*C` 个累加器必须全部常驻；
   SIMD32 会把整套累加器溢出 18-23 KB/thread 到 scratch 并慢 4-5×（`w4_gemv.cpp:1799-1801`）。
 * **16 字节拷贝** stage 激活（`VECA`）与 scale/offset tile（`VECST`），不是逐字节循环。
-* **SLM 激活 stride `APAD`**：48 字节让 `M >= 8` 越过寄存器悬崖，因此取 **32**，只有 u4 在
-  `M >= 12` 时例外取 48（`w4_gemv.cpp:1856`）。实测（48 → 32）：M=8 u4 0.360 → 0.240、
+* **SLM 激活 stride `APAD`**：48 字节让 `M >= 8` 越过寄存器悬崖，基准值来自 device profile 的
+  `shape.nat_gemm_apad`（32），只有 u4 在 `M=12/13` 时例外取 48（`w4_gemv.cpp:2037`）。实测（48 → 32）：M=8 u4 0.360 → 0.240、
   M=12 k5 0.685 → 0.497、cb4 0.639 → 0.426、int8 0.583 → 0.398；M=7 上 32 赢 u4 ~1 %、
-  k5/cb4 ~4-7 %，而 u4 M=12 反向——那里 48 更好（0.572 → 0.549 ms），只有 u4 在 `M >= 12` 退化。
+   k5/cb4 ~4-7 %，而 u4 M=12/13 反向——那里 48 更好（0.572 → 0.549 ms），这就是唯一的例外。
 * 每格式的组循环展开不同（`w4_gemv.cpp:2137-2147`）：u4 用 `#pragma unroll 2` 让第二组的权重载入
   与第一组的 dp4a 链重叠（u4 的解码只有掩码，有富余寄存器）；k5/cb4/int8 保持 unroll 1，
   因为它们活着的解码字更多，展开反而更快（M=7：k5 0.248 → 0.237、cb4 0.276 → 0.259 ms）。
@@ -535,12 +529,11 @@ primitive；`PF_NAT=0` 则整条路径关闭、回落 oneDNN 分组-scale matmul
 `nat_gemm_impl` 把整个调用的 32 组激活 tile stage 进 SLM（`M*KT*APAD` 字节，`KT=32`，即
 `M × 1024` 字节），`APAD=32` 时约 `M <= 56`、`APAD=48` 时约 `M <= 37`，对照 DG2 每工作组 64 KB SLM
 （profile 预算 48 KB）。一个大 token batch 里每个专家平均只有约 25 个 `(token, expert)` pair，
-`M = 32` 正是要服务的形状，所以 `nat_gemm_big` 用 `C=1`（`P = 32` 个累加器）、`APAD=32`，只实例化
-**u4 与 grouped-int8** 两种存储（路由 bank 的 gate/up 与 down 就是这两种），行数只覆盖
-14/16/20/24/28/32。**dense prefill 仍不走它**：`record_forward` 的 prefill 是模式 2、`v.split == false`，
-nat 的入口都要求 even/odd 拆分；dense prefill 的大 M 需要的是被阻塞的大 M oneDNN GEMM。k5/cb4 没有
-`nat_gemm_big` 实例化，`nat_gemm_launch` 对它们在 `M > 13` 返回 `false`，调用方回落到 oneDNN 的
-expand + int8 路径。
+`M = 32` 正是要服务的形状，所以 `nat_gemm_big` 用 `C=1`（`P = 32` 个累加器）、`APAD=32`，行数只覆盖
+14/16/20/24/28/32；默认（`PF_NAT_BIG_ALL=1`）四种存储都实例化，`=0` 时只实例化 u4 与 grouped-int8
+（路由 bank 的 gate/up 与 down 就是这两种），k5/cb4 在 `M > 13` 回落 oneDNN 的 expand+int8 路径。
+**dense prefill 仍不走它**：`record_forward` 的 prefill 是模式 2、`v.split == false`，
+nat 的入口都要求 even/odd 拆分；dense prefill 的大 M 需要的是被阻塞的大 M oneDNN GEMM。
 
 **旧版 `w4_gemm_launch`**（`w4_gemv.cpp:1264-1774`，`dnnl_gemm.cpp:2518-2527` 门控）只服务 `2 <= M <= 8`
 的小批量，且默认**不启用**（`PF_W4_GEMM_MAXM` 默认 1，所以默认仍走 oneDNN matmul；把它设成 2..8 才会把
@@ -1155,7 +1148,7 @@ i4 读取细节：`i4_ld4` 用**一次对齐 16-bit 加载**取 4 个 nibble（`
 
 mmproj 的线性层在文件里是 BF16（type 30）或 F32（type 0）、行主序 `[N][K]`。`qwen2vl` 与
 `deepseek41v` 默认把它们注册到文本模型的 oneDNN int8 矩阵乘（`PF_VISION_DNNL`；`qwen3vl` 默认
-不注册、需 `=1`，原因见 `docs/PERFORMANCE.md` §5.5），只有 norms/biases、patch embedding 和未被接受的张量仍由
+不注册、需 `=1`，原因见 `docs/PERFORMANCE.md` §5.4），只有 norms/biases、patch embedding 和未被接受的张量仍由
 `vit_*` kernel 直接读；`vit_gemm` 仍是 host 参考与回退路径。
 
 | kernel | 说明 |
@@ -1341,7 +1334,7 @@ base 张量是 **channel 最内**（`(c,t) = c + width*t`），dynamic 张量是
   `conv_l2_launch` 是回退路径。
 * **`PF_GDN_PD` / `PF_ROW_PF`**：只剩注释、没有 `getenv`，已删除；`gdn_launch` 的分派只看
   `f4`、列数与每工作组 warp 数。
-* **`nat_gemm` 的 M <= 13**：见 §5.8，14..32 现在有 u4/int8 的 `nat_gemm_big`；k5/cb4 在
-  `M > 13` 明确返回 `false` 并回落 oneDNN。
+* **`nat_gemm` 的 M <= 13**：见 §5.8，14..32 的 `nat_gemm_big` 默认（`PF_NAT_BIG_ALL=1`）覆盖
+  u4/k5/cb4/int8；只有 `PF_NAT_BIG_ALL=0` 时 k5/cb4 在 `M > 13` 返回 `false` 并回落 oneDNN。
 * **DFlash2 top-k 的 6 个 work-group**：M=6 时一行一个 work-group 只有 6 个组，后来改为每行
   `S` 个 slice（默认 8）再合并；`PF_DFLASH_SLICES` 覆盖。

@@ -13,6 +13,7 @@
 // Usage: test_moe_kernels [n_expert] [top_k] [n_embd] [n_ff_exp] [n_tok]
 #include <sycl/sycl.hpp>
 
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -20,11 +21,268 @@
 #include <vector>
 
 #include "kernels.h"
+#include "env.h" // PF_MOE_TOPK_TIME
 #include "gguf.h" // GGML_TYPE_*
 #include "quant.h" // block formats + the host dequant reference
 
 using namespace si;
 using namespace sycl;
+
+// Model-free unit test for the opt-in multi-partial router softmax+top-k.
+// Fixed seed; a tail n_expert (not a multiple of 32 or of S); an "inactive"
+// tie row (token 2, all logits equal) that must not disturb the other rows; and
+// guard words after ids/wts to assert the write SIZE, not just the values.
+// S=1 is checked bit-for-bit against the unmodified default path (the knob is
+// off in moe_router_launch); S=2/4/8 are checked against a scalar host
+// reference: id/order equality on the non-tie rows and the kernel's weight
+// tolerance.  Exact-tie rows are skipped explicitly for S>1 (the rescaled
+// partial sums can break a tie differently - see the WHY comment in moe.cpp).
+static int test_router_topk_split(queue & q) {
+    unsetenv("PF_MOE_TOPK_SPLIT");
+    unsetenv("PF_MOE_RT_WG");
+    const int ne = 37, k = 5, nt = 4, emb = 256, tie = 2, guard = 8;
+    const size_t np = (size_t) nt * k;
+    const int32_t id_guard = -1234567;
+    const float wt_guard = -1e30f;
+    std::mt19937 rng(7654321);
+    std::uniform_real_distribution<float> uni(-3.f, 3.f);
+    std::vector<float> raw((size_t) nt * ne);
+    for (auto & v : raw) {
+        v = uni(rng);
+    }
+    for (int t = 0; t < nt; t++) {
+        if (t == tie) {
+            continue;
+        }
+        for (int e = 0; e < ne; e++) {
+            raw[(size_t) t * ne + e] += 0.25f * (float) e; // well separated: no accidental near-ties
+        }
+    }
+    for (int e = 0; e < ne; e++) {
+        raw[(size_t) tie * ne + e] = 1.f; // exact ties
+    }
+    auto ref = [&](const float * lr, int t, std::vector<int> & sel, std::vector<float> & w) {
+        const float * x = lr + (size_t) t * ne;
+        float mx = -3.402823466e38f;
+        for (int e = 0; e < ne; e++) {
+            mx = std::fmax(mx, x[e]);
+        }
+        std::vector<float> p(ne);
+        float sum = 0.f;
+        for (int e = 0; e < ne; e++) {
+            p[e] = std::exp(x[e] - mx);
+            sum += p[e];
+        }
+        const float inv = 1.f / sum;
+        for (int e = 0; e < ne; e++) {
+            p[e] *= inv;
+        }
+        for (int r = 0; r < k; r++) {
+            int best = -1;
+            float bv = -3.402823466e38f;
+            for (int e = 0; e < ne; e++) {
+                bool used = false;
+                for (int s : sel) {
+                    if (s == e) {
+                        used = true;
+                        break;
+                    }
+                }
+                if (used) {
+                    continue;
+                }
+                if (p[e] > bv || (p[e] == bv && (best < 0 || e < best))) {
+                    bv = p[e];
+                    best = e;
+                }
+            }
+            sel.push_back(best);
+            w.push_back(bv);
+        }
+        float s2 = 0.f;
+        for (float v : w) {
+            s2 += v;
+        }
+        const float den = std::fmax(s2, 6.103515625e-5f);
+        for (auto & v : w) {
+            v /= den;
+        }
+    };
+
+    // ---- S=1 bit-identical to the default moe_router_launch path ----
+    // gate_inp[e][0] = raw[e], x[t][0] = 1 => the router GEMV produces exactly
+    // raw[e] for every token (one nonzero term, all others 0 * 0).  Feed the
+    // same raw row to the split launcher and compare ids/wts/logits bitwise.
+    std::vector<float> gate((size_t) ne * emb, 0.f), xv((size_t) nt * emb, 0.f);
+    std::vector<float> same((size_t) nt * ne);
+    for (int e = 0; e < ne; e++) {
+        gate[(size_t) e * emb] = raw[e];
+    }
+    for (int t = 0; t < nt; t++) {
+        xv[(size_t) t * emb] = 1.f;
+        for (int e = 0; e < ne; e++) {
+            same[(size_t) t * ne + e] = raw[e];
+        }
+    }
+    auto devf = [&](size_t n) { return (float *) malloc_device(n * 4, q); };
+    auto devi = [&](size_t n) { return (int32_t *) malloc_device(n * 4, q); };
+    float * d_gate = devf(gate.size()), * d_xv = devf(xv.size());
+    float * d_ldef = devf((size_t) nt * ne), * d_ls1 = devf((size_t) nt * ne);
+    int32_t * d_idef = devi(np + guard), * d_is1 = devi(np + guard);
+    float * d_wdef = devf(np + guard), * d_ws1 = devf(np + guard);
+    q.memcpy(d_gate, gate.data(), gate.size() * 4).wait();
+    q.memcpy(d_xv, xv.data(), xv.size() * 4).wait();
+    q.memcpy(d_ls1, same.data(), same.size() * 4).wait();
+    std::vector<int32_t> idef(np + guard, id_guard), is1(np + guard, id_guard);
+    std::vector<float> wdef(np + guard, wt_guard), ws1(np + guard, wt_guard);
+    q.memcpy(d_idef, idef.data(), idef.size() * 4).wait();
+    q.memcpy(d_wdef, wdef.data(), wdef.size() * 4).wait();
+    q.memcpy(d_is1, is1.data(), is1.size() * 4).wait();
+    q.memcpy(d_ws1, ws1.data(), ws1.size() * 4).wait();
+    moe_router_launch(q, d_gate, GGML_TYPE_F32, d_xv, emb, nt, emb, ne, k, d_ldef, d_idef, d_wdef);
+    moe_router_softmax_topk_split_launch(q, d_ls1, nt, ne, k, d_is1, d_ws1, 1, 256);
+    std::vector<float> ldef((size_t) nt * ne), ls1((size_t) nt * ne);
+    q.memcpy(idef.data(), d_idef, idef.size() * 4).wait();
+    q.memcpy(wdef.data(), d_wdef, wdef.size() * 4).wait();
+    q.memcpy(is1.data(), d_is1, is1.size() * 4).wait();
+    q.memcpy(ws1.data(), d_ws1, ws1.size() * 4).wait();
+    q.memcpy(ldef.data(), d_ldef, ldef.size() * 4).wait();
+    q.memcpy(ls1.data(), d_ls1, ls1.size() * 4).wait();
+    int fails = 0;
+    bool bit = true;
+    for (size_t i = 0; i < np; i++) {
+        bit &= (idef[i] == is1[i]) && (wdef[i] == ws1[i]);
+    }
+    for (size_t i = 0; i < ldef.size(); i++) {
+        bit &= (ldef[i] == ls1[i]);
+    }
+    for (int i = 0; i < guard; i++) {
+        bit &= (idef[np + i] == id_guard) && (wdef[np + i] == wt_guard) && (is1[np + i] == id_guard) &&
+               (ws1[np + i] == wt_guard);
+    }
+    printf("router split  S=1 vs default: %s  bit-identical ids/wts/logits, %d guard words intact\n",
+           bit ? "OK  " : "FAIL", guard);
+    if (!bit) {
+        fails++;
+    }
+    // S=1 vs the scalar reference too (ids exact, weights 2e-5).
+    bool s1ref = true;
+    for (int t = 0; t < nt; t++) {
+        std::vector<int> sel;
+        std::vector<float> w;
+        ref(same.data(), t, sel, w);
+        for (int j = 0; j < k; j++) {
+            s1ref &= (is1[(size_t) t * k + j] == sel[j]) && (std::fabs(ws1[(size_t) t * k + j] - w[j]) <= 2e-5f);
+        }
+    }
+    printf("router split  S=1 vs scalar ref: %s\n", s1ref ? "OK  " : "FAIL");
+    if (!s1ref) {
+        fails++;
+    }
+
+    // ---- S=2/4/8: partial split vs the scalar reference ----
+    float * d_log = devf((size_t) nt * ne);
+    int32_t * d_ids = devi(np + guard);
+    float * d_wts = devf(np + guard);
+    for (int S : {2, 4, 8}) {
+        q.memcpy(d_log, raw.data(), raw.size() * 4).wait();
+        std::vector<int32_t> ids(np + guard, id_guard);
+        std::vector<float> wts(np + guard, wt_guard);
+        q.memcpy(d_ids, ids.data(), ids.size() * 4).wait();
+        q.memcpy(d_wts, wts.data(), wts.size() * 4).wait();
+        moe_router_softmax_topk_split_launch(q, d_log, nt, ne, k, d_ids, d_wts, S, 256);
+        q.memcpy(ids.data(), d_ids, ids.size() * 4).wait();
+        q.memcpy(wts.data(), d_wts, wts.size() * 4).wait();
+        bool ok = true;
+        int skipped = 0;
+        float maxd = 0.f, maxe = 0.f;
+        for (int t = 0; t < nt; t++) {
+            if (t == tie) {
+                skipped++; // exact ties: rescaled partial sums may break them differently
+                continue;
+            }
+            std::vector<int> sel;
+            std::vector<float> w;
+            ref(raw.data(), t, sel, w);
+            for (int j = 0; j < k; j++) {
+                ok &= (ids[(size_t) t * k + j] == sel[j]);
+                const float d = std::fabs(wts[(size_t) t * k + j] - w[j]);
+                maxd = std::fmax(maxd, d);
+                maxe = std::fmax(maxe, std::fabs(w[j]));
+                ok &= (d <= 2e-5f);
+            }
+        }
+        for (int i = 0; i < guard; i++) {
+            ok &= (ids[np + i] == id_guard) && (wts[np + i] == wt_guard);
+        }
+        printf("router split  S=%d: %s  ids+size, weights max|diff|=%.3g vs max|expected|=%.3g  tie rows skipped=%d\n",
+               S, ok ? "OK  " : "FAIL", (double) maxd, (double) maxe, skipped);
+        if (!ok) {
+            fails++;
+        }
+    }
+    // Optional device-time instrumentation for the two router top-k split
+    // shapes (the 37-expert shape above and qwen35moe's 256-expert/top-8),
+    // enabled only by PF_MOE_TOPK_TIME.  Nothing below runs when it is unset:
+    // the default output and every assertion above are untouched.  One queue
+    // and one copy of each shape's logits are shared across all four S values,
+    // so the only thing that changes between timings is the split count.  The
+    // reported number is host wall time through queue.wait(): launch overhead
+    // plus device time, not a pure device-side event delta.
+    if (si::env::flag("PF_MOE_TOPK_TIME")) {
+        const int n_warm = 8, n_iter = 64;
+        printf("[moe-topk-time] warmup=%d iterations=%d wg=256 device=%s\n", n_warm, n_iter,
+               q.get_device().get_info<info::device::name>().c_str());
+        auto time_shape = [&](int ne, int kk) {
+            const int ntm = 4;
+            const size_t nlog = (size_t) ntm * ne;
+            const size_t nio = (size_t) ntm * kk;
+            std::mt19937 trng(20261125);
+            std::uniform_real_distribution<float> tu(-3.f, 3.f);
+            std::vector<float> hlog(nlog);
+            for (auto & v : hlog) {
+                v = tu(trng);
+            }
+            float * d_log = devf(nlog);
+            int32_t * d_ids = devi(nio);
+            float * d_wts = devf(nio);
+            q.memcpy(d_log, hlog.data(), nlog * 4).wait();
+            for (int S : {1, 2, 4, 8}) {
+                for (int i = 0; i < n_warm; i++) {
+                    moe_router_softmax_topk_split_launch(q, d_log, ntm, ne, kk, d_ids, d_wts, S, 256);
+                    q.wait();
+                }
+                double us = 0;
+                for (int i = 0; i < n_iter; i++) {
+                    const auto t0 = std::chrono::steady_clock::now();
+                    moe_router_softmax_topk_split_launch(q, d_log, ntm, ne, kk, d_ids, d_wts, S, 256);
+                    q.wait();
+                    const auto t1 = std::chrono::steady_clock::now();
+                    us += std::chrono::duration<double, std::micro>(t1 - t0).count();
+                }
+                printf("[moe-topk-time] ne=%d k=%d n_tok=%d S=%d: mean %.2f us/launch (%d timed)\n", ne, kk, ntm,
+                       S, us / n_iter, n_iter);
+            }
+            sycl::free(d_log, q);
+            sycl::free(d_ids, q);
+            sycl::free(d_wts, q);
+        };
+        time_shape(37, 5);
+        time_shape(256, 8);
+    }
+    sycl::free(d_gate, q);
+    sycl::free(d_xv, q);
+    sycl::free(d_ldef, q);
+    sycl::free(d_ls1, q);
+    sycl::free(d_idef, q);
+    sycl::free(d_is1, q);
+    sycl::free(d_wdef, q);
+    sycl::free(d_ws1, q);
+    sycl::free(d_log, q);
+    sycl::free(d_ids, q);
+    sycl::free(d_wts, q);
+    return fails;
+}
 
 int main(int argc, char ** argv) {
     // n_expert is deliberately not a multiple of 32 or a power of two, so the
@@ -105,7 +363,7 @@ int main(int argc, char ** argv) {
         q.memcpy(d_slot, id.data(), n_expert * sizeof(int32_t)).wait();
     }
 
-    int fails = 0;
+    int fails = test_router_topk_split(q);
     // Relative to the tensor's own scale: the kernels accumulate a 256-term dot
     // in a different order from the scalar reference, so the criterion has to be
     // the output's magnitude, not an absolute epsilon (AGENTS.md's per-element

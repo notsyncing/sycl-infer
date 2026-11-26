@@ -820,6 +820,293 @@ static sycl::event moe_router_softmax_topk(queue & q, float * logits, int n_tok,
     });
 }
 
+// ---------------------------------------------------------------------------
+// Opt-in multi-partial router softmax + top-k (PF_MOE_TOPK_SPLIT, DEFAULT OFF).
+//
+// WHY this exists: the fused kernel above launches ONE work-group per token, so
+// a single-token decode uses one of 32 Xe-cores (~39 us/layer) no matter how its
+// 256 threads are arranged (32/128/256/512 all measure the same).  Splitting the
+// per-token expert reduction into S work-groups, modelled on DFlash's S=8 top-k
+// split (2.06 -> 1.39 ms), is the only way to put more than one group on the
+// device for that shape.
+//
+// WHY THE SUMMATION ORDER CHANGES - AND WHY THIS IS AN A/B KNOB, NOT A DEFAULT:
+// the fused kernel's exact max/exp/sequential-sum/rank chain is a contract.  A
+// one-ulp move in a near-tie has already been shown to flip the MoE's discrete
+// expert choice (and MTP k>=2 is sensitive to a k-parallel reduction).  Here
+// each partial work-group computes a max/exp/sum/top-k over its OWN contiguous
+// slice, and stage 2 rescales each slice by exp(local_max - global_max) before
+// adding the S partial sums in slice order.  Mathematically identical, but a
+// DIFFERENT floating-point summation order: it can move a near-tie.  Hence S=1
+// is NOT this path - it calls the fused kernel unchanged, so the default (knob
+// unset/0/1) is bit-identical.  Treat any A/B with this knob as a stream
+// comparison (test_q4_verify / test_spec), never a tok/s-only win.
+//
+// Stage 1 (n_tok*S work-groups): slice max, exp with the slice max, a sequential
+// ascending-index slice sum, and the slice's top_k candidates by (value, lower
+// index).  Stage 2 (n_tok work-groups): fmax the slice maxima, rescale, sum the
+// S partials in slice order to get 1/sum, merge the S*top_k candidates with the
+// same rank rule, and write ids/wts/normalized logits through the caller's
+// pointers (same contract as the fused kernel, including graph-capture safety).
+struct moe_topk_split_scratch {
+    size_t cap_p = 0, cap_c = 0;
+    float * pmax = nullptr;  // [n_tok * S]
+    float * psum = nullptr;  // [n_tok * S]
+    float * cval = nullptr;  // [n_tok * S * top_k]
+    int32_t * cid = nullptr; // [n_tok * S * top_k]
+};
+// Per-queue, keyed on the queue address exactly like moe_persist_get: a shared
+// static would be a cross-device bug under --layer-map.  Allocated on first
+// use; the knob is off by default so a default run never touches this.
+static moe_topk_split_scratch & moe_topk_split_get(queue & q, size_t need_p, size_t need_c) {
+    static std::mutex mtx;
+    std::lock_guard<std::mutex> lk(mtx);
+    static std::vector<std::pair<queue *, moe_topk_split_scratch>> reg;
+    for (auto & e : reg) {
+        if (e.first == &q) {
+            moe_topk_split_scratch & s = e.second;
+            if (s.cap_p < need_p) {
+                if (s.pmax) sycl::free(s.pmax, q);
+                if (s.psum) sycl::free(s.psum, q);
+                s.pmax = (float *) malloc_device(need_p * sizeof(float), q);
+                s.psum = (float *) malloc_device(need_p * sizeof(float), q);
+                s.cap_p = need_p;
+            }
+            if (s.cap_c < need_c) {
+                if (s.cval) sycl::free(s.cval, q);
+                if (s.cid) sycl::free(s.cid, q);
+                s.cval = (float *) malloc_device(need_c * sizeof(float), q);
+                s.cid = (int32_t *) malloc_device(need_c * sizeof(int32_t), q);
+                s.cap_c = need_c;
+            }
+            return s;
+        }
+    }
+    reg.emplace_back(&q, moe_topk_split_scratch{});
+    moe_topk_split_scratch & s = reg.back().second;
+    s.pmax = (float *) malloc_device(need_p * sizeof(float), q);
+    s.psum = (float *) malloc_device(need_p * sizeof(float), q);
+    s.cval = (float *) malloc_device(need_c * sizeof(float), q);
+    s.cid = (int32_t *) malloc_device(need_c * sizeof(int32_t), q);
+    s.cap_p = need_p;
+    s.cap_c = need_c;
+    return s;
+}
+
+template <int WG, int S>
+static sycl::event moe_router_topk_partial(queue & q, float * logits, int n_tok, int n_expert, int top_k, float * pmax,
+                                           float * psum, float * cval, int32_t * cid) {
+    constexpr int NSG = WG / 32;
+    return q.submit([&](handler & h) {
+        local_accessor<float, 1> pl((size_t) n_expert, h);
+        local_accessor<float, 1> red((size_t) NSG + 1, h);
+        local_accessor<float, 1> cv((size_t) top_k, h);
+        local_accessor<int32_t, 1> ci((size_t) top_k, h);
+        h.parallel_for(nd_range<1>((size_t) n_tok * S * WG, WG), [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+            const int g = (int) it.get_group(0);
+            const int t = g / S, s = g % S;
+            const int tid = (int) it.get_local_id(0);
+            const int lane = tid & 31, sg = tid >> 5;
+            const sub_group sgg = it.get_sub_group();
+            const float * __restrict__ p = logits + (size_t) t * n_expert;
+            // Contiguous slice; integer division handles a tail n_expert that
+            // is not a multiple of S (stage 2 skips empty slices' candidates).
+            const int beg = (int) (((int64_t) n_expert * s) / S);
+            const int end = (int) (((int64_t) n_expert * (s + 1)) / S);
+            float mx = -3.402823466e38f;
+            for (int e = beg + tid; e < end; e += WG) {
+                mx = sycl::fmax(mx, p[e]);
+            }
+            mx = sg_max(mx, sgg);
+            if (lane == 0) {
+                red[sg] = mx;
+            }
+            sycl::group_barrier(it.get_group());
+            mx = red[0];
+            for (int i = 1; i < NSG; i++) {
+                mx = sycl::fmax(mx, red[i]);
+            }
+            for (int e = beg + tid; e < end; e += WG) {
+                pl[e] = sycl::exp(p[e] - mx);
+            }
+            sycl::group_barrier(it.get_group());
+            if (tid == 0) {
+                float sum = 0.f;
+                for (int e = beg; e < end; e++) {
+                    sum += pl[e];
+                }
+                red[NSG] = sum;
+                pmax[(size_t) t * S + s] = mx;
+                psum[(size_t) t * S + s] = sum;
+            }
+            sycl::group_barrier(it.get_group());
+            // Partial top-k: same (value, lower-index) rule and retire with
+            // -FLT_MAX as the fused kernel's warp loop.
+            if (tid < 32) {
+                for (int r = 0; r < top_k; r++) {
+                    float best = -3.402823466e38f;
+                    int bi = n_expert;
+                    for (int e = beg + lane; e < end; e += 32) {
+                        const float v = pl[e];
+                        if (v > best || (v == best && e < bi)) {
+                            best = v;
+                            bi = e;
+                        }
+                    }
+                    for (int mask = 16; mask > 0; mask >>= 1) {
+                        const float ov = sycl::permute_group_by_xor(sgg, best, mask);
+                        const int oi = sycl::permute_group_by_xor(sgg, bi, mask);
+                        if (ov > best || (ov == best && oi < bi)) {
+                            best = ov;
+                            bi = oi;
+                        }
+                    }
+                    if (lane == 0) {
+                        cv[r] = best;
+                        ci[r] = bi;
+                        if (bi < n_expert) {
+                            pl[bi] = -3.402823466e38f;
+                        }
+                    }
+                    sycl::group_barrier(sgg);
+                }
+            }
+            sycl::group_barrier(it.get_group());
+            if (tid < top_k) {
+                cval[((size_t) t * S + s) * top_k + tid] = cv[tid];
+                cid[((size_t) t * S + s) * top_k + tid] = ci[tid];
+            }
+        });
+    });
+}
+
+template <int WG, int S>
+static sycl::event moe_router_topk_combine(queue & q, float * logits, int n_tok, int n_expert, int top_k,
+                                           const float * pmax, const float * psum, const float * cval,
+                                           const int32_t * cid, int32_t * ids, float * wts) {
+    constexpr int NSG = WG / 32;
+    return q.submit([&](handler & h) {
+        local_accessor<float, 1> sc((size_t) S, h);
+        local_accessor<float, 1> cv((size_t) S * top_k, h);
+        local_accessor<int32_t, 1> ci((size_t) S * top_k, h);
+        local_accessor<float, 1> wl((size_t) top_k, h);
+        local_accessor<float, 1> red((size_t) NSG + 1, h);
+        h.parallel_for(nd_range<1>((size_t) n_tok * WG, WG), [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+            const int t = (int) it.get_group(0);
+            const int tid = (int) it.get_local_id(0);
+            const int lane = tid & 31;
+            const sub_group sgg = it.get_sub_group();
+            float * __restrict__ p = logits + (size_t) t * n_expert;
+            float mg = -3.402823466e38f; // fmax is exact in any order
+            for (int s = 0; s < S; s++) {
+                mg = sycl::fmax(mg, pmax[(size_t) t * S + s]);
+            }
+            if (tid == 0) {
+                float sum = 0.f;
+                for (int s = 0; s < S; s++) {
+                    sc[s] = sycl::exp(pmax[(size_t) t * S + s] - mg);
+                    sum += psum[(size_t) t * S + s] * sc[s]; // slice-order sum: the documented near-tie change
+                }
+                red[NSG] = sum;
+            }
+            sycl::group_barrier(it.get_group());
+            const int nc = S * top_k;
+            for (int c = tid; c < nc; c += WG) {
+                const size_t qi = ((size_t) t * S + c / top_k) * top_k + c % top_k;
+                const int e = cid[qi];
+                cv[c] = (e < n_expert) ? cval[qi] * sc[c / top_k] : -3.402823466e38f;
+                ci[c] = e;
+            }
+            sycl::group_barrier(it.get_group());
+            const float inv = 1.f / red[NSG];
+            if (tid < 32) {
+                for (int r = 0; r < top_k; r++) {
+                    float best = -3.402823466e38f;
+                    int bi = n_expert;
+                    for (int c = lane; c < nc; c += 32) {
+                        const float v = cv[c] * inv;
+                        const int e = ci[c];
+                        if (e < n_expert && (v > best || (v == best && e < bi))) {
+                            best = v;
+                            bi = e;
+                        }
+                    }
+                    for (int mask = 16; mask > 0; mask >>= 1) {
+                        const float ov = sycl::permute_group_by_xor(sgg, best, mask);
+                        const int oi = sycl::permute_group_by_xor(sgg, bi, mask);
+                        if (ov > best || (ov == best && oi < bi)) {
+                            best = ov;
+                            bi = oi;
+                        }
+                    }
+                    if (lane == 0) {
+                        ids[(size_t) t * top_k + r] = bi;
+                        wl[r] = best;
+                        for (int c = 0; c < nc; c++) {
+                            if (ci[c] == bi) {
+                                cv[c] = -3.402823466e38f;
+                            }
+                        }
+                    }
+                    sycl::group_barrier(sgg);
+                }
+            }
+            sycl::group_barrier(it.get_group());
+            if (tid == 0) {
+                float sum = 0.f;
+                for (int j = 0; j < top_k; j++) {
+                    sum += wl[j];
+                }
+                red[NSG] = sycl::fmax(sum, 6.103515625e-5f);
+            }
+            sycl::group_barrier(it.get_group());
+            if (tid < top_k) {
+                wts[(size_t) t * top_k + tid] = wl[tid] / red[NSG];
+            }
+            // Same writeback contract as the fused kernel: normalized p[e].
+            for (int e = tid; e < n_expert; e += WG) {
+                p[e] = sycl::exp(p[e] - mg) * inv;
+            }
+        });
+    });
+}
+
+sycl::event moe_router_softmax_topk_split_launch(queue & q, float * logits, int n_tok, int n_expert, int top_k,
+                                                 int32_t * ids, float * wts, int split, int wg) {
+    // S=1 is the existing single-work-group path, verbatim: no new scratch, no
+    // new summation order.  This is what makes the default bit-identical.
+    if (split <= 1) {
+        if (wg == 32) {
+            return moe_router_softmax_topk<32>(q, logits, n_tok, n_expert, top_k, ids, wts);
+        }
+        if (wg == 128) {
+            return moe_router_softmax_topk<128>(q, logits, n_tok, n_expert, top_k, ids, wts);
+        }
+        if (wg == 512) {
+            return moe_router_softmax_topk<512>(q, logits, n_tok, n_expert, top_k, ids, wts);
+        }
+        return moe_router_softmax_topk<256>(q, logits, n_tok, n_expert, top_k, ids, wts);
+    }
+    const int s = (split == 2) ? 2 : (split == 4) ? 4 : 8;
+    // Split kernels use a fixed 256-thread group: the fused kernel measured the
+    // same at 32/128/256/512, and the split's cost is the cross-group reduction,
+    // not the group's internal width.  Keeping WG fixed bounds instantiations.
+    moe_topk_split_scratch & sc = moe_topk_split_get(q, (size_t) n_tok * s, (size_t) n_tok * s * top_k);
+    if (s == 2) {
+        moe_router_topk_partial<256, 2>(q, logits, n_tok, n_expert, top_k, sc.pmax, sc.psum, sc.cval, sc.cid);
+        return moe_router_topk_combine<256, 2>(q, logits, n_tok, n_expert, top_k, sc.pmax, sc.psum, sc.cval, sc.cid,
+                                               ids, wts);
+    }
+    if (s == 4) {
+        moe_router_topk_partial<256, 4>(q, logits, n_tok, n_expert, top_k, sc.pmax, sc.psum, sc.cval, sc.cid);
+        return moe_router_topk_combine<256, 4>(q, logits, n_tok, n_expert, top_k, sc.pmax, sc.psum, sc.cval, sc.cid,
+                                               ids, wts);
+    }
+    moe_router_topk_partial<256, 8>(q, logits, n_tok, n_expert, top_k, sc.pmax, sc.psum, sc.cval, sc.cid);
+    return moe_router_topk_combine<256, 8>(q, logits, n_tok, n_expert, top_k, sc.pmax, sc.psum, sc.cval, sc.cid, ids,
+                                           wts);
+}
+
 void moe_router_launch(queue & q, const void * gate_inp, uint32_t gp_type, const float * x, int x_stride, int n_tok,
                        int n_embd, int n_expert, int top_k, float * logits, int32_t * ids, float * wts) {
     // PF_MOE_RT_TIME: the kernels' own device time from event profiling.
@@ -879,6 +1166,21 @@ void moe_router_launch(queue & q, const void * gate_inp, uint32_t gp_type, const
     static const bool chk_dec = si::env::flag("PF_MOE_RT_CHK_DEC");
     static int chk_last_n = -1;
     const bool do_chk = rt_chk && chk_last_n != n_tok && (n_tok > 1 || chk_dec);
+    // PF_MOE_TOPK_SPLIT: opt-in, DEFAULT OFF.  Raw env + -1 sentinel, NOT
+    // profile_int(): here 0 is meaningful ("off") and profile_int folds an env
+    // 0 into "unset".  1 is the current single-work-group path (bit-identical),
+    // 2/4/8 select the multi-partial A/B path.  Anything else prints once and
+    // falls back to off.
+    static const int rt_split = [] {
+        const int v = si::env::i32("PF_MOE_TOPK_SPLIT", -1);
+        if (v == 1 || v == 2 || v == 4 || v == 8) {
+            return v;
+        }
+        if (v > 0) {
+            si::logf("[moe] PF_MOE_TOPK_SPLIT=%d unsupported (use 1/2/4/8); off\n", v);
+        }
+        return 0;
+    }();
     // PF_MOE_RT_WG forces the fused kernel's work-group width (A/B knob; the
     // default splits the row into at most 512 lanes).
     static const int rt_wg = si::env::i32("PF_MOE_RT_WG", 0);
@@ -902,7 +1204,11 @@ void moe_router_launch(queue & q, const void * gate_inp, uint32_t gp_type, const
     };
     sycl::event e1, e2, e3, ef;
     if (!rt_old && !do_chk) {
-        ef = fused();
+        // rt_split <= 1 (unset, 0, 1) keeps the fused path byte-for-byte; only
+        // an explicit 2/4/8 takes the documented multi-partial A/B path.
+        ef = rt_split > 1 ? moe_router_softmax_topk_split_launch(q, logits, n_tok, n_expert, top_k, ids, wts,
+                                                                 rt_split, fwg)
+                          : fused();
     } else if (rt_old) {
         e1 = moe_router_softmax(q, logits, n_tok, n_expert);
         e2 = moe_router_topk<true>(q, logits, n_tok, n_expert, top_k, ids, nullptr);

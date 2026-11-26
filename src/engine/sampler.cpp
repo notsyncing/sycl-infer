@@ -219,4 +219,11 @@ int sample_token(const float * logits, int n_vocab, const gen_params & gp, const
     return finish(chosen);
 }
 
+int accept_device_greedy(int dev_id, int n_vocab, float first_logit) {
+    if (dev_id < 0 || dev_id >= n_vocab || std::isnan(first_logit)) {
+        return -1;
+    }
+    return dev_id;
+}
+
 } // namespace si

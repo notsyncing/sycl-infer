@@ -2016,7 +2016,7 @@ static inline void u4_split(uint32_t v, uint32_t & lo, uint32_t & hi) {
 }
 
 template <int FMT, int M, int C, int KT, int SG, int ORDER, int TX, int OPQ = 0, int TREE = 0, int ABL = 0,
-          int VECST = 0, int VECA = 0, int NOX = 0, int DIRECT = 0>
+          int VECST = 0, int VECA = 0, int NOX = 0, int DIRECT = 0, int APAD_BASE = 32>
 static void nat_gemm_impl(queue & q, const uint8_t * w0, const uint8_t * w1, const int8_t * w8,
                           const uint16_t * scale, const uint16_t * off, const uint16_t * lut16,
                           const uint32_t * bit_lut, const int8_t * axe, const int8_t * axo, const int8_t * axg,
@@ -2025,13 +2025,16 @@ static void nat_gemm_impl(queue & q, const uint8_t * w0, const uint8_t * w1, con
     constexpr int NSG = TX / SG;
     constexpr int RB = NSG * C;
     // APAD: 16-byte-aligned slot per staged activation group, so a group's 32
-    // bytes read back as two uint4.  32 (not 48) is the better trade here: it
-    // shrinks act_s (the largest SLM array), and measured at M=7 on the A770
-    // that wins ~1% for u4 and ~4-7% for k5/cb4 (occupancy, not fewer bank
-    // conflicts).  Exception: at M>=12 the u4 kernel's larger accumulator set
-    // wants the 48-byte stride back (u4 M=12: 0.572 -> 0.549 ms); u4 is the
-    // only format that regresses there.
-    constexpr int APAD = (FMT == 0 && M >= 12 && M <= 13) ? 48 : 32;
+    // bytes read back as two uint4.  The base stride is a card measurement
+    // (shape.nat_gemm_apad), read through for_queue(q) and passed in by the
+    // launcher as a compile-time argument: SLM sizing is constexpr and must not
+    // become a runtime variable.  MEASURED 32 on the A770 (48 -> 32: u4 M=8
+    // 0.360 -> 0.240 ms, docs/design/03-kernels.md; 48 makes M>=8 spill).
+    // Exception: at M>=12 the u4 kernel's larger accumulator set wants the
+    // 48-byte stride back (u4 M=12: 0.572 -> 0.549 ms); u4 is the only format
+    // that regresses there.  That is a shape rule, not a card default, so it
+    // stays here while the base comes from the profile.
+    constexpr int APAD = (FMT == 0 && M >= 12 && M <= 13) ? 48 : APAD_BASE;
     const int ng = K / 32;
     // PF_W4_GROUP: only the u4 (FMT 0) store has a widened scale group; k5,
     // cb4 and the int8-grouped store keep the per-32 planes.
@@ -2121,7 +2124,7 @@ static void nat_gemm_impl(queue & q, const uint8_t * w0, const uint8_t * w1, con
                         const int r = i - gt * RB;
                         const int n = n0 + r;
                         const size_t s = (size_t)((g0 + gt) >> gs) * N + n;
-                        if (n + 8 <= N) {
+                        if (((s & 1) == 0) && n + 8 <= N) {
                             *reinterpret_cast<uint4 *>(&sc_p[i]) =
                                 *reinterpret_cast<const uint4 *>(&scale[s]);
                             if constexpr (FMT <= 1) {
@@ -2463,21 +2466,25 @@ static void nat_gemm_impl(queue & q, const uint8_t * w0, const uint8_t * w1, con
 // The prefill's routed tiles are wider than the verify's: a 32-token batch has
 // ~25 (token, expert) pairs per expert, so M = 32 is the shape that matters.
 // Same kernel, C=1 (P = M * C = 32 accumulators, the register budget that
-// measured best) and APAD = 32 so act_s stays at 32 KB.  Only the u4 and
-// grouped-int8 stores are instantiated: those are the routed gate/up and down
-// banks; k5/cb4 never reach this width.
+// measured best) and APAD from the card profile.  u4 and grouped int8 are the
+// routed gate/up and down banks; k5/cb4 are enabled at this width by default
+// after the 27B N=16 A/B (434.88 -> 333.23 ms/step).  PF_NAT_BIG_ALL=0 restores
+// the old path (FMT 0/3 only with null LUT planes, FMT 1/2 declined) for A/B.
+// An earlier *generic* M=32 extension measured 2-6x slower and stays reverted.
 #ifndef NAT_TX
 #define NAT_TX 128
 #endif
-template <int FMT, int SG>
-static void nat_gemm_big(queue & q, const uint8_t * w0, const int8_t * w8, const uint16_t * scale,
-                         const uint16_t * off, const int8_t * axe, const int8_t * axo, const int8_t * axg,
+template <int FMT, int SG, int APAD_BASE>
+static void nat_gemm_big(queue & q, const uint8_t * w0, const uint8_t * w1, const int8_t * w8,
+                         const uint16_t * scale, const uint16_t * off, const uint16_t * lut16,
+                         const uint32_t * bit_lut, const int8_t * axe, const int8_t * axo, const int8_t * axg,
                          const uint16_t * asa, const float * xs, float * out, int out_stride, const float * residual,
                          float alpha, int M, int K, int N) {
-#define NAT_MBIG(mm)                                                                                       \
-    nat_gemm_impl<FMT, mm, 1, 32, SG, 1, NAT_TX, 0, 1, 0, 1, 1, 0>(q, w0, nullptr, w8, scale, off, nullptr, \
-                                                                     nullptr, axe, axo, axg, asa, xs, out,    \
-                                                                     out_stride, residual, alpha, K, N)
+#define NAT_MBIG(mm)                                                                                             \
+    nat_gemm_impl<FMT, mm, 1, 32, SG, 1, NAT_TX, 0, 1, 0, 1, 1, 0, 0, APAD_BASE>(q, w0, w1, w8, scale, off, lut16, \
+                                                                                     bit_lut, axe, axo, axg, asa, xs, \
+                                                                                     out, out_stride, residual,        \
+                                                                                     alpha, K, N)
     switch (M) {
     case 14: NAT_MBIG(14); return;
     case 16: NAT_MBIG(16); return;
@@ -2490,7 +2497,7 @@ static void nat_gemm_big(queue & q, const uint8_t * w0, const int8_t * w8, const
 #undef NAT_MBIG
 }
 
-template <int FMT, int SG>
+template <int FMT, int SG, int APAD_BASE>
 static void nat_gemm_pick(queue & q, const uint8_t * w0, const uint8_t * w1, const int8_t * w8,
                           const uint16_t * scale, const uint16_t * off, const uint16_t * lut16,
                           const uint32_t * bit_lut, const int8_t * axe, const int8_t * axo, const int8_t * axg,
@@ -2525,11 +2532,12 @@ static void nat_gemm_pick(queue & q, const uint8_t * w0, const uint8_t * w1, con
     // here and the smaller work-group is kept.  TX does not change the
     // per-column arithmetic (one sub-group owns a column; the group loop and
     // the lane reduction are unchanged), so the two are numerically identical.
-#define NAT_M(mm)                                                                                          \
-    nat_gemm_impl<FMT, mm, NAT_C, 32, SG, 1, NAT_TX, 0, 1, 0, 1, 1, 0>(q, w0, w1, w8, scale, off,        \
-                                                                    lut16, bit_lut, axe, axo, axg,        \
-                                                                    asa, xs, out, out_stride,             \
-                                                                    residual, alpha, K, N)
+#define NAT_M(mm)                                                                                            \
+    nat_gemm_impl<FMT, mm, NAT_C, 32, SG, 1, NAT_TX, 0, 1, 0, 1, 1, 0, 0, APAD_BASE>(q, w0, w1, w8, scale, off, \
+                                                                                         lut16, bit_lut, axe, axo, \
+                                                                                         axg, asa, xs, out,         \
+                                                                                         out_stride, residual,      \
+                                                                                         alpha, K, N)
     switch (M) {
     case 2: NAT_M(2); return;
     case 3: NAT_M(3); return;
@@ -2550,38 +2558,62 @@ static void nat_gemm_pick(queue & q, const uint8_t * w0, const uint8_t * w1, con
 
 // One format dispatch per sub-group width, so nat_gemm_launch has exactly one
 // call site per SG and the two instantiations cannot drift apart.
-template <int SG>
-static void nat_gemm_fmt(queue & q, int fmt, const uint8_t * b0, const uint8_t * b1, const int8_t * w8,
+template <int SG, int APAD_BASE>
+static void nat_gemm_fmt(queue & q, int fmt, bool big_all, const uint8_t * b0, const uint8_t * b1, const int8_t * w8,
                          const uint16_t * scale, const uint16_t * off, const uint16_t * lut16,
                          const uint32_t * bit_lut, const int8_t * axe, const int8_t * axo, const int8_t * axg,
                          const uint16_t * asa, const float * xs, float * out, int out_stride, const float * residual,
                          float alpha, int M, int K, int N) {
     if (M > 13) {
+        if (big_all) {
+            switch (fmt) {
+            case 0:
+                nat_gemm_big<0, SG, APAD_BASE>(q, b0, b1, w8, scale, off, lut16, bit_lut, axe, axo, axg, asa, xs,
+                                               out, out_stride, residual, alpha, M, K, N);
+                return;
+            case 1:
+                nat_gemm_big<1, SG, APAD_BASE>(q, b0, b1, w8, scale, off, lut16, bit_lut, axe, axo, axg, asa, xs,
+                                               out, out_stride, residual, alpha, M, K, N);
+                return;
+            case 2:
+                nat_gemm_big<2, SG, APAD_BASE>(q, b0, b1, w8, scale, off, lut16, bit_lut, axe, axo, axg, asa, xs,
+                                               out, out_stride, residual, alpha, M, K, N);
+                return;
+            case 3:
+                nat_gemm_big<3, SG, APAD_BASE>(q, b0, b1, w8, scale, off, lut16, bit_lut, axe, axo, axg, asa, xs,
+                                               out, out_stride, residual, alpha, M, K, N);
+                return;
+            default:
+                return;
+            }
+        }
+        // Default: u4 and grouped int8 only, with null LUT planes exactly as
+        // before - FMT 0/3 never read w1/lut16/bit_lut in nat_gemm_impl.
         if (fmt == 0) {
-            nat_gemm_big<0, SG>(q, b0, w8, scale, off, axe, axo, axg, asa, xs, out, out_stride, residual, alpha, M,
-                                K, N);
+            nat_gemm_big<0, SG, APAD_BASE>(q, b0, nullptr, w8, scale, off, nullptr, nullptr, axe, axo, axg, asa, xs,
+                                           out, out_stride, residual, alpha, M, K, N);
         } else if (fmt == 3) {
-            nat_gemm_big<3, SG>(q, b0, w8, scale, off, axe, axo, axg, asa, xs, out, out_stride, residual, alpha, M,
-                                K, N);
+            nat_gemm_big<3, SG, APAD_BASE>(q, b0, nullptr, w8, scale, off, nullptr, nullptr, axe, axo, axg, asa, xs,
+                                           out, out_stride, residual, alpha, M, K, N);
         }
         return;
     }
     switch (fmt) {
     case 0:
-        nat_gemm_pick<0, SG>(q, b0, b1, w8, scale, off, lut16, bit_lut, axe, axo, axg, asa, xs, out,
-                             out_stride, residual, alpha, M, K, N);
+        nat_gemm_pick<0, SG, APAD_BASE>(q, b0, b1, w8, scale, off, lut16, bit_lut, axe, axo, axg, asa, xs, out,
+                                        out_stride, residual, alpha, M, K, N);
         return;
     case 1:
-        nat_gemm_pick<1, SG>(q, b0, b1, w8, scale, off, lut16, bit_lut, axe, axo, axg, asa, xs, out,
-                             out_stride, residual, alpha, M, K, N);
+        nat_gemm_pick<1, SG, APAD_BASE>(q, b0, b1, w8, scale, off, lut16, bit_lut, axe, axo, axg, asa, xs, out,
+                                        out_stride, residual, alpha, M, K, N);
         return;
     case 2:
-        nat_gemm_pick<2, SG>(q, b0, b1, w8, scale, off, lut16, bit_lut, axe, axo, axg, asa, xs, out,
-                             out_stride, residual, alpha, M, K, N);
+        nat_gemm_pick<2, SG, APAD_BASE>(q, b0, b1, w8, scale, off, lut16, bit_lut, axe, axo, axg, asa, xs, out,
+                                        out_stride, residual, alpha, M, K, N);
         return;
     case 3:
-        nat_gemm_pick<3, SG>(q, b0, b1, w8, scale, off, lut16, bit_lut, axe, axo, axg, asa, xs, out,
-                             out_stride, residual, alpha, M, K, N);
+        nat_gemm_pick<3, SG, APAD_BASE>(q, b0, b1, w8, scale, off, lut16, bit_lut, axe, axo, axg, asa, xs, out,
+                                        out_stride, residual, alpha, M, K, N);
         return;
     default:
         return;
@@ -2596,11 +2628,26 @@ bool nat_gemm_launch(queue & q, int fmt, const void * w0, const void * w1, const
     if (M < 2 || M > 32 || (K % 32) != 0) {
         return false;
     }
-    // M > 13 has an instantiation only for u4 (fmt 0) and grouped int8 (fmt 3):
-    // `nat_gemm_fmt`'s big branch is a no-op for k5/cb4, so reporting success
-    // here would skip the caller's oneDNN fallback and leave the output
+    // PF_NAT_BIG_ALL: k5/cb4 at M>13, on by default after the 27B N=16 A/B
+    // (434.88 -> 333.23 ms/step, +30.5%).  Raw env with a 1 sentinel: unset
+    // enables, "0" disables, and anything else (invalid/negative/other values)
+    // disables too - only the exact value 1 turns it on.  env::flag cannot
+    // express the "0 is a real value" rule.
+    static const int big_all_env = [] {
+        const char * e = si::env::str("PF_NAT_BIG_ALL");
+        return e ? atoi(e) : 1;
+    }();
+    const bool big_all = big_all_env == 1;
+    // Without the knob, M > 13 has an instantiation only for u4 (fmt 0) and
+    // grouped int8 (fmt 3): the big branch is a no-op for k5/cb4, so reporting
+    // success would skip the caller's oneDNN fallback and leave the output
     // unwritten.  Decline those shapes instead.
-    if (M > 13 && fmt != 0 && fmt != 3) {
+    if (M > 13 && !big_all && fmt != 0 && fmt != 3) {
+        return false;
+    }
+    // The new k5/cb4 instantiations read these planes unconditionally; a caller
+    // that did not supply them must fall back instead of dereferencing null.
+    if (big_all && M > 13 && ((fmt == 1 && (!w1 || !bit_lut)) || (fmt == 2 && !lut16))) {
         return false;
     }
     // Sub-group width: a kernel declared with a reqd_sub_group_size the device
@@ -2618,6 +2665,12 @@ bool nat_gemm_launch(queue & q, int fmt, const void * w0, const void * w1, const
     // sub_group8 = 0; this is the in-launcher guard until it does).
     const si::dev::profile & dp = si::dev::for_queue(q);
     const bool sg8 = dp.hw.sub_group8 != 0;
+    // The SLM activation stride is a card measurement.  SLM sizing is constexpr,
+    // so the profile value must select an instantiation rather than become a
+    // runtime variable.  Only 32 (every current card) and 48 (the u4 M=12/13
+    // shape exception) are instantiated; an unrecognised profile value falls
+    // back to the default 32 instead of lowering a new device image.
+    const int apad_base = (dp.shape.nat_gemm_apad == 48) ? 48 : 32;
     // PF_NAT overrides the card's default.  The batched native GEMM beats
     // oneDNN's grouped-scale int8 matmul by a wide margin on Xe-LP/Xe-HPG
     // (oneDNN 3.11 there has no XMX GEMM kernel compiled in at all) and loses
@@ -2655,6 +2708,16 @@ bool nat_gemm_launch(queue & q, int fmt, const void * w0, const void * w1, const
     }
     const uint8_t * b0 = (const uint8_t *)w0;
     const uint8_t * b1 = (const uint8_t *)w1;
+// The profile's activation stride selects the SLM specialization at launch.
+#define NAT_DISPATCH(SG_)                                                                                          \
+    do {                                                                                                           \
+        if (apad_base == 48)                                                                                       \
+            nat_gemm_fmt<SG_, 48>(q, fmt, big_all, b0, b1, w8, scale, off, lut16, bit_lut, axe, axo, axg, asa, xs, \
+                                  out, out_stride, residual, alpha, M, K, N);                                       \
+        else                                                                                                       \
+            nat_gemm_fmt<SG_, 32>(q, fmt, big_all, b0, b1, w8, scale, off, lut16, bit_lut, axe, axo, axg, asa, xs, \
+                                  out, out_stride, residual, alpha, M, K, N);                                       \
+    } while (0)
 #ifdef SI_NO_SG8
     // An AOT build for an Xe2 target must not instantiate the SG=8 image at
     // all: ocloc rejects reqd_sub_group_size(8) on Lunar Lake/Battlemage at
@@ -2662,17 +2725,15 @@ bool nat_gemm_launch(queue & q, int fmt, const void * w0, const void * w1, const
     // never dispatch it.  A JIT build keeps both images because an unlaunched
     // kernel is not compiled.
     (void)sg8;
-    nat_gemm_fmt<16>(q, fmt, b0, b1, w8, scale, off, lut16, bit_lut, axe, axo, axg, asa, xs, out, out_stride,
-                     residual, alpha, M, K, N);
+    NAT_DISPATCH(16);
 #else
     if (sg8) {
-        nat_gemm_fmt<8>(q, fmt, b0, b1, w8, scale, off, lut16, bit_lut, axe, axo, axg, asa, xs, out, out_stride,
-                        residual, alpha, M, K, N);
+        NAT_DISPATCH(8);
     } else {
-        nat_gemm_fmt<16>(q, fmt, b0, b1, w8, scale, off, lut16, bit_lut, axe, axo, axg, asa, xs, out, out_stride,
-                         residual, alpha, M, K, N);
+        NAT_DISPATCH(16);
     }
 #endif
+#undef NAT_DISPATCH
     return true;
 }
 

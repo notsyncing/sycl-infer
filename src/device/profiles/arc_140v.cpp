@@ -84,6 +84,10 @@ static const profile arc_140v = {
         .gdn_warps_per_wg = 8,
         .gdn_vec_max_rows = 2,
         .w4_rows_per_wg = 16, // INHERITED (SLM budget is the same)
+        // INHERITED: not measured on Xe2 (the default path is oneDNN there), so
+        // the A770's 32-byte slot is copied rather than invented.  The u4
+        // M=12/13 override back to 48 stays in the kernel.
+        .nat_gemm_apad = 32,
         .q8_rows = 512,       // INHERITED: scales with EU count
         .f32_rows = 128,      // INHERITED
     },

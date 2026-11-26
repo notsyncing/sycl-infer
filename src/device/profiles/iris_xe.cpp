@@ -88,6 +88,10 @@ static const profile iris_xe = {
         // tile *fits*, and 16 is the conservative value (8/32 both measured
         // worse on the A770, but this part's read bandwidth is the unknown).
         .w4_rows_per_wg = 16,
+        // INHERITED, not re-measured on this part: same Xe-LP lattice and SLM
+        // budget, so the A770's 32-byte slot is copied rather than invented.
+        // The u4 M=12/13 override back to 48 stays in the kernel.
+        .nat_gemm_apad = 32,
         // INHERITED: both thresholds scale with the row count needed to fill
         // the machine, i.e. with the EU count, so these are suspect on a part
         // with 96 EUs.  No sweep has been run here.

@@ -90,6 +90,7 @@ static void profile_values(const char * who, const dev::profile & p, int row_gem
     expect_int((std::string(who) + " shape.w4_rows_per_wg").c_str(), p.shape.w4_rows_per_wg, 16);
     expect_int((std::string(who) + " shape.q8_rows").c_str(), p.shape.q8_rows, 512);
     expect_int((std::string(who) + " shape.f32_rows").c_str(), p.shape.f32_rows, 128);
+    expect_int((std::string(who) + " shape.nat_gemm_apad").c_str(), p.shape.nat_gemm_apad, 32);
     // The vision tile is a launch capability as well as a tuning: 70 uses a
     // 1024-thread work-group, which an Iris Xe cannot launch, so its row says 0.
     expect_int((std::string(who) + " attn.vit_tile").c_str(), p.attn.vit_tile, vit_tile);

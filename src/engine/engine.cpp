@@ -1026,6 +1026,7 @@ engine::~engine() {
         f0(mtp.verify.d_argmax);
         f0(mtp.verify.d_argval);
         f0(d_dec_argmax_);
+        f0(d_greedy_argmax_);
         f0(mtp.d_am2_);
         if (mtp.d_mtp_rinfo) {
             sycl::free(mtp.d_mtp_rinfo, q);
@@ -1088,6 +1089,7 @@ engine::~engine() {
         mtp.verify.d_argmax = nullptr;
         mtp.verify.d_argval = nullptr;
         d_dec_argmax_ = nullptr;
+        d_greedy_argmax_ = nullptr;
         mtp.h_head_stage = nullptr;
         dfl.d_df_h = dfl.d_df_b = dfl.d_df_c = dfl.d_df_qkv = dfl.d_df_gu = dfl.d_df_dyn = dfl.d_df_gate = nullptr;
         dfl.d_df_partials = dfl.d_df_feat = dfl.d_df_feat_dev = nullptr;
@@ -4633,6 +4635,44 @@ int engine::fetch_argmax(int row) {
     int32_t id = 0;
     std::memcpy(&id, h_logits, sizeof(int32_t));
     return (int)id;
+}
+
+bool engine::can_greedy_dev_argmax() const {
+    if (cpu_mode) {
+        return false;
+    }
+    if (multi_dev) {
+        return !dev_kind_.empty() && dev_kind_[(size_t)0] == static_cast<int>(device_kind::gpu);
+    }
+    return dev_kind == device_kind::gpu;
+}
+
+int engine::fetch_greedy_argmax(int row) {
+    if (!can_greedy_dev_argmax() || row < 0 || row >= kMaxB || m.hp.n_vocab <= 0) {
+        return -1;
+    }
+    const int n = m.hp.n_vocab;
+    sycl::queue & dq = dev_queue(0);
+    if (!d_greedy_argmax_) {
+        d_greedy_argmax_ = sycl::malloc_device<int32_t>(1, dq);
+        if (!d_greedy_argmax_) {
+            return -1;
+        }
+    }
+    // decode_batch/prefill_flush already synced the forward, so the row is
+    // complete.  backend().mtp_argmax uses the primary backend's queue, which is
+    // `dq` in both the single- and multi-device paths.
+    backend().mtp_argmax(d_logits + (size_t)row * n, n, d_greedy_argmax_, nullptr, 1);
+    // Two 4-byte copies in one in-order submission: logits[0] (sample_token's
+    // seed value, to catch the NaN case the device reduction cannot see) and the
+    // device id.  Waiting on the second event orders the first as well.
+    auto ev_first = dq.memcpy(h_logits, d_logits + (size_t)row * n, sizeof(float));
+    auto ev_id = dq.memcpy(h_logits + 1, d_greedy_argmax_, sizeof(int32_t));
+    ev_id.wait();
+    ev_first.wait();
+    int32_t id = 0;
+    std::memcpy(&id, h_logits + 1, sizeof(int32_t));
+    return accept_device_greedy((int)id, n, h_logits[0]);
 }
 
 std::vector<float> engine::run_head() {

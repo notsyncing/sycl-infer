@@ -49,6 +49,13 @@ struct gen_params {
         return !guided && (temperature <= 0.f || top_k == 1) && repeat_penalty == 1.f && presence_penalty == 0.f
                && frequency_penalty == 0.f && logit_bias.empty();
     }
+    // The scheduler's device-argmax shortcut yields only a token id.  It cannot
+    // honour a logprobs request (which needs the full scaled row) or advance a
+    // guided state (there is none in a speculative-greedy request); everything
+    // else the sampler does to the row is already excluded by speculative_greedy.
+    bool device_argmax_ok() const {
+        return speculative_greedy() && !wants_logprobs();
+    }
 };
 
 // Per-token sampling detail.  Filled only when sample_token is given a
@@ -71,5 +78,13 @@ struct sampler_state {
 
 int sample_token(const float * logits, int n_vocab, const gen_params & gp, const std::vector<int> & recent,
                  sampler_state & ss, sample_logprobs * out = nullptr);
+
+// Accept the id produced by a device argmax for a device_argmax_ok() request.
+// The device kernel reduces from -inf and keeps the lowest id on a tie, which
+// matches sample_token's strict-`>` scan for every finite row.  The one detail
+// it cannot see is that sample_token seeds `best` with logits[0]: a NaN there
+// poisons the host scan (it returns token 0), while the device reduction moves
+// past it.  Return the id, or -1 to make the caller fall back to the host path.
+int accept_device_greedy(int dev_id, int n_vocab, float first_logit);
 
 } // namespace si

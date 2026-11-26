@@ -77,6 +77,10 @@ static const profile arc_a770 = {
         // (the two f16 planes fit the 48 KB reserve at 16; PF_W4_RB 8/32 was
         // swept as the A/B and both lose).
         .w4_rows_per_wg = 16,
+        // MEASURED: 32-byte slots beat 48 (u4 M=8 0.360 -> 0.240 ms,
+        // docs/design/03-kernels.md); 48 spills the accumulators at M>=8.  The
+        // u4 M=12/13 override back to 48 is a shape rule, not a card value.
+        .nat_gemm_apad = 32,
         // MEASURED (qwen4exp): a Q8_0 GEMV splits K only below 512 output rows
         // (the LM head's wide shape is faster unsplit) and an F32 GEMV below
         // 128 (ssm_alpha/beta's 48 rows is the shape it exists for).

@@ -189,11 +189,10 @@ CLI 的 `--temp` 默认 **0.7**（`main.cpp` 的 `--temp` 默认值），不是�
 **设备侧 argmax 已经存在**：`mtp_argmax_launch`（`gpu/kernels/mtp_argmax.cpp`）是每行一个
 256-lane 工作组、跨行 strided 合并 + SLM 树归约，**并列时取最小下标**（与宿主的
 `if (v[i] > best)` 一致），实测把 MTP verify 的 accept argmax 从 33.7 ms 降到 1.2 ms（28x）。
-server 的采样器没有用它。
+server 的纯贪心路径现在也用它（`PF_GREEDY_DEV_ARGMAX=1` 默认，`=0` 恢复宿主采样）；guided/penalties/bias/logprobs 仍走宿主。
 
-> **这是一个已识别的、还没做的优化**，不在本文档的改动范围内：**宿主只取 4 字节的 argmax，
-> 而不是 1 MB 的 logits**。注意它不能照搬 MTP 那版——MTP 只需要 argmax，而 `logprobs` 报告
-> 需要被选中 token 的 logprob（`fill_logprobs`），贪心 + logprobs 时仍要回宿主取那一个值。
+> **剩下没做的部分**：guided/penalties/bias/logprobs 仍走宿主；贪心 + logprobs 仍需回宿主取被选中
+> token 的 logprob（`fill_logprobs`）。
 
 ---
 

@@ -129,7 +129,7 @@ src/backend/    backend.h       compute_backend 抽象（共享接口 + 工厂�
                 cpu/cpu_types.h       无 SYCL 的镜像结构 + 启动声明
                 dnnl_gemm.{h,cpp}  权重路径调度器：oneDNN int8 matmul（PF_GEMM_DNNL）+
                                    原生精度批 GEMM（nat_gemm_launch，M=2..32，
-                                   14..32 仅 u4/int8 的 nat_gemm_big）+
+                                   14..32 的 nat_gemm_big（默认 u4/k5/cb4/int8，PF_NAT_BIG_ALL=0 仅 u4/int8）+
                                    attn_xmx 用的 attn_qk/attn_pv
                 weight_store.{h,cpp}  引擎唯一的设备权重存储：文本整块 GGUF blob/单设备
                                    SIn 副本/多设备 w8 map，以及 vision/audio mmproj
@@ -419,10 +419,10 @@ LM head 的 call 固定挂在主设备（`cur_dev = 0`），见 §9 不变量 9�
 | 路径 | 谁选它 | 触发条件 |
 |---|---|---|
 | `attn_xmx_launch`（oneDNN int8 matmul 的 prefill attention，`attn_xmx.cpp`） | `attn_launch` 内部（`src/backend/gpu/kernels/attn.cpp:323`） | `n_real > 1 && head_dim == 256`；`PF_ATTN_XMX` 未关时默认开（取自 profile 的 `attn.xmx`），key 数 < `PF_ATTN_XMX_MIN`（A770 默认 2048）或不在 i8-KV / oneDNN 范围内时返回 false，回落经典 kernel |
-| `nat_gemm_launch`（M = 2..32 的批量原生精度 GEMM，`w4_gemv.cpp`） | `dnnl_gemm::gemm` / `gemm_w4`（`src/backend/dnnl_gemm.cpp:2180`、`2259`、`2326`、`2456`） | `2 <= M <= 32 && K % 32 == 0`，且激活的 even/odd 分组视图有效（`p->split_valid`）；`M = 14/16/20/24/28/32` 只对 u4 与 grouped int8 有 `nat_gemm_big` 实例化，k5/cb4 仍停在 13。`PF_NAT=0` 全局关掉 |
+| `nat_gemm_launch`（M = 2..32 的批量原生精度 GEMM，`w4_gemv.cpp`） | `dnnl_gemm::gemm` / `gemm_w4`（`src/backend/dnnl_gemm.cpp:2180`、`2259`、`2326`、`2456`） | `2 <= M <= 32 && K % 32 == 0`，且激活的 even/odd 分组视图有效（`p->split_valid`）；`M = 14/16/20/24/28/32` 默认对 u4/k5/cb4/grouped int8 都有 `nat_gemm_big`（`PF_NAT_BIG_ALL=0` 时仅 u4/int8，k5/cb4 回落 oneDNN）。`PF_NAT=0` 全局关掉 |
 | `i8_grp_gemv_rows_multi_launch`（把一个 call group 的窄 int8 段融成一次 launch） | `record_forward` 的 `gemv_at`（`src/engine/graph.cpp:1371`） | `tbm <= 13` 且组内多于一整段；`PF_NOFUSE=1` 关掉 |
 | `dp4a_gemm` 的 split-K partial 和 | `kd::gemm_ws`（`src/backend/gpu/kernels/dp4a_common.cpp:10`） | 需要 K-split 时按需增长的设备 workspace；chunk 批 prefill 下每行一个槽位 |
-| `mtp_argmax_launch`（设备端 per-row argmax） | `compute_backend::mtp_argmax`（`src/backend/gpu/gpu_backend.cpp:40`） | 仅 MTP verify 用；CPU 后端在 `cpu_backend.cpp` 里用主机循环实现同一入口 |
+| `mtp_argmax_launch`（设备端 per-row argmax） | `compute_backend::mtp_argmax`（`src/backend/gpu/gpu_backend.cpp:40`） | `PF_GREEDY_DEV_ARGMAX=1`（默认）下的纯贪心 decode 与 MTP verify 用；CPU 后端在 `cpu_backend.cpp` 里用主机循环实现同一入口 |
 
 prefill 的 `M` 是**整批 token 数**（mode 2 下 `rows`，见 `record_forward` 的 `tbm`），所以
 dense prefill 不落进 `M <= 13` 的窗口——它服务的是 decode、MTP verify 与路由专家的 32-row
@@ -890,7 +890,8 @@ profile。完整契约见 [design/24-arch-modules.md](design/24-arch-modules.md)
 * **单图视觉 token 预算**：`kMaxImgTokens` 曾是 1024，MinerU 的 1036×1036 版面页（1369 个合并
   token）放不下；现在是 4096（`kMaxImgPatches = 16384`）。
 * **`nat_gemm_launch` 的 M 上限**：曾是 13；2026-11-03 起 14/16/20/24/28/32 有
-  `nat_gemm_big`（只实例化 u4 与 grouped int8），k5/cb4 仍停在 13。
+  `nat_gemm_big`（起初仅 u4 与 grouped int8）；2026-11-25 起默认 `PF_NAT_BIG_ALL=1` 也实例化
+  k5/cb4，`=0` 恢复旧集合。
 * **设备选择**：默认曾直接用 `sycl::gpu_selector_v`，在同卡同时暴露 OpenCL 与 Level Zero 的机器上
   会选 OpenCL，而 OpenCL 后端没有 SYCL Graph；现在优先 Level Zero，`ONEAPI_DEVICE_SELECTOR`
   仍然最优先（§11.1）。

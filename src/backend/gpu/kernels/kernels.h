@@ -627,6 +627,13 @@ void df_sel_launch(sycl::queue & q, const int32_t * ids, const float * vals, con
 // graphs, and a malloc inside a capture is illegal.
 void moe_router_launch(sycl::queue & q, const void * gate_inp, uint32_t gp_type, const float * x, int x_stride,
                        int n_tok, int n_embd, int n_expert, int top_k, float * logits, int32_t * ids, float * wts);
+// Opt-in multi-partial softmax + top-k over PRECOMPUTED per-token logits.  The
+// single-work-group fused path in moe_router_launch is the default; this is only
+// called from there when PF_MOE_TOPK_SPLIT selects S in {2,4,8}.  `split <= 1`
+// falls through to the same fused kernel with the given work-group width, so
+// S=1 is bit-identical to the default.  Scratch is per-queue and reused.
+sycl::event moe_router_softmax_topk_split_launch(sycl::queue & q, float * logits, int n_tok, int n_expert, int top_k,
+                                                 int32_t * ids, float * wts, int split, int wg);
 // token -> expert CSR (`off[n_expert+1]`, `pair[n_pairs]`) plus the list of
 // experts that at least one token selected (`active`, `n_active`).
 void moe_csr_clear_launch(sycl::queue & q, int32_t * off, int32_t * cur, int32_t * active, int32_t * n_active,

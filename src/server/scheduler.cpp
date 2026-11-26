@@ -31,6 +31,15 @@ static double dms(std::chrono::steady_clock::time_point a, std::chrono::steady_c
     return std::chrono::duration<double, std::milli>(b - a).count();
 }
 
+// Pure form of the PF_GREEDY_DEV_ARGMAX gate, shared with test_sampler so the
+// default-on dispatch and the explicit "0" opt-out exercise the shipped logic
+// rather than a copy.  `knob` is the raw env read (default 1 => on); `engine_ok`
+// is engine::can_greedy_dev_argmax() and `dump_dec_logits` is set when
+// PF_DUMP_DEC_LOGITS is present (which forces the host path).
+bool greedy_dev_argmax_enabled(int knob, bool engine_ok, bool dump_dec_logits) {
+    return knob > 0 && engine_ok && !dump_dec_logits;
+}
+
 void scheduler::start() {
     th = std::thread([this] { loop(); });
 }
@@ -210,10 +219,16 @@ struct sample_outcome {
 };
 
 static sample_outcome sample_and_emit(engine & e, std::shared_ptr<sequence> & s, utf8_stream_buffer & ub,
-                                      const float * logits, int n_vocab) {
+                                       const float * logits, int n_vocab, const int * dev_tok = nullptr) {
     const bool want_lp = s->gp.wants_logprobs();
     sample_logprobs lp;
-    const int tok = sample_token(logits, n_vocab, s->gp, s->recent, s->ss, want_lp ? &lp : nullptr);
+    // A non-null `dev_tok` is an accepted device argmax from a
+    // gen_params::device_argmax_ok() request.  Keep the sampler as the single
+    // source of the contract: if anything in the request still needs the row,
+    // ignore the device token and take the ordinary host path.
+    const bool use_dev = dev_tok != nullptr && !want_lp && !s->gp.guided;
+    const int tok = use_dev ? *dev_tok
+                            : sample_token(logits, n_vocab, s->gp, s->recent, s->ss, want_lp ? &lp : nullptr);
     if (dbg()) {
         si::logf("[sched]   sampled seq=%d tok=%d\n", s->id, tok);
     }
@@ -292,6 +307,15 @@ void scheduler::loop() {
     // engine is constructed before the scheduler starts and never changes model.
     const model_profile & mp = *e.mp_;
     const bool whole_prompt = mp.policy.prefill == model_profile::prefill_kind::whole_prompt;
+    // PF_GREEDY_DEV_ARGMAX: default on, explicit "0" is the opt-out.  Read raw
+    // with 1 as the default so unset enables it; the >0 gate makes a negative
+    // value, or junk (std::atoi -> 0), fall back to the host path.  The
+    // per-request pure-greedy test is gen_params::device_argmax_ok(), so every
+    // guided/penalised/bias/logprobs/sampled request keeps the exact host D2H
+    // path regardless of this knob.
+    const int greedy_dev_val = si::env::i32("PF_GREEDY_DEV_ARGMAX", 1);
+    const bool greedy_dev_argmax = greedy_dev_argmax_enabled(
+        greedy_dev_val, e.can_greedy_dev_argmax(), si::env::str("PF_DUMP_DEC_LOGITS") != nullptr);
 
     while (true) {
         {
@@ -480,9 +504,15 @@ void scheduler::loop() {
                         // the pipelined multi-device prefill still owes the last
                         // chunk's device-1 phase (and the head)
                         const auto t_fl0 = std::chrono::steady_clock::now();
+                        int dev_tok = -1;
                         try {
                             e.prefill_flush();
-                            e.fetch_logits(0, logits.data());
+                            if (greedy_dev_argmax && s->gp.device_argmax_ok()) {
+                                dev_tok = e.fetch_greedy_argmax(0);
+                            }
+                            if (dev_tok < 0) {
+                                e.fetch_logits(0, logits.data());
+                            }
                             s->recent = s->prompt;
                         } catch (const std::exception & ex) {
                             s->error = ex.what();
@@ -515,7 +545,8 @@ void scheduler::loop() {
                         // their own copy of the rule.
                         sample_outcome o;
                         try {
-                            o = sample_and_emit(e, s, ubs[0], logits.data(), e.m.hp.n_vocab);
+                            o = sample_and_emit(e, s, ubs[0], logits.data(), e.m.hp.n_vocab,
+                                                dev_tok >= 0 ? &dev_tok : nullptr);
                         } catch (const std::exception & ex) {
                             s->error = ex.what();
                             s->failed = true;
@@ -662,9 +693,16 @@ void scheduler::loop() {
                 for (int r = 0; r < nb; r++) {
                     auto & s = batch[r];
                     try {
-                        e.fetch_logits(r, logits.data());
+                        int dev_tok = -1;
+                        if (greedy_dev_argmax && s->gp.device_argmax_ok()) {
+                            dev_tok = e.fetch_greedy_argmax(r);
+                        }
+                        if (dev_tok < 0) {
+                            e.fetch_logits(r, logits.data());
+                        }
                         // the same helper the prefill's first token uses
-                        const sample_outcome o = sample_and_emit(e, s, ubs[r], logits.data(), e.m.hp.n_vocab);
+                        const sample_outcome o = sample_and_emit(e, s, ubs[r], logits.data(), e.m.hp.n_vocab,
+                                                                dev_tok >= 0 ? &dev_tok : nullptr);
                         if (o.done) {
                             retire(s, o.stop_hit ? "stop"
                                                  : (s->n_generated >= s->gp.max_tokens && !o.eos ? "length" : "stop"));

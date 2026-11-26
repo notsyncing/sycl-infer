@@ -452,9 +452,10 @@ submit/shutdown 时唤醒循环。
 * 收集最多 `max_slots`（默认 16；天花板 `kMaxB`=32）个“已 prefill 完成且 `recent` 非空”的 active 序列。**引擎精确算这 `n_rows` 行**
   （每个行数一个 plan 桶，`design/04-engine.md` §6.2），所以调度的每一行都真的被算了——旧的
   "取整到下一个 2 的幂"既浪费又在 16 行以上静默漏算。
-* 之后逐行取 logits 并采样（`e.fetch_logits(r, …)` + `sample_and_emit`）：**这是宿主侧的，每行
-  每步约 0.45 ms**（1 MB 的 D2H + 248320 次宿主 argmax），在 N=32 时是每步 14.4 ms 的纯采样开销。
-  细节与已存在的设备侧 argmax 见 [design/07-sampler.md §5.1](07-sampler.md)。
+* 之后逐行取 logits 并采样：纯贪心请求现在走设备端 argmax（`PF_GREEDY_DEV_ARGMAX=1` 默认，只回传 4
+  字节 id/value），不再付这 0.45 ms/行；guided/penalties/bias/logprobs 与 `PF_GREEDY_DEV_ARGMAX=0`
+  仍按每行每步约 0.45 ms（1 MB D2H + 248320 次宿主 argmax）计算，在 N=32 时是每步 14.4 ms 的纯采样
+  开销。细节见 [design/07-sampler.md §5.1](07-sampler.md)。
 * `pos = recent.size()`（下一写入位置），按 `ceil(pos/32)` 扩块表。
 * 有效性检查：decode 写入 `recent.back()` 于 `wpos = pos-1`；`wpos >= max_seq` 或
   `>= blocks.size()*32` 则 `retire(s,"length")` 且该行不进 batch。

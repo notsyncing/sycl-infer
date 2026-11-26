@@ -148,7 +148,7 @@ The tower's linears default to the text model's oneDNN int8 matmul
 (`PF_VISION_DNNL`, **on for `deepseek41v`**) when the tower is encoded on a
 **GPU queue**: a 640x320 page (202 tokens) measures **17.6 s** on the bf16
 `vit_gemm` path against **~1.7 s** on the int8 path, cos 0.9996 vs clip, and
-the image chat still answers `HELLO 123` (`docs/PERFORMANCE.md` §5.5).  A
+the image chat still answers `HELLO 123` (`docs/PERFORMANCE.md` §5.4).  A
 tower-level A/B on one A770 (Release JIT, 324 patches) re-measures **1305 ->
 146 ms** with every linear registered (`[vtime] dnnl vision: on`, 490.9 MiB)
 and cos 0.9969 / rel-L2 7.8 % against the fp32 host reference on a synthetic
@@ -566,7 +566,7 @@ Model-backed: `dev/ds41_gen` (golden ids), `dev/test_ds41_pc` (prefix reuse),
 ## History: superseded measurements
 
 These cells are **not current state**; they are kept for reading a change
-against.  The current numbers are in `docs/PERFORMANCE.md` §5.5 and in
+against.  The current numbers are in `docs/PERFORMANCE.md` §5.4 and in
 "Dense oneDNN stores" above.
 
 * **2026-11-07, pre-dense-store**: decode **353 -> 276 ms/token (3.62 tok/s)**,
