@@ -30,6 +30,13 @@ void ds41_assemble_launch(sycl::queue & q, const float * grid, int nw, int nh, i
 
 namespace {
 
+// PF_VIT_M_BUCKET (default off): pad each vision oneDNN linear's M to a bucket
+// so a page's crop patch counts do not each build their own primitive.  Read raw
+// (not a cached static) so an A/B can flip it between encodes.
+inline bool vit_m_bucket_on() {
+    return si::env::i32("PF_VIT_M_BUCKET", 0) == 1;
+}
+
 // PF_LOAD_TIME: the mmproj's load/upload phases.  The page's startup is a third
 // of its wall clock, and the mmproj alone is about half of that - but "load"
 // covers the GGUF parse, the qwen2vl qkv f32 re-layout, a 1.3 GB H2D and the
@@ -825,8 +832,8 @@ vision_model::~vision_model() {
     if (dev_q && weights.uploaded()) {
         weights.release(*dev_q);
     }
-    free_dev_ptrs(dev_q,
-                  {d_w32, d_qkv_b32, d_patch_w, d_patch_in, d_pos, d_x, d_ln, d_qkv, d_attn, d_ffn, d_mm0, d_gate, d_grid});
+    free_dev_ptrs(dev_q, {d_w32, d_qkv_b32, d_patch_w, d_patch_in, d_pos, d_x, d_ln, d_qkv, d_attn, d_ffn, d_mm0,
+                          d_merged, d_gate, d_grid, d_pad_x, d_pad_out, d_pad_res});
     delete gemm;
     gemm = nullptr;
 }
@@ -846,18 +853,55 @@ bool vision_model::linear_dnnl(sycl::queue & q, const void * key, const float * 
         return false;
     }
     const int kChunk = kMaxB * kMaxT;
+    // 1 means "no padding" - m==1 takes dnnl_gemm's separate i8_grp_gemv_launch
+    // and must never be routed through this ladder.
+    static constexpr int kBuckets[] = {1, 64, 128, 256, 512, 1024};
+    const bool bucket_on = vit_m_bucket_on();
     for (int t = 0; t < T; t += kChunk) {
         const int m = std::min(kChunk, T - t);
+        int B = m;
+        if (bucket_on && m > 1 && d_pad_x && d_pad_out && (!residual || d_pad_res) && pad_rows >= m) {
+            for (int b : kBuckets) {
+                if (b >= m && b <= pad_rows) {
+                    B = b;
+                    break;
+                }
+            }
+        }
         // do_split=false: these are prefill-shaped calls (v.split must stay
         // false or gemm() would take the decode/verify nat_gemm branch, whose
         // activation form this quantizer did not produce).
-        const act_view v = gemm->quantize(x + (size_t)t * x_stride, nullptr, x_stride, x_stride, m, K, false);
-        if (!v.valid()) {
-            return false;
-        }
-        if (!gemm->gemm(v, key, residual ? residual + (size_t)t * out_stride : nullptr, alpha, m, K,
-                        out + (size_t)t * out_stride, out_stride)) {
-            return false;
+        if (B != m) {
+            // Rows are independent in the int8 GEMM, so a zero-filled tail
+            // leaves every real row bit-identical.  All scratch is persistent
+            // and sized for B rows; only the first m are copied back.
+            vit_copy_launch(q, x + (size_t)t * x_stride, x_stride, d_pad_x, x_stride, m, K);
+            for (int r = m; r < B; r++) {
+                q.memset(d_pad_x + (size_t)r * x_stride, 0, (size_t)K * sizeof(float));
+            }
+            if (residual) {
+                vit_copy_launch(q, residual + (size_t)t * out_stride, out_stride, d_pad_res, out_stride, m, N);
+                for (int r = m; r < B; r++) {
+                    q.memset(d_pad_res + (size_t)r * out_stride, 0, (size_t)N * sizeof(float));
+                }
+            }
+            const act_view v = gemm->quantize(d_pad_x, nullptr, x_stride, x_stride, B, K, false);
+            if (!v.valid()) {
+                return false;
+            }
+            if (!gemm->gemm(v, key, residual ? d_pad_res : nullptr, alpha, B, K, d_pad_out, out_stride)) {
+                return false;
+            }
+            vit_copy_launch(q, d_pad_out, out_stride, out + (size_t)t * out_stride, out_stride, m, N);
+        } else {
+            const act_view v = gemm->quantize(x + (size_t)t * x_stride, nullptr, x_stride, x_stride, m, K, false);
+            if (!v.valid()) {
+                return false;
+            }
+            if (!gemm->gemm(v, key, residual ? residual + (size_t)t * out_stride : nullptr, alpha, m, K,
+                            out + (size_t)t * out_stride, out_stride)) {
+                return false;
+            }
         }
     }
     return true;
@@ -909,6 +953,7 @@ void vision_model::upload(sycl::queue & q) {
     const int dnnl_dflt =
         (kind == model_profile::vision_kind::qwen2vl || kind == model_profile::vision_kind::deepseek41v) ? 1 : 0;
     const int dnnl_req = si::env::i32("PF_VISION_DNNL", dnnl_dflt);
+    const bool m_bucket = vit_m_bucket_on();
     // The oneDNN instance is built on this queue.  A CPU queue (--device cpu)
     // would run the int8 matmul on oneDNN's CPU engine, which is both much
     // slower than vit_gemm for this tower and not the path the measurement was
@@ -967,6 +1012,31 @@ void vision_model::upload(sycl::queue & q) {
         }
     } else if (dnnl_req != 0) {
         si::logf("[vision] PF_VISION_DNNL needs a GPU queue; using vit_gemm\n");
+    }
+
+    // PF_VIT_M_BUCKET scratch.  Every x/out/residual argument of linear_dnnl is
+    // sized to exactly T rows, so padding needs separate USM; encode_device is
+    // not in a graph, so allocate here (once per model) rather than per call.
+    // Bound on cols: every linear's K and N is also its x/out row stride at all
+    // call sites (qkv E->3E, out E->E, up E->ff, down ff->E, merger hidden->N,
+    // proj N->proj_dim); the patch projection stays on vit_gemm and never calls
+    // linear_dnnl.  max(K,N) over all registered weights therefore covers it.
+    if (gemm && m_bucket) {
+        int cols = std::max({1, patch_K, hp.n_embd, hp.n_ff, hp.proj_dim});
+        for (const vision_layer & L : layers) {
+            cols = std::max(cols, std::max({L.qkv.K, L.qkv.N, L.out.K, L.out.N, L.up.K, L.up.N, L.down.K, L.down.N,
+                                            L.gate.K, L.gate.N}));
+        }
+        cols = std::max(cols, std::max({mm0.K, mm0.N, mm2.K, mm2.N}));
+        pad_rows = kMaxB * kMaxT;
+        pad_cols = cols;
+        d_pad_x = sycl::malloc_device<float>((size_t)pad_rows * pad_cols, q);
+        d_pad_out = sycl::malloc_device<float>((size_t)pad_rows * pad_cols, q);
+        d_pad_res = sycl::malloc_device<float>((size_t)pad_rows * pad_cols, q);
+        if (!d_pad_x || !d_pad_out || !d_pad_res) {
+            throw std::runtime_error("vision: M-bucket scratch allocation failed");
+        }
+        lt.lap("m-bucket scratch");
     }
 
     // Weight blob.  Compact when every linear is on the int8 path; otherwise
@@ -1842,30 +1912,76 @@ void vision_model::encode_device(sycl::queue & q, const vision_input & in, float
         encode_device_ds(*this, q, in, d_out);
         return;
     }
+    // The single-image entry point is now a special case of the batched one so
+    // the two paths cannot drift: every kernel and guard lives in
+    // encode_device_batch below.
+    const int out_rows[1] = {0};
+    encode_device_batch(q, &in, 1, out_rows, d_out);
+}
+
+void vision_model::encode_device_batch(sycl::queue & q, const vision_input * ins, int n_ins, const int * out_rows,
+                                       float * d_out) {
+    if (n_ins <= 0 || !ins || !out_rows || !d_out) {
+        throw std::runtime_error("vision: bad batched encode arguments");
+    }
+    if (kind == model_profile::vision_kind::deepseek41v) {
+        throw std::runtime_error("vision: batched encode is not supported for deepseek41v");
+    }
     pin_dev_queue(dev_q, q, "vision");
     const int E = hp.n_embd;
     const int ff = hp.n_ff;
     const int HD = hp.head_dim;
     const int NH = hp.n_head;
     const int M = hp.merge;
-    const int np = in.n_patches;
-    const int n_out = in.n_out;
     const int C = M * M;
     const int hidden = C * E;
-    if (np <= 0 || n_out <= 0) {
-        throw std::runtime_error("vision: empty patch grid");
+
+    // Every guard the single-image path applied is still applied per crop.  The
+    // totals bound the scratch allocation and the caller's d_out capacity.
+    std::vector<int> patch_off(n_ins), merge_off(n_ins);
+    int T = 0, n_out_total = 0;
+    for (int i = 0; i < n_ins; i++) {
+        const vision_input & in = ins[i];
+        if (in.n_patches <= 0 || in.n_out <= 0) {
+            throw std::runtime_error("vision: empty patch grid");
+        }
+        if (in.n_patches > kMaxImgPatches) {
+            throw std::runtime_error("vision: image needs " + std::to_string(in.n_patches) + " patch tokens (max "
+                                     + std::to_string(kMaxImgPatches) + ")");
+        }
+        // ask runnable() rather than repeating HD != 64 here, so the query a
+        // caller uses to decide "can I run this at all" and the throw cannot
+        // disagree
+        if (!runnable()) {
+            std::string why;
+            runnable(&why);
+            throw std::runtime_error(why);
+        }
+        if (out_rows[i] < 0 || (size_t) out_rows[i] + in.n_out > (size_t) kMaxImgTokens) {
+            throw std::runtime_error("vision: batch output rows exceed kMaxImgTokens");
+        }
+        // The merger reads d_ln in output order (C rows per merged token), so
+        // a crop's patch rows must be exactly C*n_out for its slice to line up
+        // with patch_off.  mm_image_preprocess aligns width/height to
+        // patch_size*merge, so every real crop satisfies this; a non-aligned
+        // crop is refused rather than silently reading another crop's rows.
+        if (n_ins > 1 && in.n_patches != C * in.n_out) {
+            throw std::runtime_error("vision: batched encode needs merge-aligned grids (np == merge^2*n_out)");
+        }
+        patch_off[i] = T;
+        merge_off[i] = n_out_total;
+        T += in.n_patches;
+        n_out_total += in.n_out;
     }
-    if (np > kMaxImgPatches) {
-        throw std::runtime_error("vision: image needs " + std::to_string(np) + " patch tokens (max "
-                                 + std::to_string(kMaxImgPatches) + ")");
+    if (n_out_total > kMaxImgTokens || T > C * kMaxImgTokens) {
+        throw std::runtime_error("vision: batched patch/token count outside the scratch budget");
     }
-    // ask runnable() rather than repeating HD != 64 here, so the query a caller
-    // uses to decide "can I run this at all" and the throw cannot disagree
-    if (!runnable()) {
-        std::string why;
-        runnable(&why);
-        throw std::runtime_error(why);
-    }
+
+    // The single-image path (encode_device -> n_ins=1, out_rows[0]=0) writes
+    // mm2 straight into the caller's buffer: no scratch scatter, no extra
+    // allocation.  Keep it byte-for-byte the old path when the batch knob is
+    // off.  Only a real multi-crop encode needs the contiguous merger buffer.
+    const bool direct = n_ins == 1 && out_rows[0] == 0;
 
     if (!weights.uploaded()) {
         upload(q);
@@ -1878,7 +1994,10 @@ void vision_model::encode_device(sycl::queue & q, const vision_input & in, float
         q.memcpy(d_patch_w, patch_w.data(), (size_t)E * patch_K * sizeof(float));
     }
 
-    if (scratch_patches < np) {
+    // Scratch grows to the TOTAL rows, not to a single crop's np.  scratch_out
+    // tracks the merger rows separately so a smaller-patch batch with more
+    // output blocks still reallocates d_mm0 / d_merged.
+    if (scratch_patches < T || scratch_out < n_out_total || (!direct && !d_merged)) {
         auto fre = [&](void * p) {
             if (p) {
                 sycl::free(p, q);
@@ -1892,26 +2011,35 @@ void vision_model::encode_device(sycl::queue & q, const vision_input & in, float
         fre(d_ffn);
         fre(d_mm0);
         fre(d_pos);
-        d_patch_in = (float *)sycl::malloc_device((size_t)np * patch_K * 4, q);
-        d_pos = (float *)sycl::malloc_device((size_t)np * E * 4, q);
-        d_x = (float *)sycl::malloc_device((size_t)np * E * 4, q);
-        d_ln = (float *)sycl::malloc_device((size_t)np * E * 4, q);
-        d_qkv = (float *)sycl::malloc_device((size_t)np * 3 * E * 4, q);
-        d_attn = (float *)sycl::malloc_device((size_t)np * E * 4, q);
-        d_ffn = (float *)sycl::malloc_device((size_t)np * ff * 4, q);
-        d_mm0 = (float *)sycl::malloc_device((size_t)n_out * hidden * 4, q);
+        if (!direct) {
+            fre(d_merged);
+            d_merged = nullptr;
+        }
+        d_patch_in = (float *)sycl::malloc_device((size_t)T * patch_K * 4, q);
+        d_pos = (float *)sycl::malloc_device((size_t)T * E * 4, q);
+        d_x = (float *)sycl::malloc_device((size_t)T * E * 4, q);
+        d_ln = (float *)sycl::malloc_device((size_t)T * E * 4, q);
+        d_qkv = (float *)sycl::malloc_device((size_t)T * 3 * E * 4, q);
+        d_attn = (float *)sycl::malloc_device((size_t)T * E * 4, q);
+        d_ffn = (float *)sycl::malloc_device((size_t)T * ff * 4, q);
+        d_mm0 = (float *)sycl::malloc_device((size_t)n_out_total * hidden * 4, q);
+        if (!direct) {
+            d_merged = (float *)sycl::malloc_device((size_t)n_out_total * hp.proj_dim * 4, q);
+        }
         if (si::env::flag("PF_MM_DIAG")) {
             si::logf(
-                    "[mm] scratch np=%d E=%d ff=%d hidden=%d n_out=%d patch_K=%d -> patch_in %.1f qkv %.1f "
+                    "[mm] scratch n=%d T=%d E=%d ff=%d hidden=%d n_out=%d patch_K=%d -> patch_in %.1f qkv %.1f "
                     "ffn %.1f mm0 %.1f MiB\n",
-                    np, E, ff, hidden, n_out, patch_K, np * (double) patch_K * 4 / 1048576.0,
-                    np * 3.0 * E * 4 / 1048576.0, np * (double) ff * 4 / 1048576.0,
-                    n_out * (double) hidden * 4 / 1048576.0);
+                    n_ins, T, E, ff, hidden, n_out_total, patch_K, T * (double) patch_K * 4 / 1048576.0,
+                    T * 3.0 * E * 4 / 1048576.0, T * (double) ff * 4 / 1048576.0,
+                    n_out_total * (double) hidden * 4 / 1048576.0);
         }
-        if (!d_patch_in || !d_pos || !d_x || !d_ln || !d_qkv || !d_attn || !d_ffn || !d_mm0) {
+        if (!d_patch_in || !d_pos || !d_x || !d_ln || !d_qkv || !d_attn || !d_ffn || !d_mm0
+            || (!direct && !d_merged)) {
             throw std::runtime_error("vision: device scratch allocation failed");
         }
-        scratch_patches = np;
+        scratch_patches = T;
+        scratch_out = n_out_total;
     }
 
     auto devf = [&](const float * p) { return (const float *)dev_ptr(p); };
@@ -1919,22 +2047,35 @@ void vision_model::encode_device(sycl::queue & q, const vision_input & in, float
     vision_stage_timer vt(si::env::flag("PF_VISION_TIME"));
     const auto t_all0 = std::chrono::high_resolution_clock::now();
 
-    std::vector<float> pin, pos;
-    build_raw_patches(in, pin);
-    q.memcpy(d_patch_in, pin.data(), pin.size() * sizeof(float));
+    // Concatenate every crop's raw patches and position embedding into the
+    // shared scratch.  build_raw_patches / build_pos_emb are unchanged; their
+    // output is copied at the crop's patch offset.
     const bool has_pos = pos_embd != nullptr;
+    std::vector<float> pin((size_t)T * patch_K, 0.f), pos;
     if (has_pos) {
-        build_pos_emb(in, pos);
+        pos.assign((size_t)T * E, 0.f);
+    }
+    for (int i = 0; i < n_ins; i++) {
+        std::vector<float> one;
+        build_raw_patches(ins[i], one);
+        std::memcpy(pin.data() + (size_t)patch_off[i] * patch_K, one.data(), one.size() * sizeof(float));
+        if (has_pos) {
+            build_pos_emb(ins[i], one);
+            std::memcpy(pos.data() + (size_t)patch_off[i] * E, one.data(), one.size() * sizeof(float));
+        }
+    }
+    q.memcpy(d_patch_in, pin.data(), pin.size() * sizeof(float));
+    if (has_pos) {
         q.memcpy(d_pos, pos.data(), pos.size() * sizeof(float));
     }
 
     // patch embedding: out[N=E, K=patch_K], then patch bias + position embedding
-    vit_gemm_launch(q, d_patch_w, GGML_TYPE_F32, E, patch_K, d_patch_in, patch_K, d_x, E, np, 1.f, nullptr);
+    vit_gemm_launch(q, d_patch_w, GGML_TYPE_F32, E, patch_K, d_patch_in, patch_K, d_x, E, T, 1.f, nullptr);
     if (patch_b) {
-        vit_add_bias_launch(q, d_x, E, devf(patch_b), np, E);
+        vit_add_bias_launch(q, d_x, E, devf(patch_b), T, E);
     }
     if (has_pos) {
-        vit_add_launch(q, d_x, E, d_pos, E, np, E);
+        vit_add_launch(q, d_x, E, d_pos, E, T, E);
     }
     vt.lap(q, vt.patch);
 
@@ -1954,100 +2095,118 @@ void vision_model::encode_device(sycl::queue & q, const vision_input & in, float
         }
         si::logf("[mm] dev %-12s sum=%.5f sumsq=%.5f max=%.5f\n", tag, sm, sq, mx);
     };
+    const int dump_np = ins[0].n_patches;
     for (int il = 0; il < hp.n_layer; il++) {
         const vision_layer & L = layers[il];
-        vit_layernorm_launch(q, d_x, E, devf(L.ln1), devf(L.ln1_b), d_ln, E, np, E, hp.eps);
+        vit_layernorm_launch(q, d_x, E, devf(L.ln1), devf(L.ln1_b), d_ln, E, T, E, hp.eps);
         vt.lap_layer(q, vt.ln1);
         if (il == 0) {
-            fpd("ln1", d_ln, (size_t) np * E);
+            fpd("ln1", d_ln, (size_t) dump_np * E);
         }
-        if (!linear_dnnl(q, L.qkv.data, d_ln, E, np, E, d_qkv, 3 * E, nullptr, 1.f, 3 * E)) {
-            vit_gemm_launch(q, dev_ptr(L.qkv.data), L.qkv.type, 3 * E, E, d_ln, E, d_qkv, 3 * E, np, 1.f,
+        if (!linear_dnnl(q, L.qkv.data, d_ln, E, T, E, d_qkv, 3 * E, nullptr, 1.f, 3 * E)) {
+            vit_gemm_launch(q, dev_ptr(L.qkv.data), L.qkv.type, 3 * E, E, d_ln, E, d_qkv, 3 * E, T, 1.f,
                             nullptr);
         }
         if (L.qkv_b) {
-            vit_add_bias_launch(q, d_qkv, 3 * E, devf(L.qkv_b), np, 3 * E);
+            vit_add_bias_launch(q, d_qkv, 3 * E, devf(L.qkv_b), T, 3 * E);
         }
         vt.lap_layer(q, vt.qkv);
         if (il == 0) {
-            fpd("qkv", d_qkv, (size_t) np * 3 * E);
+            fpd("qkv", d_qkv, (size_t) dump_np * 3 * E);
         }
-        vit_rope_launch(q, d_qkv, 3 * E, np, NH, HD, in.out_w, M, hp.rope_base);
-        vt.lap_layer(q, vt.rope);
-        if (il == 0) {
-            fpd("qkv_rope", d_qkv, (size_t) np * 3 * E);
+        // RoPE and attention are the only geometry-dependent kernels: they are
+        // kept per crop with pointers offset into the shared scratch.
+        for (int i = 0; i < n_ins; i++) {
+            float * dq = d_qkv + (size_t)patch_off[i] * 3 * E;
+            vit_rope_launch(q, dq, 3 * E, ins[i].n_patches, NH, HD, ins[i].out_w, M, hp.rope_base);
+            vt.lap_layer(q, vt.rope);
+            vit_attn_launch(q, dq, 3 * E, d_attn + (size_t)patch_off[i] * E, E, ins[i].n_patches, NH, HD, scale);
+            vt.lap_layer(q, vt.attn);
         }
-        vit_attn_launch(q, d_qkv, 3 * E, d_attn, E, np, NH, HD, scale);
-        vt.lap_layer(q, vt.attn);
         if (il == 0) {
-            fpd("attn", d_attn, (size_t) np * E);
+            fpd("qkv_rope", d_qkv, (size_t) dump_np * 3 * E);
+            fpd("attn", d_attn, (size_t) dump_np * E);
         }
         // x += out_b, then x += attn_out_proj (residual through the GEMM)
         if (L.out_b) {
-            vit_add_bias_launch(q, d_x, E, devf(L.out_b), np, E);
+            vit_add_bias_launch(q, d_x, E, devf(L.out_b), T, E);
         }
-        if (!linear_dnnl(q, L.out.data, d_attn, E, np, E, d_x, E, d_x, 1.f, E)) {
-            vit_gemm_launch(q, dev_ptr(L.out.data), L.out.type, E, E, d_attn, E, d_x, E, np, 1.f, d_x);
+        if (!linear_dnnl(q, L.out.data, d_attn, E, T, E, d_x, E, d_x, 1.f, E)) {
+            vit_gemm_launch(q, dev_ptr(L.out.data), L.out.type, E, E, d_attn, E, d_x, E, T, 1.f, d_x);
         }
         vt.lap_layer(q, vt.out);
         if (il == 0) {
-            fpd("x_after_attn", d_x, (size_t) np * E);
+            fpd("x_after_attn", d_x, (size_t) dump_np * E);
         }
-        vit_layernorm_launch(q, d_x, E, devf(L.ln2), devf(L.ln2_b), d_ln, E, np, E, hp.eps);
+        vit_layernorm_launch(q, d_x, E, devf(L.ln2), devf(L.ln2_b), d_ln, E, T, E, hp.eps);
         vt.lap_layer(q, vt.ln2);
         if (il == 0) {
-            fpd("ln2", d_ln, (size_t) np * E);
+            fpd("ln2", d_ln, (size_t) dump_np * E);
         }
-        if (!linear_dnnl(q, L.up.data, d_ln, E, np, E, d_ffn, ff, nullptr, 1.f, ff)) {
-            vit_gemm_launch(q, dev_ptr(L.up.data), L.up.type, ff, E, d_ln, E, d_ffn, ff, np, 1.f, nullptr);
+        if (!linear_dnnl(q, L.up.data, d_ln, E, T, E, d_ffn, ff, nullptr, 1.f, ff)) {
+            vit_gemm_launch(q, dev_ptr(L.up.data), L.up.type, ff, E, d_ln, E, d_ffn, ff, T, 1.f, nullptr);
         }
         if (L.up_b) {
-            vit_add_bias_launch(q, d_ffn, ff, devf(L.up_b), np, ff);
+            vit_add_bias_launch(q, d_ffn, ff, devf(L.up_b), T, ff);
         }
         vt.lap_layer(q, vt.up);
         if (kind == model_profile::vision_kind::qwen2vl) {
-            vit_quick_gelu_launch(q, d_ffn, np * ff);
+            vit_quick_gelu_launch(q, d_ffn, T * ff);
         } else {
-            vit_gelu_launch(q, d_ffn, np * ff);
+            vit_gelu_launch(q, d_ffn, T * ff);
         }
         vt.lap_layer(q, vt.act);
         if (il == 0) {
-            fpd("ffn_up", d_ffn, (size_t) np * ff);
+            fpd("ffn_up", d_ffn, (size_t) dump_np * ff);
         }
         if (L.down_b) {
-            vit_add_bias_launch(q, d_x, E, devf(L.down_b), np, E);
+            vit_add_bias_launch(q, d_x, E, devf(L.down_b), T, E);
         }
-        if (!linear_dnnl(q, L.down.data, d_ffn, ff, np, ff, d_x, E, d_x, 1.f, E)) {
-            vit_gemm_launch(q, dev_ptr(L.down.data), L.down.type, E, ff, d_ffn, ff, d_x, E, np, 1.f, d_x);
+        if (!linear_dnnl(q, L.down.data, d_ffn, ff, T, ff, d_x, E, d_x, 1.f, E)) {
+            vit_gemm_launch(q, dev_ptr(L.down.data), L.down.type, E, ff, d_ffn, ff, d_x, E, T, 1.f, d_x);
         }
         vt.lap_layer(q, vt.down);
         if (il == 0) {
-            fpd("x_after_ffn", d_x, (size_t) np * E);
+            fpd("x_after_ffn", d_x, (size_t) dump_np * E);
         }
     }
 
-    vit_layernorm_launch(q, d_x, E, devf(post_ln), post_ln_b ? devf(post_ln_b) : nullptr, d_ln, E, np, E, hp.eps);
+    vit_layernorm_launch(q, d_x, E, devf(post_ln), post_ln_b ? devf(post_ln_b) : nullptr, d_ln, E, T, E, hp.eps);
     vt.lap(q, vt.post_ln);
 
-    // merger: the 2x2 concat is a stride reinterpretation of d_ln
-    if (!linear_dnnl(q, mm0.data, d_ln, hidden, n_out, hidden, d_mm0, mm0.N, nullptr, 1.f, mm0.N)) {
-        vit_gemm_launch(q, dev_ptr(mm0.data), mm0.type, mm0.N, hidden, d_ln, hidden, d_mm0, mm0.N, n_out, 1.f,
+    // merger: the 2x2 concat is a stride reinterpretation of d_ln.  Each crop
+    // contributes a whole multiple of C = M*M patch rows (np = C * n_out), so
+    // the reinterpretation never crosses a crop boundary.
+    if (!linear_dnnl(q, mm0.data, d_ln, hidden, n_out_total, hidden, d_mm0, mm0.N, nullptr, 1.f, mm0.N)) {
+        vit_gemm_launch(q, dev_ptr(mm0.data), mm0.type, mm0.N, hidden, d_ln, hidden, d_mm0, mm0.N, n_out_total, 1.f,
                         nullptr);
     }
     if (mm0_b) {
-        vit_add_bias_launch(q, d_mm0, mm0.N, devf(mm0_b), n_out, mm0.N);
+        vit_add_bias_launch(q, d_mm0, mm0.N, devf(mm0_b), n_out_total, mm0.N);
     }
     if (kind == model_profile::vision_kind::qwen2vl) {
-        vit_gelu_errf_launch(q, d_mm0, n_out * mm0.N);
+        vit_gelu_errf_launch(q, d_mm0, n_out_total * mm0.N);
     } else {
-        vit_gelu_launch(q, d_mm0, n_out * mm0.N);
+        vit_gelu_launch(q, d_mm0, n_out_total * mm0.N);
     }
-    if (!linear_dnnl(q, mm2.data, d_mm0, mm0.N, n_out, mm0.N, d_out, hp.proj_dim, nullptr, 1.f, hp.proj_dim)) {
-        vit_gemm_launch(q, dev_ptr(mm2.data), mm2.type, hp.proj_dim, mm0.N, d_mm0, mm0.N, d_out, hp.proj_dim, n_out,
-                        1.f, nullptr);
+    float * d_final = direct ? d_out : d_merged;
+    if (!linear_dnnl(q, mm2.data, d_mm0, mm0.N, n_out_total, mm0.N, d_final, hp.proj_dim, nullptr, 1.f,
+                     hp.proj_dim)) {
+        vit_gemm_launch(q, dev_ptr(mm2.data), mm2.type, hp.proj_dim, mm0.N, d_mm0, mm0.N, d_final, hp.proj_dim,
+                        n_out_total, 1.f, nullptr);
     }
     if (mm2_b) {
-        vit_add_bias_launch(q, d_out, hp.proj_dim, devf(mm2_b), n_out, hp.proj_dim);
+        vit_add_bias_launch(q, d_final, hp.proj_dim, devf(mm2_b), n_out_total, hp.proj_dim);
+    }
+    // Scatter each crop's contiguous slice into the caller's buffer at the
+    // requested output row.  out_rows are usually cumulative (MinerU), but the
+    // API allows holes, so this copy keeps the contract.  The single-image path
+    // writes straight into d_out above and skips this.
+    if (!direct) {
+        for (int i = 0; i < n_ins; i++) {
+            q.memcpy(d_out + (size_t)out_rows[i] * hp.proj_dim, d_merged + (size_t)merge_off[i] * hp.proj_dim,
+                     (size_t)ins[i].n_out * hp.proj_dim * sizeof(float));
+        }
     }
     vt.lap(q, vt.mm);
     q.wait();
@@ -2055,10 +2214,11 @@ void vision_model::encode_device(sycl::queue & q, const vision_input & in, float
         const double total =
             std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t_all0).count();
         si::logf(
-                "[vtime] np=%d n_out=%d L=%d: total=%.1f ms | patch=%.1f merger=%.1f post_ln=%.2f | "
-                "layers=%.1f (ln1=%.1f qkv=%.1f rope=%.1f attn=%.1f out=%.1f ln2=%.1f up=%.1f act=%.1f down=%.1f)\n",
-                np, n_out, hp.n_layer, total, vt.patch, vt.mm, vt.post_ln, vt.layers, vt.ln1, vt.qkv, vt.rope,
-                vt.attn, vt.out, vt.ln2, vt.up, vt.act, vt.down);
+                "[vtime] n=%d T=%d n_out=%d L=%d: total=%.1f ms | patch=%.1f merger=%.1f post_ln=%.2f | "
+                "layers=%.1f (ln1=%.1f qkv=%.1f rope=%.1f attn=%.1f out=%.1f ln2=%.1f up=%.1f act=%.1f "
+                "down=%.1f)\n",
+                n_ins, T, n_out_total, hp.n_layer, total, vt.patch, vt.mm, vt.post_ln, vt.layers, vt.ln1, vt.qkv,
+                vt.rope, vt.attn, vt.out, vt.ln2, vt.up, vt.act, vt.down);
     }
 }
 

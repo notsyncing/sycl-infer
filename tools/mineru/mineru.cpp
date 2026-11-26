@@ -136,14 +136,23 @@ struct model_bundle {
     sycl::queue * q = nullptr;
 };
 
-std::string ask(engine & e, model_bundle & mb, const std::vector<uint8_t> & rgb, int w, int h,
-                const std::string & instruction, const std::string & type, int max_tokens, bool debug) {
-    const bool mtime = si::env::flag("PF_MINERU_TIME");
-    auto now_ms = [] {
-        return std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now().time_since_epoch())
-            .count();
-    };
-    const double t_ask = mtime ? now_ms() : 0;
+double now_ms() {
+    return std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now().time_since_epoch())
+        .count();
+}
+
+// The three stages of `ask`, split so the batched content loop can preprocess
+// every crop before running a single vision encode, then generate each crop's
+// text from its slice of the shared embedding buffer.  The single-image path
+// below still calls them in the original order.
+struct ask_pre {
+    mm_image img;
+    vision_input vi;
+    int ow = 0, oh = 0, n_out = 0;
+};
+
+ask_pre ask_preprocess(model_bundle & mb, const std::vector<uint8_t> & rgb, int w, int h) {
+    ask_pre pre;
     image_preproc_cfg cfg;
     cfg.patch_size = mb.vm.hp.patch_size;
     cfg.merge = mb.vm.hp.merge;
@@ -153,25 +162,25 @@ std::string ask(engine & e, model_bundle & mb, const std::vector<uint8_t> & rgb,
         cfg.mean[c] = mb.vm.hp.mean[c];
         cfg.std[c] = mb.vm.hp.std[c];
     }
-    const mm_image img = mm_image_preprocess(rgb.data(), w, h, cfg);
-    const vision_input vi = vision_model::make_input(mb.vm, img);
-    const int ow = vi.out_w, oh = vi.out_h, n_out = vi.n_out;
-    if (n_out <= 0 || n_out > kMaxImgTokens) {
+    pre.img = mm_image_preprocess(rgb.data(), w, h, cfg);
+    pre.vi = vision_model::make_input(mb.vm, pre.img);
+    pre.ow = pre.vi.out_w;
+    pre.oh = pre.vi.out_h;
+    pre.n_out = pre.vi.n_out;
+    if (pre.n_out <= 0 || pre.n_out > kMaxImgTokens) {
         throw std::runtime_error("mineru: image token count outside the embedding budget");
     }
-    // PF_MINERU_TIME: per-image/per-block wall clock.  "prep" is the host
-    // preprocessing (crop/resize/normalize) that precedes the encoder; vision is
-    // the encoder call itself; "prefill" runs to the first sampled token (the
-    // text prompt forward plus the head) and "decode" is everything after it.
-    const double t_start = mtime ? now_ms() : 0;
-    mb.vm.encode_device(*mb.q, vi, mb.d_out);
-    const double t_vision = mtime ? now_ms() : 0;
+    return pre;
+}
+
+// ZERO/DUMP hooks operate on the crop's slice, whichever buffer it came from.
+void ask_embd_hooks(engine & e, model_bundle & mb, int n_out, float * d_embd) {
     if (si::env::flag("PF_MINERU_ZERO_EMBD")) {
-        mb.q->memset(mb.d_out, 0, (size_t)n_out * (size_t)e.m.hp.n_embd * sizeof(float)).wait();
+        mb.q->memset(d_embd, 0, (size_t)n_out * (size_t)e.m.hp.n_embd * sizeof(float)).wait();
     }
     if (const char * dp = si::env::str("PF_MINERU_DUMP_EMBD")) {
         std::vector<float> emb((size_t)n_out * (size_t)e.m.hp.n_embd);
-        mb.q->memcpy(emb.data(), mb.d_out, emb.size() * sizeof(float)).wait();
+        mb.q->memcpy(emb.data(), d_embd, emb.size() * sizeof(float)).wait();
         if (FILE * fp = std::fopen(dp, "wb")) {
             const int32_t hdr[2] = {n_out, e.m.hp.n_embd};
             std::fwrite(hdr, sizeof(hdr), 1, fp);
@@ -179,9 +188,15 @@ std::string ask(engine & e, model_bundle & mb, const std::vector<uint8_t> & rgb,
             std::fclose(fp);
         }
     }
+}
+
+std::string ask_generate(engine & e, model_bundle & mb, const ask_pre & pre, const std::string & instruction,
+                         const std::string & type, int max_tokens, bool debug, float * d_embd, double t_start,
+                         double t_vision, double t_ask, bool mtime) {
+    const int ow = pre.ow, oh = pre.oh, n_out = pre.n_out;
     if (debug) {
-        si::logf("[mineru] %s image %dx%d -> %dx%d (%d tokens)\n", type.c_str(), img.width, img.height, ow, oh,
-                n_out);
+        si::logf("[mineru] %s image %dx%d -> %dx%d (%d tokens)\n", type.c_str(), pre.img.width, pre.img.height, ow,
+                 oh, n_out);
     }
 
     const std::string rendered = render_prompt(instruction);
@@ -204,9 +219,9 @@ std::string ask(engine & e, model_bundle & mb, const std::vector<uint8_t> & rgb,
         }
         if (first >= 0) {
             si::logf("[mineru] prompt %d tokens, first image token %d, mrope t/h/w = %d/%d/%d, "
-                            "next text t=%d\n",
-                    n, first, p.mrope[first], p.mrope[n + first], p.mrope[2 * n + first],
-                    p.mrope[3 * n + first]);
+                             "next text t=%d\n",
+                     n, first, p.mrope[first], p.mrope[n + first], p.mrope[2 * n + first],
+                     p.mrope[3 * n + first]);
         }
     }
     if (si::env::flag("PF_MINERU_NOMROPE")) {
@@ -220,7 +235,7 @@ std::string ask(engine & e, model_bundle & mb, const std::vector<uint8_t> & rgb,
             p.mrope[(size_t)3 * n + i] = p.mrope[(size_t)i];
         }
     }
-    p.d_embd = mb.d_out;
+    p.d_embd = d_embd;
     p.embd.clear();
 
     gen_params gp;
@@ -243,11 +258,28 @@ std::string ask(engine & e, model_bundle & mb, const std::vector<uint8_t> & rgb,
         si::logf(
                 "[mineru-time] %-8s img=%dx%d n_out=%d prompt=%d gen=%zu | prep=%.1f vision=%.1f prefill=%.1f "
                 "decode=%.1f total=%.1f ms\n",
-                type.c_str(), img.width, img.height, n_out, (int)p.tokens.size(), ids.size(),
+                type.c_str(), pre.img.width, pre.img.height, n_out, (int)p.tokens.size(), ids.size(),
                 t_start - t_ask, t_vision - t_start, prefill, decode, t_end - t_ask);
     }
     return e.tk.decode(ids);
 }
+
+std::string ask(engine & e, model_bundle & mb, const std::vector<uint8_t> & rgb, int w, int h,
+                const std::string & instruction, const std::string & type, int max_tokens, bool debug) {
+    // PF_MINERU_TIME: per-image/per-block wall clock.  "prep" is the host
+    // preprocessing (crop/resize/normalize) that precedes the encoder; vision is
+    // the encoder call itself; "prefill" runs to the first sampled token (the
+    // text prompt forward plus the head) and "decode" is everything after it.
+    const bool mtime = si::env::flag("PF_MINERU_TIME");
+    const double t_ask = mtime ? now_ms() : 0;
+    const ask_pre pre = ask_preprocess(mb, rgb, w, h);
+    const double t_start = mtime ? now_ms() : 0;
+    mb.vm.encode_device(*mb.q, pre.vi, mb.d_out);
+    const double t_vision = mtime ? now_ms() : 0;
+    ask_embd_hooks(e, mb, pre.n_out, mb.d_out);
+    return ask_generate(e, mb, pre, instruction, type, max_tokens, debug, mb.d_out, t_start, t_vision, t_ask, mtime);
+}
+
 
 } // namespace
 
@@ -370,39 +402,118 @@ int run_mineru(engine & e, const std::string & mmproj_path, const std::string & 
         std::vector<mineru_block> blocks = mineru_parse_layout(layout_raw);
 
         // ---- step 2: content per block ----
+        // PF_MINERU_BATCH_VISION (I3 option B, default on; =0 restores the
+        // original per-crop loop): prepare every
+        // content crop, then run one vision encode over the concatenation so
+        // the oneDNN linears see 1-2 M shapes instead of one per crop.  RoPE and
+        // attention stay per crop inside encode_device_batch.  The default path
+        // is the original per-crop ask() below, unchanged.
+        const bool batch_vision = si::env::i32("PF_MINERU_BATCH_VISION", 1) == 1;
         const char * skip_types[] = {"list", "equation_block", "image_block"};
-        for (mineru_block & b : blocks) {
-            bool skip = false;
-            for (const char * s : skip_types) {
-                if (b.type == s) {
+        if (batch_vision) {
+            struct job {
+                mineru_block * b;
+                ask_pre pre;
+                double t0;
+            };
+            const double t_ask2 = mtime ? now_ms() : 0;
+            std::vector<job> jobs;
+            for (mineru_block & b : blocks) {
+                bool skip = false;
+                for (const char * s : skip_types) {
+                    if (b.type == s) {
+                        skip = true;
+                    }
+                }
+                if (!opt.only_type.empty() && b.type != opt.only_type) {
                     skip = true;
                 }
+                if (skip) {
+                    continue;
+                }
+                const int x0 = (int)std::floor(b.bbox[0] * w), y0 = (int)std::floor(b.bbox[1] * h);
+                const int x1 = (int)std::ceil(b.bbox[2] * w), y1 = (int)std::ceil(b.bbox[3] * h);
+                const int cx0 = std::max(0, std::min(x0, w - 1));
+                const int cy0 = std::max(0, std::min(y0, h - 1));
+                const int cx1 = std::max(cx0 + 1, std::min(x1, w));
+                const int cy1 = std::max(cy0 + 1, std::min(y1, h));
+                std::vector<uint8_t> crop = crop_rgb(rgb, w, h, cx0, cy0, cx1, cy1);
+                int cw = cx1 - cx0;
+                int ch = cy1 - cy0;
+                if (b.angle != 0) {
+                    crop = rotate_rgb(crop, cw, ch, b.angle, cw, ch);
+                }
+                crop = resize_by_need(crop, cw, ch, cw, ch);
+                const double t0 = mtime ? now_ms() : 0;
+                jobs.push_back({&b, ask_preprocess(mb, crop, cw, ch), t0});
             }
-            if (!opt.only_type.empty() && b.type != opt.only_type) {
-                skip = true;
+            int total_n_out = 0;
+            for (const job & j : jobs) {
+                total_n_out += j.pre.n_out;
             }
-            if (skip) {
-                continue;
+            // mb.d_out was allocated with kMaxImgTokens rows at :295; out_rows
+            // are cumulative so every crop's slice fits in it.
+            if (total_n_out > kMaxImgTokens) {
+                throw std::runtime_error("mineru: batched content tokens exceed the embedding budget");
             }
-            const int x0 = (int)std::floor(b.bbox[0] * w), y0 = (int)std::floor(b.bbox[1] * h);
-            const int x1 = (int)std::ceil(b.bbox[2] * w), y1 = (int)std::ceil(b.bbox[3] * h);
-            const int cx0 = std::max(0, std::min(x0, w - 1));
-            const int cy0 = std::max(0, std::min(y0, h - 1));
-            const int cx1 = std::max(cx0 + 1, std::min(x1, w));
-            const int cy1 = std::max(cy0 + 1, std::min(y1, h));
-            std::vector<uint8_t> crop = crop_rgb(rgb, w, h, cx0, cy0, cx1, cy1);
-            int cw = cx1 - cx0;
-            int ch = cy1 - cy0;
-            if (b.angle != 0) {
-                crop = rotate_rgb(crop, cw, ch, b.angle, cw, ch);
+            std::vector<vision_input> vis(jobs.size());
+            std::vector<int> out_rows(jobs.size());
+            int row = 0;
+            for (size_t i = 0; i < jobs.size(); i++) {
+                vis[i] = jobs[i].pre.vi;
+                out_rows[i] = row;
+                row += jobs[i].pre.n_out;
             }
-            crop = resize_by_need(crop, cw, ch, cw, ch);
-            b.content = ask(e, mb, crop, cw, ch, content_prompt(b.type), b.type, opt.max_tokens, opt.debug);
-            if (opt.debug) {
-                si::logf("[mineru] %s %.3f %.3f %.3f %.3f -> %zu bytes\n", b.type.c_str(), b.bbox[0],
-                        b.bbox[1], b.bbox[2], b.bbox[3], b.content.size());
+            if (!jobs.empty()) {
+                mb.vm.encode_device_batch(*mb.q, vis.data(), (int)vis.size(), out_rows.data(), mb.d_out);
+            }
+            const double t_v1 = mtime ? now_ms() : 0;
+            for (size_t i = 0; i < jobs.size(); i++) {
+                job & j = jobs[i];
+                float * d_embd = mb.d_out + (size_t)out_rows[i] * (size_t)e.m.hp.n_embd;
+                ask_embd_hooks(e, mb, j.pre.n_out, d_embd);
+                j.b->content = ask_generate(e, mb, j.pre, content_prompt(j.b->type), j.b->type, opt.max_tokens,
+                                            opt.debug, d_embd, j.t0, t_v1, t_ask2, mtime);
+                if (opt.debug) {
+                    si::logf("[mineru] %s %.3f %.3f %.3f %.3f -> %zu bytes\n", j.b->type.c_str(), j.b->bbox[0],
+                             j.b->bbox[1], j.b->bbox[2], j.b->bbox[3], j.b->content.size());
+                }
+            }
+        } else {
+            for (mineru_block & b : blocks) {
+                bool skip = false;
+                for (const char * s : skip_types) {
+                    if (b.type == s) {
+                        skip = true;
+                    }
+                }
+                if (!opt.only_type.empty() && b.type != opt.only_type) {
+                    skip = true;
+                }
+                if (skip) {
+                    continue;
+                }
+                const int x0 = (int)std::floor(b.bbox[0] * w), y0 = (int)std::floor(b.bbox[1] * h);
+                const int x1 = (int)std::ceil(b.bbox[2] * w), y1 = (int)std::ceil(b.bbox[3] * h);
+                const int cx0 = std::max(0, std::min(x0, w - 1));
+                const int cy0 = std::max(0, std::min(y0, h - 1));
+                const int cx1 = std::max(cx0 + 1, std::min(x1, w));
+                const int cy1 = std::max(cy0 + 1, std::min(y1, h));
+                std::vector<uint8_t> crop = crop_rgb(rgb, w, h, cx0, cy0, cx1, cy1);
+                int cw = cx1 - cx0;
+                int ch = cy1 - cy0;
+                if (b.angle != 0) {
+                    crop = rotate_rgb(crop, cw, ch, b.angle, cw, ch);
+                }
+                crop = resize_by_need(crop, cw, ch, cw, ch);
+                b.content = ask(e, mb, crop, cw, ch, content_prompt(b.type), b.type, opt.max_tokens, opt.debug);
+                if (opt.debug) {
+                    si::logf("[mineru] %s %.3f %.3f %.3f %.3f -> %zu bytes\n", b.type.c_str(), b.bbox[0],
+                             b.bbox[1], b.bbox[2], b.bbox[3], b.content.size());
+                }
             }
         }
+
 
         // ---- JSON ----
         auto esc = [](const std::string & s) {

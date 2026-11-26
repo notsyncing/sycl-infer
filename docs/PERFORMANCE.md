@@ -887,9 +887,15 @@ reordering or batching:
   `29/2020`, `铜箔/HM9000` vs `钢带/HMMHPL`, 2-5 of 14 blocks across runs).
   int8 oneDNN QK/PV (1.38 s) changed the page md5 and was nondeterministic.
   Both stay opt-in/off.
-* **content vision 1.31 s**: 21 different small M shapes each create their own
-  oneDNN primitives; batching the crops or an M-bucket ladder is the next
-  bit-exact step, worth ~0.5-1 s.
+* **content vision**: 21 crops are now encoded in one `encode_device_batch` call
+  (`PF_MINERU_BATCH_VISION`, default on; `=0` restores the per-crop loop). RoPE
+  and attention stay per crop with row offsets; all linears and per-row kernels
+  see the concatenated rows, so oneDNN builds only 1-2 M shapes instead of 21.
+  On one A770, AOT Release, unlocked clocks, the 21-crop encode drops from
+  **1.13 s to ~0.84 s (-26 %)** and the page wall from **12.09 to 11.75 s
+  (-2.8 %)**; the four page md5s are byte-identical to the reference. An
+  M-bucket padding alternative was measured **42 % slower** and stays off
+  (`PF_VIT_M_BUCKET`, see §10).
 * **load 1.65 s vs ~1.0 s**: the remaining int8 conversion (~0.85 s total); a
   preconverted cache was rejected (unversioned key surface / wrong-output
   risk).  `PF_I8_SPLITK` (split-K for the narrow int8 decode GEMV) is off: it
@@ -1208,3 +1214,21 @@ greedy:
   pageable copies).
 
 These are superseded by the cells in §5.4 (decode 124-136 ms/token, prefill 133-172 ms/token).
+
+### Vision M-bucket ladder (`PF_VIT_M_BUCKET`)
+
+Measured on one A770, AOT Release, the same 1036x1036 bank page as §7.4, one
+process per cell, warm page cache, greedy, `--max-tokens 1024`. Padding each
+vision oneDNN linear's M to {64,128,256,512,1024} is bit-exact: all four page
+md5s are `c79d2d222d6d90763f0d25c5ffb5269a`, and the model-free unit test
+(`test_vit_m_bucket`) reports `max|diff|=0` on all nine residual/alpha/stride
+cases. The padded rows cost more than the saved primitive creations:
+
+| phase | unpadded | padded |
+|---|---:|---:|
+| layout vision | 2 533 ms | 2 679 ms |
+| 21 crop vision (sum) | 1 129 ms | 6 197 ms |
+| page wall | 12.10 s | 17.27 s (+42 %) |
+
+The extra scratch is 60 MiB of device USM. The switch stays off; a future
+crop-batching path needs a vision-API change that preserves output positions.

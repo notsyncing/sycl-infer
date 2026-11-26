@@ -255,13 +255,35 @@ struct vision_model {
     // the largest image seen (bounded by kMaxImgPatches).
     void encode_device(sycl::queue & q, const vision_input & in, float * d_out);
 
+    // Batched vision forward (PF_MINERU_BATCH_VISION / I3 option B).  `ins[i]`
+    // are the crops to encode; `out_rows[i]` is crop i's first output row in
+    // `d_out` (units of proj_dim rows).  `d_out` must hold at least
+    // (max out_rows[i] + ins[i].n_out) * proj_dim floats.  All row-independent
+    // work (the patch GEMM, every linear, the norms and the merger) runs once
+    // over the concatenation of all crops; RoPE and attention stay per crop
+    // because they read a crop's 2-D geometry.  qwen towers only (deepseek41v
+    // has a different forward and is refused for n_ins > 1).  Only the qwen
+    // kernels are shared with encode_device, so the two paths cannot drift.
+    void encode_device_batch(sycl::queue & q, const vision_input * ins, int n_ins, const int * out_rows,
+                             float * d_out);
+
     // device scratch (owned by this model)
     void * d_patch_w = nullptr;
     float *d_patch_in = nullptr, *d_x = nullptr, *d_ln = nullptr, *d_qkv = nullptr;
     float *d_attn = nullptr, *d_ffn = nullptr, *d_mm0 = nullptr, *d_pos = nullptr;
+    // contiguous merger output for encode_device_batch; scattered into the
+    // caller's d_out at out_rows[i] after mm2 (a single M shape for every crop)
+    float *d_merged = nullptr;
     // deepseek41v only: SwiGLU gate, and the projector's intermediate grid
     float *d_gate = nullptr, *d_grid = nullptr;
     int scratch_patches = 0;
+    int scratch_out = 0;
+    // PF_VIT_M_BUCKET: padding scratch for the oneDNN int8 linears.  Every x /
+    // out / residual argument is sized to exactly T rows, so padding M cannot
+    // be done in place.  One allocation per model (upload, not encode, which is
+    // not graphed): rows = kMaxB*kMaxT, cols = max K/N of every vision linear.
+    float *d_pad_x = nullptr, *d_pad_out = nullptr, *d_pad_res = nullptr;
+    int pad_rows = 0, pad_cols = 0;
 };
 
 // dequantize helpers shared with the device path
