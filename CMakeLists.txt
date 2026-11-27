@@ -888,6 +888,10 @@ if(BUILD_TESTING)
         # with a reason and the test that covers it).  See AGENTS.md.
         add_test(NAME kernel_coverage COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/ci/check_kernel_coverage.py)
         set_tests_properties(kernel_coverage PROPERTIES LABELS "hermetic")
+        # Every PF_* env read in src/ has a documented A/B reference, or an
+        # explicit allowlist row for an internal/diagnostic knob.  Hermetic.
+        add_test(NAME env_docs COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/ci/check_env_docs.py)
+        set_tests_properties(env_docs PROPERTIES LABELS "hermetic")
     endif()
     if(NOT SI_ROUTER_ONLY)
         # The CLI's own contract: --help exits 0 and documents the flags a

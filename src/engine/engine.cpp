@@ -2250,20 +2250,43 @@ bool engine::moe_gate_up_u4(int dev, int moe_il, const moe_t & M, int n_tok, int
         return true;
     }
 
-    // ---- prefill: grouped u4 GEMM, one launch for the whole layer ----
-    // Opt-in (PF_MOE_GRP_U4=1).  The kernel is exact and avoids the per-tile
-    // activation quantize entirely, but on this 64-EU Xe2 part it measures
-    // 0.76 T-MAC/s against the per-expert oneDNN u4 matmul's ~1.2 (see the
-    // report in docs/PERFORMANCE.md), so the oneDNN path stays the default.
-    // The grouped kernel writes d_moe_h in pair-id order; the CSR prefill below
-    // does not.  It is therefore only usable when the down bank (which defines
-    // the order) is off.
     // Whether the down bank is present decides the *order* of d_moe_h (CSR
     // pair position for the int8 bank, pair id for the tiled path), not
     // whether the fused gate/up store can be used.
     const bool csr = moe_down_i8_bank_ok(dev, moe_il) && !moe_host_split();
 
-    // ---- prefill: per-expert oneDNN u4 GEMM over 64-row tiles ----
+    // ---- prefill grouped u4 GEMM (default on; PF_MOE_GRP_U4_PF=0 restores the per-expert oneDNN loop) ----
+    // One launch per projection over every (active expert, column block) of
+    // the layer, with the CSR schedule read on the device: no host D2H, no
+    // qq.wait(), no per-expert oneDNN dispatch and no per-tile quantize.  It
+    // computes the bank's own u4 expression (a different accumulation order),
+    // so PF_MOE_GRP_U4_PF=0 restores the oneDNN path below.  The
+    // kernel writes pair-id rows; when the int8 down bank consumes CSR rows a
+    // single scatter through the pos map restores that layout.  Any missing
+    // prerequisite (shape, SLM, scratch) declines and falls through.
+    if (mode != 0 && si::env::i32("PF_MOE_GRP_U4_PF", 1) != 0 && A.g2 && A.xq && A.asa && A.xs && (!csr || A.pos)) {
+        act_quant_grp_run(qq, d_xnorm, K, n_tok, K, A.xq, A.asa, A.xs);
+        // gate into A.g2 at pair-id rows (stride N); the up launch reads that
+        // gate back and writes silu(gate)*up either straight to d_moe_h (when
+        // down keeps pair-id order) or back into A.g2 for the CSR scatter.
+        float * up_out = csr ? A.g2 : d_moe_h;
+        if (moe_grp_u4_launch(qq, bank_g, gp, d_moe_off, d_moe_pair, d_moe_active, d_moe_nact, m.hp.n_expert, A.xq,
+                              A.asa, A.xs, A.g2, N, K, N, k, nullptr) &&
+            moe_grp_u4_launch(qq, bank_g, gp, d_moe_off, d_moe_pair, d_moe_active, d_moe_nact, m.hp.n_expert, A.xq,
+                              A.asa, A.xs, up_out, N, K, N, k, A.g2, 1)) {
+            if (csr) {
+                // d_moe_pos[pair id] = CSR position: permute the kernel's
+                // pair-id rows into the layout moe_down_i8 and the weighted
+                // reduction consume.
+                moe_scatter_launch(qq, A.g2, d_moe_pos, 0, n_pairs, N, d_moe_h, N);
+            }
+            return true;
+        }
+        // Declined by the launcher: fall through to the exact oneDNN path.
+        // The extra quantize above is benign (it is per row and deterministic).
+    }
+
+    // ---- prefill default: per-expert oneDNN u4 GEMM over 64-row tiles ----
     std::vector<int32_t> active((size_t)m.hp.n_expert + 1), off((size_t)m.hp.n_expert + 1);
     int32_t nact = 0;
     qq.memcpy(&nact, d_moe_nact, sizeof(int32_t));

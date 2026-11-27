@@ -114,7 +114,7 @@ template <int BM, int BN, int TC>
 void grp_u4_impl(queue & q, const uint8_t * bank, size_t plane_bytes, const int32_t * off,
                  const int32_t * pair, const int32_t * active, const int32_t * n_active, int n_act_max,
                  const int8_t * xq, const uint16_t * asa, const float * xs, float * out, int out_stride, int K,
-                 int N, int top_k, const float * gate, int abl) {
+                  int N, int top_k, const float * gate, int abl, int proj) {
     constexpr int TM = shape<BM, BN, TC>::TM;
     constexpr int kTX = shape<BM, BN, TC>::TX;
     const int nblk = N / BN;
@@ -158,9 +158,10 @@ void grp_u4_impl(queue & q, const uint8_t * bank, size_t plane_bytes, const int3
             const int m0 = mg * TM;
             const int c0 = cg * TC;
             const size_t col0 = (size_t)cb * BN;
-            const uint8_t * plane = bank + (size_t)e * plane_bytes;
-            const uint16_t * scl = reinterpret_cast<const uint16_t *>(plane + vb);
-            const uint16_t * ofl = scl + (size_t)ngw * (size_t)N;
+            const uint8_t * exp = bank + (size_t)e * plane_bytes;
+            const uint8_t * plane = exp + (size_t)proj * vb;
+            const uint16_t * scl = reinterpret_cast<const uint16_t *>(exp + 2 * vb);
+            const uint16_t * ofl = scl + (size_t)ngw * (size_t)(2 * N);
 
             for (int pt = 0; pt * BM < np; pt++) {
                 const int pbase = pt * BM;
@@ -196,7 +197,7 @@ void grp_u4_impl(queue & q, const uint8_t * bank, size_t plane_bytes, const int3
                     for (int i = tid; do_stage && i < kKG * BN; i += kTX) {
                         const int g = i / BN;
                         const int n = i - g * BN;
-                        const size_t s = (size_t)((kc0 / 32 + g) >> gs) * (size_t)N + col0 + n;
+                        const size_t s = (size_t)((kc0 / 32 + g) >> gs) * (size_t)(2 * N) + (size_t)proj * (size_t)N + col0 + n;
                         scs[i] = scl[s];
                         ofs[i] = ofl[s];
                     }
@@ -322,7 +323,7 @@ void grp_u4_impl(queue & q, const uint8_t * bank, size_t plane_bytes, const int3
 bool moe_grp_u4_launch(queue & q, const uint8_t * bank, size_t plane_bytes, const int32_t * off,
                        const int32_t * pair, const int32_t * active, const int32_t * n_active, int n_act_max,
                        const int8_t * xq, const uint16_t * asa, const float * xs, float * out, int out_stride, int K,
-                       int N, int top_k, const float * gate) {
+                        int N, int top_k, const float * gate, int proj) {
     if (bank == nullptr || off == nullptr || pair == nullptr || active == nullptr || n_active == nullptr ||
         xq == nullptr || asa == nullptr || xs == nullptr || out == nullptr) {
         return false;
@@ -343,20 +344,20 @@ bool moe_grp_u4_launch(queue & q, const uint8_t * bank, size_t plane_bytes, cons
     if (bn == 64) {
         if (bm == 64) {
             grp_u4_impl<64, 64, 2>(q, bank, plane_bytes, off, pair, active, n_active, n_act_max, xq, asa, xs, out,
-                                   out_stride, K, N, top_k, gate, abl);
+                                   out_stride, K, N, top_k, gate, abl, proj);
         } else {
             grp_u4_impl<32, 64, 2>(q, bank, plane_bytes, off, pair, active, n_active, n_act_max, xq, asa, xs, out,
-                                   out_stride, K, N, top_k, gate, abl);
+                                   out_stride, K, N, top_k, gate, abl, proj);
         }
     } else if (bm == 64) {
         grp_u4_impl<64, 128, 4>(q, bank, plane_bytes, off, pair, active, n_active, n_act_max, xq, asa, xs, out,
-                                out_stride, K, N, top_k, gate, abl);
+                                out_stride, K, N, top_k, gate, abl, proj);
     } else if (bm == 16) {
         grp_u4_impl<16, 128, 4>(q, bank, plane_bytes, off, pair, active, n_active, n_act_max, xq, asa, xs, out,
-                                out_stride, K, N, top_k, gate, abl);
+                                out_stride, K, N, top_k, gate, abl, proj);
     } else {
         grp_u4_impl<32, 128, 4>(q, bank, plane_bytes, off, pair, active, n_active, n_act_max, xq, asa, xs, out,
-                                out_stride, K, N, top_k, gate, abl);
+                                out_stride, K, N, top_k, gate, abl, proj);
     }
     return true;
 }

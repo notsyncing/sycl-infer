@@ -37,8 +37,11 @@
 //                      cards' bank budgets (defaults split --moe-vram-mb by the
 //                      same ratio).  PF_DS41_ABL=nomoe|noattn|nohead is a
 //                      wrong-output timing ablation.
+//   PF_DS41_BATCH_PF=8|16|32  opt-in layer-major prefill that batches the dense
+//                      linears over the chunk (default 0 = the per-token loop).
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -64,6 +67,7 @@
 #include "ds41_iq2_tables.h"
 #include "dnnl_gemm.h"
 #include "engine.h"
+#include "arch/deepseek41/dense_store.h"
 #include "arch/deepseek41/forward.h"
 #include "arch/deepseek41/accessors.h"
 #include "arch/deepseek41/hparams.h"
@@ -416,6 +420,22 @@ struct ds41_gpu_state {
     };
     std::vector<devbuf> dv;
 
+    // Opt-in batched-prefill scratch: one row slot per token of the chunk.
+    // The per-token elementwise state (mHC mixes, compressor, indexer, MLA,
+    // router, experts) keeps using the existing devbuf scratch; only the
+    // cross-layer hidden state and the dense GEMM operands are array-shaped.
+    struct chunkbuf {
+        float *h = nullptr, *res = nullptr, *pre = nullptr, *x = nullptr, *qr = nullptr;
+        float *qb = nullptr, *kvrow = nullptr, *ob = nullptr, *og = nullptr;
+        float *g = nullptr, *u = nullptr, *sh = nullptr, *sfn = nullptr, *y = nullptr;
+        float *a_pre = nullptr, *a_post = nullptr, *a_comb = nullptr;
+        float *f_pre = nullptr, *f_post = nullptr, *f_comb = nullptr;
+        float *mixes = nullptr, *parts = nullptr;
+    };
+    std::vector<chunkbuf> cb;
+    int batch_m = 0;
+    float *hstage_chunk = nullptr, *pstage_chunk = nullptr;
+
     // ---- per-layer window rings (allocated on the owning device) ----------
     std::vector<float *> win;
     std::vector<int32_t *> winpos;
@@ -536,21 +556,28 @@ struct ds41_gpu_state {
     void gemv_calls(int dev, uint32_t type, std::vector<gemv_seg> & segs);
     void gemv1(int dev, const void * w, uint32_t type, int K, int N, const float * x, float * out,
                const float * residual = nullptr, float alpha = 1.f, int out_stride = 0);
+    void gemv1_rows(int dev, const void * w, uint32_t type, int K, int N, const float * x, int x_stride,
+                    float * out, int out_stride, int M, const float * residual = nullptr, float alpha = 1.f);
     void rms(int dev, const float * x, const void * w, float * out, int n);
     void rms_rows(int dev, const float * x, const void * w, float * out, int rows, int n);
 
     // forward pieces
     void forward_token(int tok, bool want_logits, const mm_prompt * mm);
+    void forward_chunk(const int * toks, int M, const mm_prompt * mm);
+    void forward_chunk_piece(const int * toks, int M, const mm_prompt * mm);
     void attention(int li, int dev, const float * x, float * o);
     void push_kvsrc(int li, int dev, const float * x);
     void append_src(int li, int sidx, const float * latent, int block);
     void index_select(int li, int dev, const float * x, const float * qr);
-    void moe(int li, int dev, const float * x, float * y);
+    void moe(int li, int dev, const float * x, float * y, bool do_shared = true,
+             const float * shared_acc = nullptr);
     int bank_slot(int li, int iexp, int card = -1);
-    void engram_apply(int li, int dev);
+    void engram_apply(int li, int dev, float * h);
 
     void handoff(int from, int to);
+    void handoff_chunk(int from, int to, int M);
     void head(int dev);
+    void head_rows(int dev, const float * h, const float * pre);
 
     void route_one(int li, const float * x, int dev, int32_t * ids, float * wts);
 };
@@ -562,6 +589,7 @@ ds41_gpu_state::ds41_gpu_state(engine & en)
     stats = si::env::flag("PF_DS41_STATS");
     timing = si::env::i32("PF_DS41_TIME", 0);
     dbg = si::env::flag("PF_DS41_DEBUG");
+    batch_m = ds41_batch_pf_m();
     if (const char * ab = si::env::str("PF_DS41_ABL")) {
         abl_nomoe = std::strstr(ab, "nomoe") != nullptr;
         abl_noattn = std::strstr(ab, "noattn") != nullptr;
@@ -624,6 +652,7 @@ ds41_gpu_state::ds41_gpu_state(engine & en)
 
     // ---- per-device scratch ----------------------------------------------
     dv.resize((size_t)ndev);
+    cb.resize((size_t)ndev);
     for (int i = 0; i < ndev; i++) {
         devbuf & t = dv[(size_t)i];
         t.idx = i;
@@ -685,6 +714,37 @@ ds41_gpu_state::ds41_gpu_state(engine & en)
         t.maxclen = (size_t)max_seq + 2;
         t.tab = alloc_dev<ds41_iq2_tables>(i, 1, "iq2 tables");
 
+        if (batch_m > 0) {
+            // ~20 MB/card at M=32, all reused across layers.  The per-token
+            // elementwise scratch stays in devbuf; only operands that must be
+            // live for all M rows at once are array-shaped here.
+            chunkbuf & C = cb[i];
+            const size_t b = (size_t)batch_m;
+            auto ca = [&](size_t rows, const char * what) { return alloc_dev<float>(i, b * rows, what); };
+            C.h = ca((size_t)hc * (size_t)dim, "pf h");
+            C.res = ca((size_t)hc * (size_t)dim, "pf res");
+            C.pre = ca((size_t)hc, "pf pre");
+            C.x = ca((size_t)dim, "pf x");
+            C.qr = ca((size_t)q_lora, "pf qr");
+            C.qb = ca((size_t)H * (size_t)D, "pf q");
+            C.kvrow = ca((size_t)D, "pf kv");
+            C.ob = ca((size_t)H * (size_t)D, "pf o");
+            C.og = ca((size_t)out_g * (size_t)out_rank, "pf og");
+            C.g = ca((size_t)ff, "pf gate");
+            C.u = ca((size_t)ff, "pf up");
+            C.sh = ca((size_t)ffsh, "pf shared");
+            C.sfn = ca((size_t)dim, "pf shared down");
+            C.y = ca((size_t)dim, "pf moe out");
+            C.a_pre = ca((size_t)hc, "pf a pre");
+            C.a_post = ca((size_t)hc, "pf a post");
+            C.a_comb = ca((size_t)hc * (size_t)hc, "pf a comb");
+            C.f_pre = ca((size_t)hc, "pf f pre");
+            C.f_post = ca((size_t)hc, "pf f post");
+            C.f_comb = ca((size_t)hc * (size_t)hc, "pf f comb");
+            C.mixes = ca((size_t)hc_mix, "pf mixes");
+            C.parts = ca((size_t)ds41_hc_mix_partials(hc), "pf partials");
+        }
+
         t.q->memcpy(t.fwin, freq_win, 32 * sizeof(float));
         t.q->memcpy(t.fcomp, freq_comp, 32 * sizeof(float));
         ds41_iq2_tables htab;
@@ -706,6 +766,11 @@ ds41_gpu_state::ds41_gpu_state(engine & en)
                                               (size_t)out_rank, (size_t)H * (size_t)D,
                                               (size_t)(hc + 1) * (size_t)dim, (size_t)idx_nh * (size_t)idx_hd});
     sstage = (float *)alloc_host(sstage_n * sizeof(float), "d2h staging");
+    if (batch_m > 0) {
+        hstage_chunk = (float *)alloc_host((size_t)batch_m * (size_t)hc * (size_t)dim * sizeof(float),
+                                           "pf h handoff");
+        pstage_chunk = (float *)alloc_host((size_t)batch_m * (size_t)hc * sizeof(float), "pf pre handoff");
+    }
     if (split_exp) {
         xp_stage = (float *)alloc_host((size_t)dim * sizeof(float), "peer x staging");
         pacc_host = (float *)alloc_host((size_t)topk * (size_t)dim * sizeof(float), "peer acc staging");
@@ -1056,6 +1121,12 @@ void ds41_gpu_state::gemv1(int dev, const void * w, uint32_t type, int K, int N,
     gemv_calls(dev, type, one);
 }
 
+void ds41_gpu_state::gemv1_rows(int dev, const void * w, uint32_t type, int K, int N, const float * x, int x_stride,
+                                float * out, int out_stride, int M, const float * residual, float alpha) {
+    ds41_gemv_rows(Q(dev), e.dnnl_for(dev), DV(dev).dsegs, w, type, K, N, x, x_stride, out, out_stride, M,
+                   residual, alpha);
+}
+
 void ds41_gpu_state::rms(int dev, const float * x, const void * w, float * out, int n) {
     rmsnorm_launch(Q(dev), x, (const float *)wp(dev, w), out, 1, n, hp.rms_eps);
 }
@@ -1099,7 +1170,7 @@ void ds41_gpu_state::reset_state() {
 // ===========================================================================
 // Engram (host hash + gather, device projection/apply)
 // ===========================================================================
-void ds41_gpu_state::engram_apply(int li, int dev) {
+void ds41_gpu_state::engram_apply(int li, int dev, float * h) {
     const layer_t & L = m.layers[(size_t)li];
     const int ncol = d.ple_n_heads;
     const int hd = d.ple_head_dim;
@@ -1144,8 +1215,8 @@ void ds41_gpu_state::engram_apply(int li, int dev) {
     t.q->memcpy(t.eng_ev, ev.data(), ev.size() * sizeof(float)).wait();
     gemv1(dev, wk(dev, ds41_layer_of(L).engram_kv.data), ds41_layer_of(L).engram_kv.type, ds41_layer_of(L).engram_kv.K, ds41_layer_of(L).engram_kv.N,
           t.eng_ev, t.eng_kv);
-    engram_dot_launch(*t.q, t.h, t.eng_kv, (const float *)wp(dev, ds41_layer_of(L).engram_gate), hc, dim, t.eng_g);
-    engram_add_launch(*t.q, t.h, t.eng_kv, t.eng_g, hc, dim);
+    engram_dot_launch(*t.q, h, t.eng_kv, (const float *)wp(dev, ds41_layer_of(L).engram_gate), hc, dim, t.eng_g);
+    engram_add_launch(*t.q, h, t.eng_kv, t.eng_g, hc, dim);
 }
 
 // ===========================================================================
@@ -1524,7 +1595,7 @@ void ds41_gpu_state::route_one(int li, const float * x, int dev, int32_t * ids, 
     }
 }
 
-void ds41_gpu_state::moe(int li, int dev, const float * x, float * y) {
+void ds41_gpu_state::moe(int li, int dev, const float * x, float * y, bool do_shared, const float * shared_acc) {
     const layer_t & L = m.layers[(size_t)li];
     devbuf & t = DV(dev);
     sycl::queue & q = *t.q;
@@ -1621,6 +1692,12 @@ void ds41_gpu_state::moe(int li, int dev, const float * x, float * y) {
         }
     }
 
+    if (!do_shared) {
+        // The batched prefill computed the shared FFN for the whole chunk
+        // already; keep the same add order (routed first, shared last).
+        yadd_launch(q, y, shared_acc, 1.f, dim);
+        return;
+    }
     // shared expert (ungated add, same one-sided clamp family)
     const float slim = d.swiglu_clamp_shexp[li];
     gemv1(dev, wk(dev, L.ffn_gate.data), L.ffn_gate.type, L.ffn_gate.K, L.ffn_gate.N, x, t.g);
@@ -1645,10 +1722,26 @@ void ds41_gpu_state::handoff(int from, int to) {
     Q(to).memcpy(DV(to).pre_prev, pstage, pb).wait();
 }
 
+void ds41_gpu_state::handoff_chunk(int from, int to, int M) {
+    if (from == to) {
+        return;
+    }
+    const size_t hb = (size_t)M * (size_t)hc * (size_t)dim * sizeof(float);
+    const size_t pb = (size_t)M * (size_t)hc * sizeof(float);
+    Q(from).memcpy(hstage_chunk, cb[(size_t)from].h, hb).wait();
+    Q(from).memcpy(pstage_chunk, cb[(size_t)from].pre, pb).wait();
+    Q(to).memcpy(cb[(size_t)to].h, hstage_chunk, hb).wait();
+    Q(to).memcpy(cb[(size_t)to].pre, pstage_chunk, pb).wait();
+}
+
 void ds41_gpu_state::head(int dev) {
+    head_rows(dev, DV(dev).h, DV(dev).pre_prev);
+}
+
+void ds41_gpu_state::head_rows(int dev, const float * h, const float * pre) {
     devbuf & t = DV(dev);
     sycl::queue & q = *t.q;
-    ds41_hc_pre_launch(q, t.h, t.pre_prev, t.mixx, hc, dim);
+    ds41_hc_pre_launch(q, h, pre, t.mixx, hc, dim);
     rms(dev, t.mixx, m.output_norm, t.xn, dim);
     gemv1(dev, wk(dev, m.output.data), m.output.type, m.output.K, m.output.N, t.xn, t.logits);
 }
@@ -1704,7 +1797,7 @@ void ds41_gpu_state::forward_token(int tok, bool want_logits, const mm_prompt * 
         sycl::queue & q = *t.q;
 
         if (d.is_ple[li] && !is_img) {
-            engram_apply(li, dev);
+            engram_apply(li, dev, t.h);
         }
         // res = h
         q.memcpy(t.res, t.h, (size_t)hc * (size_t)dim * sizeof(float));
@@ -1823,6 +1916,255 @@ void ds41_gpu_state::forward_token(int tok, bool want_logits, const mm_prompt * 
     }
 }
 
+// ===========================================================================
+// Opt-in batched dense prefill (PF_DS41_BATCH_PF)
+// ===========================================================================
+// Layer-major walk over a chunk of M tokens.  Only the dense linears are
+// batched; everything with per-token state (the window/compressor/indexer/
+// MLA, the router's host top-6, the routed experts, Engram's 110 GiB host
+// gather) runs in a token loop inside the layer.  All M rows of the recurrent
+// state and of the dense operands live in chunkbuf and are carried across
+// layers; the small per-token elementwise scratch stays in devbuf and is
+// reused by the loops (hence the a_*/f_*/mixes arrays).
+void ds41_gpu_state::forward_chunk_piece(const int * toks, int M, const mm_prompt * mm) {
+    if (M <= 0) {
+        return;
+    }
+    const int pos0 = pos;
+    auto map_of = [&](int tok) {
+        const auto & tab = ds41_model(m).engram_token_map;
+        if (!tab.empty() && tok >= 0 && (size_t)tok < tab.size()) {
+            return (int64_t)tab[(size_t)tok];
+        }
+        return (int64_t)tok;
+    };
+    // The history BEFORE this chunk is st.hist (most recent first); token tk
+    // sees its own mapped token at hist[0] and earlier chunk tokens after it.
+    int64_t before[8];
+    std::memcpy(before, hist, sizeof(before));
+    const int n_before = hist_n;
+    std::vector<std::array<int64_t, 8>> hv((size_t)M);
+    for (int tk = 0; tk < M; tk++) {
+        for (int j = 0; j < 8; j++) {
+            const int q = j - tk - 1;
+            hv[(size_t)tk][(size_t)j] = (j <= tk) ? map_of(toks[tk - j])
+                                                  : (q < n_before ? before[q] : (int64_t)pad);
+        }
+    }
+    auto set_hist = [&](int tk) {
+        std::memcpy(hist, hv[(size_t)tk].data(), sizeof(hist));
+        hist_n = std::min(8, pos0 + tk + 1);
+    };
+    std::vector<std::vector<uint8_t>> cand_rows((size_t)M);
+    std::vector<int> cand_nb_rows((size_t)M, 0);
+    std::vector<bool> has_cand_rows((size_t)M, false);
+    std::vector<int> sel_k_rows((size_t)M, 0), sel_dev_rows((size_t)M, -1);
+    auto set_token_state = [&](int tk) {
+        cand = cand_rows[(size_t)tk];
+        cand_nb = cand_nb_rows[(size_t)tk];
+        has_cand = has_cand_rows[(size_t)tk];
+        sel_k = sel_k_rows[(size_t)tk];
+        sel_dev = sel_dev_rows[(size_t)tk];
+    };
+    auto get_token_state = [&](int tk) {
+        cand_rows[(size_t)tk] = cand;
+        cand_nb_rows[(size_t)tk] = cand_nb;
+        has_cand_rows[(size_t)tk] = has_cand;
+        sel_k_rows[(size_t)tk] = sel_k;
+        sel_dev_rows[(size_t)tk] = sel_dev;
+    };
+    auto is_img_at = [&](int tk) {
+        return mm && (size_t)(pos0 + tk) < mm->img_row.size() && mm->img_row[(size_t)pos0 + (size_t)tk] >= 0;
+    };
+
+    // Prologue: embed each row on the host, expand it to hc streams on device.
+    {
+        devbuf & t = DV(0);
+        chunkbuf & C = cb[(size_t)0];
+        const wt & te = m.tok_embd;
+        const size_t rb = ggml_row_bytes(te.type, (uint64_t)te.K);
+        const char * base = (const char *)wp(0, te.data);
+        const float init_pre[8] = {1.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        for (int tk = 0; tk < M; tk++) {
+            set_hist(tk);
+            float * dst = hstage_chunk + (size_t)tk * (size_t)dim;
+            if (is_img_at(tk)) {
+                const int rr = mm->img_row[(size_t)pos0 + (size_t)tk];
+                std::memcpy(dst, mm->embd.data() + (size_t)rr * (size_t)dim, (size_t)dim * sizeof(float));
+            } else {
+                dequantize_row(te.type, base + (size_t)toks[tk] * rb, dst, dim);
+            }
+            float * hrow = C.h + (size_t)tk * (size_t)hc * (size_t)dim;
+            t.q->memcpy(hrow, dst, (size_t)dim * sizeof(float));
+            q4_repeat_launch(*t.q, hrow, hrow, 1, dim, hc);
+            t.q->memcpy(C.pre + (size_t)tk * (size_t)hc, init_pre, (size_t)hc * sizeof(float));
+        }
+    }
+
+    const int kparts = (int)ds41_hc_mix_partials(hc);
+    int cur = 0;
+    for (int li = 0; li < n_layer; li++) {
+        const int dev = dev_of_layer(li);
+        if (dev != cur) {
+            handoff_chunk(cur, dev, M);
+            cur = dev;
+        }
+        const layer_t & L = m.layers[(size_t)li];
+        const ds41_layer & DL = ds41_layer_of(L);
+        devbuf & t = DV(dev);
+        chunkbuf & C = cb[(size_t)dev];
+        sycl::queue & q = *t.q;
+        const bool comp = d.compress_ratio[li] > 0;
+        const float * fc = comp ? t.fcomp : t.fwin;
+        const size_t hrow_b = (size_t)hc * (size_t)dim;
+        const size_t qb_b = (size_t)H * (size_t)D;
+        const size_t og_b = (size_t)out_g * (size_t)out_rank;
+        const size_t comb_b = (size_t)hc * (size_t)hc;
+
+        // ---- A: Engram + mHC attention pre-mix, one token at a time --------
+        for (int tk = 0; tk < M; tk++) {
+            set_hist(tk);
+            const bool is_img = is_img_at(tk);
+            float * hrow = C.h + (size_t)tk * hrow_b;
+            if (d.is_ple[li] && !is_img) {
+                engram_apply(li, dev, hrow);
+            }
+            q.memcpy(C.res + (size_t)tk * hrow_b, hrow, hrow_b * sizeof(float));
+            ds41_hc_mixes_launch(q, hrow, (const float *)wp(dev, DL.hc_attn_fn.data),
+                                 (const float *)wp(dev, DL.hc_attn_scale),
+                                 (const float *)wp(dev, DL.hc_attn_base), C.mixes + (size_t)tk * (size_t)hc_mix,
+                                 C.parts + (size_t)tk * (size_t)kparts, C.a_pre + (size_t)tk * (size_t)hc,
+                                 C.a_post + (size_t)tk * (size_t)hc, C.a_comb + (size_t)tk * comb_b, hc, dim,
+                                 d.hc_sinkhorn, d.hc_eps);
+            ds41_hc_pre_launch(q, hrow, C.pre + (size_t)tk * (size_t)hc, t.mixx, hc, dim);
+            rmsnorm_launch(q, t.mixx, (const float *)wp(dev, L.attn_norm), C.x + (size_t)tk * (size_t)dim, 1,
+                           dim, hp.rms_eps);
+        }
+
+        // ---- B: batched wq_a / q RMS / wq_b / wkv / kv RMS -----------------
+        gemv1_rows(dev, wk(dev, DL.wq_a.data), DL.wq_a.type, DL.wq_a.K, DL.wq_a.N, C.x, dim, C.qr, q_lora, M);
+        rmsnorm_launch(q, C.qr, (const float *)wp(dev, DL.q_a_norm), C.qr, M, q_lora, hp.rms_eps);
+        gemv1_rows(dev, wk(dev, DL.wq_b.data), DL.wq_b.type, DL.wq_b.K, DL.wq_b.N, C.qr, q_lora, C.qb, (int)qb_b, M);
+        gemv1_rows(dev, wk(dev, DL.wkv.data), DL.wkv.type, DL.wkv.K, DL.wkv.N, C.x, dim, C.kvrow, D, M);
+        rmsnorm_launch(q, C.kvrow, (const float *)wp(dev, DL.kv_norm), C.kvrow, M, D, hp.rms_eps);
+
+        // ---- C: RoPE / window / compressor / indexer / MLA, per token -----
+        for (int tk = 0; tk < M; tk++) {
+            pos = pos0 + tk;
+            set_token_state(tk);
+            float * qbrow = C.qb + (size_t)tk * qb_b;
+            float * kvrow = C.kvrow + (size_t)tk * (size_t)D;
+            ds41_rope_launch(q, qbrow, H, D, rot_off, n_rot, pos, 0, fc, false);
+            ds41_rope_launch(q, kvrow, 1, D, rot_off, n_rot, pos, 0, fc, false);
+            if (!noq) {
+                fp8_round_launch(q, kvrow, D);
+            }
+            window_write_launch(q, kvrow, win[(size_t)li], winpos[(size_t)li], pos, W, D);
+            if (comp) {
+                const int src = d.kv_src_of[li];
+                if (src == li) {
+                    push_kvsrc(li, dev, C.x + (size_t)tk * (size_t)dim);
+                }
+                if (li == d.topk_src_of[li]) {
+                    index_select(li, dev, C.x + (size_t)tk * (size_t)dim, C.qr + (size_t)tk * (size_t)q_lora);
+                }
+            }
+            int nk = 0;
+            if (comp && kv_slot_of[(size_t)li] >= 0) {
+                nk = std::min(sel_k, (int)sources[(size_t)kv_slot_of[(size_t)li]].clen);
+            }
+            if (sel_dev != dev) {
+                nk = 0;
+            }
+            const int n_win = std::min(pos + 1, W);
+            const int win_start = std::max(0, pos - W + 1);
+            ds41_mla_attn_launch(q, qbrow, win[(size_t)li], winpos[(size_t)li], W, (nk > 0) ? t.compact : nullptr,
+                                 nk, (const float *)wp(dev, DL.attn_sinks), H, D, pos, n_win, win_start,
+                                 1.f / std::sqrt((float)D), fc, rot_off, n_rot, C.ob + (size_t)tk * qb_b);
+            if (!noq) {
+                fp8_round_launch(q, C.ob + (size_t)tk * qb_b, H * D);
+            }
+            get_token_state(tk);
+        }
+
+        // ---- D: batched 8x wo_a groups + wo_b (overwrite ob with dim) ------
+        const int gsz = H / out_g * D;
+        const size_t row_b = ggml_row_bytes(DL.wo_a.type, (uint64_t)DL.wo_a.K);
+        const char * wab = (const char *)wk(dev, DL.wo_a.data);
+        for (int g = 0; g < out_g; g++) {
+            gemv1_rows(dev, wab + (size_t)g * (size_t)out_rank * row_b, DL.wo_a.type, gsz, out_rank,
+                       C.ob + (size_t)g * (size_t)gsz, (int)qb_b, C.og + (size_t)g * (size_t)out_rank, (int)og_b, M);
+        }
+        gemv1_rows(dev, wk(dev, DL.wo_b.data), DL.wo_b.type, DL.wo_b.K, DL.wo_b.N, C.og, (int)og_b, C.ob, (int)qb_b, M);
+
+        // ---- E: mHC attention post-mix, ffn pre-mix and norm, per token ---
+        for (int tk = 0; tk < M; tk++) {
+            float * hrow = C.h + (size_t)tk * hrow_b;
+            ds41_hc_post_launch(q, C.ob + (size_t)tk * qb_b, C.res + (size_t)tk * hrow_b, C.a_post + (size_t)tk * (size_t)hc,
+                                C.a_comb + (size_t)tk * comb_b, hrow, hc, dim);
+            q.memcpy(C.res + (size_t)tk * hrow_b, hrow, hrow_b * sizeof(float));
+            ds41_hc_mixes_launch(q, hrow, (const float *)wp(dev, DL.hc_ffn_fn.data),
+                                 (const float *)wp(dev, DL.hc_ffn_scale),
+                                 (const float *)wp(dev, DL.hc_ffn_base), C.mixes + (size_t)tk * (size_t)hc_mix,
+                                 C.parts + (size_t)tk * (size_t)kparts, C.f_pre + (size_t)tk * (size_t)hc,
+                                 C.f_post + (size_t)tk * (size_t)hc, C.f_comb + (size_t)tk * comb_b, hc, dim,
+                                 d.hc_sinkhorn, d.hc_eps);
+            ds41_hc_pre_launch(q, hrow, C.a_pre + (size_t)tk * (size_t)hc, t.mixx, hc, dim);
+            rmsnorm_launch(q, t.mixx, (const float *)wp(dev, L.post_attn_norm), C.x + (size_t)tk * (size_t)dim, 1,
+                           dim, hp.rms_eps);
+        }
+
+        // ---- F: batched shared FFN (routed experts stay per token) --------
+        q.memset(C.y, 0, (size_t)M * (size_t)dim * sizeof(float));
+        gemv1_rows(dev, wk(dev, L.ffn_gate.data), L.ffn_gate.type, L.ffn_gate.K, L.ffn_gate.N, C.x, dim, C.g, ff, M);
+        gemv1_rows(dev, wk(dev, L.ffn_up.data), L.ffn_up.type, L.ffn_up.K, L.ffn_up.N, C.x, dim, C.u, ff, M);
+        const float slim = d.swiglu_clamp_shexp[li];
+        for (int tk = 0; tk < M; tk++) {
+            swiglu_clamp_launch(q, C.g + (size_t)tk * (size_t)ff, C.u + (size_t)tk * (size_t)ff,
+                                C.sh + (size_t)tk * (size_t)ffsh, ffsh, slim);
+        }
+        gemv1_rows(dev, wk(dev, L.ffn_down.data), L.ffn_down.type, L.ffn_down.K, L.ffn_down.N, C.sh, ffsh, C.sfn,
+                   dim, M);
+
+        // ---- G: router + routed experts + shared add + mHC ffn post-mix --
+        for (int tk = 0; tk < M; tk++) {
+            moe_vl = is_img_at(tk);
+            moe(li, dev, C.x + (size_t)tk * (size_t)dim, C.y + (size_t)tk * (size_t)dim,
+                /*do_shared=*/false, C.sfn + (size_t)tk * (size_t)dim);
+            moe_vl = false;
+            float * hrow = C.h + (size_t)tk * hrow_b;
+            ds41_hc_post_launch(q, C.y + (size_t)tk * (size_t)dim, C.res + (size_t)tk * hrow_b,
+                                C.f_post + (size_t)tk * (size_t)hc, C.f_comb + (size_t)tk * comb_b, hrow, hc, dim);
+            q.memcpy(C.pre + (size_t)tk * (size_t)hc, C.f_pre + (size_t)tk * (size_t)hc,
+                     (size_t)hc * sizeof(float));
+        }
+    }
+    pos = pos0 + M;
+}
+
+void ds41_gpu_state::forward_chunk(const int * toks, int M, const mm_prompt * mm) {
+    if (batch_m <= 0 || M <= 0) {
+        return;
+    }
+    for (int p = 0; p < M; p += batch_m) {
+        forward_chunk_piece(toks + p, std::min(batch_m, M - p), mm);
+    }
+    int cur = 0;
+    for (int li = 0; li < n_layer; li++) {
+        cur = dev_of_layer(li);
+    }
+    const int last_n = M % batch_m == 0 ? batch_m : M % batch_m;
+    if (cur != 0) {
+        handoff_chunk(cur, 0, last_n);
+    }
+    chunkbuf & C = cb[(size_t)0];
+    const int last = last_n - 1;
+    if (!abl_nohead) {
+        head_rows(0, C.h + (size_t)last * (size_t)hc * (size_t)dim, C.pre + (size_t)last * (size_t)hc);
+    }
+    DV(0).q->memcpy(logits_host.data(), DV(0).logits, (size_t)hp.n_vocab * sizeof(float)).wait();
+}
+
 } // namespace si
 
 // ===========================================================================
@@ -1856,8 +2198,12 @@ std::vector<int> ds41_gpu_generate(model & m, tokenizer & tk, const std::vector<
     st.logits_host.assign((size_t)m.hp.n_vocab, 0.f);
 
     st.calib = true;
-    for (size_t i = 0; i < ids.size(); i++) {
-        st.forward_token(ids[i], i + 1 == ids.size(), mm);
+    if (st.batch_m > 0 && ids.size() > 1) {
+        st.forward_chunk(ids.data(), (int)ids.size(), mm);
+    } else {
+        for (size_t i = 0; i < ids.size(); i++) {
+            st.forward_token(ids[i], i + 1 == ids.size(), mm);
+        }
     }
     if (si::env::i32("PF_DS41_CAL", 0) != 0) {
         st.calibrate();

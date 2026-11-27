@@ -7,9 +7,12 @@
 #include "engine.h"
 
 #include "arch/deepseek41/accessors.h"
+#include "arch/deepseek41/dense_store.h"
 #include "arch/deepseek41/hparams.h"
+#include "kernels.h"
 #include "quant.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -18,6 +21,61 @@
 #include "common/env.h"
 
 namespace si {
+
+int ds41_batch_pf_m() {
+    static const int m = [] {
+        const int v = si::env::i32("PF_DS41_BATCH_PF", 0);
+        return (v == 8 || v == 16 || v == 32) ? v : 0;
+    }();
+    return m;
+}
+
+void ds41_gemv_rows(sycl::queue & q, dnnl_gemm * D, gemv_seg * dseg, const void * w, uint32_t type, int K, int N,
+                    const float * x, int x_stride, float * out, int out_stride, int M,
+                    const float * residual, float alpha) {
+    if (M <= 0 || K <= 0 || N <= 0) {
+        return;
+    }
+    // The store is the same instance decode uses.  With the batch knob on its
+    // cap_M is 8 (nat_gemm's window), so a bigger chunk is split into 8-row
+    // sub-batches instead of asking for an M the instance cannot serve.
+    const bool stored = D && (K % 32) == 0 && (D->has_weight_k5(w) || D->has_weight(w));
+    auto raw = [&](int m0, int rows) {
+        // One TB=1 GEMV per row: the batched (TB>1) generic dequant kernel is
+        // not universally available (it needs a per-type batched path), while
+        // the oneDNN store above is the measured fast route.  This fallback is
+        // only for stores/shapes that route cannot serve.
+        for (int t = 0; t < rows; t++) {
+            const int m = m0 + t;
+            gemv_seg s{};
+            s.w = w;
+            s.type = type;
+            s.K = K;
+            s.n_rows = N;
+            s.x = x + (size_t)m * (size_t)x_stride;
+            s.x_stride = x_stride;
+            s.out = out + (size_t)m * (size_t)out_stride;
+            s.out_stride = out_stride;
+            s.residual = residual ? residual + (size_t)m * (size_t)out_stride : nullptr;
+            s.alpha = alpha;
+            q.memcpy(dseg, &s, sizeof(s)); // in-order: the launch below reads this copy
+            gemv_group_launch(q, type, dseg, 1, N, 1, K / 256, 0);
+        }
+    };
+    if (!stored) {
+        raw(0, M);
+        return;
+    }
+    for (int m0 = 0; m0 < M; m0 += kDs41BatchGemvM) {
+        const int rows = std::min(kDs41BatchGemvM, M - m0);
+        auto v = D->quantize(x + (size_t)m0 * (size_t)x_stride, nullptr, x_stride, 0, rows, K, true);
+        if (v.valid() && D->gemm(v, w, residual ? residual + (size_t)m0 * (size_t)out_stride : nullptr, alpha,
+                                 rows, K, out + (size_t)m0 * (size_t)out_stride, out_stride)) {
+            continue;
+        }
+        raw(m0, rows);
+    }
+}
 
 // DeepSeek-V4.1-Flash's dense linear stores (see engine.h).  Its GPU forward is
 // per-token M=1 and reads every dense weight through ds41_gpu_state::gemv1, so
@@ -61,10 +119,13 @@ bool engine::setup_ds41_dense_store() {
         if (dev_kind_[dd] != 0 || !dev_queues_[dd]) {
             continue; // the ds41 GPU forward requires an all-GPU layer map
         }
-        // decode-only: the forward quantizes one row per GEMV, so the
-        // prefill-capacity scratch (360 MB/card) and the k5 prefill expansion
-        // scratch (662 MB for the head alone) would be dead VRAM.
-        dnnl_dev_[dd] = std::make_unique<dnnl_gemm>(*dev_queues_[dd], 2, 8192);
+        // Decode-only by default: one row per GEMV, so the prefill-capacity
+        // scratch (360 MB/card) and the k5 expansion scratch (662 MB for the
+        // head alone) would be dead VRAM.  With PF_DS41_BATCH_PF the SAME
+        // instance is widened to 8 rows (nat_gemm's batched window) - no second
+        // weight copy, no head expansion, and decode's M=1 path is unchanged.
+        dnnl_dev_[dd] = std::make_unique<dnnl_gemm>(*dev_queues_[dd], ds41_batch_pf_m() > 0 ? kDs41BatchGemvM : 2,
+                                                   8192);
     }
     size_t n_k5 = 0, n_i8 = 0;
     uint64_t bytes = 0;

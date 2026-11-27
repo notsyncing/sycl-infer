@@ -304,6 +304,9 @@ eager 双 bank；`PF_MOE_DOWN_I8`/`PF_MOE_U4BANK` 仍可单独强制关；`PF_MO
 实测：普通 ctx 下自身占用 27 235 -> 23 091 MiB，prefill +13.7%、decode -5%；
 最大安全上下文从"无"（基线 1.1 GiB 余量）变为 **448k (i8) / 896k (i4)**。
 
+`PF_MOE_GRP_U4_PF` 默认开启：prefill 的 gate/up 走一次 `moe_grp_u4_launch` 覆盖所有活跃专家（=0 恢复逐专家 oneDNN，decode 不变）；A770 实测 35B prefill 1.44x@365 / 1.92x@3.4k / 2.18x@16k，输出 byte-identical。
+down-int8 bank 存活时的 `csr=true` scatter 分支也已实测：`PF_MOE_BANK_RESERVE_MB=0 --max-slots 1`（小 ctx，否则 dev0 差 123 MiB）可让两卡的 down bank 都保住，`moe_scatter_launch` 命中 37 次（=0 时 0 次），prefill 1.48x@384 / 1.39x@3381，argmax 与 32-token 贪心流一致；logit 差异与 down bank 被 shed 时同量级，来自 grouped 内核的求和顺序而非 scatter。默认 `PF_MOE_BANK_RESERVE_MB=2048` 会 shed down bank，因此该分支只在这类非默认配置下触发，无需修复。
+
 ---
 
 ## 8. 多设备与 CPU 分区
@@ -331,6 +334,7 @@ slot 表按 `n_layer + 1` 行构建（最后一行是 NextN），并 memcpy 到*
 | `PF_MOE_CFG` | 43 | prefill 的 tile（case 43 = M=8 / C=2 / NSG=16） |
 | `PF_MOE_CFG_DOWN` | 43 | prefill 的 down tile（与 gate/up 同 case） |
 | `PF_MOE_CFG_DEC` | 0 | **decode 的 tile**：0 = auto（单 token 用 M=1、批量用 M=2），非 0 强制该 case（§3.4） |
+| `PF_MOE_GRP_U4_PF=0` | 1 | =0 恢复逐专家 oneDNN（默认走 grouped u4 单 kernel，decode 不变） |
 
 测试侧：`TEST_MOE_RESIDENT`（`stage_env::make`）让 stage 测试也走切分路径；
 `test_decode_vs_prefill`/`test_gpu_vs_ref`/`test_multimodal` 都认这个变量。

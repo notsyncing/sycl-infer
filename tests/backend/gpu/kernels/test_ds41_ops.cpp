@@ -32,6 +32,7 @@
 #include <sycl/sycl.hpp>
 
 #include "ds41_ops.h"
+#include "arch/deepseek41/dense_store.h"
 
 using namespace si;
 
@@ -846,6 +847,69 @@ static void test_engram(sycl::queue & q) {
     }
 }
 
+// Batched dense row GEMV (the PF_DS41_BATCH_PF primitive).  Synthetic F16
+// weights with a fixed seed; no model and no engine.  The M=8/16 rows are
+// compared against M=1 calls on the SAME store/weights, with non-unit row
+// strides and a residual to exercise the pointer arithmetic.  The real model
+// oracle (first-step logits and forced-greedy completion) is remote.
+static void test_gemv_rows(sycl::queue & q) {
+    printf("[gemv_rows] M=1 vs 8/16 on the same weights, strided x/out + residual\n");
+    const int K = 256, N = 128;
+    const int xs = K + 16, os = N + 32;
+    // F16 is a real GGUF type; the oneDNN store keys on the host pointer and
+    // converts the weights itself (same contract as the engine's ds41 stores).
+    std::vector<float> hf = rnd((size_t)N * K, 0.02f);
+    std::vector<sycl::half> w((size_t)N * K);
+    for (size_t i = 0; i < w.size(); i++) {
+        w[i] = sycl::half(hf[i]);
+    }
+    const void * key = w.data();
+    dnnl_gemm D(q, si::kDs41BatchGemvM, 8192);
+    const bool reg = D.add_weight(key, w.data(), 1, K, N, false, true);
+    printf("  oneDNN store register: %s\n", reg ? "ok" : "FAILED");
+    ok(reg, "gemv_rows store registered");
+    gemv_seg * dseg = dev_alloc<gemv_seg>(q, 1);
+    for (int M : {8, 16}) {
+        std::vector<float> hx((size_t)M * xs), hres((size_t)M * os, 0.f);
+        std::mt19937 rr(4242 + (unsigned)M);
+        std::normal_distribution<float> nd(0.f, 1.f);
+        for (float & v : hx) {
+            v = nd(rr);
+        }
+        for (float & v : hres) {
+            v = nd(rr) * 0.1f;
+        }
+        float * dx = dev_upload(q, hx);
+        float * dres = dev_upload(q, hres);
+        float * dwant = dev_alloc<float>(q, (size_t)M * os);
+        float * dgot = dev_alloc<float>(q, (size_t)M * os);
+        dnnl_gemm * store = &D;
+        auto zero_out = [&]() {
+            q.memset(dwant, 0, (size_t)M * os * sizeof(float)).wait();
+            q.memset(dgot, 0, (size_t)M * os * sizeof(float)).wait();
+        };
+        zero_out();
+        for (int t = 0; t < M; t++) {
+            ds41_gemv_rows(q, store, dseg, key, 1, K, N, dx + (size_t)t * xs, xs,
+                           dwant + (size_t)t * os, os, 1, dres + (size_t)t * os, 0.5f);
+            q.wait();
+        }
+        ds41_gemv_rows(q, store, dseg, key, 1, K, N, dx, xs, dgot, os, M, dres, 0.5f);
+        q.wait();
+        const Metrics m = compare(dev_download(q, dwant, (size_t)M * os), dev_download(q, dgot, (size_t)M * os));
+        char tag[64];
+        snprintf(tag, sizeof(tag), "oneDNN M=%d", M);
+        report(tag, m);
+        ok(m.peak > 0.f, "oneDNN batched output written");
+        ok(m.rel_peak <= 1e-5f, "oneDNN batched M=1 vs M rows within 1e-5");
+        sycl::free(dx, q);
+        sycl::free(dres, q);
+        sycl::free(dwant, q);
+        sycl::free(dgot, q);
+    }
+    sycl::free(dseg, q);
+}
+
 int main() {
     try {
         sycl::queue q(sycl::gpu_selector_v, sycl::property::queue::in_order{});
@@ -857,6 +921,7 @@ int main() {
         test_cand(q);
         test_gather_window(q);
         test_engram(q);
+        test_gemv_rows(q);
         printf("\nds41 ops: %d checks, %d failures\n", g_checks, g_failures);
         return g_failures ? 1 : 0;
     } catch (const std::exception & ex) {

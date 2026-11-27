@@ -510,7 +510,27 @@ stays neutral (the in-situ `PF_DS41_DENSE_Q8` A/B measured **136.1 vs 135.1 /
 137.3 / 137.0 ms/token**, i.e. neutral, despite a 2.7 ms/token per-call saving
 on wq_a -- so a store's isolated GEMV win does not survive the pipeline), and
 treat the layer-major walk as a prefill-throughput project, not a quick win.
-**No batched-prefill code is in the tree.**
+
+**Opt-in implementation (default off).** `PF_DS41_BATCH_PF=8|16|32` selects the
+layer-major prefill described above (`forward_chunk` in `forward_gpu.cpp`);
+`0` (the default) keeps the per-token `forward_token` loop untouched.  The
+batchable dense linears (wq_a/wq_b/wkv/8x wo_a/wo_b, the shared FFN gate/up/
+down and, when registered, the Q8_0 stores) go through `ds41_gemv_rows`, which
+uses the *same* decode `dnnl_gemm` instance widened from `cap_M=2` to `8` (the
+`nat_gemm_launch` window) and falls back to `gemv_group_launch` for any store
+or shape it cannot serve.  Larger chunks are 8-row sub-batches, so there is no
+second weight copy and no head expansion scratch.  The head still runs once per
+prompt; RoPE/window/compressor/indexer/MLA, the router's host partial_sort, the
+routed experts and Engram's host gather stay per token.  The oracle is first-
+step logits within `1e-5` relative plus reference-prompt text, not stream
+equality.  **A770 measurement (AOT Release, 2 cards): 1.21-1.23x prefill, but
+REJECTED for default-on.** 234-token prefill is 110.66 -> 89.6-90.0 ms/token;
+bank hit and VRAM do not change.  First-step logits differ by rel 0.38-0.55 and
+natural prompts diverge materially (a poem at char 84, a story at char 219).
+A per-layer dump locates the first deviation at layer 0 `wo_b` (k5 batched GEMM
+rel 7.4e-5), amplified ~1.36x per layer to `max|dh|=80.19` at layer 39.  The
+divergence is intrinsic to this model's mHC/MoE amplification, not a fixable
+bug; the switch stays off and the `1e-5` oracle above is not met.
 
 
 ## Invariants and gotchas

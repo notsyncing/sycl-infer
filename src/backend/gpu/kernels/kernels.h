@@ -713,7 +713,7 @@ bool moe_row_gemv_down_launch(sycl::queue & q, const void * dbank, const int32_t
 bool moe_grp_u4_launch(sycl::queue & q, const uint8_t * bank, size_t plane_bytes, const int32_t * off,
                        const int32_t * pair, const int32_t * active, const int32_t * n_active, int n_act_max,
                        const int8_t * xq, const uint16_t * asa, const float * xs, float * out, int out_stride, int K,
-                       int N, int top_k, const float * gate);
+                        int N, int top_k, const float * gate, int proj = 0);
 // Routed-expert u4 bank (PF_MOE_U4BANK): the prefill's per-expert oneDNN u4
 // gate/up GEMM reads a contiguous [tile_m][K] f32 activation tile gathered from
 // the token rows its pairs point at, and writes the fused silu(gate)*up back to

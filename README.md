@@ -270,12 +270,13 @@ tables, harnesses and commands are in **[`docs/PERFORMANCE.md`](docs/PERFORMANCE
 |---|---|---:|---:|
 | Qwen3.5-0.8B | 1 card | 6 336 tok/s (512) | 78.7 tok/s |
 | Qwen3.8-27B | 2 cards | 507 tok/s (512) | 13.4 tok/s |
-| Qwen3.6-35B-A3B | 2 cards | 779 tok/s (512) | 26.4 tok/s |
+| Qwen3.6-35B-A3B | 2 cards | 929.7 tok/s (512) | 44.6 tok/s |
 | Qwen3.8-Flash-Next | 2 cards, LRU bank, pinned source | 55.9 tok/s (3 660) | 11.3 tok/s |
 
-Decode scales with context depth (`ms/step = 37.8 + 0.202 µs × depth` for the
-35B) and aggregates with concurrency (N=1/2/4/8/16/32 → 26.4/35.7/60.9/101.1/
-122.1/168.3 tok/s on the 35B). Batched qwen4exp decode is correct but 0.85×, so
+Decode scales with context depth (`~22 ms + 0.145 µs × depth` for the
+35B) and aggregates with concurrency (current A770 default, N=1/2/4/8/16/32 →
+44.7/48.1/80.6/136.1/142.0/150.9 tok/s on the 35B). Batched qwen4exp decode is
+correct but 0.85×, so
 the scheduler serialises its sequences. MTP and DFlash2 buy single-request
 latency only when the prompt supports the draft; on a story opener DFlash2 is
 *slower* than no drafter. Acceptance, not engine work, is the variable.

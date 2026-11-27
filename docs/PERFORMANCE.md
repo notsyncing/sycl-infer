@@ -122,65 +122,96 @@ for this model; see [§6.1](#61-mtp--the-models-own-nextn-head).
 
 ### 4.1 By context depth, one stream
 
-`dev/bench_conc <gguf> 0-19:gpu.0,20-39:gpu.1 1 <depth-128> 128 <reps>`, one process per cell.
+`dev/bench_conc <gguf> 0-19:gpu.0,20-39:gpu.1 1 <depth-128> 128 2`, built against the current
+core (Release AOT `acm-g10`, oneAPI 2026.2, oneDNN 2026.1), i8 KV, `PF_PREFIX_CACHE=0`, best-of,
+one process per cell (measured 2026-11-28).  Both A770 prefill defaults are on: tiled expert GEMM
+(`moe.tiled=1`) and the grouped-u4 gate/up path (`PF_MOE_GRP_U4_PF=1`, default after the
+fused-plane fix; `=0` restores the per-expert oneDNN loop).
 
-| depth | prompt | prefill | prefill rate | decode | ms/step |
+| depth | prompt | prefill wall | prefill rate | decode | ms/step |
 |---:|---:|---:|---:|---:|---:|
-| 512 | 384 | 0.515 s | 745 tok/s | 26.38 tok/s | 37.91 |
-| 4 096 | 3 968 | 3.127 s | 1 269 tok/s | 25.91 tok/s | 38.59 |
-| 16 384 | 16 256 | 11.008 s | **1 477 tok/s** | 24.54 tok/s | 40.76 |
-| 65 536 | 65 408 | 46.764 s | 1 399 tok/s | 20.20 tok/s | 49.50 |
-| 131 072 | 130 944 | 105.466 s | 1 242 tok/s | 15.54 tok/s | 64.34 |
+| 512 | 384 | 0.413 s | 929.7 tok/s | 44.61 tok/s | 22.42 |
+| 4 096 | 3 968 | 2.128 s | 1 865.0 tok/s | 43.88 tok/s | 22.79 |
+| 16 384 | 16 256 | 7.612 s | 2 135.6 tok/s | 40.97 tok/s | 24.41 |
+| 65 536 | 65 408 | 34.065 s | 1 920.1 tok/s | 32.63 tok/s | 30.64 |
+| 131 072 | 130 944 | 85.433 s | 1 532.7 tok/s | 24.24 tok/s | 41.25 |
 
-The **isolated 512-token chunk** from an empty KV (`bench_pf`, 5 reps) is **779 tok/s** (0.657
-s, the mean 768) with argmax 11171 — the same measurement the engine's regression oracle uses.
+The tiled expert GEMM is the A770 default: the old 1024-thread / 68 KB SLM comment was stale
+(the tiles need 512 threads and at most 42.5 KB), its output is byte-identical to the grouped
+path, `PF_MOE_TILED=0` opts out, and auto BM selection is best (pinned BM=8 loses ~15%).  The A/B
+measured ~neutral at 365 tokens and +21% / +23% at 3 381 / 15 965 tokens.  What
+did not work: `PF_MOE_DOWN_I8=0` is a no-op (the governor already sheds the down bank),
+`PF_MOE_U4BANK=0` alone crashes in oneDNN, disabling both banks helps prefill but costs decode
+and is not a clean default change, and `PF_MOE_ROW=1` is a 26-34% decode regression on A770 (the
+140V win does not transfer).
 
-* **The decode is linear in depth and has no knee.**  37.9 ms/step at depth
-  512 and 64.3 ms at 131 072: about **0.20 µs per token of context on top of a
-  ~37.8 ms floor**, and that floor is the weight pass — the whole step with an
-  empty KV.  Only the attention grows with the context.
-* **The prefill's rate peaks at ~16k of prompt and falls off after it.**  The
-  rate *rises* with the prompt length first (745 tok/s for 384 tokens →
-  1 477 for 16 256) because the fixed per-forward cost is amortised over more
-  tokens, and then falls (1 399 at 65 536, 1 242 at 131 072) as the prompt
-  attends to its own KV.  **A "prefill tok/s" without the prompt length is
-  not a number.**
+`PF_MOE_GRP_U4_PF` is now default-on after the fused-plane fix: a 384-token prefill-only control
+measured 0.418 s (919.2 tok/s) with the default against 0.680 s (564.4 tok/s) at `=0`, with the
+  same first-step argmax and byte-identical 32-token greedy streams.  It is gated to prefill (`mode != 0`), so the decode column above is
+unchanged from the tiled-default table; the earlier fused-plane A/B measured 1.44x / 1.92x /
+2.18x prefill at 365 / 3 381 / 15 965 tokens.
+
+The **isolated 512-token chunk** from an empty KV (`bench_pf`, 5 reps) is **779 tok/s** (isolated
+chunk, different harness; 0.657 s, the mean 768) with argmax 11171 — the same measurement the
+engine's regression oracle uses.  That figure predates the grouped-u4 default; the table above
+is the current-default measurement.
+
+* **The decode is linear in depth and has no knee.**  From 22.42 ms/step at depth 512 to
+  41.25 ms at 131 072 the slope is ~0.145 µs per token of context on top of a ~22 ms floor
+  — the weight pass, the whole step with an empty KV.  Only the attention grows with the
+  context, so its share of the step grows with depth.
+* **The prefill's rate peaks around 16k of prompt and falls off after it.**  The rate
+  *rises* with the prompt length first (929.7 tok/s for 384 tokens → 1 865.0 for 3 968 and
+  2 135.6 for 16 256) because the fixed per-forward cost is amortised over more tokens, and
+  then falls (1 920.1 at 65 408, 1 532.7 at 130 944) as the prompt attends to its own KV.
+  **A "prefill tok/s" without the prompt length is not a number.**
 
 ### 4.2 By batch size, at depth 512
 
-`dev/bench_conc <gguf> 0-19:gpu.0,20-39:gpu.1 <N> 384 128 3`, one process per cell.
+`dev/bench_conc <gguf> 0-19:gpu.0,20-39:gpu.1 <N> 384 128 2`, one process per cell
+(best of 2, N=32 one rep; marginal = (ms/step(N) − ms/step(N/2)) / (N − N/2)), measured
+2026-11-28 on the current default — both A770 prefill defaults on: tiled expert GEMM
+(`moe.tiled=1`) and grouped-u4 gate/up (`PF_MOE_GRP_U4_PF=1` after the fused-plane fix) — with
+the same Release AOT `acm-g10`, oneDNN 2026.1, i8 KV, `PF_PREFIX_CACHE=0` core as §4.1.  The
+pre-tiled curve is in [§10](#10-history-superseded-cells-and-builds).  Grouped-u4 is
+confirmed active: at N=1 the default prefills 384 tokens in 0.414 s (928.2 tok/s) against 0.678 s
+(566.3 tok/s) with `PF_MOE_GRP_U4_PF=0`, same first-step argmax 3575; the tiled path prints 37
+`[tiled]` lines under `PF_MOE_TILED_DBG=1` (BM=32).  Grouped-u4 is prefill-only, so decode at
+N=1 matches §4.1's ~44.6 tok/s.
 
 | N | prefill | decode (aggregate) | ms/step | marginal row |
 |---:|---:|---:|---:|---:|
-| 1 | 745.1 tok/s | 26.38 tok/s | 37.91 | – |
-| 2 | 993.1 tok/s | 35.70 tok/s | 56.03 | 18.1 ms |
-| 4 | 1 184.2 tok/s | 60.91 tok/s | 65.67 | 4.8 ms |
-| 8 | 1 309.9 tok/s | 101.12 tok/s | 79.11 | 3.4 ms |
-| 16 | 1 382.9 tok/s | 122.05 tok/s | 131.09 | 6.5 ms |
-| 32 | 1 417.4 tok/s | **168.33 tok/s** | 190.11 | 3.7 ms |
+| 1 | 928.2 tok/s | 44.70 tok/s | 22.37 | – |
+| 2 | 1 236.0 | 48.14 | 41.54 | 19.17 ms |
+| 4 | 1 453.1 | 80.59 | 49.63 | 4.05 ms |
+| 8 | 1 588.0 | 136.11 | 58.78 | 2.29 ms |
+| 16 | 1 673.9 | 141.97 | 112.70 | 6.74 ms |
+| 32 | 1 294.3 | 150.85 | 212.13 | 6.21 ms |
 
-* **The aggregate grows with the batch and the marginal row does not get
-  cheaper.**  The second row costs 18.1 ms (it pays for the batched GEMMs'
-  first departure from the single-row shape), rows 3-4 cost 4.8 ms each,
-  rows 5-8 cost 3.4 ms each, rows 9-16 cost 6.5 ms each and rows 17-32 cost
-  3.7 ms each.  The 9-to-16 segment is the expensive one, and it is the
-  routed experts' decode path: the weight re-read factor is `ceil(pairs/M)`
-  per expert, so the rows that land on the same experts pay for their weights
-  again.
-* **The prefill saturates at 16 rows and the decode does not.**  1 382.9 →
-  1 417.4 tok/s (+2.5 %) for twice the concurrency, against +36 % for the
-  decode.  The prefill's mode-2 batch is capped at `kMaxB * kMaxT` tokens, so
-  beyond 16 rows the prefill's batch stops growing.
+* **Aggregate decode grows with the batch; the marginal row is not monotone.**  The second
+  row costs 19.17 ms (it pays for the batched GEMMs' first departure from the single-row
+  shape), rows 3-4 cost 4.05 ms each, rows 5-8 2.29 ms, rows 9-16 6.74 ms and rows 17-32
+  6.21 ms each.  The 9-to-16 segment is the routed experts' decode path: the weight re-read
+  factor is `ceil(pairs/M)` per expert, so the rows landing on the same experts re-read their
+  weights.  The older build's curve is in [§10](#10-history-superseded-cells-and-builds).
+* **The prefill rate rises with N up to 16, then falls** (928 tok/s at N=1 → 1 236 at N=2 →
+  1 453 at N=4 → 1 588 at N=8 → 1 674 at N=16, then 1 294 at N=32) — the grouped-u4 path
+  removes the old nearly flat 560–568 tok/s ceiling.  N=32 is a single rep, so its rate still
+  carries first-touch cost; the mode-2 batch is capped at `kMaxB * kMaxT` tokens, so prefill
+  stops scaling past 16 rows while decode still grows to 150.9 tok/s.
 
 ### 4.3 Batched at depth 16 384
 
+Also from the build before the tiled default; see [§10](#10-history-superseded-cells-and-builds).
+
 | N | prefill | decode (aggregate) | ms/step |
-|---:|---:|---:|---:|
+|---|---:|---:|---:|
 | 8 | 1 429.8 tok/s (8 × 16 256 tok, 90.955 s) | 76.42 tok/s | 104.68 |
 
-Against the same batch at depth 512 (101.12 tok/s, 79.11 ms/step), the batched decode is **24 %
-slower** at 16k of context: eight rows' worth of attention over a 16k KV is what the extra 25.6
-ms/step buys.
+This cell predates the tiled default and is not directly comparable to §4.2's current N=8
+(136.11 tok/s, 58.78 ms/step); the older same-depth comparison (§10) showed batched decode
+about 24 % slower at 16k than at 512, because eight rows' worth of attention over a 16k KV
+costs extra step time.
 
 The profiling queue property is opt-in and off by default: on oneAPI 2026.2 it costs 0.133 ms
 per launch instead of 0.0055 ms (24x), which is why mode-2 prefill submits unprofiled.
@@ -976,7 +1007,7 @@ is the weight pass (the whole step with an empty KV) and `b` is the attention ov
 | | floor `a` | slope `b` |
 |---|---:|---:|
 | 27B | 66.0 ms | 0.313 µs/token |
-| 35B A3B | 37.8 ms | 0.202 µs/token |
+| 35B A3B | 22.3 ms | 0.145 µs/token |
 
 The 27B figures come from a depth sweep 1024→16384 with mode-2 prefill, measured indirectly.
 The 27B re-reads each kv head more often per token: its 16 full-attention layers have 24 query /
@@ -992,13 +1023,15 @@ cost grows with the key count while the device attention stays fixed at 2 048 ro
 **Batching amortises the weight pass, and the marginal row gets dearer.**  The aggregate
 throughput grows with the batch; the per-row cost falls at first (the weight pass is shared) and
 then rises again (the batched GEMMs and the routed experts' weight re-reads).  On the 35B A3B
-the marginal row costs 18.1 ms for the second row, 4.8 ms for rows 3-4, 3.4 ms for rows 5-8, 6.5
-ms for rows 9-16 and 3.7 ms for rows 17-32.  On the 27B's current AOT serving table, N=8 is
-47.00 tok/s and N=16 is 40.18 tok/s.
+(§4.2) the marginal row costs 19.17 ms for the second row, 4.05 ms for rows 3-4, 2.29 ms for
+rows 5-8, 6.74 ms for rows 9-16 and 6.21 ms for rows 17-32; the 9-to-16 segment is the routed
+experts' `ceil(pairs/M)` re-read.  On the 27B's current AOT serving table, N=8 is 47.00 tok/s
+and N=16 is 40.18 tok/s.
 
 **The prefill saturates with the batch and the decode does not.**  The prefill's mode-2 batch is
-capped at `kMaxB * kMaxT` tokens, so beyond 16 rows it stops growing (+2.5 % for twice the
-concurrency on the 35B) while the decode's aggregate grows 36 % over the same doubling.
+capped at `kMaxB * kMaxT` tokens, so the grouped-u4 path lifts the rate from 928 tok/s at N=1 to
+1 674 at N=16 but it then falls (1 294 at N=32, a single rep) while the decode's aggregate grows
+3.4× from N=1 to N=32 (44.7 → 150.9 tok/s).
 
 **The dense model's aggregate is not monotone in the batch size.**  With both defaults on, the
 27B goes from 47.00 tok/s at N=8 to 40.18 tok/s at N=16 in the AOT serving table (§5.2); the old
@@ -1215,6 +1248,16 @@ greedy:
 
 These are superseded by the cells in §5.4 (decode 124-136 ms/token, prefill 133-172 ms/token).
 
+The opt-in `PF_DS41_BATCH_PF=8|16|32` implements the layer-major `forward_chunk` predicted at
+1.15-1.18x in the dense projections. On two A770 (AOT Release, IQ2_XS shards, bank 18000 MB, ctx
+512, greedy) prefill is **110.66 -> 89.6-90.0 ms/token (1.21-1.23x)** at 234 tokens, 125.0 ->
+102.9 at 84, and 108.85 -> 90.20 at 514, with bank hit and VRAM unchanged. The output is NOT
+semantics-preserving: first-step logits differ by `max|diff|=6.34-8.12` against
+`max|expected|=11.64-21.12` (rel 0.38-0.55), and a poem and a story diverge at characters 84 and
+219. A per-layer dump shows the first deviation at layer 0 `wo_b` (k5 batched GEMM rel 7.4e-5),
+amplified about 1.36x per layer by mHC/MoE to `max|dh|=80.19` at layer 39. The switch stays off;
+the divergence is intrinsic to the model's amplification, not a fixable bug.
+
 ### Vision M-bucket ladder (`PF_VIT_M_BUCKET`)
 
 Measured on one A770, AOT Release, the same 1036x1036 bank page as §7.4, one
@@ -1232,3 +1275,37 @@ cases. The padded rows cost more than the saved primitive creations:
 
 The extra scratch is 60 MiB of device USM. The switch stays off; a future
 crop-batching path needs a vision-API change that preserves output positions.
+
+### 35B depth and batch tables (2026-10-20 build, before the tiled default)
+
+These tables predate the tiled default, but the difference from §4.1 is NOT the tiled change:
+a controlled A/B on the current build shows `PF_MOE_TILED=1` makes prefill **faster** (729 → 878
+tok/s at 3.4k), and `=0` still measures ~728/748 — far below the old 1269/1477.  The gap is the
+**Oct-20 core + oneAPI 2026.1 / oneDNN 2026.0 vs the current core + 2026.2 / 2026.1**: at 3968
+tokens the old binary (pinned with `ONEAPI_DEVICE_SELECTOR=level_zero:*`) reproduces 1109 tok/s,
+so ~12.6 % of the drop is toolchain and the rest is a month of core changes.  The device wait got
+*faster* (1024 → 627 ms); the regression is host submit (2554 → 4236 ms) from the device-resident
+u4 expert bank added in November.  Decode improved 1.7× over the same period from that bank plus
+the fused M=1 quantizer/GEMV.  The two tables are therefore not comparable by tiled/default alone.
+Depth,
+`dev/bench_conc <gguf> 0-19:gpu.0,20-39:gpu.1 1 <depth-128> 128 3`, one process per cell:
+
+| depth | prompt | prefill | prefill rate | decode | ms/step |
+|---:|---:|---:|---:|---:|---:|
+| 512 | 384 | 0.515 s | 745 tok/s | 26.38 tok/s | 37.91 |
+| 4 096 | 3 968 | 3.127 s | 1 269 tok/s | 25.91 tok/s | 38.59 |
+| 16 384 | 16 256 | 11.008 s | **1 477 tok/s** | 24.54 tok/s | 40.76 |
+| 65 536 | 65 408 | 46.764 s | 1 399 tok/s | 20.20 tok/s | 49.50 |
+| 131 072 | 130 944 | 105.466 s | 1 242 tok/s | 15.54 tok/s | 64.34 |
+
+Batch at depth 512, `dev/bench_conc <gguf> 0-19:gpu.0,20-39:gpu.1 <N> 384 128 3`, one process
+per cell:
+
+| N | prefill | decode (aggregate) | ms/step | marginal row |
+|---:|---:|---:|---:|---:|
+| 1 | 745.1 tok/s | 26.38 tok/s | 37.91 | – |
+| 2 | 993.1 tok/s | 35.70 tok/s | 56.03 | 18.1 ms |
+| 4 | 1 184.2 tok/s | 60.91 tok/s | 65.67 | 4.8 ms |
+| 8 | 1 309.9 tok/s | 101.12 tok/s | 79.11 | 3.4 ms |
+| 16 | 1 382.9 tok/s | 122.05 tok/s | 131.09 | 6.5 ms |
+| 32 | 1 417.4 tok/s | **168.33 tok/s** | 190.11 | 3.7 ms |

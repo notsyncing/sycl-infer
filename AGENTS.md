@@ -335,7 +335,7 @@ A throughput number belongs in `docs/PERFORMANCE.md`, not only here. When a chan
 
 **Attention**: prefill uses oneDNN int8 matmuls (8.3/14.4 T-MAC/s), the fastest thing there. The gather's block-max reduction must be spread over `kGatherRed = 64` work-groups (single group: 18.1 of 37.8 ms). Decode attention is **occupancy** bound, not bandwidth: `n_head * n_splits` warps, 8/EU, with a cliff at 8.25 warps/EU (27B: 1.70 ms at 160 splits, 2.68 at 176). Do not share K/V loads across query heads (5x slower), unroll the key loop, or widen a lane to 16 dims (128 registers and spill). `PF_DEC_GROUP` is unavailable on models with 8:1 GQA. Whether the 8x GQA re-read hits L2 is **not measured** — the next step there is a counter, not a kernel.
 
-**Long context**: decode is `37.8 ms + 0.202 us * depth` for the 35B, no knee; at 256k, 43% is attention. Prefill peaks at ~16k and falls after. At 131k the routed experts are 62% of prefill and the oneDNN attention is worth 10x. Capacity arithmetic, `--max-slots` headroom, 1M/4-card conclusion and the PCIe measurements are in the tables.
+**Long context**: decode is `~22 ms + 0.145 us * depth` for the 35B (current A770 default; the older 37.8 ms floor is in docs/PERFORMANCE.md §10), with no knee; at 256k, 43% is attention. The 35B's current prefill peaks at ~16k (2 136 tok/s) and falls after (1 533 at 131k). At 131k the routed experts are 62% of prefill and the oneDNN attention is worth 10x. Capacity arithmetic, `--max-slots` headroom, 1M/4-card conclusion and the PCIe measurements are in the tables.
 
 ### How to measure here
 

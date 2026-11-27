@@ -1,0 +1,169 @@
+# PF_* names read in src/ that intentionally lack a full-name A/B reference in
+# docs/PERFORMANCE.md, AGENTS.md or docs/design/*.md.
+#
+# Format: PF_NAME # reason (one name per line; no prefix wildcards).
+# ci/check_env_docs.py rejects a stale row (name no longer read in src/, or now
+# documented), so keep the list exact rather than broad.
+
+# One-off diagnostics and A/B instrumentation: dumps, checks, timing, probes.
+PF_BF16_INFO                   # one-off diagnostic / A/B instrumentation
+PF_CPU_DBG                     # one-off diagnostic / A/B instrumentation
+PF_DBG_GEMV                    # one-off diagnostic / A/B instrumentation
+PF_DBG_MT                      # one-off diagnostic / A/B instrumentation
+PF_DBG_PFB                     # one-off diagnostic / A/B instrumentation
+PF_DFLASH_ATTNCHK              # one-off diagnostic / A/B instrumentation
+PF_DFLASH_BASECHK              # one-off diagnostic / A/B instrumentation
+PF_DFLASH_CONVCHK              # one-off diagnostic / A/B instrumentation
+PF_DFLASH_CONVCHKALL           # one-off diagnostic / A/B instrumentation
+PF_DFLASH_EMBCHK               # one-off diagnostic / A/B instrumentation
+PF_DFLASH_HEADCHK              # one-off diagnostic / A/B instrumentation
+PF_DFLASH_INJP                 # one-off diagnostic / A/B instrumentation
+PF_DFLASH_INJTRACE             # one-off diagnostic / A/B instrumentation
+PF_DFLASH_NDEVCHK              # one-off diagnostic / A/B instrumentation
+PF_DFLASH_PROJCHK              # one-off diagnostic / A/B instrumentation
+PF_DFLASH_PROJCHKALL           # one-off diagnostic / A/B instrumentation
+PF_DNNL_POISON                 # one-off diagnostic / A/B instrumentation
+PF_DS41_DEBUG                  # one-off diagnostic / A/B instrumentation
+PF_DS41_MMDEBUG                # one-off diagnostic / A/B instrumentation
+PF_DS41_PC_DEBUG               # one-off diagnostic / A/B instrumentation
+PF_DUMP_FFN_SLOT               # one-off diagnostic / A/B instrumentation
+PF_DUMP_Q4LOG                  # one-off diagnostic / A/B instrumentation
+PF_EMBED_DEBUG                 # one-off diagnostic / A/B instrumentation
+PF_MM_DIAG                     # one-off diagnostic / A/B instrumentation
+PF_MOE_DIAG                    # one-off diagnostic / A/B instrumentation
+PF_MOE_DUMP                    # one-off diagnostic / A/B instrumentation
+PF_MOE_GRPDBG                  # one-off diagnostic / A/B instrumentation
+PF_MOE_RT_CHK_DEC              # one-off diagnostic / A/B instrumentation
+PF_MOE_RT_TIME                 # one-off diagnostic / A/B instrumentation
+PF_MOE_TIME                    # one-off diagnostic / A/B instrumentation
+PF_MOE_VERIFY                  # one-off diagnostic / A/B instrumentation
+PF_MTP_HEAD_SPLIT_DEBUG        # one-off diagnostic / A/B instrumentation
+PF_MTP_SNAP1                   # one-off diagnostic / A/B instrumentation
+PF_NAT_DBG                     # one-off diagnostic / A/B instrumentation
+PF_PC_VERIFY                   # one-off diagnostic / A/B instrumentation
+PF_Q4_BANKCHK                  # one-off diagnostic / A/B instrumentation
+PF_Q4_DEC_NATIVE_DEBUG         # one-off diagnostic / A/B instrumentation
+PF_Q4_UPSTAT                   # one-off diagnostic / A/B instrumentation
+PF_QSA_ATTN_DUMP               # one-off diagnostic / A/B instrumentation
+PF_XMX_POISON                  # one-off diagnostic / A/B instrumentation
+
+# Internal / experimental tuning knobs with no documented A/B reference.
+# Allowlisted to keep the gate green on the current tree; a doc decision is
+# still owed for each (the root agent gets this list as a finding).
+PF_ABL_NOCONV                  # internal or experimental knob - not in public A/B docs
+PF_ABL_NOGATED                 # internal or experimental knob - not in public A/B docs
+PF_ABL_NOGEMV                  # internal or experimental knob - not in public A/B docs
+PF_ABL_NOMOE                   # internal or experimental knob - not in public A/B docs
+PF_ABL_NOSHEXP                 # internal or experimental knob - not in public A/B docs
+PF_ACTQ_SHAPE                  # internal or experimental knob - not in public A/B docs
+PF_ACTQ_SUM                    # internal or experimental knob - not in public A/B docs
+PF_ATTN_QWAIT                  # internal or experimental knob - not in public A/B docs
+PF_BF16_NATIVE                 # internal or experimental knob - not in public A/B docs
+PF_DFLASH_ASCALE               # internal or experimental knob - not in public A/B docs
+PF_DFLASH_BIN_ALL              # internal or experimental knob - not in public A/B docs
+PF_DFLASH_CAUSAL               # internal or experimental knob - not in public A/B docs
+PF_DFLASH_HEAD_W4              # internal or experimental knob - not in public A/B docs
+PF_DFLASH_KV                   # internal or experimental knob - not in public A/B docs
+PF_DFLASH_LAYER_W4             # internal or experimental knob - not in public A/B docs
+PF_DFLASH_NINV                 # internal or experimental knob - not in public A/B docs
+PF_DFLASH_NOCAP                # internal or experimental knob - not in public A/B docs
+PF_DFLASH_NOCOMMIT             # internal or experimental knob - not in public A/B docs
+PF_DFLASH_NOCONV               # internal or experimental knob - not in public A/B docs
+PF_DFLASH_NOGEMM               # internal or experimental knob - not in public A/B docs
+PF_DFLASH_NONORM               # internal or experimental knob - not in public A/B docs
+PF_DFLASH_NOSILU               # internal or experimental knob - not in public A/B docs
+PF_DFLASH_NROT                 # internal or experimental knob - not in public A/B docs
+PF_DFLASH_PTRS                 # internal or experimental knob - not in public A/B docs
+PF_DFLASH_RAWQK                # internal or experimental knob - not in public A/B docs
+PF_DFLASH_RING                 # internal or experimental knob - not in public A/B docs
+PF_DFLASH_ROWED                # internal or experimental knob - not in public A/B docs
+PF_DFLASH_ROWRMS               # internal or experimental knob - not in public A/B docs
+PF_DFLASH_SLOTRMS              # internal or experimental knob - not in public A/B docs
+PF_DFLASH_SPLITQ               # internal or experimental knob - not in public A/B docs
+PF_DFLASH_STAGE                # internal or experimental knob - not in public A/B docs
+PF_DFLASH_STEPS                # internal or experimental knob - not in public A/B docs
+PF_DFLASH_VRING                # internal or experimental knob - not in public A/B docs
+PF_DFLASH_WSCALE               # internal or experimental knob - not in public A/B docs
+PF_DNNL_ACC_SUM                # internal or experimental knob - not in public A/B docs
+PF_DNNL_FPMATH                 # internal or experimental knob - not in public A/B docs
+PF_DS41_ABL                    # internal or experimental knob - not in public A/B docs
+PF_DS41_BANK                   # internal or experimental knob - not in public A/B docs
+PF_DS41_BANK_MB                # internal or experimental knob - not in public A/B docs
+PF_DS41_BF16EMB                # internal or experimental knob - not in public A/B docs
+PF_DS41_ENG_BF16               # internal or experimental knob - not in public A/B docs
+PF_DS41_NOQ                    # internal or experimental knob - not in public A/B docs
+PF_DS41_PC                     # internal or experimental knob - not in public A/B docs
+PF_DS41_PC_EVERY               # internal or experimental knob - not in public A/B docs
+PF_DS41_PC_MB                  # internal or experimental knob - not in public A/B docs
+PF_DS41_THREADS                # internal or experimental knob - not in public A/B docs
+PF_GEN_REPEAT                  # internal or experimental knob - not in public A/B docs
+PF_KVSTORE_SUM                 # internal or experimental knob - not in public A/B docs
+PF_MOE_ABL_QG                  # internal or experimental knob - not in public A/B docs
+PF_MOE_ABL_SCD                 # internal or experimental knob - not in public A/B docs
+PF_MOE_ABL_SCG                 # internal or experimental knob - not in public A/B docs
+PF_MOE_CSR                     # internal or experimental knob - not in public A/B docs
+PF_MOE_DN_CORR                 # internal or experimental knob - not in public A/B docs
+PF_MOE_DN_TILE                 # internal or experimental knob - not in public A/B docs
+PF_MOE_DOWN_I8_MB              # internal or experimental knob - not in public A/B docs
+PF_MOE_DQ2                     # internal or experimental knob - not in public A/B docs
+PF_MOE_FLAT_DOWN               # internal or experimental knob - not in public A/B docs
+PF_MOE_GRP_ABL                 # internal or experimental knob - not in public A/B docs
+PF_MOE_GRP_BM                  # internal or experimental knob - not in public A/B docs
+PF_MOE_GRP_BN                  # internal or experimental knob - not in public A/B docs
+PF_MOE_GRP_MIN_TOK             # internal or experimental knob - not in public A/B docs
+PF_MOE_GU_TILE                 # internal or experimental knob - not in public A/B docs
+PF_MOE_NOACT                   # internal or experimental knob - not in public A/B docs
+PF_MOE_NOACTQ                  # internal or experimental knob - not in public A/B docs
+PF_MOE_PERSIST_WG              # internal or experimental knob - not in public A/B docs
+PF_MOE_ROUTER                  # internal or experimental knob - not in public A/B docs
+PF_MOE_ROUTER_EB               # internal or experimental knob - not in public A/B docs
+PF_MOE_ROW_FUSE2               # internal or experimental knob - not in public A/B docs
+PF_MOE_RT_RANK                 # internal or experimental knob - not in public A/B docs
+PF_MOE_RT_WG                   # internal or experimental knob - not in public A/B docs
+PF_MOE_TILE                    # internal or experimental knob - not in public A/B docs
+PF_MOE_TILED_BM                # internal or experimental knob - not in public A/B docs
+PF_ONNX_MM_PV                  # internal or experimental knob - not in public A/B docs
+PF_ONNX_POOL_MB                # internal or experimental knob - not in public A/B docs
+PF_PC_GUARD                    # internal or experimental knob - not in public A/B docs
+PF_Q20_NATIVE                  # internal or experimental knob - not in public A/B docs
+PF_Q3                          # internal or experimental knob - not in public A/B docs
+PF_Q4_BANK_MAX                 # internal or experimental knob - not in public A/B docs
+PF_Q4_BANK_SKIP                # internal or experimental knob - not in public A/B docs
+PF_Q4_BANK_TYPES               # internal or experimental knob - not in public A/B docs
+PF_Q4_BIN                      # internal or experimental knob - not in public A/B docs
+PF_Q4_CAL_LOAD                 # internal or experimental knob - not in public A/B docs
+PF_Q4_DEC_NATIVE               # internal or experimental knob - not in public A/B docs
+PF_Q4_DOWN_NATIVE              # internal or experimental knob - not in public A/B docs
+PF_Q4_FFCMP_MAP                # internal or experimental knob - not in public A/B docs
+PF_Q4_FFCMP_NATIVE             # internal or experimental knob - not in public A/B docs
+PF_Q4_GEMV8_MAX_ROWS           # internal or experimental knob - not in public A/B docs
+PF_Q4_GEMV8_RPW                # internal or experimental knob - not in public A/B docs
+PF_Q4_HOSTROUTER               # internal or experimental knob - not in public A/B docs
+PF_Q4_IDS_HOST                 # internal or experimental knob - not in public A/B docs
+PF_Q4_NOGRP                    # internal or experimental knob - not in public A/B docs
+PF_Q4_NOGRP_DOWN               # internal or experimental knob - not in public A/B docs
+PF_Q4_Q2_0_GEMV                # internal or experimental knob - not in public A/B docs
+PF_Q4_Q2_0_PREFILL             # internal or experimental knob - not in public A/B docs
+PF_Q4_SM_LOAD                  # internal or experimental knob - not in public A/B docs
+PF_Q4_VT_GEMV                  # internal or experimental knob - not in public A/B docs
+PF_Q4_VT_ROWS                  # internal or experimental knob - not in public A/B docs
+PF_Q4_VT_WPR                   # internal or experimental knob - not in public A/B docs
+PF_QSA_MIX                     # internal or experimental knob - not in public A/B docs
+PF_QSA_POOLK                   # internal or experimental knob - not in public A/B docs
+PF_QSA_Q                       # internal or experimental knob - not in public A/B docs
+PF_UPLOAD_SYNC                 # internal or experimental knob - not in public A/B docs
+PF_W4_ALL_LAYER                # internal or experimental knob - not in public A/B docs
+PF_W4_ALL_ONLY                 # internal or experimental knob - not in public A/B docs
+PF_W4_ALL_SLOT                 # internal or experimental knob - not in public A/B docs
+PF_W4_CORR_GEMM                # internal or experimental knob - not in public A/B docs
+PF_W4_NOGEMV                   # internal or experimental knob - not in public A/B docs
+PF_W4_QFUSE                    # w4 qfusion A/B/window override: forces the M=1 quantize+u4-GEMV fusion on/off (0 restores the separate activation quantizer); its save-a-launch vs per-workgroup requant trade was only measured on the 64-EU part, so it defaults from the device profile and stays off on 512-EU cards until measured
+PF_W4_QFUSE_TILES              # internal or experimental knob - not in public A/B docs
+PF_W4_QFUSE_WG                 # internal or experimental knob - not in public A/B docs
+PF_XMX_SUM                     # internal or experimental knob - not in public A/B docs
+
+# Documented in AGENTS.md only as `_SUFFIX` shorthand, not as a full PF_* name.
+PF_YARN_ATTN_FACTOR            # AGENTS.md lists this as a _SUFFIX shorthand, not a full name
+PF_YARN_BETA_FAST              # AGENTS.md lists this as a _SUFFIX shorthand, not a full name
+PF_YARN_BETA_SLOW              # AGENTS.md lists this as a _SUFFIX shorthand, not a full name
+PF_YARN_ORIG_CTX               # AGENTS.md lists this as a _SUFFIX shorthand, not a full name

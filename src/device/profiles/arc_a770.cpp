@@ -141,7 +141,7 @@ static const profile arc_a770 = {
         .upload_ring = 32,
         .pf_wmin = 24,
         .row_gemv = 0,
-        .tiled = 0,
+        .tiled = 1, // measured on A770: 35B prefill +21% @3.4k / +23% @16k, output byte-identical; PF_MOE_TILED=0 opts out
         .gu_tile = 0,
         .dn_tile = 128,
         .w4_qfuse = 0,
