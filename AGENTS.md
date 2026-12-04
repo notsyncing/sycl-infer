@@ -20,6 +20,7 @@ This file has three jobs, in this order:
 | [Testing](#testing) | hermetic layer, GPU layer, five mandatory tests, kernel coverage gates |
 | [Repository layout](#repository-layout) | where each module lives |
 | [How to extend](#how-to-extend) | a model, an embedding model, a pipeline, a kernel, multimodal |
+| [Model capability contract](#model-capability-contract-acceptance-criteria) | required engine integrations and reuse rules for a new model |
 | [Major subsystems](#major-subsystems) | qwen4exp, deepseek41, qwen2vl, MTP, DFlash2, ONNX service |
 | [Device profiles](#device-profiles) / [Model profiles](#model-profiles) | the two policy layers and their boundary |
 | [Conventions](#conventions) | style and repo rules |
@@ -205,6 +206,84 @@ dev/            gitignored one-file harnesses and probes; they rot silently
 5. `validate_hparams` runs after every loader — a memory-safety guard, not precision: `attn.cpp`'s generic kernel needs `head_dim` a multiple of 32 and <= 256 or it overruns its register array. Wide heads opt in via `arch_hparams::wide_head_ok`.
 6. Pin the profile in `test_model_profile`, a model-owned row in `test_arch_ops`, keep `check_arch_boundaries.py` clean. The qwen35/qwen35moe provenance strings intentionally cite the pre-move loader paths — do not "fix" them.
 
+**A new architecture is not accepted until it satisfies the capability
+contract in the next section.** Adding only a loader + generic plan is the
+floor, not the deliverable: the model must either use every engine mechanism
+below or declare an explicit, measured opt-out in its profile.
+
+### Model capability contract (acceptance criteria)
+
+This is the acceptance bar for any new architecture, and the rule for changing
+an existing one. The engine's value is its shared machinery; a model that
+re-implements it is a regression even if its logits are right. **Reuse is
+mandatory, opt-out is evidence-based.**
+
+Every capability below is a *declared* property, not an accident of leaving a
+default in place. State it in `src/model/arch/<arch>/profile.cpp`, pin it in
+`test_model_profile`, and back it with the named test. A capability that is
+genuinely unsupported is allowed, but it must set the profile field false and
+carry a specific measured/structural reason in `spec.why`; a silent fallback is
+not.
+
+| capability | how a model gets it | required evidence |
+|---|---|---|
+| generic forward | `fwd = generic_plan`, no `arch_ops` row | runs `test_forward`, `test_gpu_vs_ref`, `test_decode_vs_prefill` |
+| **continuous batching** | the scheduler path: admission + per-slot state (`max_slots`/`state_slots`), chunked prefill, round-robin batched decode. A model-owned forward sets `owns_request_path = false` and wires `prefill_text` + `decode_batch` (+ `slot_zero`); `owns_request_path = true` (direct `generate`) is a serialising opt-out | `test_sched` (concurrent admit §6, prefill oracle §7, 20-row §8) or the model's own batch oracle (`test_inkling2_batch`) |
+| chunked prefill | `policy.prefill = chunk32` and a chunk-aware `prefill_text`; `whole_prompt` only when the forward chunks internally | `test_decode_vs_prefill`, `test_27b_prefill` |
+| paged KV / paged attention | generic `engine_kvpool` + shared attention kernels; a model-owned KV must be block-addressed with a real block id space (`kv_bookkeeping_only`) | `test_decode_vs_prefill` at depth, `test_pc_gpu` |
+| batched decode | generic `decode_batch` at `max_decode_rows = 0` (ceiling `kMaxB`), or a model-owned `decode_batch` with `max_decode_rows > 1`; rows must be exactly `n_rows`, never a rounded bucket | `test_sched` (20-row oracle) or the model's own batch oracle (e.g. `test_inkling2_batch`) |
+| prefix cache | `policy.prefix_cache = true`; generic GDN/conv checkpoint, or `pc_*` hooks that serialize/restore the model's extra state at a 32-token boundary | `test_pc_gpu` / `test_pc_ram` / `test_pc_disk`, plus a model-specific resume test |
+| sampler features | route through the shared `sample_token`/`sample_and_emit` so temperature/top-p/top-k/min-p, repeat/presence/frequency penalties, `logit_bias`, `logprobs`/`best_of` scoring and JSON-schema guided decoding all work; a direct-path forward that drops one states it (ds41 reports `logprobs: null`) | `test_sampler`, `test_guided`, `test_sched` logprobs section |
+| KV type / quantization | the shared paged KV must honour `--kv-type K:V` (i4/i8/bf16/f16/f32) and the i4 K Hadamard rotation; a model-owned KV documents its fixed type (Inkling/`f16`, ds41's K==V latent) | `test_kv_type`, `test_decode_vs_prefill` with a non-default `--kv-type` |
+| quantized weight stores | `rep.sin_w8` / `rep.dnnl_int8` / `rep.raw_gemv_decode` select the shared SIn int8, oneDNN int8 and native u4/k5/cb4 stores, decoded by the shared DP4A kernels — never a private dequantize+GEMV | `test_gpu_vs_ref`, `test_w4*`, `test_k5_gemv`, `test_gemv_stride` |
+| multimodal | `spec.multimodal = true` + a `vision` kind matching the mmproj; `spec.mm_owned_prefill` if the forward owns its chunker | `test_multimodal`, `test_mm_step`, model tower test |
+| MTP / NextN | `spec.mtp = true`; the GGUF must bundle `blk.<n>.nextn.*` and the run must be a multi-device oneDNN int8 partition | `test_spec` (stream equality), `--mtp` smoke run |
+| DFlash2 | `spec.dflash = true`; a compatible drafter GGUF | `test_spec` |
+| YaRN context extension | consume `rope_freqs_for(dev)` / `d_rope_mscale_` from the shared `build_rope_freqs`; a no-RoPE or owned-RoPE forward states it (Inkling has no RoPE; ds41 passes its own YaRN params) | `test_yarn`, plus a model-specific RoPE check if the forward owns it |
+| multi-GPU | `--layer-map` / `policy.auto_layer_map` + `md_splits`; per-device KV/state and per-tensor upload where the blob cannot be split (`split_per_tensor_upload`) | run the two-card split in `test_decode_vs_prefill`; `test_dev_resolve` |
+| XMX / oneDNN int8 | `rep.dnnl_int8 = true` so the shared int8 matmul store and attention XMX path apply; never hand-write a parallel GEMM | cosine/logit check against the reference store; `test_gpu_vs_ref` |
+| CPU backend | a generic-plan model runs on `--device cpu`; a routed-MoE model must also reach the CPU kernel twin | `test_cpu_*_units` for any new CPU kernel |
+
+Rules that make the contract real:
+
+* **Reuse before adding.** A new model may add loaders, `arch_hparams`,
+  `arch_layer`/`arch_model_extras`, profile fields and `arch_ops` hooks. It may
+  add a kernel only when no shared kernel expresses the geometry; that kernel
+  then needs a `ci/kernel_test_map.txt` row and `check_kernel_coverage.py`
+  passes. A model-owned `forward*` is the last resort, permitted only when the
+  generic `seg_plan`/`record_forward` cannot represent the math (as with
+  qwen4exp's HC/PLE/QSA, ds41's cross-layer compressed caches, Inkling's 48
+  visits) — and it must still call the shared kernel library and the shared
+  KV/prefix/scheduler machinery rather than a private copy.
+* **Continuous batching is the default, not an add-on.** A scheduler-driven
+  forward (`owns_request_path = false`) must provide `prefill_text` +
+  `decode_batch` + `slot_zero`; `test_arch_ops` refuses a row that routes
+  requests through `generate` by omission. A model that can only run one
+  sequence end-to-end (ds41's per-sequence compressed caches) sets
+  `owns_request_path = true` and says why; it then serialises every request and
+  cannot serve concurrent clients, which is a deliberate, measured cost.
+* **A model-owned forward must still wire the scheduler path**:
+  `decode_batch`/`prefill_text`/`slot_zero` (or `owns_request_path` with
+  `generate`) plus the prefix-cache hooks it needs. It does not get to bypass
+  paged KV, continuous batching, batched decode or the prefix cache by omission.
+* **Opt-outs are declared and tested, not inferred.** `max_decode_rows = 1`,
+  `prefix_cache = false`, `owns_request_path = true`, `spec.mtp/dflash = false`
+  are acceptable only with a concrete reason (measured throughput, missing
+  checkpoint state, no NextN block, per-sequence state that cannot be batched)
+  in `spec.why`, pinned by `test_model_profile`. qwen4exp (two rows 0.85x),
+  qwen2vl (per-page crops, no GDN state) and deepseek41 (per-sequence
+  compressed caches, direct request path) are the precedents; "not implemented
+  yet" is not a reason that ships.
+* **No generic-file escape hatch.** Capability differences go through
+  `model_profile`, `arch_ops` or an arch virtual — never an
+  `if (model == ...)` in `engine.cpp`/`scheduler.cpp`. `check_arch_boundaries.py`
+  enforces the naming half; the arch-ops test pins the row shape.
+* **A capability claim without its test is not a claim.** If you enable
+  continuous batching, chunked prefill, prefix cache, batched decode,
+  multimodal, sampler features, a KV type or MTP for a model, the named test
+  must exercise that model's path; a green generic test elsewhere is not
+  evidence for a model-owned forward.
+
 ### Add an embedding model
 
 GGUF `general.architecture == bert` is **not** loaded through `model::load`: a bidirectional encoder has no LM head, KV pool or sampler. The CLI detects it with `embedding::is_embedding_model()` before `engine` is built. One GGUF is lowered once to an in-memory ONNX graph shared by CPU/GPU and NPU. **Embedding tables are copied, not transposed**; matrix weights are transposed; the attention output transpose is `{0,2,1,3}`. The graph must stay in opset1 primitives: Lunar Lake rejects IR `LayerNorm` and ONNX `Gelu`, so both are decomposed. BGE-M3's tokenizer is SentencePiece Unigram (`t5`), not BPE. The graph axis is `--embed-max-seq`, not `--ctx`. See design 25 and `docs/guides/c-api.md`.
@@ -280,7 +359,15 @@ shortconv (k=4) on K/V/attn/ffn, final softcap 30.  The forward is model-owned
 an exact-prefix cache, and a host-USM residual stream across the two cards.  CPU
 oracle in `forward_host.cpp`, GPU in `forward_gpu.cpp` + kernels/inkling2.cpp.
 `--layer-map 0-11:gpu.0,12-23:gpu.1`; no weight replication.  The DSpark drafter
-(markov/context head) is **not** wired: `spec.dflash=false`, plain decode.  See
+(markov/context head) is **not** wired: `spec.dflash=false`, plain decode.  Its
+GGUF now loads (`markov_w1` detects it; the loader binds `markov_w1/w2`,
+`joint_proj`, `markov_ctx_mix/norm`, `mask_embd`, `token_embd_norm`, and per-layer
+`ctx_mix/norm` + `attn_k_ctx`/`attn_v_ctx`), and its math is in
+`kernels/dspark.cpp` with `test_dspark_kernels`.  The end-to-end loop is blocked
+on the target, not the drafter: `engine.cpp aops_->generate` short-circuits before
+`generate_dflash`, `mtp_verify` needs the generic `seg_plan` Inkling-2 never
+builds, and the verify would need per-row logits + per-visit conv rollback.  A
+supplied DSpark GGUF prints one `[dspark]` line and stays on plain decode.  See
 design 27.
 
 ### ONNX model service
@@ -508,6 +595,7 @@ builds*), re-lowering the device image at each link.
 ## Invariants and gotchas
 
 * **A kernel without a unit test is not finished.** `ci/kernel_test_map.txt` + `ci/check_kernel_coverage.py` are the mechanical gate; the `ggml_float_to_half` subnormal bug and the Q6_K 8-lane expert index bug both changed numbers no aggregate could see.
+* **A new architecture must satisfy the model capability contract, and every opt-out is declared and pinned.** Paged KV, continuous batching, batched decode, prefix cache, sampler features, KV-type quantization, multimodal, multi-GPU and XMX/oneDNN int8 are expected; a model that does not use one states the measured/structural reason in `spec.why`, and `test_model_profile`/`test_arch_ops` enforce the declaration. A private forward that bypasses the scheduler is a regression even with correct logits.
 * **A generic engine/model file must not name an architecture, a per-model state member or a model-owned `fwd_kind`.** Reach architecture behaviour only through `model_profile`, `arch_ops`, `arch_hparams`/`arch_layer`/`arch_model_extras` virtuals, or the architecture's own code. `ci/check_arch_boundaries.py` enforces it.
 * **`model.h` describes the file, not the device representation.** No `<sycl/sycl.hpp>`, `sycl::`, `dev_weights`, `upload()`, `build_w8` or `dev_ptr` — those belong to `src/backend/weight_store.*`. The gate also fails on a reintroduced `src/model/model_w8.cpp`.
 * **The single raw device weight store is shared by the media towers and the drafter** via `upload_contiguous`/`upload_spans`; their headers must not declare `dev_weights`, `dev_weights_size` or `dev_reserved`.
@@ -561,6 +649,7 @@ ctest --test-dir build -L hermetic --output-on-failure
 python3 ci/check_arch_boundaries.py
 python3 ci/check_kernel_coverage.py     # or ctest -R kernel_coverage
 ctest --test-dir build -R kernel_coverage --output-on-failure
+./build/test_model_profile ./build/test_arch_ops   # the capability-contract pins
 for t in test_cpu_elementwise_units test_cpu_attn_units test_cpu_gemv_units \
          test_cpu_moe_qsa_units test_cpu_q4_units; do ./build/$t; done
 ./build/test_kernel_units ./build/test_kernel_units_native
