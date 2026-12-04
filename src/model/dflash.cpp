@@ -42,6 +42,16 @@ void dflash_model::load(const std::string & path, int target_n_embd, int target_
     hp.rms_eps = gguf.get_f32("dflash.attention.layer_norm_rms_epsilon", 1e-5f);
     hp.n_ctx = (int)gguf.get_u32("dflash.context_length", 0);
     hp.swa = (int)gguf.get_u32("dflash.attention.sliding_window", 0);
+    for (int i = 0; i < 16; i++) {
+        hp.layer_swa[i] = true;
+    }
+    if (const gguf_kv * swp = gguf.meta("dflash.attention.sliding_window_pattern")) {
+        if (swp->is_arr()) {
+            for (int i = 0; i < (int)swp->arr.size() && i < 16; i++) {
+                hp.layer_swa[i] = swp->arr[(size_t)i].u64 != 0 || swp->arr[(size_t)i].i64 != 0;
+            }
+        }
+    }
     hp.block_size = (int)gguf.get_u32("dflash.block_size", 0);
     hp.conv_k = (int)gguf.get_u32("dflash.conv_kernel_size", 0);
     hp.conv_group = (int)gguf.get_u32("dflash.conv_group_size", 0);

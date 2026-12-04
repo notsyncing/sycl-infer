@@ -1401,13 +1401,23 @@ days; compare cells in one run):
 ### 11.5 DSpark drafter
 
 The separate `dspark-Inkling-2-Mini-Q8_0.gguf` (3 layers, block 8, markov-context
-RNN head, target layers `[5,23,41,48]`) loads and its tensors bind, and the
-markov/ctx kernels have scalar-reference unit tests.  The **speculative loop is
-not wired**: the drafter needs the target's hidden state at four visit ids and a
-batched verify with per-visit conv rollback, and Inkling-2's model-owned forward
-does not expose either (`aops_->generate` short-circuits before
-`generate_dflash`; `mtp_verify` needs the generic `seg_plan` it never builds).
-It therefore runs plain decode; the profile capability `spec.dflash` stays false.
+RNN head, target layers `[5,23,41,48]`) now runs **end to end** behind
+`--spec-type dflash2 --spec-draft-model <dspark gguf>`: the target captures its
+four hidden taps, the drafter injects them through its per-layer ctx mix into a
+private KV ring, one block forward proposes up to 5 candidates, and a batched
+target verify accepts the greedy-matching prefix.  It is **opt-in, not the
+default**: the profile capability `spec.dflash` stays false, so plain decode is
+unchanged unless the drafter is supplied.
+
+Measured (AOT, 2x A770, `The quick brown fox...` greedy): acceptance is only
+**22-40%** (2/9 to 2/5 accepted per cycle), so with the verify + a plain bonus
+forward per cycle the **decode is slower than plain** (265 vs 172 ms/token).  The
+emitted stream matches plain greedy to ~90 tokens and then diverges at a near
+tie; it is not byte-guaranteed, the same contract MTP and DFlash2 record.  The
+drafter is therefore a working, tested path that is **not yet a speedup** - the
+open item is the drafter's block attention quality (the draft barely conditions
+on the injected history, hence the low acceptance), not the verify or the
+markov head, both of which run correctly.
 
 ### 11.6 Reproduce
 

@@ -226,6 +226,10 @@ engine::engine(const engine_config & cfg)
     const std::string & model_path = cfg.model_path;
     std::string layer_map = cfg.layer_map;
     draft_requested_ = !cfg.draft_path.empty();
+    // Keep the path on the drafter state: a model-owned forward (inkling2) loads
+    // its DSpark drafter from arch setup, where the per-device oneDNN stores and
+    // the visit rings already exist.
+    dfl.dflash_path_ = cfg.draft_path;
     dev_kind = device_req == 1 ? device_kind::cpu : device_kind::gpu;
     cpu_mode = dev_kind == device_kind::cpu;
     m.load(model_path);
@@ -462,9 +466,17 @@ engine::engine(const engine_config & cfg)
             mtp.mtp_on = false;
             mtp.mtp_k = 0;
         }
-        setup_dflash(cfg.draft_path);
-        if (!dfl.dflash_on_) {
-            si::logf("[dflash] speculative decoding unavailable - plain decode\n");
+        if (mp_->fwd == model_profile::fwd_kind::inkling2) {
+            // Inkling-2's DSpark drafter is loaded by the arch's own GPU setup:
+            // its weights go into the per-device oneDNN stores that setup
+            // creates, and its target taps are captured by the model-owned
+            // forward.  Nothing generic can be sized before those exist.
+            si::logf("[dspark] %s: drafter %s loaded by the arch forward\n", mp_->key, cfg.draft_path.c_str());
+        } else {
+            setup_dflash(cfg.draft_path);
+            if (!dfl.dflash_on_) {
+                si::logf("[dflash] speculative decoding unavailable - plain decode\n");
+            }
         }
     }
     if (cpu_mode) {
@@ -2526,7 +2538,8 @@ const void * engine::wptr(int dev, const void * host) const {
     const auto & mp = weight_maps_[(size_t)dev];
     const auto it = mp.find(host);
     if (it == mp.end()) {
-        throw std::runtime_error("multi-device: weight tensor not uploaded to this device's partition");
+        throw std::runtime_error("multi-device: weight tensor " + std::to_string((uintptr_t)host)
+                                 + " not uploaded to device " + std::to_string(dev) + "'s partition");
     }
     return it->second;
 }

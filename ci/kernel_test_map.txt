@@ -24,6 +24,7 @@ df_sel_launch = tests/backend/gpu/kernels/test_kernel_units_attn2.cpp
 df_topk_launch = tests/backend/gpu/kernels/test_dflash_kernels.cpp
 dspark_block_input_launch = tests/backend/gpu/kernels/test_dspark_kernels.cpp
 dspark_ctx_mix_launch = tests/backend/gpu/kernels/test_dspark_kernels.cpp
+dspark_gather_launch = tests/backend/gpu/kernels/test_dspark_kernels.cpp
 dspark_logit_fold_launch = tests/backend/gpu/kernels/test_dspark_kernels.cpp
 dspark_pack_joint_launch = tests/backend/gpu/kernels/test_dspark_kernels.cpp
 dspark_rnn_state_launch = tests/backend/gpu/kernels/test_dspark_kernels.cpp

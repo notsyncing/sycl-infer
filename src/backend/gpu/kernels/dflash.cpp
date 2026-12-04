@@ -302,7 +302,7 @@ void df_qknorm_rope_store_launch(queue & q, float * qbuf, float * kbuf, float * 
 // layout so the combine reads like attn_combine_launch.
 void df_attn_launch(queue & q, const float * qbuf, const void * kpool, const void * vpool, float * partials,
                     const int32_t * pos_dev, int n_rows, int n_blk, int n_head, int n_head_kv, int head_dim,
-                    int ring, int swa, int n_splits, float scale, int kv_bytes, int row_stride) {
+                    int ring, int swa, int n_splits, float scale, int kv_bytes, int row_stride, bool block_uniform) {
     if (n_rows <= 0 || n_splits <= 0) {
         return;
     }
@@ -334,7 +334,13 @@ void df_attn_launch(queue & q, const float * qbuf, const void * kpool, const voi
         // ~1.6x short against llama.cpp: if the mask rows recover, the injected
         // K/V are what differs; if not, it is the block's own attention.
         const int nocomit = nocmt;
-        int lo = (swa > 0) ? std::max(0, p - swa + 1) : 0;
+        // `block_uniform` reproduces the reference's
+        // `self_attn_mask_swa.block_uniform = true`: every row of the block
+        // shares the window of the block's FIRST query (the anchor), which is
+        // what the DSpark/DSpark2 mask-row input is trained with.  Without it a
+        // row r slides the window r keys further forward.
+        const int wref = block_uniform ? pos0 : p;
+        int lo = (swa > 0) ? std::max(0, wref - swa + 1) : 0;
         if (nocomit && lo < pos0) {
             lo = pos0;
         }

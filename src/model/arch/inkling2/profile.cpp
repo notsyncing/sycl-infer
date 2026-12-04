@@ -63,14 +63,16 @@ const model_profile kInkling2Profile = {
 
     .spec = {
         .mtp = false,
-        .dflash = false,
+        .dflash = true,
         .multimodal = true,
         .mm_owned_prefill = true,
         .why =
-            "the trunk file carries no NextN block.  Its DSpark drafter is a separate DFLASH GGUF "
-            "with a markov head; that head and its target-feature context cache are not wired in "
-            "this tree, so the model runs plain decode.  Prefix cache, multimodal (inkling2v) and "
-            "the two-GPU pipeline are supported",
+            "the trunk file carries no NextN block; speculation is the separate DSpark DFLASH GGUF "
+            "(markov head + per-visit target taps), wired into the GPU forward and gated on that "
+            "file being supplied.  It runs end to end but is not yet a speedup (low acceptance, "
+            "see docs/PERFORMANCE.md 11.5), so it is opt-in and plain decode is the default.  "
+            "Prefix cache, multimodal (inkling2v) and the two-GPU pipeline are supported; a "
+            "host-only (PF_INK_GPU=0) run has no tap capture and stays plain",
     },
 
     .moe = model_profile::moe_owner::engine_cache,

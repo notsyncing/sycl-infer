@@ -46,6 +46,7 @@ struct dflash_hp {
     int conv_k = 0, conv_group = 0;
     int sel_rank = 0, sel_top_k = 0;
     int swa = 0; // attention.sliding_window (0 = attend to everything)
+    bool layer_swa[16] = {}; // per-layer sliding-window pattern (all true when absent)
     int mask_id = 0;
     int n_tgt_layer = 0;              // dflash.target_layers.size()
     int tgt_layer[16] = {0};          // ... and the ids

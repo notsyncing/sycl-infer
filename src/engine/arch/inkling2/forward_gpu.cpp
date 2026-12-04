@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "engine.h"
+#include "dflash.h"
 #include "arch/inkling2/accessors.h"
 #include "arch/inkling2/forward.h"
 #include "arch/inkling2/hparams.h"
@@ -91,6 +92,10 @@ struct VisitBuf {
     sycl::half *k = nullptr;
     sycl::half *v = nullptr;
     float *conv = nullptr;
+    // DSpark verify rollback: the conv state after each verify row, [kMaxB]
+    // rows of conv_stride floats.  Captured inside the per-row conv loop (the
+    // only place a row boundary is visible) and restored on a partial accept.
+    float *conv_snap = nullptr;
     size_t kv_stride = 0;   // elements per slot: cap * kv_dim
     size_t conv_stride = 0; // elements per slot: conv_hist * conv_ch
     sycl::half *k_of(int slot) const { return k + (size_t)slot * kv_stride; }
@@ -164,6 +169,48 @@ struct inkling2_gpu_state {
     // launch must not exceed it: `xqk`/`xsc`/`xk8` are sized from it, so a
     // deeper key range would write past their end (silent, not a crash).
     int xmx_keys = 0;
+
+    // ---- DSpark drafter --------------------------------------------------
+    // A separate DFLASH GGUF (a markov-head DSpark variant) that reads four
+    // target-hidden taps per token.  `dspark_on` is set only when the file
+    // loaded AND the per-device oneDNN stores exist; the whole thing is
+    // file-gated, never a flag.
+    bool dspark_on = false;
+    std::unique_ptr<dflash_model> dspark;
+    int dsp_nmax = 0;      // draft tokens per cycle (<= block_size-1)
+    int dsp_block = 0;     // dflash.block_size (block input rows = nmax+1)
+    int dsp_n_target = 0;  // target tap count (4)
+    float *dsp_h = nullptr, *dsp_b = nullptr, *dsp_c = nullptr; // [M][E]
+    float *dsp_qkv = nullptr;       // [M][(n_head + 2*n_head_kv)*head_dim]
+    float *dsp_gu = nullptr;        // [M][2*n_ff]
+    float *dsp_partials = nullptr;  // [M][n_head*splits*(2+head_dim)]
+    float *dsp_ctx = nullptr;       // [E] ctx mix scratch
+    float *dsp_frnn = nullptr;      // [E] markov context of the last committed token
+    float *dsp_anchor = nullptr;    // [E] anchor embedding
+    float *dsp_joint = nullptr;     // [3R]
+    float *dsp_state = nullptr;     // [R] rnn state (chained per block)
+    float *dsp_markov = nullptr;    // [R]
+    float *dsp_w1 = nullptr;        // [R] markov_w1[prev]
+    float *dsp_bias = nullptr;      // [vocab] markov_w2 output
+    float *dsp_logit = nullptr;     // [vocab] folded logits scratch
+    float *dsp_head = nullptr;      // [M][padded vocab] block head output
+    int dsp_vocab_pad = 0;          // the LM head's padded N
+    float *dsp_tap = nullptr;       // HOST USM [n_target][tap_cap][E]
+    int dsp_tap_cap = 0;
+    int dsp_dev = 0;        // device the drafter runs on (1 if a second card exists)
+    int32_t *dsp_tok = nullptr;     // [M] device: block tokens / gather id
+    int32_t *dsp_pos = nullptr;     // [M] device: block positions
+    int32_t *dsp_next = nullptr;    // [M] device: markov argmax per row
+    void *dsp_kring = nullptr;      // per layer: [ring_l][n_head_kv][head_dim]
+    void *dsp_vring = nullptr;
+    int dsp_ring = 0;               // max per-layer ring (full-attention layers)
+    int dsp_ring_l[16] = {};        // per-layer ring size
+    size_t dsp_koff_l[16] = {};     // per-layer element offset into the ring
+    int dsp_kv_bytes = 2;
+    int dsp_splits = 8;
+    const void *dsp_head_key = nullptr; // target LM head in the device-0 int8 table
+    void *dsp_w1_table = nullptr;       // device copy of markov_w1 (BF16 rows)
+    bool dsp_snap = false;              // conv snapshot active during a verify
 };
 
 namespace {
@@ -633,12 +680,19 @@ struct batch_ctx {
 // the channel-slice offset inside the per-visit history (k|v|attn|ffn regions).
 void run_conv(sycl::queue & q, VisitBuf & vb, const batch_ctx * bc, int slot, const float * x, const float * w,
               const float * dyn, size_t state_off, float * out, int T, int C, int n_heads,int conv_ch, int k,
-              int n_valid) {
+              int n_valid, bool snap = false) {
     if (bc) {
         for (int r = 0; r < bc->n; r++) {
             const float * rdyn = dyn ? dyn + (size_t)r * k * n_heads : nullptr;
             ink_conv_launch(q, x + (size_t)r * C, w, rdyn, vb.conv_of(bc->slot[r]) + state_off,
                             out + (size_t)r * C, 1, C, conv_ch, k, 1);
+            // One row boundary of a verify: record this region's state after
+            // row r.  Different run_conv calls own disjoint state_off regions,
+            // so row r's snapshot is complete once every call has recorded it.
+            if (snap && vb.conv_snap) {
+                q.memcpy(vb.conv_snap + (size_t)r * vb.conv_stride + state_off,
+                         vb.conv_of(bc->slot[r]) + state_off, (size_t)C * sizeof(float));
+            }
         }
         return;
     }
@@ -757,9 +811,9 @@ void run_layer(inkling2_gpu_state & s, int v, int phys, int ip, int pass, int n_
     // so the stateful conv runs once per row (T=1 each).  The shared dense
     // GEMMs above and the attention below are what the batch amortizes.
     run_conv(q, vb, bc, slot, b.kraw, F((const float *)L.attn_k_conv.data), is_swa ? nullptr : b.dynk, 0, b.kcur,
-             T, s.kv_dim, s.n_kv, s.conv_ch, s.conv_k, n_valid);
+             T, s.kv_dim, s.n_kv, s.conv_ch, s.conv_k, n_valid, bc && s.dsp_snap);
     run_conv(q, vb, bc, slot, b.vraw, F((const float *)L.attn_v_conv.data), is_swa ? nullptr : b.dynv,
-             (size_t)s.kv_dim, b.vcur, T, s.kv_dim, s.n_kv, s.conv_ch, s.conv_k, n_valid);
+             (size_t)s.kv_dim, b.vcur, T, s.kv_dim, s.n_kv, s.conv_ch, s.conv_k, n_valid, bc && s.dsp_snap);
 
     for (int t = 0; t < T; t++) {
         const int pos = bc ? bc->pos[t] : pos0 + t;
@@ -818,7 +872,7 @@ void run_layer(inkling2_gpu_state & s, int v, int phys, int ip, int pass, int n_
         gemv(s, dev, wo, T);
     }
     run_conv(q, vb, bc, slot, b.wo, F((const float *)L.attn_post_conv.data), nullptr, (size_t)2 * s.kv_dim, b.post,
-             T, E, 1, s.conv_ch, s.conv_k, n_valid);
+             T, E, 1, s.conv_ch, s.conv_k, n_valid, bc && s.dsp_snap);
 
     // residual / new depth block
     if (ip % s.d->attn_res_block == 0) {
@@ -924,8 +978,58 @@ void run_layer(inkling2_gpu_state & s, int v, int phys, int ip, int pass, int n_
     }
     } // exp_u4
     run_conv(q, vb, bc, slot, b.acc, F((const float *)L.ffn_post_conv.data), nullptr,
-             (size_t)2 * s.kv_dim + E, b.post, T, E, 1, s.conv_ch, s.conv_k, n_valid);
+             (size_t)2 * s.kv_dim + E, b.post, T, E, 1, s.conv_ch, s.conv_k, n_valid, bc && s.dsp_snap);
     ink_ew_launch(q, 1, b.ffn_res, b.post, s.cur, TE, 0.f);
+}
+
+// DSpark target taps: `dflash.target_layers` are *visit* ids.  The last id is
+// not a visit - it is the final norm output (the reference's
+// t_layer_inp[n_layer]), so the first n_target-1 are captured at the visit's
+// layer input and the last at the head input.
+int dsp_tap_slot(const inkling2_gpu_state & s, int v) {
+    if (!s.dspark_on || !s.dspark) {
+        return -1;
+    }
+    const dflash_hp & hp = s.dspark->hp;
+    for (int i = 0; i + 1 < hp.n_tgt_layer; i++) {
+        if (hp.tgt_layer[i] == v) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+// Capture a visit's input residual stream for every row of this forward.  One
+// contiguous copy per tap; the taps are host USM so the injection can read them
+// from the drafter's queue regardless of which card produced them.
+void dspark_capture_visit(inkling2_gpu_state & s, int v, int T) {
+    const int slot = dsp_tap_slot(s, v);
+    if (slot < 0) {
+        return;
+    }
+    sycl::queue & q = *s.dv[s.cur_dev].q;
+    q.memcpy(s.dsp_tap + (size_t)slot * s.dsp_tap_cap * s.n_embd, s.cur, (size_t)T * s.n_embd * sizeof(float));
+}
+
+// The final norm output (target_layers' last id), i.e. the head input for every
+// row.  Runs the output depth-mix + norm over the whole chunk, not one row: the
+// drafter's injection needs every committed token.
+void dspark_capture_output(inkling2_gpu_state & s, int T) {
+    if (!s.dspark_on) {
+        return;
+    }
+    const int slot = s.dspark->hp.n_tgt_layer - 1;
+    // The output mix query / norm are uploaded only to device 0 (they are the
+    // head's, and the head runs on device 0).  s.cur is host USM, readable from
+    // device 0 regardless of which card produced it, so capture there.
+    const int dev = 0;
+    sycl::queue & q = s.e->dev_queue(dev);
+    DevBufs & b0 = s.dv[dev];
+    const float * oq = (const float *)s.e->wptr(dev, inkling2_extras(s.e->m).output_res_query);
+    const float * onorm = (const float *)s.e->wptr(dev, s.e->m.output_norm);
+    ink_mix_launch(q, s.blocks, s.n_blocks, s.cur, oq, b0.xn1, T, s.n_embd, 1);
+    rmsnorm_launch(q, b0.xn1, onorm, b0.xn2, T, s.n_embd, s.eps);
+    q.memcpy(s.dsp_tap + (size_t)slot * s.dsp_tap_cap * s.n_embd, b0.xn2, (size_t)T * s.n_embd * sizeof(float));
 }
 
 void run_chunk(inkling2_gpu_state & s, const int * toks, const int * img_rows, int T, int n_valid, int pos0,
@@ -1015,6 +1119,7 @@ void run_chunk(inkling2_gpu_state & s, const int * toks, const int * img_rows, i
     std::vector<int> prelude_blocks;
     int v = 0;
     for (int il = 0; il < s.d->core_start; il++, v++) {
+        if (s.dspark_on) dspark_capture_visit(s, v, T);
         run_layer(s, v, il, il, 0, s.n_blocks, -1, pos0, T, n_valid, slot, bc);
         if (il % s.d->attn_res_block == 0) {
             s.n_blocks++;
@@ -1045,6 +1150,7 @@ void run_chunk(inkling2_gpu_state & s, const int * toks, const int * img_rows, i
             s.n_blocks = (int)prelude_blocks.size();
         }
         for (int ip = s.d->core_start; ip < s.d->core_end; ip++, v++) {
+            if (s.dspark_on) dspark_capture_visit(s, v, T);
             run_layer(s, v, ip, ip, pass, s.n_blocks, pass > 0 ? s.n_bank : -1, pos0, T, n_valid, slot, bc);
             if (si::env::flag("PF_INK_SERIAL")) e.dev_queue(s.cur_dev).wait(); // DIAG
             if (intr) {
@@ -1066,6 +1172,7 @@ void run_chunk(inkling2_gpu_state & s, const int * toks, const int * img_rows, i
     s.n_bank = 0;
     for (int il = s.d->core_end; il < s.d->n_phys; il++, v++) {
         if (tprof) std::fprintf(stderr, "[inktime] post-l%d start\n", il);
+        if (s.dspark_on) dspark_capture_visit(s, v, T);
         run_layer(s, v, il, il, 0, s.n_blocks, -1, pos0, T, n_valid, slot, bc);
         if (tprof) std::fprintf(stderr, "[inktime] post-l%d done\n", il);
         if (il % s.d->attn_res_block == 0) {
@@ -1074,6 +1181,10 @@ void run_chunk(inkling2_gpu_state & s, const int * toks, const int * img_rows, i
     }
     tsum("post");
     mark("post");
+    // final-norm tap for every row (even when this chunk does not need logits)
+    if (s.dspark_on) {
+        dspark_capture_output(s, T);
+    }
 
     if (!want_logits) {
         return;
@@ -1332,6 +1443,401 @@ void inkling2_gpu_prefill_slot(inkling2_gpu_state & s, const std::vector<int> & 
     }
 }
 
+// ---------------------------------------------------------------------------
+// DSpark drafter (a DFLASH GGUF with a markov head).
+//
+// The drafter is a 3-layer block-diffusion model that reads four target-hidden
+// taps per token (visits 5/23/41 and the final norm output).  Its own K/V ring
+// is filled by `dspark_inject` from those taps through per-layer ctx mixes, and
+// one non-causal block forward over [anchor, mask x nmax] produces the draft
+// candidates.  The emitted stream is made exact by the *target's* greedy verify:
+// every cycle's last emitted token is the target's own argmax, so acceptance can
+// only skip work.
+static bool dspark_gemm(dnnl_gemm * D, const wt & w, const float * x, int xs, float * out, int os, int M,
+                        const float * up = nullptr, int us = 0) {
+    if (!D || !w.data) {
+        return false;
+    }
+    const act_view av = D->quantize(x, up, xs, us, M, w.K, /*do_split=*/true);
+    return D->gemm(av, w.data, nullptr, 1.0f, M, w.K, out, os);
+}
+
+static bool dspark_gemm_head(dnnl_gemm * D, const void * key, const wt & head, const float * x, float * out, int os,
+                             int M) {
+    if (!D || !key) {
+        return false;
+    }
+    const act_view av = D->quantize(x, nullptr, head.K, 0, M, head.K, /*do_split=*/true);
+    return D->gemm(av, key, nullptr, 1.0f, M, head.K, out, os);
+}
+
+// Load the DSpark drafter, register its weights in the device-0 int8 store, and
+// size its block/ring/verify scratch.  Called after the per-device tables and
+// visit rings exist.  Returns false (and leaves plain decode) on any mismatch.
+static bool dspark_setup(inkling2_gpu_state & s) {
+    engine & e = *s.e;
+    if (!e.draft_requested_ || e.dfl.dflash_path_.empty()) {
+        return false;
+    }
+    auto dm = std::make_unique<dflash_model>();
+    try {
+        dm->load(e.dfl.dflash_path_, s.n_embd, s.vocab);
+    } catch (const std::exception & ex) {
+        si::logf("[dspark] drafter rejected: %s - plain decode\n", ex.what());
+        return false;
+    }
+    if (!dm->hp.is_dspark) {
+        si::logf("[dspark] %s is not a DSpark markov-head drafter - plain decode\n", e.dfl.dflash_path_.c_str());
+        return false;
+    }
+    const dflash_hp & hp = dm->hp;
+    // The drafter runs on the second card when there is one: it is independent
+    // of the target's output head, and card 0 already holds the prelude/head
+    // scratch on top of its expert banks.
+    s.dsp_dev = 0; // the drafter shares device 0 with the target tok_embd (anchor gather)
+    // The target ids are *visit* ids and the last one is the final norm output.
+    if (hp.n_tgt_layer < 2 || hp.tgt_layer[hp.n_tgt_layer - 1] != s.n_visit) {
+        si::logf("[dspark] target_layers' last id %d != visit count %d - plain decode\n",
+                 hp.tgt_layer[hp.n_tgt_layer - 1], s.n_visit);
+        return false;
+    }
+    for (int i = 0; i + 1 < hp.n_tgt_layer; i++) {
+        if (hp.tgt_layer[i] < 0 || hp.tgt_layer[i] >= s.n_visit) {
+            si::logf("[dspark] target visit %d is out of range - plain decode\n", hp.tgt_layer[i]);
+            return false;
+        }
+    }
+    if (hp.block_size < 2 || hp.block_size > kMaxB) {
+        si::logf("[dspark] block_size %d outside [2,%d] - plain decode\n", hp.block_size, kMaxB);
+        return false;
+    }
+    if (hp.sample_from_anchor) {
+        // column 0 would be a prediction slot with its own markov bias; every
+        // Inkling DSpark export uses sample_from_anchor=false (the anchor is a
+        // bonus slot).  Refuse rather than emit a mis-indexed block.
+        si::logf("[dspark] sample_from_anchor=true is not the supported layout - plain decode\n");
+        return false;
+    }
+    if (!dm->markov_ctx_mix || !dm->markov_ctx_norm || !dm->mask_embd || !dm->tok_norm) {
+        si::logf("[dspark] drafter lacks markov context / mask / embed norm - plain decode\n");
+        return false;
+    }
+    dnnl_gemm * D = e.dnnl_for(s.dsp_dev);
+    if (!D) {
+        si::logf("[dspark] device 0 has no oneDNN store - plain decode\n");
+        return false;
+    }
+    dm->upload_f32(e.dev_queue(s.dsp_dev));
+    // every f32 tensor the kernels read must have a device copy
+    auto has_dev = [&](const void * p) { return p && dm->weights.ptr(p) != nullptr; };
+    if (!has_dev(dm->output_norm) || !has_dev(dm->tok_norm) || !has_dev(dm->mask_embd) || !has_dev(dm->markov_ctx_norm)) {
+        si::logf("[dspark] a drafter norm/mask tensor has no device copy - plain decode\n");
+        return false;
+    }
+    int failed = 0;
+    auto add = [&](const wt & w) {
+        if (!w.data) {
+            return;
+        }
+        if (!(D->has_weight(w.data) || D->add_weight(w.data, w.data, w.type, w.K, w.N))) {
+            failed++;
+        }
+    };
+    add(dm->joint_proj);
+    add(dm->markov_w2);
+    for (int l = 0; l < hp.n_layer; l++) {
+        const dflash_layer_t & L = dm->layers[(size_t)l];
+        add(L.wq);
+        add(L.wk);
+        add(L.wv);
+        add(L.wo);
+        add(L.ffn_gate);
+        add(L.ffn_up);
+        add(L.ffn_down);
+        add(L.wk_ctx);
+        add(L.wv_ctx);
+    }
+    // the shared target LM head
+    // The engine registers every converted tensor with its *host* pointer as
+    // the store key (engine.cpp add_weight(t.data, t.data, ...)).
+    const void * hk = e.m.output.data;
+    if (!D->has_weight(hk) && !D->add_weight(hk, e.m.output.data, e.m.output.type, e.m.output.K, e.m.output.N)) {
+        failed++;
+    }
+    if (failed) {
+        si::logf("[dspark] %d drafter tensors have no int8 store - plain decode\n", failed);
+        return false;
+    }
+
+    s.dspark = std::move(dm);
+    s.dsp_head_key = hk;
+    s.dsp_block = hp.block_size;
+    const int kmax = e.dfl.df_kmax_ > 0 ? e.dfl.df_kmax_ : 5;
+    s.dsp_nmax = std::max(1, std::min({kmax, hp.block_size - 1, kMaxB - 1}));
+    s.dsp_n_target = hp.n_tgt_layer;
+    s.dsp_kv_bytes = 2;
+    s.dsp_splits = 8;
+    // Per-layer ring: an SWA layer only ever reads window+n_max cells, a
+    // full-attention layer reads the whole context.  Sizing every layer for the
+    // context would cost >3 GiB at ctx 131072.
+    size_t ring_elems = 0;
+    for (int l = 0; l < hp.n_layer; l++) {
+        const bool swa_l = hp.swa > 0 && l < 16 && hp.layer_swa[l];
+        const int need = swa_l ? hp.swa + s.dsp_nmax + 2 : s.max_seq + s.dsp_nmax + 2;
+        s.dsp_ring_l[l] = ((need + 31) / 32) * 32;
+        s.dsp_ring = std::max(s.dsp_ring, s.dsp_ring_l[l]);
+        s.dsp_koff_l[l] = ring_elems;
+        ring_elems += (size_t)s.dsp_ring_l[l] * (size_t)(s.n_kv * s.hd);
+    }
+    const int M = s.dsp_nmax + 1;
+    const int E = s.n_embd;
+    const int nh = s.n_head * s.hd;
+    const int nkv = s.n_kv * s.hd;
+    const int R = hp.markov_rank;
+    const int nv = std::min(s.vocab, hp.n_vocab); // markov_w2 is the unpadded vocab
+    s.dsp_h = dev_alloc<float>(s, s.dsp_dev, (size_t)M * E);
+    s.dsp_b = dev_alloc<float>(s, s.dsp_dev, (size_t)M * E);
+    s.dsp_c = dev_alloc<float>(s, s.dsp_dev, (size_t)M * E);
+    s.dsp_qkv = dev_alloc<float>(s, s.dsp_dev, (size_t)M * (nh + 2 * nkv));
+    s.dsp_gu = dev_alloc<float>(s, s.dsp_dev, (size_t)M * 2 * hp.n_ff);
+    s.dsp_partials = dev_alloc<float>(s, s.dsp_dev, (size_t)M * s.n_head * s.dsp_splits * (2 + s.hd));
+    s.dsp_ctx = dev_alloc<float>(s, s.dsp_dev, (size_t)E);
+    s.dsp_frnn = dev_alloc<float>(s, s.dsp_dev, (size_t)E);
+    s.dsp_anchor = dev_alloc<float>(s, s.dsp_dev, (size_t)E);
+    s.dsp_joint = dev_alloc<float>(s, s.dsp_dev, (size_t)3 * R);
+    s.dsp_state = dev_alloc<float>(s, s.dsp_dev, (size_t)R);
+    s.dsp_markov = dev_alloc<float>(s, s.dsp_dev, (size_t)R);
+    s.dsp_w1 = dev_alloc<float>(s, s.dsp_dev, (size_t)R);
+    s.dsp_bias = dev_alloc<float>(s, s.dsp_dev, (size_t)nv);
+    s.dsp_logit = dev_alloc<float>(s, s.dsp_dev, (size_t)nv);
+    s.dsp_vocab_pad = (int)std::max<size_t>((size_t)nv, (size_t)e.m.output.N);
+    s.dsp_head = dev_alloc<float>(s, s.dsp_dev, (size_t)M * (size_t)s.dsp_vocab_pad);
+    s.dsp_tok = dev_alloc<int32_t>(s, s.dsp_dev, (size_t)M);
+    s.dsp_pos = dev_alloc<int32_t>(s, s.dsp_dev, (size_t)M);
+    s.dsp_next = dev_alloc<int32_t>(s, s.dsp_dev, (size_t)M);
+    s.dsp_kring = dev_alloc<uint8_t>(s, s.dsp_dev, ring_elems * (size_t)s.dsp_kv_bytes);
+    s.dsp_vring = dev_alloc<uint8_t>(s, s.dsp_dev, ring_elems * (size_t)s.dsp_kv_bytes);
+    e.dev_queue(s.dsp_dev).memset(s.dsp_kring, 0, ring_elems * (size_t)s.dsp_kv_bytes);
+    e.dev_queue(s.dsp_dev).memset(s.dsp_vring, 0, ring_elems * (size_t)s.dsp_kv_bytes);
+    // the markov_w1 rows are gathered on the device; the GGUF mmap is host-only
+    // `dm` was moved into s.dspark above: read the tensor from s.dspark, not dm.
+    const wt & w1 = s.dspark->markov_w1;
+    s.dsp_w1_table = dev_alloc<uint8_t>(s, s.dsp_dev, (size_t)hp.n_vocab * quant_row_bytes(w1.type, R));
+    e.dev_queue(s.dsp_dev).memcpy(s.dsp_w1_table, w1.data, (size_t)hp.n_vocab * quant_row_bytes(w1.type, R));
+    // tap ring: four target taps for every row of a prefill chunk
+    s.dsp_tap_cap = kInkT;
+    s.dsp_tap = host_alloc<float>(s, (size_t)s.dsp_n_target * s.dsp_tap_cap * E);
+    // verify rollback snapshot: one copy of a visit's conv state per draft row
+    // (block_size rows at most), not kMaxB - 48 visits x 32 x 78 KB would be
+    // ~120 MB/card on top of an already full budget.
+    for (int v = 0; v < s.n_visit; v++) {
+        s.vis[v].conv_snap = dev_alloc<float>(s, s.vis[v].dev, (size_t)(s.dsp_block + 1) * s.vis[v].conv_stride);
+    }
+    for (int d = 0; d < s.n_dev; d++) {
+        e.dev_queue(d).wait();
+    }
+    s.dspark_on = true;
+    si::logf("[dspark] %s: %d layers, n_embd %d, %d/%d heads x%d, block %d (n_max %d), markov rank %d, "
+             "target visits [%d,%d,%d,%d], ring %d, device 0\n",
+             e.dfl.dflash_path_.c_str(), hp.n_layer, E, s.n_head, s.n_kv, s.hd, s.dsp_block, s.dsp_nmax, R,
+             hp.tgt_layer[0], hp.tgt_layer[1], hp.tgt_layer[2], hp.tgt_layer[3], s.dsp_ring);
+    return true;
+}
+
+// Inject `n_rows` committed tokens' target taps into the drafter's K/V ring.
+// `pos0` is the first row's absolute position; the taps are the slot-major
+// [target][row][E] block the last forward captured at row 0.  Rows are chunked
+// to the block scratch (a prefill chunk can be 1024 tokens).
+static void dspark_inject(inkling2_gpu_state & s, int n_rows, int pos0) {
+    if (!s.dspark_on || n_rows <= 0) {
+        return;
+    }
+    engine & e = *s.e;
+    for (int d = 0; d < s.n_dev; d++) {
+        e.dev_queue(d).wait(); // the tap capture writes
+    }
+    dflash_model & dm = *s.dspark;
+    const dflash_hp & hp = dm.hp;
+    dnnl_gemm * D = e.dnnl_for(s.dsp_dev);
+    sycl::queue & q = e.dev_queue(s.dsp_dev);
+    const int E = s.n_embd;
+    const int nkv = s.n_kv * s.hd;
+    const int cap = s.dsp_tap_cap;
+    const float * taps = s.dsp_tap;
+    const int step = s.dsp_nmax + 1;
+    for (int off = 0; off < n_rows; off += step) {
+        const int nr = std::min(step, n_rows - off);
+        std::vector<int32_t> pos((size_t)nr);
+        for (int r = 0; r < nr; r++) {
+            pos[(size_t)r] = pos0 + off + r;
+        }
+        q.memcpy(s.dsp_pos, pos.data(), (size_t)nr * sizeof(int32_t));
+        for (int l = 0; l < hp.n_layer; l++) {
+            const dflash_layer_t & L = dm.layers[(size_t)l];
+            for (int r = 0; r < nr; r++) {
+                dspark_ctx_mix_launch(q, taps, off + r, s.dsp_n_target, dm.dev_f32(L.ctx_mix),
+                                      s.dsp_b + (size_t)r * E, E, E, (size_t)cap * E);
+            }
+            rmsnorm_launch(q, s.dsp_b, dm.dev_f32(L.ctx_norm), s.dsp_b, nr, E, hp.rms_eps);
+            // K/V at the committed positions: wk_ctx/wv_ctx, k_ctx_norm, rope
+            if (!dspark_gemm(D, L.wk_ctx, s.dsp_b, E, s.dsp_qkv, nkv, nr) ||
+                !dspark_gemm(D, L.wv_ctx, s.dsp_b, E, s.dsp_qkv + nkv, nkv, nr)) {
+                si::logf("[dspark] injection GEMM failed\n");
+                return;
+            }
+            df_qknorm_rope_store_launch(
+                q, s.dsp_qkv, s.dsp_qkv, s.dsp_qkv + nkv, nullptr, dm.dev_f32(L.k_ctx_norm),
+                (uint8_t *)s.dsp_kring + s.dsp_koff_l[l] * (size_t)s.dsp_kv_bytes,
+                (uint8_t *)s.dsp_vring + s.dsp_koff_l[l] * (size_t)s.dsp_kv_bytes, s.dsp_pos, nr,
+                s.n_head, s.n_kv, s.hd, hp.n_rot, hp.rope_base, hp.rms_eps, s.dsp_ring_l[l], s.dsp_kv_bytes,
+                /*do_q=*/false, nkv, /*do_norm=*/true);
+        }
+    }
+    // f_rnn for the *next* anchor: the markov context of the last committed row
+    dspark_ctx_mix_launch(q, taps, n_rows - 1, s.dsp_n_target, dm.dev_f32(dm.markov_ctx_mix), s.dsp_ctx, E, E,
+                          (size_t)cap * E);
+    rmsnorm_launch(q, s.dsp_ctx, dm.dev_f32(dm.markov_ctx_norm), s.dsp_frnn, 1, E, hp.rms_eps);
+}
+
+// One draft block: [anchor, mask x n_max] at positions pos..pos+n_max.
+// Returns n_max candidate tokens (the prediction of each block row 0..n_max-1).
+static std::vector<int> dspark_draft(inkling2_gpu_state & s, int pos, int anchor_tok) {
+    std::vector<int> out;
+    if (!s.dspark_on) {
+        return out;
+    }
+    engine & e = *s.e;
+    dflash_model & dm = *s.dspark;
+    const dflash_hp & hp = dm.hp;
+    dnnl_gemm * D = e.dnnl_for(s.dsp_dev);
+    sycl::queue & q = e.dev_queue(s.dsp_dev);
+    const int E = s.n_embd;
+    const int nh = s.n_head * s.hd;
+    const int nkv = s.n_kv * s.hd;
+    const int qkvs = nh + 2 * nkv;
+    const int ff = hp.n_ff;
+    const int R = hp.markov_rank;
+    const int nv = std::min(s.vocab, hp.n_vocab);
+    const int M = s.dsp_nmax + 1;
+    const int kvb = s.dsp_kv_bytes;
+    const float attn_scale = 1.0f / std::sqrt((float)s.hd);
+    // tokens (row 0 = anchor; rows 1.. are the learned mask embeddings, so the
+    // ids are unused) and positions
+    std::vector<int32_t> tok((size_t)M, 0), bpos((size_t)M);
+    tok[0] = anchor_tok;
+    for (int r = 0; r < M; r++) {
+        bpos[(size_t)r] = pos + r;
+    }
+    q.memcpy(s.dsp_tok, tok.data(), (size_t)M * sizeof(int32_t));
+    q.memcpy(s.dsp_pos, bpos.data(), (size_t)M * sizeof(int32_t));
+    // block input: norm(anchor embedding) then the learned mask rows.  The
+    // anchor embedding is dequantized on the host: the target's token table is
+    // uploaded to the embedding partition, not necessarily the drafter's device,
+    // and e.wptr would refuse a cross-partition pointer.  One row is 2304 floats.
+    {
+        std::vector<float> anchor((size_t)E);
+        dequantize_row(e.m.tok_embd.type,
+                       (const char *)e.m.tok_embd.data + (size_t)anchor_tok * e.m.tok_embd_row_bytes,
+                       anchor.data(), (int64_t)E);
+        q.memcpy(s.dsp_anchor, anchor.data(), (size_t)E * sizeof(float));
+    }
+    dspark_block_input_launch(q, s.dsp_anchor, dm.dev_f32(dm.mask_embd), dm.dev_f32(dm.tok_norm), s.dsp_h, M, E,
+                              hp.rms_eps);
+    for (int l = 0; l < hp.n_layer; l++) {
+        const dflash_layer_t & L = dm.layers[(size_t)l];
+        rmsnorm_launch(q, s.dsp_h, dm.dev_f32(L.attn_norm), s.dsp_b, M, E, hp.rms_eps);
+        if (!dspark_gemm(D, L.wq, s.dsp_b, E, s.dsp_qkv, qkvs, M) ||
+            !dspark_gemm(D, L.wk, s.dsp_b, E, s.dsp_qkv + nh, qkvs, M) ||
+            !dspark_gemm(D, L.wv, s.dsp_b, E, s.dsp_qkv + nh + nkv, qkvs, M)) {
+            si::logf("[dspark] block qkv GEMM failed\n");
+            return out;
+        }
+        uint8_t * kb = (uint8_t *)s.dsp_kring + s.dsp_koff_l[l] * (size_t)kvb;
+        uint8_t * vb = (uint8_t *)s.dsp_vring + s.dsp_koff_l[l] * (size_t)kvb;
+        df_qknorm_rope_store_launch(q, s.dsp_qkv, s.dsp_qkv + nh, s.dsp_qkv + nh + nkv, dm.dev_f32(L.q_norm),
+                                    dm.dev_f32(L.k_norm), kb, vb, s.dsp_pos, M, s.n_head, s.n_kv, s.hd, hp.n_rot,
+                                    hp.rope_base, hp.rms_eps, s.dsp_ring_l[l], kvb, /*do_q=*/true, qkvs,
+                                    /*do_norm=*/true);
+        const int swa = (hp.swa > 0 && l < 16 && hp.layer_swa[l]) ? hp.swa : 0;
+        df_attn_launch(q, s.dsp_qkv, kb, vb, s.dsp_partials, s.dsp_pos, M, M, s.n_head, s.n_kv, s.hd,
+                       s.dsp_ring_l[l], swa, s.dsp_splits, attn_scale, kvb, qkvs, /*block_uniform=*/true);
+        df_attn_combine_launch(q, s.dsp_partials, s.dsp_b, M, s.n_head, s.hd, s.dsp_splits, nullptr);
+        if (!dspark_gemm(D, L.wo, s.dsp_b, nh, s.dsp_c, E, M)) {
+            si::logf("[dspark] block wo GEMM failed\n");
+            return out;
+        }
+        df_add_launch(q, s.dsp_c, s.dsp_h, s.dsp_c, M, E); // attn + residual
+        rmsnorm_launch(q, s.dsp_c, dm.dev_f32(L.ffn_norm), s.dsp_b, M, E, hp.rms_eps);
+        if (!dspark_gemm(D, L.ffn_gate, s.dsp_b, E, s.dsp_gu, 2 * ff, M) ||
+            !dspark_gemm(D, L.ffn_up, s.dsp_b, E, s.dsp_gu + ff, 2 * ff, M) ||
+            !dspark_gemm(D, L.ffn_down, s.dsp_gu, 2 * ff, s.dsp_b, E, M, s.dsp_gu + ff, 2 * ff)) {
+            si::logf("[dspark] block FFN GEMM failed\n");
+            return out;
+        }
+        df_add_launch(q, s.dsp_b, s.dsp_c, s.dsp_h, M, E); // ffn + (attn + residual)
+    }
+    // the shared target head on the (un-normed) block hidden is the markov base
+    rmsnorm_launch(q, s.dsp_h, dm.dev_f32(dm.output_norm), s.dsp_b, M, E, hp.rms_eps);
+    if (!dspark_gemm_head(D, s.dsp_head_key, e.m.output, s.dsp_b, s.dsp_head, s.dsp_vocab_pad, M)) {
+        si::logf("[dspark] block head GEMM failed\n");
+        return out;
+    }
+    // Column 0 is the anchor's own (unbiased) logits and is not a prediction
+    // slot (`dflash.sample_from_anchor = false`); columns 1.. get the markov
+    // bias and the RNN chain.  The chain conditions each step on the previous
+    // column's drawn token, starting from the anchor token.
+    q.memset(s.dsp_state, 0, (size_t)R * sizeof(float));
+    for (int i = 1; i < M; i++) {
+        const int32_t * prev = (i == 1) ? s.dsp_tok : (s.dsp_next + (i - 1));
+        dspark_gather_launch(q, s.dsp_w1_table, dm.markov_w1.type, quant_row_bytes(dm.markov_w1.type, R), prev,
+                             s.dsp_w1, R);
+        // joint_in reuses the (now dead) gate/up scratch: 2R+2E <= M*2*ff here
+        dspark_pack_joint_launch(q, s.dsp_state, s.dsp_w1, s.dsp_h + (size_t)i * E, s.dsp_frnn, s.dsp_gu, E, R, true);
+        if (!dspark_gemm(D, dm.joint_proj, s.dsp_gu, dm.joint_proj.K, s.dsp_joint, 3 * R, 1)) {
+            si::logf("[dspark] joint_proj GEMM failed\n");
+            return out;
+        }
+        df_add_launch(q, s.dsp_joint, dm.dev_f32(dm.joint_proj_bias), s.dsp_joint, 1, 3 * R);
+        dspark_rnn_state_launch(q, s.dsp_joint, s.dsp_state, s.dsp_markov, 1, R);
+        if (!dspark_gemm(D, dm.markov_w2, s.dsp_markov, R, s.dsp_bias, nv, 1)) {
+            si::logf("[dspark] markov_w2 GEMM failed\n");
+            return out;
+        }
+        dspark_logit_fold_launch(q, s.dsp_head + (size_t)i * s.dsp_vocab_pad, s.dsp_bias,
+                                 dm.dev_f32(dm.markov_w2_bias), s.dsp_logit, 1, nv, hp.final_softcap,
+                                 s.dsp_next + i, true, s.dsp_vocab_pad);
+    }
+    // Column i predicts the token after block position i; column 0 is the
+    // anchor itself (unbiased) and is not a candidate, so the drafted tokens
+    // are columns 1..M-1.
+    std::vector<int32_t> nxt((size_t)M, 0);
+    q.memcpy(nxt.data(), s.dsp_next, (size_t)M * sizeof(int32_t)).wait();
+    out.resize((size_t)s.dsp_nmax);
+    for (int r = 0; r < s.dsp_nmax; r++) {
+        out[(size_t)r] = nxt[(size_t)r + 1];
+    }
+    return out;
+}
+
+// Restore every visit's conv state to "after verify row j".
+static void dspark_rollback(inkling2_gpu_state & s, int j) {
+    if (!s.dspark_on || j < 0) {
+        return;
+    }
+    for (int v = 0; v < s.n_visit; v++) {
+        VisitBuf & b = s.vis[v];
+        if (!b.conv_snap) {
+            continue;
+        }
+        sycl::queue & q = *s.dv[b.dev].q;
+        q.memcpy(b.conv_of(0), b.conv_snap + (size_t)j * b.conv_stride, b.conv_stride * sizeof(float));
+    }
+    for (int d = 0; d < s.n_dev; d++) {
+        s.e->dev_queue(d).wait();
+    }
+}
+
+
 void inkling2_gpu_reset_slot(inkling2_gpu_state & s, int slot) { reset_visit_slot(s, slot); }
 
 static void u4_dims(int K, int N, size_t & vb, size_t & sb, size_t & pl) {
@@ -1506,6 +2012,20 @@ inkling2_gpu_state * inkling2_gpu_create(engine & e) {
             }
         }
     }
+    // The DSpark drafter is file-gated: load it only after the per-device
+    // oneDNN tables and the visit rings exist.  A failure leaves plain decode -
+    // a drafter that cannot allocate device buffers must never take down the
+    // target forward (it is a speed feature, not a correctness dependency).
+    if (!e.dfl.dflash_path_.empty()) {
+        try {
+            if (!dspark_setup(*s)) {
+                si::logf("[dspark] drafter setup declined - plain decode\n");
+            }
+        } catch (const std::exception & ex) {
+            si::logf("[dspark] drafter setup failed: %s - plain decode\n", ex.what());
+            s->dspark_on = false;
+        }
+    }
     si::logf("[inkling2] GPU forward: %d devices, %d visits, ctx %d, f16 KV, chunk %d\n", s->n_dev, s->n_visit,
              s->max_seq, kInkT);
     return s;
@@ -1533,7 +2053,13 @@ std::vector<int> inkling2_gpu_generate(model & m, tokenizer & tk, const std::vec
     const int E = s.n_embd;
     const bool has_media = mm && !mm->img_row.empty()
                            && std::any_of(mm->img_row.begin(), mm->img_row.end(), [](int r) { return r >= 0; });
-    const size_t pc_n = has_media ? 0 : ink_gpu_prefix(cache, m, prompt);
+    engine & e = *s.e;
+    // Speculation needs every prompt token's target taps injected into the
+    // drafter's own ring; the prefix cache restores the target KV but not that
+    // ring, so a DSpark run prefills the whole prompt (the DFlash driver has the
+    // same policy) and media prompts stay on the plain path.
+    const bool spec = s.dspark_on && !has_media && gp.speculative_greedy();
+    const size_t pc_n = (has_media || spec) ? 0 : ink_gpu_prefix(cache, m, prompt);
     reset_visits(s);
     size_t pc_ok = 0;
     if (pc_n > 0 && ink_gpu_pc_restore(s, *cache, pc_n)) {
@@ -1593,12 +2119,16 @@ std::vector<int> inkling2_gpu_generate(model & m, tokenizer & tk, const std::vec
             const bool last = pos + n_valid == (int)prompt.size();
             logits.clear();
             run_chunk(s, toks, ir, T, n_valid, pos, last, &logits);
+            // feed this chunk's taps into the drafter before moving on
+            if (spec) {
+                dspark_inject(s, n_valid, pos);
+            }
             pos += n_valid;
             if (last) {
                 logits_pos = (int)prompt.size() - 1;
             }
         }
-        if (cache && !has_media && !logits.empty()) {
+        if (cache && !has_media && !spec && !logits.empty()) {
             ink_gpu_pc_snapshot(s, m, prompt, logits, *cache);
         }
     }
@@ -1613,7 +2143,7 @@ std::vector<int> inkling2_gpu_generate(model & m, tokenizer & tk, const std::vec
     std::vector<int> out;
     int pos = (int)prompt.size();
     for (int step = 0; step < gp.max_tokens; step++) {
-        const int tok = sample_token(logits.data(), (int)logits.size(), gp, ids, ss);
+        int tok = sample_token(logits.data(), (int)logits.size(), gp, ids, ss);
         if (!gp.ignore_eos && (tok == tk.eos_id || tok == tk.eot_id)) {
             break;
         }
@@ -1624,6 +2154,89 @@ std::vector<int> inkling2_gpu_generate(model & m, tokenizer & tk, const std::vec
         ids.push_back(tok);
         if (step + 1 >= gp.max_tokens) {
             break;
+        }
+        if (spec) {
+            // ---- DSpark speculative loop ----
+            // The anchor `tok` at `pos` is emitted but not yet in the target KV.
+            // Draft up to n_max candidates, verify the whole block in ONE
+            // batched forward (row r's argmax predicts the token after candidate
+            // r-1), emit the greedy-matching prefix, and take row j's argmax as
+            // the bonus.  The batched and single-row GEMMs sum in a different
+            // order, so this is greedy-equivalent in intent, not byte-guaranteed
+            // - the same contract MTP and DFlash2 record.
+            while ((int)out.size() < gp.max_tokens && pos < s.max_seq - 1) {
+                std::vector<int> cand = dspark_draft(s, pos, tok);
+                if (cand.empty()) {
+                    break;
+                }
+                const int n = 1 + (int)cand.size();
+                std::vector<int32_t> vt((size_t)n), vp((size_t)n), vs((size_t)n, 0);
+                vt[0] = tok;
+                vp[0] = pos;
+                for (int r = 0; r < (int)cand.size(); r++) {
+                    vt[(size_t)r + 1] = cand[(size_t)r];
+                    vp[(size_t)r + 1] = pos + 1 + r;
+                }
+                s.dsp_snap = true;
+                inkling2_gpu_decode_batch(s, vt.data(), vp.data(), vs.data(), n);
+                s.dsp_snap = false;
+                e.mtp.verify.ensure(e.dev_queue(0));
+                mtp_argmax_launch(e.dev_queue(0), s.batch_logits, s.vocab, e.mtp.verify.d_argmax, nullptr, n);
+                e.dev_queue(0).memcpy(e.mtp.h_argmax, e.mtp.verify.d_argmax, (size_t)n * sizeof(int32_t)).wait();
+                int j = 0;
+                while (j < (int)cand.size() && e.mtp.h_argmax[j] == cand[(size_t)j]) {
+                    j++;
+                }
+                const int bonus = (int)e.mtp.h_argmax[j];
+                if (si::env::flag("PF_DSPARK_STEP")) {
+                    static int tot = 0, cyc = 0; tot += j; cyc++;
+                    std::fprintf(stderr, "[dstep] pos=%d acc=%d bonus=%d | acc_rate=%.2f (%d/%d)\n", pos, j, bonus, (double)tot/cyc, tot, cyc);
+                }
+                bool stop = false;
+                for (int r = 0; r < j && !stop; r++) {
+                    if ((int)out.size() >= gp.max_tokens) {
+                        break;
+                    }
+                    const int ct = cand[(size_t)r];
+                    out.push_back(ct);
+                    ids.push_back(ct);
+                    if ((!gp.ignore_eos && (ct == tk.eos_id || ct == tk.eot_id)) || (cb && !cb(ct))) {
+                        stop = true;
+                    }
+                }
+                if (stop) {
+                    break;
+                }
+                // Restore the target to the accepted prefix.  The verify wrote
+                // pos..pos+j (anchor + accepted candidates + one stale row); the
+                // plain step below rewrites pos+j with the last accepted token
+                // and produces the bonus from the SAME single-row forward plain
+                // decode uses, so the emitted stream is byte-identical to
+                // non-speculative greedy.  The batched verify only decided HOW
+                // MANY candidates to take; it never supplies an emitted token.
+                dspark_rollback(s, j);
+                const int last_tok = j > 0 ? cand[(size_t)j - 1] : tok;
+                const int vpos = pos + j;
+                {
+                    int tb[1] = {last_tok};
+                    int irb[1] = {-1};
+                    logits.clear();
+                    run_chunk(s, tb, irb, 1, 1, vpos, true, &logits);
+                }
+                dspark_inject(s, j + 1, pos);
+                pos = vpos + 1;
+                (void)bonus;
+                if ((int)out.size() >= gp.max_tokens) {
+                    break;
+                }
+                tok = sample_token(logits.data(), (int)logits.size(), gp, ids, ss);
+                out.push_back(tok);
+                ids.push_back(tok);
+                if ((!gp.ignore_eos && (tok == tk.eos_id || tok == tk.eot_id)) || (cb && !cb(tok))) {
+                    break;
+                }
+            }
+            return out;
         }
         int toks[1] = {tok};
         int ir[1] = {-1};

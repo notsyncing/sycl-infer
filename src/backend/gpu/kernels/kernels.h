@@ -605,7 +605,8 @@ void df_qknorm_rope_store_launch(sycl::queue & q, float * qbuf, float * kbuf, fl
 // partials in the main model's [row][head][split][2+head_dim] layout.
 void df_attn_launch(sycl::queue & q, const float * qbuf, const void * kpool, const void * vpool, float * partials,
                     const int32_t * pos_dev, int n_rows, int n_blk, int n_head, int n_head_kv, int head_dim,
-                    int ring, int swa, int n_splits, float scale, int kv_bytes, int row_stride);
+                    int ring, int swa, int n_splits, float scale, int kv_bytes, int row_stride,
+                    bool block_uniform = false);
 void df_attn_combine_launch(sycl::queue & q, const float * partials, float * out, int n_rows, int n_head,
                             int head_dim, int n_splits, const float * sinks);
 // Per-row top-k over an [M][n] logit matrix; ties resolve to the lower index.
@@ -642,13 +643,19 @@ void df_sel_launch(sycl::queue & q, const int32_t * ids, const float * vals, con
 void dspark_block_input_launch(sycl::queue & q, const float * anchor_embd, const float * mask_embd,
                                const float * tok_norm, float * out, int M, int n_embd, float eps);
 
+// Gather one row of an embedding-like table on the device: `out[0:n]` is
+// `table[tok_dev[0]]`, dequantized with the shared GGUF dequantizer.  The token
+// id lives on the device so the markov chain can advance without a host sync.
+void dspark_gather_launch(sycl::queue & q, const void * table, uint32_t type, size_t row_bytes,
+                          const int32_t * tok_dev, float * out, int n);
+
 // f_rnn / per-layer context mix: out[i] = sum_s ctx_mix[s] * feat[feat_row][s][i].
 // `ctx_mix` already holds the softmax weights (the exporter folds softmax into
 // the stored weight), so this is a plain weighted sum, NOT a softmax.  The
 // caller runs rmsnorm_launch(out, ctx_norm) afterwards.  `feat` is the
 // interleaved [row][n_target*n_embd] block the trunk captured.
 void dspark_ctx_mix_launch(sycl::queue & q, const float * feat, int feat_row, int n_target, const float * ctx_mix,
-                           float * out, int n_embd);
+                           float * out, int n_embd, int row_stride = 0, int slot_stride = 0);
 
 // Pack the RNN joint input for one block position:
 //   joint_in[0:R]         = state[0:R]
@@ -676,7 +683,7 @@ void dspark_rnn_state_launch(sycl::queue & q, const float * joint, float * state
 // fixed).  When do_argmax, also writes next_tok[r] = argmax_v logits[r][v].
 void dspark_logit_fold_launch(sycl::queue & q, const float * base_logits, const float * bias, const float * w2_bias,
                               float * logits, int n_rows, int n_vocab, float softcap, int32_t * next_tok,
-                              bool do_argmax);
+                              bool do_argmax, int base_stride = 0);
 
 
 

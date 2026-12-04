@@ -165,6 +165,12 @@ stream nor the decode time.
   (default 256); below that the scalar kernel is faster. The non-blocking path
   rounds the key width to 256 and covers up to 8192 keys per visit.
   `PF_INK_ATTN_XMX=0` disables it.
+* `PF_DSPARK_STEP` — diagnostic: per speculative cycle prints the anchor position,
+  accepted-candidate count, bonus token and the running acceptance rate
+  (`acc_rate`).  The acceptance is the whole story for DSpark speed; a low rate
+  (single digits) means the drafter's injected context is not reaching its
+  block attention, not that the verify is wrong.
+
 * `PF_INK_NO_DGEMM` — diagnostic: disable the dense oneDNN int8 GEMM path so the
   forward falls back to GEMV.  Bisects "wrong logit in the dense projections"
   from the expert/attention paths.

@@ -314,7 +314,8 @@ int main() {
     CHECK(!ink.rep.sin_w8 && !ink.rep.dnnl_int8 && ink.rep.raw_gemv_decode,
           "raw GGUF weights: NVFP4 experts have no SIn/oneDNN store");
     CHECK(ink.spec.multimodal && ink.spec.mm_owned_prefill, "multimodal is owned by the forward");
-    CHECK(!ink.spec.mtp && !ink.spec.dflash, "MTP and DSpark are off (no trunk NextN, drafter not wired)");
+    CHECK(!ink.spec.mtp && ink.spec.dflash,
+          "no trunk NextN; DSpark is file-gated (a supplied drafter GGUF enables it)");
     CHECK(ink.spec.why != nullptr && *ink.spec.why != '\0', "capability reason is present");
 
     if (g_fail) {
