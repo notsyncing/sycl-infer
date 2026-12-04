@@ -1415,9 +1415,15 @@ forward per cycle the **decode is slower than plain** (265 vs 172 ms/token).  Th
 emitted stream matches plain greedy to ~90 tokens and then diverges at a near
 tie; it is not byte-guaranteed, the same contract MTP and DFlash2 record.  The
 drafter is therefore a working, tested path that is **not yet a speedup** - the
-open item is the drafter's block attention quality (the draft barely conditions
-on the injected history, hence the low acceptance), not the verify or the
-markov head, both of which run correctly.
+open item is the drafter's block attention quality: the draft barely conditions
+on the injected history.  A first attempt - projecting the block rows' K/V
+through `attn_k_ctx`/`attn_v_ctx` instead of the block's own `wk`/`wv` - did not
+move acceptance (still ~25%), because the block (mask) rows have no target
+feature of their own to mix; the reference's `build_inject_ctx_mix` mixes a
+per-row feature table that the model-owned forward does not yet build for the
+mask positions.  The verify and the markov head run correctly and are not the
+problem; the remaining work is producing the mask rows' ctx features the way the
+reference does.
 
 ### 11.6 Reproduce
 
