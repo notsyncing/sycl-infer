@@ -16,6 +16,7 @@
 #include <string>
 
 #include "model.h"
+#include "arch/arch_ops.h"
 #include "arch/deepseek41/load.h"
 #include "arch/inkling2/load.h"
 #include "arch/qwen2vl/load.h"
@@ -103,6 +104,32 @@ int main() {
         // can names the tower its mmproj must be.
         CHECK(row.prof->spec.multimodal == (row.prof->vision != model_profile::vision_kind::none),
               (what + " vision tower kind agrees with spec.multimodal").c_str());
+        // ---- Model capability contract (AGENTS.md) ------------------------
+        // A capability is a declared property, never a silent fallback.  Every
+        // opt-out (a mechanism the shared engine offers but this model does not
+        // use) must state a specific reason, so "not implemented yet" cannot
+        // masquerade as a supported model.  `max_decode_rows == 1` is an opt-out
+        // from continuous batching (0 defers to the kMaxB ceiling).
+        const bool has_opt_out = !row.prof->spec.mtp || !row.prof->spec.dflash
+                                 || !row.prof->spec.multimodal || !row.prof->policy.prefix_cache
+                                 || row.prof->policy.max_decode_rows == 1;
+        if (has_opt_out) {
+            CHECK(std::strlen(row.prof->spec.why) > 0u,
+                  (what + " states why a shared mechanism is disabled").c_str());
+        }
+        // MTP's hard gate is a multi-device oneDNN int8 partition; a profile
+        // cannot claim it while its weight representation forbids that path.
+        if (row.prof->spec.mtp) {
+            CHECK(row.prof->rep.dnnl_int8,
+                  (what + " only declares MTP with the oneDNN int8 partition it requires").c_str());
+        }
+        // A row that owns the whole request path (bypassing the scheduler's
+        // continuous batching) must declare that as a measured opt-out too.
+        const arch_ops * ops = arch_ops_for(row.prof->fwd);
+        if (ops && ops->owns_request_path) {
+            CHECK(std::strlen(row.prof->spec.why) > 0u,
+                  (what + " states why it owns the request path (no continuous batching)").c_str());
+        }
     }
 
     printf("qwen4exp profile values\n");

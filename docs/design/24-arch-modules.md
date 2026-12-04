@@ -311,6 +311,20 @@ a generic file.
 
 ## 8. Enforcement
 
+The **model capability contract** in `AGENTS.md` is pinned here rather than in
+prose alone: `test_model_profile` walks every registry row and refuses a
+declared opt-out (`spec.mtp/dflash/multimodal`, `policy.prefix_cache`,
+`policy.max_decode_rows == 1`, or an `owns_request_path` row) without a
+non-empty `spec.why`, and refuses `spec.mtp` from a model whose representation
+cannot reach the oneDNN int8 partition MTP requires; `test_arch_ops` refuses a
+model-owned row that is neither scheduler-driven (`prefill_text` + `decode_batch`
++ `slot_zero`, i.e. continuous batching) nor a declared request-path owner with a
+`generate` hook.  A model-owned forward therefore cannot bypass the scheduler,
+paged KV, continuous batching and batched decode by omission — it either wires
+them or declares the measured opt-out.  A new architecture that fails to reuse a
+shared mechanism must say so in the profile (with a test); it cannot silently
+fall back.
+
 Two hermetic checks run in the default `ctest -L hermetic` set:
 
 * **`test_arch_ops`** (`tests/engine/test_arch_ops.cpp`) pins the registry

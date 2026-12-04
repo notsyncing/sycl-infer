@@ -7,6 +7,7 @@
 // cannot silently disappear from one architecture's entry.  It never calls a
 // function pointer - only checks that it is non-null or that a flag is set.
 #include <cstdio>
+#include <string>
 
 #include "arch/arch_ops.h"
 
@@ -74,6 +75,33 @@ int main() {
         CHECK(ds->setup != nullptr, "deepseek41 setup");
         CHECK(ds->setup_weights != nullptr, "deepseek41 setup_weights");
         CHECK(ds->destroy != nullptr, "deepseek41 destroy");
+    }
+
+    // ---- Model capability contract (AGENTS.md) ----------------------------
+    // Continuous batching is the default, not an add-on.  A model-owned row
+    // either owns the whole request path (`generate`/`owns_request_path`) or it
+    // is scheduler-driven and MUST provide the generic plan's per-sequence
+    // dispatch: `prefill_text`, `decode_batch` and `slot_zero`.  A row that
+    // exposes neither has silently bypassed the scheduler, paged KV and batched
+    // decode instead of reusing them.
+    for (model_profile::fwd_kind k : {model_profile::fwd_kind::hc_ple_qsa, model_profile::fwd_kind::deepseek41,
+                                      model_profile::fwd_kind::inkling2}) {
+        const arch_ops * row = arch_ops_for(k);
+        const char * what = fwd_kind_name(k);
+        CHECK(row != nullptr, (std::string(what) + " has an arch_ops row").c_str());
+        if (!row) {
+            continue;
+        }
+        CHECK(row->kind == k, (std::string(what) + " row kind matches its key").c_str());
+        const bool request_path = row->owns_request_path && row->generate != nullptr;
+        const bool scheduler_path = !row->owns_request_path && row->prefill_text != nullptr
+                                    && row->decode_batch != nullptr && row->slot_zero != nullptr;
+        CHECK(request_path || scheduler_path,
+              (std::string(what) + " is scheduler-driven (prefill_text+decode_batch+slot_zero) or owns generate").c_str());
+        // A row cannot claim the scheduler path while also owning the request
+        // path: the two are mutually exclusive by construction.
+        CHECK(!(row->owns_request_path && !row->generate),
+              (std::string(what) + " owns_request_path implies a generate hook").c_str());
     }
 
     if (g_fail) {
