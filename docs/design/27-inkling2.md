@@ -95,16 +95,51 @@ runs plain decode.  Do not treat the drafter GGUF as a generic DFlash2 file — 
 needs `attn_k_ctx`/`attn_v_ctx`, `ctx_mix`/`ctx_norm`, `markov_w1/w2`,
 `joint_proj` and per-position `mask_embd`.
 
+**What is implemented** (a non-regressing checkpoint; plain Inkling-2 decode and
+the CLI golden are byte-identical, `test_inkling2_batch` unchanged):
+
+* **Loader** (`src/model/dflash.cpp`): a DSpark GGUF is detected by `markov_w1`
+  (`hp.is_dspark`) and every tensor bound — `markov_w1`/`markov_w2` (`[R,
+  n_vocab]`, R=256), `markov_w2.bias`, `joint_proj` (`[2R+2E, 3R]`, 5120×768)
+  and its bias, `markov_ctx_mix`/`markov_ctx_norm`, `mask_embd`
+  (`[n_embd, block_size-1]`), `token_embd_norm`, and per layer `ctx_mix`,
+  `ctx_norm`, `attn_k_ctx_norm`, `attn_k_ctx`, `attn_v_ctx`.  `fc` and the
+  mask-token id are *not* required (DSpark has neither), and `is_dflash2` stays
+  false (no selector tensors).  `dflash_model::probe_variant` reports the variant
+  from the header alone so the engine prints `[dspark] <model>: <reason>`.
+* **Kernels** (`src/backend/gpu/kernels/dspark.cpp`, model-free unit test
+  `test_dspark_kernels`): `dspark_block_input_launch` (row 0 = `tok_norm`-ed
+  anchor embedding, rows 1.. = `mask_embd`, never a mask token id),
+  `dspark_ctx_mix_launch` (weighted sum with softmax already folded in),
+  `dspark_pack_joint_launch`, `dspark_rnn_state_launch` (gate/cand/state + tanh
+  markov) and `dspark_logit_fold_launch` (base+bias+w2_bias, softcap AFTER bias,
+  optional argmax).  The two GEMMs (`joint_proj`, `markov_w2`) and the
+  `markov_w1[prev]` gather go through the shared `df_gemm`/embedding path.
+
+**The end-to-end drafter loop is blocked on the target, not the drafter.**  The
+target's `dflash.target_layers` are *visit* ids ([5, 23, 41, 48] = prelude vis 5,
+pass1 phys 11, pass2 phys 11, final norm), not physical layers, and Inkling-2 is
+a model-owned forward: `engine.cpp:4810 aops_->generate` short-circuits before
+`generate_dflash` (`engine.cpp:4819`), and `mtp_verify` (`spec/mtp.cpp:604`)
+drives `record_forward(2, mtp.plan_vf_, ...)`, which needs the generic `seg_plan`
+the Inkling-2 forward never builds.  Wiring the verify also needs (a) per-row
+logits from one batch forward (`forward_gpu.cpp` run_chunk keeps only the last
+row's logits) and (b) sequential conv-history rollback per accepted prefix across
+all 48 visits.  Until the target exposes a visit-keyed feature capture and a
+dry batched verify, `spec.dflash` stays false and the engine prints one
+`[dspark]` line with this reason; supplying the drafter changes neither the
+emitted stream nor the decode time.
+
 ## Measured
 
-2× Arc A770, dense oneDNN int8 (prefill), scalar/CSR experts (`-DSYCL_INFER_AOT=ON`, `acm-g10`), `--ctx 128`,
-`--max-slots 1`, `--temp 0`, raw prompt `Hello`: **16 generated tokens after a
-1-token prompt in 1.334 s** (≈78 ms/token including the first forward; steady
-state is ~71 ms).  `PF_INK_TIME=1` phase breakdown at steady state: embed 0.1,
-prelude 7.0, pass0 14.5, pass1 18.0, pass2 18.0, post 12.2, output 1.9 ms.
-Prompt prefill is token-at-a-time in the model-owned forward; a longer prompt
-pays one forward per token.  `PF_INK_TIME=1` prints the phase breakdown;
-`PF_INK_DBG=1` prints per-layer residual values and the head row-0 CPU/GPU check.
+The current numbers are in `docs/PERFORMANCE.md` §11: 2× A770 AOT Release,
+**4500-token prefill 11.0 s (408 tok/s)**, **174 ms/token decode**, and **2.6x**
+aggregate throughput on four concurrent rows.  `PF_INK_TIME=1` prints the phase
+breakdown (it waits the queues at each boundary); `PF_INK_DBG=1` prints
+per-layer residuals and the head row-0 CPU/GPU check.  The DSpark drafter loads
+and its kernels are unit-tested, but `spec.dflash` stays false (the loop is
+blocked on the target's verify, §DSpark), so supplying it changes neither the
+stream nor the decode time.
 
 ## Environment
 
@@ -151,8 +186,9 @@ pays one forward per token.  `PF_INK_TIME=1` prints the phase breakdown;
   IGC on the A770); the engine's `act_quant_grp_run` replaces it. The down bank
   uses the `single=true` layout (fused gate/up needs `2*vb`). With the oneDNN
   int8 dense GEMM, the fused controller and the XMX attention path this is the
-  default: 4803-token prefill 15.4 s (312 tok/s), decode ~108 ms/token.
-  `0` restores the scalar/CSR experts.
+  default: 4500-token prefill 11.0 s (408 tok/s), decode 174 ms/token,
+  2.6x aggregate on 4 concurrent rows.  `0` restores the scalar/CSR experts.
+  The current measured table is in `docs/PERFORMANCE.md` §11.
 
 ## Where the time goes vs qwen35moe
 

@@ -51,8 +51,19 @@ void dflash_model::load(const std::string & path, int target_n_embd, int target_
     // GGUF family is tokenizer.ggml.mask_token_id (248070 for the 27B DFlash2) -
     // llama.cpp reads the same key via llama_vocab_mask().
     hp.mask_id = (int)gguf.get_u32("tokenizer.ggml.mask_token_id", 0);
-    if (hp.mask_id <= 0) {
+    // A DSpark block does NOT embed a mask token: rows 1.. are the learned
+    // `mask_embd` rows (see build_dspark_inp_block).  So the mask-token id is not
+    // required for DSpark, only for the DFlash/DFlash2 token path.
+    const bool has_markov = gguf.find("markov_w1.weight") != nullptr;
+    hp.is_dspark = has_markov;
+    if (!has_markov && hp.mask_id <= 0) {
         throw std::runtime_error("dflash: tokenizer.ggml.mask_token_id missing from the draft GGUF");
+    }
+    if (has_markov) {
+        hp.dspark_f_rnn = gguf.get_u32("dflash.has_markov_context", 0) != 0;
+        hp.sample_from_anchor = gguf.get_u32("dflash.sample_from_anchor", 1) != 0;
+        hp.has_conf = gguf.get_u32("dflash.has_confidence_head", 0) != 0;
+        hp.final_softcap = gguf.get_f32("dflash.final_logit_softcapping", 0.f);
     }
     // The draft's rope is a degenerate M-RoPE (`dimension_sections =
     // [n_rot, 0, 0, 0]`), so only section 0 rotates.  ggml's rope asserts
@@ -94,6 +105,7 @@ void dflash_model::load(const std::string & path, int target_n_embd, int target_
         hp.tgt_layer[i] = arr_i32(tl, i);
     }
     hp.n_feat = hp.n_tgt_layer * target_n_embd;
+    hp.n_target = hp.n_tgt_layer;
     hp.n_vocab = target_n_vocab;
     if (hp.n_layer <= 0 || hp.n_embd <= 0 || hp.n_head <= 0 || hp.head_dim <= 0 || hp.block_size <= 0) {
         throw std::runtime_error("dflash: incomplete hparams");
@@ -102,15 +114,69 @@ void dflash_model::load(const std::string & path, int target_n_embd, int target_
         throw std::runtime_error("dflash: bad head geometry");
     }
 
-    fc = arch::bind_tensor(gguf, "fc.weight", 0xFFFFFFFF);
-    if (fc.K != hp.n_feat || fc.N != hp.n_embd) {
-        throw std::runtime_error("dflash: fc.weight does not match target_layers x target n_embd");
+    // DSpark has no fc: per-layer ctx_mix/norm + wk_ctx/wv_ctx replace it.
+    if (!hp.is_dspark) {
+        fc = arch::bind_tensor(gguf, "fc.weight", 0xFFFFFFFF);
+        if (fc.K != hp.n_feat || fc.N != hp.n_embd) {
+            throw std::runtime_error("dflash: fc.weight does not match target_layers x target n_embd");
+        }
+        enc_norm = arch::bind_f32(gguf, "enc.output_norm.weight");
     }
-    enc_norm = arch::bind_f32(gguf, "enc.output_norm.weight");
     output_norm = arch::bind_f32(gguf, "output_norm.weight");
+
+    if (hp.is_dspark) {
+        const gguf_tensor_info * w1 = gguf.find("markov_w1.weight");
+        if (!w1 || (int)w1->dims.size() != 2 || (int)w1->dims[1] != hp.n_vocab) {
+            throw std::runtime_error("dspark: markov_w1.weight is not [R, n_vocab]");
+        }
+        hp.markov_rank = (int)w1->dims[0];
+        if (hp.markov_rank <= 0) {
+            throw std::runtime_error("dspark: markov rank must be positive");
+        }
+        markov_w1 = arch::bind_tensor(gguf, "markov_w1.weight", 0xFFFFFFFF);
+        markov_w2 = arch::bind_tensor(gguf, "markov_w2.weight", 0xFFFFFFFF);
+        if (markov_w2.K != hp.markov_rank || markov_w2.N != hp.n_vocab) {
+            throw std::runtime_error("dspark: markov_w2.weight is not [R, n_vocab]");
+        }
+        const gguf_tensor_info * w2b = gguf.find("markov_w2.bias");
+        if (w2b && (int)w2b->n_elements() == hp.n_vocab) {
+            markov_w2_bias = arch::bind_f32(gguf, "markov_w2.bias");
+        }
+        joint_proj = arch::bind_tensor(gguf, "joint_proj.weight", 0xFFFFFFFF);
+        if (joint_proj.K != 2 * hp.markov_rank + 2 * hp.n_embd || joint_proj.N != 3 * hp.markov_rank) {
+            throw std::runtime_error("dspark: joint_proj.weight is not [2R+2E, 3R]");
+        }
+        joint_proj_bias = arch::bind_f32(gguf, "joint_proj.bias");
+        const gguf_tensor_info * me = gguf.find("mask_embd.weight");
+        if (me) {
+            if ((int)me->dims.size() != 2 || (int)me->dims[0] != hp.n_embd
+                || (int)me->dims[1] != hp.block_size - 1) {
+                throw std::runtime_error("dspark: mask_embd.weight is not [n_embd, block_size-1]");
+            }
+            hp.dspark_mask_embd = true;
+            mask_embd = arch::bind_float(gguf, "mask_embd.weight");
+        }
+        if (const gguf_tensor_info * tn = gguf.find("token_embd_norm.weight")) {
+            (void)tn;
+            tok_norm = arch::bind_f32(gguf, "token_embd_norm.weight");
+        }
+        if (hp.dspark_f_rnn) {
+            markov_ctx_mix = arch::bind_f32(gguf, "markov_ctx_mix.weight");
+            markov_ctx_norm = arch::bind_f32(gguf, "markov_ctx_norm.weight");
+            {
+                const gguf_tensor_info * cm = gguf.find("markov_ctx_mix.weight");
+                if (!cm || (int)cm->n_elements() != hp.n_target) {
+                    throw std::runtime_error("dspark: markov_ctx_mix.weight is not [n_target]");
+                }
+            }
+        }
+    }
 
     const bool has_sel = gguf.find("selector_hidden.weight") != nullptr;
     hp.is_dflash2 = has_sel;
+    if (has_sel && hp.is_dspark) {
+        throw std::runtime_error("dflash: a GGUF has both a selector and a markov head");
+    }
     if (has_sel) {
         if (hp.sel_rank <= 0 || hp.sel_top_k <= 0 || hp.conv_k <= 0 || hp.conv_group <= 0) {
             throw std::runtime_error("dflash2: conv/selector metadata missing");
@@ -169,6 +235,24 @@ void dflash_model::load(const std::string & path, int target_n_embd, int target_
                 throw std::runtime_error("dflash2: blk." + std::to_string(i) + " conv_proj geometry mismatch");
             }
         }
+        if (hp.is_dspark) {
+            // DSpark per-layer context injection (build_inject_ctx_mix).
+            L.ctx_mix = arch::bind_f32(gguf, p + "ctx_mix.weight");
+            L.ctx_norm = arch::bind_f32(gguf, p + "ctx_norm.weight");
+            L.k_ctx_norm = arch::bind_f32(gguf, p + "attn_k_ctx_norm.weight");
+            L.wk_ctx = arch::bind_tensor(gguf, p + "attn_k_ctx.weight", 0xFFFFFFFF);
+            L.wv_ctx = arch::bind_tensor(gguf, p + "attn_v_ctx.weight", 0xFFFFFFFF);
+            if (L.wk_ctx.K != hp.n_embd || L.wk_ctx.N != hp.n_head_kv * hp.head_dim
+                || L.wv_ctx.K != hp.n_embd || L.wv_ctx.N != hp.n_head_kv * hp.head_dim) {
+                throw std::runtime_error("dspark: blk." + std::to_string(i) + " ctx K/V geometry mismatch");
+            }
+            {
+                const gguf_tensor_info * cm = gguf.find(p + "ctx_mix.weight");
+                if (!cm || (int)cm->n_elements() != hp.n_target) {
+                    throw std::runtime_error("dspark: blk." + std::to_string(i) + " ctx_mix.weight is not [n_target]");
+                }
+            }
+        }
     }
 }
 
@@ -208,6 +292,14 @@ void dflash_model::upload_f32(sycl::queue & q) {
     const size_t en = (size_t)hp.n_embd * 4;
     up(enc_norm, en);
     up(output_norm, en);
+    if (hp.is_dspark) {
+        up(markov_w2_bias, (size_t)hp.n_vocab * 4);
+        up(joint_proj_bias, (size_t)(3 * hp.markov_rank) * 4);
+        up(markov_ctx_mix, (size_t)hp.n_target * 4);
+        up(markov_ctx_norm, en);
+        up(tok_norm, en);
+        up(mask_embd, (size_t)hp.n_embd * (size_t)(hp.block_size - 1) * 4);
+    }
     const size_t cb = (size_t)hp.n_embd * hp.conv_k * 2 * 4;
     for (int i = 0; i < hp.n_layer; i++) {
         const dflash_layer_t & L = layers[(size_t)i];
@@ -220,6 +312,11 @@ void dflash_model::upload_f32(sycl::queue & q) {
             up(L.ffn_conv_base, cb);
             // sinks is one float per query head, not a conv-base-sized tensor.
             up(L.attn_sinks, (size_t)hp.n_head * 4);
+        }
+        if (hp.is_dspark) {
+            up(L.ctx_mix, (size_t)hp.n_target * 4);
+            up(L.ctx_norm, en);
+            up(L.k_ctx_norm, (size_t)hp.head_dim * 4);
         }
     }
     weights.upload_spans(std::move(spans), off, q, "dflash: ");
@@ -236,6 +333,9 @@ size_t dflash_model::bytes() const {
     add(sel_hidden);
     add(sel_prev);
     add(sel_next);
+    add(markov_w1);
+    add(markov_w2);
+    add(joint_proj);
     for (const auto & L : layers) {
         // PF_W4_INFO-style per-tensor dump is on whenever PF_W4_INFO is set
         if (si::env::flag("PF_W4_INFO")) {
@@ -255,8 +355,47 @@ size_t dflash_model::bytes() const {
         add(L.ffn_down);
         add(L.attn_conv_proj);
         add(L.ffn_conv_proj);
+        add(L.wk_ctx);
+        add(L.wv_ctx);
     }
     return n;
+}
+
+std::string dflash_model::probe_variant(const std::string & path, std::string * why) {
+    if (why) {
+        why->clear();
+    }
+    gguf_file f;
+    try {
+        f.load(path);
+    } catch (const std::exception & e) {
+        if (why) {
+            *why = std::string("cannot open GGUF: ") + e.what();
+        }
+        return "not-dflash";
+    }
+    const std::string * a = f.get_str("general.architecture");
+    if (!a || *a != "dflash") {
+        if (why) {
+            *why = "architecture is not dflash";
+        }
+        return "not-dflash";
+    }
+    if (f.find("markov_w1.weight")) {
+        // DSpark: report the structural blocker from the header alone.  The
+        // drafter itself loads (the loader binds it), but the target's forward
+        // is model-owned and does not expose the visit-keyed feature capture a
+        // DSpark block needs, so the end-to-end loop is not wired.
+        if (why) {
+            *why = "DSpark markov head present, but the target forward has no keyed "
+                   "feature capture / batched verify for it; plain decode";
+        }
+        return "dspark";
+    }
+    if (f.find("selector_hidden.weight")) {
+        return "dflash2";
+    }
+    return "dflash";
 }
 
 } // namespace si

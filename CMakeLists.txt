@@ -189,6 +189,7 @@ add_library(sycl_infer_core STATIC
     src/backend/gpu/kernels/mtp.cpp
     src/backend/gpu/kernels/mtp_argmax.cpp
     src/backend/gpu/kernels/dflash.cpp
+    src/backend/gpu/kernels/dspark.cpp
     src/backend/gpu/kernels/moe.cpp
     src/backend/gpu/kernels/inkling2.cpp
     src/backend/gpu/kernels/inkling2_attn.cpp
@@ -803,6 +804,7 @@ si_add_test(test_gemv_stride tests/backend/gpu/kernels/test_gemv_stride.cpp)
 si_add_test(test_quant_audit tests/backend/gpu/kernels/test_quant_audit.cpp)
 si_add_test(test_w4          tests/model/test_w4.cpp)
 si_add_test(test_hparams     tests/model/test_hparams.cpp)
+si_add_test(test_dspark_loader tests/model/test_dspark_loader.cpp)
 si_add_test(test_model_profile tests/model/test_model_profile.cpp)
 si_add_test(test_f16conv     tests/model/test_f16conv.cpp)
 si_add_test(test_yarn        tests/common/test_yarn.cpp)
@@ -826,6 +828,7 @@ si_add_test(test_moe_tiled   tests/backend/gpu/kernels/test_moe_tiled.cpp)
 si_add_test(test_moe_grp_q6  tests/backend/gpu/kernels/test_moe_grp_q6.cpp)
 si_add_test(test_moe_ref tests/model/test_moe_ref.cpp)
 si_add_test(test_dflash_kernels tests/backend/gpu/kernels/test_dflash_kernels.cpp)
+si_add_test(test_dspark_kernels tests/backend/gpu/kernels/test_dspark_kernels.cpp)
 si_add_test(test_spec        tests/engine/test_spec.cpp)
 si_add_test(test_arch_ops    tests/engine/test_arch_ops.cpp)
 
@@ -887,7 +890,7 @@ si_add_router_test(test_router_control   tests/router/test_router_control.cpp)
 
 if(BUILD_TESTING)
     if(NOT SI_ROUTER_ONLY)
-        foreach(name IN ITEMS test_response_parser test_request_parse test_response_json test_sampler test_guided test_pc_disk test_pc_ram test_cpu_gdn test_cpu_elementwise_units test_cpu_attn_units test_cpu_gemv_units test_cpu_moe_qsa_units test_cpu_q4_units test_sse_cancel test_control test_hparams test_model_profile test_f16conv test_yarn test_kv_type test_chat_builtin test_chat_deepseek test_quant_synth test_q20_bf16_pack test_w8_layout test_dev_profile test_mm_step test_vision_batch test_pipeline_registry test_pipeline_route test_mineru_layout test_ds41_pc test_gguf_split test_arch_ops test_embed_tokenizer test_inkling_vision test_cpu_inkling_units)
+        foreach(name IN ITEMS test_response_parser test_request_parse test_response_json test_sampler test_guided test_pc_disk test_pc_ram test_cpu_gdn test_cpu_elementwise_units test_cpu_attn_units test_cpu_gemv_units test_cpu_moe_qsa_units test_cpu_q4_units test_sse_cancel test_control test_hparams test_model_profile test_f16conv test_yarn test_kv_type test_chat_builtin test_chat_deepseek test_quant_synth test_q20_bf16_pack test_w8_layout test_dev_profile test_mm_step test_vision_batch test_pipeline_registry test_pipeline_route test_mineru_layout test_ds41_pc test_gguf_split test_dspark_loader test_arch_ops test_embed_tokenizer test_inkling_vision test_cpu_inkling_units)
             add_test(NAME ${name} COMMAND ${name})
             set_tests_properties(${name} PROPERTIES LABELS "hermetic;cpu")
         endforeach()
@@ -970,7 +973,7 @@ if(BUILD_TESTING)
         # These kernel tests need the GPU but no model; they were built and
         # never registered, so a regression could only be found by running the
         # binary by hand.
-        foreach(name IN ITEMS test_kernel_units test_kernel_units_native test_kernel_units_moe_qsa test_kernel_units_moe2 test_kernel_units_attn2 test_vit_m_bucket test_moe_kernels test_moe_tiled test_enc_own test_dflash_kernels test_inkling_ops test_inkling_tower test_inkling2_units test_inkling2_moe_units)
+        foreach(name IN ITEMS test_kernel_units test_kernel_units_native test_kernel_units_moe_qsa test_kernel_units_moe2 test_kernel_units_attn2 test_vit_m_bucket test_moe_kernels test_moe_tiled test_enc_own test_dflash_kernels test_dspark_kernels test_inkling_ops test_inkling_tower test_inkling2_units test_inkling2_moe_units)
             add_test(NAME ${name} COMMAND ${name})
             # GPU-only (no model), and test_moe_tiled is >15 min under JIT:
             # keep them out of -L hermetic so that label stays CPU-only and fast.

@@ -474,6 +474,15 @@ void engine::setup_dflash(const std::string & draft_path) {
         si::logf("[dflash] draft model rejected: %s\n", e.what());
         return;
     }
+    if (dm->hp.is_dspark) {
+        // DSpark loads (the loader binds its tensors) but its readout is the
+        // markov RNN head and its injection is the per-layer ctx mix, neither of
+        // which this DFlash2 driver implements.  Refuse explicitly rather than
+        // running the selector path against the wrong tensors.
+        si::logf("[dspark] draft is a DSpark markov-head GGUF; the DFlash2 driver does not implement it "
+                 "- plain decode\n");
+        return;
+    }
     // The draft block itself fits the per-call token buffer, and the verifier
     // needs one logits row for the anchor plus each drafted token.
     if (dm->hp.block_size < 2 || dm->hp.block_size > kMaxT) {

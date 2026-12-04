@@ -441,10 +441,11 @@ A throughput number belongs in `docs/PERFORMANCE.md`, not only here. When a chan
 **Long context**: decode is `~22 ms + 0.145 us * depth` for the 35B (current A770 default; the older 37.8 ms floor is in docs/PERFORMANCE.md §10), with no knee; at 256k, 43% is attention. The 35B's current prefill peaks at ~16k (2 136 tok/s) and falls after (1 533 at 131k). At 131k the routed experts are 62% of prefill and the oneDNN attention is worth 10x. Capacity arithmetic, `--max-slots` headroom, 1M/4-card conclusion and the PCIe measurements are in the tables.
 
 **Inkling-2-Mini** (2× A770, JIT Release, `--layer-map 0-11:gpu.0,12-23:gpu.1`,
-greedy): decode ~108 ms/token.  Prefill is 512-token chunks.  Default path
-(oneDNN int8 dense + native-u4 experts + fused controller + XMX attention above
-256 keys + device-resident residual stream): 1203 tokens in 4.72 s
-(314 tok/s), 4803 tokens in 11.50 s (418 tok/s) with a 1024-token chunk.  The
+greedy): **174 ms/token** decode, **408 tok/s** prefill at 4.5k (338 at 1.1k),
+**2.6x** aggregate on 4 concurrent rows (15.2 vs 5.7 tok/s).  Prefill is
+1024-token chunks.  Default path (oneDNN int8 dense + native-u4 experts + fused
+controller + XMX attention above 256 keys + device-resident residual stream +
+scheduler-driven batched decode).  The
 XMX attention scratch is `M = 3*T*n_kv` x keys and was allocated for
 `window + chunk - 1` keys while the launch admitted up to `max_seq` (8192), a
 silent out-of-bounds write past ~1536 keys on a full-attention visit; the launch

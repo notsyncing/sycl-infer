@@ -442,9 +442,19 @@ engine::engine(const engine_config & cfg)
     if (!cfg.draft_path.empty() && !mp_->spec.dflash) {
         // A declared capability, not a silent fallback: a model whose forward
         // does not produce the draft/verify state says so once and stays on the
-        // plain decode, exactly as the MTP gate above does.
-        si::logf("[dflash] %s: %s - DFlash disabled\n", mp_->key,
-                mp_->spec.why && *mp_->spec.why ? mp_->spec.why : "unsupported");
+        // plain decode, exactly as the MTP gate above does.  Probe the drafter's
+        // variant so a DSpark GGUF gets a specific line: it loads (the loader
+        // binds it), but a model-owned forward with no keyed feature capture and
+        // no batched verify cannot drive its markov block, so this is a wiring
+        // gap, not a loader rejection.
+        std::string why;
+        const std::string variant = dflash_model::probe_variant(cfg.draft_path, &why);
+        if (variant == "dspark") {
+            si::logf("[dspark] %s: %s\n", mp_->key, why.c_str());
+        } else {
+            si::logf("[dflash] %s: %s - DFlash disabled\n", mp_->key,
+                    mp_->spec.why && *mp_->spec.why ? mp_->spec.why : "unsupported");
+        }
         draft_requested_ = false;
     } else if (!cfg.draft_path.empty()) {
         if (mtp.mtp_on) {

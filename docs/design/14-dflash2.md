@@ -16,6 +16,18 @@ DFlash2 是一个**块扩散（block-diffusion）草稿器**，不是第二个�
 参考实现：llama.cpp `src/models/dflash.cpp` +
 `common/speculative.cpp::common_speculative_impl_draft_draft_dflash`。
 
+### DSpark 变体（同一 `dflash` architecture）
+
+`dspark-*-Q8_0.gguf` 的 `general.architecture` 也是 `dflash`，但读出头不同：
+无 `fc`，每层用 `ctx_mix`/`ctx_norm` 混目标 tap 后经 `attn_k_ctx`/`attn_v_ctx`
+注入，输出是 markov RNN head（`markov_w1/w2` + `joint_proj`），不是 selector。
+loader 以 `markov_w1` 判定（`dflash_hp::is_dspark`），DSpark 的 block 行 1..
+来自 `mask_embd`（**不是** mask token id），`is_dflash2` 保持 false。kernel
+在 `kernels/dspark.cpp`，单元测试 `test_dspark_kernels`。DFlash2 的
+`df_block`/`df_draft`/selector 路径不动；若把 DSpark GGUF 交给 DFlash2 driver，
+`spec/dflash.cpp` 显式打印一行并留在 plain decode。目标侧 visit-keyed feature
+capture 与 batched verify 尚未接入，见设计 27 §DSpark。
+
 一个 cycle 的数据流（`spec/dflash.cpp` 的 `df_block` `df_block`）：
 
 ```

@@ -1310,161 +1310,114 @@ per cell:
 | 16 | 1 382.9 tok/s | 122.05 tok/s | 131.09 | 6.5 ms |
 | 32 | 1 417.4 tok/s | **168.33 tok/s** | 190.11 | 3.7 ms |
 
-## Inkling-2-Mini (`inkling2_loop`), 2× A770, JIT with persistent SYCL cache
+## 11. Inkling-2-Mini (`inkling2_loop`) — the looped-MoE model
 
-Condition: `Inkling-2-Mini-UD-Q4_K_M.gguf`, `--device gpu --layer-map
-0-11:gpu.0,12-23:gpu.1 --ctx 128 --max-slots 1`, raw prompt `Hello`, greedy,
-AOT Release (`acm-g10`).  16 generated tokens after a 1-token prompt: 1.334 s
-(≈78 ms/token including the first forward).  `PF_INK_TIME=1` phase breakdown,
-steady state:
+`Inkling-2-Mini-UD-Q4_K_M.gguf`, `inkling2_loop`: 24 physical layers, the core
+`[6,18)` visited three times (48 visits), 128 routed experts top-8, `n_embd`
+2304, no RoPE (learned relative bias), f16 KV.  Two Arc A770,
+`--layer-map 0-11:gpu.0,12-23:gpu.1`, AOT Release (`acm-g10`), greedy,
+`PF_PREFIX_CACHE=0`, i8 KV.  Dense projections on oneDNN int8, routed experts on
+the grouped native-u4 DP4A GEMM, XMX attention above 256 keys.
 
-| phase | ms |
+### 11.1 Prefill, single stream
+
+One 1024-token chunk (`kInkT`), prompt repeated to the target length, measured
+as `gen --max-tokens 1`.
+
+| prompt | wall | prefill |
+|---:|---:|---:|
+| 1 125 tok | 3.33 s | 338 tok/s |
+| 2 250 tok | 5.94 s | 379 tok/s |
+| 4 500 tok | 11.02 s | **408 tok/s** |
+
+The rate improves with depth because the fixed per-chunk overhead is amortised
+over more tokens.  The chunk is the knee: 512 tokens gives ~5% less (more passes
+over the expert weights per prompt) and 2048 collapses (25 s at 1.2k, 84 s at
+4.8k — the XMX attention scratch and the dense GEMV sub-chunking both assume a
+power-of-two chunk).  `PF_INK_CHUNK` lowers it.
+
+### 11.2 Decode, one stream
+
+| prompt | tokens | wall | decode |
+|---|---:|---:|---:|
+| `Hello there` | 40 | 7.01 s | — |
+| `Hello there` | 140 | 24.38 s | — |
+| **difference** | 100 | 17.37 s | **174 ms/token** (5.7 tok/s) |
+
+The differenced rate cancels model load and prefill (`wall(N+100) - wall(N)`).
+Decode is **occupancy/latency bound, not bandwidth bound**: the 48 visits
+alternate gpu0/gpu1 inside every core pass (`phys 6-11` then `12-23`, three
+times), and a pass's gpu1 half reads the residual its gpu0 half just produced, so
+a single sequence is serialised across the two cards — a one-GPU run is the same
+wall time.  The win from two cards is throughput on **concurrent** rows (§11.3),
+not per-sequence latency.
+
+### 11.3 Batched decode (scheduler-driven)
+
+`owns_request_path=false`, `max_decode_rows=4`; the model batches through the
+engine scheduler with per-slot KV/conv rings.  Server, `/v1/completions`, greedy,
+100 tokens each, aggregate = N x 100 / wall.
+
+| N | wall | aggregate | per-request |
+|---:|---:|---:|---:|
+| 1 | 17.4 s | 5.7 tok/s | 5.7 tok/s |
+| 4 | 26.3 s | **15.2 tok/s** | 3.8 tok/s |
+
+**2.6x** aggregate at N=4.  Sub-linear because each row selects its own top-8 of
+128 experts, so the expert weight read grows with the number of *distinct*
+experts across rows; the dense GEMMs, controller and attention are what
+amortise.  `tests/engine/test_inkling2_batch` (two slots, same prompt, 12
+teacher-forced steps, each row vs its single-row baseline) measures **1.71x** on
+the pure model path (210 ms/step for 2 rows vs 362 ms for two single-row steps).
+A single request through the scheduler is byte-identical to the CLI golden
+(`\n\nThe quick brown fox jumps over the lazy dog`); rows of a batch are
+near-greedy, not byte-identical (batched vs single GEMM summation order and
+per-row position) — the same contract as qwen4exp.
+
+### 11.4 What is not the wall
+
+Measured with per-phase ablations on a 4.8k prompt (the figures move ~13% between
+days; compare cells in one run):
+
+| phase | share |
 |---|---:|
-| embed | 0.1 |
-| prelude (6 layers) | 7.0 |
-| core pass 0 (12) | 14.5 |
-| core pass 1 (12) | 18.0 |
-| core pass 2 (12) | 18.0 |
-| postlude (6) | 12.2 |
-| output mix/norm/head | 1.9 |
-| **total** | **~71** |
+| routed experts (grouped u4 DP4A) | 33% |
+| XMX attention | 15% |
+| depth mix | 9% |
+| dense oneDNN int8 | 8% |
+| cross-pass controller | 8% |
 
-The model-owned forward now prefills in 512-token chunks (dense GEMVs are
-sub-chunked to TB=32 internally).  The grouped native-u4 expert path
-(`PF_INK_EXPERT_U4=1`, default), the oneDNN int8 dense GEMM and the XMX
-attention path measured **1203 tokens in 3.83 s (314 tok/s)** and **4803 tokens
-in 11.50 s (418 tok/s)** on 2x A770 with the 1024-token chunk.  Decode is
-~108 ms/token.
-`PF_INK_ATTN_XMX` (default on above `PF_INK_ATTN_XMX_MIN=256` keys, up to 8192
-keys per visit) is ~15-25% faster than the scalar attention on a long prompt; the
-XMX QK/PV pair matches the scalar kernel to `max|d|` 1.3e-3 on `max|s|` 0.296 in
-`test_inkling2_xmx_units`.
+* The **expert GEMM is already at ~10 T-MAC/s** (5.30 ms per layer at the real
+  geometry, staging 1.64 + compute 3.39 ms): DP4A-issue bound, not
+  weight-bandwidth bound.  `BM=64` is slower.
+* **u4 cannot use the XMX units.**  oneDNN's u4 matmul is emulated
+  (4.8-5.7 T-MAC/s batched, below DP4A's 12.8).  int8 XMX is 13.4 T-MAC/s at the
+  real M=64 (parity), 21.7 at M=128 and 34.3 at M=512 — but M=64 is what a 1024
+  chunk gives and the full int8 bank is +5.7 GiB/card that does not fit.
+* The cross-pass controller was the largest single phase before fusion
+  (4.53 s of a 4.8k prefill); one fused kernel (gate norm + rank-64 down +
+  gain/forget + apply) took it to 1.11 s.
 
-Two changes moved the prefill from 6.2 s to 4.8 s at 1200 tokens:
+### 11.5 DSpark drafter
 
-* The residual stream (`cur`, depth blocks, `bank`, `mix`, `msg`) is now
-  **device-resident per card** instead of host USM.  The old shared host-USM
-  buffer made every elementwise/mix/norm pay a host read - measured 17x a local
-  device read, and removing `mix` alone was 19% of a prefill chunk.  A peer
-  card's device memory reads at ~0.2 GB/s and shared USM does not migrate, so
-  the state is replicated per card and rebound on the ~8 layer-map switches per
-  chunk (device->device copies with a pinned host staging buffer; a queue
-  `memcpy` between two host USM pointers fails with `OUT_OF_DEVICE_MEMORY`).
-* The controller is one fused kernel (gate norm + rank-64 down + gain/forget +
-  apply) instead of three launch-bound kernels: 1.35 s -> 0.29 s on a 1200-token
-  prefill.  The router's top-k duplicate test is now a bitmask rather than an
-  O(topk^2) scan per selection.
+The separate `dspark-Inkling-2-Mini-Q8_0.gguf` (3 layers, block 8, markov-context
+RNN head, target layers `[5,23,41,48]`) loads and its tensors bind, and the
+markov/ctx kernels have scalar-reference unit tests.  The **speculative loop is
+not wired**: the drafter needs the target's hidden state at four visit ids and a
+batched verify with per-visit conv rollback, and Inkling-2's model-owned forward
+does not expose either (`aops_->generate` short-circuits before
+`generate_dflash`; `mtp_verify` needs the generic `seg_plan` it never builds).
+It therefore runs plain decode; the profile capability `spec.dflash` stays false.
 
-The cross-pass controller (`ink_ctrl_fused_launch`) was the largest single
-phase.  It is one work-group per (control, token), but its 2E -> R down
-projection gave each of the R = 64 ranks one thread (192 of 256 idle) and ran a
-2E-long dependent FMA chain; it is now split four ways per rank and the
-gain/forget dot is four independent chains.  That took the controller from
-4.53 s to 1.11 s on a 4.8k prefill (measured by `PF_SKIP_CTRL`, removed after
-the fix).  Note this is a *compute* fix, not a weight-traffic one: a microbench
-of `moe_grp_u4_launch` at the real geometry showed the expert GEMM already runs
-at ~10 T-MAC/s (BM=64 is slower, 17.5 s against 15.4 s, because TM = BM/8 rows
-per thread halves occupancy), so the expert path was never the bandwidth wall
-the 16-26 GB/s K-quant note suggested at this model size.
+### 11.6 Reproduce
 
-The output head ran `mix` and `rmsnorm` over the whole T-token chunk to get one
-row's logits; it now runs a single-row depth mix (`ink_mix_row_launch`) and one
-norm row, which took the head from 471 ms to ~80 ms on a 4.8k prefill.  The
-depth mix also sums all `nq` outputs in one pass over the depth blocks instead
-of re-reading each state per query.
-
-Taken together prefill is 1203 tok in 3.83 s (314 tok/s) and 4803 tok in
-11.50 s (418 tok/s).  The chunk is 1024 (`kInkT`): on the 4.8k prompt the expert
-weights are streamed once per layer per chunk, so 512 -> 1024 is worth ~5%,
-while 2048 collapses (25 s at 1.2k, 84 s at 4.8k - the XMX/expert scratch and
-occupancy do not scale), so 1024 is the knee.
-
-A correctness bug found while measuring this: the XMX attention scratch
-(`xqk`/`xsc`, `M = 3*T*n_kv` x keys) was allocated for only `window + chunk - 1`
-keys (~1536) but the launch admitted full-attention ranges up to
-`max(max_seq, ...)` (8192), so a full-attention visit past ~1536 keys wrote past
-the buffer end.  It is now hard-capped at the allocated bound and the default
-allocation covers `max_seq`; `PF_INK_XMX_KEYS` caps it on a VRAM-tight host
-(~780 B per key per card; covering max_seq costs ~630 MB but the deep
-full-attention XMX is worth ~11% of a 4.8k prefill, 16.15 s against 18.13 s).
-
-Per-phase at 1203 tokens (one 1024-token chunk plus the 179-token tail):
-embed 5 ms, prelude 367 ms, core pass 0 568 ms, pass 1 504 ms, pass 2 503 ms,
-postlude 118 ms.  The remaining gap to the 35B-class 1000+ tok/s is the
-routed-expert GEMM (measured 3.90 s of a 15.4 s prefill, i.e. 25%, and it is
-already at ~10 T-MAC/s), the depth mix (1.0 s) and the XMX attention (1.75 s,
-11%); the dense projections are 0.93 s.  A 1024-token chunk is the knee (2048
-collapses); BM=64 is slower.  The remaining lever is the expert GEMM's
-instruction issue and the mix's per-state reads, not a wider weight load: a
-microbench of `moe_grp_u4_launch` at the real geometry (K=2304, N=1152, 128
-experts, 64 pairs each) is 5.30 ms at BM=32 (BM=64 6.96 ms), and its
-staging-only / compute-only split is 1.64 / 3.39 ms, i.e. a DP4A issue limit
-rather than a weight-bandwidth one.
-
-**The routed-expert GEMM does not go to XMX, and this was measured, not
-assumed.** oneDNN's u4 matmul on this card is *emulated*: a batched
-`[128,64,2304] x [128,2304,1152]` u4 matmul (the exact inkling2 shape, via
-`dnnl_abc` 3-D descs - `dnnl::memory::desc` with explicit strides rejects u4,
-the C tag API accepts it) measures 4.8 T-MAC/s at M=64 and 5.7 at M=512, i.e.
-*slower* than the DP4A kernel's 12.8 T-MAC/s.  The real XMX path is int8: the
-same batched shape is 13.4 T-MAC/s at M=64, 21.7 at M=128, 34.3 at M=512.  But
-M=64 is what a 1024-token chunk gives (pairs/expert = chunk*topk/n_expert =
-64), so int8 XMX only reaches parity at the default chunk, and twice the
-expert-bank VRAM (+5.7 GiB/card for the full int8 store) does not fit after the
-existing banks, KV and scratch.  M=512 would need a 8192-token chunk, which the
-attention scratch cannot cover.  So the DP4A grouped kernel is the right path
-for this geometry; per-expert oneDNN dispatch (~3.8-10 ms for 128 launches) is
-also comparable to the whole layer's compute, which rules out the
-one-GEMM-per-expert form the 35B uses.
-
-**The 35B's routed experts do not go to XMX either, and its down bank is the
-exception, not the rule.** `moe_gate_up_u4` on the 35B is the same grouped DP4A
-kernel (`moe_grp_u4_launch`); AGENTS.md records DPAS losing at the MoE's
-register ceiling, and the gate/up tile is 32 pairs. Only `moe_down_i8` uses
-oneDNN int8 (`gemm_i8_csr`, per expert, M fixed at 128) because down is 1/3 of
-the expert FLOPs and 2560-wide, so its int8 bank fits while the gate/up int8
-bank (2x the params) does not. The 35B's per-expert dispatch cost is absorbed by
-it running once per layer, not 3 times like inkling2's gate/up+down at a 1024
-chunk.
-
-**Batched decode is enabled.**  `owns_request_path = false`, so text requests go
-through the scheduler and `inkling2_decode_batch` runs n_rows sequences in one
-forward (per-slot KV/conv, per-row attention).  AOT, 2×A770:
-`test_inkling2_batch` (2 rows vs two single-row baselines, 12 teacher-forced
-steps) is **1.71x** (210 ms/step against 360 ms for the two singles); four
-concurrent 100-token HTTP requests are 26.4 s against 17.2 s for one alone,
-**2.6x** aggregate (15.2 vs 5.8 tok/s).  A single request through the scheduler
-is byte-identical to the CLI golden.  Rows of a batch are near-greedy, not
-byte-identical (batched vs single GEMM summation order, and a later-admitted
-sequence runs at a different position) - the same contract as qwen4exp.
-`inkling2_setup` caps `state_slots` to 4 so a default `serve` does not reserve
-16 slots' visit KV (that over-commit died with `DEVICE_LOST` at ctx 8192).
-
-Two measured facts about the inkling2 prefill that close off "more chunk" and
-"cheaper switch" as levers:
-
-* A 1280- or 1536-token chunk is not a step up: 1280 measured **74.9 s** for
-  the same 4.8k prompt (6.5x slower) because the XMX attention scratch and the
-  dense GEMV sub-chunking both assume a power-of-two chunk; 2048 collapses for
-  the scratch reason.  1024 is the knee.
-* **The two cards do not overlap for a single sequence, and this is
-  structural, not a missing barrier.**  The layer map splits physical layers
-  0-11 / 12-23, but Inkling-2's forward is 48 visits: prelude (phys 0-5), then
-  each of three core passes runs phys 6-11 on gpu0 and 12-17 on gpu1, then the
-  postlude (18-23) on gpu1.  A pass's gpu1 half reads the residual the same
-  pass's gpu0 half just produced, so the two cards alternate *inside* every
-  pass and the whole forward is serialised by the residual chain.  A
-  single-GPU run is the same 11.51 s as the 2-card run at both 512- and
-  1024-token chunks, and removing the switch drain (`PF_INK_NOSYNC`) saved only
-  0.19 s - the host is not the limiter, the dependency is.  A real 2x needs
-  either concurrent requests (batching) or a forward restructured so all gpu0
-  visits of a chunk finish before any gpu1 visit, which breaks the pass
-  dependency.  The residual stream is now double-buffered by chunk parity
-  (`cur_d[2][dev]` and an `info_p[2]` step_info) so that work is in place, but
-  the visit order still prevents overlap today.
-* The per-layer cross-card `wait_switch` copy is **not** the hidden cost:
-  copying only `cur` (9.4 MB) instead of the whole live range (28-94 MB) saves
-  only 0.27 s of 11.5 s.  A single-GPU run (no switch at all) is the same
-  11.51 s as the 2-card run, so the two cards are already serialised by the
-  layer-map switches and neither the copies nor the parallelism is where the
-  time goes.
+```
+cmake -S . -B build-aot -DCMAKE_BUILD_TYPE=Release -DSYCL_INFER_AOT=ON -DSYCL_INFER_AOT_DEVICE=acm-g10
+cmake --build build-aot --target sycl-infer -j$(nproc)
+# prefill
+PF_TIME=1 ./build-aot/sycl-infer --model Inkling-2-Mini-UD-Q4_K_M.gguf --device gpu \
+  --layer-map 0-11:gpu.0,12-23:gpu.1 --ctx 16384 gen --raw --temp 0 --prompt "<4.5k-token prompt>" --max-tokens 1
+# decode (difference two N)
+./build-aot/sycl-infer ... --ctx 2048 gen --raw --temp 0 --prompt "Hello there" --max-tokens 140
+# batch: serve, then N concurrent /v1/completions at temperature 0
+```

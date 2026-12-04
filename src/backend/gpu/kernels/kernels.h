@@ -627,6 +627,60 @@ void df_sel_launch(sycl::queue & q, const int32_t * ids, const float * vals, con
                    float * lattice, int32_t anchor, int n_blk, int n_vocab, int rank, int K);
 
 // ---------------------------------------------------------------------------
+// DSpark drafter (llama.cpp `dflash` variant with a Markov RNN head; see
+// build_dspark_inp_block / build_dspark_markov_head in the reference).  These
+// replace the DFlash2 selector walk.  The two GEMMs the head needs
+// (joint_proj, markov_w2) go through the shared df_gemm, and the `markov_w1[prev]`
+// gather through the shared embedding path, so every launcher here is pure
+// elementwise/pack math and is unit-tested against a scalar reference.
+//
+// Block input: row 0 is the *anchor token's* embedding, optionally RMSNorm-ed by
+// `tok_norm` (the target's embed_norm); rows 1..M-1 are the learned `mask_embd`
+// rows, NOT a mask token id through the embedding table (build_dspark_inp_block).
+//   out[r*n_embd + i] = r==0 ? norm(anchor_embd[i]) : mask_embd[(r-1)*n_embd + i]
+// `tok_norm` may be null (no tok_norm); `eps` is the target's rms epsilon.
+void dspark_block_input_launch(sycl::queue & q, const float * anchor_embd, const float * mask_embd,
+                               const float * tok_norm, float * out, int M, int n_embd, float eps);
+
+// f_rnn / per-layer context mix: out[i] = sum_s ctx_mix[s] * feat[feat_row][s][i].
+// `ctx_mix` already holds the softmax weights (the exporter folds softmax into
+// the stored weight), so this is a plain weighted sum, NOT a softmax.  The
+// caller runs rmsnorm_launch(out, ctx_norm) afterwards.  `feat` is the
+// interleaved [row][n_target*n_embd] block the trunk captured.
+void dspark_ctx_mix_launch(sycl::queue & q, const float * feat, int feat_row, int n_target, const float * ctx_mix,
+                           float * out, int n_embd);
+
+// Pack the RNN joint input for one block position:
+//   joint_in[0:R]         = state[0:R]
+//   joint_in[R:2R]        = w1_prev[0:R]
+//   joint_in[2R:2R+E]     = hidden[0:E]
+//   joint_in[2R+E:2R+2E]  = f_rnn[0:E]   (only when has_f_rnn; the joint_proj's K
+//                                          is then 2R+2E, else 2R+E)
+// so the caller can run one df_gemm(joint_proj, joint_in) for the whole batch.
+void dspark_pack_joint_launch(sycl::queue & q, const float * state, const float * w1_prev, const float * hidden,
+                              const float * f_rnn, float * joint_in, int n_embd, int rank, bool has_f_rnn);
+
+// One RNN step from the projected `joint` [3R], over a [n_rows] batch:
+//   gate   = sigmoid(joint[0:R]); cand = tanh(joint[R:2R])
+//   state' = gate*state + (1-gate)*cand
+//   markov = tanh(joint[2R:3R])
+// Pure elementwise; `state` is updated in place ([n_rows][R]), `markov` written
+// to a scratch the caller feeds to df_gemm(markov_w2).
+void dspark_rnn_state_launch(sycl::queue & q, const float * joint, float * state, float * markov, int n_rows, int rank);
+
+// Fold the Markov bias into the block's base logits and softcap:
+//   logits[v] = base_logits[v] + bias[v] (+ w2_bias[v] when present)
+//   logits[v] = softcap>0 ? softcap*tanh(logits[v]/softcap) : logits[v]
+// over a [n_rows][n_vocab] block-major logit matrix.  softcap is applied AFTER
+// the bias (the Inkling path's softcap_after_bias=true, because the rnn_state is
+// fixed).  When do_argmax, also writes next_tok[r] = argmax_v logits[r][v].
+void dspark_logit_fold_launch(sycl::queue & q, const float * base_logits, const float * bias, const float * w2_bias,
+                              float * logits, int n_rows, int n_vocab, float softcap, int32_t * next_tok,
+                              bool do_argmax);
+
+
+
+// ---------------------------------------------------------------------------
 // Mixture of Experts.  The expert a token uses is a runtime value read from
 // device memory, so the weight address comes from a slot table rather than from
 // the launcher:  slot = slot_map[expert] (-1 = not resident here), and the
