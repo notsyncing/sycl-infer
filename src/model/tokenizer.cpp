@@ -40,6 +40,9 @@ void tokenizer::load(const gguf_file & f) {
     if (auto * p = f.meta("tokenizer.ggml.pre")) {
         pre = p->str;
     }
+    if (pre == "inkling2") {
+        ignore_merges = true;
+    }
 
     n_vocab = (int)toks->arr.size();
     token_text.resize(n_vocab);
@@ -148,10 +151,28 @@ void encode_plain(const tokenizer & tk, const std::string & raw_text, std::vecto
         "[一-龥぀-ゟ゠-ヿ]+",
         "[!\"#$%&'()*+,\\-./:;<=>?@\\[\\\\\\]^_`{|}~][A-Za-z]+|[^\r\n\\p{L}\\p{P}\\p{S}]?[\\p{L}\\p{M}]+| ?[\\p{P}\\p{S}]+[\r\n]*|\\s*[\r\n]+|\\s+(?!\\S)|\\s+",
     };
+    // GPT-4o / o200k pattern (tokenizer.json plus its lookahead form, both
+    // applied, which is what llama.cpp's GPT4O pre-type does).
+    // GPT-4o / o200k pattern.  The tokenizer.json form uses lookaheads
+    // (`(?=[\p{L}\p{M}])`) and explicit `[sS]` classes rather than the
+    // `(?i:...)` inline flag, which std::regex cannot parse.  llama.cpp lists
+    // both; the lookahead form is the one its regex engine can run here.
+    static const std::vector<std::string> gpt4o_exprs = {
+        "[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))*((?=[\\p{L}\\p{M}])([^A-Z]))+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))+((?=[\\p{L}\\p{M}])([^A-Z]))*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
+    };
     const std::vector<std::string> & regex_exprs =
-        (tk.pre == "joyai-llm" || tk.pre == "deepseek3-llm") ? joyai_exprs : qwen_exprs;
+        (tk.pre == "inkling2") ? gpt4o_exprs
+        : (tk.pre == "joyai-llm" || tk.pre == "deepseek3-llm") ? joyai_exprs
+                                                               : qwen_exprs;
     auto words = unicode_regex_split(raw_text, regex_exprs, /*byte_encode=*/true);
     for (const auto & word : words) {
+        if (tk.ignore_merges) {
+            auto whole = tk.token_to_id.find(word);
+            if (whole != tk.token_to_id.end()) {
+                out.push_back(whole->second);
+                continue;
+            }
+        }
         auto syms = bpe_one(tk, word);
         for (const auto & s : syms) {
             auto it = tk.token_to_id.find(s);

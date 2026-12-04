@@ -73,6 +73,7 @@ subsystem.
 | `docs/design/17-onnx-service.md` | ONNX graph, transforms, operators, executor, NPU path, wire protocol |
 | `docs/design/19-c-api.md` / `20-python-binding.md` / `22-pipelines.md` | embedded ABI, Python wheel, request pipelines |
 | `docs/design/25-embeddings.md` / `26-research.md` | GGUF BERT encoders; isolated FFN research C API |
+| `docs/design/27-inkling2.md` | Inkling-2-Mini: 48-visit looped MoE, relative attention, shortconv, NVFP4, prefix cache, inkling2v |
 | `docs/PERFORMANCE.md` | **the measured throughput table** with hardware, build, harness, command |
 
 ## Build
@@ -267,6 +268,21 @@ Measured 27B/2x A770: acceptance is the entire story; cycle cost is constant (~1
 
 A 5-layer draft head runs one non-causal forward over `[anchor, MASK x n_max]` in a private K/V ring and a selector scores top-K candidate sets per block position plus ordered pairs. Model: block 8, `n_max` 5, selector rank 256/top 16. Acceptance is prompt-dependent: at n_max=5, code 4.25 → 21.8 ms/token (3.08x), technical 2.19 → 35.8 (1.88x), story 0.49 → 77.0 (**0.92x, slower than no drafter**). The emitted stream is byte-identical to plain greedy; `test_spec` asserts stream equality, not acceptance. The verify uses `mtp_verify`'s recorded graphs. Load-bearing bugs found by diffing against llama.cpp: `wk`/`wv` were never projected; the conv composed two coefficient tensors with mirrored axes; the draft's rope rotated 64 dims instead of 128. The top-k was 6 workgroups on a 512-EU GPU; slicing into 8 partials per row took 2.06 → 1.39 ms (S=8 is the optimum, not the occupancy maximum). **`PF_DFLASH_OPTIME` must not be read as device time** — A/B subtraction is not attribution on an in-order queue; the device timeline's `sum ≈ devspan` is the check.
 
+### Inkling-2-Mini (`inkling2_loop`)
+
+24 physical layers, core `[6,18)` visited three times (48 KV/conv slots), no RoPE:
+learned relative bias (extent 1024 × 16), Q/K/R clip, per-query sink, log-scaled
+queries on the 5 full-attention visits.  n_embd 2304, 24/8 heads × 128, 128 experts
+top-8 with SiTU and NVFP4 (type 40, per-expert `.scale`), Q5_K/Q8_0 on layers 20-23.
+Depth blocks (6) with learned queries, cross-pass low-rank controllers, causal
+shortconv (k=4) on K/V/attn/ffn, final softcap 30.  The forward is model-owned
+(deepseek41 shape): arch-owned f16 KV rings (SWA 1024, full ctx) and conv state,
+an exact-prefix cache, and a host-USM residual stream across the two cards.  CPU
+oracle in `forward_host.cpp`, GPU in `forward_gpu.cpp` + kernels/inkling2.cpp.
+`--layer-map 0-11:gpu.0,12-23:gpu.1`; no weight replication.  The DSpark drafter
+(markov/context head) is **not** wired: `spec.dflash=false`, plain decode.  See
+design 27.
+
 ### ONNX model service
 
 Runs the document pipeline's layout/OCR/formula/table models. No OpenVINO/ONNX Runtime: a protobuf reader, graph IR with fixed-point transforms, operator library, SYCL kernels and a memory-planning executor. Every kernel takes shapes at runtime — the *graph* JIT is absent, the SYCL runtime JIT still applies to non-AOT builds. Inference is f32: bf16 made the layout detector 17% wrong. All twelve models load; seven covered by the corpus are exact or within f32 noise, the formula recogniser is integer-exact.
@@ -300,7 +316,7 @@ Exact-key detection: every `kLoaders[]` row carries a `const model_profile*`, an
 Unset/`0` = default unless noted. These select different kernel variants, so a performance number must state the env used. The full list, including the many one-off diagnostics, is in the original subsystem docs; the load-bearing ones:
 
 **Model / memory**
-`PF_CTX`, `PF_KV_CAP_MB`, `PF_KV_GROW` (default 64 blocks), `PF_MAX_SLOTS` (default 16; sizes recurrent state), `PF_KV_TYPE` (`i4|i8|bf16|f16|f32`, `K:V` mixing; `--kv-type` overrides), `PF_KV_ROT` (i4 K Hadamard rotation; on by default for GPU i4 via `attn.kv_rot`, opt-in on CPU; `pc_disk` v2 records skip v1), `PF_SI4`, `PF_META`.
+`PF_INK_GPU` (0 = host oracle), `PF_INK_DBG`, `PF_INK_TIME`, `PF_CTX`, `PF_KV_CAP_MB`, `PF_KV_GROW` (default 64 blocks), `PF_MAX_SLOTS` (default 16; sizes recurrent state), `PF_KV_TYPE` (`i4|i8|bf16|f16|f32`, `K:V` mixing; `--kv-type` overrides), `PF_KV_ROT` (i4 K Hadamard rotation; on by default for GPU i4 via `attn.kv_rot`, opt-in on CPU; `pc_disk` v2 records skip v1), `PF_SI4`, `PF_META`.
 
 **Compute / attention**
 `PF_F32`, `PF_VISION_F32`, `PF_DEVICE` (`cpu|gpu`), `PF_CPU_ISA` (`scalar|avx2|avx512|avxvnni`), `PF_CPU_THREADS`, `PF_DP4A` / `PF_DP4A_DEC` (default on), `PF_W4` / `PF_K5` / `PF_CB4` (native stores, default on; `PF_W4_K5` and `PF_W4_ALL` are lossy and off), `PF_W4_GROUP` (32/64/128; 64/128 flip near-ties), `PF_HEAD_U4` (default on), `PF_GEMM_DNNL`, `PF_ATTN_XMX` (default on above 2048 keys), `PF_ATTN_XMX_MIN` (2048), `PF_ATTN_SPLIT_KEYS` (512), `PF_DEC_SPLIT` (from device profile; 160 on a 512-EU A770 for 27B's 24 heads — past 8 warps/EU the time steps up), `PF_DEC_GROUP`, `PF_ATTN_STREAM=1` (data race), `PF_QUEUE_PROF` (off by default on 2026.2), `PF_GDN_COLS` / `_WG` / `_VEC` / `_FUSE` (default fused mode 2; float4 only when `n_real < 2`), `PF_NAT` (0 disables `nat_gemm`), `PF_GREEDY_DEV_ARGMAX` (default on; `=0` keeps the host argmax; the device path reuses `mtp_argmax_launch` with a separate `d_greedy_argmax_` scratch and is gated to pure greedy — guided/penalties/bias/logprobs fall back), `PF_NAT_BIG_ALL` (default on; `=0` restores the old path; extends `nat_gemm_big` to k5/cb4 at `M > 13`, removing the oneDNN `jit:gemm:any` fallback behind the 27B 8→16 cliff; k5 rel ~4.3e-4, cb4 ~7e-8 against fp32 at M=16, within the 2e-3 kernel tolerance).
@@ -337,7 +353,103 @@ A throughput number belongs in `docs/PERFORMANCE.md`, not only here. When a chan
 
 **Long context**: decode is `~22 ms + 0.145 us * depth` for the 35B (current A770 default; the older 37.8 ms floor is in docs/PERFORMANCE.md §10), with no knee; at 256k, 43% is attention. The 35B's current prefill peaks at ~16k (2 136 tok/s) and falls after (1 533 at 131k). At 131k the routed experts are 62% of prefill and the oneDNN attention is worth 10x. Capacity arithmetic, `--max-slots` headroom, 1M/4-card conclusion and the PCIe measurements are in the tables.
 
+**Inkling-2-Mini** (2× A770, JIT Release, `--layer-map 0-11:gpu.0,12-23:gpu.1`,
+greedy): decode ~108 ms/token.  Prefill is 512-token chunks.  Default path
+(oneDNN int8 dense + native-u4 experts + fused controller + XMX attention above
+256 keys + device-resident residual stream): 1203 tokens in 4.72 s
+(314 tok/s), 4803 tokens in 11.50 s (418 tok/s) with a 1024-token chunk.  The
+XMX attention scratch is `M = 3*T*n_kv` x keys and was allocated for
+`window + chunk - 1` keys while the launch admitted up to `max_seq` (8192), a
+silent out-of-bounds write past ~1536 keys on a full-attention visit; the launch
+is now hard-capped at the allocation and the default covers `max_seq`
+(`PF_INK_XMX_KEYS` lowers it: ~780 B/key/card, ~630 MB at 8192, worth ~11% of a
+4.8k prefill).  The chunk (`kInkT` 1024) gains ~5% over 512 on 4.8k tokens;
+2048 collapses.  The residual stream/depth
+blocks being host USM was the single largest prefill cost: every
+elementwise/mix/norm paid a host read (17x a local device read, and removing
+`mix` alone was 19% of a chunk).  They are now per-card device buffers, rebound
+on the ~8 layer-map switches per chunk; a queue `memcpy` between two host USM
+pointers fails with `OUT_OF_DEVICE_MEMORY`, so the switch stages through pinned
+host memory.  The XMX attention pair is worth ~15-25% on a long prompt and
+matches the scalar kernel to `max|d|` 1.3e-3; scalar attention is used below
+256 keys.  The controller (`ink_ctrl_fused_launch`) was the largest single
+phase (4.53 s of a 4.8k prefill): R = 64 ranks each had one thread and a
+2E-long dependent FMA chain; splitting each rank four ways and unrolling the
+gain/forget dot took it to 1.11 s.  A microbench of `moe_grp_u4_launch` at the
+real geometry puts the expert GEMM at ~10 T-MAC/s already (BM=64 is slower), so
+the expert path is not the bandwidth wall the K-quant note implies at this
+size.  The observed phase split at 4.8k is experts 33%, attention 15%, mix 9%, dense
+8%; the output head ran mix+norm over the whole chunk to get one row's logits
+and is now a single-row `ink_mix_row_launch` (471 ms -> ~80 ms).  1000+ tok/s
+needs the expert GEMM's issue rate (a microbench at the real geometry is
+5.30 ms, staging-only 1.64 ms / compute-only 3.39 ms: DP4A-bound, not
+weight-bandwidth-bound) and the mix's per-state reads, not a wider weight load.
+**The expert GEMM does not go to XMX, measured:** oneDNN's u4 matmul is emulated
+(4.8-5.7 T-MAC/s batched, below DP4A's 12.8); int8 XMX is 13.4 T-MAC/s at the
+real M=64 (chunk*topk/n_expert), only matching DP4A, and the full int8 bank is
++5.7 GiB/card that does not fit. M=128 (21.7 T-MAC/s) needs a 2048-token chunk
+and M=512 (34.3) an 8192 one, both beyond the attention scratch. Do not re-try
+one-GEMM-per-expert either: 128 dispatches cost 3.8-10 ms, the layer's whole
+compute.
+The 35B is the same: its gate/up is the grouped DP4A kernel, only `moe_down_i8`
+uses oneDNN int8 (down is 1/3 the FLOPs so its int8 bank fits).  Chunks other
+than 1024 regress badly (1280 measured 74.9 s against 11.5 s at 4.8k), and the
+per-layer cross-card copy is only 0.27 s of 11.5 s - a single-GPU run is the
+same 11.51 s, so the switches serialise the cards rather than costing copies.
+
+
+**Inkling-2 now batches decode through the scheduler**, like the 35B: per-slot
+KV/conv (`VisitBuf [slot][cap]`), per-row batch attention/KV kernels, and
+`inkling2_decode_batch`/`prefill_text`/`slot_zero` are wired with
+`owns_request_path = false`, `max_decode_rows = 4`.  Single requests are
+byte-identical to the CLI golden (`prefill_text` + `decode_batch(n=1)` ==
+`generate`); concurrent rows are near-greedy, not byte-identical (batch vs
+single GEMM summation order, and a later-admitted sequence runs at a different
+position) - the same contract as qwen4exp.  Four concurrent 100-token requests
+are **2.6x** aggregate throughput (15.2 vs 5.8 tok/s single); sub-linear because
+each row selects its own top-8 of 128 experts so the expert read grows with the
+number of distinct experts.  The scheduler needed a **block-id-only KV pool**
+(`kv_bookkeeping_only`): a `owns_kv_pool` model with a `decode_batch` gets an id
+space sized `max_slots * blocks_per_seq` while the real paged pool is committed
+at one block; without it `alloc_block()` yields only block 0 and only one
+sequence is admitted.  Visit KV is sized by `state_slots()` = `min(max_slots,
+kMaxB)`, not `max_decode_rows`; `inkling2_setup` caps it to 4 via
+`engine::cap_state_slots(4)` so a default `serve` does not reserve 16 slots'
+visit KV (that over-commit died with `DEVICE_LOST` at ctx 8192).  A single sequence is still serialised
+across the two cards (the 48-visit order alternates gpu0/gpu1 within each pass),
+so per-sequence latency is unchanged; the win is throughput on concurrent rows.
+**The two cards do not overlap on a single sequence, structurally.** The 48
+visits alternate gpu0/gpu1 *within every core pass* (phys 6-11 then 12-17, three
+times), and a pass's gpu1 half reads the residual its gpu0 half just wrote, so
+the forward is serialised by that chain. One GPU is the same 11.51 s as two at
+both 512 and 1024 chunks; removing the drain saved 0.19 s. The residual stream
+is double-buffered by chunk parity now (`cur_d[2][dev]`, `info_p[2]`), but the
+visit order still forbids overlap - a real 2x needs batching (concurrent
+requests) or a forward that runs all gpu0 visits of a chunk before any gpu1
+visit, which breaks the pass dependency.
+The DSpark drafter is not wired; see design 27.  Conditions and the phase table
+are in `docs/PERFORMANCE.md`.
+`tests/engine/test_inkling2_batch` is the acceptance oracle: two slots, same
+prompt, 12 teacher-forced steps, each row compared to its single-row baseline.
+It gates on finite + KL mean < 5e-3 + `max|dlogit|` < 2 + top-1 and greedy
+agreement within one near-tie step per row (not byte-equality: the parallel
+float reduction differs between a batched and a single-row GEMM, and a re-run of
+the same forward is bit-identical only across processes, not across two calls in
+one).  A single request via the scheduler is byte-identical to the CLI golden.
+The visit KV is `state_slots() * cap * kv_dim * 2` per visit; `inkling2_setup`
+caps the slot axis to 4 (`engine::cap_state_slots(4)`) so a default `serve`
+does not reserve 16 slots' worth and OOM at ctx 8192.
+
 ### How to measure here
+
+**Measure with an AOT build** (`build-aot`, `-DSYCL_INFER_AOT=ON
+-DSYCL_INFER_AOT_DEVICE=acm-g10` for the A770 box), not the JIT `build`: a
+JIT binary re-lowers the device image per process and every oneDNN primitive is
+compiled at first use, so a short run spends tens of seconds in startup and the
+first chunk's time is not representative (a 4-token Inkling-2 run measured 492 s
+on a stale JIT image against 1.48 s AOT; small-N differentials drift 5-10% run
+to run).  Rebuild the AOT binary after a kernel change (`ocloc` lowers at final
+link), and touch the sources first if they were rsynced.
 
 Everything below, and the README's throughput table, was measured on `bench-host`
 (two Arc A770 16 GB, `--layer-map 0-31:gpu.0,32-63:gpu.1`, i8 KV, AOT Release,

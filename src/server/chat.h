@@ -72,6 +72,10 @@ bool prompt_opens_thinking(const std::string & prompt);
 // Built-in ChatML fallback (see render_chat).
 // Structural fallback for the DeepSeek-V4.1 template (minja cannot parse it).
 std::string render_chat_deepseek(const std::vector<chat_msg> & msgs, bool add_generation_prompt, bool enable_thinking);
+// Inkling-2-Mini: the embedded Jinja template uses constructs minja cannot run
+// with image parts; this is the structural equivalent (and it is what the
+// template renders for text too).
+std::string render_chat_inkling(const std::vector<chat_msg> & msgs, bool add_generation_prompt);
 
 std::string render_chat_builtin(const std::vector<chat_msg> & msgs, bool add_generation_prompt, bool enable_thinking,
                                 const std::string & tools_json = "");

@@ -2,6 +2,7 @@
 // Quantized block layouts matching ggml (Q4_K, Q5_K, Q6_K, Q8_0) and
 // reference dequantization routines usable on host and device.
 
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 
@@ -72,6 +73,52 @@ struct block_q2_0 {
     uint8_t qs[QK2_0 / 4];
 };
 static_assert(sizeof(block_q2_0) == 18, "q2_0 size");
+
+// NVFP4 (ggml type 40): 64 values, four UE4M3 sub-block scales and 32 bytes of
+// packed E2M1 codes.  This is ModelOpt's three-level format; the block carries
+// the first two levels and the caller applies the per-tensor (here: per-expert)
+// F32 scale.  Packing is split-half INSIDE each 16-value sub-block:
+//   qs[s*8 + j] low nibble  = element s*16 + j
+//   qs[s*8 + j] high nibble = element s*16 + j + 8
+#define QK_NVFP4 64
+#define QK_NVFP4_SUB 16
+struct block_nvfp4 {
+    uint8_t d[QK_NVFP4 / QK_NVFP4_SUB]; // UE4M3, one per 16 values
+    uint8_t qs[QK_NVFP4 / 2];
+};
+static_assert(sizeof(block_nvfp4) == 36, "nvfp4 size");
+
+// E2M1 code -> true value (codes 8..15 are the negatives).
+static inline float nvfp4_code_to_float(uint8_t c) {
+    static const float k[8] = {0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
+    return (c & 8) ? -k[c & 7] : k[c & 7];
+}
+
+// UE4M3 (unsigned, exponent bias 7) -> true value.  0x7F is the NaN encoding
+// and maps to zero, matching ggml's dequantizer.
+static inline float nvfp4_ue4m3_to_float(uint8_t u) {
+    if (u == 0 || u == 0x7F) {
+        return 0.f;
+    }
+    const int e = (u >> 3) & 0xF;
+    const int m = u & 0x7;
+    if (e == 0) {
+        return ldexpf((float)m, -9); // subnormal: m/8 * 2^-6
+    }
+    return ldexpf(1.f + (float)m / 8.f, e - 7);
+}
+
+static inline void dequantize_block_nvfp4(const block_nvfp4 * b, float * y) {
+    for (int s = 0; s < 4; s++) {
+        const float d = nvfp4_ue4m3_to_float(b->d[s]);
+        const uint8_t * qs = b->qs + s * 8;
+        float * yb = y + s * QK_NVFP4_SUB;
+        for (int j = 0; j < 8; j++) {
+            yb[j] = d * nvfp4_code_to_float(qs[j] & 0xF);
+            yb[j + 8] = d * nvfp4_code_to_float(qs[j] >> 4);
+        }
+    }
+}
 
 // ---------------------------------------------------------------- f16 -> f32
 static inline float ggml_half_to_float(uint16_t h) {
@@ -1193,6 +1240,12 @@ static inline void dequantize_row(uint32_t type, const void * data, float * y, i
             dequantize_block_q2_0(p + i, y + i * QK2_0);
         }
     } break;
+    case 40: { // NVFP4 (block scale only; a per-tensor scale is applied by the caller)
+        auto * p = (const block_nvfp4 *)data;
+        for (int64_t i = 0; i < n / QK_NVFP4; i++) {
+            dequantize_block_nvfp4(p + i, y + i * QK_NVFP4);
+        }
+    } break;
     case 0: std::memcpy(y, data, n * 4); break;
     default: break;
     }
@@ -1217,6 +1270,7 @@ static inline size_t quant_row_bytes(uint32_t type, int64_t n) {
     case 21: return (size_t)(n / QK_K) * sizeof(block_iq3_s);
     case 23: return (size_t)(n / QK_K) * sizeof(block_iq4_xs);
     case 42: return (size_t)(n / QK2_0) * sizeof(block_q2_0);
+    case 40: return (size_t)(n / QK_NVFP4) * sizeof(block_nvfp4);
     case 0: return (size_t)n * 4;
     default: return 0;
     }

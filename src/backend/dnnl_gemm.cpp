@@ -3345,8 +3345,8 @@ static bool attn_wait_env() {
 
 
 
-bool dnnl_gemm::attn_qk(int M, int blk, const int8_t * q_kmajor, const int8_t * k_keymajor, int32_t * dst) {
-    const auto * e = p->attn_qk_prim(M, /*K=*/256, blk);
+bool dnnl_gemm::attn_qk_dim(int M, int K, int blk, const int8_t * q_kmajor, const int8_t * k_keymajor, int32_t * dst) {
+    const auto * e = p->attn_qk_prim(M, K, blk);
     if (!e->ok) {
         return false;
     }
@@ -3356,9 +3356,9 @@ bool dnnl_gemm::attn_qk(int M, int blk, const int8_t * q_kmajor, const int8_t * 
     // drain.  The separate `st_a` this used was NOT ordered against the main
     // stream despite wrapping the same queue; see the note on `st_a` in impl.
     stream & ast = p->attn_sep ? p->st_a : p->st;
-    auto xm = sycl_interop::make_memory(memory::desc({M, 256}, memory::data_type::s8, memory::format_tag::ab), p->eng,
+    auto xm = sycl_interop::make_memory(memory::desc({M, K}, memory::data_type::s8, memory::format_tag::ab), p->eng,
                                         sycl_interop::memory_kind::usm, (void *)q_kmajor);
-    auto wm = sycl_interop::make_memory(memory::desc({256, blk}, memory::data_type::s8, memory::format_tag::ba), p->eng,
+    auto wm = sycl_interop::make_memory(memory::desc({K, blk}, memory::data_type::s8, memory::format_tag::ba), p->eng,
                                         sycl_interop::memory_kind::usm, (void *)k_keymajor);
     auto dm = sycl_interop::make_memory(memory::desc({M, blk}, memory::data_type::s32, memory::format_tag::ab), p->eng,
                                         sycl_interop::memory_kind::usm, (void *)dst);
@@ -3394,17 +3394,20 @@ bool dnnl_gemm::attn_qk(int M, int blk, const int8_t * q_kmajor, const int8_t * 
     }
     return true;
 }
+bool dnnl_gemm::attn_qk(int M, int blk, const int8_t * q_kmajor, const int8_t * k_keymajor, int32_t * dst) {
+    return attn_qk_dim(M, 256, blk, q_kmajor, k_keymajor, dst);
+}
 
-bool dnnl_gemm::attn_pv(int M, int blk, const uint8_t * p_major, const int8_t * v_keymajor, int32_t * dst) {
-    const auto * e = p->attn_pv_prim(M, blk, /*N=*/256);
+bool dnnl_gemm::attn_pv_dim(int M, int blk, int N, const uint8_t * p_major, const int8_t * v_keymajor, int32_t * dst) {
+    const auto * e = p->attn_pv_prim(M, blk, N);
     if (!e->ok) {
         return false;
     }
     auto xm = sycl_interop::make_memory(memory::desc({M, blk}, memory::data_type::u8, memory::format_tag::ab), p->eng,
                                         sycl_interop::memory_kind::usm, (void *)p_major);
-    auto wm = sycl_interop::make_memory(memory::desc({blk, 256}, memory::data_type::s8, memory::format_tag::ab), p->eng,
+    auto wm = sycl_interop::make_memory(memory::desc({blk, N}, memory::data_type::s8, memory::format_tag::ab), p->eng,
                                         sycl_interop::memory_kind::usm, (void *)v_keymajor);
-    auto dm = sycl_interop::make_memory(memory::desc({M, 256}, memory::data_type::s32, memory::format_tag::ab), p->eng,
+    auto dm = sycl_interop::make_memory(memory::desc({M, N}, memory::data_type::s32, memory::format_tag::ab), p->eng,
                                         sycl_interop::memory_kind::usm, (void *)dst);
     // same stream choice as attn_qk, and for the same reason - see impl's note on
     // `st_a`.  PV reads the `b.v` the gather wrote, and the next block chunk's
@@ -3441,6 +3444,9 @@ bool dnnl_gemm::attn_pv(int M, int blk, const uint8_t * p_major, const int8_t * 
         ast.wait();
     }
     return true;
+}
+bool dnnl_gemm::attn_pv(int M, int blk, const uint8_t * p_major, const int8_t * v_keymajor, int32_t * dst) {
+    return attn_pv_dim(M, blk, 256, p_major, v_keymajor, dst);
 }
 
 // ---------------------------------------------------------------------------

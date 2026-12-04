@@ -45,14 +45,14 @@ struct model_profile {
     // How the forward pass is executed.  `generic_plan` is the shared
     // seg_plan/record_forward path; `hc_ple_qsa` is the qwen4exp walk
     // (arch/qwen4exp/forward.cpp), which cannot be expressed as the generic plan.
-    enum class fwd_kind { generic_plan, hc_ple_qsa, deepseek41 };
+    enum class fwd_kind { generic_plan, hc_ple_qsa, deepseek41, inkling2 };
 
     // Which vision tower an mmproj for this architecture is.  The loader
     // (src/mm/vision.cpp) is one module that implements every variant; this
     // field selects the per-architecture differences (fused vs separate q/k/v,
     // position embeddings, FFN/merger activation, head width) and is
     // cross-checked against the mmproj's own `clip.projector_type`.
-    enum class vision_kind { none, qwen3vl, qwen2vl, deepseek41v };
+    enum class vision_kind { none, qwen3vl, qwen2vl, deepseek41v, inkling2v };
 
     // How the scheduler feeds a prompt to prefill.  `chunk32` is the shared
     // chunker (kMaxT chunks, the batched mode-2 path); `whole_prompt` asks
@@ -171,6 +171,8 @@ inline const char * fwd_kind_name(model_profile::fwd_kind k) {
         return "hc_ple_qsa";
     case model_profile::fwd_kind::deepseek41:
         return "deepseek41";
+    case model_profile::fwd_kind::inkling2:
+        return "inkling2";
     default:
         return "generic_plan";
     }

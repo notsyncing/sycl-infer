@@ -9,6 +9,7 @@
 #include <string>
 
 #include "arch/deepseek41/load.h"
+#include "arch/inkling2/load.h"
 #include "arch/qwen2vl/load.h"
 #include "arch/qwen35/load.h"
 #include "arch/qwen35moe/load.h"
@@ -28,6 +29,7 @@ static const loader kLoaders[] = {
     {"qwen4exp", &load_qwen4exp, &qwen4exp_profile()},
     {"qwen2vl", &load_qwen2vl, &qwen2vl_profile()},
     {"deepseek41", &load_deepseek41, &deepseek41_profile()},
+    {"inkling2_loop", &load_inkling2, &inkling2_profile()},
 };
 
 const loader * find(const std::string & name) {

@@ -168,6 +168,7 @@ add_library(sycl_infer_core STATIC
     src/backend/cpu/kernels/moe.cpp
     src/backend/cpu/kernels/q4exp.cpp
     src/backend/cpu/kernels/qsa.cpp
+    src/backend/cpu/kernels/inkling_vision.cpp
     # gpu kernels: one translation unit per device kernel
     src/backend/gpu/kernels/kv_type.cpp
     src/backend/gpu/kernels/rmsnorm.cpp
@@ -189,6 +190,9 @@ add_library(sycl_infer_core STATIC
     src/backend/gpu/kernels/mtp_argmax.cpp
     src/backend/gpu/kernels/dflash.cpp
     src/backend/gpu/kernels/moe.cpp
+    src/backend/gpu/kernels/inkling2.cpp
+    src/backend/gpu/kernels/inkling2_attn.cpp
+    src/backend/gpu/kernels/inkling2_moe.cpp
     src/backend/gpu/kernels/moe_tiled.cpp
     src/backend/gpu/kernels/moe_grp_u4.cpp
     src/backend/gpu/kernels/dp4a_common.cpp
@@ -196,6 +200,7 @@ add_library(sycl_infer_core STATIC
     src/backend/gpu/kernels/dp4a_gemm.cpp
     src/backend/gpu/kernels/vit.cpp
     src/backend/gpu/kernels/ds41_vision.cpp
+    src/backend/gpu/kernels/inkling_vision.cpp
     src/backend/gpu/kernels/ds41_attn.cpp
     src/backend/gpu/kernels/ds41_hc.cpp
     src/backend/gpu/kernels/ds41_iq2.cpp
@@ -216,6 +221,8 @@ add_library(sycl_infer_core STATIC
     src/model/arch/qwen2vl/profile.cpp
     src/model/arch/deepseek41/load.cpp
     src/model/arch/deepseek41/profile.cpp
+    src/model/arch/inkling2/load.cpp
+    src/model/arch/inkling2/profile.cpp
     src/model/dflash.cpp
     src/model/tokenizer.cpp
     # mm: multimodal image/video/audio preprocessing + vision/audio encoders
@@ -237,6 +244,9 @@ add_library(sycl_infer_core STATIC
     src/engine/arch/deepseek41/forward_gpu.cpp
     src/engine/arch/deepseek41/dense_store.cpp
     src/engine/arch/deepseek41/runtime.cpp
+    src/engine/arch/inkling2/runtime.cpp
+    src/engine/arch/inkling2/forward_host.cpp
+    src/engine/arch/inkling2/forward_gpu.cpp
     src/engine/arch/registry.cpp
     src/engine/engine_kvpool.cpp
     src/engine/moe_cache.cpp
@@ -296,6 +306,7 @@ set(SI_CPU_SOURCES
     src/backend/cpu/kernels/moe.cpp
     src/backend/cpu/kernels/q4exp.cpp
     src/backend/cpu/kernels/qsa.cpp
+    src/backend/cpu/kernels/inkling_vision.cpp
 )
 if(NOT SYCL_INFER_AOT)
     set_source_files_properties(${SI_CPU_SOURCES} PROPERTIES COMPILE_OPTIONS "-fno-sycl")
@@ -757,10 +768,12 @@ si_add_test(test_sampler tests/engine/test_sampler.cpp)
 si_add_test(test_guided  tests/engine/test_guided.cpp)
 si_add_test(test_sched   tests/engine/test_sched.cpp)
 si_add_test(test_q4_batch tests/engine/test_q4_batch.cpp)
+si_add_test(test_inkling2_batch tests/engine/test_inkling2_batch.cpp)
 si_add_test(test_q4_verify tests/engine/test_q4_verify.cpp)
 si_add_test(test_27b_prefill tests/engine/test_27b_prefill.cpp)
 si_add_test(test_multimodal  tests/mm/test_multimodal.cpp)
 si_add_test(test_mm_step     tests/mm/test_mm_step.cpp)
+si_add_test(test_inkling_vision tests/mm/test_inkling_vision.cpp)
 si_add_test(test_vision_batch tests/mm/test_vision_batch.cpp)
 si_add_test(test_compare     tests/model/test_compare.cpp)
 si_add_test(test_pc_disk     tests/backend/cpu/test_pc_disk.cpp)
@@ -771,6 +784,7 @@ si_add_test(test_cpu_gemv    tests/backend/cpu/kernels/test_cpu_gemv.cpp)
 si_add_test(test_cpu_gdn     tests/backend/cpu/kernels/test_cpu_gdn.cpp)
 si_add_test(test_cpu_elementwise_units tests/backend/cpu/kernels/test_cpu_elementwise_units.cpp)
 si_add_test(test_cpu_attn_units tests/backend/cpu/kernels/test_cpu_attn_units.cpp)
+si_add_test(test_cpu_inkling_units tests/backend/cpu/kernels/test_cpu_inkling_units.cpp)
 si_add_test(test_cpu_gemv_units tests/backend/cpu/kernels/test_cpu_gemv_units.cpp)
 si_add_test(test_cpu_moe_qsa_units tests/backend/cpu/kernels/test_cpu_moe_qsa_units.cpp)
 si_add_test(test_cpu_q4_units tests/backend/cpu/kernels/test_cpu_q4_units.cpp)
@@ -840,6 +854,11 @@ si_add_host_test(test_gguf_split
     tests/model/test_gguf_split.cpp)
 
 si_add_test(test_ds41_ops    tests/backend/gpu/kernels/test_ds41_ops.cpp)
+si_add_test(test_inkling_ops tests/backend/gpu/kernels/test_inkling_ops.cpp)
+si_add_test(test_inkling2_units tests/backend/gpu/kernels/test_inkling2_units.cpp)
+si_add_test(test_inkling2_xmx_units tests/backend/gpu/kernels/test_inkling2_xmx_units.cpp)
+si_add_test(test_inkling2_moe_units tests/backend/gpu/kernels/test_inkling2_moe_units.cpp)
+si_add_test(test_inkling_tower tests/backend/gpu/kernels/test_inkling_tower.cpp)
 si_add_test(test_kernel_units tests/backend/gpu/kernels/test_kernel_units.cpp)
 si_add_test(test_kernel_units_native tests/backend/gpu/kernels/test_kernel_units_native.cpp)
 si_add_test(test_kernel_units_moe_qsa tests/backend/gpu/kernels/test_kernel_units_moe_qsa.cpp)
@@ -868,7 +887,7 @@ si_add_router_test(test_router_control   tests/router/test_router_control.cpp)
 
 if(BUILD_TESTING)
     if(NOT SI_ROUTER_ONLY)
-        foreach(name IN ITEMS test_response_parser test_request_parse test_response_json test_sampler test_guided test_pc_disk test_pc_ram test_cpu_gdn test_cpu_elementwise_units test_cpu_attn_units test_cpu_gemv_units test_cpu_moe_qsa_units test_cpu_q4_units test_sse_cancel test_control test_hparams test_model_profile test_f16conv test_yarn test_kv_type test_chat_builtin test_chat_deepseek test_quant_synth test_q20_bf16_pack test_w8_layout test_dev_profile test_mm_step test_vision_batch test_pipeline_registry test_pipeline_route test_mineru_layout test_ds41_pc test_gguf_split test_arch_ops test_embed_tokenizer)
+        foreach(name IN ITEMS test_response_parser test_request_parse test_response_json test_sampler test_guided test_pc_disk test_pc_ram test_cpu_gdn test_cpu_elementwise_units test_cpu_attn_units test_cpu_gemv_units test_cpu_moe_qsa_units test_cpu_q4_units test_sse_cancel test_control test_hparams test_model_profile test_f16conv test_yarn test_kv_type test_chat_builtin test_chat_deepseek test_quant_synth test_q20_bf16_pack test_w8_layout test_dev_profile test_mm_step test_vision_batch test_pipeline_registry test_pipeline_route test_mineru_layout test_ds41_pc test_gguf_split test_arch_ops test_embed_tokenizer test_inkling_vision test_cpu_inkling_units)
             add_test(NAME ${name} COMMAND ${name})
             set_tests_properties(${name} PROPERTIES LABELS "hermetic;cpu")
         endforeach()
@@ -951,7 +970,7 @@ if(BUILD_TESTING)
         # These kernel tests need the GPU but no model; they were built and
         # never registered, so a regression could only be found by running the
         # binary by hand.
-        foreach(name IN ITEMS test_kernel_units test_kernel_units_native test_kernel_units_moe_qsa test_kernel_units_moe2 test_kernel_units_attn2 test_vit_m_bucket test_moe_kernels test_moe_tiled test_enc_own test_dflash_kernels)
+        foreach(name IN ITEMS test_kernel_units test_kernel_units_native test_kernel_units_moe_qsa test_kernel_units_moe2 test_kernel_units_attn2 test_vit_m_bucket test_moe_kernels test_moe_tiled test_enc_own test_dflash_kernels test_inkling_ops test_inkling_tower test_inkling2_units test_inkling2_moe_units)
             add_test(NAME ${name} COMMAND ${name})
             # GPU-only (no model), and test_moe_tiled is >15 min under JIT:
             # keep them out of -L hermetic so that label stays CPU-only and fast.

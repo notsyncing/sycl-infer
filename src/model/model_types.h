@@ -19,7 +19,7 @@ struct model_profile; // model_profile.h
 // generic weight-enumeration loops call `visit_weights`, so they never name an
 // architecture's tensors.
 struct arch_layer {
-    enum class kind { none, qwen4exp, deepseek41 };
+    enum class kind { none, qwen4exp, deepseek41, inkling2 };
     kind k = kind::none;
     virtual ~arch_layer() = default;
     // Enumerate this layer's extra device weights (the generic upload/keep
@@ -38,7 +38,7 @@ struct arch_layer {
 // but keeps the 26.8 GiB PLE table host-resident, and deepseek41 uploads none
 // of these because its forward gathers the Engram table on the host.
 struct arch_model_extras {
-    enum class kind { none, qwen4exp, deepseek41 };
+    enum class kind { none, qwen4exp, deepseek41, inkling2 };
     kind k = kind::none;
     virtual ~arch_model_extras() = default;
     virtual void visit_device_weights(const std::function<void(const void *)> &cb) const {
@@ -61,7 +61,7 @@ struct arch_model_extras {
 // tag the accessors assert, so a wrong-kind cast fails loudly instead of
 // silently reading another architecture's layout.
 struct arch_hparams {
-    enum class kind { none, qwen4exp, deepseek41 };
+    enum class kind { none, qwen4exp, deepseek41, inkling2 };
     kind k = kind::none;
     virtual ~arch_hparams() = default;
     // A wide (>256) head has its own attention kernels (ds41's 512-wide MLA).
@@ -106,6 +106,11 @@ struct moe_wt {
     int32_t N = 0;
     int32_t E = 0;
     size_t plane_bytes = 0;
+    // Optional per-expert (scale_count == E) or per-tensor (1) F32 factor.  The
+    // NVFP4 block carries only its E4M3 sub-block scales; the file stores the
+    // third (per-tensor) level beside the tensor as `<name>.scale`.
+    const float * scale = nullptr;
+    int32_t scale_count = 0;
 
     bool ok() const {
         return data != nullptr && E > 0;

@@ -19,6 +19,9 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GPU_HDR = os.path.join(ROOT, "src/backend/gpu/kernels/kernels.h")
+# Model-owned kernel headers that declare launchers outside kernels.h.  The map
+# and this gate must know them too, or a new subsystem's kernels are invisible.
+GPU_EXTRA_HDRS = [os.path.join(ROOT, "src/backend/gpu/kernels/inkling2_moe.h")]
 CPU_HDR = os.path.join(ROOT, "src/backend/cpu/cpu_types.h")
 MAP = os.path.join(ROOT, "ci/kernel_test_map.txt")
 CMAKE = os.path.join(ROOT, "CMakeLists.txt")
@@ -34,6 +37,9 @@ EXTRA_CPU = {"cpu_pc_guard"}
 
 def declared_kernels():
     gpu_src = open(GPU_HDR, encoding="utf-8").read()
+    for extra in GPU_EXTRA_HDRS:
+        if os.path.exists(extra):
+            gpu_src += "\n" + open(extra, encoding="utf-8").read()
     gpu = set(re.findall(r"^\s*(?:void|bool|sycl::event|float|int|int64_t\s*\*)\s+(\w+)\s*\(", gpu_src, re.M))
     gpu = {n for n in gpu if n.endswith("_launch")} | EXTRA_GPU
     cpu_src = open(CPU_HDR, encoding="utf-8").read()

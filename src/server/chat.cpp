@@ -24,11 +24,86 @@ std::string render_chat(const std::string & tmpl, const std::vector<chat_msg> & 
     if (deepseek) {
         return render_chat_deepseek(msgs, add_generation_prompt, enable_thinking.value_or(false));
     }
+    if (tmpl.find("<|message_user|>") != std::string::npos) {
+        return render_chat_inkling(msgs, add_generation_prompt);
+    }
     std::string out;
     if (render_chat_template(tmpl, msgs, add_generation_prompt, enable_thinking, out, tools_json)) {
         return out;
     }
     return render_chat_builtin(msgs, add_generation_prompt, enable_thinking.value_or(false), tools_json);
+}
+
+
+// Inkling-2-Mini's structural renderer.  It mirrors the embedded template:
+// a default "Thinking effort level: 0.9" system turn before the first
+// non-system message, `<|content_...|>` blocks, and the image pair
+// `<|content_image|><|unused_200054|>` whose second token is the mm pad row.
+std::string render_chat_inkling(const std::vector<chat_msg> & msgs, bool add_generation_prompt) {
+    (void)add_generation_prompt; // the template has no generation-prompt branch
+    std::string out;
+    bool effort = false;
+    auto emit_effort = [&] {
+        out += "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>";
+        effort = true;
+    };
+    auto role_tok = [](const std::string & r) -> std::string {
+        if (r == "user") return "<|message_user|>";
+        if (r == "assistant") return "<|message_model|>";
+        if (r == "system") return "<|message_system|>";
+        if (r == "tool") return "<|message_tool|>";
+        return "<|message_user|>";
+    };
+    for (const chat_msg & m : msgs) {
+        if (!effort && m.role != "system") {
+            emit_effort();
+        }
+        std::string rtok = role_tok(m.role);
+        if ((m.role == "assistant" || m.role == "tool") && !m.name.empty()) {
+            rtok += m.name;
+        }
+        if (m.role == "assistant" && !m.reasoning_content.empty()) {
+            out += rtok + "<|content_thinking|>" + m.reasoning_content + "<|end_message|>";
+        }
+        const bool has_struct = m.role == "assistant" && (!m.tool_calls.empty() || !m.reasoning_content.empty());
+        if (!m.parts.empty()) {
+            for (const chat_part & p : m.parts) {
+                if (p.kind == chat_part_kind::IMAGE) {
+                    out += rtok + "<|content_image|><|unused_200054|><|end_message|>";
+                } else if (p.kind == chat_part_kind::TEXT || p.kind == chat_part_kind::AUDIO) {
+                    out += rtok + "<|content_text|>" + p.text + "<|end_message|>";
+                }
+            }
+        } else if (!m.content.empty() || !has_struct) {
+            out += rtok + "<|content_text|>" + m.content + "<|end_message|>";
+        }
+        for (const chat_tool_call & tc : m.tool_calls) {
+            std::string args = "{}";
+            try {
+                nlohmann::ordered_json a = nlohmann::ordered_json::parse(tc.arguments);
+                if (!a.is_object()) {
+                    a = nlohmann::ordered_json::object();
+                }
+                nlohmann::ordered_json sorted = nlohmann::ordered_json::object();
+                for (auto it = a.begin(); it != a.end(); ++it) {
+                    sorted[it.key()] = it.value();
+                }
+                nlohmann::ordered_json spec;
+                spec["name"] = tc.name;
+                spec["args"] = sorted;
+                args = spec.dump();
+            } catch (...) {
+            }
+            out += "<|message_model|>" + tc.name + "<|content_invoke_tool_json|>" + args + "<|end_message|>";
+        }
+        if (m.role == "assistant") {
+            out += "<|content_model_end_sampling|>";
+        }
+    }
+    if (!effort) {
+        emit_effort();
+    }
+    return out;
 }
 
 bool prompt_opens_thinking(const std::string & prompt) {

@@ -4244,6 +4244,15 @@ void engine::reset_state() {
     if (aops_ && aops_->reset_extra) {
         aops_->reset_extra(*this);
     }
+    // A model-owned forward keeps per-slot KV/conv state outside the engine's
+    // recurrent buffers; a full reset must zero every slot or a re-primed
+    // sequence reads the previous run's history (a rerun then diverges from the
+    // first run at the same positions - a determinism bug, not numerics).
+    if (aops_ && aops_->slot_zero) {
+        for (int sl = 0; sl < state_slots_; sl++) {
+            aops_->slot_zero(*this, sl);
+        }
+    }
     // the QSA host mirror/pool is per slot too: a full engine reset clears all
     // of it (no-op when QSA is off)
     qsa_reset_slot(-1);

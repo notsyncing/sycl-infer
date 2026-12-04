@@ -68,6 +68,13 @@ inline void gelu_tanh(float * x, int n) {
         x[i] = 0.5f * v * (1.0f + std::tanh(c * (v + 0.044715f * v * v * v)));
     }
 }
+// Exact (erf) GELU, as torch's F.gelu default: 0.5 x (1 + erf(x / sqrt(2))).
+inline void gelu_erf(float * x, int n) {
+    for (int i = 0; i < n; i++) {
+        const float v = x[i];
+        x[i] = 0.5f * v * (1.0f + std::erf(v * 0.7071067811865476f));
+    }
+}
 inline void dequant_row(const vt & t, int row, float * dst) {
     const size_t off = (size_t)row * t.K;
     switch (t.type) {

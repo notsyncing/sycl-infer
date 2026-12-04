@@ -81,6 +81,7 @@ INTERNAL_INCLUDE_ALLOWED = {
     "src/engine/arch/registry.cpp",
     "src/engine/arch/qwen4exp/runtime.cpp",
     "src/engine/arch/deepseek41/runtime.cpp",
+    "src/engine/arch/inkling2/runtime.cpp",
 }
 
 # model.h must not hold architecture-specific fields either.

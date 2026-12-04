@@ -35,6 +35,14 @@ struct arch_ops_registry {
     static void ds41_destroy(engine &);
     static std::vector<int> ds41_generate(engine &, const std::vector<int> &, const mm_prompt *, const gen_params &,
                                           const std::function<bool(int)> &, std::vector<float> *, size_t *);
+    static void inkling2_setup(engine &);
+    static void inkling2_destroy(engine &);
+    static std::vector<int> inkling2_generate(engine &, const std::vector<int> &, const mm_prompt *,
+                                              const gen_params &, const std::function<bool(int)> &,
+                                              std::vector<float> *, size_t *);
+    static void inkling2_prefill_text(engine &, const std::vector<int> &, int slot, int, int start);
+    static void inkling2_decode_batch(engine &, const int32_t *, const int32_t *, const int32_t *, int);
+    static void inkling2_slot_zero(engine &, int slot);
 };
 
 } // namespace si

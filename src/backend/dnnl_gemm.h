@@ -342,6 +342,10 @@ struct dnnl_gemm {
     // the shape is unsupported (the caller falls back to the classic kernel).
     bool attn_qk(int M, int blk, const int8_t * q_kmajor, const int8_t * k_keymajor, int32_t * dst);
     bool attn_pv(int M, int blk, const uint8_t * p_major, const int8_t * v_keymajor, int32_t * dst);
+    // Dimension-parameterized forms (Inkling head_dim = 128).  The default
+    // wrappers above are the 27B/35B K=N=256 shapes.
+    bool attn_qk_dim(int M, int K, int blk, const int8_t * q_kmajor, const int8_t * k_keymajor, int32_t * dst);
+    bool attn_pv_dim(int M, int blk, int N, const uint8_t * p_major, const int8_t * v_keymajor, int32_t * dst);
 
 private:
     struct impl;

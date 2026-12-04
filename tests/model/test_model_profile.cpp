@@ -17,6 +17,7 @@
 
 #include "model.h"
 #include "arch/deepseek41/load.h"
+#include "arch/inkling2/load.h"
 #include "arch/qwen2vl/load.h"
 #include "arch/qwen35/load.h"
 #include "arch/qwen35moe/load.h"
@@ -273,6 +274,21 @@ int main() {
         model m;
         CHECK(m.prof == nullptr, "a default-constructed model has no profile");
     }
+
+    printf("inkling2 profile values\n");
+    const model_profile & ink = arch::inkling2_profile();
+    CHECK(ink.fwd == model_profile::fwd_kind::inkling2, "forward kind is inkling2");
+    CHECK(ink.vision == model_profile::vision_kind::inkling2v, "vision tower is inkling2v");
+    CHECK(ink.policy.max_decode_rows == 4, "max_decode_rows is 4 (scheduler-driven batched decode; visit KV scales with --max-slots)");
+    CHECK(ink.policy.prefix_cache, "arch-owned prefix cache is on");
+    CHECK(ink.policy.prefill == model_profile::prefill_kind::whole_prompt, "prefill is whole_prompt");
+    CHECK(ink.policy.auto_layer_map, "auto layer map is on (two physical-layer halves)");
+    CHECK(ink.policy.md_splits, "md_splits is on");
+    CHECK(!ink.rep.sin_w8 && !ink.rep.dnnl_int8 && ink.rep.raw_gemv_decode,
+          "raw GGUF weights: NVFP4 experts have no SIn/oneDNN store");
+    CHECK(ink.spec.multimodal && ink.spec.mm_owned_prefill, "multimodal is owned by the forward");
+    CHECK(!ink.spec.mtp && !ink.spec.dflash, "MTP and DSpark are off (no trunk NextN, drafter not wired)");
+    CHECK(ink.spec.why != nullptr && *ink.spec.why != '\0', "capability reason is present");
 
     if (g_fail) {
         fprintf(stderr, "test_model_profile: %d check(s) failed\n", g_fail);

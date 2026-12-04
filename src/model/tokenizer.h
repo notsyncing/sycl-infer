@@ -25,6 +25,10 @@ struct tokenizer {
     // `joyai-llm` vs Qwen's default), so this is an architecture/file fact, not
     // a constant.
     std::string pre;
+    // GPT-4o style vocabularies are used with `ignore_merges`: a pre-token that
+    // is already a complete token is emitted directly.  Inkling-2-Mini sets
+    // tokenizer.ggml.pre = "inkling2" (llama.cpp's GPT4O family).
+    bool ignore_merges = false;
     int n_vocab = 0;
     int eos_id = -1; // <|im_end|>
     int eot_id = -1; // <|endoftext|>

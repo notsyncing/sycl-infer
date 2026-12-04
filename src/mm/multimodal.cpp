@@ -21,6 +21,12 @@ const char * kPadName[3] = {"<|image_pad|>", "<|video_pad|>", "<|audio_pad|>"};
 int pad_tok_of(const tokenizer & tk, int kind) {
     auto it = tk.token_to_id.find(kPadName[kind]);
     if (it == tk.token_to_id.end() && kind == MM_KIND_IMAGE) {
+        // Inkling-2's chat template emits `<|content_image|><|unused_200054|>`:
+        // the first is the marker token, the second is the row that expands to
+        // the n_tokens projector embeddings, i.e. its image pad.
+        it = tk.token_to_id.find("<|unused_200054|>");
+    }
+    if (it == tk.token_to_id.end() && kind == MM_KIND_IMAGE) {
         // DeepSeek-V4.1's image marker is a single special token rather than a
         // vision_start/image_pad pair; the chat renderer emits this one.
         it = tk.token_to_id.find("<｜deepseek_image｜>");

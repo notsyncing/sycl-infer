@@ -540,6 +540,19 @@ void vit_attn_launch(sycl::queue & q, const float * qkv, int qkv_stride, float *
 // copy rows of `cols` elements: out[row][i] = x[row][i]
 void vit_copy_launch(sycl::queue & q, const float * x, int x_stride, float * out, int out_stride, int rows, int cols);
 
+// inkling2v axial 2D vision RoPE on the Q and K halves of the fused qkv buffer
+// ([n_tok][3*n_embd], q|k|v).  Token 0 is the CLS (position 0); token t >= 1 is
+// a patch in the tower's merged order (m = (t-1)/merge^2, sub = (t-1)%merge^2,
+// py = (m/out_w)*merge + sub/merge, px = (m%out_w)*merge + sub%merge).  The
+// first head_dim/2 dims rotate by pos_w = px+1 and the second half by
+// pos_h = py+1, each with n_dims = head_dim/2 and GPT-NeoX pair layout.
+void inkling2v_rope_launch(sycl::queue & q, float * qkv, int qkv_stride, int n_tok, int n_head, int head_dim,
+                           int out_w, int merge, float rope_base);
+
+// x[row][i] += scale[i] * y[row][i] (inkling2v LayerScale + residual)
+void inkling2v_scale_add_launch(sycl::queue & q, float * x, int x_stride, const float * y, int y_stride,
+                                const float * scale, int rows, int cols);
+
 // ---------------------------------------------------------------------------
 // Audio encoder kernels (src/kernels/at.cpp).
 // ---------------------------------------------------------------------------
@@ -713,7 +726,7 @@ bool moe_row_gemv_down_launch(sycl::queue & q, const void * dbank, const int32_t
 bool moe_grp_u4_launch(sycl::queue & q, const uint8_t * bank, size_t plane_bytes, const int32_t * off,
                        const int32_t * pair, const int32_t * active, const int32_t * n_active, int n_act_max,
                        const int8_t * xq, const uint16_t * asa, const float * xs, float * out, int out_stride, int K,
-                        int N, int top_k, const float * gate, int proj = 0);
+                        int N, int top_k, const float * gate, int proj = 0, bool single = false);
 // Routed-expert u4 bank (PF_MOE_U4BANK): the prefill's per-expert oneDNN u4
 // gate/up GEMM reads a contiguous [tile_m][K] f32 activation tile gathered from
 // the token rows its pairs point at, and writes the fused silu(gate)*up back to
@@ -830,4 +843,91 @@ void moe_csr_corr_launch(sycl::queue & q, const uint16_t * asa, const float * xs
 void moe_down_corr_add_launch(sycl::queue & q, const uint8_t * bank, size_t plane_bytes, int K, int N,
                               const int32_t * off, const int32_t * active, const int32_t * n_active, int n_act_max,
                               const uint16_t * asa, const float * xs, float * acc, int acc_stride);
+
+// ---------------------------------------------------------------------------
+// Inkling-2-Mini model-owned forward (arch/inkling2/forward_gpu.cpp).
+struct ink_nvfp4_seg {
+    const void * w;   // [N][K] NVFP4 or Q8_0 planes (one expert)
+    const float * x;  // [n_tok][x_stride]
+    float * out;      // [n_tok][out_stride]
+    float alpha;      // per-expert F32 level (and the routing weight for down)
+};
+
+void ink_q8_0_gemv_launch(sycl::queue & q, const ink_nvfp4_seg * segs, int n_segs, int K, int N, int n_tok,
+                          int x_stride, int out_stride);
+void ink_f32_gemv_launch(sycl::queue & q, const float * w, const float * x, float * out, int K, int N, int n_tok,
+                         int x_stride, int out_stride);
+void ink_nvfp4_moe_launch(sycl::queue & q, const void * base, size_t plane_bytes, const int32_t * ids,
+                          const float * scales, const float * wmul, const float * x, float * out, int K, int N,
+                          int topk, int x_stride, int out_stride);
+void ink_situ_batch_launch(sycl::queue & q, const float * gu, float * h, int n, int ff, float beta, float lb,
+                           const float * slot_scale = nullptr);
+
+
+void ink_reduce_topk_launch(sycl::queue & q, const float * down, float * acc, int topk, int n);
+void ink_ctrl_fused_launch(sycl::queue & q, const float * cur0, const float * cur1, const float * cur2,
+                           const float * cur3, const float * msg, const float * d0, const float * d1,
+                           const float * d2, const float * d3, const float * gn0, const float * gn1,
+                           const float * gn2, const float * gn3, const float * fg0, const float * fg1,
+                           const float * fg2, const float * fg3, float * out, int T, int E, int R, int c0, int nc);
+void ink_ctrl_batch_gate_launch(sycl::queue & q, const float * cur0, const float * cur1, const float * cur2,
+                                const float * cur3, const float * msg, float * gate, int T, int E, int c0, int nc);
+void ink_ctrl_batch_down_launch(sycl::queue & q, const float * gate, const float * d0, const float * d1,
+                                const float * d2, const float * d3, float * g4, int T, int E, int R, int c0, int nc);
+void ink_ctrl_batch_apply_launch(sycl::queue & q, const float * cur0, const float * cur1, const float * cur2,
+                                 const float * cur3, const float * msg, const float * g4,
+                                 const float * gn0, const float * gn1, const float * gn2, const float * gn3,
+                                 const float * fg0, const float * fg1, const float * fg2, const float * fg3,
+                                 float * out, int T, int E, int R, int c0, int nc);
+void ink_pair_scales_launch(sycl::queue & q, const int32_t * ids, const float * gscales, const float * dscales,
+                            const float * wts, float * gpair, float * dpair, int n_pairs);
+void ink_csr_pair_scales_launch(sycl::queue & q, const int32_t * off, const int32_t * pair, const float * gscales,
+                                const float * dscales, const float * wts, float * gpair, float * dpair, int n_expert,
+                                int n_pairs);
+void ink_reduce_pair_launch(sycl::queue & q, const float * down, const float * dpair, int topk, int n_tok, int n_embd,
+                            float * acc);
+void ink_csr_prep_launch(sycl::queue & q, const int32_t * pair, const float * wts, int32_t * tok, float * w,
+                         int32_t * id, int topk, int n);
+void ink_router_launch(sycl::queue & q, const float * logits, const float * bias, int32_t * ids, float * wts,
+                       int n_tok, int n_exp, int topk, float scale, float eps);
+
+void ink_clip_launch(sycl::queue & q, float * qbuf, float * kbuf, float * rbuf, float * vbuf, const float * qclip,
+                     const float * relclip, const float * tau, int n_tok, int n_head, int n_kv, int hd, int n_rel,
+                     float qk_clip, float rel_clip, float veps);
+void ink_conv_launch(sycl::queue & q, const float * x, const float * w, const float * dynamic, float * state,
+                     float * out, int n_tok, int C, int conv_ch, int k, int n_valid = 1 << 30);
+void ink_kv_store_launch(sycl::queue & q, const float * k, const float * v, sycl::half * ks, sycl::half * vs, int cap,
+                         int pos0, int n_tok, int kv_dim, int n_valid = 1 << 30);
+void ink_img_scatter_launch(sycl::queue & q, float * x, const float * img, const int32_t * img_row, int n_tok,
+                            int embd);
+bool ink_attn_xmx_launch(sycl::queue & q, const float * qbuf, const sycl::half * kring, const sycl::half * vring,
+                         const float * rel, const float * rel_bias, const float * sinks, float * out, int T,
+                         int n_head, int n_kv, int hd, int n_rel, int extent, int window, int full, int cap,
+                         int pos0, int n_valid, int max_keys, int8_t * q8, float * qs, int8_t * k8, int8_t * v8,
+                         float * ks, float * vs, int32_t * qk, uint8_t * p8, float * ps, float * sc, int32_t * pv);
+void ink_attn_launch(sycl::queue & q, const float * qbuf, const sycl::half * ks, const sycl::half * vs, const float * rbuf,
+                     const float * rel_bias, const float * sinks, float * out, int n_tok, int n_head, int n_kv,
+                     int hd, int n_rel, int extent, int window, int full, int cap, int pos0);
+// Batched decode: n_rows independent sequences, one token each, each with its
+// own absolute position and its own KV-ring slot.  `ks`/`vs` are the whole
+// multi-slot ring ([slot][cap][kv_dim]) and row r's slice starts at
+// row_slot[r]*kv_stride (== cap*kv_dim) elements.  Same math as ink_attn_launch
+// per row; the row loop is device-side so one launch covers the batch.
+void ink_attn_batch_launch(sycl::queue & q, const float * qbuf, const sycl::half * ks, const sycl::half * vs,
+                           const float * rbuf, const float * rel_bias, const float * sinks, float * out, int n_rows,
+                           const int32_t * row_pos, const int32_t * row_slot, int64_t kv_stride, int n_head,
+                           int n_kv, int hd, int n_rel, int extent, int window, int full, int cap);
+// Batched KV store: row r writes its single token at cell row_pos[r]%cap of its
+// own slot slice.  k/v are [n_rows][kv_dim].
+void ink_kv_store_batch_launch(sycl::queue & q, const float * k, const float * v, sycl::half * ks, sycl::half * vs,
+                               int cap, const int32_t * row_pos, const int32_t * row_slot, int64_t kv_stride,
+                               int n_rows, int kv_dim);
+void ink_mix_row_launch(sycl::queue & q, const float * blocks, int n_blocks, const float * cur, const float * query,
+                        float * out, int t, int embd, int n_tok);
+void ink_mix_launch(sycl::queue & q, const float * blocks, int n_blocks, const float * cur, const float * query,
+                    float * out, int n_tok, int embd, int nq);
+void ink_concat_norm_launch(sycl::queue & q, const float * cur, const float * msg, float * gate, int n_tok, int embd);
+void ink_control_apply_launch(sycl::queue & q, const float * cur, const float * msg, const float * gain,
+                              const float * forget, float * out, int n_tok, int embd);
+void ink_ew_launch(sycl::queue & q, int op, const float * a, const float * b, float * out, int n, float alpha);
 } // namespace si

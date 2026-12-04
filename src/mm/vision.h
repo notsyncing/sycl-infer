@@ -86,6 +86,13 @@ struct vision_layer {
     vt qkv, out;
     const float * qkv_b = nullptr;
     const float * out_b = nullptr;
+    // inkling2v has separate q/k/v projections (with biases) instead of one
+    // fused qkv.  They are written into the shared [3*n_embd] qkv row with
+    // three strided GEMMs; the other towers leave these empty.
+    vt q, k, v;
+    const float * q_b = nullptr;
+    const float * k_b = nullptr;
+    const float * v_b = nullptr;
     vt up, down;
     const float * up_b = nullptr;
     const float * down_b = nullptr;
@@ -97,6 +104,10 @@ struct vision_layer {
     const float * ln1_b = nullptr;
     const float * ln2 = nullptr;
     const float * ln2_b = nullptr;
+    // inkling2v's LayerScale vectors (`ls1.weight` / `ls2.weight`), applied to
+    // the attention / FFN outputs before the residual add.  Null otherwise.
+    const float * ls1 = nullptr;
+    const float * ls2 = nullptr;
 };
 
 // A preprocessed image plus the geometry the vision encoder needs.
@@ -137,10 +148,20 @@ struct vision_model {
     std::vector<float> pos_embd_host;
     const float * post_ln = nullptr;
     const float * post_ln_b = nullptr;
+    // inkling2v's pre-LayerNorm (qwen/deepseek41v apply theirs through the block
+    // loop only, so this is null for them).
+    const float * pre_ln = nullptr;
+    const float * pre_ln_b = nullptr;
     std::vector<vision_layer> layers;
     vt mm0, mm2;
     const float * mm0_b = nullptr;
     const float * mm2_b = nullptr;
+    // inkling2v: the CLS token is `class_embd + class_position_embd` and is
+    // prepended to the patch tokens before pre_ln, then dropped after the
+    // blocks.  `cls_host` is that sum (n_embd floats), uploaded per encode.
+    const float * class_embd = nullptr;
+    const float * class_pos_embd = nullptr;
+    std::vector<float> cls_host;
     // deepseek41v's learned sentinel embeddings (5120-wide f32 rows):
     // appended after the projector grid in the order img_start, img_end,
     // image_newline and then gathered by the reading-order layout.
@@ -276,6 +297,8 @@ struct vision_model {
     float *d_merged = nullptr;
     // deepseek41v only: SwiGLU gate, and the projector's intermediate grid
     float *d_gate = nullptr, *d_grid = nullptr;
+    // inkling2v only: the n_embd CLS row upload
+    float *d_cls = nullptr;
     int scratch_patches = 0;
     int scratch_out = 0;
     // PF_VIT_M_BUCKET: padding scratch for the oneDNN int8 linears.  Every x /
@@ -297,6 +320,12 @@ float vt_get(const vt & t, int row, int k);
 // buffer and passes `vm.hp`; the result is planar RGB f32 in [0,1]-normalized
 // form, already bf16-rounded.
 mm_image mm_image_preprocess_deepseek41v(const uint8_t * rgb, int w, int h, const vision_hparams & hp);
+// Inkling-2-Vision ("inkling2v") preprocessing: no aspect resize, align both
+// sides UP to patch_size*merge by right/bottom padding.  The pixel buffer is
+// initialized to -1.0f (the reference's negative pad), the original u8 pixels
+// (0..255) are copied into the top-left, then the whole buffer is normalized
+// with mean*255 / std*255 (so the padding lands at about -1.0078).
+mm_image mm_image_preprocess_inkling2v(const uint8_t * rgb, int w, int h, const vision_hparams & hp);
 // Dispatch the architecture's preprocessing: deepseek41v has its own plan
 // (min-pixel upscale, pad-to-42, bf16 rounding); the qwen towers use the shared
 // smart-resize.  Callers that already have the loaded vision_model use this.

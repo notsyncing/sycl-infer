@@ -295,6 +295,17 @@ void engine::kv_setup(int n_attn, int initial_blocks) {
         // at ctx 128k, which is what made the split bank miss at depth.
         initial_blocks = 1;
         pool_cap = 1;
+        if (aops_ && aops_->decode_batch) {
+            // This model owns its KV (per-visit rings) but is driven by the
+            // scheduler's batched decode: the scheduler still hands out block
+            // ids for its own bookkeeping (one per sequence per block), so the
+            // id space must span the concurrent slots, even though the model
+            // never reads the paged pool.  Commit ids only; the multi-device
+            // branch below skips the real allocation.
+            const int bps = (std::max(1, max_seq) + kBlockSize - 1) / kBlockSize;
+            pool_cap = std::max(1, std::min((int)kMaxB, max_slots) * bps);
+            kv_bookkeeping_only = true;
+        }
     }
     const size_t block_bytes = kv_block_bytes();
     const size_t v_block_bytes = kv_v_block_bytes();
@@ -326,6 +337,28 @@ void engine::kv_setup(int n_attn, int initial_blocks) {
         dev_vpool_.assign((size_t)ndev, nullptr);
         dev_kscales_.assign((size_t)ndev, nullptr);
         dev_vscales_.assign((size_t)ndev, nullptr);
+        if (kv_bookkeeping_only) {
+            // Pointers stay valid (one block) so nothing dereferences null, but
+            // the model never reads them; the block ids below are pure
+            // bookkeeping for the scheduler.
+            for (int d = 0; d < ndev; d++) {
+                const int na = local_attn[(size_t)d];
+                if (na <= 0) {
+                    continue;
+                }
+                dev_kpool_[(size_t)d] = dev_alloc_on(d, block_bytes * (size_t)na);
+                dev_vpool_[(size_t)d] = dev_alloc_on(d, v_block_bytes * (size_t)na);
+            }
+            block_used_.assign((size_t)pool_cap, 0);
+            block_extent_.assign((size_t)pool_cap, -1);
+            pc_block_node_.assign((size_t)pool_cap, -1);
+            pool_initial = pool_cap;
+            pool_blocks = pool_cap;
+            for (int b = 0; b < pool_cap; b++) {
+                free_blocks_.push(b);
+            }
+            return;
+        }
         if (has_scales) {
             kv_scale_stride =
                 (size_t)n_blocks * m.hp.n_head_kv * kBlockSize * (m.hp.head_dim / kI8Q) * sizeof(sycl::half);

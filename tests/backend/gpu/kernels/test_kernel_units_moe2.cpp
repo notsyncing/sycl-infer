@@ -181,7 +181,7 @@ static void test_u4_gemv_and_grouped(queue & q) {
     up(q, d_off, std::vector<int32_t>{0, 1}); up(q, d_pair, std::vector<int32_t>{0});
     up(q, d_active, std::vector<int32_t>{0}); up(q, d_nact, std::vector<int32_t>{1});
     const bool ok = moe_grp_u4_launch(q, d_bank, plane, d_off, d_pair, d_active, d_nact, 1, d_xq, d_asa, d_xs, d_outg,
-                                      N, K, N, 1, nullptr);
+                                      N, K, N, 1, nullptr, 0, /*single=*/true);
     if (!ok) {
         fail("moe_grp_u4_launch", "declined");
     } else {

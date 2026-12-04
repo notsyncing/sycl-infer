@@ -43,6 +43,29 @@ inline moe_wt bind_moe(const gguf_file & f, const std::string & name) {
     // row_size(ne[0]), nb[2] = row_size(ne[0])*ne[1]), so the plane stride is
     // the size of one [K][N] plane.
     t.plane_bytes = ggml_row_bytes(ti->type, ti->dims[0] * ti->dims[1]);
+    // NVFP4 stores the per-tensor F32 level in a companion `<name>.scale`
+    // tensor ([E] or [1]).  Absent means 1.0 for every other weight type.
+    std::string scale_name = name;
+    const std::string suffix = ".weight";
+    if (scale_name.size() >= suffix.size() &&
+        scale_name.compare(scale_name.size() - suffix.size(), suffix.size(), suffix) == 0) {
+        scale_name.resize(scale_name.size() - suffix.size());
+    }
+    scale_name += ".scale";
+    if (const gguf_tensor_info * st = f.find(scale_name)) {
+        if (st->type != GGML_TYPE_F32) {
+            throw std::runtime_error("expert scale tensor must be F32: " + scale_name);
+        }
+        size_t elems = 1;
+        for (uint64_t d : st->dims) {
+            elems *= (size_t)d;
+        }
+        if (elems != (size_t)t.E && elems != 1) {
+            throw std::runtime_error("expert scale tensor length does not match the expert count: " + scale_name);
+        }
+        t.scale = (const float *)st->data;
+        t.scale_count = (int32_t)elems;
+    }
     return t;
 }
 

@@ -14,6 +14,7 @@
 #include "quant.h"
 #include "enc_common.h"
 #include "dnnl_gemm.h"
+#include "cpu_types.h" // cpu_inkling2v_rope / cpu_inkling2v_scale_add (host reference)
 
 #include <chrono>
 
@@ -361,6 +362,22 @@ void ds41_matmul_all(const vt & w, const float * bias, const float * x, float * 
     });
 }
 
+// Same, but with a destination row stride.  inkling2v projects q, k and v with
+// three [E][E] matrices into one [3E] row, so the three calls share a stride.
+void inkling_matmul(const vt & w, const float * bias, const float * x, float * out, int out_stride, int ntok) {
+    const int N = w.N, K = w.K;
+    par(N, [&](int o) {
+        std::vector<float> row((size_t)K);
+        dequant_row(w, o, row.data());
+        const float b = bias ? bias[o] : 0.f;
+        const float * wr = row.data();
+        for (int t = 0; t < ntok; t++) {
+            const float * xt = x + (size_t)t * K;
+            out[(size_t)t * out_stride + o] = b + isa().dot_f32(wr, xt, K);
+        }
+    });
+}
+
 } // namespace
 
 float vt_get(const vt & t, int row, int k) {
@@ -427,10 +444,49 @@ mm_image mm_image_preprocess_deepseek41v(const uint8_t * rgb, int w, int h, cons
     return out;
 }
 
+// Inkling-2-Vision preprocessing: the reference does not resize the image.  It
+// rounds both sides UP to patch_size*spatial_merge (40), fills the extra
+// right/bottom columns with the raw sentinel -1.0f, copies the u8 source
+// (0..255) into the top-left, then normalizes with mean*255 / std*255.  The
+// padding is therefore about -1.0078, not the -1.0 a plain [-1,1] normalizer
+// would give, and the u8 values are not divided by 255 before the subtract.
+mm_image mm_image_preprocess_inkling2v(const uint8_t * rgb, int w, int h, const vision_hparams & hp) {
+    mm_image out;
+    if (!rgb || w <= 0 || h <= 0) {
+        return out;
+    }
+    const int p = hp.patch_size > 0 ? hp.patch_size : 20;
+    const int m = hp.merge > 0 ? hp.merge : 2;
+    const int align = p * m;
+    const int W = ((w + align - 1) / align) * align;
+    const int H = ((h + align - 1) / align) * align;
+    out.width = W;
+    out.height = H;
+    const size_t npix = (size_t)W * H;
+    out.chw.resize(npix * 3);
+    for (int c = 0; c < 3; c++) {
+        const float scale = 1.0f / (hp.std[c] * 255.0f);
+        const float pad = ((-1.0f) - hp.mean[c] * 255.0f) * scale;
+        float * plane = out.chw.data() + (size_t)c * npix;
+        std::fill(plane, plane + npix, pad);
+        for (int y = 0; y < h; y++) {
+            const uint8_t * srow = rgb + (size_t)y * w * 3 + c;
+            float * drow = plane + (size_t)y * W;
+            for (int x = 0; x < w; x++) {
+                drow[x] = ((float)srow[(size_t)x * 3] - hp.mean[c] * 255.0f) * scale;
+            }
+        }
+    }
+    return out;
+}
+
 mm_image mm_image_preprocess_vision(const vision_model & vm, const uint8_t * rgb, int w, int h,
                                     const image_preproc_cfg & cfg) {
     if (vm.kind == model_profile::vision_kind::deepseek41v) {
         return mm_image_preprocess_deepseek41v(rgb, w, h, vm.hp);
+    }
+    if (vm.kind == model_profile::vision_kind::inkling2v) {
+        return mm_image_preprocess_inkling2v(rgb, w, h, vm.hp);
     }
     return mm_image_preprocess(rgb, w, h, cfg);
 }
@@ -452,6 +508,8 @@ void vision_model::load(const std::string & path, model_profile::vision_kind req
         model_profile::vision_kind meta = model_profile::vision_kind::none;
         if (pt->find("deepseek41v") != std::string::npos || pt->find("deepseek4v") != std::string::npos) {
             meta = model_profile::vision_kind::deepseek41v;
+        } else if (pt->find("inkling2v") != std::string::npos) {
+            meta = model_profile::vision_kind::inkling2v;
         } else if (pt->find("qwen2vl") != std::string::npos) {
             meta = model_profile::vision_kind::qwen2vl;
         } else if (pt->find("qwen3vl") != std::string::npos || pt->find("qwen3") != std::string::npos) {
@@ -465,8 +523,10 @@ void vision_model::load(const std::string & path, model_profile::vision_kind req
 
     const bool q2 = kind == model_profile::vision_kind::qwen2vl;
     const bool ds = kind == model_profile::vision_kind::deepseek41v;
+    const bool ink = kind == model_profile::vision_kind::inkling2v;
     hp.image_size = (int)f.get_u32("clip.vision.image_size");
-    hp.patch_size = (int)f.get_u32("clip.vision.patch_size", (q2 || ds) ? 14u : 16u);
+    hp.patch_size =
+        (int)f.get_u32("clip.vision.patch_size", (q2 || ds) ? 14u : (ink ? 20u : 16u));
     hp.n_embd = (int)f.get_u32("clip.vision.embedding_length");
     hp.n_ff = (int)f.get_u32("clip.vision.feed_forward_length");
     hp.n_layer = (int)f.get_u32("clip.vision.block_count");
@@ -479,8 +539,8 @@ void vision_model::load(const std::string & path, model_profile::vision_kind req
                   : (int)f.get_u32("clip.vision.spatial_merge_size", 2);
     hp.eps = f.get_f32("clip.vision.attention.layer_norm_epsilon", 1e-6f);
     // Qwen2-VL's vision RoPE is fixed at 1e4; its metadata may carry no theta.
-    // deepseek41v's graph sets rope_theta = 10000 explicitly.
-    hp.rope_base = (q2 || ds) ? 10000.0f : f.get_f32("clip.vision.rope_theta", 10000.0f);
+    // deepseek41v's and inkling2v's graphs set rope_theta = 10000 explicitly.
+    hp.rope_base = (q2 || ds || ink) ? 10000.0f : f.get_f32("clip.vision.rope_theta", 10000.0f);
     if (const gguf_kv * mean = f.meta("clip.vision.image_mean")) {
         for (int i = 0; i < 3 && i < (int)mean->arr.size(); i++) {
             hp.mean[i] = mean->arr[i].as_f32();
@@ -538,7 +598,8 @@ void vision_model::load(const std::string & path, model_profile::vision_kind req
     }
     patch_b = bind_f32_opt(f, "v.patch_embd.bias");
 
-    // learned absolute position embeddings (qwen3vl only)
+    // learned absolute position embeddings (qwen3vl and inkling2v; the
+    // qwen2vl/deepseek41v towers carry none)
     hp.n_pos_side = 0;
     if (!q2 && !ds) {
         vt pe = bind_vt(f, "v.position_embd.weight");
@@ -564,6 +625,11 @@ void vision_model::load(const std::string & path, model_profile::vision_kind req
             // both sentinels included), not a pixel count.
             hp.min_pixels = (int)f.get_u32("clip.vision.image_min_pixels", 295936u);
             hp.max_n_token = 1024;
+        } else if (ink) {
+            // inkling2v never resizes: it pads up to patch_size*merge, so the
+            // smart-resize floor/cap have no meaning here.
+            hp.min_pixels = 0;
+            hp.max_n_token = 0;
         } else {
             // Qwen3-VL's preprocessor_config.json: shortest_edge = 65536.  The
             // Qwen2-VL reference (MinerU) uses a much smaller floor and its
@@ -574,9 +640,16 @@ void vision_model::load(const std::string & path, model_profile::vision_kind req
         }
     }
 
+    pre_ln = bind_f32_opt(f, "v.pre_ln.weight");
+    pre_ln_b = bind_f32_opt(f, "v.pre_ln.bias");
     post_ln = bind_f32_opt(f, "v.post_ln.weight");
     post_ln_b = bind_f32_opt(f, "v.post_ln.bias");
-    if (!post_ln) {
+    if (ink) {
+        // inkling2v applies one pre-LayerNorm and no post-LayerNorm.
+        if (!pre_ln) {
+            throw std::runtime_error("mmproj: inkling2v is missing v.pre_ln.weight");
+        }
+    } else if (!post_ln) {
         throw std::runtime_error("mmproj: missing v.post_ln.weight");
     }
 
@@ -589,12 +662,23 @@ void vision_model::load(const std::string & path, model_profile::vision_kind req
         const float * out_b = nullptr, * up_b = nullptr, * down_b = nullptr;
         const float * gate_b = nullptr;
         const float * ln1 = nullptr, * ln1_b = nullptr, * ln2 = nullptr, * ln2_b = nullptr;
+        const float * ls1 = nullptr, * ls2 = nullptr;
     };
     std::vector<raw_layer> raw((size_t)hp.n_layer);
     for (int il = 0; il < hp.n_layer; il++) {
         const std::string pre = "v.blk." + std::to_string(il) + ".";
         raw_layer & R = raw[(size_t)il];
         if (q2) {
+            R.q = bind_vt(f, pre + "attn_q.weight");
+            R.k = bind_vt(f, pre + "attn_k.weight");
+            R.v = bind_vt(f, pre + "attn_v.weight");
+            R.q_b = bind_f32_opt(f, pre + "attn_q.bias");
+            R.k_b = bind_f32_opt(f, pre + "attn_k.bias");
+            R.v_b = bind_f32_opt(f, pre + "attn_v.bias");
+        } else if (ink) {
+            // Inkling-2-Vision keeps q/k/v separate and adds LayerScale.  Its
+            // tensor names are `attn_out`, `ln1`/`ln2` (the upstream reference
+            // uses ascending names, not the qwen-style attn_output/attn_ln).
             R.q = bind_vt(f, pre + "attn_q.weight");
             R.k = bind_vt(f, pre + "attn_k.weight");
             R.v = bind_vt(f, pre + "attn_v.weight");
@@ -621,13 +705,30 @@ void vision_model::load(const std::string & path, model_profile::vision_kind req
         R.ln1_b = bind_f32_opt(f, pre + "ln1.bias");
         R.ln2 = bind_f32_opt(f, pre + "ln2.weight");
         R.ln2_b = bind_f32_opt(f, pre + "ln2.bias");
+        if (ink) {
+            R.ls1 = bind_f32_opt(f, pre + "ls1.weight");
+            R.ls2 = bind_f32_opt(f, pre + "ls2.weight");
+        }
     }
     // The first projector layer is `mm.0` for the qwen towers and `mm.1` for
-    // deepseek41v (the 3x3 unfold is the "mm.0").  Both are stored in mm0.
-    mm0 = bind_vt(f, ds ? "mm.1.weight" : "mm.0.weight");
-    mm0_b = bind_f32_opt(f, ds ? "mm.1.bias" : "mm.0.bias");
+    // deepseek41v (the 3x3 unfold is the "mm.0") and inkling2v (whose
+    // patch_merge is built into the token reorder, not a tensor).  Both are
+    // stored in mm0.
+    mm0 = bind_vt(f, (ds || ink) ? "mm.1.weight" : "mm.0.weight");
+    mm0_b = bind_f32_opt(f, (ds || ink) ? "mm.1.bias" : "mm.0.bias");
     mm2 = bind_vt(f, "mm.2.weight");
     mm2_b = bind_f32_opt(f, "mm.2.bias");
+    if (ink) {
+        class_embd = bind_f32_opt(f, "v.class_embd");
+        class_pos_embd = bind_f32_opt(f, "v.class_position_embd.weight");
+        if (!class_embd || !class_pos_embd) {
+            throw std::runtime_error("mmproj: inkling2v is missing its CLS embeddings");
+        }
+        cls_host.resize((size_t)hp.n_embd);
+        for (int d = 0; d < hp.n_embd; d++) {
+            cls_host[(size_t)d] = class_embd[d] + class_pos_embd[d];
+        }
+    }
     if (ds) {
         img_start = bind_f32_opt(f, "v.token_embd.img_start");
         img_end = bind_f32_opt(f, "v.token_embd.img_end");
@@ -657,6 +758,12 @@ void vision_model::load(const std::string & path, model_profile::vision_kind req
     for (const raw_layer & R : raw) {
         if (q2) {
             total += 3 * (size_t)E * (size_t)E; // the combined q/k/v matrix; the bias is separate
+        } else if (ink) {
+            for (const vt * t : {&R.q, &R.k, &R.v}) {
+                if (wants_f32(*t)) {
+                    total += tsize(*t);
+                }
+            }
         } else if (wants_f32(R.qkv)) {
             total += tsize(R.qkv);
         }
@@ -702,6 +809,8 @@ void vision_model::load(const std::string & path, model_profile::vision_kind req
     };
 
     std::vector<size_t> qkv_off((size_t)hp.n_layer, kOffNone), qkv_b_off((size_t)hp.n_layer, kOffNone);
+    std::vector<size_t> q_off((size_t)hp.n_layer, kOffNone), k_off((size_t)hp.n_layer, kOffNone);
+    std::vector<size_t> v_off((size_t)hp.n_layer, kOffNone);
     std::vector<size_t> out_off((size_t)hp.n_layer, kOffNone), up_off((size_t)hp.n_layer, kOffNone);
     std::vector<size_t> down_off((size_t)hp.n_layer, kOffNone);
     std::vector<size_t> gate_off((size_t)hp.n_layer, kOffNone);
@@ -742,6 +851,19 @@ void vision_model::load(const std::string & path, model_profile::vision_kind req
                 qkv_b32[boff + 2 * E + i] = R.v_b ? R.v_b[i] : 0.f;
             }
             qkv_b_off[(size_t)il] = boff;
+        } else if (ink) {
+            // separate q/k/v; the device path runs three strided GEMMs, so no
+            // fused f32 matrix is ever built (PF_VISION_F32 still converts
+            // each tensor independently).
+            if (wants_f32(R.q)) {
+                q_off[(size_t)il] = append_vt(R.q, true);
+            }
+            if (wants_f32(R.k)) {
+                k_off[(size_t)il] = append_vt(R.k, true);
+            }
+            if (wants_f32(R.v)) {
+                v_off[(size_t)il] = append_vt(R.v, true);
+            }
         } else if (wants_f32(R.qkv)) {
             qkv_off[(size_t)il] = append_vt(R.qkv, true);
         }
@@ -781,6 +903,13 @@ void vision_model::load(const std::string & path, model_profile::vision_kind req
         if (q2) {
             L.qkv = vt{w32.data() + qkv_off[(size_t)il], GGML_TYPE_F32, E, 3 * E};
             L.qkv_b = qkv_b32.data() + qkv_b_off[(size_t)il];
+        } else if (ink) {
+            L.q = view(q_off[(size_t)il], R.q);
+            L.k = view(k_off[(size_t)il], R.k);
+            L.v = view(v_off[(size_t)il], R.v);
+            L.q_b = R.q_b;
+            L.k_b = R.k_b;
+            L.v_b = R.v_b;
         } else {
             L.qkv = view(qkv_off[(size_t)il], R.qkv);
             L.qkv_b = R.qkv_b;
@@ -797,6 +926,8 @@ void vision_model::load(const std::string & path, model_profile::vision_kind req
         L.ln1_b = R.ln1_b;
         L.ln2 = R.ln2;
         L.ln2_b = R.ln2_b;
+        L.ls1 = R.ls1;
+        L.ls2 = R.ls2;
     }
     mm0 = view(mm0_off, mm0);
     mm2 = view(mm2_off, mm2);
@@ -833,7 +964,7 @@ vision_model::~vision_model() {
         weights.release(*dev_q);
     }
     free_dev_ptrs(dev_q, {d_w32, d_qkv_b32, d_patch_w, d_patch_in, d_pos, d_x, d_ln, d_qkv, d_attn, d_ffn, d_mm0,
-                          d_merged, d_gate, d_grid, d_pad_x, d_pad_out, d_pad_res});
+                          d_merged, d_gate, d_grid, d_cls, d_pad_x, d_pad_out, d_pad_res});
     delete gemm;
     gemm = nullptr;
 }
@@ -951,7 +1082,10 @@ void vision_model::upload(sycl::queue & q) {
     // PF_VISION_COMPACT=0 restores the whole-file blob (fallback/debug A/B).
     const bool compact_ok = si::env::i32("PF_VISION_COMPACT", 1) != 0;
     const int dnnl_dflt =
-        (kind == model_profile::vision_kind::qwen2vl || kind == model_profile::vision_kind::deepseek41v) ? 1 : 0;
+        (kind == model_profile::vision_kind::qwen2vl || kind == model_profile::vision_kind::deepseek41v
+         || kind == model_profile::vision_kind::inkling2v)
+            ? 1
+            : 0;
     const int dnnl_req = si::env::i32("PF_VISION_DNNL", dnnl_dflt);
     const bool m_bucket = vit_m_bucket_on();
     // The oneDNN instance is built on this queue.  A CPU queue (--device cpu)
@@ -973,7 +1107,14 @@ void vision_model::upload(sycl::queue & q) {
         for (size_t il = 0; il < layers.size(); il++) {
             vision_layer & L = layers[il];
             bool qkv_ok = false;
-            if (kind == model_profile::vision_kind::qwen2vl && il < host_qkv.size()) {
+            if (kind == model_profile::vision_kind::inkling2v) {
+                // separate q/k/v projections (three strided GEMMs into the
+                // shared [3E] row); register each independently.
+                add(L.q);
+                add(L.k);
+                add(L.v);
+                qkv_ok = true;
+            } else if (kind == model_profile::vision_kind::qwen2vl && il < host_qkv.size()) {
                 // q/k/v are three tensors and the kernel consumes one fused
                 // [3E][E] projection.  Convert them straight from the GGUF
                 // rather than from the 3E*E f32 copy that exists only for the
@@ -1024,8 +1165,8 @@ void vision_model::upload(sycl::queue & q) {
     if (gemm && m_bucket) {
         int cols = std::max({1, patch_K, hp.n_embd, hp.n_ff, hp.proj_dim});
         for (const vision_layer & L : layers) {
-            cols = std::max(cols, std::max({L.qkv.K, L.qkv.N, L.out.K, L.out.N, L.up.K, L.up.N, L.down.K, L.down.N,
-                                            L.gate.K, L.gate.N}));
+            cols = std::max(cols, std::max({L.qkv.K, L.qkv.N, L.q.K, L.q.N, L.k.K, L.k.N, L.v.K, L.v.N, L.out.K,
+                                            L.out.N, L.up.K, L.up.N, L.down.K, L.down.N, L.gate.K, L.gate.N}));
         }
         cols = std::max(cols, std::max({mm0.K, mm0.N, mm2.K, mm2.N}));
         pad_rows = kMaxB * kMaxT;
@@ -1059,7 +1200,13 @@ void vision_model::upload(sycl::queue & q) {
             if (L.gate.data) {
                 linear.push_back(L.gate.data);
             }
-            if (kind != model_profile::vision_kind::qwen2vl) {
+            if (kind == model_profile::vision_kind::qwen2vl) {
+                // q/k/v were pushed above from host_qkv
+            } else if (kind == model_profile::vision_kind::inkling2v) {
+                linear.push_back(L.q.data);
+                linear.push_back(L.k.data);
+                linear.push_back(L.v.data);
+            } else {
                 linear.push_back(L.qkv.data);
             }
         }
@@ -1100,6 +1247,15 @@ void vision_model::upload(sycl::queue & q) {
         }
     }
     lt.lap("blob H2D");
+    // PF_VISION_F32 (or a mixed compact set) leaves device kernels reading the
+    // f32 mirror; it must be resident whichever blob route was taken.
+    if (!w32.empty() && !d_w32) {
+        d_w32 = sycl::malloc_device<float>(w32.size(), q);
+        if (!d_w32) {
+            throw std::runtime_error("mmproj side-blob device allocation failed");
+        }
+        q.memcpy(d_w32, w32.data(), w32.size() * sizeof(float)).wait();
+    }
     if (!qkv_b32.empty()) {
         d_qkv_b32 = sycl::malloc_device<float>(qkv_b32.size(), q);
         if (!d_qkv_b32) {
@@ -1135,7 +1291,10 @@ vision_input vision_model::make_input(const vision_model & vm, const mm_image & 
         in.out_w = in.pw / vm.hp.merge;
         in.out_h = in.ph / vm.hp.merge;
         in.n_out = in.out_w * in.out_h;
-        in.n_pos = std::max(in.out_w, in.out_h);
+        // The inkling2v text trunk carries no M-RoPE: its prompt positions are
+        // plain 1-D token indices (the model-owned forward ignores `mrope`
+        // entirely), so each emitted image token consumes one position.
+        in.n_pos = vm.kind == model_profile::vision_kind::inkling2v ? in.n_out : std::max(in.out_w, in.out_h);
     }
     return in;
 }
@@ -1290,6 +1449,21 @@ bool vision_model::runnable(std::string * why) const {
         if (!img_start || !img_end || !img_newline) {
             return fail("vision: deepseek41v is missing its sentinel embeddings");
         }
+    } else if (kind == model_profile::vision_kind::inkling2v) {
+        // The tower's 2-D RoPE splits head_dim in half (32 dims per axis), so
+        // head_dim must be even and the half must be a power-of-two frequency
+        // count; this file is 16x64 / 1024 embd / 4096 FFN, patch 20 merge 2.
+        if (hp.n_embd != 1024 || hp.n_head != 16 || hp.head_dim != 64 || hp.n_ff != 4096) {
+            return fail("vision: inkling2v implements only 1024 embd / 16x64 heads / 4096 FFN (got "
+                        + std::to_string(hp.n_embd) + " / " + std::to_string(hp.n_head) + "x"
+                        + std::to_string(hp.head_dim) + " / " + std::to_string(hp.n_ff) + ")");
+        }
+        if (hp.patch_size != 20 || hp.merge != 2 || hp.proj_dim != 2304) {
+            return fail("vision: inkling2v implements only patch 20 / merge 2 / projection 2304");
+        }
+        if (!pos_embd || hp.n_pos_side <= 0 || !pre_ln || !class_embd || !class_pos_embd) {
+            return fail("vision: inkling2v is missing its position/pre_ln/CLS tensors");
+        }
     } else if (kind == model_profile::vision_kind::qwen2vl) {
         if (hp.head_dim != 80) {
             return fail("vision: qwen2vl implements only the 80-wide head (got " + std::to_string(hp.head_dim) + ")");
@@ -1305,6 +1479,19 @@ bool vision_model::runnable(std::string * why) const {
         return fail("vision: missing block weights");
     }
     for (const vision_layer & L : layers) {
+        if (kind == model_profile::vision_kind::inkling2v) {
+            if (!L.q.data || !L.k.data || !L.v.data || L.q.K != E || L.q.N != E || L.k.K != E || L.k.N != E
+                || L.v.K != E || L.v.N != E) {
+                return fail("vision: an inkling2v block is missing a q/k/v projection");
+            }
+            if (!L.out.data || !L.up.data || !L.down.data || !L.ls1 || !L.ls2) {
+                return fail("vision: an inkling2v block is missing a weight or its LayerScale");
+            }
+            if (L.up.K != E || L.up.N != hp.n_ff || L.down.K != hp.n_ff || L.down.N != E) {
+                return fail("vision: an inkling2v FFN shape mismatch");
+            }
+            continue;
+        }
         if (!L.qkv.data || L.qkv.N != 3 * E || L.qkv.K != E || !L.out.data || !L.up.data || !L.down.data) {
             return fail("vision: a block is missing a weight or its qkv is not [3E][E]");
         }
@@ -1538,9 +1725,123 @@ void encode_host_ds(const vision_model & vm, const vision_input & in, std::vecto
     }
 }
 
+// Host reference forward for inkling2v.  Mirrors mtmd_graph_inkling2v:
+//   conv patch embed + resized position embedding -> prepend
+//   cls = class_embd + class_position_embd -> pre_ln -> 23 blocks of
+//   (LayerNorm -> q/k/v+biases -> axial 2D RoPE -> bidirectional attention ->
+//   out -> *ls1 + residual) and (LayerNorm -> up+gelu_erf+down+biases -> *ls2
+//   + residual) -> drop CLS -> 2x2 merge -> mm.1 -> gelu_erf -> mm.2.
+// The patch tokens are laid out in the tower's merged order from the start;
+// attention is permutation equivariant and the RoPE/position lookups follow the
+// token, so the result equals the reference's raster-order ViT followed by its
+// patch_merge_permute.
+void encode_host_inkling(const vision_model & vm, const vision_input & in, std::vector<float> & out) {
+    const vision_hparams & hp = vm.hp;
+    const int E = hp.n_embd;
+    const int ff = hp.n_ff;
+    const int HD = hp.head_dim;
+    const int NH = hp.n_head;
+    const int np = in.n_patches;
+    if (np <= 0 || in.n_out <= 0) {
+        throw std::runtime_error("vision: empty patch grid");
+    }
+    if (!vm.runnable()) {
+        std::string why;
+        vm.runnable(&why);
+        throw std::runtime_error(why);
+    }
+    const int n_tok = np + 1; // CLS first
+    std::vector<float> patch;
+    vm.build_patch_input(in, patch); // patch conv + learned position, merged order
+
+    std::vector<float> x((size_t)n_tok * E);
+    std::memcpy(x.data(), vm.cls_host.data(), (size_t)E * sizeof(float));
+    std::memcpy(x.data() + E, patch.data(), patch.size() * sizeof(float));
+    std::vector<float> xn((size_t)n_tok * E);
+    std::vector<float> qkv((size_t)n_tok * 3 * E);
+    std::vector<float> attn((size_t)n_tok * E);
+    std::vector<float> up((size_t)n_tok * ff);
+    std::vector<float> down((size_t)n_tok * E);
+    std::vector<float> scores((size_t)n_tok);
+
+    for (int t = 0; t < n_tok; t++) {
+        layer_norm(x.data() + (size_t)t * E, vm.pre_ln, vm.pre_ln_b, xn.data() + (size_t)t * E, E, hp.eps);
+    }
+    x.swap(xn);
+
+    const float scale = 1.0f / std::sqrt((float)HD);
+    for (int il = 0; il < hp.n_layer; il++) {
+        const vision_layer & L = vm.layers[(size_t)il];
+        for (int t = 0; t < n_tok; t++) {
+            layer_norm(x.data() + (size_t)t * E, L.ln1, L.ln1_b, xn.data() + (size_t)t * E, E, hp.eps);
+        }
+        inkling_matmul(L.q, L.q_b, xn.data(), qkv.data(), 3 * E, n_tok);
+        inkling_matmul(L.k, L.k_b, xn.data(), qkv.data() + E, 3 * E, n_tok);
+        inkling_matmul(L.v, L.v_b, xn.data(), qkv.data() + 2 * E, 3 * E, n_tok);
+        cpu_inkling2v_rope(qkv.data(), 3 * E, n_tok, NH, HD, in.out_w, hp.merge, hp.rope_base);
+        for (int h = 0; h < NH; h++) {
+            for (int t0 = 0; t0 < n_tok; t0++) {
+                const float * q = qkv.data() + (size_t)t0 * 3 * E + h * HD;
+                float mx = -INFINITY;
+                for (int t1 = 0; t1 < n_tok; t1++) {
+                    const float * k = qkv.data() + (size_t)t1 * 3 * E + E + h * HD;
+                    float acc = 0;
+                    for (int d = 0; d < HD; d++) {
+                        acc += q[d] * k[d];
+                    }
+                    acc *= scale;
+                    scores[(size_t)t1] = acc;
+                    if (acc > mx) {
+                        mx = acc;
+                    }
+                }
+                double sum = 0;
+                for (int t1 = 0; t1 < n_tok; t1++) {
+                    scores[(size_t)t1] = std::exp(scores[(size_t)t1] - mx);
+                    sum += scores[(size_t)t1];
+                }
+                const float inv = (float)(1.0 / sum);
+                float * o = attn.data() + (size_t)t0 * E + h * HD;
+                for (int d = 0; d < HD; d++) {
+                    o[d] = 0;
+                }
+                for (int t1 = 0; t1 < n_tok; t1++) {
+                    const float p = scores[(size_t)t1] * inv;
+                    const float * v = qkv.data() + (size_t)t1 * 3 * E + 2 * E + h * HD;
+                    for (int d = 0; d < HD; d++) {
+                        o[d] += p * v[d];
+                    }
+                }
+            }
+        }
+        inkling_matmul(L.out, L.out_b, attn.data(), xn.data(), E, n_tok);
+        cpu_inkling2v_scale_add(x.data(), E, xn.data(), E, L.ls1, n_tok, E);
+        for (int t = 0; t < n_tok; t++) {
+            layer_norm(x.data() + (size_t)t * E, L.ln2, L.ln2_b, xn.data() + (size_t)t * E, E, hp.eps);
+        }
+        inkling_matmul(L.up, L.up_b, xn.data(), up.data(), ff, n_tok);
+        gelu_erf(up.data(), n_tok * ff);
+        inkling_matmul(L.down, L.down_b, up.data(), down.data(), E, n_tok);
+        cpu_inkling2v_scale_add(x.data(), E, down.data(), E, L.ls2, n_tok, E);
+    }
+
+    // Drop the CLS row: the patch block is already in 2x2-merge order, so the
+    // merger's C contiguous rows per output token are exactly x + E.
+    const float * fe = x.data() + E;
+    std::vector<float> h1((size_t)in.n_out * vm.mm0.N);
+    inkling_matmul(vm.mm0, vm.mm0_b, fe, h1.data(), vm.mm0.N, in.n_out);
+    gelu_erf(h1.data(), (int)h1.size());
+    out.assign((size_t)in.n_out * hp.proj_dim, 0.f);
+    inkling_matmul(vm.mm2, vm.mm2_b, h1.data(), out.data(), hp.proj_dim, in.n_out);
+}
+
 void vision_model::encode_host(const vision_input & in, std::vector<float> & out) const {
     if (kind == model_profile::vision_kind::deepseek41v) {
         encode_host_ds(*this, in, out);
+        return;
+    }
+    if (kind == model_profile::vision_kind::inkling2v) {
+        encode_host_inkling(*this, in, out);
         return;
     }
     // the qwen2vl q|k|v f32 matrix is deferred; the host reference forward reads it
@@ -1907,9 +2208,182 @@ void encode_device_ds(vision_model & vm, sycl::queue & q, const vision_input & i
     }
 }
 
+// Device forward for inkling2v.  Reuses every shared vit_* kernel (patch GEMM,
+// LayerNorm, GEMM, erf GELU, bidirectional attention, projector) plus the two
+// inkling2v helpers.  The only structural difference from the qwen path is the
+// CLS row (prepended before pre_ln, dropped before the merger) and LayerScale.
+void encode_device_inkling(vision_model & vm, sycl::queue & q, const vision_input & in, float * d_out) {
+    pin_dev_queue(vm.dev_q, q, "vision");
+    const vision_hparams & hp = vm.hp;
+    const int E = hp.n_embd;
+    const int ff = hp.n_ff;
+    const int HD = hp.head_dim;
+    const int NH = hp.n_head;
+    const int np = in.n_patches;
+    const int n_tok = np + 1; // CLS + patches
+    const int hidden = hp.merge * hp.merge * E;
+    if (np <= 0 || in.n_out <= 0) {
+        throw std::runtime_error("vision: empty patch grid");
+    }
+    if (np > kMaxImgPatches) {
+        throw std::runtime_error("vision: image needs " + std::to_string(np) + " patch tokens (max "
+                                 + std::to_string(kMaxImgPatches) + ")");
+    }
+    if (!vm.runnable()) {
+        std::string why;
+        vm.runnable(&why);
+        throw std::runtime_error(why);
+    }
+    vm.upload(q);
+
+    if (!vm.d_patch_w) {
+        vm.d_patch_w = sycl::malloc_device((size_t)E * vm.patch_K * sizeof(float), q);
+        if (!vm.d_patch_w) {
+            throw std::runtime_error("vision: patch weight allocation failed");
+        }
+        q.memcpy(vm.d_patch_w, vm.patch_w.data(), (size_t)E * vm.patch_K * sizeof(float));
+    }
+    if (vm.scratch_patches < np || !vm.d_cls) {
+        auto fre = [&](void * p) {
+            if (p) {
+                sycl::free(p, q);
+            }
+        };
+        fre(vm.d_patch_in);
+        fre(vm.d_pos);
+        fre(vm.d_x);
+        fre(vm.d_ln);
+        fre(vm.d_qkv);
+        fre(vm.d_attn);
+        fre(vm.d_ffn);
+        fre(vm.d_mm0);
+        fre(vm.d_cls);
+        vm.d_patch_in = (float *)sycl::malloc_device((size_t)np * vm.patch_K * 4, q);
+        vm.d_pos = (float *)sycl::malloc_device((size_t)np * E * 4, q);
+        vm.d_x = (float *)sycl::malloc_device((size_t)n_tok * E * 4, q);
+        vm.d_ln = (float *)sycl::malloc_device((size_t)n_tok * E * 4, q);
+        vm.d_qkv = (float *)sycl::malloc_device((size_t)n_tok * 3 * E * 4, q);
+        vm.d_attn = (float *)sycl::malloc_device((size_t)n_tok * E * 4, q);
+        vm.d_ffn = (float *)sycl::malloc_device((size_t)n_tok * ff * 4, q);
+        vm.d_mm0 = (float *)sycl::malloc_device((size_t)in.n_out * vm.mm0.N * 4, q);
+        vm.d_cls = (float *)sycl::malloc_device((size_t)E * 4, q);
+        if (!vm.d_patch_in || !vm.d_pos || !vm.d_x || !vm.d_ln || !vm.d_qkv || !vm.d_attn || !vm.d_ffn || !vm.d_mm0
+            || !vm.d_cls) {
+            throw std::runtime_error("vision: device scratch allocation failed");
+        }
+        q.memcpy(vm.d_cls, vm.cls_host.data(), (size_t)E * sizeof(float));
+        vm.scratch_patches = np;
+    }
+
+    auto devf = [&](const float * p) { return (const float *)vm.dev_ptr(p); };
+    auto linear = [&](const vt & W, const float * x, int x_stride, int T, float * out, int out_stride,
+                      const float * residual, float alpha, int N) {
+        if (!vm.linear_dnnl(q, W.data, x, x_stride, T, W.K, out, out_stride, residual, alpha, N)) {
+            vit_gemm_launch(q, vm.dev_ptr(W.data), W.type, W.N, W.K, x, x_stride, out, out_stride, T, alpha, residual);
+        }
+    };
+
+    vision_stage_timer vt(si::env::flag("PF_VISION_TIME"));
+    const auto t_all0 = std::chrono::high_resolution_clock::now();
+
+    std::vector<float> pin, pos;
+    vm.build_raw_patches(in, pin);
+    vm.build_pos_emb(in, pos);
+    q.memcpy(vm.d_patch_in, pin.data(), pin.size() * sizeof(float));
+    q.memcpy(vm.d_pos, pos.data(), pos.size() * sizeof(float));
+
+    // patch embedding into row 1, then bias + learned position (row 0 is CLS)
+    vit_gemm_launch(q, vm.d_patch_w, GGML_TYPE_F32, E, vm.patch_K, vm.d_patch_in, vm.patch_K, vm.d_x + E, E, np, 1.f,
+                    nullptr);
+    if (vm.patch_b) {
+        vit_add_bias_launch(q, vm.d_x + E, E, devf(vm.patch_b), np, E);
+    }
+    vit_add_launch(q, vm.d_x + E, E, vm.d_pos, E, np, E);
+    vit_copy_launch(q, vm.d_cls, E, vm.d_x, E, 1, E);
+    vt.lap(q, vt.patch);
+
+    // pre-LayerNorm; the normalized stream becomes the residual (swap roles)
+    vit_layernorm_launch(q, vm.d_x, E, devf(vm.pre_ln), devf(vm.pre_ln_b), vm.d_ln, E, n_tok, E, hp.eps);
+    float * x = vm.d_ln;
+    float * xn = vm.d_x;
+    vt.lap(q, vt.ln1);
+
+    const float scale = 1.0f / std::sqrt((float)HD);
+    for (int il = 0; il < hp.n_layer; il++) {
+        const vision_layer & L = vm.layers[(size_t)il];
+        vit_layernorm_launch(q, x, E, devf(L.ln1), devf(L.ln1_b), xn, E, n_tok, E, hp.eps);
+        vt.lap_layer(q, vt.ln1);
+        linear(L.q, xn, E, n_tok, vm.d_qkv, 3 * E, nullptr, 1.f, E);
+        linear(L.k, xn, E, n_tok, vm.d_qkv + E, 3 * E, nullptr, 1.f, E);
+        linear(L.v, xn, E, n_tok, vm.d_qkv + 2 * E, 3 * E, nullptr, 1.f, E);
+        if (L.q_b) {
+            vit_add_bias_launch(q, vm.d_qkv, 3 * E, devf(L.q_b), n_tok, E);
+        }
+        if (L.k_b) {
+            vit_add_bias_launch(q, vm.d_qkv + E, 3 * E, devf(L.k_b), n_tok, E);
+        }
+        if (L.v_b) {
+            vit_add_bias_launch(q, vm.d_qkv + 2 * E, 3 * E, devf(L.v_b), n_tok, E);
+        }
+        vt.lap_layer(q, vt.qkv);
+        inkling2v_rope_launch(q, vm.d_qkv, 3 * E, n_tok, NH, HD, in.out_w, hp.merge, hp.rope_base);
+        vt.lap_layer(q, vt.rope);
+        vit_attn_launch(q, vm.d_qkv, 3 * E, vm.d_attn, E, n_tok, NH, HD, scale);
+        vt.lap_layer(q, vt.attn);
+        linear(L.out, vm.d_attn, E, n_tok, xn, E, nullptr, 1.f, E);
+        if (L.out_b) {
+            vit_add_bias_launch(q, xn, E, devf(L.out_b), n_tok, E);
+        }
+        inkling2v_scale_add_launch(q, x, E, xn, E, devf(L.ls1), n_tok, E);
+        vt.lap_layer(q, vt.out);
+
+        vit_layernorm_launch(q, x, E, devf(L.ln2), devf(L.ln2_b), xn, E, n_tok, E, hp.eps);
+        vt.lap_layer(q, vt.ln2);
+        linear(L.up, xn, E, n_tok, vm.d_ffn, ff, nullptr, 1.f, ff);
+        if (L.up_b) {
+            vit_add_bias_launch(q, vm.d_ffn, ff, devf(L.up_b), n_tok, ff);
+        }
+        vit_gelu_errf_launch(q, vm.d_ffn, n_tok * ff);
+        vt.lap_layer(q, vt.act);
+        linear(L.down, vm.d_ffn, ff, n_tok, xn, E, nullptr, 1.f, E);
+        if (L.down_b) {
+            vit_add_bias_launch(q, xn, E, devf(L.down_b), n_tok, E);
+        }
+        inkling2v_scale_add_launch(q, x, E, xn, E, devf(L.ls2), n_tok, E);
+        vt.lap_layer(q, vt.down);
+    }
+
+    // drop CLS: x + E is already in 2x2-merge order, C rows per output token
+    linear(vm.mm0, x + E, hidden, in.n_out, vm.d_mm0, vm.mm0.N, nullptr, 1.f, vm.mm0.N);
+    if (vm.mm0_b) {
+        vit_add_bias_launch(q, vm.d_mm0, vm.mm0.N, devf(vm.mm0_b), in.n_out, vm.mm0.N);
+    }
+    vit_gelu_errf_launch(q, vm.d_mm0, in.n_out * vm.mm0.N);
+    linear(vm.mm2, vm.d_mm0, vm.mm0.N, in.n_out, d_out, hp.proj_dim, nullptr, 1.f, hp.proj_dim);
+    if (vm.mm2_b) {
+        vit_add_bias_launch(q, d_out, hp.proj_dim, devf(vm.mm2_b), in.n_out, hp.proj_dim);
+    }
+    vt.lap(q, vt.mm);
+    q.wait();
+    if (vt.on) {
+        const double total =
+            std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t_all0).count();
+        si::logf(
+                "[vtime] inkling2v np=%d n_out=%d L=%d: total=%.1f ms | patch=%.1f merger=%.1f pre_ln=%.2f | "
+                "layers=%.1f (ln1=%.1f qkv=%.1f rope=%.1f attn=%.1f out=%.1f ln2=%.1f up=%.1f act=%.1f "
+                "down=%.1f)\n",
+                np, in.n_out, hp.n_layer, total, vt.patch, vt.mm, vt.ln1, vt.layers, vt.ln1, vt.qkv, vt.rope, vt.attn,
+                vt.out, vt.ln2, vt.up, vt.act, vt.down);
+    }
+}
+
 void vision_model::encode_device(sycl::queue & q, const vision_input & in, float * d_out) {
     if (kind == model_profile::vision_kind::deepseek41v) {
         encode_device_ds(*this, q, in, d_out);
+        return;
+    }
+    if (kind == model_profile::vision_kind::inkling2v) {
+        encode_device_inkling(*this, q, in, d_out);
         return;
     }
     // The single-image entry point is now a special case of the batched one so
@@ -1924,8 +2398,8 @@ void vision_model::encode_device_batch(sycl::queue & q, const vision_input * ins
     if (n_ins <= 0 || !ins || !out_rows || !d_out) {
         throw std::runtime_error("vision: bad batched encode arguments");
     }
-    if (kind == model_profile::vision_kind::deepseek41v) {
-        throw std::runtime_error("vision: batched encode is not supported for deepseek41v");
+    if (kind == model_profile::vision_kind::deepseek41v || kind == model_profile::vision_kind::inkling2v) {
+        throw std::runtime_error("vision: batched encode is not supported for this tower");
     }
     pin_dev_queue(dev_q, q, "vision");
     const int E = hp.n_embd;

@@ -38,6 +38,7 @@
 #include "spec/dflash_state.h"
 #include "arch/qwen4exp/state.h"
 #include "arch/deepseek41/state.h"
+#include "arch/inkling2/state.h"
 
 namespace si {
 
@@ -193,6 +194,8 @@ struct engine {
     // model, or when PF_DS41_GPU=0.
     deepseek41_state ds41x_;
     bool ds41_gpu() const { return ds41x_.gpu != nullptr; }
+    // Inkling-2-Mini's model-owned forward state (arch/inkling2/state.h).
+    inkling2_state ink2x_;
     tokenizer tk;
     int device_req = -1; // resolved device request (0 = gpu, 1 = cpu)
     // A pipeline-parallel run over several GPUs shares one SYCL context: USM
@@ -697,6 +700,7 @@ struct engine {
     int pool_chunk = 64;  // blocks committed per growth step
     uint64_t pool_peak = 0, pool_grows = 0, pool_shrinks = 0;
     bool kv_virtual = false; // false: plain fixed malloc_device pool (fallback)
+    bool kv_bookkeeping_only = false; // own-KV model driven by scheduler: ids only, no paged memory
     bool kv_initializing = false;
     bool kv_map2 = false; // extents are 2 MB aligned (Level Zero requirement)
     uintptr_t kv_vbase = 0, kv_vbase_v = 0;
@@ -1146,6 +1150,24 @@ struct engine {
     // layer count a caller must iterate to inspect the whole KV, and guessing it
     // is how a check ends up reading one layer and calling the KV sound.
     int n_attn_layers() const { return attn_layers(); }
+    // Slot axis of the recurrent state (max_slots clamped to kMaxB).  A
+    // model-owned forward that keeps its own per-sequence state (Inkling-2's
+    // per-visit KV rings and conv history) sizes that state from this, not from
+    // kMaxB, so --max-slots stays the single knob for it.
+    int state_slots() const { return state_slots_; }
+    // Lower the concurrent-slot count before the model-owned setup allocates
+    // per-slot state.  Used by a model whose per-sequence KV ring is large: the
+    // scheduler caps admission at max_slots and the visit buffers at
+    // state_slots(), so both must move together.  Never raises the count.
+    void cap_state_slots(int n) {
+        if (n < 1) {
+            n = 1;
+        }
+        if (n < max_slots) {
+            max_slots = n;
+        }
+        state_slots_ = std::max(1, std::min(max_slots, kMaxB));
+    }
 
     // ---- prefix cache (PF_PREFIX_CACHE=1) -------------------------------
     // A cache node is one full 32-token block of a prefilled prompt, keyed by a

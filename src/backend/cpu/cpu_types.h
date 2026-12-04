@@ -284,4 +284,11 @@ void cpu_q4_ple_apply(const float * value, const float * gate, const float * w_c
                       const int32_t * rows, const int32_t * slots, const int32_t * poss, int n_tok, int n_embd, int hc,
                       int ngram, int kern, float eps);
 
+// inkling2v vision helpers (mirror of src/backend/gpu/kernels/inkling_vision.cpp).
+// See kernels.h for the token -> (pos_w, pos_h) geometry.
+void cpu_inkling2v_rope(float * qkv, int qkv_stride, int n_tok, int n_head, int head_dim, int out_w, int merge,
+                        float rope_base);
+void cpu_inkling2v_scale_add(float * x, int x_stride, const float * y, int y_stride, const float * scale, int rows,
+                             int cols);
+
 } // namespace si
