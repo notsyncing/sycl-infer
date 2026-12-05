@@ -36,6 +36,7 @@
 #include "arch/arch_ops.h"
 #include "spec/mtp_state.h"
 #include "spec/dflash_state.h"
+#include "spec/spec_quality.h"
 #include "arch/qwen4exp/state.h"
 #include "arch/deepseek41/state.h"
 #include "arch/inkling2/state.h"
@@ -154,6 +155,11 @@ struct engine_config {
     std::string draft_path;
     int draft_k = 0;
     int draft_dev = 0;
+
+    // Record the target's own top1-top2 margin at every emitted token (see
+    // engine::spec_margins()).  Off by default; PF_SPEC_MARGIN=1 forces it on
+    // for a run the CLI started.
+    bool spec_margins = false;
 };
 
 // DeepSeek-V4.1-Flash's model-owned forward entry points live in
@@ -793,6 +799,12 @@ struct engine {
 
     float * h_logits = nullptr; // [kMaxB][vocab], pinned USM when available
     bool h_logits_pinned_ = false;
+    // Per-emitted-token margin of the target's own logits for the last
+    // generate() call (see spec_margins()).  Off by default: the plain path
+    // already has the row on the host, but the speculative paths have to
+    // download the verify's rows, which is a diagnostic-only cost.
+    std::vector<float> spec_margins_;
+    bool spec_margin_on_ = false;
     // Greedy qwen4exp decode's device argmax (see fetch_argmax).  The
     // model-owned decode forward enqueues it at the end of the mode-0 head so
     // the launch rides the same submission as the rest of the forward; the
@@ -1046,6 +1058,29 @@ struct engine {
     // LM head on the last prefill hidden (tests/diagnostics; generate_mtp uses
     // it for the prompt's first token after its multi-batch prefill).
     std::vector<float> run_head();
+    // The target's own top1-top2 margin at every token the last generate()
+    // call emitted, in emission order.  Empty unless the run was made with
+    // margin recording on (engine_config::spec_margins or PF_SPEC_MARGIN=1).
+    //
+    // This is the oracle the speculative paths are judged by: a difference
+    // from the plain greedy stream is a near-tie (and therefore benign) exactly
+    // when the margin at that step is below specq::kNearTieMargin.  See
+    // src/engine/spec/spec_quality.h.
+    const std::vector<float> & spec_margins() const {
+        return spec_margins_;
+    }
+    // Record one emitted token's margin.  A no-op when recording is off.
+    void note_margin(float m) {
+        if (spec_margin_on_) {
+            spec_margins_.push_back(m);
+        }
+    }
+    // The margin of one host logits row, recorded for the token it produced.
+    void note_margin_of(const float * row, int n) {
+        if (spec_margin_on_) {
+            spec_margins_.push_back(specq::top2_margin(row, n));
+        }
+    }
     // run the prefill forward without a graph (diagnostics / fallback)
 
     // ---- simple single-sequence API (kept for tests / CLI) ----

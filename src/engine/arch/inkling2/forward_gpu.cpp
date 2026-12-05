@@ -2143,6 +2143,12 @@ std::vector<int> inkling2_gpu_generate(model & m, tokenizer & tk, const std::vec
     std::vector<int> out;
     int pos = (int)prompt.size();
     for (int step = 0; step < gp.max_tokens; step++) {
+        // The margin of the row that picks this token (the near-tie oracle's
+        // measurement).  Taken before sample_token, which may fold a penalty or
+        // a bias into the row.
+        if (e.spec_margin_on_) {
+            e.note_margin_of(logits.data(), (int)logits.size());
+        }
         int tok = sample_token(logits.data(), (int)logits.size(), gp, ids, ss);
         if (!gp.ignore_eos && (tok == tk.eos_id || tok == tk.eot_id)) {
             break;
@@ -2188,6 +2194,21 @@ std::vector<int> inkling2_gpu_generate(model & m, tokenizer & tk, const std::vec
                     j++;
                 }
                 const int bonus = (int)e.mtp.h_argmax[j];
+                // The margin of every verify row this cycle emitted from: the
+                // oracle that separates a near-tie flip from a confident one.
+                // cand[r] is row r's argmax (that is what the accept test
+                // compared) and the bonus is row j's argmax, so row r's margin
+                // belongs to the (r+1)-th emitted token of this cycle.
+                std::vector<float> row_margin;
+                if (e.spec_margin_on_) {
+                    const int nrows = j + 1;
+                    std::vector<float> host((size_t)nrows * (size_t)s.vocab);
+                    e.dev_queue(0).memcpy(host.data(), s.batch_logits, host.size() * sizeof(float)).wait();
+                    row_margin.resize((size_t)nrows);
+                    for (int r = 0; r < nrows; r++) {
+                        row_margin[(size_t)r] = specq::top2_margin(host.data() + (size_t)r * (size_t)s.vocab, s.vocab);
+                    }
+                }
                 if (si::env::flag("PF_DSPARK_STEP")) {
                     static int tot = 0, cyc = 0; tot += j; cyc++;
                     std::fprintf(stderr, "[dstep] pos=%d acc=%d bonus=%d | acc_rate=%.2f (%d/%d)\n", pos, j, bonus, (double)tot/cyc, tot, cyc);
@@ -2198,6 +2219,9 @@ std::vector<int> inkling2_gpu_generate(model & m, tokenizer & tk, const std::vec
                         break;
                     }
                     const int ct = cand[(size_t)r];
+                    if (e.spec_margin_on_) {
+                        e.note_margin(row_margin[(size_t)r]);
+                    }
                     out.push_back(ct);
                     ids.push_back(ct);
                     if ((!gp.ignore_eos && (ct == tk.eos_id || ct == tk.eot_id)) || (cb && !cb(ct))) {
@@ -2209,11 +2233,14 @@ std::vector<int> inkling2_gpu_generate(model & m, tokenizer & tk, const std::vec
                 }
                 // Restore the target to the accepted prefix.  The verify wrote
                 // pos..pos+j (anchor + accepted candidates + one stale row); the
-                // plain step below rewrites pos+j with the last accepted token
-                // and produces the bonus from the SAME single-row forward plain
-                // decode uses, so the emitted stream is byte-identical to
-                // non-speculative greedy.  The batched verify only decided HOW
-                // MANY candidates to take; it never supplies an emitted token.
+                // plain step below rewrites pos+j with the last accepted token.
+                // The emitted stream is greedy-equivalent in INTENT, not
+                // byte-identical: the bonus comes from the BATCHED verify's
+                // argmax, which sums in a different order than the single-row
+                // forward a plain decode uses, so a near tie can flip and the
+                // continuation branches.  The batched verify only decided HOW
+                // MANY candidates to take; the tokens it kept are the target's
+                // own argmax on each row.
                 dspark_rollback(s, j);
                 dspark_inject(s, j + 1, pos);
                 pos += j + 1;
@@ -2221,6 +2248,9 @@ std::vector<int> inkling2_gpu_generate(model & m, tokenizer & tk, const std::vec
                     break;
                 }
                 tok = bonus;
+                if (e.spec_margin_on_) {
+                    e.note_margin(row_margin[(size_t)j]);
+                }
                 out.push_back(tok);
                 ids.push_back(tok);
                 if ((!gp.ignore_eos && (tok == tk.eos_id || tok == tk.eot_id)) || (cb && !cb(tok))) {

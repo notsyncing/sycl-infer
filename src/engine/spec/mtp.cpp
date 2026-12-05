@@ -840,9 +840,13 @@ void engine::mtp_rollback(int j) {
 // less host work and bit-identical (ties resolve to the lowest index, matching
 // the host `v[i] > v[best]` scan), but do not expect it to show up in t/s.
 //
-// Speculative generation loop (greedy).  Emits exactly the tokens a plain greedy
-// decode would: the target's own sampled token is always the last one emitted
-// per cycle, so acceptance can only ever skip work, never change the output.
+// Speculative generation loop (greedy).  Emits the tokens a plain greedy
+// decode emits, up to the target's own near-ties: the target's own token is
+// always the last one emitted per cycle, so acceptance can only ever skip
+// work.  The stream is greedy-equivalent in INTENT, not byte-identical - the
+// verify is a batched forward and a plain decode is a single-row one, so the
+// two sum in a different order and a near-tie can flip (the margin at the
+// divergent step says whether that is benign: src/engine/spec/spec_quality.h).
 std::vector<int> engine::generate_mtp(const std::vector<int> & prompt, const gen_params & gp,
                                       const std::function<bool(int)> & cb, std::vector<float> * first_logits) {
     // Fall through to the plain decode when MTP is not enabled.  The constructor
@@ -859,6 +863,9 @@ std::vector<int> engine::generate_mtp(const std::vector<int> & prompt, const gen
     if (!gp.speculative_greedy()) {
         throw std::invalid_argument("MTP requires greedy sampling without logit penalties or bias");
     }
+    // The margin oracle describes THIS call (generate_impl clears it too, but
+    // this entry point is called directly by the spec test).
+    spec_margins_.clear();
     reset_single();
     const hparams & hp = m.hp;
     static const bool dbg_gen = si::env::flag("PF_DUMP_GEN");
@@ -1021,6 +1028,9 @@ std::vector<int> engine::generate_mtp(const std::vector<int> & prompt, const gen
         *first_logits = logits;
     }
     int pos = nprompt;
+    // The margin of the row that picks the first token.  Taken before
+    // sample_token, which may fold a penalty or a bias into the row.
+    note_margin_of(logits.data(), hp.n_vocab);
     int tok = sample_token(logits.data(), hp.n_vocab, gp, out, ss);
     if (si::env::flag("PF_MTP_DIAG") && nprompt >= 2) {
         // Run the MTP over the whole prompt (h=zeros, like the prefill pass) and
@@ -1570,6 +1580,20 @@ std::vector<int> engine::generate_mtp(const std::vector<int> & prompt, const gen
                 si::logf("  (mean accepted %.2f)\n", (double)j / steps_cyc);
             }
         }
+        // The margin of every verify row this cycle emitted from: the oracle
+        // that separates a near-tie flip from a confident one.  cand[i] is row
+        // i-1's argmax (that is what the accept test compared), and the bonus
+        // is row j's argmax, so row r's margin belongs to the (r+1)-th emitted
+        // token of this cycle.
+        std::vector<float> row_margin;
+        if (spec_margin_on_) {
+            const int nrows = j + 1;
+            dev_queue(0).memcpy(h_logits, d_logits, (size_t)nrows * hp.n_vocab * 4).wait();
+            row_margin.resize((size_t)nrows);
+            for (int r = 0; r < nrows; r++) {
+                row_margin[(size_t)r] = specq::top2_margin(h_logits + (size_t)r * hp.n_vocab, hp.n_vocab);
+            }
+        }
         // adopt the main model's token at the first mismatch (or past the drafts)
         {
             const float * row = h_logits + (size_t)j * hp.n_vocab;
@@ -1579,6 +1603,9 @@ std::vector<int> engine::generate_mtp(const std::vector<int> & prompt, const gen
                 if ((int)out.size() >= gp.max_tokens) {
                     pc_retire(0, blocks);
                     return out;
+                }
+                if (spec_margin_on_) {
+                    note_margin(row_margin[(size_t)(i - 1)]);
                 }
                 out.push_back(cand[(size_t)i]);
                 if (dbg_gen) {
@@ -1593,6 +1620,9 @@ std::vector<int> engine::generate_mtp(const std::vector<int> & prompt, const gen
                 break;
             }
             tok = bonus;
+            if (spec_margin_on_) {
+                note_margin(row_margin[(size_t)j]);
+            }
             out.push_back(tok);
             if (dbg_gen) {
                 si::logf("[mtp] cycle pos=%d accepted=%d bonus=%d\n", pos, j, tok);

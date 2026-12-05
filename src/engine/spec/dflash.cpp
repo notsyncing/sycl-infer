@@ -17,9 +17,16 @@
 //   5. rollback the target's recurrent state to the last accepted row
 //
 // The verify / rollback / accept half is shared with MTP (mtp_verify,
-// mtp_rollback), which is why the emitted stream is bit-identical to a plain
-// greedy decode: the target's own token is always emitted last per cycle, so
+// mtp_rollback), which is why the emitted stream is greedy-equivalent in
+// INTENT: the target's own token is always emitted last per cycle, so
 // acceptance can only ever skip work.
+//
+// "In intent", not "byte-identical": the verify is a batched forward and a
+// plain decode is a single-row one, so the two sum in a different order and
+// can differ in the last bits.  Where the target's own top1-top2 gap is small,
+// the argmax can legitimately flip and the continuation branches.  The margin
+// at the divergent step decides whether that is benign (src/engine/spec/
+// spec_quality.h); tests/engine/spec_oracle.h is the gate.
 //
 // The draft side is GPU-only (it reads its weights through the native/int8
 // stores in dnnl_gemm and runs the dflash.cpp kernels), so `--spec-type dflash2`
@@ -1854,6 +1861,9 @@ std::vector<int> engine::generate_dflash(const std::vector<int> & prompt, const 
     if (!gp.speculative_greedy()) {
         throw std::invalid_argument("DFlash2 requires greedy sampling without logit penalties or bias");
     }
+    // The margin oracle describes THIS call (generate_impl clears it too, but
+    // this entry point is called directly by the spec test).
+    spec_margins_.clear();
     reset_single();
     const hparams & hp = m.hp;
     sampler_state ss;
@@ -1901,6 +1911,9 @@ std::vector<int> engine::generate_dflash(const std::vector<int> & prompt, const 
         *first_logits = logits;
     }
     int pos = nprompt;
+    // The margin of the row that picks the first token.  Taken before
+    // sample_token, which may fold a penalty or a bias into the row.
+    note_margin_of(logits.data(), hp.n_vocab);
     int tok = sample_token(logits.data(), hp.n_vocab, gp, out, ss);
     out.push_back(tok);
     if ((!gp.ignore_eos && is_eos(tok)) || !cb(tok)) {
@@ -1945,6 +1958,20 @@ std::vector<int> engine::generate_dflash(const std::vector<int> & prompt, const 
         while (j < dfl.df_k_ && (int)mtp.h_argmax[j] == cand[(size_t)j + 1]) {
             j++;
         }
+        // The margin of every verify row this cycle emitted from: the oracle
+        // that separates a near-tie flip from a confident one.  cand[i] is row
+        // i-1's argmax (that is what the accept test compared), and the bonus
+        // is row j's argmax, so row r's margin belongs to the (r+1)-th emitted
+        // token of this cycle.
+        std::vector<float> row_margin;
+        if (spec_margin_on_) {
+            const int nrows = j + 1;
+            dev_queue(0).memcpy(h_logits, d_logits, (size_t)nrows * hp.n_vocab * 4).wait();
+            row_margin.resize((size_t)nrows);
+            for (int r = 0; r < nrows; r++) {
+                row_margin[(size_t)r] = specq::top2_margin(h_logits + (size_t)r * hp.n_vocab, hp.n_vocab);
+            }
+        }
         if (df_dbg()) {
             si::logf("[dflash] verify pos=%d anchor=%d cand:", pos, cand[0]);
             for (int i = 1; i < (int)cand.size(); i++) {
@@ -1976,6 +2003,9 @@ std::vector<int> engine::generate_dflash(const std::vector<int> & prompt, const 
                 }
                 return out;
             }
+            if (spec_margin_on_) {
+                note_margin(row_margin[(size_t)(i - 1)]);
+            }
             out.push_back(cand[(size_t)i]);
             if ((!gp.ignore_eos && is_eos(cand[(size_t)i])) || !cb(cand[(size_t)i])) {
                 for (int b : blocks) {
@@ -1989,6 +2019,9 @@ std::vector<int> engine::generate_dflash(const std::vector<int> & prompt, const 
             break;
         }
         tok = bonus;
+        if (spec_margin_on_) {
+            note_margin(row_margin[(size_t)j]);
+        }
         out.push_back(tok);
         if ((!gp.ignore_eos && is_eos(tok)) || !cb(tok)) {
             break;

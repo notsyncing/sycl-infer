@@ -292,6 +292,14 @@ engine::engine(const engine_config & cfg)
     // wrong answer rather than a disabled feature.
     build_rope_freqs(m.hp.n_rot, m.hp.rope_base);
     lt.lap("rope table");
+    // Margin recording: the target's own top1-top2 gap at every emitted token.
+    // It is the oracle the speculative paths are judged by (a difference from
+    // the plain greedy stream is benign exactly when the margin at that step
+    // is below specq::kNearTieMargin), so it is what turns "the streams must
+    // be identical" into a measured statement.  Off by default: the plain path
+    // already holds the row on the host, but a speculative path has to download
+    // the verify's rows.
+    spec_margin_on_ = cfg.spec_margins || si::env::flag("PF_SPEC_MARGIN");
     // MTP draft length: --mtp N (0/absent = off), PF_MTP as an env override.
     mtp.mtp_k = cfg.mtp_k;
     if (const char * em = si::env::str("PF_MTP")) {
@@ -4839,6 +4847,8 @@ std::vector<int> engine::generate_impl(const std::vector<int> & prompt, const mm
                                        bool allow_spec) {
     kv_scope kv_scope_(kv_k_, kv_v_);
     last_cached_tokens_.store(0, std::memory_order_relaxed);
+    // The margin oracle describes THIS call, so it starts empty on every one.
+    spec_margins_.clear();
     // DeepSeek-V4.1-Flash: a model-owned forward with no paged KV and no
     // seg_plan.  It carries its own per-sequence window/compressed caches and
     // Engram history, so the whole request is handed to its arch_ops row
@@ -4995,7 +5005,11 @@ std::vector<int> engine::generate_impl(const std::vector<int> & prompt, const mm
     static const bool argmax_dev = si::env::i32("PF_Q4_ARGMAX_DEV", 1) != 0;
     const bool use_dev_argmax = argmax_dev && aops_ && aops_->device_argmax && !cpu_mode
                                 && !(multi_dev && dev_kind_[(size_t)0] == static_cast<int>(device_kind::cpu))
-                                && dbg_lg == nullptr && gp.speculative_greedy() && !gp.wants_logprobs();
+                                && dbg_lg == nullptr && gp.speculative_greedy() && !gp.wants_logprobs()
+                                // Margin recording needs the row on the host.  The
+                                // device argmax picks the same token (same tie
+                                // rule), so this costs time, not correctness.
+                                && !spec_margin_on_;
     // The model-owned decode forward reads this to enqueue the argmax into the
     // same submission as the rest of the mode-0 forward (see fetch_argmax).
     // The guard clears it on every exit, including an exception from the emit
@@ -5024,6 +5038,9 @@ std::vector<int> engine::generate_impl(const std::vector<int> & prompt, const mm
             }
         }
         const auto t_arg = arg_time ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        // The margin of the row that is about to pick the token.  Taken before
+        // sample_token, which may fold a penalty or a bias into the row.
+        note_margin_of(logits.data(), hp.n_vocab);
         const int tok = use_dev_argmax ? fetch_argmax(0) : sample_token(logits.data(), hp.n_vocab, gp, out, ss);
         if (arg_time) {
             arg_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_arg).count();
