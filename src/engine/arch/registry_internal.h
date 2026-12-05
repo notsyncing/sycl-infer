@@ -36,6 +36,7 @@ struct arch_ops_registry {
     static std::vector<int> ds41_generate(engine &, const std::vector<int> &, const mm_prompt *, const gen_params &,
                                           const std::function<bool(int)> &, std::vector<float> *, size_t *);
     static void inkling2_setup(engine &);
+    static void inkling2_draft_setup(engine &, const std::string &);
     static void inkling2_destroy(engine &);
     static std::vector<int> inkling2_generate(engine &, const std::vector<int> &, const mm_prompt *,
                                               const gen_params &, const std::function<bool(int)> &,

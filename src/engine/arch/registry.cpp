@@ -50,6 +50,7 @@ const arch_ops kArchOps[] = {
         .host_keep_routed_experts = false,
         .dense_store = nullptr,
         .configure = nullptr,
+        .draft_setup = &arch_ops_registry::inkling2_draft_setup,
         .setup = &arch_ops_registry::inkling2_setup,
         .prefault = nullptr,
         .setup_weights = nullptr,

@@ -55,15 +55,15 @@ GENERIC_FILES = [
 # Rules applied to the comment-and-string-stripped text.
 STRIPPED_RULES = [
     re.compile(r"\b(hc_fwd|ds41_fwd)\s*\("),
-    re.compile(r"\b(qwen35|qwen35moe|qwen4exp|qwen2vl|deepseek41)\b"),
+    re.compile(r"\b(qwen35|qwen35moe|qwen4exp|qwen2vl|deepseek41|inkling2)\b"),
     re.compile(r"\bq4_[a-zA-Z0-9_]+"),
     re.compile(r"\bds41_[a-zA-Z0-9_]+"),
     # The per-model state members themselves: a generic file must reach them
     # only through an arch_ops hook, never name the composed state.
-    re.compile(r"\b(q4x_|ds41x_)\b"),
+    re.compile(r"\b(q4x_|ds41x_|ink2x_)\b"),
     # The forward-kind enum is a dispatch decision, so naming a model-owned
     # kind is a branch the arch_ops row should own.
-    re.compile(r"\bmodel_profile::fwd_kind::(hc_ple_qsa|deepseek41)\b"),
+    re.compile(r"\bmodel_profile::fwd_kind::(hc_ple_qsa|deepseek41|inkling2)\b"),
     re.compile(r"\barch_profile\b"),
 ]
 

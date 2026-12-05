@@ -474,12 +474,12 @@ engine::engine(const engine_config & cfg)
             mtp.mtp_on = false;
             mtp.mtp_k = 0;
         }
-        if (mp_->fwd == model_profile::fwd_kind::inkling2) {
-            // Inkling-2's DSpark drafter is loaded by the arch's own GPU setup:
-            // its weights go into the per-device oneDNN stores that setup
-            // creates, and its target taps are captured by the model-owned
-            // forward.  Nothing generic can be sized before those exist.
-            si::logf("[dspark] %s: drafter %s loaded by the arch forward\n", mp_->key, cfg.draft_path.c_str());
+        if (aops_ && aops_->draft_setup) {
+            // A model-owned forward owns its drafter: it captures its own
+            // target taps and sizes its own device stores, so nothing generic
+            // can load the drafter for it.  The arch announces it here and
+            // loads it in its own setup.
+            aops_->draft_setup(*this, cfg.draft_path);
         } else {
             setup_dflash(cfg.draft_path);
             if (!dfl.dflash_on_) {

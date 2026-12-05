@@ -2,6 +2,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <string>
 #include <vector>
 #include "model_profile.h"
 
@@ -48,6 +49,11 @@ struct arch_ops {
     // ctor config resolution that is a property of the architecture (a model
     // profile's budget / tail-skip defaults), run once after the profile is known.
     void (*configure)(engine &, const engine_config &) = nullptr;
+    // The architecture owns the speculative drafter: a model-owned forward that
+    // captures its own target taps and sizes its own device stores, so nothing
+    // generic can load the drafter for it.  A null hook means the generic
+    // DFlash2 path owns the drafter.
+    void (*draft_setup)(engine &, const std::string & draft_path) = nullptr;
     void (*setup)(engine &) = nullptr;                       // constructor: build_graphs / model-owned allocation / device state
     void (*prefault)(engine &) = nullptr;                    // model-owned page prefault
     void (*setup_weights)(engine &, bool has_gpu) = nullptr; // model-owned dense stores

@@ -44,6 +44,14 @@ void arch_ops_registry::inkling2_setup(engine & e) {
     e.ink2x_.gpu = inkling2_gpu_create(e);
 }
 
+void arch_ops_registry::inkling2_draft_setup(engine & e, const std::string & path) {
+    // Inkling-2's DSpark drafter is loaded by the arch's own GPU setup: its
+    // weights go into the per-device oneDNN stores that setup creates, and its
+    // target taps are captured by the model-owned forward.  Nothing generic can
+    // be sized before those exist, so the arch owns the drafter end to end.
+    si::logf("[dspark] %s: drafter %s loaded by the arch forward\n", e.mp_->key, path.c_str());
+}
+
 void arch_ops_registry::inkling2_destroy(engine & e) {
     if (e.ink2x_.gpu) {
         inkling2_gpu_destroy(e.ink2x_.gpu);
