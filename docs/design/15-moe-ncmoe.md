@@ -135,6 +135,41 @@ prefill 的 oracle 不变（pp512 11171 / pp16384 1204 / pp65536 4779），MoE �
 这与文件里早已记录的"批处理会翻转近似平局"是同一类变化。MTP / DFlash 的 verify 是 **mode 2**
 （k+1 行的批），所以仍用 prefill 的 tile，不受影响。
 
+#### 3.4.1 SB128：把 32 B/组的权重读取换成 128 B/superblock（`PF_MOE_SB128`）
+
+**问题**。`moe_dp4a_w` 让一个 8-lane slice 拥有一个 32 值组：lane `l` 读 `qs` 的 4 字节
+（值 `4l..4l+3`），8 lane 拼成 32 字节。但 Q4_K 的 `qs[128]` 是四块 32 B，**块 j 的低 nibble 是
+组 2j、高 nibble 是组 2j+1**，两者共享同一个 `(scale,min)`——于是每处理一对相邻组，同一个 32 B
+块被读了两遍。四块 = 一次 warp 的 4 条 32 B 事务。
+
+**改法**。一个 lane 取 `qs + 32*(l>>1) + 16*(l&1)` 的一个 `uint4`（16 B = 16 个低 nibble + 16 个高
+nibble），8 lane 拼成整个 `qs[128]` 的连续 128 B，读一次；dp4a 数量不变，只是每组 4 个 dp4a/半。
+探针 `dev/probe_moe_sb` 在真实 decode pair 数上（A770，M=1/C=2/NSG=16，与 case 58 同形）：
+gate/up **1.25–1.78x**（n_pairs 16/32），down 1.08–1.35x；`max|A−B|/max|A|` 5e-7（只是 fp32 重排）。
+
+**门控与边界**。SB128 只给 **Q4_K + KC==0 + decode**（`dec && QT==12`），因为 M=8 的 prefill
+tile 和 down 投影在它下面**回归**（探针 down prefill 0.84x）；Q5_K/Q6_K 的块头布局不同，不接。
+A770 上默认**开**（`moe.sb128 = 1`，实测 banked 配置中性、all-raw +3%），其他卡默认关；`PF_MOE_SB128` 是 A/B；`test_moe_grp_sb128`
+是 oracle（对 `quant.h` 的反量化，rel 2e-8..2e-6，A770）。
+
+**为什么这是内存优化而不是速度优化**。35B A3B 在 A770 默认 decode 里，两张卡的 bank 决策
+都是 **"keep gate/up u4, down raw"**（默认配置不为 down 建 bank，理由见下）。两个 bank 各自的
+账（实测日志，两卡都一样，卡1 的 down 略小）：
+
+| 投影 | bank 占用 | raw 占用 | bank 相对 raw |
+|---|---:|---:|---:|
+| gate/up u4 | 6400 MB | 5760 MB | **+640 MB/卡** |
+| down int8 | 5760/4896 MB | 3520/2992 MB | **+2240/+1904 MB**（更大） |
+
+**gate/up 的 u4 bank 比它替代的 raw Q4_K 多占 640 MB/卡**（u4 store 0.625 B/w 对 Q4_K 的
+0.5625），所以撤掉它、换回 raw gate/up 只省 **640 MB/卡**——不是 2 GiB。**down 的 int8 bank
+比 raw 还大**得多（int8 1.06 B/w 对 raw Q4_K/Q5_K 的 0.56–0.75），它是"多花内存换 prefill 速度"
+的选项，默认根本不建；只有强行 `PF_MOE_DOWN_I8` 把 down 也 bank 起来时才会多占 2 GB 级内存，
+那不是可以"省"的部分。SB128 让 raw 的 gate/up 追到接近 bank 的吞吐（全 raw 只慢 ~2.4%），
+于是可以选择撤掉 u4 bank：**每卡省 640 MB**，启动少一次 ~13 s 的 pack，代价 ~2.4% decode。
+它是可选的取舍，不是免费收益。`PF_MOE_TIME` 在 command graph 下**不归因**（它只看到 capture，
+`calls` = capture 次数），做 decode 归因必须加 `PF_NOGRAPH=1`。
+
 ---
 
 ## 4. ncmoe 切分：固定部分在 GPU，可变部分在 CPU

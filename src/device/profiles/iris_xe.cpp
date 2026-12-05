@@ -157,6 +157,7 @@ static const profile iris_xe = {
         .tiled = 0,
         .gu_tile = 0,
         .dn_tile = 128,
+        .sb128 = 0,      // PF_MOE_SB128: off until an end-to-end A/B pins it
         .w4_qfuse = 0,
     },
 };

@@ -336,7 +336,7 @@ void report(const profile & p, const char * how, bool warn_unknown) {
                 "      shapes: gemv_rows_per_wg=%d rmsnorm_wg=%d gdn(cols=%d warps=%d vec_max=%d)\n"
                 "      gemv: w4_rows_per_wg=%d q8_split_rows=%d f32_split_rows=%d\n"
                 "      moe: cfg gate=%d down=%d dec=%d flat=%d/%d dp4a=%d/%d "
-                "ring=%d pf_wmin=%d\n"
+                "ring=%d pf_wmin=%d sb128=%d\n"
                 "      attn: gather_red=%d (max %d) vec=%d xmx=%d xmx_min_keys=%d "
                 "split_keys=%d dec_group=%d vit_tile=%d gather_q=%d dflash_slices=%d kv_rot=%d\n"
                 "      weights: w4=%d k5=%d cb4=%d dp4a=%d gemm_dnnl=%d dpas=%d\n",
@@ -347,7 +347,7 @@ void report(const profile & p, const char * how, bool warn_unknown) {
                 p.shape.gdn_warps_per_wg, p.shape.gdn_vec_max_rows,
                 p.shape.w4_rows_per_wg, p.shape.q8_rows, p.shape.f32_rows,
                 p.moe.cfg_gate, p.moe.cfg_down, p.moe.cfg_dec, p.moe.flat, p.moe.flat_dec,
-                p.moe.dp4a, p.moe.dp4a_dec, p.moe.upload_ring, p.moe.pf_wmin,
+                p.moe.dp4a, p.moe.dp4a_dec, p.moe.upload_ring, p.moe.pf_wmin, p.moe.sb128,
                 p.attn.xmx_gather_red,
                 p.attn.xmx_gather_red_max, p.attn.vec, p.attn.xmx, p.attn.xmx_min_keys,
                 p.attn.split_keys, p.attn.dec_group, p.attn.vit_tile, p.attn.xmx_gather_q,

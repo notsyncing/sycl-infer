@@ -156,6 +156,7 @@ static const profile arc_140v = {
         .tiled = 1,
         .gu_tile = 32,
         .dn_tile = 96,
+        .sb128 = 0,      // PF_MOE_SB128: off until an end-to-end A/B pins it
         .w4_qfuse = 1,
     },
 };

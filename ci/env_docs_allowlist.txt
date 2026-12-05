@@ -35,7 +35,6 @@ PF_MOE_DUMP                    # one-off diagnostic / A/B instrumentation
 PF_MOE_GRPDBG                  # one-off diagnostic / A/B instrumentation
 PF_MOE_RT_CHK_DEC              # one-off diagnostic / A/B instrumentation
 PF_MOE_RT_TIME                 # one-off diagnostic / A/B instrumentation
-PF_MOE_TIME                    # one-off diagnostic / A/B instrumentation
 PF_MOE_VERIFY                  # one-off diagnostic / A/B instrumentation
 PF_MTP_HEAD_SPLIT_DEBUG        # one-off diagnostic / A/B instrumentation
 PF_MTP_SNAP1                   # one-off diagnostic / A/B instrumentation

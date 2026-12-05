@@ -216,6 +216,47 @@ costs extra step time.
 The profiling queue property is opt-in and off by default: on oneAPI 2026.2 it costs 0.133 ms
 per launch instead of 0.0055 ms (24x), which is why mode-2 prefill submits unprofiled.
 
+### 4.2.1 Grouped expert GEMM: 128-byte superblock fetch (`PF_MOE_SB128`)
+
+Measured 2026-12-05 on the 35B A3B / 2×A770 (same Release AOT `acm-g10`, i8 KV, ctx 512,
+`--max-slots 1`).  The default config keeps the u4 gate/up bank on both cards and runs the raw
+grouped kernel only for card0's down, so SB128 barely moves it; the all-raw config is where the
+grouped kernel does all the expert work.
+
+| config | decode ms/token | vs baseline |
+|---|---:|---:|
+| default banks (shipped) | **21.96** | — |
+| all raw, SB128 off | 23.15 | +5.4 % |
+| all raw, SB128 on | **22.48** | +2.4 % (SB128 recovers 3 % of the raw penalty) |
+
+The cells use the CLI differencing `wall(64) − wall(16)` (16/64-token gens, prefill cancels) on
+`--max-slots 1`, ctx 512.  The banked row is the shipped default; the two raw rows drop
+`PF_MOE_BANK_AUTO=0 PF_MOE_U4BANK=0 PF_MOE_DOWN_I8=0`.  The isolated microbench
+(`dev/probe_moe_sb`, the real decode tile M=1/C=2/NSG=16) puts the fetch at 1.25–1.78x for
+gate/up at 16–32 pairs and 1.08–1.35x for down, but the end-to-end step is dominated by router,
+CSR and attention, so it lands at ~3 % on the raw path and 0 on the banked one.
+
+**The point of SB128 is (a little) VRAM and startup, not speed.**  The two expert banks cost
+very differently against the raw planes they replace (measured log, both cards):
+
+| projection | bank | raw | bank costs |
+|---|---:|---:|---:|
+| gate/up u4 | 6400 MiB | 5760 MiB | **+640 MiB/card** |
+| down int8 | 5760/4896 MiB | 3520/2992 MiB | **+2240/+1904 MiB** (larger) |
+
+So the **only** bank whose removal saves memory is gate/up, and it saves **640 MiB/card**, not the
+2+ GiB a both-banks-on comparison suggests.  The down int8 bank is *bigger* than raw Q4_K/Q5_K
+(int8 is 1.06 B/w vs 0.56-0.75) — it is a spend-memory-for-prefill-speed option and the default
+governor does not build it (`keep gate/up u4, down raw`).  SB128 makes the raw gate/up plane
+competitive (all-raw is ~2.4 % slower, table above) so dropping the u4 bank is a real choice:
+**640 MiB/card freed, ~13 s less packing per card, for ~2.4 % decode.**  Dropping it outright
+(`PF_MOE_U4BANK=0`) is **not yet shippable** on the loaded bench box: the governor then also sheds
+the down bank and the run dies in a oneDNN `i8 csr correction` allocation at ~3.3 GiB free — that
+OOM is identical with SB128 on and off, i.e. it is the bank drop, not this change.
+Correctness: `test_decode_vs_prefill` on the 35B passes 8/8 with SB128 on (same token streams,
+margins move by <1 logit — a near-tie-level accumulation change); `test_moe_grp_sb128` matches
+`quant.h` to rel 2e-8..2e-6.  Default is on for A770 (`moe.sb128 = 1`), off for the other profiles.
+
 ### 4.4 Qwen3.8-Flash-Next
 
 `Qwen3.8-Flash-Next-UD-Q4_K_XL` (4 shards, `qwen4exp`): 48 layers, 512 routed experts (top-10),

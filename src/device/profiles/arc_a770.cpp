@@ -144,6 +144,7 @@ static const profile arc_a770 = {
         .tiled = 1, // measured on A770: 35B prefill +21% @3.4k / +23% @16k, output byte-identical; PF_MOE_TILED=0 opts out
         .gu_tile = 0,
         .dn_tile = 128,
+        .sb128 = 1,      // measured on A770: neutral on the banked config, +3% all-raw (23.15->22.48 ms/tok); test_decode_vs_prefill 8/8, test_moe_grp_sb128 the oracle
         .w4_qfuse = 0,
     },
 };

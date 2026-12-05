@@ -1519,7 +1519,7 @@ static inline uint32_t moe_dp4a_w(const char * sb, int gb, int lane) {
 // the plain dot product.  It also decides the row index: gate/up quantize the
 // token rows, so a pair's row is pair/top_k, while down quantizes the pair rows
 // themselves.
-template <uint32_t QT, int FUSE, int M, int C, int NSG, int HOIST = 1, int KC = 0>
+template <uint32_t QT, int FUSE, int M, int C, int NSG, int HOIST = 1, int KC = 0, int SB128 = 0>
 static void moe_grp_impl(queue & q, const char * w0, const char * w1, size_t plane0, size_t plane1,
                          const int32_t * slot_map, const int32_t * off, const int32_t * pair,
                          const int32_t * active, const int32_t * n_active, int n_act_max, int n_expert,
@@ -1830,6 +1830,88 @@ static void moe_grp_impl(queue & q, const char * w0, const char * w1, size_t pla
                     // superblock loop is 99% of the kernel: measured 51 ms rolled vs
                     // 0.18 ms with the loop removed, and the loads - not the dp4a -
                     // are what is being waited on.
+                    if constexpr (SB128) {
+                        // 128-byte superblock per 8-lane slice (Q4_K only).
+                        // Each lane takes ONE uint4 = 16 bytes at qs + 32*b +
+                        // 16*h, b = lane>>1, h = lane&1.  The 16 low nibbles are
+                        // 16 values of group 2b and the 16 high nibbles are 16
+                        // values of group 2b+1, so the eight lanes of the slice
+                        // together read qs[128] exactly ONCE (128 bytes for 256
+                        // values) instead of the baseline's twice - the same
+                        // 32-byte block is re-read for the even and the odd
+                        // group there.  dp4a count is unchanged; the weight
+                        // traffic is halved, which is the measured 1.25-1.78x on
+                        // the 35B decode (dev/probe_moe_sb, max|A-B| rel 5e-7).
+                        // Only ever instantiated with QT==12 and KC==0: the
+                        // dispatch's `sb128` gate is `dec && QT == 12` and the
+                        // SB128 tile macro passes KC=0.  SB128 is never combined
+                        // with the Q5_K/Q6_K extractors or SLM staging.
+                        const int bblk = lane >> 1, hblk = lane & 1;
+                        const int gl = 2 * bblk, gh = gl + 1;
+                        uint4 wv[FUSE][C];
+                        float scl[FUSE][C], mnl[FUSE][C], sch[FUSE][C], mnh[FUSE][C];
+    #pragma unroll
+                        for (int f = 0; f < FUSE; f++) {
+    #pragma unroll
+                            for (int c = 0; c < C; c++) {
+                                const int n = n0 + c;
+                                const char * sbp = sbbase[f][c];
+                                if (n < N) {
+                                    const auto * x = (const block_q4_K *) sbp;
+                                    wv[f][c] = *reinterpret_cast<const uint4 *>(x->qs + 32 * bblk + 16 * hblk);
+                                    moe_grp_sc<QT>(sbp, gl, lane, dv[f][c], dmv[f][c], scl[f][c], mnl[f][c]);
+                                    moe_grp_sc<QT>(sbp, gh, lane, dv[f][c], dmv[f][c], sch[f][c], mnh[f][c]);
+                                } else {
+                                    wv[f][c] = uint4(0, 0, 0, 0);
+                                    scl[f][c] = mnl[f][c] = sch[f][c] = mnh[f][c] = 0.f;
+                                }
+                            }
+                        }
+                        const int gbase = koff / 32 + sbi * 8;
+    #pragma unroll
+                        for (int m = 0; m < M; m++) {
+                            if (m >= np) {
+                                continue;
+                            }
+                            const int pr2 = (m < np) ? pair[i0 + m] : 0;
+                            const int trow = HOIST ? trowv[m] : ((FUSE == 2) ? (pr2 / top_k) : pr2);
+                            const int8_t * xr = xq + (size_t)trow * (size_t)K;
+                            const uint32_t * xl =
+                                reinterpret_cast<const uint32_t *>(xr + (size_t)(gbase + gl) * 32 + 16 * hblk);
+                            const uint32_t * xh =
+                                reinterpret_cast<const uint32_t *>(xr + (size_t)(gbase + gh) * 32 + 16 * hblk);
+                            const float Al = moe_h2f(asa[(size_t)trow * (size_t)ng + gbase + gl]);
+                            const float Ah = moe_h2f(asa[(size_t)trow * (size_t)ng + gbase + gh]);
+    #pragma unroll
+                            for (int f = 0; f < FUSE; f++) {
+    #pragma unroll
+                                for (int c = 0; c < C; c++) {
+                                    const uint4 w = wv[f][c];
+                                    int32_t qdl = 0, qdh = 0, sl = 0, sh = 0;
+                                    qdl = dp4a_s8u8((int32_t)xl[0], w.x() & 0x0F0F0F0Fu, qdl);
+                                    qdl = dp4a_s8u8((int32_t)xl[1], w.y() & 0x0F0F0F0Fu, qdl);
+                                    qdl = dp4a_s8u8((int32_t)xl[2], w.z() & 0x0F0F0F0Fu, qdl);
+                                    qdl = dp4a_s8u8((int32_t)xl[3], w.w() & 0x0F0F0F0Fu, qdl);
+                                    qdh = dp4a_s8u8((int32_t)xh[0], (w.x() >> 4) & 0x0F0F0F0Fu, qdh);
+                                    qdh = dp4a_s8u8((int32_t)xh[1], (w.y() >> 4) & 0x0F0F0F0Fu, qdh);
+                                    qdh = dp4a_s8u8((int32_t)xh[2], (w.z() >> 4) & 0x0F0F0F0Fu, qdh);
+                                    qdh = dp4a_s8u8((int32_t)xh[3], (w.w() >> 4) & 0x0F0F0F0Fu, qdh);
+                                    sl = dp4a_s8u8((int32_t)xl[0], 0x01010101u, sl);
+                                    sl = dp4a_s8u8((int32_t)xl[1], 0x01010101u, sl);
+                                    sl = dp4a_s8u8((int32_t)xl[2], 0x01010101u, sl);
+                                    sl = dp4a_s8u8((int32_t)xl[3], 0x01010101u, sl);
+                                    sh = dp4a_s8u8((int32_t)xh[0], 0x01010101u, sh);
+                                    sh = dp4a_s8u8((int32_t)xh[1], 0x01010101u, sh);
+                                    sh = dp4a_s8u8((int32_t)xh[2], 0x01010101u, sh);
+                                    sh = dp4a_s8u8((int32_t)xh[3], 0x01010101u, sh);
+                                    acc[m][f][c] = sycl::fma(Al * scl[f][c], (float)qdl, acc[m][f][c]);
+                                    acc[m][f][c] = sycl::fma(-Al * mnl[f][c], (float)sl, acc[m][f][c]);
+                                    acc[m][f][c] = sycl::fma(Ah * sch[f][c], (float)qdh, acc[m][f][c]);
+                                    acc[m][f][c] = sycl::fma(-Ah * mnh[f][c], (float)sh, acc[m][f][c]);
+                                }
+                            }
+                        }
+                    } else {
     #pragma unroll
                     for (int gg = 0; gg < 8; gg++) {
                         const int g = koff / 32 + sbi * 8 + gg;
@@ -1896,6 +1978,7 @@ static void moe_grp_impl(queue & q, const char * w0, const char * w1, size_t pla
                             }
                         }
                     } // gg
+                    } // SB128
                     } // sbi
                     if constexpr (KC > 0) {
                         // every thread must arrive before the next chunk restages
@@ -2351,6 +2434,16 @@ static bool moe_grp_go(queue & q, const char * w0, const char * w1, size_t plane
     // (cases 58 and 59 are those two tiles)
     const int cfg_resolved = moe_cfg_for(q, FUSE == 1, dec);
     const int cfg = dec ? (cfg_resolved ? cfg_resolved : ((n_pairs <= top_k) ? 58 : 59)) : cfg_resolved;
+    // SB128: one 128-byte superblock read per 8-lane slice instead of one
+    // 32-byte group (the baseline's even/odd groups re-read the same block).
+    // A DECODE-only win (measured 1.25-1.78x for gate/up on the 35B,
+    // dev/probe_moe_sb) and a regresssion for the M=8 prefill down tile (0.84x),
+    // so it is gated to Q4_K + KC==0 + a decode step.  The profile default is
+    // off until an end-to-end A/B pins it; PF_MOE_SB128 is the A/B switch.
+    // Not a `static const`: this is per queue, and a heterogeneous --layer-map
+    // can put a card with the profile bit on next to one without.
+    const si::dev::profile & sdp = si::dev::for_queue(q);
+    const bool sb128 = dec && QT == 12 && si::dev::profile_flag(q, "PF_MOE_SB128", sdp.moe.sb128 != 0);
 #define SI_MOE_TILE5(MV, NSGV, CV, HV)                                                                                       \
     do {                                                                                                                 \
         constexpr int NSG = NSGV, C = CV, RB = NSG * C;                                                                  \
@@ -2368,6 +2461,25 @@ static bool moe_grp_go(queue & q, const char * w0, const char * w1, size_t plane
         return true;                                                                                                     \
     } while (0)
 #define SI_MOE_TILE3(MV, NSGV, CV) SI_MOE_TILE5(MV, NSGV, CV, 1)
+// SB128 form: identical tile, but the 128-byte superblock fetcher.  Only ever
+// reached with QT==12 and KC==0: `sb128` is `dec && QT == 12` and this macro
+// passes KC=0.
+#define SI_MOE_TILE_SB(MV, NSGV, CV)                                                                               \
+    do {                                                                                                           \
+        constexpr int NSG = NSGV, C = CV, RB = NSG * C;                                                            \
+        if ((K % 256) != 0 || (N % RB) != 0 || n_pairs <= 0 || n_expert <= 0) {                                    \
+            return false;                                                                                          \
+        }                                                                                                          \
+        if (dbg) {                                                                                                 \
+            si::logf("[grp] qt=%u M=%d C=%d NSG=%d SB128=1 RB=%d K=%d N=%d grid=%zu n_expert=%d n_pairs=%d\n",     \
+                     (unsigned)QT, MV, C, NSG, RB, K, N,                                                           \
+                     (size_t)((n_pairs + MV - 1) / MV + n_expert) * (size_t)(N / RB), n_expert, n_pairs);           \
+        }                                                                                                          \
+        moe_grp_impl<QT, FUSE, MV, C, NSG, 1, 0, 1>(q, w0, w1, plane0, plane1, slot_map, off, pair, active,        \
+                                                    n_active, n_act_max, n_expert, n_pairs, flat, xq, asa, xs,     \
+                                                    out, out_stride, K, N, top_k, persist);                        \
+        return true;                                                                                               \
+    } while (0)
 #define SI_MOE_TILE6(MV, NSGV, CV, HV, KCV)                                                                               \
     do {                                                                                                                 \
         constexpr int NSG = NSGV, C = CV, RB = NSG * C;                                                                  \
@@ -2385,6 +2497,13 @@ static bool moe_grp_go(queue & q, const char * w0, const char * w1, size_t plane
         return true;                                                                                                     \
     } while (0)
 #define SI_MOE_TILE(NSGV, CV) SI_MOE_TILE3(16, NSGV, CV)
+    // SB128 takes over the two decode tiles (the auto-resolved 58/59).  A forced
+    // non-decode cfg is left on the baseline form: the M=8 prefill tile and the
+    // down projection regress under it, so only the decode shapes opt in.
+    if (sb128) {
+        if (cfg == 58) SI_MOE_TILE_SB(1, 16, 2);
+        if (cfg == 59) SI_MOE_TILE_SB(2, 16, 2);
+    }
     switch (cfg) {
     case 1: SI_MOE_TILE(32, 2);   // 256 thr, 64 col
     case 2: SI_MOE_TILE(16, 1);   // 128 thr, 16 col

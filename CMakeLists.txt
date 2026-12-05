@@ -826,6 +826,7 @@ si_add_test(test_dp4a        tests/backend/gpu/kernels/test_dp4a_gemm.cpp)
 si_add_test(test_moe_kernels tests/backend/gpu/kernels/test_moe_kernels.cpp)
 si_add_test(test_moe_tiled   tests/backend/gpu/kernels/test_moe_tiled.cpp)
 si_add_test(test_moe_grp_q6  tests/backend/gpu/kernels/test_moe_grp_q6.cpp)
+si_add_test(test_moe_grp_sb128 tests/backend/gpu/kernels/test_moe_grp_sb128.cpp)
 si_add_test(test_moe_ref tests/model/test_moe_ref.cpp)
 si_add_test(test_dflash_kernels tests/backend/gpu/kernels/test_dflash_kernels.cpp)
 si_add_test(test_dspark_kernels tests/backend/gpu/kernels/test_dspark_kernels.cpp)
@@ -973,7 +974,7 @@ if(BUILD_TESTING)
         # These kernel tests need the GPU but no model; they were built and
         # never registered, so a regression could only be found by running the
         # binary by hand.
-        foreach(name IN ITEMS test_kernel_units test_kernel_units_native test_kernel_units_moe_qsa test_kernel_units_moe2 test_kernel_units_attn2 test_vit_m_bucket test_moe_kernels test_moe_tiled test_enc_own test_dflash_kernels test_dspark_kernels test_inkling_ops test_inkling_tower test_inkling2_units test_inkling2_moe_units)
+        foreach(name IN ITEMS test_kernel_units test_kernel_units_native test_kernel_units_moe_qsa test_kernel_units_moe2 test_kernel_units_attn2 test_vit_m_bucket test_moe_kernels test_moe_tiled test_moe_grp_q6 test_moe_grp_sb128 test_enc_own test_dflash_kernels test_dspark_kernels test_inkling_ops test_inkling_tower test_inkling2_units test_inkling2_moe_units)
             add_test(NAME ${name} COMMAND ${name})
             # GPU-only (no model), and test_moe_tiled is >15 min under JIT:
             # keep them out of -L hermetic so that label stays CPU-only and fast.

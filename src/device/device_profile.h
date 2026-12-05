@@ -271,6 +271,7 @@ struct profile {
         int gu_tile;     // PF_MOE_GU_TILE: banked prefill gate/up GEMM M, 0 = cost model
         int dn_tile;     // PF_MOE_DN_TILE: banked prefill down GEMM M
         int w4_qfuse;    // PF_W4_QFUSE: M=1 quantize+u4-GEMV fusion (narrow dense parts)
+        int sb128;       // PF_MOE_SB128: 128-byte superblock fetch on a decode (Q4_K)
     } moe;
 };
 

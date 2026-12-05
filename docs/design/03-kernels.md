@@ -102,6 +102,7 @@ fp32 scale，M=1 解码直接读，见 §5.2）、`w_raw`（原始 GGUF 字节�
 | | `row_gemv` / `tiled` | `moe.cpp` | Xe2 的 warp-per-row 单 token expert GEMV / tiled fp32-SLM prefill expert GEMM |
 | | `gu_tile` / `dn_tile` | banked prefill expert GEMM | 每卡实测的 gate/up 与 down M（0 = 代价模型） |
 | | `w4_qfuse` | 窄 dense GEMV | 把 M=1 的激活量化融进 u4 GEMV（Arc 140V 默认开） |
+| | `sb128` | `moe.cpp` 的 `moe_grp_go`（decode） | 分组 dp4a expert GEMM 用 128-byte superblock 读取（Q4_K decode；默认关，`PF_MOE_SB128` 是 A/B） |
 | `attn.*` | `vec` / `dec_group` | `gpu/kernels/attn.cpp` | 向量化经典 kernel / 分组 decode kernel 的默认（后者两卡都是 off，但理由相反，见 §7.4） |
 | | `xmx` / `xmx_min_keys` | `attn_xmx.cpp` | oneDNN prefill attention 开关与键数门槛 |
 | | `xmx_gather_red` / `xmx_gather_red_max` | `attn_xmx.cpp` | gather 一级 max 归约的工作组数与上限 |
