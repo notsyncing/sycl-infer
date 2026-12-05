@@ -84,6 +84,9 @@ const model_profile kDeepseek41Profile = {
         // default working set (hit rate ~ cap/rows), overridable per run.
         .engram_ram_mb_default = 8192,
         .keep_file_cache = true,
+        // The forward keeps its own compressed/latent caches in f32 with K == V
+        // (the MLA latent), so the shared --kv-type K:V cannot reach them.
+        .kv_type = "f32 (K==V latent)",
     },
 
     .rep = {
@@ -91,6 +94,9 @@ const model_profile kDeepseek41Profile = {
         // oneDNN-int8-convertible; the dense half is Q8_0/Q5_K/F32/BF16.
         .sin_w8 = false,
         .dnnl_int8 = false,
+        // The dense half still runs on oneDNN int8 GEMVs, through the arch's
+        // own store (the per-layer expert planes have no shared geometry).
+        .arch_dnnl_int8 = true,
         .raw_gemv_decode = true,
         .split_per_tensor_upload = true, // 6-shard split GGUF
     },
@@ -101,9 +107,15 @@ const model_profile kDeepseek41Profile = {
         .multimodal = true,
         .mm_owned_prefill = false,
         .why =
-            "no NextN block is bundled in the trunk shards (the DSpark drafter is a separate GGUF and "
-            "would need its own forward); multimodal is the deepseek41v mmproj (32-block vision tower, "
-            "3x3 merge projector, img_start/img_end/newline sentinels)",
+            "MTP and DFlash are off because no NextN block is bundled in the trunk shards (the DSpark "
+            "drafter is a separate GGUF and would need its own forward).  The forward owns the request "
+            "path: the compressed caches are per-sequence streams and the model is weight-bound (155 GiB "
+            "of text weights against 2x16 GiB of VRAM), so one sequence is the honest unit until a "
+            "multi-stream cache exists - which is also why there is one decode row and no concurrent "
+            "requests.  Logprobs are not offered on this path: the model-owned forward samples without "
+            "the logprob out-parameter.  Multimodal is the deepseek41v mmproj (32-block vision tower, "
+            "3x3 merge projector, img_start/img_end/newline sentinels).  The prefix cache is the HOST "
+            "forward's: the GPU forward reports cached_tokens = 0, so a GPU run re-prefills.",
     },
 
     .moe = model_profile::moe_owner::runtime_bank,

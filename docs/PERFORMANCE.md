@@ -317,8 +317,20 @@ qwen4exp decodes **one row per forward**; the scheduler caps it at one row and r
 sequences one at a time.  A 2-row forward is correct but **0.85x** the throughput of decoding
 the two sequences serially, because two prompts select ~20 distinct experts per layer against
 ~10 each and the routed-expert weight read doubles.  The 2-row form is therefore not used, and
-there is no batched q4 path at depth.  MTP is gated off for this model (the model profile
-declares it unsupported), so there is no speculative path to measure.
+there is no batched q4 path at depth.  MTP is gated off for this model, so there is no
+speculative path to measure - and the gate is not a formality:
+
+* **the plumbing is not there.**  The NextN head ships as a *separate* GGUF
+  (`mtp-Qwen3.8-Flash-Next-shared-Q4_K_M.gguf`, 32 tensors, `block_count 49`,
+  `nextn_shared_target_tensors`).  The engine's MTP head is bound from the **trunk** file's
+  `blk.N.nextn.*` tensors, and only the qwen35 loader binds those (`m.has_mtp`).  There is no
+  loader that takes a NextN head from a second file, and the model-owned HC/PLE/QSA forward has
+  no draft/verify hooks for the generic `mtp_verify`.  A CLI flag cannot flip a capability: the
+  profile gate prints `[mtp] qwen4exp: <why> - MTP disabled` and stays off.
+* **the measured cost is a no-go.**  `test_q4_verify` on this box (2x A770, AOT, the LM head
+  included): warm **271.1 / 343.6 / 437.0 / 429.8 / 509.6 / 498.1 ms** at n=1..6, against kill
+  lines of 190 ms (n=3) and 230 ms (n=5) - the verify alone costs 2.3x what the whole draft
+  path may spend.
 
 **Prefix cache (text-only, enabled by default).**  Measured on the same 2x A770 box with the JIT
 Release build that shipped the feature (one process, one run per cell, so these are not

@@ -112,19 +112,24 @@ void report(const model_profile & p) {
             "[model]   forward: %s, moe owner: %s\n"
             "[model]   residual: hyper-connections %s (%d streams, low rank %d)\n"
             "[model]   extras: ple %s, qsa %s (top_k %d, pool %d, idx %dx%d)\n"
-            "[model]   policy: max_decode_rows %d, prefill %s, prefix_cache %s, auto_layer_map %s, "
-            "md_splits %s, engram %zu MiB\n"
-            "[model]   weights: sin_w8 %s, dnnl_int8 %s, raw_gemv_decode %s, split_per_tensor_upload %s\n"
-            "[model]   capabilities: mtp %s, dflash %s, multimodal %s%s%s%s\n"
+            "[model]   policy: max_decode_rows %d, prefill %s, prefix_cache %s, auto_layer_map %s "
+            "(one_gpu %s), md_splits %s, engram %zu MiB, keep_file_cache %s, kv_type %s\n"
+            "[model]   weights: sin_w8 %s, dnnl_int8 %s, arch_dnnl_int8 %s, raw_gemv_decode %s, "
+            "split_per_tensor_upload %s, f32_gemm %s\n"
+            "[model]   capabilities: mtp %s, dflash %s, multimodal %s, mm_owned_prefill %s%s%s%s\n"
             "[model]   provenance: %s\n",
             p.key, p.name, fwd_kind_name(p.fwd), moe_owner_name(p.moe), yn(p.residual.hyper),
             p.residual.streams, p.residual.low_rank, yn(p.extras.ple), yn(p.extras.qsa), p.extras.qsa_top_k,
             p.extras.qsa_pool, p.extras.idx_heads, p.extras.idx_head_dim, p.policy.max_decode_rows,
             prefill_kind_name(p.policy.prefill), yn(p.policy.prefix_cache), yn(p.policy.auto_layer_map),
-            yn(p.policy.md_splits), p.policy.engram_ram_mb_default, yn(p.rep.sin_w8), yn(p.rep.dnnl_int8),
-            yn(p.rep.raw_gemv_decode), yn(p.rep.split_per_tensor_upload), yn(p.spec.mtp), yn(p.spec.dflash),
-            yn(p.spec.multimodal), (p.spec.why && *p.spec.why) ? " (" : "", (p.spec.why && *p.spec.why) ? p.spec.why : "",
-            (p.spec.why && *p.spec.why) ? ")" : "", p.provenance);
+            yn(p.policy.auto_layer_map_one_gpu), yn(p.policy.md_splits), p.policy.engram_ram_mb_default,
+            yn(p.policy.keep_file_cache),
+            (p.policy.kv_type && *p.policy.kv_type) ? p.policy.kv_type : "(shared --kv-type)",
+            yn(p.rep.sin_w8), yn(p.rep.dnnl_int8), yn(p.rep.arch_dnnl_int8), yn(p.rep.raw_gemv_decode),
+            yn(p.rep.split_per_tensor_upload), yn(p.rep.f32_gemm), yn(p.spec.mtp), yn(p.spec.dflash),
+            yn(p.spec.multimodal), yn(p.spec.mm_owned_prefill), (p.spec.why && *p.spec.why) ? " (" : "",
+            (p.spec.why && *p.spec.why) ? p.spec.why : "", (p.spec.why && *p.spec.why) ? ")" : "",
+            p.provenance);
 }
 
 } // namespace

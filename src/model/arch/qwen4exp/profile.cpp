@@ -80,9 +80,17 @@ const model_profile kQwen4ExpProfile = {
         .multimodal = true,
         .mm_owned_prefill = true,
         .why =
-            "qwen4exp's HC/PLE/QSA state has no draft/verify hooks and the trunk file carries no NextN "
-            "block, so MTP/DFlash are declared unsupported; the model-owned chunker carries the "
-            "per-chunk M-RoPE/img_row a multimodal prompt needs",
+            "MTP and DFlash are off.  The NextN head ships as a SEPARATE GGUF "
+            "(mtp-Qwen3.8-Flash-Next-shared-Q4_K_M.gguf, 32 tensors, block_count 49, "
+            "nextn_shared_target_tensors) and the engine's MTP head comes from the TRUNK file's "
+            "blk.N.nextn.* tensors - only the qwen35 loader binds those (m.has_mtp) - so there is no "
+            "loader that can take the NextN head from a second file, and the model-owned HC/PLE/QSA "
+            "forward has no draft/verify hooks for the generic mtp_verify either.  The measured cost "
+            "is a no-go in any case: the qwen4exp verify costs 257/416/497 ms at n=1/3/5 against kill "
+            "lines of 190/230 ms.  One decode row only: two rows select about twice the distinct "
+            "experts, the routed weight read doubles and batching measured 0.85x (208.1 vs 176.5 "
+            "ms/step on 2x A770 at the 17500 MB bank).  The model-owned chunker carries the per-chunk "
+            "M-RoPE/img_row a multimodal prompt needs.",
     },
 
     .moe = model_profile::moe_owner::runtime_bank,

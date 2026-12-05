@@ -11,6 +11,7 @@
 // The generic qwen35 / qwen35moe rows are also compared field by field: they are
 // separate consts (the exact-key assert forbids a shared "generic" key) but must
 // keep identical policy, or a change to one silently changes only one model.
+#include <cctype>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -110,12 +111,50 @@ int main() {
         // use) must state a specific reason, so "not implemented yet" cannot
         // masquerade as a supported model.  `max_decode_rows == 1` is an opt-out
         // from continuous batching (0 defers to the kMaxB ceiling).
+        //
+        // "Specific" is mechanical: the reason must talk about the mechanism it
+        // excuses.  One reason string cannot excuse every opt-out, so each
+        // opt-out has to find its own subject in it - a model that says "the
+        // file has no NextN block" does not thereby explain why its prefix
+        // cache is off.
+        const std::string why = row.prof->spec.why ? row.prof->spec.why : "";
+        auto mentions = [&](const char * what) {
+            std::string hay = why;
+            for (char & c : hay) {
+                c = (char)std::tolower((unsigned char)c);
+            }
+            std::string needle = what;
+            for (char & c : needle) {
+                c = (char)std::tolower((unsigned char)c);
+            }
+            return hay.find(needle) != std::string::npos;
+        };
         const bool has_opt_out = !row.prof->spec.mtp || !row.prof->spec.dflash
                                  || !row.prof->spec.multimodal || !row.prof->policy.prefix_cache
                                  || row.prof->policy.max_decode_rows == 1;
         if (has_opt_out) {
             CHECK(std::strlen(row.prof->spec.why) > 0u,
                   (what + " states why a shared mechanism is disabled").c_str());
+        }
+        if (!row.prof->spec.mtp) {
+            CHECK(mentions("nextn") || mentions("mtp"),
+                  (what + " says why MTP is off (the NextN block it would need)").c_str());
+        }
+        if (!row.prof->spec.dflash) {
+            CHECK(mentions("dflash") || mentions("drafter") || mentions("draft"),
+                  (what + " says why DFlash is off").c_str());
+        }
+        if (!row.prof->spec.multimodal) {
+            CHECK(mentions("multimodal") || mentions("mmproj") || mentions("vision"),
+                  (what + " says why multimodal is off").c_str());
+        }
+        if (!row.prof->policy.prefix_cache) {
+            CHECK(mentions("prefix cache") || mentions("checkpoint"),
+                  (what + " says why the prefix cache is off").c_str());
+        }
+        if (row.prof->policy.max_decode_rows == 1) {
+            CHECK(mentions("row"),
+                  (what + " says why a decode carries one row (the continuous-batching opt-out)").c_str());
         }
         // MTP's hard gate is a multi-device oneDNN int8 partition; a profile
         // cannot claim it while its weight representation forbids that path.
@@ -129,6 +168,14 @@ int main() {
         if (ops && ops->owns_request_path) {
             CHECK(std::strlen(row.prof->spec.why) > 0u,
                   (what + " states why it owns the request path (no continuous batching)").c_str());
+            CHECK(mentions("request path") || mentions("batch") || mentions("concurrent") || mentions("sequence"),
+                  (what + " says why it owns the request path (no continuous batching)").c_str());
+        }
+        // A model-owned KV type is a declaration: a forward that keeps its own
+        // rings cannot honour --kv-type, so it must say which type it uses.
+        if (row.prof->policy.kv_type && *row.prof->policy.kv_type) {
+            CHECK(std::strlen(row.prof->policy.kv_type) > 0u,
+                  (what + " names the KV type its own forward uses").c_str());
         }
     }
 
@@ -214,6 +261,8 @@ int main() {
     CHECK(ds.policy.auto_layer_map && ds.policy.md_splits, "deepseek41 takes the per-tensor map and keeps splits");
     CHECK(ds.policy.engram_ram_mb_default == 8192u, "deepseek41 engram default is 8192 MiB");
     CHECK(ds.policy.keep_file_cache, "deepseek41 keeps the shard page cache");
+    CHECK(ds.policy.kv_type && *ds.policy.kv_type, "deepseek41 names its model-owned KV type");
+    CHECK(ds.rep.arch_dnnl_int8, "deepseek41 declares its arch-owned oneDNN int8 store");
     CHECK(ds.residual.hyper && ds.residual.streams == 4 && ds.residual.low_rank == 24,
           "deepseek41 mHC is 4 streams / 24 mix outputs");
     CHECK(ds.extras.ple, "deepseek41 Engram is declared");
@@ -313,6 +362,8 @@ int main() {
     CHECK(ink.policy.md_splits, "md_splits is on");
     CHECK(!ink.rep.sin_w8 && !ink.rep.dnnl_int8 && ink.rep.raw_gemv_decode,
           "raw GGUF weights: NVFP4 experts have no SIn/oneDNN store");
+    CHECK(ink.rep.arch_dnnl_int8, "inkling2 declares its arch-owned oneDNN int8 dense store");
+    CHECK(ink.policy.kv_type && *ink.policy.kv_type, "inkling2 names its model-owned KV type");
     CHECK(ink.spec.multimodal && ink.spec.mm_owned_prefill, "multimodal is owned by the forward");
     CHECK(!ink.spec.mtp && ink.spec.dflash,
           "no trunk NextN; DSpark is file-gated (a supplied drafter GGUF enables it)");

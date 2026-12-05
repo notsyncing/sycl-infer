@@ -124,6 +124,12 @@ struct model_profile {
         // reads the file more than once and would otherwise pay the disk pass
         // on every start.  The PTEs are still dropped, so RSS is unchanged.
         bool keep_file_cache = false;
+        // The KV storage type this model's forward actually uses.  Empty means
+        // the shared `--kv-type K:V` applies.  A model-owned forward that keeps
+        // its own rings (Inkling-2's per-visit f16 rings, DeepSeek's K==V
+        // latent) names its fixed type here, because the shared switch cannot
+        // reach it.
+        const char * kv_type = "";
     } policy;
 
     // Weight representation the file can actually use.  These are capabilities,
@@ -132,6 +138,11 @@ struct model_profile {
     struct rep_t {
         bool sin_w8 = true;               // build SIn int8 copies (dp4a)
         bool dnnl_int8 = true;            // convertible to oneDNN int8 weights
+        // The architecture owns a oneDNN int8 store for its own geometry (a
+        // per-layer expert plane, a model-specific dense/expert split), so the
+        // shared store does not apply but the int8 GEMM path does.  It is a
+        // declaration, not a switch: the arch's own setup builds the store.
+        bool arch_dnnl_int8 = false;
         bool raw_gemv_decode = false; // decode reads the raw GGUF blocks
         // Dequantize the decoder's linears to f32 and run the GEMMs on the
         // generic f32 kernel instead of the int8 oneDNN path.  A small

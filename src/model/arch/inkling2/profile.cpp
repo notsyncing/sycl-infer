@@ -52,11 +52,17 @@ const model_profile kInkling2Profile = {
         .md_splits = true,
         .engram_ram_mb_default = 0,
         .keep_file_cache = true,
+        // The forward keeps its own per-visit rings in f16, so the shared
+        // --kv-type K:V cannot reach them.
+        .kv_type = "f16 (own per-visit rings)",
     },
 
     .rep = {
         .sin_w8 = false,
         .dnnl_int8 = false,
+        // The forward registers its own oneDNN int8 dense store and uses the
+        // XMX attention path above 256 keys.
+        .arch_dnnl_int8 = true,
         .raw_gemv_decode = true,
         .split_per_tensor_upload = false,
     },
@@ -67,12 +73,15 @@ const model_profile kInkling2Profile = {
         .multimodal = true,
         .mm_owned_prefill = true,
         .why =
-            "the trunk file carries no NextN block; speculation is the separate DSpark DFLASH GGUF "
-            "(markov head + per-visit target taps), wired into the GPU forward and gated on that "
-            "file being supplied.  It runs end to end but is not yet a speedup (low acceptance, "
-            "see docs/PERFORMANCE.md 11.5), so it is opt-in and plain decode is the default.  "
-            "Prefix cache, multimodal (inkling2v) and the two-GPU pipeline are supported; a "
-            "host-only (PF_INK_GPU=0) run has no tap capture and stays plain",
+            "the trunk file carries no NextN block, so MTP is off; speculation is the separate DSpark "
+            "drafter GGUF (markov head + per-visit target taps), wired into the GPU forward and gated on "
+            "that file being supplied.  It measures 1.22x decode at n_max 3 (179 -> 147 ms/token, AOT, "
+            "2x A770) and its divergences from plain greedy are near ties whose continuations stay "
+            "coherent and on-topic, so it is the supported speculative path for this architecture.  It "
+            "runs on the model-owned request path (the CLI and the direct generate entry point); the "
+            "scheduler's batched decode does not draft yet.  Prefix cache, multimodal (inkling2v) and the "
+            "two-GPU pipeline are supported; a host-only (PF_INK_GPU=0) run has no tap capture and stays "
+            "plain",
     },
 
     .moe = model_profile::moe_owner::engine_cache,

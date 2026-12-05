@@ -964,6 +964,14 @@ if(BUILD_TESTING)
     set(SI_TEST_08B_MODEL "" CACHE FILEPATH "0.8B GGUF for GPU tests")
     set(SI_TEST_27B_MODEL "" CACHE FILEPATH "27B GGUF for two-GPU tests")
     set(SI_TEST_DFLASH_MODEL "" CACHE FILEPATH "DFlash2 GGUF for speculative tests")
+    # The model-owned tier.  These binaries were built and never registered, so
+    # a green `ctest -L gpu` said nothing about qwen4exp, deepseek41 or
+    # inkling2 - the models existed in the tree and outside the regression net.
+    set(SI_TEST_Q4_MODEL "" CACHE FILEPATH "qwen4exp (Qwen3.8-Flash-Next) shard-1 GGUF")
+    set(SI_TEST_INK_MODEL "" CACHE FILEPATH "Inkling-2-Mini GGUF")
+    set(SI_TEST_INK_DRAFT_MODEL "" CACHE FILEPATH "DSpark drafter GGUF for Inkling-2")
+    set(SI_TEST_MM_MODEL "" CACHE FILEPATH "text GGUF for the multimodal test")
+    set(SI_TEST_MM_PROJ "" CACHE FILEPATH "mmproj GGUF for the multimodal test")
     if(SI_REGISTER_GPU_TESTS)
         if(NOT EXISTS "${SI_TEST_08B_MODEL}")
             message(FATAL_ERROR "SI_REGISTER_GPU_TESTS requires SI_TEST_08B_MODEL")
@@ -1016,6 +1024,48 @@ if(BUILD_TESTING)
                 set_tests_properties(test_27b_spec PROPERTIES LABELS "gpu;model-27b;spec"
                     ENVIRONMENT "TEST_LAYER_MAP=0-31:gpu.0,32-63:gpu.1")
             endif()
+            add_test(NAME test_27b_prefill COMMAND test_27b_prefill "${SI_TEST_27B_MODEL}")
+            set_tests_properties(test_27b_prefill PROPERTIES LABELS "gpu;model-27b"
+                ENVIRONMENT "TEST_LAYER_MAP=0-31:gpu.0,32-63:gpu.1")
+        endif()
+        # The model-owned tier: the batch oracle of each model-owned forward and
+        # the qwen4exp verify cost report.  They are the named evidence of the
+        # capability contract's batched-decode row, so they have to be in the
+        # net, not only reachable by hand.
+        if(SI_TEST_Q4_MODEL)
+            if(NOT EXISTS "${SI_TEST_Q4_MODEL}")
+                message(FATAL_ERROR "SI_TEST_Q4_MODEL does not exist")
+            endif()
+            add_test(NAME test_q4_batch COMMAND test_q4_batch "${SI_TEST_Q4_MODEL}")
+            set_tests_properties(test_q4_batch PROPERTIES LABELS "gpu;model-q4exp"
+                ENVIRONMENT "TEST_LAYER_MAP=0-23:gpu.0,24-47:gpu.1")
+            add_test(NAME test_q4_verify COMMAND test_q4_verify "${SI_TEST_Q4_MODEL}")
+            set_tests_properties(test_q4_verify PROPERTIES LABELS "gpu;model-q4exp"
+                ENVIRONMENT "TEST_LAYER_MAP=0-23:gpu.0,24-47:gpu.1")
+        endif()
+        if(SI_TEST_INK_MODEL)
+            if(NOT EXISTS "${SI_TEST_INK_MODEL}")
+                message(FATAL_ERROR "SI_TEST_INK_MODEL does not exist")
+            endif()
+            add_test(NAME test_inkling2_batch COMMAND test_inkling2_batch "${SI_TEST_INK_MODEL}")
+            set_tests_properties(test_inkling2_batch PROPERTIES LABELS "gpu;model-inkling2"
+                ENVIRONMENT "TEST_LAYER_MAP=0-11:gpu.0,12-23:gpu.1")
+            if(SI_TEST_INK_DRAFT_MODEL)
+                if(NOT EXISTS "${SI_TEST_INK_DRAFT_MODEL}")
+                    message(FATAL_ERROR "SI_TEST_INK_DRAFT_MODEL does not exist")
+                endif()
+                add_test(NAME test_inkling2_spec COMMAND test_inkling2_spec "${SI_TEST_INK_MODEL}"
+                    "${SI_TEST_INK_DRAFT_MODEL}")
+                set_tests_properties(test_inkling2_spec PROPERTIES LABELS "gpu;model-inkling2;spec"
+                    ENVIRONMENT "TEST_LAYER_MAP=0-11:gpu.0,12-23:gpu.1")
+            endif()
+        endif()
+        if(SI_TEST_MM_MODEL AND SI_TEST_MM_PROJ)
+            if(NOT EXISTS "${SI_TEST_MM_MODEL}" OR NOT EXISTS "${SI_TEST_MM_PROJ}")
+                message(FATAL_ERROR "SI_TEST_MM_MODEL / SI_TEST_MM_PROJ do not exist")
+            endif()
+            add_test(NAME test_multimodal COMMAND test_multimodal "${SI_TEST_MM_MODEL}" "${SI_TEST_MM_PROJ}")
+            set_tests_properties(test_multimodal PROPERTIES LABELS "gpu;model-mm")
         endif()
     endif()
     if(SI_ONNX)

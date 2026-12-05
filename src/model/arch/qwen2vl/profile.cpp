@@ -59,7 +59,9 @@ const model_profile kQwen2VlProfile = {
         .dflash = false,
         .multimodal = true,
         .mm_owned_prefill = false,
-        .why = "the file has no NextN block and no DFlash draft",
+        .why = "MTP and DFlash are off because the file bundles no NextN block and no draft GGUF.  The "
+               "prefix cache is off because the MinerU prompts are per-page crops that never repeat, and "
+               "because this checkpoint has no GDN/conv state for a checkpoint to restore.",
     },
 
     .moe = model_profile::moe_owner::engine_cache,
