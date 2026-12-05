@@ -1292,14 +1292,28 @@ bool ink_gpu_pc_restore(inkling2_gpu_state & s, const inkling2_cache & c, size_t
     for (int v = 0; v < s.n_visit; v++) {
         VisitBuf & b = s.vis[v];
         sycl::queue & q = *s.dv[b.dev].q;
-        const int len = s.d->visit_full_attn[v] ? (int)n : c.cap[(size_t)v];
-        const size_t cells = (size_t)len * s.kv_dim;
-        // The cache holds one sequence's state, so only slot 0's region is
-        // copied (k_of(0)/conv_of(0) are the base pointers).
-        q.memcpy(b.k_of(0), c.kv.data() + off, cells * sizeof(uint16_t));
-        off += cells;
-        q.memcpy(b.v_of(0), c.kv.data() + off, cells * sizeof(uint16_t));
-        off += cells;
+        const bool full = s.d->visit_full_attn[v] != 0;
+        // The cache's layout per visit is [k cells][v cells], with the ring's
+        // full capacity for a sliding-window visit and the prompt's length for
+        // a full-attention one (see ink_gpu_pc_snapshot).
+        const size_t ring = (size_t)(full ? (int)n : c.cap[(size_t)v]) * s.kv_dim;
+        // The cells the sequence actually wrote: positions 0..n-1 land in the
+        // cells 0..n-1 while the ring is not full yet.
+        const size_t written = std::min((size_t)n * s.kv_dim, ring);
+        q.memcpy(b.k_of(0), c.kv.data() + off, written * sizeof(uint16_t));
+        q.memcpy(b.v_of(0), c.kv.data() + off + ring, written * sizeof(uint16_t));
+        // The cells the sequence never wrote must be zeroed, not restored: a
+        // fresh run leaves them zeroed (reset_visits) and the sliding-window
+        // attention reads them, so a restore that put the previous run's
+        // leftovers there made a resumed sequence attend to stale keys.  That
+        // showed up as a degenerate continuation after a cache hit - the
+        // cached ring held the stale tail, the attention summed it in, and the
+        // model produced "1.1.1.1..." instead of the answer.
+        if (written < ring) {
+            q.memset(b.k_of(0) + written, 0, (ring - written) * sizeof(uint16_t));
+            q.memset(b.v_of(0) + written, 0, (ring - written) * sizeof(uint16_t));
+        }
+        off += 2 * ring;
         q.memcpy(b.conv_of(0), c.conv.data() + coff, (size_t)s.conv_hist * s.conv_ch * sizeof(float));
         coff += (size_t)s.conv_hist * s.conv_ch;
     }
