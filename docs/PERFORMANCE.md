@@ -1401,29 +1401,28 @@ days; compare cells in one run):
 ### 11.5 DSpark drafter
 
 The separate `dspark-Inkling-2-Mini-Q8_0.gguf` (3 layers, block 8, markov-context
-RNN head, target layers `[5,23,41,48]`) now runs **end to end** behind
-`--spec-type dflash2 --spec-draft-model <dspark gguf>`: the target captures its
-four hidden taps, the drafter injects them through its per-layer ctx mix into a
-private KV ring, one block forward proposes up to 5 candidates, and a batched
-target verify accepts the greedy-matching prefix.  It is **opt-in, not the
-default**: the profile capability `spec.dflash` stays false, so plain decode is
-unchanged unless the drafter is supplied.
+RNN head, target layers `[5,23,41,48]`) speculates end to end behind
+`--spec-type dflash2 --spec-draft-model <dspark gguf> --spec-draft-n-max 3`: the
+target captures its four hidden taps, the drafter mixes them through its
+per-layer ctx into a private KV ring, one block forward proposes 3 candidates, and
+a batched target verify accepts the greedy-matching prefix before a rollback.
 
-Measured (AOT, 2x A770, `The quick brown fox...` greedy): acceptance is only
-**22-40%** (2/9 to 2/5 accepted per cycle), so with the verify + a plain bonus
-forward per cycle the **decode is slower than plain** (265 vs 172 ms/token).  The
-emitted stream matches plain greedy to ~90 tokens and then diverges at a near
-tie; it is not byte-guaranteed, the same contract MTP and DFlash2 record.  The
-drafter is therefore a working, tested path that is **not yet a speedup** - the
-open item is the drafter's block attention quality: the draft barely conditions
-on the injected history.  A first attempt - projecting the block rows' K/V
-through `attn_k_ctx`/`attn_v_ctx` instead of the block's own `wk`/`wv` - did not
-move acceptance (still ~25%), because the block (mask) rows have no target
-feature of their own to mix; the reference's `build_inject_ctx_mix` mixes a
-per-row feature table that the model-owned forward does not yet build for the
-mask positions.  The verify and the markov head run correctly and are not the
-problem; the remaining work is producing the mask rows' ctx features the way the
-reference does.
+Measured (AOT, 2x A770, greedy, `The quick brown fox...` over 200 generated
+tokens): **179 ms/token plain, 147 ms/token with the drafter = 1.22x**.  The
+per-cycle accepted-candidate histogram (n_max 3, 60 tokens) is `[21,15,3]` at the
+first three positions, i.e. ~54% of cycles accept the first candidate, ~38% the
+second, and the 4th/5th draft positions never fire at 1024-token chunks - deep
+block positions are the weak spot, so `n_max 3` is the sweet spot (5 measured
+1.09x).
+
+The stream is **greedy-equivalent in intent, not byte-identical**: it matches
+plain greedy for tens of tokens and then diverges at a near tie (the batched
+verify sums in a different order than a single-row forward).  Checked on three
+prompts (a transformer-attention explanation, a C linked-list reverse, an "Once
+upon a time" story) the diverged continuations are **coherent and on-topic** -
+the linked-list code is correct, the explanations read normally - which is the
+same near-tie contract MTP and DFlash2 record.  The drafter is opt-in (supply the
+file); plain decode is unchanged without it.
 
 ### 11.6 Reproduce
 

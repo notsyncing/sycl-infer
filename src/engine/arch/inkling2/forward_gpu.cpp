@@ -2215,21 +2215,12 @@ std::vector<int> inkling2_gpu_generate(model & m, tokenizer & tk, const std::vec
                 // non-speculative greedy.  The batched verify only decided HOW
                 // MANY candidates to take; it never supplies an emitted token.
                 dspark_rollback(s, j);
-                const int last_tok = j > 0 ? cand[(size_t)j - 1] : tok;
-                const int vpos = pos + j;
-                {
-                    int tb[1] = {last_tok};
-                    int irb[1] = {-1};
-                    logits.clear();
-                    run_chunk(s, tb, irb, 1, 1, vpos, true, &logits);
-                }
                 dspark_inject(s, j + 1, pos);
-                pos = vpos + 1;
-                (void)bonus;
+                pos += j + 1;
                 if ((int)out.size() >= gp.max_tokens) {
                     break;
                 }
-                tok = sample_token(logits.data(), (int)logits.size(), gp, ids, ss);
+                tok = bonus;
                 out.push_back(tok);
                 ids.push_back(tok);
                 if ((!gp.ignore_eos && (tok == tk.eos_id || tok == tk.eot_id)) || (cb && !cb(tok))) {

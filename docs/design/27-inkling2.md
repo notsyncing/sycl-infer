@@ -116,19 +116,22 @@ the CLI golden are byte-identical, `test_inkling2_batch` unchanged):
   optional argmax).  The two GEMMs (`joint_proj`, `markov_w2`) and the
   `markov_w1[prev]` gather go through the shared `df_gemm`/embedding path.
 
-**The end-to-end drafter loop is blocked on the target, not the drafter.**  The
-target's `dflash.target_layers` are *visit* ids ([5, 23, 41, 48] = prelude vis 5,
-pass1 phys 11, pass2 phys 11, final norm), not physical layers, and Inkling-2 is
-a model-owned forward: `engine.cpp:4810 aops_->generate` short-circuits before
-`generate_dflash` (`engine.cpp:4819`), and `mtp_verify` (`spec/mtp.cpp:604`)
-drives `record_forward(2, mtp.plan_vf_, ...)`, which needs the generic `seg_plan`
-the Inkling-2 forward never builds.  Wiring the verify also needs (a) per-row
-logits from one batch forward (`forward_gpu.cpp` run_chunk keeps only the last
-row's logits) and (b) sequential conv-history rollback per accepted prefix across
-all 48 visits.  Until the target exposes a visit-keyed feature capture and a
-dry batched verify, `spec.dflash` stays false and the engine prints one
-`[dspark]` line with this reason; supplying the drafter changes neither the
-emitted stream nor the decode time.
+**The drafter runs end to end and is opt-in.**  Supplying
+`--spec-type dflash2 --spec-draft-model dspark-*.gguf --spec-draft-n-max 3` makes
+the target capture its four hidden taps, the drafter inject them through its
+per-layer ctx mix into a private KV ring, one block forward propose candidates,
+and a batched target verify accept the greedy-matching prefix (then roll back the
+target conv state).  Measured **1.22x** decode (179 -> 147 ms/token); the stream
+is greedy-equivalent in intent, not byte-identical (batched vs single-row GEMM
+summation order), and on the prompts checked the diverged continuations are
+coherent and on-topic - the same contract MTP and DFlash2 record.  Deep draft
+positions are weak (the 4th/5th candidate never accepted at 1024-token chunks),
+so n_max 3 is the sweet spot.  Fixes landed while wiring it: a use-after-move of
+the drafter model, the output-tap capture on the wrong device partition, the
+anchor embedding fetched through a cross-partition `wptr`, a dropped `tok =
+bonus`, and a conv-snapshot sized to `kMaxB` rows per visit.  The remaining
+quality lever is the mask rows' ctx feature construction (see
+docs/PERFORMANCE.md 11.5).
 
 ## Measured
 

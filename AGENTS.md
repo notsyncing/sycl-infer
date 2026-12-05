@@ -515,7 +515,9 @@ is double-buffered by chunk parity now (`cur_d[2][dev]`, `info_p[2]`), but the
 visit order still forbids overlap - a real 2x needs batching (concurrent
 requests) or a forward that runs all gpu0 visits of a chunk before any gpu1
 visit, which breaks the pass dependency.
-The DSpark drafter is not wired; see design 27.  Conditions and the phase table
+The DSpark drafter is wired end to end (opt-in via `--spec-type dflash2
+--spec-draft-model`), **1.22x** decode at n_max 3, near-greedy (coherent, not
+byte-identical; see design 27).  Conditions and the phase table
 are in `docs/PERFORMANCE.md`.
 `tests/engine/test_inkling2_batch` is the acceptance oracle: two slots, same
 prompt, 12 teacher-forced steps, each row compared to its single-row baseline.
