@@ -89,11 +89,12 @@ enter the text forward through `mm_prompt::img_row` and use linear positions
 
 The separate `dspark-Inkling-2-Mini-Q8_0.gguf` is a 3-layer DFlash backbone with
 a markov head and target-feature context injection.  The trunk already has the
-visit points its `dflash.target_layers` names, but the markov/context head is
-**not wired in this tree**: `model_profile.spec.dflash` is false and the engine
-runs plain decode.  Do not treat the drafter GGUF as a generic DFlash2 file — it
-needs `attn_k_ctx`/`attn_v_ctx`, `ctx_mix`/`ctx_norm`, `markov_w1/w2`,
-`joint_proj` and per-position `mask_embd`.
+visit points its `dflash.target_layers` names, and the markov/context head is
+**wired end to end**: `model_profile.spec.dflash` is true, the arch owns the
+drafter (`arch_ops::draft_setup`), the model-owned forward captures the taps and
+runs the draft/verify/rollback loop.  Do not treat the drafter GGUF as a generic
+DFlash2 file — it needs `attn_k_ctx`/`attn_v_ctx`, `ctx_mix`/`ctx_norm`,
+`markov_w1/w2`, `joint_proj` and per-position `mask_embd`.
 
 **What is implemented** (a non-regressing checkpoint; plain Inkling-2 decode and
 the CLI golden are byte-identical, `test_inkling2_batch` unchanged):
@@ -124,7 +125,11 @@ and a batched target verify accept the greedy-matching prefix (then roll back th
 target conv state).  Measured **1.22x** decode (179 -> 147 ms/token); the stream
 is greedy-equivalent in intent, not byte-identical (batched vs single-row GEMM
 summation order), and on the prompts checked the diverged continuations are
-coherent and on-topic - the same contract MTP and DFlash2 record.  Deep draft
+coherent and on-topic - the same contract MTP and DFlash2 record.  That contract
+is mechanical now: the engine records the target's own top1-top2 margin at every
+emitted token and `test_inkling2_spec` judges the run with the margin oracle
+(`tests/engine/spec_oracle.h`) - a difference is a defect only when the target
+was confident at that step.  Deep draft
 positions are weak (the 4th/5th candidate never accepted at 1024-token chunks),
 so n_max 3 is the sweet spot.  Fixes landed while wiring it: a use-after-move of
 the drafter model, the output-tap capture on the wrong device partition, the
@@ -139,10 +144,9 @@ The current numbers are in `docs/PERFORMANCE.md` §11: 2× A770 AOT Release,
 **4500-token prefill 11.0 s (408 tok/s)**, **174 ms/token decode**, and **2.6x**
 aggregate throughput on four concurrent rows.  `PF_INK_TIME=1` prints the phase
 breakdown (it waits the queues at each boundary); `PF_INK_DBG=1` prints
-per-layer residuals and the head row-0 CPU/GPU check.  The DSpark drafter loads
-and its kernels are unit-tested, but `spec.dflash` stays false (the loop is
-blocked on the target's verify, §DSpark), so supplying it changes neither the
-stream nor the decode time.
+per-layer residuals and the head row-0 CPU/GPU check.  The DSpark drafter is
+wired (§DSpark) and needs the drafter GGUF to be supplied; without it the
+stream and the decode time are unchanged.
 
 ## Environment
 

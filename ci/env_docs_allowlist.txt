@@ -95,7 +95,6 @@ PF_DS41_PC                     # internal or experimental knob - not in public A
 PF_DS41_PC_EVERY               # internal or experimental knob - not in public A/B docs
 PF_DS41_PC_MB                  # internal or experimental knob - not in public A/B docs
 PF_DS41_THREADS                # internal or experimental knob - not in public A/B docs
-PF_GEN_REPEAT                  # internal or experimental knob - not in public A/B docs
 PF_KVSTORE_SUM                 # internal or experimental knob - not in public A/B docs
 PF_MOE_ABL_QG                  # internal or experimental knob - not in public A/B docs
 PF_MOE_ABL_SCD                 # internal or experimental knob - not in public A/B docs

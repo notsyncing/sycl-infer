@@ -191,8 +191,13 @@ acc 0.49 意味着每 cycle 只吐 1.49 个 token 却花 114 ms，严格劣于 7
 acceptance，**单一加速比不是这个 drafter 的属性**——这与 MTP 是同一条教训。
 
 输出流与 plain 贪心解码**逐字节相同**（128 token 下 md5 一致，诊断走 stderr），
-这才是正确性 oracle：`test_spec` 断言的是对显式非投机 `generate_plain` 的**流相等**，
-而不是 acceptance——verify 坏了也可能在健康的接受率下吐出错文本。
+但那不是判据：verify 是一次 **batched** forward，plain decode 是单行 forward，两者的
+求和次序不同，末位会差；目标自身的 top1-top2 间距小的时候 argmax 本来就可以翻。
+所以正确性 oracle 改成 **margin oracle**：引擎在每个吐出的 token 上记录目标自己的
+top1-top2 间距（`engine::spec_margins`，`src/engine/spec/spec_quality.h`），判据是
+**每一次不同都必须落在目标本来就不在乎的地方**——间距 < 2 的 near tie 翻转是良性的，
+间距 ≥ 2 的自信翻转是缺陷（`tests/engine/spec_oracle.h`）。
+acceptance 依然不是判据：verify 坏了也可能在健康的接受率下吐出错文本。
 
 cycle 分解（`PF_DFLASH_TIME=1`，`n_max=5`）：
 

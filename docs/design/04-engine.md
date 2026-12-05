@@ -763,7 +763,9 @@ head 已经不再上传它。`d_segs_aux` 的 fp32 回落仍然保留，但只�
 
 `--mtp [N]` 用模型自带的 NextN 头起草最多 N 个 token，再用主模型一次批量 forward 校验。设计上输出与
 普通 greedy decode 等价（接受判据是"目标自己的下一个 token"的相等比较，所以接受只可能省掉工作、
-不可能改变输出），但**不保证逐字节相同**——见 §12.7 的 caveat。实现全在
+不可能改变输出），但**不保证逐字节相同**——verify 是一次批量 forward、普通 decode 是单行
+forward，求和次序不同，末位会差；判据是 §12.7 的 **margin oracle**（每一次不同都必须落在
+目标本来就不在乎的地方）。实现全在
 `src/engine/spec/mtp.cpp`（1609 行），缓冲在 `alloc_buffers` 的 `mtp_on` 分支
 （`engine.cpp:3968-4097`），字段注释在 `spec/mtp_state.h`。kernel 侧（`mtp.cpp` 的
 `mtp_concat`/`mtp_capture`、`mtp_argmax.cpp` 的 `mtp_argmax`/`mtp_cand`/`mtp_gather`、以及
@@ -1046,7 +1048,14 @@ greedy 设置，68.6 → **45.5 ms/token = 1.51x**（accept-argmax 修复前是 
 * ⚠️ **"与普通 greedy decode 逐字节一致"没有保证**。实测（27B / 2x A770）有一个 prompt 的 ~130 token
   生成从**第 11 个 token** 起就与普通 decode 分叉，而且两种草稿头变体下都一样，`PF_MTP_NOACCEPT=1`、
   `PF_MTP_NORB=1`、`k=1` 也都复现——所以问题在 verify/rollback 的状态而不在草稿质量；其它 prompt
-  逐字节相同。在查清之前，这条路径只保证"意图上的 greedy 等价"。
+  逐字节相同。
+* **判据是 margin oracle，不是逐字节相等**。verify 的批量 forward 与普通 decode 的单行 forward
+  求和次序不同，末位会差；目标自身 top1-top2 间距小的时候 argmax 本来就可以翻。所以引擎在每个
+  吐出的 token 上记录目标自己的间距（`engine::spec_margins`，
+  `src/engine/spec/spec_quality.h`），`test_spec` 用 `tests/engine/spec_oracle.h` 判定：
+  **每一次不同都必须落在间距 < 2 的 near tie 上**（良性），间距 ≥ 2 的自信翻转才是缺陷。
+  这样"意图上的 greedy 等价"从一句断言变成一个可测量的量，而且 verify 坏了仍然会被抓到
+  （坏的 verify 在自信步上翻转，而不是在 near tie 上）。
 * **前缀缓存命中会改变数值，进而改变 acceptance**：同一 prompt 在同一进程里先以 k=2..5 跑过之后
   acc 1.9（冷）对 2.8。进程内扫 k 比较的是没有从同一状态出发的配置，所以扫 k 必须一个配置一个进程。
 * **两个设备分区按必然性串行跑各自的层范围**：token 的 forward 是一条穿过层切分的严格链

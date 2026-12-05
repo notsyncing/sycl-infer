@@ -701,6 +701,13 @@ three prompts), so it is quoted once.
 (the acceptance column is the engine's own `acc` (`PF_MTP_TIME=1`): 1.84, 0.84 and 2.08 on the
 three prompts)
 
+Re-measured on the bench box (AOT, 2x A770, greedy, `Explain in detail how attention works in a
+transformer model, step by step.`, **400 generated tokens**, one process per cell):
+**69.8 ms/token plain, 47.7 ms/token with MTP k=4 = 1.46x**, and 63.0 ms/token at k=2 (1.11x).
+The plain figure matches the table above (69.70), so the difference is the depth: at 400 keys the
+verify's attention costs more than a 128-token decode's, and the speedup shrinks with it.  The
+acceptance is what moves, and the acceptance is prompt-dependent.
+
 **Acceptance, not the engine, is what moves the speedup.**  The cycle is nearly constant across
 the three prompts — `draft` 13.9-16.2 ms, `verify` 82.9-84.1 ms, `commit` + `rollback` 1.2 ms,
 ~106 ms every time — while the speedup spans 1.32x-1.91x.  Nothing about the engine differs
@@ -737,6 +744,47 @@ At an acceptance of 0.49 each cycle emits 1.49 tokens for a 114 ms cycle, which 
 worse than the 70 ms plain step, and **no `n_max` rescues it** — the whole sweep above is worse
 in ms/token than 21.8 on the story prompt. Acceptance has to be checked per workload before
 enabling this, and a single speedup figure for the drafter is not a property of the drafter.
+
+### 6.3 The quality criterion: the margin oracle
+
+A speculative path must not change what the model says, but "the same token sequence" is the
+wrong criterion for a path that changes the floating-point summation order: the verify is a
+**batched** forward and the plain decode is a **single-row** one, so the two sum in a different
+order and can differ in the last bits.  Where the target's own top1-top2 gap is small, the
+argmax can legitimately flip.
+
+So the criterion is not "the streams are identical" but "**every difference is a difference the
+model was already indifferent to**", and it is measured, not assumed.  The engine records the
+target's own top1-top2 gap at every emitted token (`engine::spec_margins`,
+`src/engine/spec/spec_quality.h`); `tests/engine/spec_oracle.h` decides:
+
+* a difference at a step whose gap is **below 2** is a near tie — benign;
+* a difference at a step whose gap is **>= 2** is a regression: the target was confident and the
+  speculative path disagreed, so the verify's state or its forward is wrong;
+* the branch must stay as decisive as the baseline (median margin), must not be degenerate, and
+  must keep the answer's content (word-level overlap).
+
+Only the **first** difference is a gate: after it the two runs condition on different prefixes,
+so their margins answer different questions and a later "confident" difference is a consequence
+of the first, not independent evidence.
+
+Measured (27B / 2x A770, 64 generated tokens, `test_spec`):
+
+| path | prompt | first difference | the target's own gap there | verdict |
+|---|---|---:|---:|---|
+| MTP | short | none | — | identical |
+| MTP | long | token 39 | **< 0.001** (an exact tie) | near tie — benign |
+| DFlash2 | short | token 32 | **< 0.001** (an exact tie) | near tie — benign |
+| DFlash2 | long | none | — | identical |
+
+Both paths are also **reproducible**: two runs of the same configuration in one process agree
+token for token (the earlier "not deterministic" report was the byte-identity check tripping over
+a tie, not a scheduling dependence).  So on the 27B the two speculative paths differ from the
+plain greedy stream **only where the target's own logits are tied** — which is the strongest
+form of the near-tie contract, and the reason both paths can be enabled.
+
+The Inkling-2 DSpark path is stronger still: over 96 tokens it reproduced the plain greedy
+stream **token for token** (`test_inkling2_spec`).
 
 ## 7. The ONNX document pipeline
 
@@ -1448,6 +1496,15 @@ target captures its four hidden taps, the drafter mixes them through its
 per-layer ctx into a private KV ring, one block forward proposes 3 candidates, and
 a batched target verify accepts the greedy-matching prefix before a rollback.
 
+Re-measured on the bench box (AOT, 2x A770, greedy, `The quick brown fox...`,
+**800 generated tokens**, one process per cell): **211.0 ms/token plain,
+177.6 ms/token with the drafter at n_max 3 = 1.19x**, and 188.5 ms/token at
+n_max 4 (1.12x) - n_max 3 is still the sweet spot.  The absolute numbers are
+higher than the 200-token table below because the decode runs at depth 800;
+the ratio is the comparable figure.  A 200-token cell is too short to measure
+this drafter: its oneDNN primitives are JIT-compiled at first use and the arch's
+direct path cannot be warmed inside one process (see below).
+
 Measured (AOT, 2x A770, greedy, `The quick brown fox...` over 200 generated
 tokens): **179 ms/token plain, 147 ms/token with the drafter = 1.22x**.  The
 per-cycle accepted-candidate histogram (n_max 3, 60 tokens) is `[21,15,3]` at the
@@ -1464,6 +1521,20 @@ upon a time" story) the diverged continuations are **coherent and on-topic** -
 the linked-list code is correct, the explanations read normally - which is the
 same near-tie contract MTP and DFlash2 record.  The drafter is opt-in (supply the
 file); plain decode is unchanged without it.
+
+The criterion is now measured rather than read: `test_inkling2_spec` records the
+target's own top1-top2 margin at every emitted token and judges the run with the
+margin oracle (§6.3).  Over 96 tokens the DSpark stream **reproduced the plain
+greedy stream token for token** on the reference prompt, and the arch's own
+prefix-cache resume reproduces it too (the restore used to leave stale ring
+cells behind - see AGENTS.md).
+
+**A warm measurement is not available for this architecture.**  The drafter's
+oneDNN primitives are JIT-compiled at first use, and the arch's direct path
+cannot be warmed inside one process: the second *fresh* prefill in a process
+diverges from the first (AGENTS.md, the Inkling-2 defects).  So a 200-token
+cell measures the drafter's JIT as well as its work, and the per-token numbers
+above are from a process whose drafter was cold.
 
 ### 11.6 Reproduce
 

@@ -341,11 +341,11 @@ Measured (2x A770): routed experts split across both cards (`PF_DS41_SPLIT`) fol
 
 `--mtp N` drafts N tokens with the model's NextN head and verifies in one batched forward. Hard gates: the GGUF must bundle `blk.<n>.nextn.*` and the run must be a multi-device oneDNN int8 partition; otherwise one `[mtp]` line and plain decode. The draft consumes the trunk hidden *before* `output_norm`; the verify is dry (`step_info::mtp_dry`) with GDN/conv snapshots in `d_mtp_hist_`. The prefix cache commits after each completed prefill batch including the MTP layer's KV writes.
 
-Measured 27B/2x A770: acceptance is the entire story; cycle cost is constant (~106 ms with adapt off) across prompts and speedup spans 1.33x–1.96x. MTP does not compose with batching (at S=8 plain batching wins 0.72x), so the server keeps it off by default (`PF_MTP_SERVER=1` restores it). It is a short-context win: at 128k the verify costs 1390 ms/cycle. Emitted stream is *greedy-equivalent in intent* but not byte-guaranteed (one ~130-token prompt diverges from token 11). The recurrent-state stride bug (`kMaxB` vs `state_slots_`) caused all three historical USM-copy segfaults and is fixed. Do not retry: 2-bit draft/head, candidate-restricted head, head split across cards, merging commit/rollback barriers.
+Measured 27B/2x A770: acceptance is the entire story; cycle cost is constant (~106 ms with adapt off) across prompts and speedup spans 1.33x–1.96x. MTP does not compose with batching (at S=8 plain batching wins 0.72x), so the server keeps it off by default (`PF_MTP_SERVER=1` restores it). It is a short-context win: at 128k the verify costs 1390 ms/cycle. Emitted stream is *greedy-equivalent in intent*, not byte-guaranteed (one ~130-token prompt diverges from token 11); the criterion is the margin oracle (`tests/engine/spec_oracle.h`), so a divergence counts only when the target was confident at that step. The recurrent-state stride bug (`kMaxB` vs `state_slots_`) caused all three historical USM-copy segfaults and is fixed. Do not retry: 2-bit draft/head, candidate-restricted head, head split across cards, merging commit/rollback barriers.
 
 ### DFlash2 (`--spec-type dflash2`)
 
-A 5-layer draft head runs one non-causal forward over `[anchor, MASK x n_max]` in a private K/V ring and a selector scores top-K candidate sets per block position plus ordered pairs. Model: block 8, `n_max` 5, selector rank 256/top 16. Acceptance is prompt-dependent: at n_max=5, code 4.25 → 21.8 ms/token (3.08x), technical 2.19 → 35.8 (1.88x), story 0.49 → 77.0 (**0.92x, slower than no drafter**). The emitted stream is byte-identical to plain greedy; `test_spec` asserts stream equality, not acceptance. The verify uses `mtp_verify`'s recorded graphs. Load-bearing bugs found by diffing against llama.cpp: `wk`/`wv` were never projected; the conv composed two coefficient tensors with mirrored axes; the draft's rope rotated 64 dims instead of 128. The top-k was 6 workgroups on a 512-EU GPU; slicing into 8 partials per row took 2.06 → 1.39 ms (S=8 is the optimum, not the occupancy maximum). **`PF_DFLASH_OPTIME` must not be read as device time** — A/B subtraction is not attribution on an in-order queue; the device timeline's `sum ≈ devspan` is the check.
+A 5-layer draft head runs one non-causal forward over `[anchor, MASK x n_max]` in a private K/V ring and a selector scores top-K candidate sets per block position plus ordered pairs. Model: block 8, `n_max` 5, selector rank 256/top 16. Acceptance is prompt-dependent: at n_max=5, code 4.25 → 21.8 ms/token (3.08x), technical 2.19 → 35.8 (1.88x), story 0.49 → 77.0 (**0.92x, slower than no drafter**). The emitted stream is greedy-equivalent in *intent*, not byte-identical: the verify is a batched forward and a plain decode is a single-row one, so the two sum in a different order and a near tie can flip. `test_spec` judges it with the margin oracle (`tests/engine/spec_oracle.h`): a difference at a step whose top1-top2 gap is below 2 is a near tie and is benign, a difference at a confident step is a defect. The verify uses `mtp_verify`'s recorded graphs. Load-bearing bugs found by diffing against llama.cpp: `wk`/`wv` were never projected; the conv composed two coefficient tensors with mirrored axes; the draft's rope rotated 64 dims instead of 128. The top-k was 6 workgroups on a 512-EU GPU; slicing into 8 partials per row took 2.06 → 1.39 ms (S=8 is the optimum, not the occupancy maximum). **`PF_DFLASH_OPTIME` must not be read as device time** — A/B subtraction is not attribution on an in-order queue; the device timeline's `sum ≈ devspan` is the check.
 
 ### Inkling-2-Mini (`inkling2_loop`)
 
@@ -359,16 +359,41 @@ shortconv (k=4) on K/V/attn/ffn, final softcap 30.  The forward is model-owned
 an exact-prefix cache, and a host-USM residual stream across the two cards.  CPU
 oracle in `forward_host.cpp`, GPU in `forward_gpu.cpp` + kernels/inkling2.cpp.
 `--layer-map 0-11:gpu.0,12-23:gpu.1`; no weight replication.  The DSpark drafter
-(markov/context head) is **not** wired: `spec.dflash=false`, plain decode.  Its
-GGUF now loads (`markov_w1` detects it; the loader binds `markov_w1/w2`,
-`joint_proj`, `markov_ctx_mix/norm`, `mask_embd`, `token_embd_norm`, and per-layer
+(markov/context head) is **wired end to end** behind `--spec-type dflash2
+--spec-draft-model <dspark gguf>`: the arch owns the drafter (`arch_ops::
+draft_setup`), the model-owned forward captures the four target taps, the drafter
+proposes a block, a batched target verify accepts the greedy-matching prefix and
+rolls back.  Measured **1.22x** decode at n_max 3 (179 → 147 ms/token, AOT, 2x
+A770); the divergences from plain greedy are near ties whose continuations stay
+coherent and on-topic, which is the same contract MTP and DFlash2 record (the
+margin oracle, `tests/engine/spec_oracle.h`, decides).  It runs on the
+model-owned request path (the CLI and the direct `generate` entry point); the
+scheduler's batched decode does not draft yet.  Its GGUF loads (`markov_w1`
+detects it; the loader binds `markov_w1/w2`, `joint_proj`,
+`markov_ctx_mix/norm`, `mask_embd`, `token_embd_norm`, and per-layer
 `ctx_mix/norm` + `attn_k_ctx`/`attn_v_ctx`), and its math is in
-`kernels/dspark.cpp` with `test_dspark_kernels`.  The end-to-end loop is blocked
-on the target, not the drafter: `engine.cpp aops_->generate` short-circuits before
-`generate_dflash`, `mtp_verify` needs the generic `seg_plan` Inkling-2 never
-builds, and the verify would need per-row logits + per-visit conv rollback.  A
-supplied DSpark GGUF prints one `[dspark]` line and stays on plain decode.  See
-design 27.
+`kernels/dspark.cpp` with `test_dspark_kernels`; the end-to-end quality gate is
+`test_inkling2_spec`.  See design 27.
+
+Two defects were found in Inkling-2's own paths while wiring the capability
+contract, and both fail silently:
+
+* **The arch's prefix-cache restore left stale ring cells.**  The cache captured
+  each sliding-window visit's *whole* ring, including the cells the sequence never
+  wrote (a 12-token prompt fills 12 of 2047 cells), and the restore copied them
+  back.  A fresh run has them zeroed (`reset_visits`), so the restore made the
+  sliding-window attention read the *previous* run's keys: a cache hit produced a
+  degenerate continuation ("1.1.1.1...") instead of the answer.  The restore now
+  copies only the written cells and zeroes the tail, and `test_inkling2_spec`
+  gates the resume (`a prefix-cache hit reproduces the plain answer`).
+* **A second *fresh* prefill in one process diverges from the first.**  On 2x
+  A770: the first generate is correct, the second differs from the first token
+  ("## 1" instead of "The quick brown").  The prefix-cache path is unaffected
+  (a full hit skips the prefill), the scheduler path is unaffected (it resets per
+  slot), and the arch's direct path (`inkling2_gpu_generate`) is.  Not yet
+  root-caused; the candidate is the per-forward scratch that `reset_visits` does
+  not clear.  Until it is, do not read `PF_GEN_REPEAT>1` on this architecture as
+  a reproducibility check - measure one cell per process.
 
 ### ONNX model service
 
@@ -397,6 +422,7 @@ Exact-key detection: every `kLoaders[]` row carries a `const model_profile*`, an
 * `Diagnostics.UnusedIncludes: Strict` must stay clean; check with `clang-tidy -p build -checks='-*,misc-include-cleaner' <file>`.
 * **Never write a real IP address, host name, SSH account or private home path into a doc, comment, source file or commit message.** Use `bench-host`, `proxy.internal:8118`, `/path/to/<file>.gguf`. RFC1918 *ranges* used by the SSRF classifier are constants and must stay.
 * **A numeric change is accepted on semantic quality, not bit-identity.** An optimization that changes floating-point accumulation order (a reduction split, a weight-fetch shape, a batched-vs-single GEMM, a tile) is judged by whether the generated text stays fluent and on-topic and keeps the answer's meaning; it need not reproduce the baseline token-for-token. A *near-tie* (top-1 minus top-2 logit below ~2 at some step) may flip and branch the continuation; that alone is not a regression. What IS a regression: a confident step (margin ≥ ~2, i.e. the baseline reproduces) that flips, a drop in meaning/coherence, or a quality drop a dequantizer/CPU oracle shows. State the KL or `max|dlogit|` where measured, run `test_decode_vs_prefill` (it classifies near-tie vs hard fail), and read the stream - do not gate a correctness claim on token-hash equality.
+* **The speculative paths are judged by the margin oracle, not by stream equality.** The engine records the target's own top1-top2 gap at every emitted token (`engine::spec_margins`, `src/engine/spec/spec_quality.h`); `tests/engine/spec_oracle.h` decides that every difference from the plain greedy stream must fall on a step whose gap is below 2 (a near tie), that the branch stays as decisive as the baseline, that the output is not degenerate, and that the answer keeps its content. A confident flip is a defect; a near-tie flip is not. `test_spec` (MTP, DFlash2) and `test_inkling2_spec` (DSpark) are the gates. This is what makes "enable the speculative path" an evidence-based decision: the acceptance rate is not the criterion, and neither is byte-identity.
 * Do not commit unless explicitly asked.
 
 ## Environment variables
@@ -411,6 +437,8 @@ Unset/`0` = default unless noted. These select different kernel variants, so a p
 
 **Prefix cache / server**
 `PF_PREFIX_CACHE` (on), `PF_PC_STATES` (8), `PF_PC_VRAM_MB` (`PF_PC_MEM_MB` alias), `PF_PC_RAM_MB` (512), `PF_PC_DIR`, `PF_PC_DISK_MB` (1024), `PF_MM_URL_FETCH` (off), `PF_MM_URL_ALLOW_PRIVATE` (off), `PF_AV_FFMPEG` (`ffmpeg`), `PF_YARN` / `PF_YARN_FACTOR` / `_ORIG_CTX` / `_BETA_FAST` / `_BETA_SLOW` / `_ATTN_FACTOR`.
+
+**Speculative quality**: `PF_SPEC_MARGIN=1` records the target's own top1-top2 gap at every emitted token (`engine::spec_margins`) so the near-tie oracle can judge a speculative run.  It is a diagnostic: the plain path already holds the row on the host, but a speculative path has to download the verify's rows, so the recording costs a host copy per cycle.
 
 **ONNX path**
 `PF_ONNX_CONV_DNNL` (1 = second sighting of a key and `N >= 8`; 0 = SYCL always), `PF_ONNX_DNNL=0`, `PF_ONNX_MATMUL1X1=0`, `PF_ONNX_MM_DNNL_MIN`, `PF_ONNX_DNNL_BF16=1` (A/B, not default). Stream ordering: `conv_dnnl.cpp` waits the queue before `execute` and the stream after it; `exec.cpp` waits the queue per operator when oneDNN is enabled plus once before readback. `SI_ONNX_NO_OPBARRIER=1` removes that wait, `SI_ONNX_OPBARRIER_ALL=1` forces it with oneDNN off, `SI_ONNX_END_WAIT=1` adds an end-of-call wait — all A/Bs. Skipping them produced all-NaN logits in the recogniser.
@@ -661,6 +689,8 @@ for t in test_cpu_elementwise_units test_cpu_attn_units test_cpu_gemv_units \
 ./build/test_kernel_units_moe_qsa ./build/test_kernel_units_moe2 ./build/test_kernel_units_attn2
 ./build/test_gpu_stages ./build/test_gpu_vs_ref ./build/test_forward
 ./build/test_decode_vs_prefill ./build/test_sched
+./build/test_spec <27B.gguf> <dflash.gguf>        # the margin oracle on MTP + DFlash2
+./build/test_inkling2_spec <inkling2.gguf> <dspark.gguf>
 ./build/test_capi <model.gguf>
 ./build/test_onnx_api <model.onnx> GPU
 ./build/test_embed_tokenizer
