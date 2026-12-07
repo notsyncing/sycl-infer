@@ -390,18 +390,18 @@ slot map, zero per-chunk expert re-upload), `PF_Q4_BANK_Q5K=1`, `--engram-ram-mb
 
 | depth | prompt | prefill wall | prefill rate | decode | ms/step | qwen35moe prefill / decode |
 |---:|---:|---:|---:|---:|---:|---:|
-| 512 | 512 | 0.87 s | 587 tok/s | 24.5 tok/s | 40.8 | 1010 tok/s / 22.7 ms |
-| 2 048 | 2 048 | 3.3 s | 619 tok/s | 25.3 tok/s | 39.6 | 1860 tok/s / 22.6 ms |
-| 4 096 | 4 096 | 9.1 s | 450 tok/s | 24.8 tok/s | 40.4 | 1860 tok/s / 22.6 ms |
-| 16 384 | 16 384 | 45.9 s | 357 tok/s | 23.0 tok/s | 43.6 | 1939 tok/s / 24.1 ms |
+| 512 | 512 | 0.82 s | 626 tok/s | 25.2 tok/s | 39.7 | 1010 tok/s / 22.7 ms |
+| 2 048 | 2 048 | 3.1 s | 663 tok/s | 25.0 tok/s | 40.0 | 1860 tok/s / 22.6 ms |
+| 4 096 | 4 096 | 8.6 s | 479 tok/s | 24.8 tok/s | 40.3 | 1860 tok/s / 22.6 ms |
+| 16 384 | 16 384 | 43.7 s | 375 tok/s | 22.9 tok/s | 43.7 | 1939 tok/s / 24.1 ms |
 
-The depth curve is **flat** with f16 KV (the model's default, see 4.4.3.2): prefill 587 -> 619 ->
-450 -> 357 tok/s (the 2k peak is chunk amortization: the default chunk is 512 tokens, so 512 is
+The depth curve is **flat** with f16 KV (the model's default, see 4.4.3.2): prefill 626 -> 663 ->
+479 -> 375 tok/s (the 2k peak is chunk amortization: the default chunk is 512 tokens, so 512 is
 one chunk and 2k is four that share the warm expert bank) and decode 41 -> 44 ms from 512 to
 16 384.  These are **warm** (a repeat in the same process); the first prefill of a process also
-calibrates the expert bank and is ~0.2 s slower (512 cold ~480, warm 587).  qwen35moe's column is
-warm too (1010 at 512 warm, 613 cold).  The prefill is 44->587 tok/s over the original port (the PLE device projection and the u4
-expert bank, 4.4.3)
+calibrates the expert bank and is ~0.2 s slower (512 cold ~480, warm 626).  qwen35moe's column is
+warm too (1010 at 512 warm, 613 cold).  The prefill is 44->626 tok/s over the original port (the PLE device projection, the u4
+gate/up bank and the tiled down GEMM, 4.4.3)
 added ~12%.  With the shared **i8** default it
 decayed badly (prefill 457 -> 182 -> 104, decode 37 -> 64 -> 71 ms) because qwen4exp's ungraphed
 per-layer attention dequantizes i8 KV per key at every step; f16 removes that.  Batched decode is
@@ -488,7 +488,7 @@ grouped dp4a at this file's 16-pairs/expert density (measured 1.35 vs 7.0 ms/lay
 planes are paged out and replaced in the weight map, so it is a VRAM win too (the per-card hot
 bank drops 21.4 -> 13.7 GiB).  Only Q4_K layers qualify; IQ4_XS/Q5_K gate/up stay on the raw
 grouped path.  Decode reads the u4 bank through the M=1 fused GEMV.  `PF_Q4_U4BANK=0` keeps the
-raw path.  Measured 512-token prefill 535 -> 585 tok/s, 2k 559 -> 612; `test_forward` argmax
+raw path.  **The down projection** (Q5_K/Q4_K) uses the tiled BM-row GEMM (`moe_tiled_gemm_launch`, `PF_Q4_TILED_DN=1` default): the down is wide-N/narrow-K (2048 x 512), the shape the tiled superblock-in-SLM kernel amortizes best; the Q5_1/Q8_0 down layers keep their dedicated grouped kernels.  625 -> 663 @2k with it on.  Measured 512-token prefill 535 -> 585 tok/s, 2k 559 -> 612; `test_forward` argmax
 unchanged (248068) and `test_decode_vs_prefill` passes 8/8.  **The PLE projections run on the device in a prefill
 by default** (`PF_Q4_PLEGPU_PF=0` restores the host `hgemv2`): the host path is the single
 largest non-expert prefill phase (194 ms after the device projection, 347 ms before, of a 1.28 s

@@ -31,6 +31,7 @@
 #include "device/device_profile.h"
 #include "common/quant.h"
 #include "backend/cpu/cpu_types.h"
+#include "backend/gpu/kernels/moe_tiled.h"
 
 namespace si {
 
@@ -3731,9 +3732,21 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                                          hp.n_expert, np, A.xq, A.asa, A.xs, A.acc, n_embd, n_embd, hp.n_ff_exp);
                     okd = true;
                 } else if (!grp_off) {
+                    // Tiled down for Q5_K/Q4_K (N=n_embd, K=n_ff_exp, top_k=0).
+                    // The down is K=512 (2 superblocks) x N=2048 - the wide-N
+                    // shape the tiled BM-row GEMM amortizes best.
+                    static const bool tiled_dn = si::env::i32("PF_Q4_TILED_DN", 1) != 0;
+                    if (tiled_dn && !dec && (L.moe.down_exps.type == 12 || L.moe.down_exps.type == 13) &&
+                        moe_tiled_supported(hp.n_ff_exp, n_embd, L.moe.down_exps.type)) {
+                        okd = moe_tiled_gemm_launch(qd, bank->d, bank->sd, smap, A.off, A.pair, A.active, A.nact,
+                                                    n_act, A.xq, A.asa, A.acc, n_embd, hp.n_ff_exp, n_embd, 0,
+                                                    L.moe.down_exps.type, nullptr, np);
+                    }
+                    if (!okd) {
                     okd = moe_grp_down_launch(qd, bank->d, smap, bank->sd, A.off, A.pair, A.active, A.nact, n_act,
                                               hp.n_expert, np, A.xq, A.asa, A.xs, A.acc, n_embd, n_embd, hp.n_ff_exp,
                                               L.moe.down_exps.type, dec);
+                    }
                 }
                 if (!okd) {
                     moe_down_launch(qd, bank->d, smap, bank->sd, A.off, A.pair, A.active, A.nact, n_act, A.h,
