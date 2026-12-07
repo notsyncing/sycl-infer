@@ -390,15 +390,18 @@ slot map, zero per-chunk expert re-upload), `PF_Q4_BANK_Q5K=1`, `--engram-ram-mb
 
 | depth | prompt | prefill wall | prefill rate | decode | ms/step | qwen35moe prefill / decode |
 |---:|---:|---:|---:|---:|---:|---:|
-| 512 | 512 | 1.05 s | 429 tok/s | 24.9 tok/s | 40.1 | 1015 tok/s / 22.3 ms |
-| 2 048 | 2 048 | 3.9 s | 525 tok/s | 23.0 tok/s | 43.4 | 1860 tok/s / 22.6 ms |
-| 4 096 | 4 096 | 9.9 s | 412 tok/s | 23.6 tok/s | 42.4 | 1860 tok/s / 22.6 ms |
-| 16 384 | 16 384 | 48.3 s | 339 tok/s | 22.2 tok/s | 45.0 | 1939 tok/s / 24.1 ms |
+| 512 | 512 | 0.96 s | 535 tok/s | 24.3 tok/s | 41.2 | 1010 tok/s / 22.7 ms |
+| 2 048 | 2 048 | 3.7 s | 559 tok/s | 24.2 tok/s | 41.3 | 1860 tok/s / 22.6 ms |
+| 4 096 | 4 096 | 9.7 s | 423 tok/s | 24.1 tok/s | 41.5 | 1860 tok/s / 22.6 ms |
+| 16 384 | 16 384 | ~44 s | ~370 tok/s | 22.3 tok/s | 44.8 | 1939 tok/s / 24.1 ms |
 
-The depth curve is **flat** with f16 KV (the model's default, see 4.4.3.2): prefill 429 -> 525 ->
-412 -> 339 tok/s (the 2k peak is chunk amortization: the default chunk is 512 tokens, so 512 is
-one chunk and 2k is four that share the warm expert bank) and decode 40 -> 45 ms from 512 to
-16 384.  The prefill is 40->429 tok/s over the original port and the PLE device projection (4.4.3)
+The depth curve is **flat** with f16 KV (the model's default, see 4.4.3.2): prefill 535 -> 559 ->
+423 -> ~370 tok/s (the 2k peak is chunk amortization: the default chunk is 512 tokens, so 512 is
+one chunk and 2k is four that share the warm expert bank) and decode 41 -> 45 ms from 512 to
+16 384.  These are **warm** (a repeat in the same process); the first prefill of a process also
+calibrates the expert bank and is ~0.2 s slower (512 cold 429, warm 535).  qwen35moe's column is
+warm too (1010 at 512 warm, 613 cold).  The prefill is 40->535 tok/s over the original port and
+the PLE device projection (4.4.3)
 added ~12%.  With the shared **i8** default it
 decayed badly (prefill 457 -> 182 -> 104, decode 37 -> 64 -> 71 ms) because qwen4exp's ungraphed
 per-layer attention dequantizes i8 KV per key at every step; f16 removes that.  Batched decode is
