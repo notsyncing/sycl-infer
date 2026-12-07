@@ -541,7 +541,8 @@ struct engine {
     std::vector<size_t> moe_u4_gplane_, moe_u4_uplane_;
     bool moe_u4_any_ = false;
     bool moe_u4bank_wanted() const;
-    bool setup_moe_u4_bank(int dev, dnnl_gemm & D, sycl::queue & qd);
+    bool setup_moe_u4_bank(int dev, dnnl_gemm & D, sycl::queue & qd, bool force = false);
+    void moe_u4_setup_all();
     bool moe_u4_bank_ok(int dev, int moe_il) const;
     // gate/up through the bank: per-expert oneDNN u4 GEMM (prefill) or the M=1
     // per-expert u4 GEMV (decode).  Returns false when it cannot serve this

@@ -254,6 +254,7 @@ void engine::q4_alloc() {
     if (!q4x_.q4_host_res_ || !q4x_.q4_moe_logits_ || !q4x_.q4_moe_acc_ || !q4x_.q4_moe_ids_ || !q4x_.q4_miss_acc_) {
         throw std::runtime_error("qwen4exp: host scratch allocation failed");
     }
+    moe_u4_setup_all();
     q4_alloc_banks();
     q4_build_down_i8();
     q4x_.qsa.on = q4_hp(hp).idx_kpool > 1 && q4_hp(hp).idx_top_k > 0 && max_seq > q4_hp(hp).idx_top_k && q4_hp(hp).idx_n_head > 0;
@@ -935,8 +936,12 @@ void engine::q4_alloc_banks() {
             b.r = Rl;
             const size_t gb = L.moe.gate_exps.plane_bytes, ub = L.moe.up_exps.plane_bytes,
                          db = L.moe.down_exps.plane_bytes;
-            b.g = dev_alloc_on(dev, (size_t)Rl * gb);
-            b.u = dev_alloc_on(dev, (size_t)Rl * ub);
+            const bool is_u4 = (size_t)il < moe_u4_bank_.size() && moe_u4_bank_[(size_t)il];
+            // A u4-banked layer reads gate/up from the fused u4 bank (wptr); the
+            // raw .g/.u slots here are a 1-element sentinel so the resident
+            // guard accepts the layer and the down still uploads into .d.
+            b.g = dev_alloc_on(dev, is_u4 ? 256 : (size_t)Rl * gb);
+            b.u = dev_alloc_on(dev, is_u4 ? 256 : (size_t)Rl * ub);
             b.d = dev_alloc_on(dev, (size_t)Rl * db + 256);
             b.sm = (int32_t *)dev_alloc_on(dev, (size_t)E * sizeof(int32_t));
             b.sm2 = (int32_t *)dev_alloc_on(dev, (size_t)E * sizeof(int32_t));
@@ -946,6 +951,15 @@ void engine::q4_alloc_banks() {
             b.sg = gb;
             b.su = ub;
             b.sd = db;
+            // A u4-banked layer's gate/up are the fused u4 bank (wptr); its raw
+            // .g/.u here are only sentinels so the "whole layer resident" guard
+            // passes and the down still uploads into .d.  The gate/up upload
+            // sites below skip it (b.u4), and no VRAM is spent on raw gate/up.
+            if (is_u4) {
+                b.u4 = true;
+                b.sg = 0;
+                b.su = 0;
+            }
             std::vector<int32_t> mh((size_t)E, -1);
             dev_queue(dev).memcpy(b.sm, mh.data(), mh.size() * sizeof(int32_t));
             dev_queue(dev).memcpy(b.sm2, mh.data(), mh.size() * sizeof(int32_t));
@@ -983,7 +997,7 @@ void engine::q4_alloc_banks() {
                 }
             }
             q4x_.q4_bank_layer_[(size_t)il] = b;
-            total += (size_t)Rl * (gb + ub + db);
+            total += is_u4 ? (size_t)Rl * db : (size_t)Rl * (gb + ub + db);
             nbank++;
         }
         q4x_.q4_hot_ = true;
@@ -3469,8 +3483,10 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                     // the ids wait drained the compute queue first, so the
                     // previous layer's kernels are done and cannot still be
                     // reading the slots this overwrites.
-                    q4_upload_async(dev, (char *)bank->g + (size_t)victim * gb, gsrc + (size_t)e * gb, gb, pin);
-                    q4_upload_async(dev, (char *)bank->u + (size_t)victim * ub, usrc + (size_t)e * ub, ub, pin);
+                    if (!bank->u4) {
+                        q4_upload_async(dev, (char *)bank->g + (size_t)victim * gb, gsrc + (size_t)e * gb, gb, pin);
+                        q4_upload_async(dev, (char *)bank->u + (size_t)victim * ub, usrc + (size_t)e * ub, ub, pin);
+                    }
                     dpend.push_back({e, victim});
                     upmiss++;
                     upbytes += gb + ub + db;
@@ -3592,8 +3608,10 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                                 bad += got[(size_t)i] != want[(size_t)i];
                             }
                         };
-                        one(bg, (const char *)bank->g, (const char *)L.moe.gate_exps.data, bank->sg);
-                        one(bu, (const char *)bank->u, (const char *)L.moe.up_exps.data, bank->su);
+                        if (!bank->u4) {
+                            one(bg, (const char *)bank->g, (const char *)L.moe.gate_exps.data, bank->sg);
+                            one(bu, (const char *)bank->u, (const char *)L.moe.up_exps.data, bank->su);
+                        }
                         // The down source is the pinned plane when it exists:
                         // a repacked layer's device run is the repack, not the
                         // mmap's raw Q5_1 blocks, and the verifier has to
@@ -3640,7 +3658,36 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             static const bool q5sb_kernel = si::env::i32("PF_Q4_Q5SB", 0) != 0;
             auto gate_up = [&](const int32_t *smap) {
                 bool ok = false;
-                if (!si::env::flag("PF_Q4_NOGRP") && !si::env::flag("PF_Q4_NOGRP_UP")) {
+                // u4-banked layer: gate/up come from the fused u4 bank, read by
+                // the grouped u4 GEMM ~5x faster than the raw grouped dp4a at
+                // this density (1.35 vs 7.0 ms/layer, 2048x512 Q4_K, 256
+                // experts, measured).  The bank is at the layer's weight_maps_
+                // slot; gate into A.h, up reads it back and writes silu*up in
+                // place.  Decode uses the same GEMM (the path is size-agnostic).
+                if (bank->u4) {
+                    const uint8_t * ubank = (const uint8_t *)wptr(dev, L.moe.gate_exps.data);
+                    const size_t gp = moe_u4_gplane_[(size_t)il];
+                    if (ubank && gp) {
+                        if (dec) {
+                            // Decode: the M=1 fused GEMV (one launch over the
+                            // [2N] bank) beats the BM=32-padded GEMM, then a
+                            // silu combine.  A.id's per-pair expert id addresses
+                            // the bank inside the kernel.
+                            moe_u4_gemv_launch(qd, ubank, gp, nullptr, A.ids, np, A.xq, A.asa, A.xs, n_embd, 2 * hp.n_ff_exp,
+                                               A.gu, 2 * hp.n_ff_exp, nullptr, k);
+                            moe_u4_silu_fused_launch(qd, A.gu, np, hp.n_ff_exp, A.h, hp.n_ff_exp);
+                            ok = true;
+                        } else {
+                            ok = moe_grp_u4_launch(qd, ubank, gp, A.off, A.pair, A.active, A.nact, n_act, A.xq, A.asa,
+                                                   A.xs, A.h, hp.n_ff_exp, n_embd, hp.n_ff_exp, k, nullptr);
+                            if (ok) {
+                                ok = moe_grp_u4_launch(qd, ubank, gp, A.off, A.pair, A.active, A.nact, n_act, A.xq,
+                                                       A.asa, A.xs, A.h, hp.n_ff_exp, n_embd, hp.n_ff_exp, k, A.h, 1);
+                            }
+                        }
+                    }
+                }
+                if (!ok && !si::env::flag("PF_Q4_NOGRP") && !si::env::flag("PF_Q4_NOGRP_UP")) {
                     ok = moe_grp_gate_up_launch(qd, bank->g, bank->u, smap, bank->sg, bank->su, A.off, A.pair,
                                                 A.active, A.nact, n_act, hp.n_expert, np, A.xq, A.asa, A.xs, A.h,
                                                 hp.n_ff_exp, n_embd, hp.n_ff_exp, k, L.moe.gate_exps.type,

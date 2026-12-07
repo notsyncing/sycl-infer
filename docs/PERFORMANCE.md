@@ -481,7 +481,15 @@ next step for decode is a cellable decode graph.  Neither is done here.
 bundled-NextN exclusion (`n_layer = block_count - nextn_predict_layers`), and a tokenizer
 `pre = "qwen4"` (QWEN35 pre-type + `ignore_merges`).  `--moe-vram-mb 22000` + `PF_Q4_BANK_Q5K=1`
 + `--engram-ram-mb 20000` is the fast configuration; `PF_Q4_FULLRES=1` (default) enables the
-full-residency static identity expert map.  **The PLE projections run on the device in a prefill
+full-residency static identity expert map.  **The Q4_K gate/up layers repack into a fused u4
+bank** (`PF_Q4_U4BANK=1`, default) and the grouped u4 GEMM reads them ~5x faster than the raw
+grouped dp4a at this file's 16-pairs/expert density (measured 1.35 vs 7.0 ms/layer on the
+2048x512 Q4_K shape, 256 experts); the repack is a lossless nibble copy and its raw gate/up
+planes are paged out and replaced in the weight map, so it is a VRAM win too (the per-card hot
+bank drops 21.4 -> 13.7 GiB).  Only Q4_K layers qualify; IQ4_XS/Q5_K gate/up stay on the raw
+grouped path.  Decode reads the u4 bank through the M=1 fused GEMV.  `PF_Q4_U4BANK=0` keeps the
+raw path.  Measured 512-token prefill 535 -> 585 tok/s, 2k 559 -> 612; `test_forward` argmax
+unchanged (248068) and `test_decode_vs_prefill` passes 8/8.  **The PLE projections run on the device in a prefill
 by default** (`PF_Q4_PLEGPU_PF=0` restores the host `hgemv2`): the host path is the single
 largest non-expert prefill phase (194 ms after the device projection, 347 ms before, of a 1.28 s
 512-token prefill at ~21 GB/s) while the device GEMV reaches ~183 GB/s.  The PLE key/value are

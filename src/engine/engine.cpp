@@ -1599,8 +1599,8 @@ static bool u4_can_bank(const moe_wt & t) {
            (t.K % si::w4_group()) == 0 && si::w4_supported(t.type);
 }
 
-bool engine::setup_moe_u4_bank(int dev, dnnl_gemm & D, sycl::queue & qd) {
-    if (!moe_u4bank_wanted()) {
+bool engine::setup_moe_u4_bank(int dev, dnnl_gemm & D, sycl::queue & qd, bool force) {
+    if (!moe_u4bank_wanted() && !force) {
         return false;
     }
     const int nL = m.hp.n_layer;
@@ -1767,6 +1767,20 @@ bool engine::setup_moe_u4_bank(int dev, dnnl_gemm & D, sycl::queue & qd) {
         return true;
     }
     return false;
+}
+
+void engine::moe_u4_setup_all() {
+    static const bool on = si::env::i32("PF_Q4_U4BANK", 1) != 0;
+    if (!on) {
+        return;
+    }
+    const int nd = multi_dev ? (int)backends_.size() : 1;
+    for (int dev = 0; dev < nd; dev++) {
+        if (!dnnl_for(dev) || dev >= (int)dnnl_dev_.size() || !dnnl_dev_[(size_t)dev]) {
+            continue;
+        }
+        setup_moe_u4_bank(dev, *dnnl_dev_[(size_t)dev], dev_queue(dev), /*force=*/true);
+    }
 }
 
 bool engine::moe_u4_bank_ok(int dev, int moe_il) const {
