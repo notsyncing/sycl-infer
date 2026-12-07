@@ -390,12 +390,16 @@ slot map, zero per-chunk expert re-upload), `PF_Q4_BANK_Q5K=1`, `--engram-ram-mb
 
 | depth | prompt | prefill wall | prefill rate | decode | ms/step | qwen35moe prefill / decode |
 |---:|---:|---:|---:|---:|---:|---:|
-| 512 | 512 | 1.12 s | 457 tok/s | 25.0 tok/s | 40.0 | 1015 tok/s / 22.3 ms |
-| 4 096 | 4 096 | 11.0 s | 372 tok/s | 23.2 tok/s | 43.1 | 1860 tok/s / 22.6 ms |
-| 16 384 | 16 384 | 52.7 s | 311 tok/s | 22.3 tok/s | 44.9 | 1939 tok/s / 24.1 ms |
+| 512 | 512 | 1.05 s | 429 tok/s | 24.9 tok/s | 40.1 | 1015 tok/s / 22.3 ms |
+| 2 048 | 2 048 | 3.9 s | 525 tok/s | 23.0 tok/s | 43.4 | 1860 tok/s / 22.6 ms |
+| 4 096 | 4 096 | 9.9 s | 412 tok/s | 23.6 tok/s | 42.4 | 1860 tok/s / 22.6 ms |
+| 16 384 | 16 384 | 48.3 s | 339 tok/s | 22.2 tok/s | 45.0 | 1939 tok/s / 24.1 ms |
 
-The depth curve is **flat** with f16 KV (the model's default, see 4.4.3.2): prefill 457 -> 372
--> 311 tok/s and decode 40 -> 43 -> 45 ms from 512 to 16 384.  With the shared **i8** default it
+The depth curve is **flat** with f16 KV (the model's default, see 4.4.3.2): prefill 429 -> 525 ->
+412 -> 339 tok/s (the 2k peak is chunk amortization: the default chunk is 512 tokens, so 512 is
+one chunk and 2k is four that share the warm expert bank) and decode 40 -> 45 ms from 512 to
+16 384.  The prefill is 40->429 tok/s over the original port and the PLE device projection (4.4.3)
+added ~12%.  With the shared **i8** default it
 decayed badly (prefill 457 -> 182 -> 104, decode 37 -> 64 -> 71 ms) because qwen4exp's ungraphed
 per-layer attention dequantizes i8 KV per key at every step; f16 removes that.  Batched decode is
 not available: a `qwen4exp` forward is `max_decode_rows 1` and serialises rows (N=2 measures
@@ -474,7 +478,15 @@ next step for decode is a cellable decode graph.  Neither is done here.
 bundled-NextN exclusion (`n_layer = block_count - nextn_predict_layers`), and a tokenizer
 `pre = "qwen4"` (QWEN35 pre-type + `ignore_merges`).  `--moe-vram-mb 22000` + `PF_Q4_BANK_Q5K=1`
 + `--engram-ram-mb 20000` is the fast configuration; `PF_Q4_FULLRES=1` (default) enables the
-full-residency static identity expert map.  `PF_Q4_DEC_NATIVE`/`PF_Q4_VT_GEMV` are decode
+full-residency static identity expert map.  **The PLE projections run on the device in a prefill
+by default** (`PF_Q4_PLEGPU_PF=0` restores the host `hgemv2`): the host path is the single
+largest non-expert prefill phase (194 ms after the device projection, 347 ms before, of a 1.28 s
+512-token prefill at ~21 GB/s) while the device GEMV reaches ~183 GB/s.  The PLE key/value are
+Q8_0 at K=2560, so `gemv()` takes the batched oneDNN int8 GEMM at M>1 (not the raw per-segment
+GEMV that corrupts K=320).  Measured 512-token prefill 380 -> 425 tok/s, 4k 372 -> 412, 16k 311 ->
+339; `test_forward` argmax is unchanged (248068) and `test_decode_vs_prefill` passes.  Decode
+stays on the host path (`PF_Q4_PLEGPU=1` opts into the device M=1 GEMV, which is not
+byte-identical - see 4.4.4).  `PF_Q4_DEC_NATIVE`/`PF_Q4_VT_GEMV` are decode
 GEMV A/B knobs (measured neutral here).  Gates: `test_forward` (argmax 248068),
 `test_decode_vs_prefill` 8/8, `test_sched`, `test_moe_kernels` (IQ4_XS fp32-lane rel 4.9e-7),
 `test_kernel_units_moe2` (IQ4_XS grouped dp4a rel 2.7e-8), and a coherent image description

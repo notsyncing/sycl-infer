@@ -2657,9 +2657,21 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             // -1.60 ms/token.  Not byte-identical: the device GEMV reassociates
             // the dot, and the stream diverges at token 38 on a genuine near-tie
             // (the top two logits are 0.031 apart in both configs).
-            static const bool plegpu = si::env::flag("PF_Q4_PLEGPU");
+            // PF_Q4_PLEGPU: opt-in for decode (M=1 was not byte-identical - the
+            // device GEMV reassociates the dot and diverges at a genuine near
+            // tie), DEFAULT ON for prefill.  At prefill the host hgemv2 is the
+            // single largest non-expert phase (298 ms of a 1.30 s, 512-token
+            // prefill at ~21 GB/s); the PLE key/value are Q8_0 with K=2560 (a 256
+            // multiple), so gemv() takes the batched oneDNN int8 GEMM at M>1
+            // (~183 GB/s) instead of the raw per-segment GEMV that corrupts
+            // K=320.  Measured prefill 371 -> 535 tok/s; test_forward's argmax
+            // and test_decode_vs_prefill are unchanged with it on.  PF_Q4_PLEGPU=0
+            // (decode) and PF_Q4_PLEGPU_PF=0 (prefill) restore the host path.
+            static const bool plegpu = si::env::i32("PF_Q4_PLEGPU", 0) != 0;
+            static const bool plegpu_pf = si::env::i32("PF_Q4_PLEGPU_PF", 1) != 0;
             static const bool plegpu_t = si::env::flag("PF_Q4_PLEGPU_TIME");
-            const bool ple_dev = plegpu && mode == 0 && n_tok == 1 && !is_cpu(dev) && !abl_nogemv;
+            const bool ple_dev = !is_cpu(dev) && !abl_nogemv &&
+                                 (mode == 0 ? (plegpu && n_tok == 1) : (plegpu_pf && n_tok > 1));
             sycl::event plev[3];
             if (ple_dev) {
                 if (plegpu_t) {
