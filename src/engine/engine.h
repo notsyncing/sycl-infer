@@ -7,10 +7,12 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <mutex>
 #include <queue>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -235,6 +237,11 @@ struct engine {
     // holds just its partition of the weights, not a whole-GGUF copy.  Empty
     // for a backend that reads the host mmap directly (CPU).
     std::vector<std::unordered_map<const void *, void *>> weight_maps_;
+    // Interior-slice alias pointers registered into weight_maps_ for merged
+    // weight tensors (qwen4exp's attn_qkv|attn_gate, ...).  They point INTO
+    // another tensor's device allocation, so they are not freeable bases; the
+    // teardown free loop skips them (the base allocation is freed once).
+    std::unordered_set<const void *> weight_map_aliases_;
     // f32 copies of the decoder linears, keyed by their raw device pointer.
     // Only built when the model profile asks for the f32 GEMM path.
     struct f32wt {
@@ -347,6 +354,12 @@ struct engine {
     // the same scope for the lifetime of its loop.
     kv_dtype_t kv_k_ = kv_dtype_t::i8;
     kv_dtype_t kv_v_ = kv_dtype_t::i8;
+    // Installed by the constructor on the constructing thread and kept alive
+    // for the engine's lifetime, so kv_k_dtype() (the thread-local the kernels
+    // and the byte/cap math read) resolves to this engine's type after the
+    // constructor too - not just while it runs.  Other threads (the scheduler)
+    // install their own scope from kv_k_/kv_v_.
+    std::optional<kv_scope> kv_scope_;
     int n_splits;                // prefill K-split ceiling (PF_ATTN_SPLIT overrides)
     int dec_splits = kMaxSplits; // decode K-split (PF_DEC_SPLIT overrides)
     int ffn_stride;              // 2 * n_ff

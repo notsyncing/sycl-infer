@@ -13,7 +13,9 @@
 //
 // Provenance: the geometry is the reference GGUF's metadata
 // (Qwen3.8-Flash-Next-UD-Q4_K_XL, 4 shards): hyper_connection.count=4 and
-// low_rank=320; attention.indexer.head_count=4, key_length=128, top_k=2048 and
+// low_rank=320 (a PER-FILE fact - Qwen4-35B-A3B uses 256; the profile leaves
+// low_rank 0 = wildcard and the loader fills it from the file); attention.indexer.head_count=4,
+// key_length=128, top_k=2048 and
 // compress_ratios=4 (docs/design/18-qwen4exp.md's QSA table).  The policy and the
 // weight representation are the measured values in that document and AGENTS.md:
 // 1 decode row (2 rows = 0.85x, 208.1 vs 176.5 ms/step on 2x A770 at the 17500 MB
@@ -37,7 +39,8 @@ const model_profile kQwen4ExpProfile = {
     .key = "qwen4exp",
     .name = "Qwen3.8-Flash-Next (HC + PLE + QSA)",
     .provenance =
-        "Reference GGUF metadata: hyper_connection 4 streams / low_rank 320, indexer 4 heads x 128, "
+        "Reference GGUF metadata: hyper_connection 4 streams (low_rank is a per-file fact: 320 for the "
+        "104 GiB Qwen3.8-Flash-Next, 256 for Qwen4-35B-A3B), indexer 4 heads x 128, "
         "top_k 2048 over pools of 4. Policy and weight values measured in docs/design/18-qwen4exp.md "
         "and AGENTS.md on 2x A770 (17500 MB bank, f16 KV): one decode row 0.85x for two, whole-prompt "
         "prefill 2.2x, prefix cache with PLE/QSA checkpoints, the qwen3vl mmproj (projection_dim 2560), "
@@ -46,7 +49,7 @@ const model_profile kQwen4ExpProfile = {
     .fwd = model_profile::fwd_kind::hc_ple_qsa,
     .vision = model_profile::vision_kind::qwen3vl,
 
-    .residual = {.hyper = true, .streams = 4, .low_rank = 320},
+    .residual = {.hyper = true, .streams = 4, .low_rank = 0},
     .extras = {
         .ple = true,
         .qsa = true,

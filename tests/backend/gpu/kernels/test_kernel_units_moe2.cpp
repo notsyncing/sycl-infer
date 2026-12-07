@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <random>
 #include <vector>
 
 #include "kernels.h"
@@ -328,6 +329,66 @@ static void test_grouped_gate_up(queue & q) {
     free(d_xq, q); free(d_asa, q); free(d_xs, q); free(d_h, q);
 }
 
+// IQ4_XS gate/up: the grouped dp4a now handles the SIGNED kvalues_iq4nl codebook
+// (dp4a_s8s8, dmin=0).  Qwen4-35B-A3B layers 0-7 store gate/up as IQ4_XS; before
+// this path they used the fp32-lane fallback.  The oracle dequantizes with
+// quant.h's own dequantize_block_iq4_xs and dots in double.
+static std::vector<block_iq4_xs> make_iq4xs(int N, int K) {
+    std::vector<block_iq4_xs> b((size_t)N * (K / 256));
+    std::mt19937 rng(424242);
+    for (size_t n = 0; n < b.size(); n++) {
+        b[n].d = ggml_float_to_half(0.004f * (float)((n % 5) + 1));
+        b[n].scales_h = (uint16_t)(rng() & 0xFFFF);
+        for (int i = 0; i < QK_K / 64; i++) b[n].scales_l[i] = (uint8_t)(rng() & 0xFF);
+        for (int i = 0; i < QK_K / 2; i++) b[n].qs[i] = (uint8_t)(rng() & 0xFF);
+    }
+    return b;
+}
+
+static void test_grouped_gate_up_iq4xs(queue & q) {
+    const int K = 256, N = 64;
+    const size_t row_bytes = quant_row_bytes(23, K);
+    auto g = make_iq4xs(N, K), u = make_iq4xs(N, K);
+    std::vector<float> x((size_t)K);
+    for (size_t i = 0; i < x.size(); i++) x[i] = rnd((int)i + 3300);
+    act a = make_act(x, K);
+    uint8_t * d_g = dev<uint8_t>(q, g.size() * sizeof(block_iq4_xs));
+    uint8_t * d_u = dev<uint8_t>(q, u.size() * sizeof(block_iq4_xs));
+    q.memcpy(d_g, g.data(), g.size() * sizeof(block_iq4_xs)).wait();
+    q.memcpy(d_u, u.data(), u.size() * sizeof(block_iq4_xs)).wait();
+    int32_t * d_off = dev<int32_t>(q, 2), *d_pair = dev<int32_t>(q, 1), *d_act = dev<int32_t>(q, 1),
+            *d_nact = dev<int32_t>(q, 1), *d_smap = dev<int32_t>(q, 1);
+    up(q, d_off, std::vector<int32_t>{0, 1}); up(q, d_pair, std::vector<int32_t>{0});
+    up(q, d_act, std::vector<int32_t>{0}); up(q, d_nact, std::vector<int32_t>{1}); up(q, d_smap, std::vector<int32_t>{0});
+    int8_t * d_xq = dev<int8_t>(q, K);
+    uint16_t * d_asa = dev<uint16_t>(q, K / 32);
+    float * d_xs = dev<float>(q, K / 32);
+    up(q, d_xq, a.xq); up(q, d_asa, a.asa); up(q, d_xs, a.xs);
+    const size_t plane = (size_t)N * row_bytes;
+    float * d_h = dev<float>(q, (size_t)N);
+    const bool ok = moe_grp_gate_up_launch(q, d_g, d_u, d_smap, plane, plane, d_off, d_pair, d_act, d_nact, 1, 1, 1,
+                                           d_xq, d_asa, d_xs, d_h, N, K, N, 1, 23, 23, false);
+    if (!ok) {
+        fail("moe_grp_gate_up_launch IQ4_XS", "declined (type 23 not dispatched)");
+    } else {
+        std::vector<float> gh(N), eh(N);
+        dn(q, gh, d_h);
+        std::vector<float> wr(K);
+        for (int n = 0; n < N; n++) {
+            dequantize_row(23, (const char *)g.data() + (size_t)n * row_bytes, wr.data(), K);
+            double gd = 0;
+            for (int k = 0; k < K; k++) gd += (double)wr[k] * ggml_half_to_float(a.asa[k / 32]) * a.xq[k];
+            dequantize_row(23, (const char *)u.data() + (size_t)n * row_bytes, wr.data(), K);
+            double ud = 0;
+            for (int k = 0; k < K; k++) ud += (double)wr[k] * ggml_half_to_float(a.asa[k / 32]) * a.xq[k];
+            eh[n] = silu_((float)gd) * (float)ud;
+        }
+        check_f32("moe_grp_gate_up_launch IQ4_XS", gh, eh, 1e-4, 1e-3);
+    }
+    free(d_g, q); free(d_u, q); free(d_off, q); free(d_pair, q); free(d_act, q); free(d_nact, q); free(d_smap, q);
+    free(d_xq, q); free(d_asa, q); free(d_xs, q); free(d_h, q);
+}
+
 // ---------------------------------------------------------------------------
 static void test_row_gemv(queue & q) {
     const int K = 256, N = 8;
@@ -480,6 +541,7 @@ int main() {
         test_u4_gemv_and_grouped(q);
         test_native_down(q);
         test_grouped_gate_up(q);
+        test_grouped_gate_up_iq4xs(q);
         test_row_gemv(q);
         test_row_gate_up(q);
         test_gemv_mix_and_kv(q);

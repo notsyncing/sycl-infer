@@ -96,6 +96,7 @@ compare builds with; the server's is the number a user feels.
 | Qwen3.8-27B | `Qwen3.8-27B-UD-Q4_K_M.gguf` | `qwen35` - dense | two cards: `--layer-map 0-31:gpu.0,32-63:gpu.1` |
 | Qwen3.6-35B-A3B | `Qwen3.6-35B-A3B-UD-Q4_K_M.gguf` | `qwen35moe` - routed MoE, 256 experts, 8 active | two cards: `--layer-map 0-19:gpu.0,20-39:gpu.1` |
 | Qwen3.8-Flash-Next | `Qwen3.8-Flash-Next-UD-Q4_K_XL-0000N-of-00004.gguf` | `qwen4exp` - HC + PLE + QSA, 512 routed experts (top-10) | two cards; host-resident expert bank (§4.4) |
+| Qwen4-35B-A3B | `Qwen4-35B-A3B-UD-Q4_K_M-0000N-of-00002.gguf` | `qwen4exp` - HC + PLE + QSA, 40 layers + bundled NextN, 256 experts (top-8), merged tensors | two cards; ~95% resident expert bank (§4.4.3) |
 | MinerU2.5-Pro-2605-1.2B | `MinerU2.5-Pro-2605-1.2B-*.gguf` + mmproj | `qwen2vl` - dense Qwen2-VL decoder | one card (§7.4) |
 
 The 27B and the 35B do not fit on one 16 GB card, so the two-card split is not an optimisation
@@ -305,11 +306,26 @@ device.  The 3.6k decode includes the device indexer projection (`PF_QSA_IDX_DEV
 ms/token against the host projection at this depth); the prefill row is the 3,660-token cell and
 the 468-token cell is 9.05 s (51.7 tok/s), so neither is an isolated 512-token chunk.
 
+**KV type and the depth curve.**  These cells were measured on **i8** KV (the pre-Task default);
+the model now defaults to **f16** (`prefer_f16_kv`), which is faster on both axes because the
+ungraphed QSA/attention dequantizes i8 KV per key at every step.  At the 3 660-token depth the
+same harness measures i8 53.3 tok/s prefill / 133.6 ms decode against **f16 64.7 tok/s / 114 ms**
+(+21% prefill, +17% decode); the 35B file shows the same direction more strongly.  `--kv-type i8`
+restores the cells above.  See 4.4.3.2 for why.
+
 **Numerics.**  Tail-skip 0 is the exact expert set.  The two QSA device paths are numerically
 reordered: the sparse prefill attention can flip a near-tie on a full prompt (the dense
 <=2,048-key path is byte-identical), and the indexer is a device dot (its selected pools and
 32-token stream are identical on the measured cells).  `PF_QSA_PF_DEV=0` / `PF_QSA_IDX_DEV=0`
 restore the host paths.
+
+**The HC `up` M>1 fast path is gated on `hc_low_rank % 256 == 0`.**  Routing the HC up through
+`gemv()` (the oneDNN int8 GEMM) at prefill M is correct only when the low-rank K is a 256
+multiple; K=320 (this file) made `gemv()` fall through to a raw per-segment GEMV that
+**corrupted the whole forward** - garbage text, greedy and sampled alike, on every prompt, while
+the 35B file (K=256) was fine.  The gate keeps K=320 on `q4_up_gemv_launch` (correct at every M)
+and gives K=256 the oneDNN path.  Caught only by running both files after the change; the 35B
+gate suite is blind to it.
 
 #### 4.4.2 Batching
 
@@ -353,7 +369,119 @@ attention ~14, indexer/update ~8, copies ~5).  The i8 sparse 480-token prefill c
 against the device path's 8.5 s.  The default/recommended f16 device path is unchanged by the
 mirror removal.
 
-#### 4.4.3 Opt-in settings (non-default)
+#### 4.4.3 Qwen4-35B-A3B — the 35B `qwen4exp` variant
+
+`Qwen4-35B-A3B-UD-Q4_K_M` (2 shards, 22.6 GiB, `general.architecture = qwen4exp`): the smaller
+sibling of Qwen3.8-Flash-Next with the same HC + PLE + QSA forward but 40 trunk layers + a
+bundled NextN block (`block_count 41`, `nextn_predict_layers 1`, so `n_layer 40`), `n_embd 2048`,
+16 query / 2 KV heads x 256, hyper-connection 4 streams / low_rank **256**, 256 routed experts
+top-8 (expert_ff 512), and (unlike the 104 GiB file) **merged tensors**: `attn_qkv_gate` (qkv|z),
+`ssm_beta_alpha` (beta|alpha) and `hc_*_down_inject` (down|inject) are single row-concatenations
+that the loader binds as interior-view `wt` slices.  Expert types vary per layer: gate/up
+IQ4_XS on 0-7, Q4_K on 8-31, Q5_K on 32-39; down Q5_K on 0-31 (Q5_1/Q8_0 elsewhere) and Q6_K on
+the last eight.
+
+Measured 2026-12-06 on 2x A770 (AOT Release, i8 KV, `PF_PREFIX_CACHE=0`), `dev/bench_conc` shape
+(engine `prefill_text` then one `decode_batch` per step), `--layer-map 0-19:gpu.0,20-39:gpu.1`,
+`--moe-vram-mb 22000` (full residency: 279 slots/layer, all 256 experts resident, static identity
+slot map, zero per-chunk expert re-upload), `PF_Q4_BANK_Q5K=1`, `--engram-ram-mb 20000`:
+
+### 4.4.3.1 By context depth, one stream
+
+| depth | prompt | prefill wall | prefill rate | decode | ms/step | qwen35moe prefill / decode |
+|---:|---:|---:|---:|---:|---:|---:|
+| 512 | 512 | 1.12 s | 457 tok/s | 25.0 tok/s | 40.0 | 1015 tok/s / 22.3 ms |
+| 4 096 | 4 096 | 11.0 s | 372 tok/s | 23.2 tok/s | 43.1 | 1860 tok/s / 22.6 ms |
+| 16 384 | 16 384 | 52.7 s | 311 tok/s | 22.3 tok/s | 44.9 | 1939 tok/s / 24.1 ms |
+
+The depth curve is **flat** with f16 KV (the model's default, see 4.4.3.2): prefill 457 -> 372
+-> 311 tok/s and decode 40 -> 43 -> 45 ms from 512 to 16 384.  With the shared **i8** default it
+decayed badly (prefill 457 -> 182 -> 104, decode 37 -> 64 -> 71 ms) because qwen4exp's ungraphed
+per-layer attention dequantizes i8 KV per key at every step; f16 removes that.  Batched decode is
+not available: a `qwen4exp` forward is `max_decode_rows 1` and serialises rows (N=2 measures
+261 ms/step), so only the one-stream column is meaningful.
+
+### 4.4.3.2 Where the time goes vs the hardware roofline
+
+Model weight bytes (decoded): **20.7 GB experts + 2.05 GB dense + 0.89 GB head = 23.6 GB**.
+`dev/bench_bw` on one A770 sustains **220 GB/s pure-read (310 GB/s vectorized, 393 GB/s D2D)**.
+
+* **Decode reads 3.59 GB/token** (top-8 experts 0.65 + dense+head 2.94), 1.79 GB/card.  The
+  memory roofline is **~6-8 ms/step**; measured **40 ms** => **~5x off**.  Effective weight
+  bandwidth is ~45 GB/s of 220.  It is **launch/queue-bound**, not bandwidth-bound: ~800 small
+  kernels a token, un-graphed (`qwen4exp` is an `owns_request_path`/`max_decode_rows 1` forward;
+  the generic recorded decode graph does not apply).  qwen35moe replays a 3-phase command graph
+  at ~0 CPU/token, which is why it is 22 ms where this is 40.
+* **KV type is the depth lever, and f16 is this model's default.**  i8 KV dequantizes per key in
+  the ungraphed decode/prefill attention and that is what made the depth curve decay
+  (i8 prefill 457->182->104 tok/s, decode 37->64->71 ms from 512 to 16k).  f16 KV flattens it
+  (457->372->311 tok/s, 40->43->45 ms) at negligible capacity cost (10 full-attn layers x 2
+  heads x 256 is < 0.7 GiB at 32k against 20 GiB of weights).  The profile declares
+  `prefer_f16_kv` (honoured only when the user did not pass `--kv-type`; an explicit choice
+  always wins).  Enabling it also required a **decode-attention fix**: the split count sets the
+  fp accumulation order, so a decode step with `dec_splits` (~120) diverged from a one-token
+  prefill with nsp=1 at the near-tie boundary (prompt 512, decode 938 vs prefill 856, margin
+  2.24).  The decode now uses **nsp = 1** (matching a short-context prefill; `PF_DEC_SPLIT`
+  1..320 is perf-neutral at 4k, so nothing is lost) and `test_decode_vs_prefill` passes 8/8 on
+  both f16 and i8.
+* **Prefill expert GEMM** reads all 256 experts per chunk (raw, 20.7 GB) at **~22 GB/s** - 10x
+  below the card.  That is the grouped-dp4a kernel's limit on the raw Q4_K/Q5_K/IQ4_XS layout
+  (32 B per 8-lane group); qwen35moe reads a **u4** bank (half the bytes, 128 B loads) through
+  `moe_grp_u4_launch`.  At 512 tokens the expert GEMM is 479 ms of the chunk (= 1069 tok/s
+  expert-only) and the whole forward is 456 tok/s, so the experts are ~all of it.
+* **Prefill falls with depth** because above 2 048 keys `qwen4exp` runs its **QSA indexer**
+  (top-2048 of pooled key blocks over the whole KV) - work qwen35moe has no equivalent of.  At
+  16 384 q4's 104 tok/s is QSA-dominated; qwen35moe is still 1 939 (plain attention is cheap).
+
+**What made the biggest difference (this campaign).**  The starting point was ~44 tok/s prefill
+and ~69 ms decode.  Four changes, each measured:
+
+1. **Bankable-predicate fix** - `q4_alloc_banks`'s `bankable` and the forward's `gate_ok` must
+   accept IQ4_XS(23)/Q4_K(12) gate-up with Q5_K(13)/Q6_K(14) down and Q5_K gate-up with Q6_K
+   down.  If they miss the types, NO layer banks and the model silently falls to the host-expert
+   path at **~219 ms/step**, **44 tok/s prefill** (the `[q4] hot expert bank: N slots/layer` line
+   is the only evidence).  Keeping the two predicates in step is mandatory.
+2. **Q5_K gate/up banked in prefill, not just decode** - it used to be `mode == 0` only; a 512
+   prefill then ran the host expert path for those 8 layers (~250 ms/token of CPU MoE).  Removing
+   the `mode == 0` gate took prefill **62 -> 371 tok/s**.
+3. **Full-residency static identity map** - at `--moe-vram-mb 22000` all 256 experts fit, so the
+   bank is uploaded once to slot `e` and its slot map frozen; prefill/decode skip the per-chunk
+   expert re-upload (which was 7 GB of PCIe per chunk, `enq` 2.4 s + `dma` 1.4 s) and the per-layer
+   router-ids D2H.  Expert uploads drop to **0**.
+4. **HC dense linears to the oneDNN int8 store** (`arch_layer::visit_dense_wts`) - the
+   hyper-connection `down`/`up` (8192x256 / 256x8192 Q8_0, twice per layer per chunk) ran the
+   fp32 GEMV at M=chunk; converting them and routing the HC `up` through `gemv()` at M>1 took a
+   512 prefill's hyper-connection time **1968 -> 155 ms** (device phase sum 2749 -> 847 ms).
+5. **IQ4_XS grouped dp4a** - layers 0-7 store gate/up as IQ4_XS, whose values are the signed
+   `kvalues_iq4nl` codebook.  A dp4a path (`dp4a_s8s8`, `dmin=0`, per-32-group `d*(ls-32)` scale)
+   replaced the fp32-lane fallback: those 8 layers' gate/up went **329 -> 64 ms**, the 512-token
+   expert total **746 -> 479 ms**, prefill **371 -> 456 tok/s**.  Pinned by
+   `test_kernel_units_moe2` (`moe_grp_gate_up_launch IQ4_XS`, rel 2.7e-8) and the earlier
+   fp32-lane case in `test_moe_kernels`.
+6. **f16 KV by default + decode nsp=1** - the depth decay was i8 KV dequant in the ungraphed
+   attention; f16 flattens the curve and nsp=1 makes decode agree with a one-token prefill (see
+   4.4.3.2).  `test_decode_vs_prefill` 8/8 on f16 and i8.
+
+**Why decode is ~5x and prefill ~2x off, and what would close it.**  Both gaps are the same
+fact: the raw GGUF expert layout read by the grouped dp4a kernel is ~20-48 GB/s of the 220 the
+card sustains, and the decode is un-graphed.  qwen35moe is faster on both because it (a) keeps the
+experts in a **u4** bank (half the bytes, wide loads) driven by `moe_grp_u4_launch`, (b) has **no
+HC/PLE/QSA**, and (c) replays a **command graph**.  The next step to reach qwen35moe prefill is a
+u4 prefill GEMM over the bank (the `moe_grp_u4_launch` path already exists for qwen35moe); the
+next step for decode is a cellable decode graph.  Neither is done here.
+
+**Usage and correctness.**  The loader handles the merged-tensor slices (`bind_tensor_rows`), the
+bundled-NextN exclusion (`n_layer = block_count - nextn_predict_layers`), and a tokenizer
+`pre = "qwen4"` (QWEN35 pre-type + `ignore_merges`).  `--moe-vram-mb 22000` + `PF_Q4_BANK_Q5K=1`
++ `--engram-ram-mb 20000` is the fast configuration; `PF_Q4_FULLRES=1` (default) enables the
+full-residency static identity expert map.  `PF_Q4_DEC_NATIVE`/`PF_Q4_VT_GEMV` are decode
+GEMV A/B knobs (measured neutral here).  Gates: `test_forward` (argmax 248068),
+`test_decode_vs_prefill` 8/8, `test_sched`, `test_moe_kernels` (IQ4_XS fp32-lane rel 4.9e-7),
+`test_kernel_units_moe2` (IQ4_XS grouped dp4a rel 2.7e-8), and a coherent image description
+through the qwen3vl mmproj (`projection_dim 2048`).  `test_gpu_vs_ref` does not apply - `cpu_ref`
+has no HC/PLE/QSA forward, the same as the 104 GiB model.
+
+#### 4.4.4 Opt-in settings (non-default)
 
 | setting | measured | note |
 |---|---|---|
@@ -367,7 +495,7 @@ The default is 0 (the exact expert set); `--q4-tail-skip N` / `PF_Q4_TAIL_SKIP=N
 meaningful).  Every row in this table was measured on the same A/B binary as the default cell it
 is compared with.
 
-#### 4.4.4 The GSQ-RCO-Q2_0 quant
+#### 4.4.5 The GSQ-RCO-Q2_0 quant
 
 `Qwen3.8-Flash-Next-GSQ-RCO-Q2_0` (2 shards, 63 GiB) stores its 512x3 routed expert tensors,
 most shared experts and a few attention projections as mainline GGML `Q2_0` (type 42: 64 values

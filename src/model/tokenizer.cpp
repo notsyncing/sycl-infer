@@ -40,7 +40,12 @@ void tokenizer::load(const gguf_file & f) {
     if (auto * p = f.meta("tokenizer.ggml.pre")) {
         pre = p->str;
     }
-    if (pre == "inkling2") {
+    if (pre == "inkling2" || pre == "qwen4") {
+        // qwen4 (Qwen4/Qwen3.8 vocab) is llama.cpp's QWEN35 pre-type plus
+        // ignore_merges (llama-vocab.cpp: pre_type = QWEN35, ignore_merges =
+        // true).  The regex family is the Qwen default; the flag is the
+        // difference, and it is what makes a whole pre-token that is in the
+        // vocab map directly instead of through BPE merges.
         ignore_merges = true;
     }
 

@@ -100,6 +100,61 @@ sycl::event q4_silu_scale_launch(queue & q, float * x, int n, float scale) {
 void q4_up_gemv_launch(queue & q, const void * w, uint32_t type, const float * x, int xs, float * out, int os,
                        int n_tok, int K, int N) {
     const int nb = K / 32;
+    if (type == 8) {
+        // One work-group per (token, column).  Lane l of warp w owns position l
+        // of block b when (b % NSGw == w), so each warp reads one contiguous
+        // 32-byte qs run per its blocks (coalesced) and the dot uses 32*NSGw
+        // lanes instead of one work-item serially walking K elements.  NSGw is 1
+        // when there are enough columns to fill the GPU (the HC `up`: N=8192), and
+        // 8 when there are very few (the HC `inject`: N=4, K=8192 - four warps
+        // is 128 threads on a 512-EU card).  Warp-shuffle then SLM reduction.
+        // The per-element math is unchanged (`d*qs[i]*x[i]`); only the summation
+        // order moves, which the token stream validated.
+        const int NSGw = ((size_t)n_tok * (size_t)N <= 64 && nb >= 16) ? 8 : 1;
+        const int WG = 32 * NSGw;
+        q.submit([&](handler & h) {
+            local_accessor<float, 1> red((size_t)NSGw, h);
+            h.parallel_for(nd_range<1>((size_t)n_tok * (size_t)N * WG, WG),
+                           [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+                               const int g = (int)it.get_group(0);
+                               const int row = g % N;
+                               const int tok = g / N;
+                               const int tid = (int)it.get_local_id(0);
+                               const int warp = tid >> 5;
+                               const int lane = tid & 31;
+                               const sub_group sg = it.get_sub_group();
+                               const char * rp = (const char *)w + (size_t)row * (size_t)nb * 34;
+                               const float * xr = x + (size_t)tok * (size_t)xs;
+                               float acc = 0.f;
+                               for (int b = warp; b < nb; b += NSGw) {
+                                   const block_q8_0 * q8 = (const block_q8_0 *)(rp + (size_t)b * 34);
+                                   const float d = fast_h2f(q8->d);
+                                   acc += d * (float)q8->qs[lane] * xr[b * 32 + lane];
+                               }
+                               for (int off = 16; off > 0; off >>= 1) {
+                                   acc += sycl::shift_group_left(sg, acc, off);
+                               }
+                               if (NSGw == 1) {
+                                   if (lane == 0) {
+                                       out[(size_t)tok * os + row] = acc;
+                                   }
+                               } else {
+                                   if (lane == 0) {
+                                       red[(size_t)warp] = acc;
+                                   }
+                                   it.barrier(sycl::access::fence_space::local_space);
+                                   if (tid == 0) {
+                                       float t = 0.f;
+                                       for (int i = 0; i < NSGw; i++) {
+                                           t += red[(size_t)i];
+                                       }
+                                       out[(size_t)tok * os + row] = t;
+                                   }
+                               }
+                           });
+        });
+        return;
+    }
     q.parallel_for(range<2>((size_t)n_tok, (size_t)N), [=](id<2> id) {
         const int t = (int)id[0];
         const int n = (int)id[1];

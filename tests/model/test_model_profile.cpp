@@ -89,8 +89,10 @@ int main() {
         CHECK(arch::find(row.name) == &row, (what + " is what arch::find returns").c_str());
         CHECK(row.prof->policy.max_decode_rows >= 0, (what + " has a non-negative decode row cap").c_str());
         if (row.prof->residual.hyper) {
-            CHECK(row.prof->residual.streams > 0 && row.prof->residual.low_rank > 0,
-                  (what + " hyper-connection geometry is positive").c_str());
+            // low_rank may be 0 = a per-file geometry fact (qwen4exp's 320 vs
+            // 256); streams is a policy fact and must be positive.
+            CHECK(row.prof->residual.streams > 0 && row.prof->residual.low_rank >= 0,
+                  (what + " hyper-connection geometry is valid").c_str());
         }
         if (row.prof->extras.qsa) {
             CHECK(row.prof->extras.qsa_top_k > 0 && row.prof->extras.idx_heads > 0
@@ -189,8 +191,8 @@ int main() {
     CHECK(q4.policy.md_splits, "md_splits keeps the attention K-split");
     CHECK(q4.policy.engram_ram_mb_default == 4096u, "engram default is 4096 MiB");
     CHECK(q4.policy.keep_file_cache, "shard page cache is kept across page_out_host");
-    CHECK(q4.residual.hyper && q4.residual.streams == 4 && q4.residual.low_rank == 320,
-          "hyper-connections are 4 streams / low_rank 320");
+    CHECK(q4.residual.hyper && q4.residual.streams == 4 && q4.residual.low_rank == 0,
+          "hyper-connections are 4 streams, low_rank is a per-file fact (0 = wildcard)");
     CHECK(q4.extras.ple, "PLE is declared");
     CHECK(q4.extras.qsa && q4.extras.qsa_top_k == 2048, "QSA top_k is 2048");
     CHECK(q4.extras.qsa_pool == 4, "QSA pool (compress ratio) is 4");

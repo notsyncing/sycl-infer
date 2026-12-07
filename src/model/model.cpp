@@ -39,6 +39,25 @@ wt bind_tensor(const gguf_file & f, const std::string & name, uint32_t expect_ty
     return t;
 }
 
+wt bind_tensor_rows(const gguf_file & f, const std::string & name, int64_t row0, int64_t n_rows) {
+    const gguf_tensor_info * ti = f.find(name);
+    if (!ti) {
+        throw std::runtime_error("missing tensor: " + name);
+    }
+    const int64_t K = (int64_t)ti->dims[0];
+    const int64_t total_rows = (int64_t)ti->n_rows();
+    if (row0 < 0 || n_rows <= 0 || row0 + n_rows > total_rows) {
+        throw std::runtime_error("row slice out of range for " + name);
+    }
+    const int64_t rb = (int64_t)ggml_row_bytes(ti->type, (uint64_t)K);
+    wt t;
+    t.data = (const char *)ti->data + row0 * rb;
+    t.type = ti->type;
+    t.K = (int32_t)K;
+    t.N = (int32_t)n_rows;
+    return t;
+}
+
 const float * bind_f32(const gguf_file & f, const std::string & name) {
     const gguf_tensor_info * ti = f.find(name);
     if (!ti) {

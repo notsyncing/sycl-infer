@@ -48,6 +48,9 @@ int main() {
         // invariant), and q4 has no architecture-owned dense stores.
         CHECK(q4->hist_report == nullptr, "hc_ple_qsa has no post-destroy hist_report");
         CHECK(q4->dense_store == nullptr, "hc_ple_qsa has no dense_store hook");
+        // i8 KV dequant in the ungraphed per-layer attention is what made the
+        // depth curve decay; the row declares f16 KV as the model default.
+        CHECK(q4->prefer_f16_kv, "hc_ple_qsa prefers f16 KV (depth stability)");
         CHECK(q4->prefill_text != nullptr, "hc_ple_qsa prefill_text");
         CHECK(q4->prefill_mm != nullptr, "hc_ple_qsa prefill_mm");
         CHECK(q4->decode_batch != nullptr, "hc_ple_qsa decode_batch");

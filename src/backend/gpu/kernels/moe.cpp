@@ -1443,6 +1443,13 @@ static inline void moe_sb_d(const char * sb, float & d, float & dmin) {
     } else if constexpr (QT == 13) {
         d = moe_h2f(((const block_q5_K *) sb)->d);
         dmin = moe_h2f(((const block_q5_K *) sb)->dmin);
+    } else if constexpr (QT == 23) {
+        // IQ4_XS: one 256-value superblock with a single f16 d; the per-32-group
+        // scale is (ls-32) in scales_l/scales_h, and the values are a SIGNED
+        // int8 codebook (kvalues_iq4nl[nibble]), not linear nibbles.  dmin is
+        // unused: the codebook already carries the sign, so the zero point is 0.
+        d = moe_h2f(((const block_iq4_xs *) sb)->d);
+        dmin = 0.f;
     } else {
         d = moe_h2f(((const block_q6_K *) sb)->d);
         dmin = 0.f; // q6_K's zero point is 32*d*sc and is folded per group below
@@ -1461,6 +1468,14 @@ static inline void moe_grp_sc(const char * sb, int gg, int lane, float d, float 
         get_scale_min_k4(gg, s, &sc, &mn);
         dsc = d * (float)sc;
         dmn = dmin * (float)mn;
+    } else if constexpr (QT == 23) {
+        // IQ4_XS: 6-bit signed scale (ls-32) per 32 values, lanes 0..3 pick the
+        // low nibble of scales_l[gg/2] and the high nibble is gg/2's other half;
+        // the two high bits come from scales_h.  dmn stays 0 (signed codebook).
+        const auto * x = (const block_iq4_xs *) sb;
+        const int ls = ((x->scales_l[gg / 2] >> (4 * (gg % 2))) & 0xf) | (((x->scales_h >> (2 * gg)) & 3) << 4);
+        dsc = d * (float)(ls - 32);
+        dmn = 0.f;
     } else {
         // q6_K: a signed byte per SIXTEEN values, and a lane's four values all
         // fall in one of them, so the scale is per-lane here - and `lane` is the
@@ -1491,6 +1506,27 @@ static inline uint32_t moe_dp4a_w(const char * sb, int gb, int lane) {
         const uint32_t v = *reinterpret_cast<const uint32_t *>(x->qs + (((gb >> 1) << 5) + (lane << 2)));
         const uint32_t h = *reinterpret_cast<const uint32_t *>(x->qh + (lane << 2));
         return ((gb & 1) ? ((v >> 4) & 0x0F0F0F0Fu) : (v & 0x0F0F0F0Fu)) | (((h >> gb) & 0x01010101u) << 4);
+    } else if constexpr (QT == 23) { // IQ4_XS: signed int8 codebook (kvalues_iq4nl)
+        // Group gb's 32 values live in qs[gb*16 .. gb*16+16): the low nibbles are
+        // values 0..15 and the high nibbles values 16..31 (the reference dequant
+        // reads y[j] = low, y[j+16] = high).  Lane l covers four values: lanes
+        // 0..3 the low nibbles of qs[l*4..], lanes 4..7 the high nibbles of
+        // qs[(l-4)*4..].  Each nibble is a signed kvalues_iq4nl byte, packed as
+        // four int8 for dp4a_s8s8 (NOT the linear-nibble u8 form the K-quants
+        // use).
+        const auto * x = (const block_iq4_xs *) sb;
+        const uint8_t * base = x->qs + gb * 16 + (lane & 3) * 4;
+        const int hi = (lane & 4) ? 4 : 0;
+        // local copy of kvalues_iq4nl: a device kernel cannot index the host
+        // `static const` global reliably (IGC ICEs on it), and the values are
+        // ggml's fixed int8 codebook.
+        constexpr int8_t kv[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+        uint32_t packed = 0;
+        for (int i = 0; i < 4; i++) {
+            const int nib = (base[i] >> hi) & 0xf;
+            packed |= ((uint32_t)(uint8_t)kv[nib]) << (8 * i);
+        }
+        return packed;
     } else { // Q6_K: 6 bits = a nibble plus a two-bit plane, scale per 16 values
         // `gb` is the 32-value group within the SUPERBLOCK (0..7), and a
         // superblock is two 128-value halves: groups 4..7 live at
@@ -1971,7 +2007,11 @@ static void moe_grp_impl(queue & q, const char * w0, const char * w1, size_t pla
                             for (int f = 0; f < FUSE; f++) {
     #pragma unroll
                                 for (int c = 0; c < C; c++) {
-                                    const int32_t q = dp4a_s8u8(xa, wq[f][c], 0);
+                                    // IQ4_XS weights are a signed codebook, so the
+                                    // dot is signed*signed (dmn is 0 there); the
+                                    // K-quants are unsigned u8 with a min offset.
+                                    const int32_t q = (QT == 23) ? dp4a_s8s8(xa, (int32_t)wq[f][c], 0)
+                                                                 : dp4a_s8u8(xa, wq[f][c], 0);
                                     acc[m][f][c] = sycl::fma(A * dsc[f][c], (float)q, acc[m][f][c]);
                                     acc[m][f][c] = sycl::fma(asl, dmn[f][c], acc[m][f][c]);
                                 }
@@ -2639,6 +2679,13 @@ bool moe_grp_gate_up_launch(queue & q, const void * gbank, const void * ubank, c
     case 12: return SI_MOE_GRP_GU(12);
     case 13: return SI_MOE_GRP_GU(13);
     case 14: return SI_MOE_GRP_GU(14);
+    // IQ4_XS: the values are the SIGNED kvalues_iq4nl codebook, so
+    // moe_dp4a_w<23> returns four signed int8 and the inner dot uses
+    // dp4a_s8s8 with dmin=0 (see the note there).  Qwen4-35B-A3B layers 0-7
+    // store gate/up as IQ4_XS; without this they took the fp32-lane fallback,
+    // which was 329 ms of a 512-token prefill's 746 ms of expert time (the
+    // other 32 layers together were 417).
+    case 23: return SI_MOE_GRP_GU(23);
     default: return false;
     }
 #undef SI_MOE_GRP_GU
@@ -2661,6 +2708,9 @@ bool moe_grp_down_launch(queue & q, const void * dbank, const int32_t * slot_map
     case 12: return SI_MOE_GRP_D(12);
     case 13: return SI_MOE_GRP_D(13);
     case 14: return SI_MOE_GRP_D(14);
+    // Q6_K down (14) IS handled above (moe_dp4a_w's QT==14 branch is linear
+    // 6-bit and correct).  IQ4_XS (23) is not a dp4a layout - see the gate/up
+    // note; an IQ4_XS down takes the fp32-lane fallback.
     default: return false;
     }
 #undef SI_MOE_GRP_D
@@ -3463,6 +3513,12 @@ void moe_gate_up_launch(queue & q, const void * gbank, const void * ubank, const
         SI_MOE_GU(8, 12);
     } else if (gtype == 12 && utype == 8) {
         SI_MOE_GU(12, 8);
+    } else if (gtype == 23 && utype == 23) {
+        SI_MOE_GU(23, 23);
+    } else if (gtype == 23 && utype == 0) {
+        SI_MOE_GU(23, 0);
+    } else if (gtype == 0 && utype == 23) {
+        SI_MOE_GU(0, 23);
     } else {
         throw std::runtime_error("moe: unsupported gate/up expert types " + std::to_string(gtype) + "/" +
                                  std::to_string(utype));
@@ -3577,6 +3633,7 @@ void moe_down_launch(queue & q, const void * dbank, const int32_t * slot_map, si
     case 13: SI_MOE_D(13); break;
     case 14: SI_MOE_D(14); break;
     case 42: SI_MOE_D(42); break;
+    case 23: SI_MOE_D(23); break;
     case 8: SI_MOE_D(8); break;
     case 7: SI_MOE_D(7); break;
     case 0: SI_MOE_D(0); break;

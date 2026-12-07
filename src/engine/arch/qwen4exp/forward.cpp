@@ -789,16 +789,26 @@ void engine::q4_alloc_banks() {
         // lets the four Q4_K-gate/Q8_0-down layers 4, 30, 46 and 47 bank too;
         // before it they ran their routed experts on the host.
         static const bool bank_q5k = si::env::flag("PF_Q4_BANK_Q5K");
+        // The down type must be one the bank's down dispatch covers: Q5_1(7)/
+        // Q8_0(8) have dedicated dp4a kernels, Q5_K(13)/Q6_K(14) take the
+        // grouped down, IQ4_XS(23) the fp32-lane fallback (all on the device
+        // bank).  Qwen4-35B-A3B: gate/up IQ4_XS(0-7)/Q4_K(8-31)/Q5_K(32-39),
+        // down Q5_1/Q8_0, Q5_K(13), Q6_K(14).
+        auto down_bankable = [](uint32_t t) { return t == 7 || t == 8 || t == 13 || t == 14 || t == 23; };
         auto bankable = [&](const layer_t & L) {
-            if (L.moe.gate_exps.type == 12 && L.moe.up_exps.type == 12
-                && (L.moe.down_exps.type == 7 || L.moe.down_exps.type == 8)) {
+            const uint32_t gt = L.moe.gate_exps.type, ut = L.moe.up_exps.type;
+            if (gt != ut) {
+                return false;
+            }
+            if ((gt == 12 || gt == 23) && down_bankable(L.moe.down_exps.type)) {
                 return true;
             }
-            if (L.moe.gate_exps.type == 42 && L.moe.up_exps.type == 42 && L.moe.down_exps.type == 42) {
+            if (gt == 42 && L.moe.down_exps.type == 42) {
                 return true;
             }
-            return bank_q5k && L.moe.gate_exps.type == 13 && L.moe.up_exps.type == 13
-                   && (L.moe.down_exps.type == 7 || L.moe.down_exps.type == 8);
+            // Q5_K gate/up (13) is opt-in: the grouped gate/up has a Q5_K
+            // instantiation but decode-only tuning; PF_Q4_FFCMP is its oracle.
+            return bank_q5k && gt == 13 && down_bankable(L.moe.down_exps.type);
         };
         const int E = hp.n_expert;
         int nd_gpu = 0;
@@ -989,6 +999,46 @@ void engine::q4_alloc_banks() {
         }
         q4x_.q4_lru_age_.assign(q4x_.q4_r_off_.back(), 0);
         q4x_.q4_lru_heat_.assign(q4x_.q4_r_off_.back(), 0.f);
+        // FULL RESIDENCY.  A layer whose slot count reaches the expert count can
+        // hold every expert, so make its resident set STATIC and dense: upload
+        // expert e into slot e once and mark the layer full.  Prefill then never
+        // re-slots an expert it already holds - without this a 512-token chunk
+        // selects all 256 experts, the two-pass schedule re-uploads them every
+        // batch, and a prefill does ~7 GiB of PCIe copies (measured
+        // enq 2.4 s + dma 1.4 s) for experts it could keep.  Decode likewise
+        // reads the identity map with no per-layer ids D2H / host select.
+        int nfull = 0;
+        if (si::env::i32("PF_Q4_FULLRES", 1) != 0) {
+            q4x_.q4_full_.assign((size_t)hp.n_layer, 0);
+            for (int il = 0; il < hp.n_layer; il++) {
+                qwen4exp_state::q4_bank_t & b = q4x_.q4_bank_layer_[(size_t)il];
+                if (!b.g || b.r < E) {
+                    continue;
+                }
+                const layer_t & L = m.layers[(size_t)il];
+                const int dev = multi_dev ? layer_dev_[(size_t)il] : 0;
+                sycl::queue & qd = dev_queue(dev);
+                const bool pin = b.hg && b.hu && b.hd;
+                const char * gsrc = pin ? (const char *)b.hg : (const char *)L.moe.gate_exps.data;
+                const char * usrc = pin ? (const char *)b.hu : (const char *)L.moe.up_exps.data;
+                const char * dsrc = pin ? (const char *)b.hd : (const char *)L.moe.down_exps.data;
+                int32_t * row = &q4x_.q4_sm_host_[(size_t)il * (size_t)E];
+                for (int e = 0; e < E; e++) {
+                    row[(size_t)e] = e;
+                    q4_upload(dev, (char *)b.g + (size_t)e * b.sg, gsrc + (size_t)e * b.sg, b.sg, pin);
+                    q4_upload(dev, (char *)b.u + (size_t)e * b.su, usrc + (size_t)e * b.su, b.su, pin);
+                    q4_upload(dev, (char *)b.d + (size_t)e * b.sd, dsrc + (size_t)e * b.sd, b.sd, pin);
+                }
+                qd.memcpy(b.sm, row, (size_t)E * sizeof(int32_t)).wait();
+                q4x_.q4_full_[(size_t)il] = 1;
+                nfull++;
+            }
+            if (nfull) {
+                q4x_.q4_cal_done_ = true;
+                si::logf("[q4] full-residency bank: %d/%d layer(s) hold all %d experts (static identity map)\n",
+                        nfull, hp.n_layer, E);
+            }
+        }
         si::logf("[q4] hot expert bank: %d slots/layer, %d layers, %.1f GiB (calibrating on first prefill)\n", R,
                 nbank, (double)total / (1024.0 * 1024.0 * 1024.0));
         if (pin_src) {
@@ -1839,6 +1889,18 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
         return si;
     };
 
+    // True when `w` was converted into this device's oneDNN int8 store, keyed
+    // by either the host pointer or the uploaded device pointer (the q4exp
+    // store is keyed by the host pointer; an interior upload by the device
+    // one).  The M>1 gemv() path is only valid for such a weight.
+    auto hc_up_in_store = [&](int d, const wt & w) {
+        dnnl_gemm * D = dnnl_for(d);
+        if (!D || !w.data) {
+            return false;
+        }
+        return D->has_weight(w.data) || D->has_weight(wptr(d, w.data));
+    };
+
     auto gemv = [&](int d, const wt & w, const float * x, int xs, float * out, int os, int tb_use, int nb_use) {
         if (!w.data || abl_nogemv) {
             return;
@@ -2262,10 +2324,26 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             }
         }
         ph1(d, t0, ph.silu, ph.rest);
-        // K = hc_low_rank = 320 is not a 256 multiple: use the tail-aware GEMV
+        // K = hc_low_rank (256 here, 320 in the 104 GiB file) is not always a
+        // 256 multiple, and the HC up is a dense 256->8192 matmul run twice a
+        // layer.  A prefill chunk (M = hundreds of tokens) must use the shared
+        // oneDNN int8 GEMM (the weight is in that store via visit_dense_wts), so
+        // route M>1 through gemv(); the single-token decode keeps the warp-per-
+        // column Q8_0 kernel (`q4_up_gemv_launch`), which is the faster shape at
+        // M=1.  The old direct call ran the decode kernel at prefill M and cost
+        // ~0.8 s of a 512-token prefill.
         t0 = ph0(d);
         if (is_cpu(d)) {
             cpu_q4_up_gemv(H.up.data, H.up.type, b.lo, q4_hp(hp).hc_low_rank, b.gate, hc_dim, n_tok, q4_hp(hp).hc_low_rank, hc_dim);
+        } else if (n_tok > 1 && q4_hp(hp).hc_low_rank % 256 == 0 && hc_up_in_store(d, H.up)) {
+            // The M>1 oneDNN int8 path (gemv) is only correct when the low-rank
+            // K is a 256 multiple AND the weight is in the store.  K=320 (the
+            // 104 GiB file) is not: gemv falls through to a raw per-segment
+            // GEMV that corrupted the whole forward at M>1 (garbage, greedy and
+            // sampled alike - verified against HEAD, which always ran
+            // q4_up_gemv_launch).  K=256 (Qwen4-35B-A3B) is, and gemv takes the
+            // oneDNN int8 GEMM there.  q4_up_gemv_launch is correct at every M.
+            gemv(d, H.up, b.lo, q4_hp(hp).hc_low_rank, b.gate, hc_dim, tb, nblocks);
         } else {
             q4_up_gemv_launch(DQ(d), wptr(d, H.up.data), H.up.type, b.lo, q4_hp(hp).hc_low_rank, b.gate, hc_dim, n_tok,
                               q4_hp(hp).hc_low_rank, hc_dim);
@@ -2829,7 +2907,14 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             int nsp = 1;
             float * part = PART;
             if (mode == 0) {
-                nsp = std::max(1, dec_splits);
+                // ONE split for a decode step, matching the prefill branch's
+                // formula at short context (nsp = (depth+511)/512 = 1 below 512
+                // keys).  The split count sets the fp accumulation order, so a
+                // decode step and a one-token prefill must agree or they diverge
+                // at the near-tie boundary - measured on f16 KV, prompt 512:
+                // decode (120 splits) 938 vs prefill (1 split) 856, margin 2.24.
+                // Also perf-neutral: PF_DEC_SPLIT 1..320 measure ~64 ms at 4k.
+                nsp = 1;
                 part = PARTD;
             } else {
                 int max_nkv = 0;
@@ -2891,16 +2976,21 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
         // exists is always used and a layer without one always falls through
         // to the host path.  Read once per process (the env cannot change).
         static const bool bank_q5k_fwd = si::env::flag("PF_Q4_BANK_Q5K");
-        // PF_Q4_BANK_Q5K is a *decode* bank: layer 2's Q5_K gate/up was 6 %
-        // slower than the host on the prefill, while its Q8_0-down decode is
-        // what the host layer costs ~5 ms/token for.  Keep the prefill on the
-        // host and use the bank on the token path only.
+        // Keep this predicate in step with q4_alloc_banks()'s `bankable`: a
+        // layer the allocator banked must be reachable here, and vice versa.
+        // Qwen4-35B-A3B adds IQ4_XS(23)/Q4_K(12) gate-up with Q5_K/Q6_K/IQ4_XS
+        // down, and Q5_K(13) gate-up with Q6_K down.  Q5_K gate-up is opt-in
+        // (PF_Q4_BANK_Q5K); it used to be decode-only, but on this file a
+        // prefill that does not bank it runs the host expert path for those
+        // layers - 512 tokens of CPU MoE, ~250 ms/token - which dwarfs the 6 %
+        // prefill regression that gated it on the older model.  Bank it in both
+        // modes.
+        auto down_bankable_fwd = [](uint32_t t) { return t == 7 || t == 8 || t == 13 || t == 14 || t == 23; };
+        const uint32_t gt_ = L.moe.gate_exps.type, ut_ = L.moe.up_exps.type;
         const bool gate_ok =
-            (L.moe.gate_exps.type == 12 && L.moe.up_exps.type == 12
-             && (L.moe.down_exps.type == 7 || L.moe.down_exps.type == 8))
-            || (bank_q5k_fwd && mode == 0 && L.moe.gate_exps.type == 13 && L.moe.up_exps.type == 13
-                && (L.moe.down_exps.type == 7 || L.moe.down_exps.type == 8))
-            || (L.moe.gate_exps.type == 42 && L.moe.up_exps.type == 42 && L.moe.down_exps.type == 42);
+            (gt_ == ut_ && (gt_ == 12 || gt_ == 23) && down_bankable_fwd(L.moe.down_exps.type))
+            || (bank_q5k_fwd && gt_ == 13 && ut_ == 13 && down_bankable_fwd(L.moe.down_exps.type))
+            || (gt_ == 42 && ut_ == 42 && L.moe.down_exps.type == 42);
         if (!is_cpu(dev) && il < (int)q4x_.q4_bank_layer_.size() && q4x_.q4_bank_layer_[(size_t)il].g
             && (!q4x_.q4_hot_ || q4x_.q4_hot_ready_) && gate_ok) {
             bank = &q4x_.q4_bank_layer_[(size_t)il];
@@ -3035,6 +3125,11 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             // arithmetic is unchanged.  PF_Q4_PF_ONEPASS=1 restores the old
             // single pass for the A/B (it drops pairs when act > R).
             int32_t * sm = nullptr;
+            // A full-residency layer holds every expert in a static identity
+            // map (bank->sm), so both host LRU blocks below are skipped for it:
+            // no router-ids D2H, no per-chunk expert re-upload.  Applies to
+            // prefill and decode alike.
+            const bool layer_full = (size_t)il < q4x_.q4_full_.size() && q4x_.q4_full_[(size_t)il];
             std::vector<int> act;
             // The two-pass schedule: a flat list of (expert, slot, copy) batch
             // entries with batch boundaries.  Built from the layer's routing
@@ -3054,7 +3149,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             // default 0 keeps the exact expert set.  1..9 are meaningful.
             const int tail_skip = q4x_.q4_tail_skip_;
             std::vector<int> rank_min;
-            if (q4x_.q4_hot_ && q4x_.q4_hot_ready_) {
+            if (q4x_.q4_hot_ && q4x_.q4_hot_ready_ && !layer_full) {
                 // All-GPU LRU: every expert the step selects is uploaded into a
                 // slot before the kernels run, so resident and newly uploaded
                 // experts use the same arithmetic and the next step's routing
@@ -3240,7 +3335,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                     }
                 }
             }
-            if (q4x_.q4_hot_ && q4x_.q4_hot_ready_ && !two_pass) {
+            if (q4x_.q4_hot_ && q4x_.q4_hot_ready_ && !two_pass && !layer_full) {
                 // The single-pass LRU is the decode fast path (act <= R) and
                 // the A/B path above; everything it uploads is resident when
                 // the kernels below run.

@@ -57,6 +57,11 @@ struct qwen4exp_state {
     // PF_Q4_BANK_LAYER=1 keeps the older whole-layer bank for A/B.
     bool q4_hot_ = false;
     bool q4_hot_ready_ = false;
+    // [n_layer] per-layer "all experts resident" flag: the decode AND prefill
+    // skip the host LRU for that layer and read the static identity slot map
+    // (bank->sm) uploaded once at bank init, so no router ids reach the host and
+    // no expert is re-uploaded for a chunk it is already resident for.
+    std::vector<char> q4_full_;
     bool q4_cal_done_ = false; // the first prefill's hot set has been frozen
     int q4_hot_r_ = 0;
     std::vector<uint32_t> q4_cal_;

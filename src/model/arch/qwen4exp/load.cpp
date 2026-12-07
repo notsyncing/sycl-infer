@@ -37,7 +37,16 @@ void load_qwen4exp(model & m) {
     qwen4exp_hparams & qh = *qh_p;
     hp.arch = qh_p;
     const uint32_t block_count = f.get_u32(key("block_count"));
-    hp.n_layer = (int)block_count; // no NextN block in the trunk file
+    // A trunk file carries only the main blocks; a variant that bundles the
+    // NextN draft block (Qwen4-35B-A3B: block_count 41, nextn_predict_layers 1)
+    // stores one extra `blk.<n_layer>.nextn.*` block after the trunk.  The
+    // model-owned forward has no draft/verify hooks here (spec.mtp is false in
+    // the profile), so the trunk stops before the NextN block: it is bound by
+    // neither this loader nor the generic MTP head, and block_count alone would
+    // make the walk treat the draft block as a 41st trunk layer with no
+    // attn_qkv/hc tensors.
+    const uint32_t n_layer_nextn = f.get_u32(key("nextn_predict_layers"), 0);
+    hp.n_layer = (int)(block_count - n_layer_nextn);
     hp.n_mtp = 0;
     hp.n_embd = (int)f.get_u32(key("embedding_length"));
     hp.n_head = (int)f.get_u32(key("attention.head_count"));
@@ -158,20 +167,45 @@ void load_qwen4exp(model & m) {
         L.extras = std::make_unique<qwen4exp_layer>();
         qwen4exp_layer & X = q4_layer(L);
         X.hc_attn.norm = bind_f32(f, pre + "hc_attn_norm.weight");
-        X.hc_attn.down = bind_tensor(f, pre + "hc_attn_down.weight");
+        // The converter may fuse each pair of matmuls that read the same input
+        // into one [a | b] tensor: hc_attn_down|hc_attn_inject ->
+        // hc_*_down_inject, and (below) attn_qkv|attn_gate -> attn_qkv_gate and
+        // ssm_beta|ssm_alpha -> ssm_beta_alpha.  A row slice of the merged
+        // tensor is the same weight the separate file stores (ggml rows are
+        // contiguous), so bind it as an interior-pointer `wt`; the split files
+        // and the merged files then load through the same slots.
+        auto bind_pair = [&](const char * merged, const char * a, const char * b, int64_t n_a, int64_t n_b,
+                             wt & wa, wt & wb) {
+            if (f.find(pre + merged)) {
+                wa = bind_tensor_rows(f, pre + merged, 0, n_a);
+                wb = bind_tensor_rows(f, pre + merged, n_a, n_b);
+            } else {
+                wa = bind_tensor(f, pre + a);
+                wb = bind_tensor(f, pre + b);
+            }
+        };
+        bind_pair("hc_attn_down_inject.weight", "hc_attn_down.weight", "hc_attn_inject.weight", qh.hc_low_rank,
+                  qh.hc_mult, X.hc_attn.down, X.hc_attn.inject);
         X.hc_attn.up = bind_tensor(f, pre + "hc_attn_up.weight");
-        X.hc_attn.inject = bind_tensor(f, pre + "hc_attn_inject.weight");
         X.hc_ffn.norm = bind_f32(f, pre + "hc_ffn_norm.weight");
-        X.hc_ffn.down = bind_tensor(f, pre + "hc_ffn_down.weight");
+        bind_pair("hc_ffn_down_inject.weight", "hc_ffn_down.weight", "hc_ffn_inject.weight", qh.hc_low_rank,
+                  qh.hc_mult, X.hc_ffn.down, X.hc_ffn.inject);
         X.hc_ffn.up = bind_tensor(f, pre + "hc_ffn_up.weight");
-        X.hc_ffn.inject = bind_tensor(f, pre + "hc_ffn_inject.weight");
 
         if (L.recurrent) {
             m.gdn_layer_index[il] = gdn_count++;
-            L.wqkv = bind_tensor(f, pre + "attn_qkv.weight");
-            L.wgate = bind_tensor(f, pre + "attn_gate.weight");
-            L.ssm_beta = bind_tensor(f, pre + "ssm_beta.weight");
-            L.ssm_alpha = bind_tensor(f, pre + "ssm_alpha.weight");
+            if (f.find(pre + "attn_qkv_gate.weight")) {
+                // [qkv | z] merged: qkv rows are 2*d_state*n_group + dt_rank*d_state,
+                // the z (gate) rows are d_inner.
+                const int64_t n_qkv = 2LL * hp.d_state * hp.n_group + (int64_t)hp.dt_rank * hp.d_state;
+                L.wqkv = bind_tensor_rows(f, pre + "attn_qkv_gate.weight", 0, n_qkv);
+                L.wgate = bind_tensor_rows(f, pre + "attn_qkv_gate.weight", n_qkv, hp.d_inner);
+            } else {
+                L.wqkv = bind_tensor(f, pre + "attn_qkv.weight");
+                L.wgate = bind_tensor(f, pre + "attn_gate.weight");
+            }
+            bind_pair("ssm_beta_alpha.weight", "ssm_beta.weight", "ssm_alpha.weight", hp.dt_rank, hp.dt_rank,
+                      L.ssm_beta, L.ssm_alpha);
             L.ssm_out = bind_tensor(f, pre + "ssm_out.weight");
             L.ssm_a = bind_f32(f, pre + "ssm_a");
             L.ssm_dt = bind_f32(f, pre + "ssm_dt.bias");
@@ -236,7 +270,13 @@ void qwen4exp_hparams::validate_profile(const hparams & hp, const model_profile 
         }
     };
     expect("hyper-connection streams", qh.hc_mult, prof.residual.streams);
-    expect("hyper-connection low rank", qh.hc_low_rank, prof.residual.low_rank);
+    // low_rank is a per-FILE geometry fact (the 104 GiB Qwen3.8-Flash-Next uses
+    // 320, Qwen4-35B-A3B uses 256), so the profile leaves it 0 = "whatever the
+    // file says" and it never gates the load.  It is read at run time from
+    // q4_hp(hp).hc_low_rank, never from the profile.
+    if (prof.residual.low_rank != 0) {
+        expect("hyper-connection low rank", qh.hc_low_rank, prof.residual.low_rank);
+    }
     expect("QSA top-k", qh.idx_top_k, prof.extras.qsa_top_k);
     expect("QSA pool", qh.idx_kpool, prof.extras.qsa_pool);
     expect("QSA indexer heads", qh.idx_n_head, prof.extras.idx_heads);

@@ -16,6 +16,15 @@ namespace arch {
 // tensor whose type differs from `expect_type` (0xFFFFFFFF = any), is a load
 // error.
 wt bind_tensor(const gguf_file & f, const std::string & name, uint32_t expect_type = 0xFFFFFFFF);
+// A ROW SLICE of a merged weight tensor along its output (row) dimension: rows
+// [row0, row0+n_rows) of a [K][N_total] tensor, as a `wt` with N = n_rows.
+// Some converters write one [a | b] tensor where the reference has two matmuls
+// that read the same input (qwen4exp's attn_qkv|attn_gate, ssm_beta|ssm_alpha,
+// hc_*_down|hc_*_inject).  ggml rows are contiguous, so a row slice is one
+// byte range at `data + row0*row_bytes` and it would upload as an ordinary
+// tensor: `weight_store::ptr` binary-searches the uploaded spans, so an
+// interior pointer resolves to its own copy.  `row0` may be an interior offset.
+wt bind_tensor_rows(const gguf_file & f, const std::string & name, int64_t row0, int64_t n_rows);
 const float * bind_f32(const gguf_file & f, const std::string & name);
 // F32/F16/BF16 weights used as plain float arrays; non-f32 sources are
 // converted once into process-lifetime storage.

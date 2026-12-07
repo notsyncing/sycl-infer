@@ -201,7 +201,6 @@ engine::engine(const engine_config & cfg)
             throw std::runtime_error("engine: the K/V storage types cannot be mixed");
         }
     }
-    kv_scope kv_scope_(kv_k_, kv_v_);
     if (cfg.cpu_threads > 0) {
         cpu_set_thread_count(cfg.cpu_threads);
     }
@@ -241,6 +240,20 @@ engine::engine(const engine_config & cfg)
         throw std::runtime_error("model loaded without a model profile");
     }
     aops_ = arch_ops_for(mp_->fwd);
+    // A model whose ungraphed attention dequantizes i8 KV per key (qwen4exp)
+    // defaults to f16 KV - ~2x on deep decode and prefill, and it makes the
+    // depth curve flat instead of decaying (i8 dequant is the decay).  An
+    // explicit --kv-type / PF_KV_TYPE always wins.
+    if (!(cfg.kv_k >= 0) && !si::env::str("PF_KV_TYPE") && aops_ && aops_->prefer_f16_kv) {
+        kv_k_ = kv_dtype_t::f16;
+        kv_v_ = kv_dtype_t::f16;
+    }
+    // Installed only now (after the model profile resolves) so a model that
+    // prefers f16 KV can override the shared default, but it must live for the
+    // whole engine: kv_block_bytes()/kv_bytes_cap() and the prefix-cache
+    // sizing read the thread-local through kv_k_dtype() on this (the
+    // constructing) thread, and those are called after the constructor too.
+    kv_scope_.emplace(kv_k_, kv_v_);
     // A model whose startup copies tens of GiB into a pinned expert source
     // reads the file more than once; the explicit POSIX_FADV_DONTNEED in
     // page_out_host would evict every byte from the page cache right after it
@@ -1183,6 +1196,9 @@ engine::~engine() {
         // the partition was allocated on the owning device's queue
         sycl::queue & qd = (multi_dev && d < dev_queues_.size() && dev_queues_[d]) ? *dev_queues_[d] : q;
         for (auto & kv : weight_maps_[d]) {
+            if (weight_map_aliases_.count(kv.first)) {
+                continue; // an interior slice, not an allocation base
+            }
             if (freed.insert(kv.second).second) {
                 sycl::free(kv.second, qd);
             }
@@ -2842,6 +2858,18 @@ void engine::upload_device_weights(int dev) {
             }
         }
         mp[t.data] = g;
+        // A merged weight tensor (qwen4exp's attn_qkv|attn_gate, ssm_beta|ssm_alpha,
+        // hc_*_down|hc_*_inject) is bound as row-slices: the second half's `wt`
+        // points INSIDE this tensor, not at its base.  wptr/wkey do an exact-key
+        // lookup, so register each interior slice at its byte offset into the
+        // uploaded copy; otherwise the whole tensor is uploaded under its base
+        // pointer and every slice past row 0 misses the map ("not uploaded").
+        for (const void * h : need) {
+            if (h != t.data && h > t.data && h < (const char *)t.data + t.nbytes()) {
+                mp[h] = (char *)g + ((const char *)h - (const char *)t.data);
+                weight_map_aliases_.insert(h);
+            }
+        }
         bytes += t.nbytes();
         n++;
         // the raw device copy is complete and this is a GPU partition's tensor,
@@ -3493,6 +3521,12 @@ bool engine::setup_md_dnnl() {
             }
             add(L.ssm_beta, il, -2, "ssm_beta");
             add(L.ssm_alpha, il, -2, "ssm_alpha");
+            // Arch extras that are dense 2-D matmuls (qwen4exp's hyper-connection
+            // down/up): convert them to the oneDNN int8 store too, or a prefill
+            // runs them on the fp32 GEMV at M=chunk and they dominate it.
+            if (L.extras) {
+                L.extras->visit_dense_wts([&](const wt & t) { add(t, il, -3, "hc"); });
+            }
         }
         // The routed-expert banks are built by finalize_moe_banks() at the end
         // of alloc_buffers(), because whether they fit depends on the KV pool

@@ -55,6 +55,15 @@ struct qwen4exp_layer : arch_layer {
     float * down_sc = nullptr;
     int down_i8_K = 0, down_i8_N = 0, down_i8_E = 0;
     void visit_weights(const hparams &, int, const std::function<void(const void *)> &cb) const override;
+    // The hyper-connection down/up are dense Q8_0 matmuls run once per HC
+    // block per chunk; converting them to the oneDNN int8 store makes a
+    // 512-token prefill use the batched int8 GEMM instead of the fp32 GEMV.
+    void visit_dense_wts(const std::function<void(const wt &)> &cb) const override {
+        cb(hc_attn.down);
+        cb(hc_attn.up);
+        cb(hc_ffn.down);
+        cb(hc_ffn.up);
+    }
 };
 
 struct qwen4exp_model_extras : arch_model_extras {

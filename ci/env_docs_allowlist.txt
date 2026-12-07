@@ -130,7 +130,6 @@ PF_Q4_BANK_SKIP                # internal or experimental knob - not in public A
 PF_Q4_BANK_TYPES               # internal or experimental knob - not in public A/B docs
 PF_Q4_BIN                      # internal or experimental knob - not in public A/B docs
 PF_Q4_CAL_LOAD                 # internal or experimental knob - not in public A/B docs
-PF_Q4_DEC_NATIVE               # internal or experimental knob - not in public A/B docs
 PF_Q4_DOWN_NATIVE              # internal or experimental knob - not in public A/B docs
 PF_Q4_FFCMP_MAP                # internal or experimental knob - not in public A/B docs
 PF_Q4_FFCMP_NATIVE             # internal or experimental knob - not in public A/B docs
@@ -143,7 +142,6 @@ PF_Q4_NOGRP_DOWN               # internal or experimental knob - not in public A
 PF_Q4_Q2_0_GEMV                # internal or experimental knob - not in public A/B docs
 PF_Q4_Q2_0_PREFILL             # internal or experimental knob - not in public A/B docs
 PF_Q4_SM_LOAD                  # internal or experimental knob - not in public A/B docs
-PF_Q4_VT_GEMV                  # internal or experimental knob - not in public A/B docs
 PF_Q4_VT_ROWS                  # internal or experimental knob - not in public A/B docs
 PF_Q4_VT_WPR                   # internal or experimental knob - not in public A/B docs
 PF_QSA_MIX                     # internal or experimental knob - not in public A/B docs

@@ -257,6 +257,83 @@ static void test_q4_gemv(queue & q) {
     }
     check_f32("q4_up_gemv_launch", got, exp, 1e-5, 1e-3);
 
+    // Q8_0 path (the HC `up` and QSA indexer): the warp-per-column kernel.  K is
+    // a multiple of 32; build blocks with a fixed scale and int8 codes and check
+    // against a host dequant dot (summation order differs, so a rel tolerance).
+    {
+        const int K8 = 256, N8 = 37, t8 = 1;
+        std::vector<uint8_t> wq((size_t)N8 * (K8 / 32) * 34);
+        std::vector<float> wdec((size_t)N8 * K8);
+        for (int n = 0; n < N8; n++) {
+            for (int b = 0; b < K8 / 32; b++) {
+                uint8_t * blk = &wq[((size_t)n * (K8 / 32) + b) * 34];
+                block_q8_0 * q8 = (block_q8_0 *)blk;
+                q8->d = ggml_float_to_half(0.01f + 0.001f * (float)b);
+                const float d = ggml_half_to_float(q8->d);
+                for (int i = 0; i < 32; i++) {
+                    int c = (int)(rnd(n * 1000 + b * 32 + i) * 100.f) - 100;
+                    q8->qs[i] = (int8_t)std::max(-127, std::min(127, c));
+                    wdec[((size_t)n * K8 + b * 32 + i)] = d * (float)q8->qs[i];
+                }
+            }
+        }
+        std::vector<float> x8((size_t)t8 * K8);
+        for (size_t i = 0; i < x8.size(); i++) x8[i] = rnd((int)i + 7);
+        float * d_wq = (float *)sycl::malloc_device(wq.size(), q);
+        float * d_x8 = dev<float>(q, x8.size());
+        float * d_o8 = dev<float>(q, (size_t)t8 * N8);
+        q.memcpy(d_wq, wq.data(), wq.size()).wait();
+        up(q, d_x8, x8);
+        q4_up_gemv_launch(q, d_wq, 8, d_x8, K8, d_o8, N8, t8, K8, N8);
+        std::vector<float> got8((size_t)t8 * N8), exp8(got8.size());
+        down(q, got8, d_o8);
+        for (int n = 0; n < N8; n++) {
+            double a = 0;
+            for (int k = 0; k < K8; k++) a += (double)wdec[(size_t)n * K8 + k] * x8[k];
+            exp8[(size_t)n] = (float)a;
+        }
+        check_f32("q4_up_gemv_launch Q8_0", got8, exp8, 1e-4, 1e-3);
+        sycl::free(d_wq, q);
+        free(d_x8, q); free(d_o8, q);
+    }
+    // Small-N, large-K (the HC `inject`: N=4, K=8192) exercises the multi-warp
+    // split-K + SLM-reduction branch (NSGw = 8).
+    {
+        const int K8 = 8192, N8 = 4, t8 = 1;
+        std::vector<uint8_t> wq((size_t)N8 * (K8 / 32) * 34);
+        std::vector<float> wdec((size_t)N8 * K8);
+        for (int n = 0; n < N8; n++) {
+            for (int b = 0; b < K8 / 32; b++) {
+                block_q8_0 * q8 = (block_q8_0 *)&wq[((size_t)n * (K8 / 32) + b) * 34];
+                q8->d = ggml_float_to_half(0.01f + 0.0005f * (float)b);
+                const float d = ggml_half_to_float(q8->d);
+                for (int i = 0; i < 32; i++) {
+                    int c = (int)(rnd(n * 7000 + b * 32 + i) * 100.f) - 100;
+                    q8->qs[i] = (int8_t)std::max(-127, std::min(127, c));
+                    wdec[((size_t)n * K8 + b * 32 + i)] = d * (float)q8->qs[i];
+                }
+            }
+        }
+        std::vector<float> x8((size_t)K8);
+        for (size_t i = 0; i < x8.size(); i++) x8[i] = rnd((int)i + 11);
+        float * d_wq = (float *)sycl::malloc_device(wq.size(), q);
+        float * d_x8 = dev<float>(q, x8.size());
+        float * d_o8 = dev<float>(q, (size_t)N8);
+        q.memcpy(d_wq, wq.data(), wq.size()).wait();
+        up(q, d_x8, x8);
+        q4_up_gemv_launch(q, d_wq, 8, d_x8, K8, d_o8, N8, t8, K8, N8);
+        std::vector<float> got8((size_t)N8), exp8((size_t)N8);
+        down(q, got8, d_o8);
+        for (int n = 0; n < N8; n++) {
+            double a = 0;
+            for (int k = 0; k < K8; k++) a += (double)wdec[(size_t)n * K8 + k] * x8[k];
+            exp8[(size_t)n] = (float)a;
+        }
+        check_f32("q4_up_gemv_launch Q8_0 split-K", got8, exp8, 1e-3, 1e-3);
+        sycl::free(d_wq, q);
+        free(d_x8, q); free(d_o8, q);
+    }
+
     q4_inject_launch(q, d_w, 0, d_x, K, d_o, N, n_tok, K, N);
     down(q, got, d_o);
     check_f32("q4_inject_launch", got, exp, 1e-5, 1e-3);

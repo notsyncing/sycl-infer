@@ -46,6 +46,14 @@ struct arch_ops {
     // weight-path report names the stores; null means the architecture has none
     // (and reads as false).
     bool (*dense_store)(const engine &) = nullptr;
+    // True when the model's forward should default its paged KV to f16 rather
+    // than the shared default (i8).  qwen4exp's ungraphed per-layer attention
+    // dequantizes i8 KV per key at every step, which makes decode and prefill
+    // cost grow with depth (i8: prefill 457->182->104 tok/s, decode 37->64->71 ms
+    // from 512 to 16k; f16: 379->368->312 tok/s and 42->41->45 ms - flat).  The
+    // KV footprint (10 full-attn layers x 2 heads x 256) is small against the
+    // 20 GiB weights.  Honoured only when the user did not pass --kv-type.
+    bool prefer_f16_kv = false;
     // ctor config resolution that is a property of the architecture (a model
     // profile's budget / tail-skip defaults), run once after the profile is known.
     void (*configure)(engine &, const engine_config &) = nullptr;

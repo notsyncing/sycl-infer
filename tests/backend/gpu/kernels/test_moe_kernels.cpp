@@ -651,12 +651,18 @@ int main(int argc, char ** argv) {
     // path (the dense GEMV normally repacks Q4_K onto the native u4 store and
     // never reaches dequant_sb_lane_typed<12>).  Random blocks through the host
     // dequant are the only oracle available without a model.
-    for (int pass = 0; pass < 2; pass++) {
-        const uint32_t wt = pass == 0 ? 12u : 13u; // Q4_K gate/up, Q5_K down
-        const int bs = wt == 12 ? 144 : 176;
+    for (int pass = 0; pass < 3; pass++) {
+        // Q4_K gate/up, Q5_K down, IQ4_XS gate/up.  IQ4_XS is the same
+        // gate/up SHAPE as Q4_K (different 136-byte superblock) and the
+        // Qwen4-35B-A3B layers 0-7 store gate/up as it; the fp32-lane fallback
+        // in moe_gate_up_launch must decode it bit-for-bit against the host
+        // dequant, which is what this pass pins.
+        const uint32_t wt = pass == 0 ? 12u : (pass == 1 ? 13u : 23u);
+        const bool gu = pass == 0 || pass == 2; // gate/up (true) or down (false)
+        const int bs = wt == 12 ? 144 : (wt == 13 ? 176 : 136);
         // gate and up are two banks of n_expert planes; down is one
         const size_t plane = (size_t)n_ff * (size_t)n_embd / 256 * bs;
-        const size_t n_bank = wt == 12 ? 2 : 1;
+        const size_t n_bank = gu ? 2 : 1;
         std::vector<char> hq(n_bank * n_expert * plane);
         for (size_t i = 0; i + 1 < hq.size(); i += 2) {
             hq[i] = (char)(rng() & 0xFF);
@@ -673,11 +679,11 @@ int main(int argc, char ** argv) {
         void * dq = malloc_device(hq.size(), q);
         q.memcpy(dq, hq.data(), hq.size()).wait();
         // host reference dequant of every expert plane
-        const int rows = wt == 12 ? n_ff : n_embd; // gate/up rows, else down rows
-        const int K = wt == 12 ? n_embd : n_ff;
-        const int n_planes = wt == 12 ? 2 * n_expert : n_expert; // gate+up, or down
+        const int rows = gu ? n_ff : n_embd; // gate/up rows, else down rows
+        const int K = gu ? n_embd : n_ff;
+        const int n_planes = gu ? 2 * n_expert : n_expert; // gate+up, or down
         std::vector<float> hr((size_t)n_planes * rows * K);
-        std::vector<float> ref((size_t)(wt == 12 ? 2 * n_pairs * n_ff : n_pairs * n_embd));
+        std::vector<float> ref((size_t)(gu ? 2 * n_pairs * n_ff : n_pairs * n_embd));
         for (int pl = 0; pl < n_planes; pl++) {
             const char * base = hq.data() + (size_t)pl * plane;
             for (int r = 0; r < rows; r++) {
@@ -685,7 +691,8 @@ int main(int argc, char ** argv) {
                 for (int sb = 0; sb < K / 256; sb++) {
                     const char * blk = base + ((size_t)r * (K / 256) + sb) * bs;
                     if (wt == 12) dequantize_block_q4_K((const block_q4_K *)blk, dst + sb * 256);
-                    else dequantize_block_q5_K((const block_q5_K *)blk, dst + sb * 256);
+                    else if (wt == 13) dequantize_block_q5_K((const block_q5_K *)blk, dst + sb * 256);
+                    else dequantize_block_iq4_xs((const block_iq4_xs *)blk, dst + sb * 256);
                 }
             }
         }
@@ -697,10 +704,10 @@ int main(int argc, char ** argv) {
         void * da = malloc_device(act.size() * 4, q);
         q.memcpy(da, act.data(), act.size() * 4).wait();
         std::vector<float> hrow((size_t)n_pairs * n_ff);
-        if (wt != 12) {
+        if (!gu) {
             q.memcpy(hrow.data(), d_h, hrow.size() * 4).wait();
         }
-        if (wt == 12) {
+        if (gu) {
             // gate and up share one launch's output layout, so drive them as the
             // two banks the engine does
             std::vector<char> hgate(hq.begin(), hq.begin() + (size_t)n_expert * plane);
@@ -717,12 +724,12 @@ int main(int argc, char ** argv) {
             moe_down_launch(q, dqq, d_slot, plane, d_off, d_pair, d_act, d_nact, n_act, d_h, n_ff, d_acc, n_embd,
                             n_embd, n_ff, wt);
         }
-        std::vector<float> res(wt == 12 ? (size_t)n_pairs * n_ff : (size_t)n_pairs * n_embd);
-        q.memcpy(res.data(), wt == 12 ? (const void *)d_h : (const void *)d_acc, res.size() * 4).wait();
+        std::vector<float> res(gu ? (size_t)n_pairs * n_ff : (size_t)n_pairs * n_embd);
+        q.memcpy(res.data(), gu ? (const void *)d_h : (const void *)d_acc, res.size() * 4).wait();
         // reference: for each pair, silu(gate . x) * (up . x) or down . h
         {
             std::vector<float> want(res.size());
-            if (wt == 12) {
+            if (gu) {
                 for (int pr = 0; pr < n_pairs; pr++) {
                     const int t = pr / top_k, e = ids[pr];
                     const float * xr = &act[(size_t)t * K];
@@ -747,7 +754,7 @@ int main(int argc, char ** argv) {
                 }
             }
             char nm[32];
-            snprintf(nm, sizeof nm, "expert %s", wt == 12 ? "Q4_K" : "Q5_K");
+            snprintf(nm, sizeof nm, "expert %s", wt == 12 ? "Q4_K" : (wt == 13 ? "Q5_K" : "IQ4_XS"));
             chk(nm, res, want, 2e-3f);
         }
         free(dq, q);

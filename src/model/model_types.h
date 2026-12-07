@@ -18,10 +18,22 @@ struct model_profile; // model_profile.h
 // for every generic architecture, one of these for a model-owned forward.  The
 // generic weight-enumeration loops call `visit_weights`, so they never name an
 // architecture's tensors.
+struct wt; // defined below
+
 struct arch_layer {
     enum class kind { none, qwen4exp, deepseek41, inkling2 };
     kind k = kind::none;
     virtual ~arch_layer() = default;
+    // Enumerate this layer's DENSE 2-D matmul weights that should take the
+    // shared oneDNN int8 store when the model's dense path is oneDNN (the same
+    // treatment lay_wts() gets).  The default is empty: a layer whose extras are
+    // not dense matmuls (norms, tables) converts nothing here.  qwen4exp's
+    // hyper-connection down/up are the motivating case - they are 8192x256 and
+    // 256x8192 Q8_0 matmuls run once per layer per chunk, and leaving them on
+    // the fp32 GEMV made a 512-token prefill spend ~2 s of its ~2.7 s there.
+    virtual void visit_dense_wts(const std::function<void(const wt &)> &cb) const {
+        (void)cb;
+    }
     // Enumerate this layer's extra device weights (the generic upload/keep
     // loops call this).  `il` is the layer index, `hp` the model hparams (a
     // deepseek41 layer resolves its source arrays through `ds41_hp(hp)`).

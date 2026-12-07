@@ -17,6 +17,9 @@ const arch_ops kArchOps[] = {
         .device_argmax = true,
         .host_keep_routed_experts = false,
         .dense_store = nullptr,
+        // Ungraphed per-layer attention dequantizes i8 KV per key; defaulting
+        // this model to f16 KV flattens the depth curve (see arch_ops.h).
+        .prefer_f16_kv = true,
         .configure = &arch_ops_registry::q4_configure,
         .setup = &arch_ops_registry::q4_setup,
         .prefault = &arch_ops_registry::q4_prefault,
