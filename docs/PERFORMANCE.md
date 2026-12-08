@@ -480,6 +480,18 @@ next step for decode is a cellable decode graph.  Neither is done here.
 **Usage and correctness.**  The loader handles the merged-tensor slices (`bind_tensor_rows`), the
 bundled-NextN exclusion (`n_layer = block_count - nextn_predict_layers`), and a tokenizer
 `pre = "qwen4"` (QWEN35 pre-type + `ignore_merges`).  `--moe-vram-mb 22000` + `PF_Q4_BANK_Q5K=1`
++ **The PLE value projection is BF16 and resists lossless acceleration.**  The PLE
+key/value run once per prefill at M = chunk.  The key is Q8_0 and already in the oneDNN
+int8 store; the **value is BF16** (`type 30`), which the text path deliberately leaves off the
+int8 store, so `gemv()` falls to the 32-token-block segment GEMV and reads the 4 MB BF16 plane
+once per block (16x at M=512) = ~150 ms of the 910 ms 512-token prefill, the largest non-expert
+phase after the experts.  Converting it to int8 removes the 150 ms (512 prefill 630 -> 763,
++21%) but is a **quality regression**: `test_decode_vs_prefill` flips one confident case
+(prompt 65, margin 3.25) even when decode also runs the int8 store, because int8 at M=1 and M=512
+reassociate differently and the BF16 projection's int8 error crosses that tie.  There is no
+lossless BF16 prefill GEMM (`add_weight_bf16` is a decode-only f16 plane, M>1 falls back to
+int8), so the value stays BF16.  A lossless win here needs an fp32/bf16 M-row expert-style GEMM
+over a converted BF16 plane - not built.
 + `--engram-ram-mb 20000` is the fast configuration; `PF_Q4_FULLRES=1` (default) enables the
 full-residency static identity expert map.  **The Q4_K gate/up layers repack into a fused u4
 bank** (`PF_Q4_U4BANK=1`, default) and the grouped u4 GEMM reads them ~5x faster than the raw
