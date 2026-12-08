@@ -171,6 +171,10 @@ static void usage(const char * prog) {
             "  --max-video-side N           video frames above this side are rejected (default 768)\n"
             "  --max-tokens N               generation limit (default 256)\n"
             "  --temp T                     sampling temperature (default 0.7)\n"
+            "  --repeat-penalty P           repetition penalty (1.0 = off; 1.1-1.3 breaks greedy loops)\n"
+            "  --repeat-last-n N            tokens the repetition penalty looks back (default 64)\n"
+            "  --presence-penalty P         additive presence penalty (default 0)\n"
+            "  --frequency-penalty P        additive frequency penalty (default 0)\n"
             "  --top-p P                    nucleus sampling (default 0.95)\n"
             "  --top-k K                    top-k sampling (default 40)\n"
             "  --json-schema FILE           constrain the reply to this JSON Schema\n"
@@ -259,6 +263,10 @@ int main(int argc, char ** argv) {
     float temp = 0.7f;
     float top_p = 0.95f;
     int top_k = 40;
+    float repeat_penalty = 1.0f;
+    int repeat_last_n = 64;
+    float presence_penalty = 0.0f;
+    float frequency_penalty = 0.0f;
     bool raw = false;
     bool thinking = false; // --thinking: chat template `enable_thinking`
     std::string mmproj_path;
@@ -339,6 +347,14 @@ int main(int argc, char ** argv) {
             top_p = (float)atof(next().c_str());
         } else if (a == "--top-k") {
             top_k = atoi(next().c_str());
+        } else if (a == "--repeat-penalty") {
+            repeat_penalty = (float)atof(next().c_str());
+        } else if (a == "--repeat-last-n") {
+            repeat_last_n = atoi(next().c_str());
+        } else if (a == "--presence-penalty") {
+            presence_penalty = (float)atof(next().c_str());
+        } else if (a == "--frequency-penalty") {
+            frequency_penalty = (float)atof(next().c_str());
         } else if (a == "--raw") {
             raw = true;
         } else if (a == "--thinking" || a == "--enable-thinking") {
@@ -722,6 +738,10 @@ int main(int argc, char ** argv) {
             gp.temperature = temp;
             gp.top_p = top_p;
             gp.top_k = top_k;
+            gp.repeat_penalty = repeat_penalty;
+            gp.repeat_last_n = repeat_last_n;
+            gp.presence_penalty = presence_penalty;
+            gp.frequency_penalty = frequency_penalty;
             if (json_object_mode) {
                 gp.guided = make_guided_json_object(e.tk);
             } else if (!json_schema_path.empty()) {
