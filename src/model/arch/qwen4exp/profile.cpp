@@ -74,6 +74,7 @@ const model_profile kQwen4ExpProfile = {
         .sin_w8 = false,
         .dnnl_int8 = false,
         .raw_gemv_decode = true,
+        .dense_bf16_int8 = true, // PLE BF16 projections -> int8 store at prefill (+21%)
         .split_per_tensor_upload = true,
     },
 

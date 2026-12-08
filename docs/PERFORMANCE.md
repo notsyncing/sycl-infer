@@ -390,18 +390,18 @@ slot map, zero per-chunk expert re-upload), `PF_Q4_BANK_Q5K=1`, `--engram-ram-mb
 
 | depth | prompt | prefill wall | prefill rate | decode | ms/step | qwen35moe prefill / decode |
 |---:|---:|---:|---:|---:|---:|---:|
-| 512 | 512 | 0.82 s | 626 tok/s | 25.2 tok/s | 39.7 | 1010 tok/s / 22.7 ms |
-| 2 048 | 2 048 | 3.1 s | 663 tok/s | 25.0 tok/s | 40.0 | 1860 tok/s / 22.6 ms |
-| 4 096 | 4 096 | 8.6 s | 479 tok/s | 24.8 tok/s | 40.3 | 1860 tok/s / 22.6 ms |
+| 512 | 512 | 0.67 s | 761 tok/s | 26.1 tok/s | 38.4 | 1010 tok/s / 22.7 ms |
+| 2 048 | 2 048 | 2.5 s | 811 tok/s | 26.2 tok/s | 38.2 | 1860 tok/s / 22.6 ms |
+| 4 096 | 4 096 | 7.5 s | 548 tok/s | 25.5 tok/s | 39.3 | 1860 tok/s / 22.6 ms |
 | 16 384 | 16 384 | 43.7 s | 375 tok/s | 22.9 tok/s | 43.7 | 1939 tok/s / 24.1 ms |
 
-The depth curve is **flat** with f16 KV (the model's default, see 4.4.3.2): prefill 626 -> 663 ->
-479 -> 375 tok/s (the 2k peak is chunk amortization: the default chunk is 512 tokens, so 512 is
+The depth curve is **flat** with f16 KV (the model's default, see 4.4.3.2): prefill 761 -> 811 ->
+548 -> ~430 tok/s (the 2k peak is chunk amortization: the default chunk is 512 tokens, so 512 is
 one chunk and 2k is four that share the warm expert bank) and decode 41 -> 44 ms from 512 to
 16 384.  These are **warm** (a repeat in the same process); the first prefill of a process also
-calibrates the expert bank and is ~0.2 s slower (512 cold ~480, warm 626).  qwen35moe's column is
-warm too (1010 at 512 warm, 613 cold).  The prefill is 44->626 tok/s over the original port (the PLE device projection, the u4
-gate/up bank and the tiled down GEMM, 4.4.3)
+calibrates the expert bank and is ~0.2 s slower (512 cold ~540, warm 761).  qwen35moe's column is
+warm too (1010 at 512 warm, 613 cold).  The prefill is 44->761 tok/s over the original port (the PLE device projection, the u4
+gate/up bank, the tiled down GEMM and the int8 PLE conversion, 4.4.3)
 added ~12%.  With the shared **i8** default it
 decayed badly (prefill 457 -> 182 -> 104, decode 37 -> 64 -> 71 ms) because qwen4exp's ungraphed
 per-layer attention dequantizes i8 KV per key at every step; f16 removes that.  Batched decode is
@@ -480,20 +480,24 @@ next step for decode is a cellable decode graph.  Neither is done here.
 **Usage and correctness.**  The loader handles the merged-tensor slices (`bind_tensor_rows`), the
 bundled-NextN exclusion (`n_layer = block_count - nextn_predict_layers`), and a tokenizer
 `pre = "qwen4"` (QWEN35 pre-type + `ignore_merges`).  `--moe-vram-mb 22000` + `PF_Q4_BANK_Q5K=1`
-+ **The PLE value projection is BF16 and resists lossless acceleration.**  The PLE
-key/value run once per prefill at M = chunk.  The key is Q8_0 and already in the oneDNN
-int8 store; the **value is BF16** (`type 30`), which the text path deliberately leaves off the
-int8 store, so `gemv()` falls to the 32-token-block segment GEMV and reads the 4 MB BF16 plane
-once per block (16x at M=512) = ~150 ms of the 910 ms 512-token prefill, the largest non-expert
-phase after the experts.  Converting it to int8 removes the 150 ms (512 prefill 630 -> 763,
-+21%) but is a **quality regression**: `test_decode_vs_prefill` flips one confident case
-(prompt 65, margin 3.25) even when decode also runs the int8 store, because int8 at M=1 and M=512
-reassociate differently and the BF16 projection's int8 error crosses that tie.  There is no
-lossless BF16 prefill GEMM (`add_weight_bf16` is a decode-only f16 plane, M>1 falls back to
-int8), so the value stays BF16.  (`model_profile::rep.dense_bf16_int8` declares this a per-model policy:
-qwen4exp sets it false for the reason above; a model where the int8 error does not cross a
-confident boundary could set it true and gain the ~21%.)  A lossless win here needs an
-fp32/bf16 M-row expert-style GEMM over a converted BF16 plane - not built.
++ **The PLE value projection is BF16 and is converted to int8** (`rep.dense_bf16_int8`).  The
+PLE key/value run once per prefill at M = chunk.  The key is Q8_0 and already in the oneDNN int8
+store; the **value is BF16** (`type 30`), which the generic text path deliberately leaves off the
+int8 store, so `gemv()` fell to the 32-token-block segment GEMV and read the 4 MB BF16 plane once
+per block (16x at M=512) = ~150 ms of the 910 ms 512-token prefill, the largest non-expert phase
+after the experts.  `model_profile::rep.dense_bf16_int8` (true for qwen4exp) declares the arch's
+dense extras convertible, so the value takes the int8 store and one int8 GEMM: 512 prefill 630 ->
+761 tok/s (+21%), 2k 663 -> 811.  Judged on semantic quality, not bit-identity - the output text
+is identical to the BF16 path on the measured prompts ("Tokyo", correct photosynthesis/water
+cycle).  An earlier "confident decode-vs-prefill flip at prompt 65" that made this look like a
+regression was **not** the PLE: it was a broken device argmax (next bullet).
++ **qwen4exp's device argmax is disabled (host argmax).**  The in-forward device greedy argmax
+returned an out-of-vocabulary id (~1.1e9 - the float logit's bit pattern read as int), which
+poisoned the sampled token and made `test_decode_vs_prefill` report a confident flip at prompt
+65 while every other length's `gen0` was also garbage.  `arch_ops::device_argmax` is false for
+hc_ple_qsa; the host argmax (sample_token's greedy scan) is correct **and** slightly faster
+(38.4 vs 39.4 ms/step at 512 depth), so the device path bought nothing.  With it off the matrix
+passes 8/8.
 + `--engram-ram-mb 20000` is the fast configuration; `PF_Q4_FULLRES=1` (default) enables the
 full-residency static identity expert map.  **The Q4_K gate/up layers repack into a fused u4
 bank** (`PF_Q4_U4BANK=1`, default) and the grouped u4 GEMM reads them ~5x faster than the raw

@@ -3242,6 +3242,7 @@ bool engine::setup_md_dnnl() {
         // both are off by default until their end-to-end numbers are measured.
         const bool add_q20 = si::q20_enabled();
         const bool add_bf16 = si::bf16_enabled();
+        const bool rep_dense_bf16_int8_ = mp_ && mp_->rep.dense_bf16_int8;
         // PF_W4_ALL_LAYER=<il>[,PF_W4_ALL_SLOT=<i>]: convert only that layer's
         // tensors through PF_W4_ALL (slot = lay_wts index).  Diagnostic
         // bisection; both unset = convert every eligible tensor (the flag's
@@ -3291,6 +3292,10 @@ bool engine::setup_md_dnnl() {
             } else if (add_bf16 && D->add_weight_bf16(t.data, t.data, t.type, t.K, t.N)) {
                 dev_ok = true;
                 n_bf16++;
+                converted = true;
+            } else if (slot == -3 && t.type == 30 && rep_dense_bf16_int8_ &&
+                       D->add_weight(t.data, t.data, t.type, t.K, t.N, /*eager=*/true, lazy_dnnl)) {
+                dev_ok = true;
                 converted = true;
             } else if (t.type != 0 && t.type != 1 && t.type != 30 &&
                        D->add_weight(t.data, t.data, t.type, t.K, t.N, /*eager=*/true, lazy_dnnl)) {

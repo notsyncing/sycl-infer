@@ -63,6 +63,7 @@ struct qwen4exp_layer : arch_layer {
         cb(hc_attn.up);
         cb(hc_ffn.down);
         cb(hc_ffn.up);
+        if (ple.ok()) { cb(ple.key); cb(ple.value); }
     }
 };
 

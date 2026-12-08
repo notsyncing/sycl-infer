@@ -35,7 +35,10 @@ int main() {
     CHECK(q4 != nullptr, "hc_ple_qsa row exists");
     if (q4) {
         CHECK(q4->kind == model_profile::fwd_kind::hc_ple_qsa, "hc_ple_qsa row kind");
-        CHECK(q4->device_argmax, "hc_ple_qsa device_argmax");
+        // Off: qwen4exp's in-forward device argmax returns a garbage id (the
+        // float logit's bit pattern read as int), and the host argmax is
+        // measured slightly faster anyway.  test_decode_vs_prefill passes 8/8.
+        CHECK(!q4->device_argmax, "hc_ple_qsa host argmax (device argmax is broken here)");
         CHECK(q4->configure != nullptr, "hc_ple_qsa configure");
         CHECK(q4->destroy != nullptr, "hc_ple_qsa destroy");
         CHECK(q4->reset_extra != nullptr, "hc_ple_qsa reset_extra");
