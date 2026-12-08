@@ -41,6 +41,22 @@ const model_profile kQwen35MoeProfile = {
         .engram_ram_mb_default = 0,
     },
 
+    // Qwen3.6-35B-A3B model card (huggingface.co/Qwen/Qwen3.6-35B-A3B, "Best
+    // Practices", read 2026-12-08):
+    //   thinking: temperature 1.0, top_p 0.95, top_k 20, min_p 0,
+    //             presence_penalty 1.5, repetition_penalty 1.0
+    //   instruct: temperature 0.7, top_p 0.80, top_k 20, min_p 0,
+    //             presence_penalty 1.5, repetition_penalty 1.0
+    // Same numbers as the Qwen3.5 card; test_model_profile keeps the two rows
+    // in step.
+    .sampling = {
+        .declared = true,
+        .thinking = {.temperature = 1.0f, .top_p = 0.95f, .top_k = 20, .min_p = 0.0f,
+                     .presence_penalty = 1.5f, .frequency_penalty = 0.0f, .repeat_penalty = 1.0f},
+        .instruct = {.temperature = 0.7f, .top_p = 0.8f, .top_k = 20, .min_p = 0.0f,
+                     .presence_penalty = 1.5f, .frequency_penalty = 0.0f, .repeat_penalty = 1.0f},
+    },
+
     .rep = {
         .sin_w8 = true,
         .dnnl_int8 = true,

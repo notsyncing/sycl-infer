@@ -14,6 +14,7 @@
 #include "env.h"
 #include "guided.h"
 #include "kernels.h"
+#include "model_profile.h"
 #include "sampler.h"
 
 // The exact gate the scheduler uses, defined in src/server/scheduler.cpp.
@@ -115,7 +116,41 @@ static void device_argmax_compare() {
     }
 }
 
+// The model profile's sampling preset fills only the fields a request did not
+// name, and the thinking / instruct presets switch on the mode.
+static void profile_sampling() {
+    printf("profile sampling\n");
+    model_profile prof{};
+    prof.sampling.declared = true;
+    prof.sampling.thinking = {.temperature = 1.0f, .top_p = 0.95f, .top_k = 20, .min_p = 0.0f,
+                              .presence_penalty = 1.5f, .frequency_penalty = 0.0f, .repeat_penalty = 1.0f};
+    prof.sampling.instruct = {.temperature = 0.7f, .top_p = 0.8f, .top_k = 20, .min_p = 0.0f,
+                              .presence_penalty = 1.5f, .frequency_penalty = 0.0f, .repeat_penalty = 1.0f};
+
+    gen_params gt;
+    apply_profile_sampling(gt, prof, /*thinking=*/true);
+    check(gt.temperature == 1.0f && gt.top_p == 0.95f && gt.top_k == 20, "thinking preset fills unset fields");
+    check(gt.presence_penalty == 1.5f, "thinking presence penalty");
+
+    gen_params gi;
+    apply_profile_sampling(gi, prof, /*thinking=*/false);
+    check(gi.temperature == 0.7f && gi.top_p == 0.8f && gi.top_k == 20, "instruct preset fills unset fields");
+
+    gen_params gx;
+    gx.temperature = 0.2f;
+    gx.sampling_set = kSampTemperature;
+    apply_profile_sampling(gx, prof, /*thinking=*/true);
+    check(gx.temperature == 0.2f, "an explicit field wins over the preset");
+    check(gx.top_p == 0.95f && gx.top_k == 20, "the other fields still come from the preset");
+
+    model_profile none{};
+    gen_params gn;
+    apply_profile_sampling(gn, none, /*thinking=*/true);
+    check(gn.temperature == 1.0f && gn.top_p == 0.95f && gn.top_k == 40, "an undeclared profile is a no-op");
+}
+
 int main() {
+    profile_sampling();
     {
         std::vector<float> lg = {5.f, 1.f, 1.f, 1.f};
         gen_params gp;

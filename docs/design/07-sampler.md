@@ -18,6 +18,7 @@ struct gen_params {                        // sampler.h:14-52
     int    repeat_last_n = 64;
     float  presence_penalty = 0.0f;
     float  frequency_penalty = 0.0f;
+    uint32_t sampling_set = 0;             // 已显式指定的字段位（sampling_field）
     uint64_t seed = 0;                     // 0 = 不指定（见 §5）
     bool   ignore_eos = false;
     std::unordered_map<int, float> logit_bias; // OpenAI: token id -> 加性偏置
@@ -43,12 +44,24 @@ struct sampler_state {                     // sampler.h:61-70
 
 | 来源 | 覆盖的字段 |
 |---|---|
-| `parse_params`（`src/server/request.cpp:24`） | 全部 |
-| CLI `gen`（`main.cpp` 的 CLI `gen` 分支） | 只有 `max_tokens`、`temperature`、`top_p`、`top_k` |
+| `parse_params`（`src/server/request.cpp:24`） | 全部；并把请求真正给出的 key 记入 `sampling_set` |
+| CLI `gen`（`main.cpp` 的 CLI `gen` 分支） | 全部；只有命令行给出的 flag 记入 `sampling_set` |
+| `apply_profile_sampling`（`sampler.cpp`） | 只补 `sampling_set` 未标记的字段：取模型 profile 的预设 |
 
-CLI 的 `--temp` 默认 **0.7**（`main.cpp` 的 `--temp` 默认值），不是结构体默认的 1.0；CLI 也没有 `--seed`、`--min-p`
-和三个 penalty 的 flag，所以 CLI 路径上 `do_pen` 恒为 false、`seed` 恒为 0（走时钟或
-`random_device`，见 §5）。
+**默认值现在来自模型 profile，而不是硬编码的 0.7/0.95/40。** `model_profile::sampling`
+为每个架构记下厂商 model card 推荐的值，分 thinking 与 instruct 两套预设
+（`src/model/model_profile.h`）。每个请求在模式确定之后调用一次
+`apply_profile_sampling(gp, prof, thinking)`：
+
+* 服务端从渲染后的 prompt 读回真实模式（`prompt_opens_thinking`），所以即使请求没写
+  `enable_thinking`、由模板默认决定，也会选对预设；
+* CLI `gen` 用 `--thinking`（guided 会把 thinking 强制关掉，之后才应用）；
+* C API 在完全没有传 `syi_generation_options` 时用 instruct 预设（请求不带思考模式）。
+
+请求/命令行显式给出的字段永远优先。`declared == false` 的 profile 是 no-op。
+`--temp`、`--top-p`、`--top-k`、`--min-p`、`--repeat-penalty`、`--presence-penalty`、
+`--frequency-penalty` 都算显式；`--repeat-last-n` 不属于预设字段，默认 64。
+`--seed` 仍然没有 CLI flag，CLI 路径上 `seed` 恒为 0（走时钟或 `random_device`，见 §5）。
 
 `logit_bias`/`logprobs`/`need_score` 默认为空/false 时，`out` 是 `nullptr`、惩罚 pass 不进：默认路径
 既不复制 logits 也不跑 logprobs pass。

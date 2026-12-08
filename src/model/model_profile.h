@@ -132,6 +132,34 @@ struct model_profile {
         const char * kv_type = "";
     } policy;
 
+    // The vendor's recommended sampling for this architecture, from its model
+    // card / generation_config.json.  The engine applies the preset matching
+    // the request's mode (thinking vs instruct) to every sampling field the
+    // client did not set; an explicit request or CLI value always wins.  This
+    // is model-card policy, not a per-card tuning value: the same numbers apply
+    // on every GPU.
+    //
+    // `declared == false` keeps the engine's generic gen_params defaults, so a
+    // profile that has no published recipe does not silently change sampling.
+    struct sampling_t {
+        struct preset_t {
+            float temperature = 1.0f;
+            float top_p = 0.95f;
+            int top_k = 40; // 0 = no top-k cap
+            float min_p = 0.0f;
+            float presence_penalty = 0.0f;
+            float frequency_penalty = 0.0f;
+            float repeat_penalty = 1.0f;
+        };
+        bool declared = false;
+        // `thinking` is the preset for a prompt that opens a reasoning block
+        // (enable_thinking / the template's own default); `instruct` is the
+        // non-thinking one.  A model with a single published recipe sets both
+        // the same.
+        preset_t thinking;
+        preset_t instruct;
+    } sampling;
+
     // Weight representation the file can actually use.  These are capabilities,
     // not preferences: a Q8_0/Q5_1/BF16 mix cannot enter the SIn packer or the
     // oneDNN grouped-scale converter at all.

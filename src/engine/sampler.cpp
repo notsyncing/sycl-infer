@@ -2,7 +2,9 @@
 
 #include "sampler.h"
 
+#include "common/env.h"
 #include "guided.h"
+#include "model_profile.h"
 
 #include <algorithm>
 #include <atomic>
@@ -56,6 +58,41 @@ void fill_logprobs(const float * lg, int n_vocab, float inv_t, int chosen, int t
 }
 
 } // namespace
+
+void apply_profile_sampling(gen_params & gp, const model_profile & prof, bool thinking) {
+    if (!prof.sampling.declared) {
+        return;
+    }
+    const model_profile::sampling_t::preset_t & p = thinking ? prof.sampling.thinking : prof.sampling.instruct;
+    if (!(gp.sampling_set & kSampTemperature)) {
+        gp.temperature = p.temperature;
+    }
+    if (!(gp.sampling_set & kSampTopP)) {
+        gp.top_p = p.top_p;
+    }
+    if (!(gp.sampling_set & kSampTopK)) {
+        gp.top_k = p.top_k;
+    }
+    if (!(gp.sampling_set & kSampMinP)) {
+        gp.min_p = p.min_p;
+    }
+    if (!(gp.sampling_set & kSampRepeatPenalty)) {
+        gp.repeat_penalty = p.repeat_penalty;
+    }
+    if (!(gp.sampling_set & kSampPresencePenalty)) {
+        gp.presence_penalty = p.presence_penalty;
+    }
+    if (!(gp.sampling_set & kSampFrequencyPenalty)) {
+        gp.frequency_penalty = p.frequency_penalty;
+    }
+    static const bool report = si::env::flag("PF_MODEL_INFO");
+    if (report) {
+        si::logf("[sampling] %s %s: T %.2f top_p %.2f top_k %d min_p %.2f presence %.2f frequency %.2f "
+                 "repeat %.2f\n",
+                 prof.key, thinking ? "thinking" : "instruct", gp.temperature, gp.top_p, gp.top_k, gp.min_p,
+                 gp.presence_penalty, gp.frequency_penalty, gp.repeat_penalty);
+    }
+}
 
 int sample_token(const float * logits, int n_vocab, const gen_params & gp, const std::vector<int> & recent,
                  sampler_state & ss, sample_logprobs * out) {

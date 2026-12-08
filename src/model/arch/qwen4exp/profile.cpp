@@ -70,6 +70,23 @@ const model_profile kQwen4ExpProfile = {
         .keep_file_cache = true,
     },
 
+    // Qwen3.8-Flash-Next model card (huggingface.co/Qwen/Qwen3.8-Flash-Next,
+    // "Best Practices", read 2026-12-08):
+    //   thinking: temperature 1.0, top_p 0.95, top_k 20, min_p 0,
+    //             presence_penalty 0.0, repetition_penalty 1.0
+    //   instruct: temperature 0.7, top_p 0.80, top_k 20, min_p 0,
+    //             presence_penalty 1.5, repetition_penalty 1.0
+    // The thinking preset drops presence_penalty to 0 (unlike the Qwen3.5/
+    // 3.6 cards); the checkpoint's generation_config.json ships exactly
+    // temperature 1.0 / top_k 20 / top_p 0.95.
+    .sampling = {
+        .declared = true,
+        .thinking = {.temperature = 1.0f, .top_p = 0.95f, .top_k = 20, .min_p = 0.0f,
+                     .presence_penalty = 0.0f, .frequency_penalty = 0.0f, .repeat_penalty = 1.0f},
+        .instruct = {.temperature = 0.7f, .top_p = 0.8f, .top_k = 20, .min_p = 0.0f,
+                     .presence_penalty = 1.5f, .frequency_penalty = 0.0f, .repeat_penalty = 1.0f},
+    },
+
     .rep = {
         .sin_w8 = false,
         .dnnl_int8 = false,

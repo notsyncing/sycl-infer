@@ -729,6 +729,9 @@ SYI_API void syi_generation_options_init(syi_generation_options *options);
 ```
 
 默认值与 CLI 对齐（`--temp 0.7 --top-p 0.95 --top-k 40 --max-tokens 256`）。
+传了 `options` 时每个字段都是调用者的选择，模型 profile 不会覆盖；
+`syi_request_create` 收到 `options == nullptr` 时改用模型 profile 的 instruct 预设
+（C API 请求不带思考模式）。
 `max_tokens < 1`、`top_logprobs < 0`、超过 20 的 `top_logprobs`、负的 `top_k` /
 `repeat_last_n` 返回 `SYI_INVALID_ARGUMENT`；`stop` 超过 32 个或单串超过 256 字节
 同样拒绝。

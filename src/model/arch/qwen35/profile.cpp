@@ -49,6 +49,27 @@ const model_profile kQwen35Profile = {
         .engram_ram_mb_default = 0, // no PLE module
     },
 
+    // Qwen3.5 model card (huggingface.co/Qwen/Qwen3.5-27B, "Best Practices",
+    // read 2026-12-08), general text tasks:
+    //   thinking: temperature 1.0, top_p 0.95, top_k 20, min_p 0,
+    //             presence_penalty 1.5, repetition_penalty 1.0
+    //   instruct: temperature 0.7, top_p 0.8,  top_k 20, min_p 0,
+    //             presence_penalty 1.5, repetition_penalty 1.0
+    // The card also publishes a coding preset (temperature 0.6, presence 0)
+    // that a per-request override can express; the profile carries the general
+    // one.  The presence penalty is the card's anti-repetition knob, and the
+    // card warns it can mix languages when raised further.  The Qwen3.5-0.8B
+    // card differs for non-thinking text (temperature 1.0, top_p 1.0,
+    // presence 2.0) and VL tasks (0.7/0.8); the family-general instruct preset
+    // is kept here because one profile serves every file of the architecture.
+    .sampling = {
+        .declared = true,
+        .thinking = {.temperature = 1.0f, .top_p = 0.95f, .top_k = 20, .min_p = 0.0f,
+                     .presence_penalty = 1.5f, .frequency_penalty = 0.0f, .repeat_penalty = 1.0f},
+        .instruct = {.temperature = 0.7f, .top_p = 0.8f, .top_k = 20, .min_p = 0.0f,
+                     .presence_penalty = 1.5f, .frequency_penalty = 0.0f, .repeat_penalty = 1.0f},
+    },
+
     .rep = {
         .sin_w8 = true,
         .dnnl_int8 = true,

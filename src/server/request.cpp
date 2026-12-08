@@ -27,6 +27,14 @@ gen_params parse_params(const json & body, int default_max_tokens) {
         return body.contains(k) && body[k].is_number() ? body[k].get<float>() : d;
     };
     auto geti = [&](const char * k, int d) { return body.contains(k) && body[k].is_number() ? body[k].get<int>() : d; };
+    // Record which sampling fields the client actually named: the model
+    // profile fills the rest (apply_profile_sampling), so a request that only
+    // sets temperature keeps the card's top_p/top_k instead of the engine's.
+    auto mark = [&](const char * k, uint32_t bit) {
+        if (body.contains(k) && body[k].is_number()) {
+            gp.sampling_set |= bit;
+        }
+    };
     if (body.contains("max_tokens")) {
         gp.max_tokens = geti("max_tokens", default_max_tokens);
     } else if (body.contains("max_completion_tokens")) {
@@ -42,6 +50,14 @@ gen_params parse_params(const json & body, int default_max_tokens) {
     gp.repeat_last_n = geti("repeat_last_n", 64);
     gp.presence_penalty = getf("presence_penalty", 0.0f);
     gp.frequency_penalty = getf("frequency_penalty", 0.0f);
+    mark("temperature", kSampTemperature);
+    mark("top_p", kSampTopP);
+    mark("top_k", kSampTopK);
+    mark("min_p", kSampMinP);
+    mark("repetition_penalty", kSampRepeatPenalty);
+    mark("repeat_penalty", kSampRepeatPenalty);
+    mark("presence_penalty", kSampPresencePenalty);
+    mark("frequency_penalty", kSampFrequencyPenalty);
     gp.ignore_eos = body.value("ignore_eos", false);
     if (body.contains("seed") && body["seed"].is_number()) {
         long long s = body["seed"].get<long long>();

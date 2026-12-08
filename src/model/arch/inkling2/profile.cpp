@@ -57,6 +57,19 @@ const model_profile kInkling2Profile = {
         .kv_type = "f16 (own per-visit rings)",
     },
 
+    // Inkling-2-Mini: the model card's generation_config.json ships only
+    // temperature 1.0; Unsloth's run guide (and the ggml-org IQ4_NL file)
+    // recommend temperature 1.0, top_p 1.0, top_k 0 (no cap), min_p 0.0, no
+    // penalties.  The card names no separate thinking recipe, so both presets
+    // are the same.
+    .sampling = {
+        .declared = true,
+        .thinking = {.temperature = 1.0f, .top_p = 1.0f, .top_k = 0, .min_p = 0.0f,
+                     .presence_penalty = 0.0f, .frequency_penalty = 0.0f, .repeat_penalty = 1.0f},
+        .instruct = {.temperature = 1.0f, .top_p = 1.0f, .top_k = 0, .min_p = 0.0f,
+                     .presence_penalty = 0.0f, .frequency_penalty = 0.0f, .repeat_penalty = 1.0f},
+    },
+
     .rep = {
         .sin_w8 = false,
         .dnnl_int8 = false,

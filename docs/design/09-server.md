@@ -136,10 +136,10 @@ MinerU 这类纯客户端流程不属于这里。只想做普通 qwen2vl 图片�
 | JSON key | 字段 | 默认 |
 |---|---|---|
 | `max_tokens` / `max_completion_tokens` | `max_tokens` | 上下文窗口 `max_seq`（请求未给或 ≤0）；显式值照用 |
-| `temperature` / `top_p` / `top_k` / `min_p` | 同名 | 1.0 / 0.95 / 40 / 0.0 |
-| `repetition_penalty` / `repeat_penalty` | `repeat_penalty` | 1.0 |
+| `temperature` / `top_p` / `top_k` / `min_p` | 同名 | 模型 profile 的预设（按 thinking/instruct 自动选择；见 §2.4 下方） |
+| `repetition_penalty` / `repeat_penalty` | `repeat_penalty` | 模型 profile（当前都是 1.0） |
 | `repeat_last_n` | `repeat_last_n` | 64 |
-| `presence_penalty` / `frequency_penalty` | 同名 | 0.0 |
+| `presence_penalty` / `frequency_penalty` | 同名 | 模型 profile（Qwen 系 presence 1.5；其余 0） |
 | `ignore_eos` | `ignore_eos` | false |
 | `seed` | `seed` | 0 |
 | `logit_bias` | `logit_bias`（map，clamp ±100） | 空 |
@@ -150,6 +150,14 @@ MinerU 这类纯客户端流程不属于这里。只想做普通 qwen2vl 图片�
 引导参数生效时聊天模板强制关闭 thinking（推理文本会出现在 JSON 之前），且
 `gp.speculative_greedy()` 返回 false，因此 MTP/DFlash 与设备端 argmax 自动让位给
 带掩码的宿主采样；约束语义与快速路径见 [07-sampler.md](07-sampler.md) §7。
+
+**模型默认采样来自 model profile，并随模式切换。** `parse_params` 只记录请求真正给出的
+采样字段（`gen_params::sampling_set`）；聊天路径在模板渲染之后用
+`prompt_opens_thinking` 读回实际模式，再调用 `apply_profile_sampling`，把未指定的字段
+填成该架构 model card 的 thinking 或 instruct 预设。所以请求既不写 `enable_thinking`、
+也不给 `temperature` 时，模板默认开思考就用 thinking 预设，否则用 instruct 预设；
+请求显式给出的任何字段都优先。`/v1/completions` 没有聊天模板，固定用 instruct 预设。
+各架构的数值与出处见 `src/model/arch/<arch>/profile.cpp` 的 `sampling` 注释。
 
 `/v1/completions` 的 `prompt` 支持字符串、字符串数组、token id 数组、token id 数组的数组
 （`parse_completion_prompts`，`request.cpp`；缺失/空/类型不识别都退化成一条空 prompt）；

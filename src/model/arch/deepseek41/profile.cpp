@@ -89,6 +89,21 @@ const model_profile kDeepseek41Profile = {
         .kv_type = "f32 (K==V latent)",
     },
 
+    // DeepSeek-V4.1-Flash model card (huggingface.co/deepseek-ai/
+    // DeepSeek-V4.1-Flash, "Minimal Inference", read 2026-12-08): recommended
+    // sampling is temperature 1.0, top_p 0.95 or 1.0.  The card names no top_k
+    // (the API ignores it), no min_p and no penalty (the API deprecates
+    // presence/frequency), so those stay at their neutral values and top_k 0
+    // means "no cap".  One recipe covers thinking and non-thinking: the API
+    // ignores temperature in thinking mode, but 1.0 is the documented value.
+    .sampling = {
+        .declared = true,
+        .thinking = {.temperature = 1.0f, .top_p = 0.95f, .top_k = 0, .min_p = 0.0f,
+                     .presence_penalty = 0.0f, .frequency_penalty = 0.0f, .repeat_penalty = 1.0f},
+        .instruct = {.temperature = 1.0f, .top_p = 0.95f, .top_k = 0, .min_p = 0.0f,
+                     .presence_penalty = 0.0f, .frequency_penalty = 0.0f, .repeat_penalty = 1.0f},
+    },
+
     .rep = {
         // IQ2_XXS (routed experts) and IQ4_NL (Engram) are not SIn- or
         // oneDNN-int8-convertible; the dense half is Q8_0/Q5_K/F32/BF16.

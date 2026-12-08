@@ -10,6 +10,23 @@ namespace si {
 
 struct guided_constraint;
 class guided_state;
+struct model_profile;
+
+// Which sampling fields a request or CLI flag set explicitly.  A field whose
+// bit is clear is filled from the model profile's recommended preset for the
+// request's mode (thinking vs instruct) by apply_profile_sampling(); an
+// explicit value always wins.  Callers that never consult a profile (tests,
+// the C API with explicit options) leave the mask at 0 and keep the values in
+// gen_params itself.
+enum sampling_field : uint32_t {
+    kSampTemperature = 1u << 0,
+    kSampTopP = 1u << 1,
+    kSampTopK = 1u << 2,
+    kSampMinP = 1u << 3,
+    kSampRepeatPenalty = 1u << 4,
+    kSampPresencePenalty = 1u << 5,
+    kSampFrequencyPenalty = 1u << 6,
+};
 
 struct gen_params {
     int max_tokens = 256;
@@ -21,6 +38,9 @@ struct gen_params {
     int repeat_last_n = 64;
     float presence_penalty = 0.0f;
     float frequency_penalty = 0.0f;
+    // Fields the caller named explicitly (sampling_field bits).  Set by
+    // parse_params and the CLI; consumed by apply_profile_sampling.
+    uint32_t sampling_set = 0;
     uint64_t seed = 0;
     bool ignore_eos = false;
     // OpenAI logit_bias: token id -> additive logit bias (range [-100, 100]).
@@ -78,6 +98,13 @@ struct sampler_state {
 
 int sample_token(const float * logits, int n_vocab, const gen_params & gp, const std::vector<int> & recent,
                  sampler_state & ss, sample_logprobs * out = nullptr);
+
+// Fill every sampling field the caller left unset (gen_params::sampling_set)
+// with the model profile's recommended preset for the active mode.  A profile
+// that declares no recipe is a no-op, so gen_params keeps whatever the caller
+// put there.  Called once per request, after the mode is known: the server
+// reads it back from the rendered prompt, the CLI from --thinking.
+void apply_profile_sampling(gen_params & gp, const model_profile & prof, bool thinking);
 
 // Accept the id produced by a device argmax for a device_argmax_ok() request.
 // The device kernel reduces from -inf and keeps the lowest id on a tie, which

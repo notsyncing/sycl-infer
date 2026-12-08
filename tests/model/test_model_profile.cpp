@@ -63,6 +63,16 @@ static bool same_spec(const model_profile & a, const model_profile & b) {
            && a.spec.mm_owned_prefill == b.spec.mm_owned_prefill && std::strcmp(a.spec.why, b.spec.why) == 0;
 }
 
+static bool same_sampling(const model_profile & a, const model_profile & b) {
+    auto eq = [](const model_profile::sampling_t::preset_t & x, const model_profile::sampling_t::preset_t & y) {
+        return x.temperature == y.temperature && x.top_p == y.top_p && x.top_k == y.top_k && x.min_p == y.min_p
+               && x.presence_penalty == y.presence_penalty && x.frequency_penalty == y.frequency_penalty
+               && x.repeat_penalty == y.repeat_penalty;
+    };
+    return a.sampling.declared == b.sampling.declared && eq(a.sampling.thinking, b.sampling.thinking)
+           && eq(a.sampling.instruct, b.sampling.instruct);
+}
+
 static bool same_extras(const model_profile & a, const model_profile & b) {
     return a.extras.ple == b.extras.ple && a.extras.qsa == b.extras.qsa && a.extras.qsa_top_k == b.extras.qsa_top_k
            && a.extras.qsa_pool == b.extras.qsa_pool && a.extras.idx_heads == b.extras.idx_heads
@@ -180,6 +190,17 @@ int main() {
             CHECK(std::strlen(row.prof->policy.kv_type) > 0u,
                   (what + " names the KV type its own forward uses").c_str());
         }
+        // A declared model-card sampling preset must be a usable one: a
+        // negative temperature or top_k, or a top_p outside (0, 1], would
+        // silently change every request that names no sampling.
+        if (row.prof->sampling.declared) {
+            const auto ok = [](const model_profile::sampling_t::preset_t & s) {
+                return s.temperature >= 0.f && s.top_p > 0.f && s.top_p <= 1.f && s.top_k >= 0 && s.min_p >= 0.f
+                       && s.presence_penalty >= 0.f && s.frequency_penalty >= 0.f && s.repeat_penalty >= 1.f;
+            };
+            CHECK(ok(row.prof->sampling.thinking) && ok(row.prof->sampling.instruct),
+                  (what + " sampling presets are in range").c_str());
+        }
     }
 
     printf("qwen4exp profile values\n");
@@ -209,6 +230,15 @@ int main() {
     CHECK(q4.spec.mm_owned_prefill, "qwen4exp owns the multimodal prefill chunker");
     CHECK(std::strlen(q4.spec.why) > 0u, "the unsupported capabilities carry a reason");
 
+    printf("qwen4exp sampling\n");
+    CHECK(q4.sampling.declared, "qwen4exp declares the model card's sampling");
+    CHECK(q4.sampling.thinking.temperature == 1.0f && q4.sampling.thinking.top_p == 0.95f
+              && q4.sampling.thinking.top_k == 20 && q4.sampling.thinking.presence_penalty == 0.0f,
+          "Qwen3.8 thinking preset is 1.0/0.95/20 with no presence penalty");
+    CHECK(q4.sampling.instruct.temperature == 0.7f && q4.sampling.instruct.top_p == 0.8f
+              && q4.sampling.instruct.top_k == 20 && q4.sampling.instruct.presence_penalty == 1.5f,
+          "Qwen3.8 instruct preset is 0.7/0.8/20 with presence 1.5");
+
     printf("generic profiles\n");
     const model_profile & g35 = qwen35_profile();
     const model_profile & gmoe = qwen35moe_profile();
@@ -228,6 +258,14 @@ int main() {
     CHECK(same_rep(g35, gmoe), "qwen35/qwen35moe weight representations are identical");
     CHECK(same_spec(g35, gmoe), "qwen35/qwen35moe capabilities are identical");
     CHECK(same_extras(g35, gmoe), "qwen35/qwen35moe extras are identical");
+    CHECK(same_sampling(g35, gmoe), "qwen35/qwen35moe sampling presets are identical");
+    CHECK(g35.sampling.declared && g35.sampling.thinking.temperature == 1.0f
+              && g35.sampling.thinking.top_p == 0.95f && g35.sampling.thinking.top_k == 20
+              && g35.sampling.thinking.presence_penalty == 1.5f,
+          "Qwen3.5/3.6 thinking preset is 1.0/0.95/20 with presence 1.5");
+    CHECK(g35.sampling.instruct.temperature == 0.7f && g35.sampling.instruct.top_p == 0.8f
+              && g35.sampling.instruct.top_k == 20 && g35.sampling.instruct.presence_penalty == 1.5f,
+          "Qwen3.5/3.6 instruct preset is 0.7/0.8/20 with presence 1.5");
     CHECK(g35.residual.hyper == gmoe.residual.hyper && g35.residual.streams == gmoe.residual.streams
               && g35.residual.low_rank == gmoe.residual.low_rank,
           "qwen35/qwen35moe residual geometry is identical");
@@ -251,6 +289,10 @@ int main() {
     CHECK(!q2.spec.mm_owned_prefill, "qwen2vl uses the generic multimodal chunk loop");
     CHECK(!q2.policy.prefix_cache && q2.policy.auto_layer_map && q2.policy.auto_layer_map_one_gpu,
           "qwen2vl takes the per-tensor upload and disables the prefix cache");
+    CHECK(q2.sampling.declared && q2.sampling.instruct.temperature == 0.0f && q2.sampling.instruct.top_k == 1,
+          "MinerU/Qwen2-VL decodes greedily (its tool's sampling_for)");
+    CHECK(q2.sampling.thinking.temperature == q2.sampling.instruct.temperature,
+          "qwen2vl has no separate thinking preset");
 
     printf("deepseek41 profile values\n");
     const model_profile & ds = deepseek41_profile();
@@ -276,6 +318,12 @@ int main() {
           "deepseek41 weights are raw GGUF (IQ2_XXS/IQ2_XS/IQ2_S are not SIn/oneDNN)");
     CHECK(ds.rep.split_per_tensor_upload, "deepseek41 split GGUF uses the per-tensor upload");
     CHECK(ds.moe == model_profile::moe_owner::runtime_bank, "deepseek41 routed experts are runtime-owned");
+    CHECK(ds.sampling.declared && ds.sampling.thinking.temperature == 1.0f
+              && ds.sampling.thinking.top_p == 0.95f && ds.sampling.thinking.top_k == 0,
+          "DeepSeek-V4.1 preset is 1.0/0.95 with no top-k cap");
+    CHECK(ds.sampling.instruct.temperature == ds.sampling.thinking.temperature
+              && ds.sampling.instruct.top_p == ds.sampling.thinking.top_p,
+          "DeepSeek-V4.1 has one published recipe for both modes");
 
     // The loader's registry rows must point at these exact objects, so the
     // profile report cannot print one object while the engine uses another.
@@ -372,6 +420,10 @@ int main() {
     CHECK(!ink.spec.mtp && ink.spec.dflash,
           "no trunk NextN; DSpark is file-gated (a supplied drafter GGUF enables it)");
     CHECK(ink.spec.why != nullptr && *ink.spec.why != '\0', "capability reason is present");
+    CHECK(ink.sampling.declared && ink.sampling.instruct.temperature == 1.0f
+              && ink.sampling.instruct.top_p == 1.0f && ink.sampling.instruct.top_k == 0
+              && ink.sampling.instruct.min_p == 0.0f,
+          "Inkling-2 preset is 1.0/1.0 with no top-k cap (Unsloth's recommendation)");
 
     if (g_fail) {
         fprintf(stderr, "test_model_profile: %d check(s) failed\n", g_fail);

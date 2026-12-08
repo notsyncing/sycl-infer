@@ -14,6 +14,7 @@
 #include "chat.h"
 #include "common/env.h"
 #include "model.h"
+#include "sampler.h"
 
 namespace si::capi {
 
@@ -615,6 +616,14 @@ syi_status syi_request_create(syi_model *model, const syi_generation_options *o,
                 r->gp.logit_bias[o->logit_bias_ids[i]] = o->logit_bias_values[i];
             }
         }
+        // The options struct is explicit by construction: every field it holds
+        // is the caller's choice, so the profile must not override any of them.
+        r->gp.sampling_set = ~0u;
+    } else if (model->st->e->m.prof) {
+        // No options at all: take the model card's instruct preset.  The C API
+        // request does not carry a thinking mode (the prompt is rendered
+        // separately), so the non-thinking preset is the honest default.
+        apply_profile_sampling(r->gp, *model->st->e->m.prof, /*thinking=*/false);
     }
     const int per_request = o ? o->timeout_ms : 0;
     if (per_request < 0) {

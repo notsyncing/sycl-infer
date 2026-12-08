@@ -133,6 +133,8 @@ void report(const model_profile & p) {
             "[model]   extras: ple %s, qsa %s (top_k %d, pool %d, idx %dx%d)\n"
             "[model]   policy: max_decode_rows %d, prefill %s, prefix_cache %s, auto_layer_map %s "
             "(one_gpu %s), md_splits %s, engram %zu MiB, keep_file_cache %s, kv_type %s\n"
+            "[model]   sampling: %s thinking [T %.2f, top_p %.2f, top_k %d, min_p %.2f, presence %.2f, "
+            "repeat %.2f] instruct [T %.2f, top_p %.2f, top_k %d, min_p %.2f, presence %.2f, repeat %.2f]\n"
             "[model]   weights: sin_w8 %s, dnnl_int8 %s, arch_dnnl_int8 %s, raw_gemv_decode %s, "
             "split_per_tensor_upload %s, f32_gemm %s\n"
             "[model]   capabilities: mtp %s, dflash %s, multimodal %s, mm_owned_prefill %s%s%s%s\n"
@@ -144,6 +146,11 @@ void report(const model_profile & p) {
             yn(p.policy.auto_layer_map_one_gpu), yn(p.policy.md_splits), p.policy.engram_ram_mb_default,
             yn(p.policy.keep_file_cache),
             (p.policy.kv_type && *p.policy.kv_type) ? p.policy.kv_type : "(shared --kv-type)",
+            p.sampling.declared ? "model card" : "engine default",
+            p.sampling.thinking.temperature, p.sampling.thinking.top_p, p.sampling.thinking.top_k,
+            p.sampling.thinking.min_p, p.sampling.thinking.presence_penalty, p.sampling.thinking.repeat_penalty,
+            p.sampling.instruct.temperature, p.sampling.instruct.top_p, p.sampling.instruct.top_k,
+            p.sampling.instruct.min_p, p.sampling.instruct.presence_penalty, p.sampling.instruct.repeat_penalty,
             yn(p.rep.sin_w8), yn(p.rep.dnnl_int8), yn(p.rep.arch_dnnl_int8), yn(p.rep.raw_gemv_decode),
             yn(p.rep.split_per_tensor_upload), yn(p.rep.f32_gemm), yn(p.spec.mtp), yn(p.spec.dflash),
             yn(p.spec.multimodal), yn(p.spec.mm_owned_prefill), (p.spec.why && *p.spec.why) ? " (" : "",

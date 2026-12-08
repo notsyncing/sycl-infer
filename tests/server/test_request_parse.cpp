@@ -48,6 +48,27 @@ static void test_params() {
     check(d.repeat_last_n == 64, "default repeat_last_n 64");
     check(d.ignore_eos == false, "default ignore_eos off");
     check(!d.logprobs, "default logprobs off");
+    check(d.sampling_set == 0, "an empty body names no sampling field (the profile fills them)");
+
+    // The explicit-field mask: only keys the client really sent are marked, so
+    // apply_profile_sampling can fill the rest from the model card.
+    {
+        const si::gen_params g = si::parse_params(J(R"({"temperature": 0.3})"));
+        check((g.sampling_set & si::kSampTemperature) && !(g.sampling_set & si::kSampTopP),
+              "temperature is marked, top_p is not");
+        check(g.temperature == 0.3f, "the explicit temperature is kept");
+    }
+    check((si::parse_params(J(R"({"top_p": 0.5})")).sampling_set & si::kSampTopP), "top_p is marked");
+    check((si::parse_params(J(R"({"top_k": 5})")).sampling_set & si::kSampTopK), "top_k is marked");
+    check((si::parse_params(J(R"({"min_p": 0.1})")).sampling_set & si::kSampMinP), "min_p is marked");
+    check((si::parse_params(J(R"({"repetition_penalty": 1.1})")).sampling_set & si::kSampRepeatPenalty),
+          "repetition_penalty is marked");
+    check((si::parse_params(J(R"({"repeat_penalty": 1.1})")).sampling_set & si::kSampRepeatPenalty),
+          "repeat_penalty alias is marked");
+    check((si::parse_params(J(R"({"presence_penalty": 0.5})")).sampling_set & si::kSampPresencePenalty),
+          "presence_penalty is marked");
+    check((si::parse_params(J(R"({"frequency_penalty": 0.5})")).sampling_set & si::kSampFrequencyPenalty),
+          "frequency_penalty is marked");
 
     // both max_tokens spellings, and the non-positive fallback
     check(si::parse_params(J(R"({"max_tokens": 7})")).max_tokens == 7, "max_tokens honoured");

@@ -46,6 +46,21 @@ const model_profile kQwen2VlProfile = {
         .engram_ram_mb_default = 0,
     },
 
+    // MinerU decodes this OCR/document model greedily: tools/mineru/mineru.cpp's
+    // sampling_for() sets temperature 0, top_k 1, top_p 1, no penalties (the
+    // layout call is fully greedy; the other tasks add presence 1.0 and a small
+    // frequency penalty).  The Qwen2-VL card's own example is near-greedy in
+    // the same direction (temperature 0.1, top_p 0.001, repetition_penalty
+    // 1.05), so the deterministic end is the shared recommendation.  There is
+    // no thinking mode on this model; both presets are the same.
+    .sampling = {
+        .declared = true,
+        .thinking = {.temperature = 0.0f, .top_p = 1.0f, .top_k = 1, .min_p = 0.0f,
+                     .presence_penalty = 0.0f, .frequency_penalty = 0.0f, .repeat_penalty = 1.0f},
+        .instruct = {.temperature = 0.0f, .top_p = 1.0f, .top_k = 1, .min_p = 0.0f,
+                     .presence_penalty = 0.0f, .frequency_penalty = 0.0f, .repeat_penalty = 1.0f},
+    },
+
     .rep = {
         .sin_w8 = false,             // Q5_0 is not SIn-packable; oneDNN reads it
         .dnnl_int8 = true,

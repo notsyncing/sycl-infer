@@ -33,6 +33,10 @@ constexpr size_t kMaxStops = 16;
 // that omits `max_tokens` / `max_completion_tokens` (or sends a value <= 0)
 // gets `default_max_tokens`; the server passes the context window, so a client
 // that does not ask for a limit gets the model's maximum.
+//
+// Each sampling field the body names is recorded in gen_params::sampling_set;
+// the caller applies the model profile's recommended preset to the rest once
+// the thinking mode is known (apply_profile_sampling).
 gen_params parse_params(const json & body, int default_max_tokens = 256);
 
 // number of choices, clamped to [1, kMaxN]

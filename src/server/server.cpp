@@ -891,6 +891,11 @@ int serve(engine & e, const server_config & cfg) {
                 }
                 const std::string rendered = render_chat(e.m.chat_template, msgs, true, thinking_req, tools_json);
                 thinking = prompt_opens_thinking(rendered);
+                // The request's own sampling fields win; everything else takes
+                // the model card's preset for the mode this prompt really opens.
+                if (e.m.prof) {
+                    apply_profile_sampling(gp, *e.m.prof, thinking);
+                }
                 // Vision/audio encoding shares the engine queue and embedding
                 // buffer with generation; do not enqueue it alongside a
                 // scheduler forward even though only MM requests use that buffer.
@@ -949,6 +954,11 @@ int serve(engine & e, const server_config & cfg) {
 
         std::string text = render_chat(e.m.chat_template, msgs, true, thinking_req, tools_json);
         thinking = prompt_opens_thinking(text);
+        // The request's own sampling fields win; everything else takes the
+        // model card's preset for the mode this prompt really opens.
+        if (e.m.prof) {
+            apply_profile_sampling(gp, *e.m.prof, thinking);
+        }
         static const bool srv_t = si::env::flag("PF_SRV_TIME");
         const auto t_tok0 = std::chrono::steady_clock::now();
         auto prompt = e.tk.encode(text);
@@ -1065,6 +1075,11 @@ int serve(engine & e, const server_config & cfg) {
                     chars, cp.tokens.size());
         }
         gen_params gp = parse_params(body, e.max_seq);
+        // The completions endpoint has no chat template, so there is no
+        // thinking mode to open: the instruct preset is the applicable one.
+        if (e.m.prof) {
+            apply_profile_sampling(gp, *e.m.prof, /*thinking=*/false);
+        }
         {
             std::string gerr;
             if (!parse_guided(body, e.tk, gp, gerr)) {
