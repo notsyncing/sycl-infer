@@ -54,6 +54,7 @@ static bool same_policy(const model_profile & a, const model_profile & b) {
 static bool same_rep(const model_profile & a, const model_profile & b) {
     return a.rep.sin_w8 == b.rep.sin_w8 && a.rep.dnnl_int8 == b.rep.dnnl_int8
            && a.rep.raw_gemv_decode == b.rep.raw_gemv_decode && a.rep.f32_gemm == b.rep.f32_gemm
+           && a.rep.dense_bf16_int8 == b.rep.dense_bf16_int8
            && a.rep.split_per_tensor_upload == b.rep.split_per_tensor_upload;
 }
 
@@ -199,6 +200,8 @@ int main() {
     CHECK(q4.extras.idx_heads == 4 && q4.extras.idx_head_dim == 128, "indexer is 4 heads x 128");
     CHECK(q4.rep.raw_gemv_decode && !q4.rep.sin_w8 && !q4.rep.dnnl_int8,
           "weights are raw GGUF, not SIn/oneDNN int8");
+    CHECK(!q4.rep.dense_bf16_int8,
+          "PLE BF16 int8 conversion is off: it flips a confident decode-vs-prefill case at the kMaxT chunk boundary");
     CHECK(q4.rep.split_per_tensor_upload, "split GGUF uses the per-tensor upload");
     CHECK(q4.moe == model_profile::moe_owner::runtime_bank, "routed experts are owned by the runtime bank");
     CHECK(q4.vision == model_profile::vision_kind::qwen3vl,

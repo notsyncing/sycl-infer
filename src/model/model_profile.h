@@ -150,6 +150,14 @@ struct model_profile {
         // quantization (Qwen2-VL/MinerU is), and f32 costs only ~15% of a
         // 1.2B decode's time.  Default off for every other architecture.
         bool f32_gemm = false;
+        // The architecture's dense extras (visit_dense_wts) include BF16 (type
+        // 30) projections that must take the oneDNN int8 store at prefill even
+        // though the generic text path keeps type-30 tensors off it.  qwen4exp's
+        // PLE key/value are BF16 and run once per prefill at M = chunk; off the
+        // store they fall to the 32-token-block fp32 GEMV (16 weight passes at
+        // M=512, ~150 ms of a 910 ms 512-token prefill).  Declared policy, not a
+        // use-site flag; the arch's own visit_dense_wts decides which tensors.
+        bool dense_bf16_int8 = false;
         bool split_per_tensor_upload = false; // needs the per-tensor upload path
     } rep;
 

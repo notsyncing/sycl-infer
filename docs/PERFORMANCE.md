@@ -490,8 +490,10 @@ phase after the experts.  Converting it to int8 removes the 150 ms (512 prefill 
 (prompt 65, margin 3.25) even when decode also runs the int8 store, because int8 at M=1 and M=512
 reassociate differently and the BF16 projection's int8 error crosses that tie.  There is no
 lossless BF16 prefill GEMM (`add_weight_bf16` is a decode-only f16 plane, M>1 falls back to
-int8), so the value stays BF16.  A lossless win here needs an fp32/bf16 M-row expert-style GEMM
-over a converted BF16 plane - not built.
+int8), so the value stays BF16.  (`model_profile::rep.dense_bf16_int8` declares this a per-model policy:
+qwen4exp sets it false for the reason above; a model where the int8 error does not cross a
+confident boundary could set it true and gain the ~21%.)  A lossless win here needs an
+fp32/bf16 M-row expert-style GEMM over a converted BF16 plane - not built.
 + `--engram-ram-mb 20000` is the fast configuration; `PF_Q4_FULLRES=1` (default) enables the
 full-residency static identity expert map.  **The Q4_K gate/up layers repack into a fused u4
 bank** (`PF_Q4_U4BANK=1`, default) and the grouped u4 GEMM reads them ~5x faster than the raw
