@@ -91,7 +91,9 @@ bank make_bank(queue & q, uint32_t type, int K, int N, int n_slots, uint32_t see
     b.K = K;
     b.N = N;
     b.n_slots = n_slots;
-    const int bs = (type == 12) ? (int)sizeof(block_q4_K) : (int)sizeof(block_q5_K);
+    const int bs = (type == 12) ? (int)sizeof(block_q4_K)
+                   : (type == 13) ? (int)sizeof(block_q5_K)
+                                  : (int)sizeof(block_q6_K);
     const int nsb = K / 256;
     b.rb = (size_t)nsb * bs;
     b.slot_stride = (size_t)N * b.rb + 64;
@@ -104,7 +106,15 @@ bank make_bank(queue & q, uint32_t type, int K, int N, int n_slots, uint32_t see
         for (int r = 0; r < N; r++) {
             for (int sb = 0; sb < nsb; sb++) {
                 char * blk = b.host.data() + (size_t)s * b.slot_stride + (size_t)r * b.rb + (size_t)sb * bs;
-                const uint16_t d = dpow[rng() & 1], dm = dpow[rng() & 1];
+                const uint16_t d = dpow[rng() & 1];
+                if (type == 14) {
+                    // Q6_K: ql[128] +0, qh[64] +128, int8 scales[16] +192, f16 d +208.
+                    for (int i = 0; i < 192; i++) blk[i] = (char)(rng() & 0xFF);
+                    for (int j = 0; j < 16; j++) blk[192 + j] = (char)((int)(rng() % 61) - 30); // never 0
+                    std::memcpy(blk + 208, &d, 2);
+                    continue;
+                }
+                const uint16_t dm = dpow[rng() & 1];
                 std::memcpy(blk + 0, &d, 2);
                 std::memcpy(blk + 2, &dm, 2);
                 int sc[8], mn[8];
@@ -142,8 +152,10 @@ bank make_bank(queue & q, uint32_t type, int K, int N, int n_slots, uint32_t see
                     b.host.data() + (size_t)s * b.slot_stride + (size_t)r * b.rb + (size_t)sb * bs;
                 if (type == 12) {
                     dequantize_block_q4_K((const block_q4_K *)blk, tmp.data());
-                } else {
+                } else if (type == 13) {
                     dequantize_block_q5_K((const block_q5_K *)blk, tmp.data());
+                } else {
+                    dequantize_block_q6_K((const block_q6_K *)blk, tmp.data());
                 }
                 std::memcpy(&b.w[((size_t)s * N + r) * K + sb * 256], tmp.data(), 256 * sizeof(float));
             }
@@ -551,6 +563,7 @@ int main(int argc, char ** argv) {
         const bank bank_up = make_bank(q, 12, K_gu, N_gu, 3, 12);
         const bank bank_dn4 = make_bank(q, 12, K_dn, N_dn, 3, 13);
         const bank bank_dn5 = make_bank(q, 13, K_dn, N_dn, 3, 14);
+        const bank bank_dn6 = make_bank(q, 14, K_dn, N_dn, 3, 15);
         printf("banks: Q4_K %dx%d (%.2f MiB), Q5_K %dx%d (%.2f MiB)\n", N_gu, K_gu,
                bank_gate.host.size() / 1048576.0, N_dn, K_dn, bank_dn5.host.size() / 1048576.0);
 
@@ -589,6 +602,8 @@ int main(int argc, char ** argv) {
         run_projection("down Q4_K top_k=0", q, bank_dn4, c_down, act_dn, d_dn, N_dn, nullptr);
         reset_dn();
         run_projection("down Q5_K top_k=0", q, bank_dn5, c_down, act_dn, d_dn, N_dn, nullptr);
+        reset_dn();
+        run_projection("down Q6_K top_k=0", q, bank_dn6, c_down, act_dn, d_dn, N_dn, nullptr);
 
         // A zero-pair expert (33 / 0 / 15: expert 0 is 32+1, expert 2 is a
         // 15-pair tail).  Expert 1 is still in `active[]`, so the kernel's

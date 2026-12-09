@@ -390,17 +390,17 @@ slot map, zero per-chunk expert re-upload), `PF_Q4_BANK_Q5K=1`, `--engram-ram-mb
 
 | depth | prompt | prefill wall | prefill rate | decode | ms/step | qwen35moe prefill / decode |
 |---:|---:|---:|---:|---:|---:|---:|
-| 512 | 512 | 0.60 s | 853 tok/s | 25.0 tok/s | 40.0 | 1010 tok/s / 22.7 ms |
-| 2 048 | 2 048 | 2.3 s | 921 tok/s | 25.2 tok/s | 39.8 | 1860 tok/s / 22.6 ms |
+| 512 | 512 | 0.58 s | 885 tok/s | 25.0 tok/s | 40.0 | 1010 tok/s / 22.7 ms |
+| 2 048 | 2 048 | 2.1 s | 960 tok/s | 25.2 tok/s | 39.8 | 1860 tok/s / 22.6 ms |
 | 4 096 | 4 096 | 7.2 s | 578 tok/s | 25.5 tok/s | 39.3 | 1860 tok/s / 22.6 ms |
 | 16 384 | 16 384 | 43.7 s | 375 tok/s | 22.9 tok/s | 43.7 | 1939 tok/s / 24.1 ms |
 
-The depth curve is **flat** with f16 KV (the model's default, see 4.4.3.2): prefill 853/947(1024) -> 921 ->
-~600 -> ~430 tok/s (the 2k peak is chunk amortization: the default chunk is 512 tokens, so 512 is
+The depth curve is **flat** with f16 KV (the model's default, see 4.4.3.2): prefill 885/982(1024) -> 960 ->
+~620 -> ~440 tok/s (the 2k peak is chunk amortization: the default chunk is 512 tokens, so 512 is
 one chunk and 2k is four that share the warm expert bank) and decode 41 -> 44 ms from 512 to
 16 384.  These are **warm** (a repeat in the same process); the first prefill of a process also
-calibrates the expert bank and is ~0.2 s slower (512 cold ~610, warm 853).  qwen35moe's column is
-warm too (1010 at 512 warm, 613 cold).  The prefill is 44->853 tok/s over the original port (the PLE device projection, the u4
+calibrates the expert bank and is ~0.2 s slower (512 cold ~640, warm 885).  qwen35moe's column is
+warm too (1010 at 512 warm, 613 cold).  The prefill is 44->885 tok/s over the original port (the PLE device projection, the u4
 gate/up bank, the tiled down GEMM and the int8 PLE conversion, 4.4.3)
 added ~12%.  With the shared **i8** default it
 decayed badly (prefill 457 -> 182 -> 104, decode 37 -> 64 -> 71 ms) because qwen4exp's ungraphed
@@ -505,7 +505,10 @@ grouped dp4a at this file's 16-pairs/expert density (measured 1.35 vs 7.0 ms/lay
 2048x512 Q4_K shape, 256 experts); the repack is a lossless nibble copy and its raw gate/up
 planes are paged out and replaced in the weight map, so it is a VRAM win too (the per-card hot
 bank drops 21.4 -> 13.7 GiB).  Only Q4_K layers qualify; IQ4_XS/Q5_K gate/up stay on the raw
-grouped path.  Q5_K (13) gate/up takes the **tiled BM-row GEMM** (`moe_tiled_gemm_launch`, previously down-only):
+grouped path.  Q6_K (14) down likewise takes the tiled GEMM now (its per-16 scale maps to one lane of 16
+values, 210-byte super-block): the Q6_K down was the largest remaining expert item (the 8
+Q5_K-gate layers' down, ~9.4 ms/layer raw grouped), and tiled drops it to ~3 ms/layer, exact
+against `dequantize_block_q6_K` (test_moe_tiled `down Q6_K` max|d|=0).  Q5_K (13) gate/up takes the **tiled BM-row GEMM** (`moe_tiled_gemm_launch`, previously down-only):
 it reads the raw Q5_K bank plane directly (no repack, no extra VRAM) and at the prefill's ~32
 pairs/expert is ~23% faster than the raw grouped dp4a, lifting the 8 Q5_K layers (32-39) the
 same way (`PF_MOE_TILED_GU=0` opts out).  IQ4_XS (23) gate/up takes a **codebook (cb4) bank** on the same fused plane: the plane stores the

@@ -134,7 +134,7 @@ void moe_tiled_impl(queue & q, const char * bank, size_t slot_stride, const int3
                     const int32_t * n_active, int n_act_max, const int8_t * xq,
                     const uint16_t * asa, float * out, int out_stride, int K, int N, int top_k,
                     const float * gate) {
-    constexpr int kRB = (QT == 12) ? 144 : 176;
+    constexpr int kRB = (QT == 12) ? 144 : (QT == 14) ? 210 : 176;
     constexpr int kQOff = (QT == 12) ? 16 : 48; // qs offset inside a superblock
     constexpr int kNT = tile_shape<BM, BN>::NT;
     constexpr int kTM = tile_shape<BM, BN>::TM;
@@ -225,6 +225,35 @@ void moe_tiled_impl(queue & q, const char * bank, size_t slot_stride, const int3
                                    // SLM tile.
                                    {
                                        const size_t b = (size_t)(k0 / 256) * kRB;
+                                       float * dst = &af[(khalf * kKV) * BN + scol];
+                                       if constexpr (QT == 14) {
+                                           // Q6_K: 210-byte super-block - ql[128]
+                                           // +0, qh[64] +128, int8 scales[16] +192,
+                                           // f16 d +208.  This lane owns the 16
+                                           // values of one 16-value sub-block
+                                           // (khalf), so a single signed scale
+                                           // d*scales[...] applies; value =
+                                           // s*(q6 - 32) with q6 = lo4 | hi2<<4.
+                                           // 32-group sb: half = sb/4 (128-half),
+                                           // sub = sb%4 (32-block in the half).
+                                           const int half = sb >> 2, sub = sb & 3;
+                                           const int l0 = khalf * 16;
+                                           const size_t ql_off = b + (size_t)(half * 64 + (sub & 1) * 32 + l0);
+                                           const size_t qh_off = b + 128 + (size_t)(half * 32 + l0);
+                                           const int nib = (sub >> 1) * 4; // low / high nibble
+                                           const int qhs = 2 * sub;        // qh bit pair
+                                           const float d = fast_h2f(*(const uint16_t *)(const void *)(wrow + b + 208));
+                                           const int sc_i = half * 8 + 2 * sub + khalf;
+                                           const float s = d * (float)((const int8_t *)(const void *)(wrow + b + 192))[sc_i];
+                                           const float mf = 32.0f * s;
+#pragma unroll
+                                           for (int k = 0; k < kKV; k++) {
+                                               const uint32_t ql = wrow[ql_off + (size_t)k];
+                                               const uint32_t qh = wrow[qh_off + (size_t)k];
+                                               const uint32_t v = ((ql >> nib) & 0xFu) | (((qh >> qhs) & 3u) << 4);
+                                               dst[k * BN] = s * (float)v - mf;
+                                           }
+                                       } else {
                                        if (sb == 0) {
                                            const uint4 h4 = vload<uint4>(wrow + b);
                                            hdr[0] = h4.x();
@@ -254,7 +283,6 @@ void moe_tiled_impl(queue & q, const char * bank, size_t slot_stride, const int3
                                        const float mf =
                                            fast_h2f((uint16_t)(hdr[0] >> 16)) * (float)mi8;
                                        const int sh = (sb & 1) ? 4 : 0;
-                                       float * dst = &af[(khalf * kKV) * BN + scol];
 #pragma unroll
                                        for (int k = 0; k < kKV; k++) {
                                            uint32_t v = (qw[k >> 2] >> (8 * (k & 3) + sh)) & 0x0Fu;
@@ -262,6 +290,7 @@ void moe_tiled_impl(queue & q, const char * bank, size_t slot_stride, const int3
                                                v |= ((hw[k >> 2] >> (8 * (k & 3) + sb)) & 1u) << 4;
                                            }
                                            dst[k * BN] = s * (float)v - mf;
+                                       }
                                        }
                                    }
 
@@ -384,7 +413,7 @@ static_assert(kTiledWideSlm == 75264, "wide tile SLM changed; update the CMake g
 } // namespace
 
 bool moe_tiled_supported(int K, int N, uint32_t type) {
-    if (type != 12 && type != 13) {
+    if (type != 12 && type != 13 && type != 14) {
         return false;
     }
     if (N <= 0 || N % 256 != 0) {
@@ -493,8 +522,11 @@ bool moe_tiled_gemm_launch(queue & q, const void * bank, size_t slot_stride,
 #endif
         tiled_dispatch_bm<12>(q, bm, (const char *)bank, slot_stride, slot_map, off, pair, active,
                               n_active, n_act_max, xq, asa, out, out_stride, K, N, top_k, gate);
-    } else {
+    } else if (type == 13) {
         tiled_dispatch_bm<13>(q, bm, (const char *)bank, slot_stride, slot_map, off, pair, active,
+                              n_active, n_act_max, xq, asa, out, out_stride, K, N, top_k, gate);
+    } else {
+        tiled_dispatch_bm<14>(q, bm, (const char *)bank, slot_stride, slot_map, off, pair, active,
                               n_active, n_act_max, xq, asa, out, out_stride, K, N, top_k, gate);
     }
     return true;
