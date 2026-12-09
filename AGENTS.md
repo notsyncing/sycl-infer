@@ -180,6 +180,7 @@ src/server/     chat.*, chat_template.*, response_parser.*, sse.h, scheduler.*, 
 src/main.cpp    CLI (serve/gen/embed); MinerU lives in tools/mineru/
 src/pipeline/   request-level multi-step orchestration (registry empty by default)
 src/router/     sycl-infer-router: config, registry, rpc_client, supervisor, proxy
+src/ui/         sycl-infer-ui: Python 3.14 web dashboard/chat + /v1 gateway (no SYCL; own pytest suite)
 src/capi/       C ABI implementation + thread-local kv_scope (embedding in capi_embedding.cpp)
 src/onnx_api/   libsycl_infer_onnx: graph/executor + onnxwire
 include/sycl_infer/  sycl_infer.h, onnx.h, sycl_infer_research.h (research only)

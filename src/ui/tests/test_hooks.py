@@ -1,0 +1,114 @@
+import pytest
+
+from sycl_infer_ui.config import HookConfig
+from sycl_infer_ui.hooks import HookManager, HookRejected
+
+INJECT = """
+from sycl_infer_ui.plugin import hook, main
+
+@hook("before_request")
+def add(req, ctx):
+    req.inject_system("CTX")
+    req.messages.append({"role": "user", "content": "extra"})
+
+if __name__ == "__main__":
+    main()
+"""
+
+SLOW = """
+import time
+time.sleep(10)
+"""
+
+SHORT = """
+from sycl_infer_ui.plugin import hook, main
+
+@hook("before_request")
+def deny(req, ctx):
+    req.short_circuit(403, {"error": {"message": "blocked"}})
+
+if __name__ == "__main__":
+    main()
+"""
+
+AFTER = """
+import os
+from sycl_infer_ui.plugin import hook, main
+
+@hook("after_response")
+def note(resp, ctx):
+    with open(os.environ["AFTER_OUT"], "w", encoding="utf-8") as f:
+        f.write(f"{resp['status']}:{resp['usage'].get('prompt', 0)}:{resp['timings'].get('ttft_ms')}")
+
+if __name__ == "__main__":
+    main()
+"""
+
+
+def spec(path, **kw):
+    return HookConfig(name=kw.pop("name", "h"), path=str(path), timeout_ms=kw.pop("timeout_ms", 5000), **kw)
+
+
+async def test_before_request_injection(tmp_path):
+    path = tmp_path / "inject.py"
+    path.write_text(INJECT, encoding="utf-8")
+    hm = HookManager([spec(path)])
+    out = await hm.run_before_request({"messages": [{"role": "user", "content": "q"}]},
+                                     request_id="r1", model="m", path="/v1/chat/completions",
+                                     client="chat")
+    assert out.short is None
+    assert out.body["messages"][0] == {"role": "system", "content": "CTX"}
+    assert out.body["messages"][-1]["content"] == "extra"
+    assert out.names == ["h"]
+    assert out.ms >= 0
+
+
+async def test_timeout_with_continue(tmp_path):
+    path = tmp_path / "slow.py"
+    path.write_text(SLOW, encoding="utf-8")
+    hm = HookManager([spec(path, timeout_ms=150, on_error="continue")])
+    out = await hm.run_before_request({"messages": []}, request_id="r", model="m",
+                                     path="/v1/chat/completions", client="api")
+    assert out.body == {"messages": []}
+    assert any("timed out" in n for n in out.notes)
+
+
+async def test_timeout_with_reject(tmp_path):
+    path = tmp_path / "slow.py"
+    path.write_text(SLOW, encoding="utf-8")
+    hm = HookManager([spec(path, timeout_ms=150, on_error="reject")])
+    with pytest.raises(HookRejected):
+        await hm.run_before_request({"messages": []}, request_id="r", model="m",
+                                    path="/v1/chat/completions", client="api")
+
+
+async def test_short_circuit(tmp_path):
+    path = tmp_path / "short.py"
+    path.write_text(SHORT, encoding="utf-8")
+    hm = HookManager([spec(path)])
+    out = await hm.run_before_request({"messages": []}, request_id="r", model="m",
+                                     path="/v1/chat/completions", client="api")
+    assert out.short["status"] == 403
+
+
+async def test_model_filter(tmp_path):
+    path = tmp_path / "inject.py"
+    path.write_text(INJECT, encoding="utf-8")
+    hm = HookManager([spec(path, match_model=["other"])])
+    out = await hm.run_before_request({"messages": []}, request_id="r", model="m",
+                                     path="/v1/chat/completions", client="api")
+    assert out.body == {"messages": []}
+    assert out.names == []
+
+
+async def test_after_response_sees_the_result(tmp_path):
+    out_file = tmp_path / "after.txt"
+    path = tmp_path / "after.py"
+    path.write_text(AFTER, encoding="utf-8")
+    hm = HookManager([spec(path, name="after", events=["after_response"],
+                          env={"AFTER_OUT": str(out_file)})])
+    hm.spawn_after_response(request_id="r", model="m", path="/v1/chat/completions",
+                            client="api", status=200, usage={"prompt": 5},
+                            text="hi", timings={"ttft_ms": 12.5})
+    await hm.wait_pending(15)
+    assert out_file.read_text(encoding="utf-8") == "200:5:12.5"

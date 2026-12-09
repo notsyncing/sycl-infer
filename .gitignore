@@ -18,3 +18,14 @@ dist/
 
 # Jenkins wheel version stamp
 .wheel-version
+
+# Python tooling for the web UI
+.pytest_cache/
+.ruff_cache/
+.venv/
+src/ui/*.egg-info/
+
+# Frontend dependencies and the bundle generated from them
+src/ui/node_modules/
+src/ui/sycl_infer_ui/web/vendor.mjs
+docker/secrets/

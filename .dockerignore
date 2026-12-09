@@ -22,3 +22,10 @@ docker/control-token
 *.o
 *.gguf
 .vscode/
+# The UI's npm dependencies are installed inside the build stage; the bundle
+# they produce is generated there too.
+src/ui/node_modules/
+src/ui/sycl_infer_ui/web/vendor.mjs
+src/ui/.pytest_cache/
+src/ui/.ruff_cache/
+docker/secrets/

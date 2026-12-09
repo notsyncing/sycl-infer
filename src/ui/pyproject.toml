@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=70", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sycl-infer-ui"
+version = "0.1.0"
+description = "Web dashboard and chat UI for sycl-infer-router"
+readme = "README.md"
+requires-python = ">=3.14"
+license = { text = "MIT" }
+authors = [{ name = "sycl-infer contributors" }]
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn>=0.30",
+    "httpx>=0.27",
+    "mcp>=2.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "pytest-asyncio>=0.24", "ruff>=0.6"]
+
+[project.scripts]
+sycl-infer-ui = "sycl_infer_ui.__main__:main"
+
+[tool.setuptools]
+packages = ["sycl_infer_ui", "sycl_infer_ui.plugin", "sycl_infer_ui.tools"]
+
+[tool.setuptools.package-data]
+sycl_infer_ui = ["web/*", "web/**/*"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py314"

@@ -1,0 +1,345 @@
+"""OpenAI-compatible reverse proxy with usage/timing capture.
+
+The router owns routing, model-id rewriting and the worker error shapes; this
+proxy is deliberately transparent: it forwards the request, streams the
+response back frame by frame, and reads (but does not reshape) the SSE usage
+frame so the dashboard can account for tokens.  The only body edit it makes is
+asking the upstream for a usage chunk when the client did not, and dropping
+that chunk again before it reaches a client that did not ask for it.
+
+Cancellation is the ASGI version of the router's chain: when the browser goes
+away Starlette cancels the response generator, whose ``finally`` closes the
+httpx upstream response; the router then sees the closed connection and stops
+the worker.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import itertools
+import json
+import time
+from typing import Any
+from urllib.parse import quote
+
+import httpx
+from fastapi import Request
+from fastapi.responses import JSONResponse, Response, StreamingResponse
+
+from .config import UIConfig
+from .hooks import HookManager
+from .metrics import Metrics, RequestRecord
+from .router_client import RouterClient
+from .usage import (
+    SSEFramer,
+    StreamTap,
+    is_usage_only_frame,
+    parse_frame,
+    usage_from_object,
+)
+
+HOP_BY_HOP = {
+    "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+    "te", "trailer", "trailers", "transfer-encoding", "upgrade",
+}
+DROP_RESPONSE = HOP_BY_HOP | {"content-length", "content-encoding"}
+
+
+def _response_headers(upstream) -> dict[str, str]:
+    """Copy the upstream headers, minus the ones we own.
+
+    CORS is ours: the router and the UI both set it, and keeping the upstream
+    copy would emit duplicate ``Access-Control-*`` headers (different casing,
+    so a plain dict does not collapse them).
+    """
+    return {k: v for k, v in upstream.items()
+            if k.lower() not in DROP_RESPONSE and not k.lower().startswith("access-control-")}
+COMPLETION_PATHS = ("/v1/chat/completions", "/v1/completions")
+
+
+def _cors(headers: dict[str, str]) -> dict[str, str]:
+    headers.setdefault("Access-Control-Allow-Origin", "*")
+    headers.setdefault("Access-Control-Allow-Headers", "*")
+    headers.setdefault("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+    return headers
+
+
+def _safe_hook_names(outcome_names: list[str]) -> str:
+    return ",".join(quote(n, safe="-_.") for n in outcome_names)
+
+
+class Gateway:
+    def __init__(self, cfg: UIConfig, router: RouterClient, metrics: Metrics,
+                 hooks: HookManager) -> None:
+        self.cfg = cfg
+        self.router = router
+        self.metrics = metrics
+        self.hooks = hooks
+        self._ids = itertools.count(1)
+
+    def _new_id(self) -> str:
+        return f"ui-{next(self._ids):08d}"
+
+    def _headers(self, request: Request, *, strip_client: bool = True) -> dict[str, str]:
+        out: dict[str, str] = {}
+        for k, v in request.headers.items():
+            lk = k.lower()
+            if lk in HOP_BY_HOP or lk in ("host", "content-length"):
+                continue
+            if strip_client and lk == "x-ui-client":
+                continue
+            # The UI's own credentials stop here: the router gets the token
+            # the UI holds, never the one the browser showed to the UI.
+            if lk in ("authorization", "x-ui-token"):
+                continue
+            out[k] = v
+        if self.cfg.router_token:
+            out["Authorization"] = f"Bearer {self.cfg.router_token}"
+        return out
+
+    def _url(self, path: str, query: str) -> str:
+        return path + (("?" + query) if query else "")
+
+    def _record(self, rec: RequestRecord) -> None:
+        self.metrics.record(rec)
+
+    async def handle(self, request: Request, upstream_path: str) -> Response:
+        t0 = time.time()
+        rid = self._new_id()
+        method = request.method
+        query = request.url.query
+        url = self._url(upstream_path, query)
+        headers = self._headers(request)
+        source = "chat" if request.headers.get("x-ui-client") == "chat" else "api"
+
+        body = b""
+        obj: dict[str, Any] | None = None
+        ct = request.headers.get("content-type", "")
+        if method in ("POST", "PUT", "PATCH") and "json" in ct.lower():
+            body = await request.body()
+            try:
+                parsed = json.loads(body)
+                if isinstance(parsed, dict):
+                    obj = parsed
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                pass
+
+        model = str(obj.get("model", "")) if obj else ""
+        hook_ms = 0.0
+        hook_names: list[str] = []
+
+        if obj is not None and self.hooks.specs:
+            outcome = await self.hooks.run_before_request(
+                obj, request_id=rid, model=model, path=upstream_path, client=source)
+            hook_ms, hook_names = outcome.ms, outcome.names
+            if outcome.short is not None:
+                status = int(outcome.short.get("status", 200))
+                payload = outcome.short.get("body", {})
+                self._record(RequestRecord(
+                    id=rid, t0=t0, model=model or "-", path=upstream_path, stream=False,
+                    status=status, duration_ms=(time.time() - t0) * 1000.0,
+                    source=source, hook_ms=hook_ms))
+                return JSONResponse(
+                    content=payload, status_code=status,
+                    headers=_cors({"X-UI-Request-Id": rid, "X-UI-Hooks": _safe_hook_names(hook_names)}))
+            if outcome.body is not obj:
+                obj = outcome.body
+                body = json.dumps(obj, ensure_ascii=False).encode()
+                model = str(obj.get("model", model))
+
+        resp_headers = {"X-UI-Request-Id": rid}
+        if hook_names:
+            resp_headers["X-UI-Hooks"] = _safe_hook_names(hook_names)
+        _cors(resp_headers)
+
+        if upstream_path in COMPLETION_PATHS and obj is not None:
+            return await self._forward_completion(
+                method, url, headers, body, obj, rid, t0, model, source, hook_ms, hook_names, resp_headers)
+
+        content: Any = body if body else (request.stream() if method in ("POST", "PUT", "PATCH") else None)
+        return await self._forward_passthrough(
+            request, method, url, headers, content, rid, t0, model, source, hook_ms, resp_headers)
+
+    async def _forward_passthrough(self, request: Request, method: str, url: str,
+                                   headers: dict[str, str], content: Any, rid: str,
+                                   t0: float, model: str, source: str, hook_ms: float,
+                                   resp_headers: dict[str, str]) -> Response:
+        client = self.router.http
+        try:
+            req = client.build_request(
+                method, url, headers=headers, content=content,
+                timeout=httpx.Timeout(self.cfg.request_timeout_s, connect=10.0))
+            upstream = await client.send(req, stream=True)
+        except httpx.HTTPError as exc:
+            self._record(RequestRecord(id=rid, t0=t0, model=model or "-", path=url,
+                                       stream=False, status=502,
+                                       duration_ms=(time.time() - t0) * 1000.0,
+                                       source=source, hook_ms=hook_ms, error=str(exc)))
+            return JSONResponse(
+                status_code=502,
+                content={"error": {"message": f"the router did not answer: {exc}",
+                                   "type": "server_error"}},
+                headers=resp_headers)
+
+        out_headers = _response_headers(upstream.headers)
+        out_headers.update(resp_headers)
+        status = upstream.status_code
+
+        async def gen():
+            nonlocal status
+            try:
+                async for chunk in upstream.aiter_bytes():
+                    yield chunk
+            except (asyncio.CancelledError, GeneratorExit):
+                # The browser went away: neither is an Exception subclass, and
+                # both must be re-raised after the bookkeeping.
+                status = 499
+                raise
+            except Exception:
+                status = 499
+                raise
+            finally:
+                await upstream.aclose()
+                self._record(RequestRecord(
+                    id=rid, t0=t0, model=model or "-", path=url, stream=True, status=status,
+                    duration_ms=(time.time() - t0) * 1000.0, source=source, hook_ms=hook_ms))
+
+        return StreamingResponse(gen(), status_code=status, headers=out_headers,
+                                 media_type=upstream.headers.get("content-type"))
+
+    async def _forward_completion(self, method: str, url: str, headers: dict[str, str],
+                                  body: bytes, obj: dict[str, Any], rid: str, t0: float,
+                                  model: str, source: str, hook_ms: float,
+                                  hook_names: list[str],
+                                  resp_headers: dict[str, str]) -> Response:
+        stream = bool(obj.get("stream"))
+        client_include_usage = False
+        so = obj.get("stream_options")
+        if isinstance(so, dict):
+            client_include_usage = bool(so.get("include_usage"))
+        if stream and not client_include_usage:
+            if not isinstance(so, dict):
+                so = {}
+                obj["stream_options"] = so
+            so["include_usage"] = True
+            body = json.dumps(obj, ensure_ascii=False).encode()
+
+        client = self.router.http
+        if not stream:
+            try:
+                r = await client.request(
+                    method, url, headers=headers, content=body,
+                    timeout=httpx.Timeout(self.cfg.request_timeout_s, connect=10.0))
+            except httpx.HTTPError as exc:
+                self._record(RequestRecord(id=rid, t0=t0, model=model or "-", path=url,
+                                           stream=False, status=502,
+                                           duration_ms=(time.time() - t0) * 1000.0,
+                                           source=source, hook_ms=hook_ms, error=str(exc)))
+                return JSONResponse(
+                    status_code=502,
+                    content={"error": {"message": f"the router did not answer: {exc}",
+                                       "type": "server_error"}},
+                    headers=resp_headers)
+            usage = None
+            try:
+                data = r.json()
+                if isinstance(data, dict):
+                    usage = usage_from_object(data)
+            except ValueError:
+                pass
+            out_headers = _response_headers(r.headers)
+            out_headers.update(resp_headers)
+            u = usage or {}
+            self._record(RequestRecord(
+                id=rid, t0=t0, model=model or "-", path=url, stream=False,
+                status=r.status_code, prompt_tokens=u.get("prompt", 0),
+                completion_tokens=u.get("completion", 0), cached_tokens=u.get("cached", 0),
+                reasoning_tokens=u.get("reasoning", 0),
+                duration_ms=(time.time() - t0) * 1000.0, source=source, hook_ms=hook_ms))
+            return Response(content=r.content, status_code=r.status_code, headers=out_headers,
+                            media_type=r.headers.get("content-type"))
+
+        tap = StreamTap()
+        tap.started = time.monotonic()
+        req = client.build_request(
+            method, url, headers=headers, content=body,
+            timeout=httpx.Timeout(self.cfg.request_timeout_s, connect=10.0))
+        try:
+            upstream = await client.send(req, stream=True)
+        except httpx.HTTPError as exc:
+            self._record(RequestRecord(id=rid, t0=t0, model=model or "-", path=url,
+                                       stream=True, status=502,
+                                       duration_ms=(time.time() - t0) * 1000.0,
+                                       source=source, hook_ms=hook_ms, error=str(exc)))
+            return JSONResponse(
+                status_code=502,
+                content={"error": {"message": f"the router did not answer: {exc}",
+                                   "type": "server_error"}},
+                headers=resp_headers)
+
+        out_headers = _response_headers(upstream.headers)
+        out_headers.update(resp_headers)
+        status = upstream.status_code
+        frames = SSEFramer()
+        text_parts: list[str] = []
+        text_len = 0
+
+        async def gen():
+            nonlocal status, text_len
+            try:
+                async for chunk in upstream.aiter_bytes():
+                    for raw in frames.feed(chunk):
+                        frame = parse_frame(raw)
+                        tap.observe(frame)
+                        if frame.data is not None and isinstance(frame.data, dict):
+                            choices = frame.data.get("choices")
+                            if isinstance(choices, list):
+                                for c in choices:
+                                    if not isinstance(c, dict):
+                                        continue
+                                    d = c.get("delta") or {}
+                                    piece = d.get("content") or d.get("reasoning_content") or ""
+                                    if piece and text_len < 65536:
+                                        text_parts.append(str(piece))
+                                        text_len += len(str(piece))
+                        if not client_include_usage and is_usage_only_frame(frame.data):
+                            continue
+                        yield raw
+                tail = frames.flush()
+                if tail:
+                    yield tail
+            except (asyncio.CancelledError, GeneratorExit):
+                # The browser went away: neither is an Exception subclass, and
+                # both must be re-raised after the bookkeeping.
+                status = 499
+                raise
+            except Exception:
+                status = 499
+                raise
+            finally:
+                await upstream.aclose()
+                fin = tap.finalize()
+                u = tap.usage or {}
+                decode_s = 0.0
+                if tap.first_token is not None and tap.last_token is not None and u.get("completion", 0) >= 2 \
+                        and tap.text_events >= 2:
+                    span = tap.last_token - tap.first_token
+                    # A tool-call-only answer arrives in one frame; a ~0 span
+                    # would turn into a meaningless multi-million tok/s rate.
+                    decode_s = span if span >= 0.02 else 0.0
+                rec = RequestRecord(
+                    id=rid, t0=t0, model=model or "-", path=url, stream=True, status=status,
+                    prompt_tokens=u.get("prompt", 0), completion_tokens=u.get("completion", 0),
+                    cached_tokens=u.get("cached", 0), reasoning_tokens=u.get("reasoning", 0),
+                    ttft_ms=fin.get("ttft_ms"), duration_ms=(time.time() - t0) * 1000.0,
+                    decode_tps=fin.get("decode_tps"), decode_s=decode_s,
+                    prefill_tps=fin.get("prefill_tps"),
+                    finish_reason=fin.get("finish_reason", ""), source=source,
+                    hook_ms=hook_ms, error=tap.error)
+                self._record(rec)
+                self.hooks.spawn_after_response(
+                    request_id=rid, model=model or "-", path=url, client=source, status=status,
+                    usage=u or None, text="".join(text_parts), timings=fin)
+
+        return StreamingResponse(gen(), status_code=status, headers=out_headers,
+                                 media_type=upstream.headers.get("content-type"))

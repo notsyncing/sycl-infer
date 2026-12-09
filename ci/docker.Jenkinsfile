@@ -11,6 +11,7 @@
 //   worker         docker/Dockerfile.worker  the SYCL LLM worker
 //   router         docker/Dockerfile.router  the plain host router (no SYCL,
 //                                            no oneAPI, no GPU)
+//   ui             docker/Dockerfile.ui      the Python web UI/gateway
 //   worker+router  build the two separate images (not the combined one)
 //
 // AOT: -DSYCL_INFER_AOT bakes the device image for ONE GPU SKU.  Match
@@ -23,7 +24,7 @@
 //
 // Registry: set REGISTRY to the registry host (and optional path), e.g.
 //   REGISTRY=ghcr.io/acme  IMAGE_NAMESPACE=sycl-infer
-// produces ghcr.io/acme/sycl-infer/{all,worker,router}:<tag>.
+// produces ghcr.io/acme/sycl-infer/{all,worker,router,ui}:<tag>.
 // Leave REGISTRY empty for Docker Hub and set IMAGE_NAMESPACE to the org.
 //
 // Tags: the primary tag follows ci/Jenkinsfile's wheel version rule,
@@ -57,7 +58,7 @@ pipeline {
 
     parameters {
         choice(name: 'IMAGE_TARGET',
-               choices: ['all', 'worker', 'router', 'worker+router'],
+               choices: ['all', 'worker', 'router', 'ui', 'worker+router'],
                description: 'Which image(s) to build. "all" is the combined router+worker image.')
 
         booleanParam(name: 'AOT', defaultValue: true,
@@ -222,7 +223,7 @@ pipeline {
                     // a plain host binary and is never AOT-built, so it never
                     // carries the .aot.<device> suffix.
                     def versionFor = { String t ->
-                        def suffix = (params.AOT && t != 'router')
+                        def suffix = (params.AOT && !['router', 'ui'].contains(t))
                             ? (env.VERSION_AOT_SUFFIX ?: '')
                             : ''
                         return (env.VERSION_BASE + suffix).toString()
@@ -241,7 +242,8 @@ pipeline {
                     def dockerfiles = [
                         'all'   : 'docker/Dockerfile.all',
                         'worker': 'docker/Dockerfile.worker',
-                        'router': 'docker/Dockerfile.router'
+                        'router': 'docker/Dockerfile.router',
+                        'ui'    : 'docker/Dockerfile.ui'
                     ]
 
                     def shQuote = { Object s ->
@@ -273,9 +275,9 @@ pipeline {
                         args += ['-f', dockerfile]
 
                         // The worker/all Dockerfiles take the oneAPI + AOT
-                        // arguments; the router image is a plain host binary
-                        // and must not be told about an ocloc target.
-                        if (target != 'router') {
+                        // arguments; the router and UI images are plain host
+                        // programs and must not be told about an ocloc target.
+                        if (!['router', 'ui'].contains(target)) {
                             args += ['--build-arg', "ONEAPI_VERSION=${params.ONEAPI_VERSION}".toString()]
                             args += ['--build-arg', "UBUNTU_TAG=${params.UBUNTU_TAG}".toString()]
                             args += ['--build-arg', "DNNL_VERSION=${params.DNNL_VERSION}".toString()]
@@ -344,7 +346,7 @@ pipeline {
                     def prefix = registry ? "${registry}/" : ''
                     def repoFor = { String t -> "${prefix}${ns}/${t}".toString() }
                     def versionFor = { String t ->
-                        def suffix = (params.AOT && t != 'router')
+                        def suffix = (params.AOT && !['router', 'ui'].contains(t))
                             ? (env.VERSION_AOT_SUFFIX ?: '')
                             : ''
                         return (env.VERSION_BASE + suffix).toString()
@@ -386,6 +388,14 @@ pipeline {
                             sh "! docker run --rm --entrypoint sh ${shQuote(img)} -c " +
                                shQuote('ldd /usr/local/bin/sycl-infer-router 2>/dev/null | grep -qi sycl')
                         }
+                        if (target == 'ui') {
+                            // The CLI validates its config; the npm-built browser
+                            // bundle must be present in the installed package.
+                            sh "docker run --rm ${shQuote(img)} --check"
+                            sh "docker run --rm --entrypoint sh ${shQuote(img)} -c " +
+                               shQuote('test -f /app/sycl_infer_ui/web/vendor.mjs && ' +
+                                        'test -f /app/sycl_infer_ui/web/index.html')
+                        }
                     }
                 }
             }
@@ -406,7 +416,7 @@ pipeline {
                     def prefix = "${registry}/"
                     def repoFor = { String t -> "${prefix}${ns}/${t}".toString() }
                     def versionFor = { String t ->
-                        def suffix = (params.AOT && t != 'router')
+                        def suffix = (params.AOT && !['router', 'ui'].contains(t))
                             ? (env.VERSION_AOT_SUFFIX ?: '')
                             : ''
                         return (env.VERSION_BASE + suffix).toString()

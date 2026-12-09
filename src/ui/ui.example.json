@@ -1,0 +1,75 @@
+{
+  // Example configuration.  JSON with comments, like the router's config.
+  "listen": "127.0.0.1:9090",
+
+  "router": {
+    "url": "http://127.0.0.1:8080",
+    // Optional: a bearer token the UI injects; the browser never sees it.
+    // "token_file": "/run/secrets/router-token",
+    // Optional: read the router's config for worker control-plane stats.
+    "config": "/etc/sycl-infer/router.json",
+    "timeout_s": 3600
+  },
+
+  "metrics": {
+    // Persist the request/token ledger across restarts (optional).
+    "file": "/var/lib/sycl-infer/ui-metrics.json",
+    "poll_ms": 1000
+  },
+
+  "gateway": { "v1_proxy": true },
+
+  "security": {
+    // Protect /ui/api and /v1 (the static shell and /health stay open).
+    // "ui_token_file": "/run/secrets/ui-token",
+    "allow_private_network": false
+  },
+
+  "hooks": {
+    "scripts": [
+      {
+        "name": "inject-context",
+        "path": "/opt/ui/hooks/inject_context.py",
+        "events": ["before_request"],
+        "mode": "subprocess",
+        "timeout_ms": 2000,
+        "on_error": "continue",
+        "order": 10
+      }
+    ]
+  },
+
+  "tools": {
+    "builtin": {
+      "curl": { "enabled": true, "approval": "ask", "allow_private": false },
+      "bash": {
+        "enabled": false,
+        "approval": "ask",
+        "workdir": "/workspace",
+        "timeout_s": 30,
+        "max_output_bytes": 262144
+      }
+    },
+    "python": [
+      {
+        "name": "my-tools",
+        "path": "/opt/ui/tools/my_tools.py",
+        "mode": "subprocess",
+        "timeout_s": 30
+      }
+    ]
+  },
+
+  "mcp": {
+    "enabled": true,
+    "startup_timeout_s": 30,
+    "call_timeout_s": 60,
+    "servers": {
+      "filesystem": {
+        "transport": "stdio",
+        "command": "python",
+        "args": ["-m", "mcp_server_fs", "/workspace"]
+      }
+    }
+  }
+}

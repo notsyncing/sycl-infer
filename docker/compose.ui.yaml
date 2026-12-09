@@ -1,0 +1,48 @@
+# The web UI/gateway in front of an already-running router.
+#
+#   SYCL_INFER_ROUTER_URL=http://host.docker.internal:8080 \
+#     docker compose -f docker/compose.ui.yaml up --build
+#
+# On Linux host.docker.internal needs the host-gateway mapping below.  If the
+# router runs in another compose service, use its service name instead
+# (http://router:8080) and the same network.
+#
+# Worker control-plane stats (device VRAM / KV / prefix cache) need the UI to
+# reach the workers' control ports.  They listen on 127.0.0.1 by default: with
+# this bridge-network compose the UI cannot reach them, and the detail block
+# is shown as unavailable.  Use `network_mode: host` on Linux (then the router
+# URL can be http://127.0.0.1:8080) or expose the control plane on a reachable
+# address.
+
+services:
+  ui:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.ui
+    image: sycl-infer/ui:latest
+    ports:
+      - "9090:9090"
+    environment:
+      SYCL_INFER_ROUTER_URL: ${SYCL_INFER_ROUTER_URL:-http://host.docker.internal:8080}
+      SYCL_INFER_ROUTER_TOKEN_FILE: /run/secrets/router-token
+      SYCL_INFER_UI_TOKEN_FILE: /run/secrets/ui-token
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    secrets:
+      - router-token
+      - ui-token
+    volumes:
+      - ../src/ui/ui.example.json:/etc/sycl-infer/ui.json:ro
+      - ui-workspace:/workspace
+      - ui-metrics:/var/lib/sycl-infer
+    command: ["--config", "/etc/sycl-infer/ui.json"]
+
+secrets:
+  router-token:
+    file: ./secrets/router-token
+  ui-token:
+    file: ./secrets/ui-token
+
+volumes:
+  ui-workspace:
+  ui-metrics:

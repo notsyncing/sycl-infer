@@ -1,0 +1,18 @@
+{
+  "name": "sycl-infer-ui-web",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Browser assets for sycl-infer-ui",
+  "scripts": {
+    "build": "esbuild sycl_infer_ui/web/lib/vendor-entry.js --bundle --format=esm --minify --outfile=sycl_infer_ui/web/vendor.mjs",
+    "clean": "rm -f sycl_infer_ui/web/vendor.mjs"
+  },
+  "dependencies": {
+    "dompurify": "^3.2.4",
+    "marked": "^15.0.7"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0"
+  }
+}
