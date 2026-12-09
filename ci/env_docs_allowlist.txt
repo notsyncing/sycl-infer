@@ -161,3 +161,4 @@ PF_YARN_ATTN_FACTOR            # AGENTS.md lists this as a _SUFFIX shorthand, no
 PF_YARN_BETA_FAST              # AGENTS.md lists this as a _SUFFIX shorthand, not a full name
 PF_YARN_BETA_SLOW              # AGENTS.md lists this as a _SUFFIX shorthand, not a full name
 PF_YARN_ORIG_CTX               # AGENTS.md lists this as a _SUFFIX shorthand, not a full name
+PF_Q4_PLE_DEV

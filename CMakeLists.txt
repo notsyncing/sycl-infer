@@ -208,6 +208,7 @@ add_library(sycl_infer_core STATIC
     src/backend/gpu/kernels/ds41_ops.cpp
     src/backend/gpu/kernels/at.cpp
     src/backend/gpu/kernels/q4exp.cpp
+    src/backend/gpu/kernels/q4_ple.cpp
     # model: GGUF loading, weights, tokenizer
     src/model/gguf.cpp
     src/model/model.cpp
@@ -826,6 +827,7 @@ si_add_test(test_decode_vs_prefill tests/engine/test_decode_vs_prefill.cpp)
 si_add_test(test_dp4a        tests/backend/gpu/kernels/test_dp4a_gemm.cpp)
 si_add_test(test_moe_kernels tests/backend/gpu/kernels/test_moe_kernels.cpp)
 si_add_test(test_moe_tiled   tests/backend/gpu/kernels/test_moe_tiled.cpp)
+si_add_test(test_q4_ple        tests/backend/gpu/kernels/test_q4_ple.cpp)
 si_add_test(test_moe_grp_q6  tests/backend/gpu/kernels/test_moe_grp_q6.cpp)
 si_add_test(test_moe_grp_sb128 tests/backend/gpu/kernels/test_moe_grp_sb128.cpp)
 si_add_test(test_moe_ref tests/model/test_moe_ref.cpp)

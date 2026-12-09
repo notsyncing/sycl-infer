@@ -457,6 +457,23 @@ void q4_inject_launch(sycl::queue & q, const void * w, uint32_t type, const floa
 // qwen4exp: the HC inject and HC mix are independent, so one dispatch can carry
 // both (inject groups first, then the mixer's).  Bit-identical to the two
 // launches; falls back to them when the inject is not the F32 workgroup form.
+// qwen4exp PLE device epilogue (q4_ple.cpp).  gate reads the residual in place
+// (hidden) and writes the per-(token,stream) sqrt-magnitude gate; gated_norm
+// does value*gate + grouped RMSNorm; conv_residual does the 4-tap causal conv
+// (normed within the chunk / hist before it) + silu + gated, accumulating into
+// the residual IN PLACE.  Host USM buffers (value/key/gate/normed/hist) are
+// read/written over PCIe; only the residual must be device memory.
+sycl::event q4_ple_gate_launch(sycl::queue & q, const float * key, const float * hidden, const float * w_key,
+                               const float * w_query, float * gate, const int32_t * rows, int n_tok, int n_embd,
+                               int hc, float eps);
+sycl::event q4_ple_gated_norm_launch(sycl::queue & q, const float * value, const float * gate, const float * w_conv,
+                                     float * gated, float * normed, const int32_t * rows, int n_tok, int n_embd,
+                                     int hc, float eps);
+sycl::event q4_ple_conv_residual_launch(sycl::queue & q, const float * gated, const float * normed,
+                                        const float * conv_w, float * residual, const float * hist,
+                                        const int32_t * n_hist, const int32_t * rows, const int32_t * slots,
+                                        const int32_t * poss, const int32_t * base_pos, int n_tok, int n_embd,
+                                        int hc, int ngram, int kern, int hist_rows);
 sycl::event q4_hc_inject_mix_launch(sycl::queue & q, const void * iw, uint32_t type, const float * ix, int ixs,
                                     float * iout, int ios, int iK, int iN, const float * xn, const float * gate,
                                     float * mixed, int n_tok, int n_embd, int hc);

@@ -331,6 +331,7 @@ void engine::q4_alloc() {
         q4x_.q4_ple_a_ = (float *)sycl::malloc_host((size_t)R * hc_dim * sizeof(float), q);
         q4x_.q4_ple_b_ = (float *)sycl::malloc_host((size_t)R * hc_dim * sizeof(float), q);
         q4x_.q4_ple_prev_ = (int32_t *)sycl::malloc_host((size_t)state_slots_ * 8 * sizeof(int32_t), q);
+        q4x_.q4_ple_wdev_ = (float *)sycl::malloc_device((size_t)(3 + q4_hp(hp).ple_conv) * hc_dim * sizeof(float), q);
         std::memset(q4x_.q4_ple_hist_, 0, (size_t)state_slots_ * hist_rows * hc_dim * sizeof(float));
         std::memset(q4x_.q4_ple_nhist_, 0, (size_t)state_slots_ * sizeof(int32_t));
         for (int i = 0; i < state_slots_ * 8; i++) {
@@ -2708,7 +2709,16 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                 hgemv2(q4_layer(L).ple.key, q4_layer(L).ple.value, q4x_.q4_ple_emb_, n_embd, q4x_.q4_ple_key_, hc_dim, q4x_.q4_ple_val_, n_embd);
             }
             const double pl_g2 = plef ? now_ms() : 0.0;
-            to_host(dev, q4x_.q4_host_res_, b.res, (size_t)n_tok * hc_dim * sizeof(float));
+            // Device PLE epilogue: gate reads the residual (b.res) in place and
+            // the apply writes it in place, so neither the to_host below nor the
+            // from_host at the end is needed.  Host USM val/key/gate/normed/hist
+            // are read/written by the device over PCIe.  Near-tie vs the host AVX
+            // reductions (same contract as the device PLE projection).
+            static const bool ple_adev_on = si::env::i32("PF_Q4_PLE_DEV", 1) != 0;
+            const bool ple_adev = ple_adev_on && !is_cpu(dev);
+            if (!ple_adev) {
+                to_host(dev, q4x_.q4_host_res_, b.res, (size_t)n_tok * hc_dim * sizeof(float));
+            }
             const double pl_c1 = plef ? now_ms() : 0.0;
             if (ple_dev && plegpu_t) {
                 // Device time of the two GEMV launches, from barrier pairs (the
@@ -2723,8 +2733,28 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                 si::logf("[q4pleg] dev=%d key=%.4f val=%.4f total=%.4f ms\n", dev, kdur(0, 1), kdur(1, 2),
                         kdur(0, 2));
             }
-            cpu_q4_ple_gate(q4x_.q4_ple_key_, q4x_.q4_host_res_, q4_layer(L).ple.norm_key, q4_layer(L).ple.norm_query, q4x_.q4_ple_gate_, nullptr, n_tok,
-                            n_embd, hc, hp.rms_eps);
+            const float * wyk = nullptr, *wyq = nullptr, *wyc = nullptr, *wcv = nullptr;
+            if (ple_adev) {
+                if (!q4x_.q4_ple_wdev_ready_) {
+                    const size_t cd = (size_t)hc_dim;
+                    float * wd = q4x_.q4_ple_wdev_;
+                    DQ(dev).memcpy(wd, q4_layer(L).ple.norm_key, cd * sizeof(float));
+                    DQ(dev).memcpy(wd + cd, q4_layer(L).ple.norm_query, cd * sizeof(float));
+                    DQ(dev).memcpy(wd + 2 * cd, q4_layer(L).ple.norm_conv, cd * sizeof(float));
+                    DQ(dev).memcpy(wd + 3 * cd, q4_layer(L).ple.conv,
+                                   (size_t)q4_hp(hp).ple_conv * cd * sizeof(float));
+                    q4x_.q4_ple_wdev_ready_ = true;
+                }
+                wyk = q4x_.q4_ple_wdev_;
+                wyq = wyk + hc_dim;
+                wyc = wyq + hc_dim;
+                wcv = wyc + hc_dim;
+                q4_ple_gate_launch(DQ(dev), q4x_.q4_ple_key_, b.res, wyk, wyq, q4x_.q4_ple_gate_, nullptr, n_tok,
+                                   n_embd, hc, hp.rms_eps);
+            } else {
+                cpu_q4_ple_gate(q4x_.q4_ple_key_, q4x_.q4_host_res_, q4_layer(L).ple.norm_key,
+                                q4_layer(L).ple.norm_query, q4x_.q4_ple_gate_, nullptr, n_tok, n_embd, hc, hp.rms_eps);
+            }
             const double pl_ga = plef ? now_ms() : 0.0;
             dbg_stats("ple_gate", dev, q4x_.q4_ple_gate_, (size_t)n_tok * hc, 0);
             std::vector<int32_t> slots((size_t)n_tok), poss((size_t)n_tok);
@@ -2750,16 +2780,41 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                 ple_prev_before.assign(q4x_.q4_ple_prev_ + (size_t)slot0 * 8,
                                        q4x_.q4_ple_prev_ + (size_t)slot0 * 8 + (q4_hp(hp).ple_ngram - 1));
             }
-            cpu_q4_ple_apply(q4x_.q4_ple_val_, q4x_.q4_ple_gate_, q4_layer(L).ple.norm_conv, q4_layer(L).ple.conv, q4x_.q4_host_res_, q4x_.q4_ple_a_,
-                             q4x_.q4_ple_b_, q4x_.q4_ple_hist_, q4x_.q4_ple_nhist_, nullptr, slots.data(), poss.data(), n_tok, n_embd,
-                             hc, q4_hp(hp).ple_ngram, q4_hp(hp).ple_conv, hp.rms_eps);
+            if (ple_adev) {
+                const int hr = (q4_hp(hp).ple_conv - 1) * q4_hp(hp).ple_ngram;
+                std::vector<int32_t> base_pos((size_t)n_tok, 0);
+                for (int i = 0; i < n_tok; i++) {
+                    int g = 0;
+                    for (int jj = 0; jj < i; jj++) {
+                        if (slots[(size_t)jj] == slots[(size_t)i]) {
+                            g++;
+                        }
+                    }
+                    base_pos[(size_t)i] = poss[(size_t)i] - g;
+                }
+                q4_ple_gated_norm_launch(DQ(dev), q4x_.q4_ple_val_, q4x_.q4_ple_gate_, wyc,
+                                         q4x_.q4_ple_a_, q4x_.q4_ple_b_, nullptr, n_tok, n_embd, hc, hp.rms_eps);
+                q4_ple_conv_residual_launch(DQ(dev), q4x_.q4_ple_a_, q4x_.q4_ple_b_, wcv, b.res,
+                                            q4x_.q4_ple_hist_, q4x_.q4_ple_nhist_, nullptr, slots.data(), poss.data(),
+                                            base_pos.data(), n_tok, n_embd, hc, q4_hp(hp).ple_ngram, q4_hp(hp).ple_conv, hr);
+                // the host hist update (loop 4) and pc_ple_store read normed/hist
+                // on the host, so the conv (which reads hist) must have completed.
+                DQ(dev).wait();
+            } else {
+                cpu_q4_ple_apply(q4x_.q4_ple_val_, q4x_.q4_ple_gate_, q4_layer(L).ple.norm_conv, q4_layer(L).ple.conv,
+                                 q4x_.q4_host_res_, q4x_.q4_ple_a_, q4x_.q4_ple_b_, q4x_.q4_ple_hist_, q4x_.q4_ple_nhist_,
+                                 nullptr, slots.data(), poss.data(), n_tok, n_embd, hc, q4_hp(hp).ple_ngram,
+                                 q4_hp(hp).ple_conv, hp.rms_eps);
+            }
             if (ple_pc) {
                 q4_pc_ple_store(*inf, slots[0], poss[0], n_tok, inf->tokens, ple_hist_before.data(),
                                 ple_nhist_before, ple_prev_before.data(), q4x_.q4_ple_b_);
             }
             const double pl_ap = plef ? now_ms() : 0.0;
             dbg_stats("ple_gated", dev, q4x_.q4_ple_a_, (size_t)n_tok * hc_dim, 0);
-            from_host(dev, b.res, q4x_.q4_host_res_, (size_t)n_tok * hc_dim * sizeof(float));
+            if (!ple_adev) {
+                from_host(dev, b.res, q4x_.q4_host_res_, (size_t)n_tok * hc_dim * sizeof(float));
+            }
             const double pl_c2 = plef ? now_ms() : 0.0;
             // advance the per-slot token history
             for (int i = 0; i < n_tok; i++) {

@@ -121,6 +121,10 @@ struct qwen4exp_state {
     float * q4_ple_a_ = nullptr;
     float * q4_ple_b_ = nullptr;
     int32_t * q4_ple_prev_ = nullptr; // [slot][ple_ngram-1] last tokens before the batch
+    // Device copy of the F32 PLE epilogue weights (norm_key|norm_query|norm_conv|conv);
+    // the weight store does not upload them, so the device gate/apply read this.
+    float * q4_ple_wdev_ = nullptr;
+    bool q4_ple_wdev_ready_ = false;
     std::vector<void *> q4_owned_; // host buffers freed in ~engine
     // full-layer VRAM expert banks (all 512 experts of a layer); `--moe-vram-mb`
     // is the per-device byte budget.  A layer with a bank runs its whole MoE on
