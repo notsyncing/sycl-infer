@@ -2715,7 +2715,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             // are read/written by the device over PCIe.  Near-tie vs the host AVX
             // reductions (same contract as the device PLE projection).
             static const bool ple_adev_on = si::env::i32("PF_Q4_PLE_DEV", 1) != 0;
-            const bool ple_adev = ple_adev_on && !is_cpu(dev);
+            const bool ple_adev = ple_adev_on && !is_cpu(dev) && !inf->pc_active;
             if (!ple_adev) {
                 to_host(dev, q4x_.q4_host_res_, b.res, (size_t)n_tok * hc_dim * sizeof(float));
             }
@@ -2797,9 +2797,38 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                 q4_ple_conv_residual_launch(DQ(dev), q4x_.q4_ple_a_, q4x_.q4_ple_b_, wcv, b.res,
                                             q4x_.q4_ple_hist_, q4x_.q4_ple_nhist_, nullptr, slots.data(), poss.data(),
                                             base_pos.data(), n_tok, n_embd, hc, q4_hp(hp).ple_ngram, q4_hp(hp).ple_conv, hr);
-                // the host hist update (loop 4) and pc_ple_store read normed/hist
-                // on the host, so the conv (which reads hist) must have completed.
+                // the host hist update (loop 4) reads normed (q4_ple_b_) on the
+                // host, so the conv must have completed first.
                 DQ(dev).wait();
+                // loop 4 from cpu_q4_ple_apply: right-aligned per-slot history
+                // append of the normed rows.  The device path runs loops 1-3 in
+                // the kernels, so this must run here or a later chunk's conv
+                // reads stale history.
+                for (int i = 0; i < n_tok;) {
+                    const int slot = slots[(size_t)i];
+                    int end = i;
+                    while (end < n_tok && slots[(size_t)end] == slot) {
+                        end++;
+                    }
+                    const int cnt = end - i;
+                    float * h = q4x_.q4_ple_hist_ + (size_t)slot * hr * hc_dim;
+                    const int valid = q4x_.q4_ple_nhist_[slot];
+                    const int keep = cnt < hr ? cnt : hr;
+                    const int keep_old = valid < (hr - keep) ? valid : (hr - keep);
+                    const int old_dst = hr - keep - keep_old;
+                    const int old_src = hr - valid;
+                    if (keep_old > 0 && old_dst != old_src) {
+                        std::memmove(h + (size_t)old_dst * hc_dim, h + (size_t)old_src * hc_dim,
+                                     (size_t)keep_old * hc_dim * sizeof(float));
+                    }
+                    for (int t = 0; t < keep; t++) {
+                        std::memcpy(h + (size_t)(hr - keep + t) * hc_dim,
+                                    q4x_.q4_ple_b_ + (size_t)(i + cnt - keep + t) * hc_dim,
+                                    (size_t)hc_dim * sizeof(float));
+                    }
+                    q4x_.q4_ple_nhist_[slot] = keep_old + keep;
+                    i = end;
+                }
             } else {
                 cpu_q4_ple_apply(q4x_.q4_ple_val_, q4x_.q4_ple_gate_, q4_layer(L).ple.norm_conv, q4_layer(L).ple.conv,
                                  q4x_.q4_host_res_, q4x_.q4_ple_a_, q4x_.q4_ple_b_, q4x_.q4_ple_hist_, q4x_.q4_ple_nhist_,
