@@ -401,12 +401,15 @@ bool moe_tiled_gemm_launch(queue & q, const void * bank, size_t slot_stride,
                            const int32_t * active, const int32_t * n_active, int n_act_max,
                            const int8_t * xq, const uint16_t * asa, float * out, int out_stride,
                            int K, int N, int top_k, uint32_t type, const float * gate, int n_pairs_in) {
-    // Q5_K is a down weight for this engine (its qh plane makes every staged
-    // value 22% more bytes), so gate/up stays Q4_K.
+    // Q5_K was originally down-only (its qh plane makes every staged value 22%
+    // more bytes), but the same BM-row superblock-in-SLM GEMM is ~23% faster
+    // than the raw grouped dp4a for the Q5_K gate/up too (measured on the 35B
+    // prefill), and it reads the raw bank plane directly - no repack, no extra
+    // VRAM.  Q4_K gate/up and both types' down also take this kernel.
     if (!moe_tiled_supported(K, N, type)) {
         return false;
     }
-    if (top_k > 0 && type != 12) {
+    if (top_k > 0 && type != 12 && type != 13) {
         return false;
     }
     if (n_act_max <= 0 || out_stride < N) {

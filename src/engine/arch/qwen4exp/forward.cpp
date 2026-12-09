@@ -3708,6 +3708,21 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                         }
                     }
                 }
+                // Q5_K gate/up: the tiled BM-row GEMM reads the raw Q5_K plane
+                // directly (no repack, no extra VRAM) and is ~23% faster than
+                // the raw grouped dp4a.  Prefill only (the tiled kernel is a
+                // mode-2 shape); decode keeps the grouped kernel.
+                if (!ok && !dec && L.moe.gate_exps.type == 13 && L.moe.up_exps.type == 13 &&
+                    moe_tiled_supported(hp.n_embd, hp.n_ff_exp, 13)) {
+                    static const bool tiled_gu = si::env::i32("PF_MOE_TILED_GU", 1) != 0;
+                    if (tiled_gu && moe_tiled_gemm_launch(qd, bank->g, bank->sg, smap, A.off, A.pair, A.active,
+                                                          A.nact, n_act, A.xq, A.asa, A.h, hp.n_ff_exp, n_embd,
+                                                          hp.n_ff_exp, k, 13, nullptr, np)) {
+                        ok = moe_tiled_gemm_launch(qd, bank->u, bank->su, smap, A.off, A.pair, A.active, A.nact,
+                                                   n_act, A.xq, A.asa, A.h, hp.n_ff_exp, n_embd, hp.n_ff_exp, k, 13,
+                                                   A.h, np);
+                    }
+                }
                 if (!ok && !si::env::flag("PF_Q4_NOGRP") && !si::env::flag("PF_Q4_NOGRP_UP")) {
                     ok = moe_grp_gate_up_launch(qd, bank->g, bank->u, smap, bank->sg, bank->su, A.off, A.pair,
                                                 A.active, A.nact, n_act, hp.n_expert, np, A.xq, A.asa, A.xs, A.h,
