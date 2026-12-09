@@ -166,7 +166,10 @@ void engine::q4_build_down_i8() {
                        // path is `i32("PF_Q4_CPU_MISS", 0)`, so an explicit
                        // `PF_Q4_CPU_MISS=0` must not force the full store.
                        || si::env::i32("PF_Q4_CPU_MISS", 0) != 0;
-    static const bool bank_q5k_gen = si::env::flag("PF_Q4_BANK_Q5K");
+    // Default ON: without it the Q5_K gate/up layers (32-39 on the 35B) are
+    // not banked and their prefill runs the host expert path - 71 vs 828 tok/s
+    // at 1024 (measured).  PF_Q4_BANK_Q5K=0 restores the old opt-in default.
+    static const bool bank_q5k_gen = si::env::i32("PF_Q4_BANK_Q5K", 1) != 0;
     const double c0 = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
     size_t bytes = 0;
     int nlayers = 0;
@@ -790,7 +793,7 @@ void engine::q4_alloc_banks() {
         // down has its own dp4a kernel (`moe_down_q8_0_launch`), which is what
         // lets the four Q4_K-gate/Q8_0-down layers 4, 30, 46 and 47 bank too;
         // before it they ran their routed experts on the host.
-        static const bool bank_q5k = si::env::flag("PF_Q4_BANK_Q5K");
+        static const bool bank_q5k = si::env::i32("PF_Q4_BANK_Q5K", 1) != 0;
         // The down type must be one the bank's down dispatch covers: Q5_1(7)/
         // Q8_0(8) have dedicated dp4a kernels, Q5_K(13)/Q6_K(14) take the
         // grouped down, IQ4_XS(23) the fp32-lane fallback (all on the device
@@ -3002,7 +3005,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
         // PF_Q4_BANK_Q5K: the same gate as q4_alloc_banks(), so a bank that
         // exists is always used and a layer without one always falls through
         // to the host path.  Read once per process (the env cannot change).
-        static const bool bank_q5k_fwd = si::env::flag("PF_Q4_BANK_Q5K");
+        static const bool bank_q5k_fwd = si::env::i32("PF_Q4_BANK_Q5K", 1) != 0;
         // Keep this predicate in step with q4_alloc_banks()'s `bankable`: a
         // layer the allocator banked must be reachable here, and vice versa.
         // Qwen4-35B-A3B adds IQ4_XS(23)/Q4_K(12) gate-up with Q5_K/Q6_K/IQ4_XS

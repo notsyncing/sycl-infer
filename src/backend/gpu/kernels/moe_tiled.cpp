@@ -338,10 +338,14 @@ void moe_tiled_impl(queue & q, const char * bank, size_t slot_stride, const int3
 // down stays at 32 (its N=2048 shape wants the column blocks) and only drops to
 // 8 when the batch is too sparse to fill a 32-row tile.
 inline int tiled_bm(int avg, int top_k) {
-    if (top_k > 0) {
-        return (avg >= 16) ? 64 : (avg < 8 ? 8 : 32);
-    }
-    return (avg < 8) ? 8 : 32;
+    // BM=64 at high pair density (avg >= 16 pairs/expert) for BOTH projections.
+    // The down used to stop at 32 - the old gate/up-only 64 was never tried on
+    // it - but measured on the 35B A3B prefill BM=64 beats BM=32 for the down
+    // too (1024-token prefill 827 -> 861 tok/s, 512 763 -> 787, 2048 814 -> 841;
+    // test_decode_vs_prefill 8/8, identical tokens).  At the prefill's 32
+    // pairs/expert the 64-row tile halves the weight re-read.
+    (void)top_k;
+    return (avg >= 16) ? 64 : (avg < 8 ? 8 : 32);
 }
 
 template <uint32_t QT>

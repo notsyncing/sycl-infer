@@ -119,7 +119,6 @@ PF_MOE_ROW_FUSE2               # internal or experimental knob - not in public A
 PF_MOE_RT_RANK                 # internal or experimental knob - not in public A/B docs
 PF_MOE_RT_WG                   # internal or experimental knob - not in public A/B docs
 PF_MOE_TILE                    # internal or experimental knob - not in public A/B docs
-PF_MOE_TILED_BM                # internal or experimental knob - not in public A/B docs
 PF_ONNX_MM_PV                  # internal or experimental knob - not in public A/B docs
 PF_ONNX_POOL_MB                # internal or experimental knob - not in public A/B docs
 PF_PC_GUARD                    # internal or experimental knob - not in public A/B docs
