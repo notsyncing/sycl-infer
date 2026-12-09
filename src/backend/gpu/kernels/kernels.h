@@ -788,6 +788,16 @@ bool moe_grp_u4_launch(sycl::queue & q, const uint8_t * bank, size_t plane_bytes
                        const int32_t * pair, const int32_t * active, const int32_t * n_active, int n_act_max,
                        const int8_t * xq, const uint16_t * asa, const float * xs, float * out, int out_stride, int K,
                         int N, int top_k, const float * gate, int proj = 0, bool single = false);
+// Codebook (IQ4_XS) sibling of moe_grp_u4_launch: identical bank/tile layout,
+// but the nibble plane holds IQ4_XS codebook *indices* and the staging expands
+// them through kvalues_iq4nl into signed int8 (dp4a_s8s8) instead of the u4
+// 0..15 unsigned nibbles (dp4a_s8u8).  off is stored 0 (the codebook carries
+// the sign), so the bank plane is otherwise the u4 one.  Same arithmetic as the
+// raw moe_grp_gate_up_launch's type-23 path, only a different read layout.
+bool moe_grp_cb4_launch(sycl::queue & q, const uint8_t * bank, size_t plane_bytes, const int32_t * off,
+                        const int32_t * pair, const int32_t * active, const int32_t * n_active, int n_act_max,
+                        const int8_t * xq, const uint16_t * asa, const float * xs, float * out, int out_stride, int K,
+                        int N, int top_k, const float * gate, int proj = 0, bool single = false);
 // Routed-expert u4 bank (PF_MOE_U4BANK): the prefill's per-expert oneDNN u4
 // gate/up GEMM reads a contiguous [tile_m][K] f32 activation tile gathered from
 // the token rows its pairs point at, and writes the fused silu(gate)*up back to
@@ -828,6 +838,13 @@ void moe_u4_silu_mul_launch(sycl::queue & q, float * g, const float * u, int n);
 void moe_u4_gemv_launch(sycl::queue & q, const uint8_t * bank, size_t plane_bytes, const int32_t * slot_map,
                         const int32_t * ids, int n_pairs, const int8_t * xq, const uint16_t * asa, const float * xs,
                         int K, int N, float * out, int out_stride, const float * gate, int top_k);
+// IQ4_XS codebook sibling of moe_u4_gemv_launch (M=1 decode): same bank plane
+// (fused gate|up indices, f16 scale, zero off), but the nibble plane holds
+// codebook indices and each is expanded through kvalues_iq4nl into a signed
+// int8 (dp4a_s8s8), matching the M>1 moe_grp_cb4_launch.
+void moe_cb4_gemv_launch(sycl::queue & q, const uint8_t * bank, size_t plane_bytes, const int32_t * slot_map,
+                         const int32_t * ids, int n_pairs, const int8_t * xq, const uint16_t * asa, const float * xs,
+                         int K, int N, float * out, int out_stride, const float * gate, int top_k);
 // down: [p_e, n_ff_exp] x [n_ff_exp, n_embd] per active expert.  Same contract.
 bool moe_grp_down_launch(sycl::queue & q, const void * dbank, const int32_t * slot_map, size_t slot_db,
                          const int32_t * off, const int32_t * pair, const int32_t * active, const int32_t * n_active,

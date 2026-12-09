@@ -72,6 +72,36 @@ inline void u4_expand16(const uint8_t * p, uint32_t * w) {
     w[7] = u4_next4(v.w());
 }
 
+// IQ4_XS codebook (common/quant.h kvalues_iq4nl).  A device kernel cannot index
+// the host `static const` global reliably, so keep a local copy; the 16 values
+// are ggml's fixed int8 table.
+inline constexpr int8_t kIq4Codebook[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
+                                            1,    13,   25,  38,  53,  69,  89,  113};
+
+// Expand one 16-byte IQ4_XS index group to 8 int32 words of SIGNED codebook
+// bytes, in element order.  The index plane is byte-interleaved exactly like
+// the u4 nibble plane (byte k holds elements 2k low-nibble / 2k+1 high-nibble),
+// so the same 32-nibble walk gives the codebook value of each element.  The
+// result feeds dp4a_s8s8 (the codebook is signed), unlike u4's dp4a_s8u8.
+inline void cb4_expand16(const uint8_t * p, uint32_t * w) {
+    const uint4 v = *reinterpret_cast<const uint4 *>(p);
+    const uint32_t bytes[4] = {v.x(), v.y(), v.z(), v.w()};
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+        const uint32_t b = bytes[i];
+        uint32_t lo01 = (uint32_t)(uint8_t)kIq4Codebook[b & 0xFu] |
+                        ((uint32_t)(uint8_t)kIq4Codebook[(b >> 4) & 0xFu] << 8);
+        uint32_t lo23 = (uint32_t)(uint8_t)kIq4Codebook[(b >> 8) & 0xFu] |
+                        ((uint32_t)(uint8_t)kIq4Codebook[(b >> 12) & 0xFu] << 8);
+        uint32_t lo45 = (uint32_t)(uint8_t)kIq4Codebook[(b >> 16) & 0xFu] |
+                        ((uint32_t)(uint8_t)kIq4Codebook[(b >> 20) & 0xFu] << 8);
+        uint32_t lo67 = (uint32_t)(uint8_t)kIq4Codebook[(b >> 24) & 0xFu] |
+                        ((uint32_t)(uint8_t)kIq4Codebook[(b >> 28) & 0xFu] << 8);
+        w[2 * i] = lo01 | (lo23 << 16);      // nibbles 8i+0..3
+        w[2 * i + 1] = lo45 | (lo67 << 16);  // nibbles 8i+4..7
+    }
+}
+
 // Hardware f16->f32.  kernel_utils' fast_h2f has a denormal/NaN branch that
 // costs ~8 instructions; called 32x per output tile (the step/off factors were
 // inside the row*column loop) it dominated the dp4a issue rate in the first
@@ -110,7 +140,7 @@ struct shape {
     static constexpr int TX = 256;
 };
 
-template <int BM, int BN, int TC>
+template <int BM, int BN, int TC, bool CB>
 void grp_u4_impl(queue & q, const uint8_t * bank, size_t plane_bytes, const int32_t * off,
                  const int32_t * pair, const int32_t * active, const int32_t * n_active, int n_act_max,
                  const int8_t * xq, const uint16_t * asa, const float * xs, float * out, int out_stride, int K,
@@ -186,7 +216,11 @@ void grp_u4_impl(queue & q, const uint8_t * bank, size_t plane_bytes, const int3
                         const int qq = i & 3;
                         const uint8_t * p = plane + (col0 + (size_t)col) * rb + (size_t)(kc0 / 2) + (size_t)qq * 16;
                         uint32_t tmp[8];
-                        u4_expand16(p, tmp);
+                        if constexpr (CB) {
+                            cb4_expand16(p, tmp);
+                        } else {
+                            u4_expand16(p, tmp);
+                        }
                         const int lane_l = col / TC; // which thread owns this column
                         const int cl = col - lane_l * TC;
                         *reinterpret_cast<uint4 *>(&ws[wchunk<TC>(qq, cl, 0, lane_l) / 4]) =
@@ -286,7 +320,11 @@ void grp_u4_impl(queue & q, const uint8_t * bank, size_t plane_bytes, const int3
                             for (int m = 0; m < TM; m++)
 #pragma unroll
                                 for (int c = 0; c < TC; c++)
-                                    q[m][c] = dp4a_s8u8((int32_t)av[m], wt[c][j], q[m][c]);
+                                    if constexpr (CB) {
+                                        q[m][c] = dp4a_s8s8((int32_t)av[m], (int32_t)wt[c][j], q[m][c]);
+                                    } else {
+                                        q[m][c] = dp4a_s8u8((int32_t)av[m], wt[c][j], q[m][c]);
+                                    }
                         }
 #pragma unroll
                         for (int m = 0; m < TM; m++)
@@ -322,10 +360,11 @@ void grp_u4_impl(queue & q, const uint8_t * bank, size_t plane_bytes, const int3
 
 } // namespace
 
-bool moe_grp_u4_launch(queue & q, const uint8_t * bank, size_t plane_bytes, const int32_t * off,
-                       const int32_t * pair, const int32_t * active, const int32_t * n_active, int n_act_max,
-                       const int8_t * xq, const uint16_t * asa, const float * xs, float * out, int out_stride, int K,
-                        int N, int top_k, const float * gate, int proj, bool single) {
+template <bool CB>
+static bool grp_u4_dispatch(queue & q, const uint8_t * bank, size_t plane_bytes, const int32_t * off,
+                            const int32_t * pair, const int32_t * active, const int32_t * n_active, int n_act_max,
+                            const int8_t * xq, const uint16_t * asa, const float * xs, float * out, int out_stride,
+                            int K, int N, int top_k, const float * gate, int proj, bool single) {
     if (bank == nullptr || off == nullptr || pair == nullptr || active == nullptr || n_active == nullptr ||
         xq == nullptr || asa == nullptr || xs == nullptr || out == nullptr) {
         return false;
@@ -338,11 +377,8 @@ bool moe_grp_u4_launch(queue & q, const uint8_t * bank, size_t plane_bytes, cons
     if (slm < shape<32, 128, 4>::slm_bytes || si::dev::wg_clamped_for_queue(q, 256) < 256) {
         return false;
     }
-    // Tile sweep (all bit-identical): BM pair rows x BN columns, TC columns per
-    // thread.  BM=32/TC=4 is the measured default; see the report.
-    // BM/BN are per-card tiles (arc_a770 measured BN=64 > BN=128 on the
-    // 35B prefill: 512 789->799, 1024 857->878, 2048 848->864 tok/s;
-    // test_decode_vs_prefill 8/8, identical tokens).  PF_MOE_GRP_BM/BN
+    // BM/BN are per-card tiles (arc_a770 measured BN=64 > BN=128 on the 35B
+    // prefill: 512 789->799, 1024 857->878, 2048 848->864 tok/s).  PF_MOE_GRP_BM/BN
     // override; the profile value is the measured default.
     const si::dev::profile & sdp = si::dev::for_queue(q);
     const int bm = si::dev::profile_int(q, "PF_MOE_GRP_BM", 32);
@@ -350,23 +386,39 @@ bool moe_grp_u4_launch(queue & q, const uint8_t * bank, size_t plane_bytes, cons
     const int abl = si::env::i32("PF_MOE_GRP_ABL", 0); // 1 = staging only, 2 = compute only (wrong results)
     if (bn == 64) {
         if (bm == 64) {
-            grp_u4_impl<64, 64, 2>(q, bank, plane_bytes, off, pair, active, n_active, n_act_max, xq, asa, xs, out,
-                                   out_stride, K, N, top_k, gate, abl, proj, single);
+            grp_u4_impl<64, 64, 2, CB>(q, bank, plane_bytes, off, pair, active, n_active, n_act_max, xq, asa, xs, out,
+                                       out_stride, K, N, top_k, gate, abl, proj, single);
         } else {
-            grp_u4_impl<32, 64, 2>(q, bank, plane_bytes, off, pair, active, n_active, n_act_max, xq, asa, xs, out,
-                                   out_stride, K, N, top_k, gate, abl, proj, single);
+            grp_u4_impl<32, 64, 2, CB>(q, bank, plane_bytes, off, pair, active, n_active, n_act_max, xq, asa, xs, out,
+                                       out_stride, K, N, top_k, gate, abl, proj, single);
         }
     } else if (bm == 64) {
-        grp_u4_impl<64, 128, 4>(q, bank, plane_bytes, off, pair, active, n_active, n_act_max, xq, asa, xs, out,
-                                out_stride, K, N, top_k, gate, abl, proj, single);
+        grp_u4_impl<64, 128, 4, CB>(q, bank, plane_bytes, off, pair, active, n_active, n_act_max, xq, asa, xs, out,
+                                    out_stride, K, N, top_k, gate, abl, proj, single);
     } else if (bm == 16) {
-        grp_u4_impl<16, 128, 4>(q, bank, plane_bytes, off, pair, active, n_active, n_act_max, xq, asa, xs, out,
-                                out_stride, K, N, top_k, gate, abl, proj, single);
+        grp_u4_impl<16, 128, 4, CB>(q, bank, plane_bytes, off, pair, active, n_active, n_act_max, xq, asa, xs, out,
+                                    out_stride, K, N, top_k, gate, abl, proj, single);
     } else {
-        grp_u4_impl<32, 128, 4>(q, bank, plane_bytes, off, pair, active, n_active, n_act_max, xq, asa, xs, out,
-                                out_stride, K, N, top_k, gate, abl, proj, single);
+        grp_u4_impl<32, 128, 4, CB>(q, bank, plane_bytes, off, pair, active, n_active, n_act_max, xq, asa, xs, out,
+                                    out_stride, K, N, top_k, gate, abl, proj, single);
     }
     return true;
+}
+
+bool moe_grp_u4_launch(queue & q, const uint8_t * bank, size_t plane_bytes, const int32_t * off,
+                       const int32_t * pair, const int32_t * active, const int32_t * n_active, int n_act_max,
+                       const int8_t * xq, const uint16_t * asa, const float * xs, float * out, int out_stride, int K,
+                        int N, int top_k, const float * gate, int proj, bool single) {
+    return grp_u4_dispatch<false>(q, bank, plane_bytes, off, pair, active, n_active, n_act_max, xq, asa, xs, out,
+                                  out_stride, K, N, top_k, gate, proj, single);
+}
+
+bool moe_grp_cb4_launch(queue & q, const uint8_t * bank, size_t plane_bytes, const int32_t * off,
+                        const int32_t * pair, const int32_t * active, const int32_t * n_active, int n_act_max,
+                        const int8_t * xq, const uint16_t * asa, const float * xs, float * out, int out_stride, int K,
+                        int N, int top_k, const float * gate, int proj, bool single) {
+    return grp_u4_dispatch<true>(q, bank, plane_bytes, off, pair, active, n_active, n_act_max, xq, asa, xs, out,
+                                 out_stride, K, N, top_k, gate, proj, single);
 }
 
 } // namespace si

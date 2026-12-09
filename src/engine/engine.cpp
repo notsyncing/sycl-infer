@@ -1599,6 +1599,22 @@ static bool u4_can_bank(const moe_wt & t) {
            (t.K % si::w4_group()) == 0 && si::w4_supported(t.type);
 }
 
+// Bank encoding for a gate/up tensor: 1 = u4 (Q4_K nibbles), 2 = cb4 (IQ4_XS
+// codebook indices), 0 = not bankable (stays on the raw grouped path).  cb4 is
+// kept lossless by storing the native 4-bit IQ4_XS index and applying the
+// kvalues_iq4nl codebook in the kernel; it needs the native per-32 scale, so it
+// is only offered at PF_W4_GROUP=32 (the default).
+static int moe_bank_type(const moe_wt & t) {
+    if (u4_can_bank(t)) {
+        return 1;
+    }
+    if (t.ok() && t.type == 23 /* IQ4_XS */ && t.K > 0 && t.N > 0 && (t.K % 256) == 0 &&
+        (t.K % 128) == 0 && (t.N % 128) == 0 && si::w4_group() == 32) {
+        return 2;
+    }
+    return 0;
+}
+
 bool engine::setup_moe_u4_bank(int dev, dnnl_gemm & D, sycl::queue & qd, bool force) {
     if (!moe_u4bank_wanted() && !force) {
         return false;
@@ -1617,7 +1633,7 @@ bool engine::setup_moe_u4_bank(int dev, dnnl_gemm & D, sycl::queue & qd, bool fo
             continue;
         }
         const moe_t & M = m.layers[(size_t)il].moe;
-        if (!u4_can_bank(M.gate_exps) || !u4_can_bank(M.up_exps) ||
+        if (!moe_bank_type(M.gate_exps) || !moe_bank_type(M.up_exps) ||
             M.gate_exps.K != M.up_exps.K || M.gate_exps.N != M.up_exps.N) {
             continue;
         }
@@ -1648,7 +1664,7 @@ bool engine::setup_moe_u4_bank(int dev, dnnl_gemm & D, sycl::queue & qd, bool fo
     // entries followed by its N up entries.  One primitive + one correction
     // matmul per expert instead of two of each is the whole point: at this
     // shape oneDNN's per-execute cost is comparable to its compute.
-    auto pack_fused = [&](const moe_wt & tg, const moe_wt & tu, uint8_t ** out) -> size_t {
+    auto pack_fused = [&](const moe_wt & tg, const moe_wt & tu, uint8_t ** out, bool cb4) -> size_t {
         size_t vbg, sbg, plg, vbu, sbu, plu;
         u4_plane_of(tg.K, tg.N, vbg, sbg, plg);
         u4_plane_of(tu.K, tu.N, vbu, sbu, plu);
@@ -1668,23 +1684,40 @@ bool engine::setup_moe_u4_bank(int dev, dnnl_gemm & D, sycl::queue & qd, bool fo
         for (int w = 0; w < NT; w++) {
             th.emplace_back([&, w] {
                 si::w4t sg, su;
+                si::cb4t cg, cu;
                 for (int e = w; e < tg.E; e += NT) {
-                    if (!si::w4_pack(tg.type, tg.plane(e), K, N, sg) ||
-                        !si::w4_pack(tu.type, tu.plane(e), K, N, su)) {
-                        bad = 1;
-                        return;
-                    }
                     uint8_t * d = stage + (size_t)e * pl2;
-                    std::memcpy(d, sg.vals.data(), vbg);
-                    std::memcpy(d + vbg, su.vals.data(), vbu);
                     uint16_t * sc = reinterpret_cast<uint16_t *>(d + vb2);
                     uint16_t * of = sc + (size_t)ng * (size_t)(2 * N);
-                    for (int g = 0; g < ng; g++) {
-                        std::memcpy(sc + (size_t)g * (2 * N), sg.scale.data() + (size_t)g * N, (size_t)N * 2);
-                        std::memcpy(sc + (size_t)g * (2 * N) + N, su.scale.data() + (size_t)g * N,
-                                    (size_t)N * 2);
-                        std::memcpy(of + (size_t)g * (2 * N), sg.off.data() + (size_t)g * N, (size_t)N * 2);
-                        std::memcpy(of + (size_t)g * (2 * N) + N, su.off.data() + (size_t)g * N, (size_t)N * 2);
+                    if (cb4) {
+                        if (!si::cb4_pack(tg.type, tg.plane(e), K, N, cg) ||
+                            !si::cb4_pack(tu.type, tu.plane(e), K, N, cu)) {
+                            bad = 1;
+                            return;
+                        }
+                        std::memcpy(d, cg.idx.data(), vbg);
+                        std::memcpy(d + vbg, cu.idx.data(), vbu);
+                        for (int g = 0; g < ng; g++) {
+                            std::memcpy(sc + (size_t)g * (2 * N), cg.scale.data() + (size_t)g * N, (size_t)N * 2);
+                            std::memcpy(sc + (size_t)g * (2 * N) + N, cu.scale.data() + (size_t)g * N, (size_t)N * 2);
+                            // IQ4_XS carries the sign in the codebook: off = 0.
+                            std::memset(of + (size_t)g * (2 * N), 0, (size_t)(2 * N) * 2);
+                        }
+                    } else {
+                        if (!si::w4_pack(tg.type, tg.plane(e), K, N, sg) ||
+                            !si::w4_pack(tu.type, tu.plane(e), K, N, su)) {
+                            bad = 1;
+                            return;
+                        }
+                        std::memcpy(d, sg.vals.data(), vbg);
+                        std::memcpy(d + vbg, su.vals.data(), vbu);
+                        for (int g = 0; g < ng; g++) {
+                            std::memcpy(sc + (size_t)g * (2 * N), sg.scale.data() + (size_t)g * N, (size_t)N * 2);
+                            std::memcpy(sc + (size_t)g * (2 * N) + N, su.scale.data() + (size_t)g * N,
+                                        (size_t)N * 2);
+                            std::memcpy(of + (size_t)g * (2 * N), sg.off.data() + (size_t)g * N, (size_t)N * 2);
+                            std::memcpy(of + (size_t)g * (2 * N) + N, su.off.data() + (size_t)g * N, (size_t)N * 2);
+                        }
                     }
                 }
             });
@@ -1703,13 +1736,18 @@ bool engine::setup_moe_u4_bank(int dev, dnnl_gemm & D, sycl::queue & qd, bool fo
         const double c0 = now();
         qd.memcpy(bank, stage, bytes).wait();
         copy_s += now() - c0;
-        for (int e = 0; e < tg.E; e++) {
-            uint8_t * b = bank + (size_t)e * pl2;
-            if (!D.add_weight_w4_dev((const void *)b, b, b + vb2, b + vb2 + sb2, K, 2 * N)) {
-                si::logf("[moe] u4 bank: oneDNN rejected the fused store (K=%d N=%d e=%d)\n", K, 2 * N, e);
-                return 0;
+        if (!cb4) {
+            // u4 registers with oneDNN (dense/M=1 path); a cb4 plane holds
+            // codebook indices, not u4 values, so it is NOT a oneDNN store - the
+            // decode reads it through moe_cb4_gemv_launch instead.
+            for (int e = 0; e < tg.E; e++) {
+                uint8_t * b = bank + (size_t)e * pl2;
+                if (!D.add_weight_w4_dev((const void *)b, b, b + vb2, b + vb2 + sb2, K, 2 * N)) {
+                    si::logf("[moe] u4 bank: oneDNN rejected the fused store (K=%d N=%d e=%d)\n", K, 2 * N, e);
+                    return 0;
+                }
+                registered.push_back((const void *)b);
             }
-            registered.push_back((const void *)b);
         }
         *out = bank;
         return bytes;
@@ -1720,7 +1758,8 @@ bool engine::setup_moe_u4_bank(int dev, dnnl_gemm & D, sycl::queue & qd, bool fo
             continue;
         }
         const moe_t & M = m.layers[(size_t)il].moe;
-        if (!u4_can_bank(M.gate_exps) || !u4_can_bank(M.up_exps)) {
+        const int btype = moe_bank_type(M.gate_exps);
+        if (!btype || moe_bank_type(M.up_exps) != btype) {
             continue;
         }
         // The prefill dispatch reads K/N from the model's hparams, so a tensor
@@ -1730,7 +1769,7 @@ bool engine::setup_moe_u4_bank(int dev, dnnl_gemm & D, sycl::queue & qd, bool fo
             continue;
         }
         uint8_t * bg = nullptr;
-        const size_t gb = pack_fused(M.gate_exps, M.up_exps, &bg);
+        const size_t gb = pack_fused(M.gate_exps, M.up_exps, &bg, btype == 2);
         if (!gb) {
             if (bg) {
                 sycl::free(bg, qd);
@@ -1750,7 +1789,7 @@ bool engine::setup_moe_u4_bank(int dev, dnnl_gemm & D, sycl::queue & qd, bool fo
         dev_used_bytes_[(size_t)dev] += gb;
         size_t vb, sb, pl;
         u4_plane_of(M.gate_exps.K, M.gate_exps.N, vb, sb, pl);
-        moe_u4_bank_[(size_t)il] = 1;
+        moe_u4_bank_[(size_t)il] = btype;
         moe_u4_gplane_[(size_t)il] = 2 * pl;
         moe_u4_uplane_[(size_t)il] = 2 * pl;
         bank_bytes += gb;
@@ -2007,7 +2046,7 @@ bool engine::moe_u4bank_eligible(const moe_t & M) const {
     if (!moe_u4bank_wanted()) {
         return false;
     }
-    if (!u4_can_bank(M.gate_exps) || !u4_can_bank(M.up_exps)) {
+    if (!moe_bank_type(M.gate_exps) || moe_bank_type(M.up_exps) != moe_bank_type(M.gate_exps)) {
         return false;
     }
     // The prefill dispatch reads K/N from the model's hparams, so a tensor with

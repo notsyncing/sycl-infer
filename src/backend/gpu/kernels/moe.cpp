@@ -3979,6 +3979,26 @@ inline int32_t u4_dp(const int8_t * x, uint32_t w, int32_t c) {
     __builtin_memcpy((void *)&a, x, sizeof(a));
     return dp4a_s8u8((int32_t)a, w, c);
 }
+// IQ4_XS codebook (common/quant.h); a device kernel keeps its own copy.
+inline constexpr int8_t kQ4Cb[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+inline uint32_t cb_pack4(int a, int b, int c, int d) {
+    return (uint32_t)(uint8_t)kQ4Cb[a] | ((uint32_t)(uint8_t)kQ4Cb[b] << 8) |
+           ((uint32_t)(uint8_t)kQ4Cb[c] << 16) | ((uint32_t)(uint8_t)kQ4Cb[d] << 24);
+}
+// Same element order as u4_lo_pair/u4_hi_pair, but each nibble maps through the
+// signed IQ4_XS codebook (elements 0..3 / 4..7 of the four input bytes).
+inline uint32_t cb4_lo_pair(uint32_t w) {
+    return cb_pack4(w & 0xF, (w >> 4) & 0xF, (w >> 8) & 0xF, (w >> 12) & 0xF);
+}
+inline uint32_t cb4_hi_pair(uint32_t w) {
+    return cb_pack4((w >> 16) & 0xF, (w >> 20) & 0xF, (w >> 24) & 0xF, (w >> 28) & 0xF);
+}
+// dp4a of four int8 activations against four signed codebook values.
+inline int32_t cb4_dp(const int8_t * x, uint32_t w, int32_t c) {
+    uint32_t a;
+    __builtin_memcpy((void *)&a, x, sizeof(a));
+    return dp4a_s8s8((int32_t)a, (int32_t)w, c);
+}
 
 int moe_u4_rb_for(const queue & q) {
     static const int env_rb = si::env::i32("PF_W4_RB", 0);
@@ -3988,7 +4008,7 @@ int moe_u4_rb_for(const queue & q) {
 
 } // namespace
 
-template <int RB>
+template <int RB, bool CB>
 static void moe_u4_gemv_impl(queue & q, const uint8_t * bank, size_t plane_bytes, const int32_t * slot_map,
                              const int32_t * ids, int n_pairs, const int8_t * xq, const uint16_t * asa,
                              const float * xs, int K, int N, float * out, int out_stride, const float * gate,
@@ -4043,14 +4063,25 @@ static void moe_u4_gemv_impl(queue & q, const uint8_t * bank, size_t plane_bytes
                 const uint4 wv = *reinterpret_cast<const uint4 *>(wrow + (size_t)g * 16);
                 const int8_t * xg = xrow + (size_t)g * 32;
                 int32_t qd = 0;
-                qd = u4_dp(xg + 0, u4_lo_pair(wv.x()), qd);
-                qd = u4_dp(xg + 4, u4_hi_pair(wv.x()), qd);
-                qd = u4_dp(xg + 8, u4_lo_pair(wv.y()), qd);
-                qd = u4_dp(xg + 12, u4_hi_pair(wv.y()), qd);
-                qd = u4_dp(xg + 16, u4_lo_pair(wv.z()), qd);
-                qd = u4_dp(xg + 20, u4_hi_pair(wv.z()), qd);
-                qd = u4_dp(xg + 24, u4_lo_pair(wv.w()), qd);
-                qd = u4_dp(xg + 28, u4_hi_pair(wv.w()), qd);
+                if constexpr (CB) {
+                    qd = cb4_dp(xg + 0, cb4_lo_pair(wv.x()), qd);
+                    qd = cb4_dp(xg + 4, cb4_hi_pair(wv.x()), qd);
+                    qd = cb4_dp(xg + 8, cb4_lo_pair(wv.y()), qd);
+                    qd = cb4_dp(xg + 12, cb4_hi_pair(wv.y()), qd);
+                    qd = cb4_dp(xg + 16, cb4_lo_pair(wv.z()), qd);
+                    qd = cb4_dp(xg + 20, cb4_hi_pair(wv.z()), qd);
+                    qd = cb4_dp(xg + 24, cb4_lo_pair(wv.w()), qd);
+                    qd = cb4_dp(xg + 28, cb4_hi_pair(wv.w()), qd);
+                } else {
+                    qd = u4_dp(xg + 0, u4_lo_pair(wv.x()), qd);
+                    qd = u4_dp(xg + 4, u4_hi_pair(wv.x()), qd);
+                    qd = u4_dp(xg + 8, u4_lo_pair(wv.y()), qd);
+                    qd = u4_dp(xg + 12, u4_hi_pair(wv.y()), qd);
+                    qd = u4_dp(xg + 16, u4_lo_pair(wv.z()), qd);
+                    qd = u4_dp(xg + 20, u4_hi_pair(wv.z()), qd);
+                    qd = u4_dp(xg + 24, u4_lo_pair(wv.w()), qd);
+                    qd = u4_dp(xg + 28, u4_hi_pair(wv.w()), qd);
+                }
                 const float sa = moe_h2f(asr[g]);
                 const size_t mo = (size_t)g * RB + sg;
                 acc += sa * (moe_h2f(meta[mo]) * (float)qd + moe_h2f(meta[(size_t)RB * ng + mo]) * xsr[g]);
@@ -4065,9 +4096,11 @@ static void moe_u4_gemv_impl(queue & q, const uint8_t * bank, size_t plane_bytes
     });
 }
 
-void moe_u4_gemv_launch(queue & q, const uint8_t * bank, size_t plane_bytes, const int32_t * slot_map,
-                        const int32_t * ids, int n_pairs, const int8_t * xq, const uint16_t * asa, const float * xs,
-                        int K, int N, float * out, int out_stride, const float * gate, int top_k) {
+template <bool CB>
+static void moe_u4_gemv_dispatch(queue & q, const uint8_t * bank, size_t plane_bytes, const int32_t * slot_map,
+                                 const int32_t * ids, int n_pairs, const int8_t * xq, const uint16_t * asa,
+                                 const float * xs, int K, int N, float * out, int out_stride, const float * gate,
+                                 int top_k) {
     const int ng = K / 32;
     const int rb = moe_u4_rb_for(q);
     const auto fits = [&](int n) {
@@ -4075,18 +4108,32 @@ void moe_u4_gemv_launch(queue & q, const uint8_t * bank, size_t plane_bytes, con
                (size_t)si::dev::for_queue(q).slm.budget_bytes;
     };
     if (rb == 8 && fits(8)) {
-        moe_u4_gemv_impl<8>(q, bank, plane_bytes, slot_map, ids, n_pairs, xq, asa, xs, K, N, out, out_stride, gate,
-                            top_k);
+        moe_u4_gemv_impl<8, CB>(q, bank, plane_bytes, slot_map, ids, n_pairs, xq, asa, xs, K, N, out, out_stride, gate,
+                                top_k);
     } else if (rb == 32 && fits(32)) {
-        moe_u4_gemv_impl<32>(q, bank, plane_bytes, slot_map, ids, n_pairs, xq, asa, xs, K, N, out, out_stride, gate,
-                             top_k);
+        moe_u4_gemv_impl<32, CB>(q, bank, plane_bytes, slot_map, ids, n_pairs, xq, asa, xs, K, N, out, out_stride, gate,
+                                 top_k);
     } else if (fits(16)) {
-        moe_u4_gemv_impl<16>(q, bank, plane_bytes, slot_map, ids, n_pairs, xq, asa, xs, K, N, out, out_stride, gate,
-                             top_k);
+        moe_u4_gemv_impl<16, CB>(q, bank, plane_bytes, slot_map, ids, n_pairs, xq, asa, xs, K, N, out, out_stride, gate,
+                                 top_k);
     } else {
-        moe_u4_gemv_impl<8>(q, bank, plane_bytes, slot_map, ids, n_pairs, xq, asa, xs, K, N, out, out_stride, gate,
-                            top_k);
+        moe_u4_gemv_impl<8, CB>(q, bank, plane_bytes, slot_map, ids, n_pairs, xq, asa, xs, K, N, out, out_stride, gate,
+                                top_k);
     }
+}
+
+void moe_u4_gemv_launch(queue & q, const uint8_t * bank, size_t plane_bytes, const int32_t * slot_map,
+                        const int32_t * ids, int n_pairs, const int8_t * xq, const uint16_t * asa, const float * xs,
+                        int K, int N, float * out, int out_stride, const float * gate, int top_k) {
+    moe_u4_gemv_dispatch<false>(q, bank, plane_bytes, slot_map, ids, n_pairs, xq, asa, xs, K, N, out, out_stride, gate,
+                                top_k);
+}
+
+void moe_cb4_gemv_launch(queue & q, const uint8_t * bank, size_t plane_bytes, const int32_t * slot_map,
+                         const int32_t * ids, int n_pairs, const int8_t * xq, const uint16_t * asa, const float * xs,
+                         int K, int N, float * out, int out_stride, const float * gate, int top_k) {
+    moe_u4_gemv_dispatch<true>(q, bank, plane_bytes, slot_map, ids, n_pairs, xq, asa, xs, K, N, out, out_stride, gate,
+                               top_k);
 }
 
 // Down int8 bank decode GEMV (see the declaration in kernels.h).

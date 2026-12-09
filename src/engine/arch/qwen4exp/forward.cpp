@@ -961,6 +961,7 @@ void engine::q4_alloc_banks() {
             // sites below skip it (b.u4), and no VRAM is spent on raw gate/up.
             if (is_u4) {
                 b.u4 = true;
+                b.cb4 = (moe_u4_bank_[(size_t)il] == 2);
                 b.sg = 0;
                 b.su = 0;
             }
@@ -3677,16 +3678,32 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                             // [2N] bank) beats the BM=32-padded GEMM, then a
                             // silu combine.  A.id's per-pair expert id addresses
                             // the bank inside the kernel.
-                            moe_u4_gemv_launch(qd, ubank, gp, nullptr, A.ids, np, A.xq, A.asa, A.xs, n_embd, 2 * hp.n_ff_exp,
-                                               A.gu, 2 * hp.n_ff_exp, nullptr, k);
+                            if (bank->cb4) {
+                                moe_cb4_gemv_launch(qd, ubank, gp, nullptr, A.ids, np, A.xq, A.asa, A.xs, n_embd,
+                                                    2 * hp.n_ff_exp, A.gu, 2 * hp.n_ff_exp, nullptr, k);
+                            } else {
+                                moe_u4_gemv_launch(qd, ubank, gp, nullptr, A.ids, np, A.xq, A.asa, A.xs, n_embd,
+                                                   2 * hp.n_ff_exp, A.gu, 2 * hp.n_ff_exp, nullptr, k);
+                            }
                             moe_u4_silu_fused_launch(qd, A.gu, np, hp.n_ff_exp, A.h, hp.n_ff_exp);
                             ok = true;
                         } else {
-                            ok = moe_grp_u4_launch(qd, ubank, gp, A.off, A.pair, A.active, A.nact, n_act, A.xq, A.asa,
-                                                   A.xs, A.h, hp.n_ff_exp, n_embd, hp.n_ff_exp, k, nullptr);
-                            if (ok) {
+                            if (bank->cb4) {
+                                ok = moe_grp_cb4_launch(qd, ubank, gp, A.off, A.pair, A.active, A.nact, n_act, A.xq,
+                                                        A.asa, A.xs, A.h, hp.n_ff_exp, n_embd, hp.n_ff_exp, k, nullptr);
+                                if (ok) {
+                                    ok = moe_grp_cb4_launch(qd, ubank, gp, A.off, A.pair, A.active, A.nact, n_act,
+                                                            A.xq, A.asa, A.xs, A.h, hp.n_ff_exp, n_embd, hp.n_ff_exp,
+                                                            k, A.h, 1);
+                                }
+                            } else {
                                 ok = moe_grp_u4_launch(qd, ubank, gp, A.off, A.pair, A.active, A.nact, n_act, A.xq,
-                                                       A.asa, A.xs, A.h, hp.n_ff_exp, n_embd, hp.n_ff_exp, k, A.h, 1);
+                                                       A.asa, A.xs, A.h, hp.n_ff_exp, n_embd, hp.n_ff_exp, k, nullptr);
+                                if (ok) {
+                                    ok = moe_grp_u4_launch(qd, ubank, gp, A.off, A.pair, A.active, A.nact, n_act,
+                                                           A.xq, A.asa, A.xs, A.h, hp.n_ff_exp, n_embd, hp.n_ff_exp,
+                                                           k, A.h, 1);
+                                }
                             }
                         }
                     }

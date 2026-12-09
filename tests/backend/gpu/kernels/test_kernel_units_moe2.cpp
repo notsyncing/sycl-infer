@@ -345,6 +345,70 @@ static std::vector<block_iq4_xs> make_iq4xs(int N, int K) {
     return b;
 }
 
+// ---------------------------------------------------------------------------
+// Grouped cb4 (IQ4_XS) gate/up over the codebook bank: pack through cb4_pack,
+// build the u4-style plane (idx + f16 scale + a zero off plane), run the kernel
+// and compare to a scalar reference that dequantizes the codebook itself.
+static void test_cb4_grouped(queue & q) {
+    const int K = 256, N = 128, ng = K / 32;
+    auto blocks = make_iq4xs(N, K);
+    cb4t cb;
+    if (!cb4_pack(23, blocks.data(), K, N, cb)) return fail("cb4_pack", "false");
+    const size_t vb = (size_t)N * (K / 2);
+    const size_t plane = vb + 2 * (size_t)ng * N * 2;
+    std::vector<uint8_t> bank(plane, 0);
+    std::memcpy(bank.data(), cb.idx.data(), cb.idx.size());
+    std::memcpy(bank.data() + vb, cb.scale.data(), cb.scale.size() * 2);
+    // off plane stays 0 (IQ4_XS has no additive constant - the codebook is signed).
+    std::vector<float> x((size_t)K);
+    for (size_t i = 0; i < x.size(); i++) x[i] = rnd((int)i + 900);
+    act a = make_act(x, K);
+    uint8_t * d_bank = dev<uint8_t>(q, bank.size());
+    int8_t * d_xq = dev<int8_t>(q, K);
+    uint16_t * d_asa = dev<uint16_t>(q, ng);
+    float * d_xs = dev<float>(q, ng), * d_out = dev<float>(q, (size_t)N);
+    up(q, d_bank, bank); up(q, d_xq, a.xq); up(q, d_asa, a.asa); up(q, d_xs, a.xs);
+    int32_t * d_off = dev<int32_t>(q, 2), *d_pair = dev<int32_t>(q, 1), *d_active = dev<int32_t>(q, 1),
+            *d_nact = dev<int32_t>(q, 1);
+    up(q, d_off, std::vector<int32_t>{0, 1}); up(q, d_pair, std::vector<int32_t>{0});
+    up(q, d_active, std::vector<int32_t>{0}); up(q, d_nact, std::vector<int32_t>{1});
+    const bool ok = moe_grp_cb4_launch(q, d_bank, plane, d_off, d_pair, d_active, d_nact, 1, d_xq, d_asa, d_xs,
+                                       d_out, N, K, N, 1, nullptr, 0, /*single=*/true);
+    if (!ok) {
+        fail("moe_grp_cb4_launch", "declined");
+    } else {
+        std::vector<float> got(N), exp(N, 0.f);
+        dn(q, got, d_out);
+        for (int n = 0; n < N; n++) {
+            double s = 0;
+            for (int g = 0; g < ng; g++) {
+                int32_t qd = 0;
+                for (int i = 0; i < 32; i++) {
+                    const int k = g * 32 + i;
+                    const uint8_t by = cb.idx[(size_t)n * (K / 2) + k / 2];
+                    const int q = (k & 1) ? (by >> 4) : (by & 0xF);
+                    qd += (int32_t)kvalues_iq4nl[q] * a.xq[k];
+                }
+                s += (double)ggml_half_to_float(a.asa[g]) * (ggml_half_to_float(cb.scale[(size_t)g * N + n]) *
+                                                             (double)qd);
+            }
+            exp[n] = (float)s;
+        }
+        check_f32("moe_grp_cb4_launch", got, exp, 1e-5, 1e-3);
+        // decode GEMV (M=1) over the same plane: ids={0}, top_k=1, no slot map.
+        int32_t * d_ids = dev<int32_t>(q, 1);
+        float * d_out2 = dev<float>(q, (size_t)N);
+        up(q, d_ids, std::vector<int32_t>{0});
+        moe_cb4_gemv_launch(q, d_bank, plane, nullptr, d_ids, 1, d_xq, d_asa, d_xs, K, N, d_out2, N, nullptr, 1);
+        std::vector<float> got2(N);
+        dn(q, got2, d_out2);
+        check_f32("moe_cb4_gemv_launch", got2, exp, 1e-5, 1e-3);
+        free(d_ids, q); free(d_out2, q);
+    }
+    free(d_bank, q); free(d_xq, q); free(d_asa, q); free(d_xs, q); free(d_out, q);
+    free(d_off, q); free(d_pair, q); free(d_active, q); free(d_nact, q);
+}
+
 static void test_grouped_gate_up_iq4xs(queue & q) {
     const int K = 256, N = 64;
     const size_t row_bytes = quant_row_bytes(23, K);
@@ -539,6 +603,7 @@ int main() {
         std::printf("device: %s\n", q.get_device().get_info<sycl::info::device::name>().c_str());
         test_i8_down(q);
         test_u4_gemv_and_grouped(q);
+        test_cb4_grouped(q);
         test_native_down(q);
         test_grouped_gate_up(q);
         test_grouped_gate_up_iq4xs(q);
