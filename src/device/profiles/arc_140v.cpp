@@ -157,6 +157,7 @@ static const profile arc_140v = {
         .gu_tile = 32,
         .dn_tile = 96,
         .sb128 = 0,      // PF_MOE_SB128: off until an end-to-end A/B pins it
+        .grp_bn = 128,   // INHERITED from the pre-BN-tile default (not re-measured on this card)
         .w4_qfuse = 1,
     },
 };

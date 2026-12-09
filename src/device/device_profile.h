@@ -272,6 +272,7 @@ struct profile {
         int dn_tile;     // PF_MOE_DN_TILE: banked prefill down GEMM M
         int w4_qfuse;    // PF_W4_QFUSE: M=1 quantize+u4-GEMV fusion (narrow dense parts)
         int sb128;       // PF_MOE_SB128: 128-byte superblock fetch on a decode (Q4_K)
+        int grp_bn;      // PF_MOE_GRP_BN: u4 grouped gate/up GEMM output-column tile
     } moe;
 };
 

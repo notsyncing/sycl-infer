@@ -107,7 +107,6 @@ PF_MOE_DQ2                     # internal or experimental knob - not in public A
 PF_MOE_FLAT_DOWN               # internal or experimental knob - not in public A/B docs
 PF_MOE_GRP_ABL                 # internal or experimental knob - not in public A/B docs
 PF_MOE_GRP_BM                  # internal or experimental knob - not in public A/B docs
-PF_MOE_GRP_BN                  # internal or experimental knob - not in public A/B docs
 PF_MOE_GRP_MIN_TOK             # internal or experimental knob - not in public A/B docs
 PF_MOE_GU_TILE                 # internal or experimental knob - not in public A/B docs
 PF_MOE_NOACT                   # internal or experimental knob - not in public A/B docs

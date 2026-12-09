@@ -70,7 +70,8 @@ static void expect_int(const char * what, int got, int want) {
 // the card files: a field that silently keeps a literal at its use site reads
 // as "the profile decided", and a card that omits one gets the compiler's zero.
 static void profile_values(const char * who, const dev::profile & p, int row_gemv = 0, int tiled = 0,
-                           int gu_tile = 0, int dn_tile = 128, int qfuse = 0, int vit_tile = 70) {
+                           int gu_tile = 0, int dn_tile = 128, int qfuse = 0, int vit_tile = 70,
+                           int grp_bn = 64) {
     expect_int((std::string(who) + " moe.cfg_gate").c_str(), p.moe.cfg_gate, 43);
     expect_int((std::string(who) + " moe.cfg_down").c_str(), p.moe.cfg_down, 43);
     // 0 is the measured value: "auto" picks one row per expert for a
@@ -87,6 +88,7 @@ static void profile_values(const char * who, const dev::profile & p, int row_gem
     expect_int((std::string(who) + " moe.gu_tile").c_str(), p.moe.gu_tile, gu_tile);
     expect_int((std::string(who) + " moe.dn_tile").c_str(), p.moe.dn_tile, dn_tile);
     expect_int((std::string(who) + " moe.w4_qfuse").c_str(), p.moe.w4_qfuse, qfuse);
+    expect_int((std::string(who) + " moe.grp_bn").c_str(), p.moe.grp_bn, grp_bn);
     expect_int((std::string(who) + " shape.w4_rows_per_wg").c_str(), p.shape.w4_rows_per_wg, 16);
     expect_int((std::string(who) + " shape.q8_rows").c_str(), p.shape.q8_rows, 512);
     expect_int((std::string(who) + " shape.f32_rows").c_str(), p.shape.f32_rows, 128);
@@ -148,10 +150,10 @@ int main() {
     // The Iris profile inherits these from the A770 and SAYS SO in its
     // provenance; the values still have to be present and identical, because a
     // missing field is a zero tile, not "unmeasured".
-    profile_values("iris_xe", dev::for_name(iris), 0, 0, 0, 128, 0, 0);
+    profile_values("iris_xe", dev::for_name(iris), 0, 0, 0, 128, 0, 0, 128);
     // Xe2 is the one card that turns the warp-per-row expert GEMV on; every
     // other field is inherited, so it must still agree.
-    profile_values("arc_140v", dev::for_name(arc140v), 1, 1, 32, 96, 1);
+    profile_values("arc_140v", dev::for_name(arc140v), 1, 1, 32, 96, 1, 70, 128);
     // The unclaimed card is a copy of the A770 row, new fields included.
     profile_values("unknown", dev::unknown_profile(), 0, 1);
     // ...with its hardware facts zeroed, so a derived quantity cannot look

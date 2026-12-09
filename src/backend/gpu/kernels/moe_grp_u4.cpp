@@ -340,8 +340,13 @@ bool moe_grp_u4_launch(queue & q, const uint8_t * bank, size_t plane_bytes, cons
     }
     // Tile sweep (all bit-identical): BM pair rows x BN columns, TC columns per
     // thread.  BM=32/TC=4 is the measured default; see the report.
-    const int bm = si::env::i32("PF_MOE_GRP_BM", 32);
-    const int bn = si::env::i32("PF_MOE_GRP_BN", 128);
+    // BM/BN are per-card tiles (arc_a770 measured BN=64 > BN=128 on the
+    // 35B prefill: 512 789->799, 1024 857->878, 2048 848->864 tok/s;
+    // test_decode_vs_prefill 8/8, identical tokens).  PF_MOE_GRP_BM/BN
+    // override; the profile value is the measured default.
+    const si::dev::profile & sdp = si::dev::for_queue(q);
+    const int bm = si::dev::profile_int(q, "PF_MOE_GRP_BM", 32);
+    const int bn = si::dev::profile_int(q, "PF_MOE_GRP_BN", sdp.moe.grp_bn);
     const int abl = si::env::i32("PF_MOE_GRP_ABL", 0); // 1 = staging only, 2 = compute only (wrong results)
     if (bn == 64) {
         if (bm == 64) {
