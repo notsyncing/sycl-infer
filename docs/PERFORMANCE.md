@@ -390,8 +390,9 @@ slot map, zero per-chunk expert re-upload), `PF_Q4_BANK_Q5K=1`, `--engram-ram-mb
 
 | depth | prompt | prefill wall | prefill rate | decode | ms/step | qwen35moe prefill / decode |
 |---:|---:|---:|---:|---:|---:|---:|
-| 512 | 512 | 0.57 s | 897 tok/s | 25.0 tok/s | 40.0 | 1010 tok/s / 22.7 ms |
+| 512 | 512 | 0.57 s | 900 tok/s | 25.0 tok/s | 40.0 | 1010 tok/s / 22.7 ms |
 | 2 048 | 2 048 | 2.1 s | 985 tok/s | 25.2 tok/s | 39.8 | 1860 tok/s / 22.6 ms |
+| 1024 | 1024 | 1.0 s | 1020 tok/s | 25.2 tok/s | 39.4 | 1860 tok/s / 22.6 ms |
 | 4 096 | 4 096 | 7.2 s | 578 tok/s | 25.5 tok/s | 39.3 | 1860 tok/s / 22.6 ms |
 | 16 384 | 16 384 | 43.7 s | 375 tok/s | 22.9 tok/s | 43.7 | 1939 tok/s / 24.1 ms |
 
