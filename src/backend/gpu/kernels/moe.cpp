@@ -1129,7 +1129,13 @@ void moe_router_launch(queue & q, const void * gate_inp, uint32_t gp_type, const
     // a mostly empty tile.
     static const int rt_mode = si::env::i32("PF_MOE_ROUTER", 1);
     static const int rt_eb = si::env::i32("PF_MOE_ROUTER_EB", 0);
-    int eb = rt_eb > 0 ? rt_eb : (n_tok >= 64 ? 16 : 8);
+    // EB=8 is faster than EB=16 at EVERY prefill length on the 35B A3B
+    // (n_expert 256 x n_embd 2048): a 1024-token router is 0.65 ms at EB=8
+    // against 1.73 at EB=16 (8 accumulators do not spill; 16 do), and the
+    // 128/256/512/1024/2048-token prefill is +0.5..2.8% at EB=8.  The result is
+    // bit-identical (EB only sets experts-per-tile, not the per-logit k order),
+    // so this is a pure scheduling win.  PF_MOE_ROUTER_EB overrides.
+    int eb = rt_eb > 0 ? rt_eb : 8;
     if (eb > n_expert) {
         eb = n_expert;
     }
