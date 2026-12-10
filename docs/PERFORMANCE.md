@@ -420,6 +420,19 @@ Model weight bytes (decoded): **20.7 GB experts + 2.05 GB dense + 0.89 GB head =
   kernels a token, un-graphed (`qwen4exp` is an `owns_request_path`/`max_decode_rows 1` forward;
   the generic recorded decode graph does not apply).  qwen35moe replays a 3-phase command graph
   at ~0 CPU/token, which is why it is 22 ms where this is 40.
+* **GPU overlap is a no-go for this model; the ~34 ms is a serial two-card chain.**  Per-card
+  spans are ~14.3 ms (layers 0-19) + ~16.5 ms (20-39) + head: they run one after the other, and a
+  rebalanced map (`0-21/22-39`, `0-16/17-39`) measured 34.0/34.5 vs 34.2 ms - the total is
+  invariant, as a serial sum must be.  `PF_Q4_DEC_GRAPH=1` is wall-neutral (35.5 vs 34.1), so the
+  step is device-bound.  A new per-phase ablation set (2026-12-10) prices one step at: dense GEMV
+  9.8 ms, token mixer 3.6, routed experts 4.5, shared expert 2.05, PLE 1.5, HC elementwise 2.7,
+  LM head 1.75, residual ~10-12 ms.  Expert-parallel is a no-go (experts are 13% and the
+  per-layer handoff/reduce eats the ~2 ms it halves); pipelining cannot overlap one dependency
+  chain; tensor-parallel is the only path but caps ~1.4-1.5x (~22 ms splittable vs ~12 ms
+  residual) and needs K-split GEMV + head-offset mixer + HC channel split + a reduction per
+  sub-layer - a row-split of the LM head (bit-identical, no reduction) measured a wash, so the
+  per-layer machinery is unlikely to clear its own cost.  Full analysis in
+  [design 18 §7.4](design/18-qwen4exp.md#74-decode-gpu-overlap-measured-blocker-2026-12-10).
 * **KV type is the depth lever, and f16 is this model's default.**  i8 KV dequantizes per key in
   the ungraphed decode/prefill attention and that is what made the depth curve decay
   (i8 prefill 457->182->104 tok/s, decode 37->64->71 ms from 512 to 16k).  f16 KV flattens it
