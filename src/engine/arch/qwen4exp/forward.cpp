@@ -3019,33 +3019,25 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             } else if (abl_nomix) {
                 ph1(dev, ph_t, t_ac, true);
             } else {
-            int nsp = 1;
-            float * part = PART;
-            if (mode == 0) {
-                // ONE split for a decode step, matching the prefill branch's
-                // formula at short context (nsp = (depth+511)/512 = 1 below 512
-                // keys).  The split count sets the fp accumulation order, so a
-                // decode step and a one-token prefill must agree or they diverge
-                // at the near-tie boundary - measured on f16 KV, prompt 512:
-                // decode (120 splits) 938 vs prefill (1 split) 856, margin 2.24.
-                // Also perf-neutral: PF_DEC_SPLIT 1..320 measure ~64 ms at 4k.
-                nsp = 1;
-                part = PARTD;
-            } else {
-                int max_nkv = 0;
-                for (int r = 0; r < inf->n_rows; r++) {
-                    max_nkv = std::max(max_nkv, inf->pos[r] + nreal_call);
-                }
-                if (max_nkv > q4_hp(hp).idx_top_k && !warned_qsa && q4_hp(hp).idx_kpool > 1) {
-                    warned_qsa = true;
-                    si::logf(
-                            "[q4] WARNING: context %d exceeds the QSA budget %d; dense attention is used and the "
-                            "result will diverge from the reference at this depth.\n",
-                            max_nkv, q4_hp(hp).idx_top_k);
-                }
-                nsp = (max_nkv + 511) / 512;
-                nsp = std::min(std::max(nsp, 1), std::max(1, n_splits));
+            // One deterministic split count for BOTH decode and prefill, keyed
+            // on the depth: floor 16 so a single-token decode fills the EUs
+            // (n_head*nsp warps; nsp=1 left 16 warps on 512 EUs = 0.53 ms/layer,
+            // the decode's largest non-expert cost), growing with depth and
+            // capped at n_splits.  Decode and prefill agree at every length, so
+            // test_decode_vs_prefill stays consistent.
+            int max_nkv = 0;
+            for (int r = 0; r < inf->n_rows; r++) {
+                max_nkv = std::max(max_nkv, inf->pos[r] + nreal_call);
             }
+            if (mode != 0 && max_nkv > q4_hp(hp).idx_top_k && !warned_qsa && q4_hp(hp).idx_kpool > 1) {
+                warned_qsa = true;
+                si::logf("[q4] WARNING: context %d exceeds the QSA budget %d; dense attention is used and the "
+                         "result will diverge from the reference at this depth.\n", max_nkv, q4_hp(hp).idx_top_k);
+            }
+            const int nsp_occ = si::env::i32("PF_Q4_ATTN_NSP_MIN", 16);
+            int nsp = std::max(nsp_occ, (max_nkv + 511) / 512);
+            nsp = std::min(std::max(nsp, 1), std::max(1, n_splits));
+            float * part = (mode == 0) ? PARTD : PART;
             be.attn(QBUF, QBUF, kp, vp, part, d_tables, hp.n_head, hp.n_head_kv, hp.head_dim, nsp, inf, hp.attn_scale,
                     max_blocks, inf->n_rows, nreal_call, nullptr, -1, ksc, vsc);
             be.attn_combine(part, QBUF, ATTN_OUT, inf, hp.n_head, hp.head_dim, nsp, inf->n_rows, nreal_call);
