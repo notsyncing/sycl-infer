@@ -2,6 +2,7 @@
 
 Web dashboard and chat UI for `sycl-infer-router`, with an OpenAI-compatible
 gateway in front of it.  Python 3.14, FastAPI, no SYCL/GPU dependency.
+The browser app is Svelte 5 + Vite, built from `src/ui/frontend/`.
 
 ## What it does
 
@@ -14,6 +15,26 @@ gateway in front of it.  Python 3.14, FastAPI, no SYCL/GPU dependency.
   Python, built-in), image/audio/video messages, per-answer TTFT/prefill/decode.
 * **网关** - `/v1/*` is proxied to the router, so clients can use this port as
   the single entry point.  Token metrics cover requests that pass through it.
+* **设置** - theme, chat defaults, UI token, and export/clear of the local data.
+
+## Frontend
+
+The Svelte app lives in `src/ui/frontend/`:
+
+* **Svelte 5** (runes) + **Vite** + **Tailwind CSS 4**.
+* **shadcn-svelte** components in `src/lib/components/ui/` (bits-ui primitives,
+  the `vega` style).
+* **Svelte AI Elements** in `src/lib/components/ai-elements/` - the chat is
+  built from `Message`, `Response`, `Reasoning`, `Tool`, `Conversation`,
+  `Loader` and `Shimmer`.
+* Pages are `src/lib/pages/{dashboard,models,chat,settings}.svelte`; the chat
+  state machine is `src/lib/chat/chat-store.svelte.ts`; conversations and
+  messages are stored in the browser's IndexedDB (the schema is unchanged
+  from the pre-Svelte UI, so existing conversations survive the rewrite).
+
+`npm run build` writes the static bundle to `sycl_infer_ui/web/` (generated,
+not committed). `npm run dev` starts Vite on :5173 and proxies `/ui/api`,
+`/health` and `/v1` to a UI server on :9090.
 
 ## Quick start
 
@@ -22,11 +43,13 @@ cd src/ui
 python3.14 -m venv .venv && . .venv/bin/activate
 pip install -e ".[dev]"
 
-# The browser bundle is generated from npm dependencies (not committed)
+# Build the browser app (the output is not committed)
+cd frontend
 npm install
-npm run build            # -> sycl_infer_ui/web/vendor.mjs
+npm run build            # -> ../../sycl_infer_ui/web/
 
 # Point at a running router (and optionally its config for worker stats)
+cd ..
 sycl-infer-ui --router http://127.0.0.1:8080 --router-config /path/to/router.json
 # open http://127.0.0.1:9090/
 ```
@@ -104,8 +127,13 @@ worker control planes, and run the configured tools (including bash).
   `allow_private` is set; every redirect is re-checked.
 * There is no multi-user account system and no server-side chat storage;
   conversations live in the browser's IndexedDB.
+* The page ships with a Content-Security-Policy: `script-src 'self'` (no inline
+  script), `style-src 'self' 'unsafe-inline'` (component style attributes).
 
 ## Docker
+
+The frontend is built in a Node stage and only the static output is copied into
+the Python image.
 
 ```bash
 # build from the repository root
@@ -131,8 +159,12 @@ router's model state (the detail block is marked unavailable).
 
 ```bash
 cd src/ui
-python -m pytest
+python -m pytest                     # backend, hermetic
+
+cd frontend
+npm run check                        # svelte-check (types + a11y)
 ```
 
 Hermetic: no GPU, no model, no external network (local fake HTTP/MCP servers
-only).
+only).  The browser app is tested end to end against a running UI with
+Playwright in development.

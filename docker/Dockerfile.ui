@@ -1,18 +1,19 @@
-# sycl-infer-ui: the Python dashboard/gateway plus the npm-built browser bundle.
+# sycl-infer-ui: the Python dashboard/gateway plus the Svelte browser bundle.
 #
 # Build from the repository root (the context must contain src/ui):
 #   docker build -t sycl-infer-ui -f docker/Dockerfile.ui .
 #
-# The web stage installs the frontend's npm dependencies and bundles them into
-# sycl_infer_ui/web/vendor.mjs.  The generated bundle is not committed; the
-# runtime stage copies it from the web stage.
+# The web stage builds the Svelte frontend with Vite.  The generated bundle is
+# not committed; the runtime stage copies only its static output.
 
 FROM node:24-alpine AS web
 WORKDIR /web
-COPY src/ui/package.json src/ui/package-lock.json ./
+COPY src/ui/frontend/package.json src/ui/frontend/package-lock.json ./
 RUN npm ci
-COPY src/ui/sycl_infer_ui/web ./sycl_infer_ui/web
-RUN npm run build
+COPY src/ui/frontend ./
+# vite.config.ts writes to ../sycl_infer_ui/web for local builds; inside the
+# image there is no checkout, so emit into ./dist and copy that.
+RUN npm run build -- --outDir dist
 
 FROM python:3.14-slim
 
@@ -24,7 +25,7 @@ WORKDIR /app
 
 COPY src/ui/pyproject.toml src/ui/README.md ./
 COPY src/ui/sycl_infer_ui ./sycl_infer_ui
-COPY --from=web /web/sycl_infer_ui/web/vendor.mjs ./sycl_infer_ui/web/vendor.mjs
+COPY --from=web /web/dist ./sycl_infer_ui/web
 RUN pip install --no-cache-dir .
 
 RUN useradd --create-home --uid 10001 ui

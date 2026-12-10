@@ -23,9 +23,9 @@ dist/
 .pytest_cache/
 .ruff_cache/
 .venv/
-src/ui/*.egg-info/
+*.egg-info/
 
 # Frontend dependencies and the bundle generated from them
-src/ui/node_modules/
-src/ui/sycl_infer_ui/web/vendor.mjs
+node_modules/
+src/ui/sycl_infer_ui/web/
 docker/secrets/

@@ -24,8 +24,11 @@ from .snapshot import Snapshot
 from .tools.mcp_tools import MCPManager
 from .tools.registry import ToolRegistry
 
+# 'unsafe-inline' is for style attributes only (shiki spans, progress bars,
+# scroll-area sizing): script-src stays 'self', so no inline script runs.
 CSP = ("default-src 'self'; img-src 'self' data: blob:; media-src 'self' data: blob:; "
-       "connect-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; "
+       "font-src 'self' data:; connect-src 'self'; script-src 'self'; "
+       "style-src 'self' 'unsafe-inline'; object-src 'none'; "
        "base-uri 'none'; frame-ancestors 'none'")
 
 
@@ -74,9 +77,9 @@ def create_app(cfg: UIConfig) -> FastAPI:
 
         await mcp.start()
         await tools.start()
-        if not (_web_root(cfg) / "vendor.mjs").is_file():
+        if not (_web_root(cfg) / "index.html").is_file():
             logging.getLogger(__name__).warning(
-                "frontend bundle vendor.mjs is missing; run 'npm install && npm run build' in src/ui")
+                "frontend build is missing; run 'npm install && npm run build' in src/ui/frontend")
         if poller.has_work():
             st.tasks.append(asyncio.create_task(poller.run(), name="worker-poll"))
         st.tasks.append(asyncio.create_task(snapshot.run(), name="router-poll"))
@@ -131,16 +134,20 @@ def create_app(cfg: UIConfig) -> FastAPI:
     @app.get("/favicon.ico")
     async def favicon() -> FileResponse:
         # Browsers still probe /favicon.ico even with a <link rel="icon">.
-        p = root / "favicon.svg"
-        if not p.is_file():
-            raise HTTPException(status_code=404, detail="not found")
-        return FileResponse(p, media_type="image/svg+xml",
-                            headers={"Cache-Control": "max-age=3600"})
+        # The Vite build puts the icon under assets/, an older layout kept it
+        # at the web root; accept either.
+        for p in (root / "favicon.svg", root / "assets" / "favicon.svg"):
+            if p.is_file():
+                return FileResponse(p, media_type="image/svg+xml",
+                                    headers={"Cache-Control": "max-age=3600"})
+        raise HTTPException(status_code=404, detail="not found")
 
     @app.get("/assets/{path:path}")
     async def asset(path: str) -> FileResponse:
         base = root.resolve()
-        p = (base / path).resolve()
+        # /assets/X maps to <web-root>/assets/X: the Vite build emits its
+        # hashed chunks and the public files there.
+        p = (base / "assets" / path).resolve()
         if base != p and base not in p.parents:
             raise HTTPException(status_code=404, detail="not found")
         if not p.is_file():

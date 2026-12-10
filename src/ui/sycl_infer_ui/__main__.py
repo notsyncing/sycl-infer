@@ -57,9 +57,9 @@ def main(argv: list[str] | None = None) -> int:
         if cfg.router_models_error:
             print(f"  router config warning: {cfg.router_models_error}")
         web = Path(cfg.web_root) if cfg.web_root else Path(__file__).resolve().parent / "web"
-        if not (web / "vendor.mjs").is_file():
-            print("  web bundle warning: vendor.mjs is missing "
-                  "(run 'npm install && npm run build' in src/ui)")
+        if not (web / "index.html").is_file():
+            print("  web build warning: index.html is missing "
+                  "(run 'npm install && npm run build' in src/ui/frontend)")
         return 0
 
     if cfg.listen_host not in ("127.0.0.1", "::1", "localhost") and not cfg.ui_token:
