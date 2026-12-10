@@ -1896,6 +1896,15 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
     // core kernels.  Difference two runs of the same cell.
     static const bool abl_nogemv = si::env::flag("PF_Q4_ABL_NOGEMV");
     static const bool abl_nomix = si::env::flag("PF_Q4_ABL_NOMIX");
+    // PF_Q4_ABL_NOEXP drops the routed-expert FFN (gate/up, down, reduce) so the
+    // expert share of a decode step can be attributed the same way NOGEMV
+    // attributes the dense stream.  The activation quantisers and the router
+    // still run, so what it removes is exactly the grouped expert GEMMs and the
+    // per-pair reduction.
+    static const bool abl_noexp = si::env::flag("PF_Q4_ABL_NOEXP");
+    // PF_Q4_ABL_NOSH drops the shared expert (its three oneDNN GEMVs and
+    // the gate add) so its per-layer cost is attributed like the routed FFN.
+    static const bool abl_nosh = si::env::flag("PF_Q4_ABL_NOSH");
 
     // Segment-descriptor ring.  Each GEMV call writes its descriptor into a
     // pinned host slot and enqueues the 184-byte H2D copy on the same in-order
@@ -3931,7 +3940,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                 // PF_Q4_SHOVER=0 restores the old order (shared expert after
                 // the reduce).  Decode M == 1 only; prefill keeps its order.
                 static const bool shover = si::env::i32("PF_Q4_SHOVER", 1) != 0;
-                if (shover && mode == 0 && n_tok == 1 && !si::env::flag("PF_Q4_NO_SHGPU")) {
+                if (shover && mode == 0 && n_tok == 1 && !si::env::flag("PF_Q4_NO_SHGPU") && !abl_nosh) {
                     sh_pre = shared_gemms(dev, L, n_tok, b.mixed, A, shtime ? &sh_evs : nullptr);
                 }
                 // Wait for the gate/up (+ slot map) H2D here, not before
@@ -3950,7 +3959,9 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                 if (ktime) {
                     kt[0] = qd.ext_oneapi_submit_barrier();
                 }
-                gate_up(bank->sm);
+                if (!abl_noexp) {
+                    gate_up(bank->sm);
+                }
                 if (ktime) {
                     kt[1] = qd.ext_oneapi_submit_barrier();
                 }
@@ -3975,7 +3986,9 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                 if (ktime) {
                     kt[2] = qd.ext_oneapi_submit_barrier();
                 }
-                down(bank->sm);
+                if (!abl_noexp) {
+                    down(bank->sm);
+                }
                 if (ktime) {
                     kt[3] = qd.ext_oneapi_submit_barrier();
                     qd.wait();
@@ -4146,9 +4159,13 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                         q4_upload(dev, smap, row.data(), (size_t)E * sizeof(int32_t));
                     }
                     quant_x();
-                    gate_up(smap);
+                    if (!abl_noexp) {
+                        gate_up(smap);
+                    }
                     quant_h();
-                    down(smap);
+                    if (!abl_noexp) {
+                        down(smap);
+                    }
                     if (pipe && set >= 0) {
                         ev_ws[set] = qd.ext_oneapi_submit_barrier();
                         ev_ws_live[set] = true;
@@ -4290,7 +4307,9 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                 }
             }
             seg_mark(10, dev); // (between down and reduce: acc memset / cmiss staging)
-            moe_reduce_launch(qd, A.acc, A.wts, k, n_tok, n_embd, n_embd, b.block, n_embd);
+            if (!abl_noexp) {
+                moe_reduce_launch(qd, A.acc, A.wts, k, n_tok, n_embd, n_embd, b.block, n_embd);
+            }
             seg_mark(11, dev); // reduce
             if (htt) {
                 qd.wait();
@@ -4305,7 +4324,9 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             // Otherwise run the whole block now, as before.  The host fallback
             // needs the routed b.block too and is unchanged.
             bool sh_gpu = false;
-            if (sh_pre) {
+            if (abl_nosh) {
+                sh_gpu = true;
+            } else if (sh_pre) {
                 if (shtime) {
                     const sycl::event ga = qd.ext_oneapi_submit_barrier();
                     moe_gate_add_launch(qd, wptr(dev, L.moe.gate_inp_shexp), L.moe.gate_inp_shexp_type, b.mixed,

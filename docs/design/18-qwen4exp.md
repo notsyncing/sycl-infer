@@ -1110,6 +1110,62 @@ half the traffic, but a quarter of the slots cancels it:
 So the dual card stays the configuration to run: one card is a wash at 16k,
 slower at 512, and cannot hold a 48k context.
 
+### 7.4 Decode GPU overlap: measured blocker (2026-12-10)
+
+The layer split (`0-19:gpu.0,20-39:gpu.1`) runs the two cards **serially** for a
+batch-1 token: dev0 finishes layers 0-19, hands the residual to dev1, dev1 runs
+20-39, then the head.  The only way both cards work on one token at once is to
+split *each layer* (tensor/model parallelism) and combine per layer.  Two
+diagnostics were added to price that (default off, wrong output by design like
+the existing `PF_Q4_ABL_NOGEMV`/`NOMIX`): `PF_Q4_ABL_NOEXP` drops the routed
+expert gate/up + down + reduce, `PF_Q4_ABL_NOSH` drops the shared expert.
+Measured decomposition of one decode step (2x A770, `--moe-vram-mb 22000` full
+residency, `--ctx 512`, 64 steps, AOT, best of one process per cell):
+
+| component | ms/step | how |
+|---|---:|---|
+| dense GEMV stream (HC down, qkv/ssm/wo, router proj, PLE proj, **LM head**) | 9.8 | `NOGEMV` |
+| token mixer (GDN / attention cores) | 3.6 | `NOMIX` |
+| routed experts (gate/up + down + reduce) | 4.5 | `NOEXP` |
+| shared expert (2 fused oneDNN launches/layer) | 2.05 | `NOSH` |
+| PLE block (layer 1, host) | 1.5 | `PF_Q4_NOPLE` |
+| HC elementwise (norm 1.9, silu 0.18, mix 0.37, combine 0.28) | 2.7 | `PF_Q4_HCTIME` |
+| LM head alone | 1.75 | `PF_Q4_HEAD_TIME` |
+| residual (router top-k, activation quant, cross-device handoff, final HC mixer, on-device kernel dispatch) | ~10-12 | remainder |
+| **total** | **34.1-34.4** | `PF_PREFIX_CACHE=0` |
+
+`PF_Q4_DEC_GRAPH=1` is wall-neutral here (**35.5 vs 34.1 ms**): the queue is
+already device-bound, so host submission is not the lever; the ~800-kernel
+dispatch cost in the residual is *on-device*.
+
+**Expert-parallel is a no-go.** The routed experts are only **4.5 ms (13%)** of a
+step.  Splitting them (each card holds half of every layer's 256 experts and both
+compute their half in parallel, then sum) saves at most ~2 ms, and either a
+per-layer cross-card handoff of the activation (`mixed` + ids, ~40 of them) or a
+cross-card reduce of the expert sum eats it.  Dense is replicated and therefore
+not faster.  This supersedes the "expert-parallel is the tractable scope" idea:
+the experts are too small a share.
+
+**Pipelined is impossible.** A single token is one dependency chain
+(`layer i` -> `layer i+1`); there is no independent work for the second card,
+so a 2-stage pipeline has nothing to overlap.
+
+**Tensor-parallel is the only path, and it caps well under 2x.** Splitting every
+layer's dense + expert GEMM and mixer by heads/channels across both cards is
+~22 ms of splittable work against a ~12 ms residual that does not split cleanly
+(router selection, activation quant, handoffs, on-device dispatch).  A perfect
+split of the 22 ms lands near **~22-24 ms (1.4-1.5x)**, and it needs K-split raw
+GEMV kernels (the down projections) + head-offset GDN/attention/conv kernels +
+an HC channel split + a reduction/all-gather per sub-layer, touching the whole
+model-owned forward.  The simplest possible instance - splitting the LM head by
+rows (no reduction, bit-identical, the one fully independent tail op) - was
+implemented and measured a **wash (33.87 vs 33.93 ms)**: the second card's half
+plus the activation staging consumed the ~0.9 ms the head split could give.  If
+even that does not overlap for a win, the per-layer reductions make a large TP
+win implausible on this pair.  A per-card compute-imbalance on the serial chain
+does not exist either: rebalancing the map (`0-21/22-39`, `0-16/17-39`) measured
+34.0/34.5 against 34.2 ms - the total is invariant, as a serial sum must be.
+
 
 ## 8. Flags
 
@@ -1173,7 +1229,7 @@ slower at 512, and cannot hold a 48k context.
 | `PF_MOE_RT_FAST=0` | on | batched SLM loads in the fused router selection (bit-identical, -0.22 ms/token) |
 | `PF_Q4_KTIME=1` / `PF_Q4_SEGTIME=1` / `PF_Q4_SHTIME=1` | off | device-side kernel/segment timing from barrier pairs |
 | `PF_Q4_PLEFAULT=1` / `PF_Q4_PLEAPPLY_TIME=1` / `PF_Q4_PLEGPU_TIME=1` | off | PLE stage splits |
-| `PF_MOE_RT_ABL` / `PF_Q4_ABL_NOGEMV` / `PF_Q4_ABL_NOMIX` | 0 | phase ablations for attribution; **wrong output by design** |
+| `PF_MOE_RT_ABL` / `PF_Q4_ABL_NOGEMV` / `PF_Q4_ABL_NOMIX` / `PF_Q4_ABL_NOEXP` / `PF_Q4_ABL_NOSH` | 0 | phase ablations for attribution (dense GEMV / mixer / routed experts / shared expert); **wrong output by design** |
 
 内部诊断（默认关，只用于定位；不在上面的主线表里）：`PF_Q4_CAL_SAVE` /
 `PF_Q4_SM_SAVE`（保存校准/静态 slot map）、`PF_Q4_HOT_ONLY` / `PF_Q4_HOT_LAYERS` /
