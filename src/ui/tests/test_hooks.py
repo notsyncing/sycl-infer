@@ -112,3 +112,51 @@ async def test_after_response_sees_the_result(tmp_path):
                             text="hi", timings={"ttft_ms": 12.5})
     await hm.wait_pending(15)
     assert out_file.read_text(encoding="utf-8") == "200:5:12.5"
+
+
+APPEND = """
+from sycl_infer_ui.plugin import hook, main
+
+@hook("before_request")
+def add(req, ctx):
+    req.messages.append({"role": "user", "content": "tail"})
+
+if __name__ == "__main__":
+    main()
+"""
+
+
+async def test_each_hook_reports_its_own_incremental_diff(tmp_path):
+    first = tmp_path / "inject.py"
+    first.write_text(INJECT, encoding="utf-8")
+    second = tmp_path / "append.py"
+    second.write_text(APPEND, encoding="utf-8")
+    hm = HookManager([spec(first, name="inject"), spec(second, name="append")])
+    out = await hm.run_before_request(
+        {"messages": [{"role": "user", "content": "q"}]},
+        request_id="r1", model="m", path="/v1/chat/completions", client="chat")
+    assert [d["name"] for d in out.diffs] == ["inject", "append"]
+    inject_diff, append_diff = out.diffs[0]["diff"], out.diffs[1]["diff"]
+    assert '+  {"role": "system", "content": "CTX"},' in inject_diff
+    assert '+  {"role": "user", "content": "extra"},' in inject_diff
+    assert "tail" not in inject_diff
+    # The second diff is against the first hook's output: the earlier changes
+    # are context lines now, and only the new message is added.
+    assert '   {"role": "user", "content": "extra"},' in append_diff
+    assert '+  {"role": "user", "content": "tail"},' in append_diff
+    assert '-  {"role": "user", "content": "q"},' not in append_diff
+
+
+async def test_a_hook_that_changes_nothing_has_no_diff(tmp_path):
+    noop = tmp_path / "noop.py"
+    noop.write_text(
+        'from sycl_infer_ui.plugin import hook, main\n'
+        '@hook("before_request")\n'
+        'def noop(req, ctx):\n'
+        '    ctx.log("looked")\n'
+        'if __name__ == "__main__":\n'
+        '    main()\n', encoding="utf-8")
+    hm = HookManager([spec(noop, name="noop")])
+    out = await hm.run_before_request({"messages": []}, request_id="r", model="m",
+                                      path="/v1/chat/completions", client="chat")
+    assert out.diffs == []

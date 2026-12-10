@@ -9,6 +9,7 @@
     import { Loader } from "$lib/components/ai-elements/loader";
     import { Response } from "$lib/components/ai-elements/response";
     import ToolCard from "./tool-card.svelte";
+    import HookDiffBlock from "./hook-diff.svelte";
     import type { ChatStore } from "$lib/chat/chat-store.svelte";
     import type { ChatMessage } from "$lib/types";
 
@@ -42,7 +43,7 @@
 </script>
 
 <Conversation.Root class="min-h-0 flex-1">
-    <Conversation.Content class="gap-6">
+    <Conversation.Content class="min-h-0 flex-1 gap-6 overflow-y-auto">
         {#each store.messages as msg (msg.id)}
             {#if msg.role === "user"}
                 <Message.Root from="user">
@@ -88,19 +89,30 @@
                             </Alert>
                         {/if}
 
+                        {#if msg.hookDiffs?.length}
+                            <div class="flex flex-col gap-2">
+                                {#each msg.hookDiffs as hookDiff, i (i)}
+                                    <HookDiffBlock hook={hookDiff} />
+                                {/each}
+                            </div>
+                        {/if}
+
                         {#if reasoning}
                             <Reasoning.Root
+                                class="bg-muted/50 rounded-lg border px-3 py-2"
                                 isStreaming={!!msg.streaming}
                                 defaultOpen={!!msg.streaming}
                                 duration={Math.round((msg.timings?.reasoning_ms || 0) / 1000)}
                             >
                                 <Reasoning.Trigger />
-                                <Reasoning.Content content={reasoning} />
+                                <Reasoning.Content class="md-prose mt-2" content={reasoning} />
                             </Reasoning.Root>
                         {/if}
 
                         {#if text}
-                            <Response content={text} />
+                            <div data-slot="assistant-response" class="md-prose">
+                                <Response content={text} />
+                            </div>
                         {:else if msg.streaming && !reasoning}
                             <div class="text-muted-foreground flex items-center gap-2 text-sm">
                                 <Loader class="size-4" /> 等待首个 token…
@@ -110,6 +122,7 @@
                         {#each msg.toolCalls || [] as call, i (call.id || i)}
                             <ToolCard store={store} message={msg} {call} index={i} />
                         {/each}
+
 
                         {#if stats}
                             <div class="text-muted-foreground text-xs tabular-nums">{stats}</div>

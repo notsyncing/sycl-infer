@@ -13,7 +13,7 @@
 
     let { store }: Props = $props();
 
-    const p = $derived(store.current?.params || {});
+    const p = $derived(store.params);
 
     function num(e: Event, key: "temperature" | "top_p" | "top_k" | "max_tokens" | "seed") {
         const raw = (e.currentTarget as HTMLInputElement).value;

@@ -179,6 +179,13 @@ export interface ToolCall {
     result?: string;
 }
 
+export interface HookDiff {
+    name: string;
+    ms?: number;
+    diff?: string;
+    error?: string;
+}
+
 export interface ChatParams {
     temperature?: number;
     top_p?: number;
@@ -214,6 +221,7 @@ export interface ChatMessage {
     streaming?: boolean;
     error?: string;
     hook?: string;
+    hookDiffs?: HookDiff[];
     createdAt: number;
 }
 

@@ -12,6 +12,7 @@ where a timeout is a real kill.
 from __future__ import annotations
 
 import asyncio
+import difflib
 import fnmatch
 import json
 import logging
@@ -26,6 +27,40 @@ from .plugin_runner import PluginTimeout, run_plugin
 log = logging.getLogger(__name__)
 
 MAX_BODY_BYTES = 1_048_576
+# One hook's rendered diff is capped: an injected document can be most of the
+# request, and the whole chain travels back to the browser inside an SSE frame.
+MAX_DIFF_CHARS = 32_768
+
+
+def _body_view(body: dict[str, Any]) -> list[str]:
+    """One line per request field, one line per message.
+
+    A pretty-printed JSON diff repeats every unchanged field of a message
+    around a one-word change; keeping each message on a single line makes a
+    hook's increment readable and the context small.
+    """
+    lines: list[str] = []
+    for key, value in body.items():
+        if key == "messages" and isinstance(value, list):
+            lines.append(f'"{key}": [')
+            for message in value:
+                lines.append("  " + json.dumps(message, ensure_ascii=False) + ",")
+            lines.append("],")
+        else:
+            lines.append(f'"{key}": ' + json.dumps(value, ensure_ascii=False) + ",")
+    return lines
+
+
+def diff_body(before: dict[str, Any], after: dict[str, Any]) -> str:
+    """Unified diff of one hook's input and output, "" when unchanged."""
+    if before == after:
+        return ""
+    text = "\n".join(difflib.unified_diff(
+        _body_view(before), _body_view(after),
+        fromfile="before", tofile="after", lineterm="", n=2))
+    if len(text) > MAX_DIFF_CHARS:
+        text = text[:MAX_DIFF_CHARS] + "\n… (truncated)"
+    return text
 
 
 class HookRejected(RuntimeError):
@@ -39,6 +74,9 @@ class HookOutcome:
     short: dict[str, Any] | None = None
     ms: float = 0.0
     names: list[str] = field(default_factory=list)
+    # One entry per hook that changed the request (or failed), in run order:
+    # {"name", "ms", "diff"} or {"name", "ms", "error"}.
+    diffs: list[dict[str, Any]] = field(default_factory=list)
 
 
 class HookManager:
@@ -79,6 +117,8 @@ class HookManager:
                 "request": out.body,
                 "context": self._context(request_id, model, path, client),
             }
+            before = json.loads(json.dumps(out.body))
+            hook_t0 = time.monotonic()
             try:
                 async with self._sem:
                     res = await run_plugin(
@@ -100,16 +140,30 @@ class HookManager:
                 if isinstance(short, dict):
                     out.short = short
                     out.names.append(spec.name)
+                    self._record_diff(out, spec.name, before, hook_t0)
                     break
                 out.names.append(spec.name)
+                self._record_diff(out, spec.name, before, hook_t0)
             except (PluginTimeout, Exception) as exc:
                 msg = f"hook '{spec.name}': {exc}"
                 log.warning("%s", msg)
+                out.diffs.append({"name": spec.name,
+                                  "ms": round((time.monotonic() - hook_t0) * 1000.0, 1),
+                                  "error": msg})
                 if spec.on_error == "reject":
                     raise HookRejected(msg) from exc
                 out.notes.append(msg)
         out.ms = (time.monotonic() - t0) * 1000.0
         return out
+
+    @staticmethod
+    def _record_diff(out: HookOutcome, name: str, before: dict[str, Any],
+                     t0: float) -> None:
+        text = diff_body(before, out.body)
+        if text:
+            out.diffs.append({"name": name,
+                              "ms": round((time.monotonic() - t0) * 1000.0, 1),
+                              "diff": text})
 
     def spawn_after_response(self, *, request_id: str, model: str, path: str, client: str,
                              status: int, usage: dict[str, Any] | None, text: str,

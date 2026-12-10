@@ -85,6 +85,12 @@ The default mode is `subprocess` (enforced timeout); `in_process` is available
 for trusted scripts.  Hooks rewrite the request body only - never the upstream
 address or credentials.  `after_response` hooks observe the finished request.
 
+In the chat view every `before_request` hook that changed the request is shown
+as its own unified diff, in run order, under the answer: each diff is the
+increment against the previous hook's output, so the chain reads top to bottom.
+The diffs travel in an SSE `ui-hooks` frame (or an `X-UI-Hook-Diffs` header on
+non-streamed replies); they never change the OpenAI response body.
+
 ## Tools
 
 Built-in: `curl` (structured HTTP fetch with the same SSRF policy as the C++

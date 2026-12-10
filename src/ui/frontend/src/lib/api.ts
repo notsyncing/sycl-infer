@@ -53,7 +53,7 @@ export async function api<T = unknown>(path: string, opts: ApiOptions = {}): Pro
 }
 
 export async function stream(path: string, body: unknown, signal?: AbortSignal): Promise<Response> {
-    const headers = new Headers({ "Content-Type": "application/json" });
+    const headers = new Headers({ "Content-Type": "application/json", "X-UI-Client": "chat" });
     const token = getToken();
     if (token) headers.set("Authorization", "Bearer " + token);
     return fetch(path, {

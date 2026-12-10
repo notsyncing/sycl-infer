@@ -10,6 +10,7 @@
     import { Switch } from "$lib/components/ui/switch/index.js";
     import { Label } from "$lib/components/ui/label/index.js";
     import { Textarea } from "$lib/components/ui/textarea/index.js";
+    import { toast } from "svelte-sonner";
     import type { MediaPart } from "$lib/types";
     import type { ChatStore } from "$lib/chat/chat-store.svelte";
 
@@ -95,7 +96,12 @@
     }
 
     async function send() {
-        if (store.generating) return;
+        if (store.generating) {
+            // Keep the text: silently swallowing Enter is what makes a second
+            // message look lost.
+            toast.info("正在生成回复，请等待完成或先停止生成。");
+            return;
+        }
         const t = text;
         const files = pending;
         if (!t.trim() && !files.length) return;
@@ -192,7 +198,7 @@
             <div class="flex items-center gap-2">
                 <Switch
                     id="thinking-toggle"
-                    checked={store.current?.params.thinking !== false}
+                    checked={store.thinking}
                     onCheckedChange={(v) => store.updateParams({ thinking: v })}
                 />
                 <Label for="thinking-toggle" class="text-muted-foreground text-xs">思考</Label>

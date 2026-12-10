@@ -6,6 +6,7 @@ import type {
     ChatMessage,
     ChatParams,
     Conversation,
+    HookDiff,
     MediaPart,
     Part,
     ToolCall,
@@ -50,6 +51,19 @@ function dataUrlBase64(dataUrl: string): string {
     return dataUrl.slice(i + 1);
 }
 
+// Non-streamed replies carry the per-hook diffs in a header (base64url JSON).
+function decodeHookDiffs(header: string | null): HookDiff[] {
+    if (!header) return [];
+    try {
+        const b64 = header.replace(/-/g, "+").replace(/_/g, "/");
+        const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+        const parsed = JSON.parse(new TextDecoder().decode(bytes));
+        return Array.isArray(parsed) ? parsed : [];
+    } catch {
+        return [];
+    }
+}
+
 const MAX_FILE = 20 * 1024 * 1024;
 const MAX_TOTAL = 48 * 1024 * 1024;
 
@@ -66,8 +80,13 @@ export class ChatStore {
     ready = $state(false);
     modelsError = $state("");
     saveError = $state("");
+    // The composer's controls are usable before the first conversation
+    // exists; their values seed that conversation instead of being dropped.
+    defaults = $state<ChatParams>({ temperature: 0.7, top_p: 0.8, max_tokens: 2048, thinking: true });
+    pendingModel = $state("");
 
     private saveTimer: ReturnType<typeof setTimeout> | undefined;
+    private sending = false;
     private genPromise: Promise<void> | null = null;
     private toolRounds = 0;
     private disposed = false;
@@ -86,7 +105,19 @@ export class ChatStore {
         return null;
     });
 
-    modelInfo = $derived(this.models.find((m) => m.id === this.current?.model));
+    modelInfo = $derived(this.models.find((m) => m.id === this.model));
+
+    get model(): string {
+        return this.current?.model || this.pendingModel;
+    }
+
+    get params(): ChatParams {
+        return this.current?.params || this.defaults;
+    }
+
+    get thinking(): boolean {
+        return this.params.thinking !== false;
+    }
 
     status = $derived(this.generating ? "streaming" : "ready");
 
@@ -149,6 +180,7 @@ export class ChatStore {
         }
         const model =
             modelOverride ||
+            this.pendingModel ||
             this.current?.model ||
             this.models.find((m) => m.state === "up")?.id ||
             this.models[0]?.id ||
@@ -161,7 +193,7 @@ export class ChatStore {
             pinned: false,
             model,
             systemPrompt: "",
-            params: { temperature: 0.7, top_p: 0.8, max_tokens: 2048, thinking: true },
+            params: { ...this.defaults },
             toolNames: [],
         };
         await this.saveConversation(conv);
@@ -220,13 +252,19 @@ export class ChatStore {
     }
 
     async setModel(model: string): Promise<void> {
-        if (!this.current) return;
+        if (!this.current) {
+            this.pendingModel = model;
+            return;
+        }
         this.current.model = model;
         await this.saveConversation(this.current);
     }
 
     updateParams(patch: Partial<ChatParams>): void {
-        if (!this.current) return;
+        if (!this.current) {
+            this.defaults = { ...this.defaults, ...patch };
+            return;
+        }
         this.current.params = { ...this.current.params, ...patch };
         this.scheduleConversationSave();
     }
@@ -243,6 +281,18 @@ export class ChatStore {
     // ---------------------------------------------------------------- sending
 
     async send(text: string, files: { url: string; mediaType: string; filename?: string; size?: number }[]): Promise<void> {
+        // `generating` is only set after the first IndexedDB writes below, so
+        // a fast second Enter needs its own synchronous guard.
+        if (this.sending || this.generating) return;
+        this.sending = true;
+        try {
+            await this._send(text, files);
+        } finally {
+            this.sending = false;
+        }
+    }
+
+    private async _send(text: string, files: { url: string; mediaType: string; filename?: string; size?: number }[]): Promise<void> {
         if (!this.current) await this.newConversation();
         if (!this.current || this.generating) return;
 
@@ -362,6 +412,9 @@ export class ChatStore {
     async runGeneration(): Promise<void> {
         if (!this.current || this.generating) return;
         const conv = this.current;
+        // Snapshot the history first: the streaming placeholder pushed below
+        // must not become part of its own request.
+        const requestMessages = this.buildMessages();
         const assistant: ChatMessage = {
             id: uid("m"),
             conversationId: conv.id,
@@ -411,12 +464,12 @@ export class ChatStore {
                 delete params.thinking;
                 const body: Record<string, unknown> = {
                     model: conv.model,
-                    messages: this.buildMessages(),
+                    messages: requestMessages,
                     stream: true,
                     stream_options: { include_usage: true },
                     ...params,
                 };
-                if (thinking === false) body.enable_thinking = false;
+                if (thinking !== undefined) body.enable_thinking = thinking !== false;
                 const toolSpecs = this.buildToolSpecs();
                 if (toolSpecs.length) body.tools = toolSpecs;
 
@@ -434,10 +487,16 @@ export class ChatStore {
                     throw new Error(msg);
                 }
                 if (!res.body) throw new Error("empty response body");
+                const headerDiffs = decodeHookDiffs(res.headers.get("X-UI-Hook-Diffs"));
+                if (headerDiffs.length) live.hookDiffs = headerDiffs;
 
                 for await (const raw of sseFrames(res.body)) {
                     const frame = parseFrame(raw);
                     if (frame.done) break;
+                    if (frame.event === "ui-hooks" && Array.isArray(frame.data?.hooks)) {
+                        live.hookDiffs = frame.data.hooks;
+                        continue;
+                    }
                     if (frame.data?.error) throw new Error(frame.data.error.message || String(frame.data.error));
                     if (frame.data?.usage) live.usage = frame.data.usage;
                     const choices = frame.data?.choices;
@@ -482,6 +541,10 @@ export class ChatStore {
                 if (raf) cancelAnimationFrame(raf);
                 flush();
                 live.streaming = false;
+                if (!live.error && !text && !reasoning && !(live.toolCalls || []).length
+                    && live.finishReason !== "stopped") {
+                    live.error = `模型没有返回内容（finish: ${live.finishReason || "?"}）`;
+                }
                 (live.toolCalls || []).forEach((c, i) => {
                     if (!c.id) c.id = `call_${live.id}_${i}`;
                 });

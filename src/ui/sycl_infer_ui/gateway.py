@@ -16,6 +16,7 @@ the worker.
 from __future__ import annotations
 
 import asyncio
+import base64
 import itertools
 import json
 import time
@@ -66,6 +67,29 @@ def _cors(headers: dict[str, str]) -> dict[str, str]:
 
 def _safe_hook_names(outcome_names: list[str]) -> str:
     return ",".join(quote(n, safe="-_.") for n in outcome_names)
+
+
+# A response header is the only channel for a non-streamed reply (and for a
+# hook's short-circuit), so the diff JSON is base64url encoded and bounded.
+MAX_HOOK_DIFF_HEADER = 6144
+
+
+def _encode_hook_diffs(diffs: list[dict[str, Any]]) -> str | None:
+    if not diffs:
+        return None
+    raw = json.dumps(diffs, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if len(raw) > MAX_HOOK_DIFF_HEADER:
+        # Keep the hook names and the reason; the body diff stays in the log.
+        raw = json.dumps(
+            [{"name": d.get("name"), "error": d.get("error") or "diff too large for a header"} for d in diffs],
+            ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        if len(raw) > MAX_HOOK_DIFF_HEADER:
+            return None
+    return base64.urlsafe_b64encode(raw).decode("ascii")
+
+
+def _sse(event: str, data: Any) -> bytes:
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n".encode()
 
 
 class Gateway:
@@ -127,11 +151,12 @@ class Gateway:
         model = str(obj.get("model", "")) if obj else ""
         hook_ms = 0.0
         hook_names: list[str] = []
+        hook_diffs: list[dict[str, Any]] = []
 
         if obj is not None and self.hooks.specs:
             outcome = await self.hooks.run_before_request(
                 obj, request_id=rid, model=model, path=upstream_path, client=source)
-            hook_ms, hook_names = outcome.ms, outcome.names
+            hook_ms, hook_names, hook_diffs = outcome.ms, outcome.names, outcome.diffs
             if outcome.short is not None:
                 status = int(outcome.short.get("status", 200))
                 payload = outcome.short.get("body", {})
@@ -139,9 +164,12 @@ class Gateway:
                     id=rid, t0=t0, model=model or "-", path=upstream_path, stream=False,
                     status=status, duration_ms=(time.time() - t0) * 1000.0,
                     source=source, hook_ms=hook_ms))
-                return JSONResponse(
-                    content=payload, status_code=status,
-                    headers=_cors({"X-UI-Request-Id": rid, "X-UI-Hooks": _safe_hook_names(hook_names)}))
+                short_headers = _cors({"X-UI-Request-Id": rid,
+                                       "X-UI-Hooks": _safe_hook_names(hook_names)})
+                encoded = _encode_hook_diffs(hook_diffs)
+                if encoded:
+                    short_headers["X-UI-Hook-Diffs"] = encoded
+                return JSONResponse(content=payload, status_code=status, headers=short_headers)
             if outcome.body is not obj:
                 obj = outcome.body
                 body = json.dumps(obj, ensure_ascii=False).encode()
@@ -150,11 +178,15 @@ class Gateway:
         resp_headers = {"X-UI-Request-Id": rid}
         if hook_names:
             resp_headers["X-UI-Hooks"] = _safe_hook_names(hook_names)
+        encoded = _encode_hook_diffs(hook_diffs)
+        if encoded:
+            resp_headers["X-UI-Hook-Diffs"] = encoded
         _cors(resp_headers)
 
         if upstream_path in COMPLETION_PATHS and obj is not None:
             return await self._forward_completion(
-                method, url, headers, body, obj, rid, t0, model, source, hook_ms, hook_names, resp_headers)
+                method, url, headers, body, obj, rid, t0, model, source, hook_ms, hook_names,
+                hook_diffs, resp_headers)
 
         content: Any = body if body else (request.stream() if method in ("POST", "PUT", "PATCH") else None)
         return await self._forward_passthrough(
@@ -210,7 +242,7 @@ class Gateway:
     async def _forward_completion(self, method: str, url: str, headers: dict[str, str],
                                   body: bytes, obj: dict[str, Any], rid: str, t0: float,
                                   model: str, source: str, hook_ms: float,
-                                  hook_names: list[str],
+                                  hook_names: list[str], hook_diffs: list[dict[str, Any]],
                                   resp_headers: dict[str, str]) -> Response:
         stream = bool(obj.get("stream"))
         client_include_usage = False
@@ -279,6 +311,8 @@ class Gateway:
 
         out_headers = _response_headers(upstream.headers)
         out_headers.update(resp_headers)
+        # A streamed reply carries the per-hook diffs in an SSE frame instead.
+        out_headers.pop("X-UI-Hook-Diffs", None)
         status = upstream.status_code
         frames = SSEFramer()
         text_parts: list[str] = []
@@ -287,6 +321,8 @@ class Gateway:
         async def gen():
             nonlocal status, text_len
             try:
+                if hook_diffs:
+                    yield _sse("ui-hooks", {"hooks": hook_diffs})
                 async for chunk in upstream.aiter_bytes():
                     for raw in frames.feed(chunk):
                         frame = parse_frame(raw)

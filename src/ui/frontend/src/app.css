@@ -127,3 +127,11 @@
 		@apply font-sans;
 	}
 }
+
+/* Streamdown renders lists as ml-4 + list-outside with no padding, so the
+   marker hangs left of the content box - visibly past the border inside a
+   panel. Give the marker its own inline space instead of a margin. */
+.md-prose :is(ol, ul) {
+    margin-left: 0;
+    padding-left: 1.5rem;
+}

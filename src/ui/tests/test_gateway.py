@@ -215,3 +215,67 @@ async def test_hook_rewrites_the_request_and_is_reported(tmp_path):
         assert "inject" in res.headers["X-UI-Hooks"]
     finally:
         await client.close()
+
+
+HOOK_INJECT = """
+from sycl_infer_ui.plugin import hook, main
+
+@hook("before_request")
+def inject(req, ctx):
+    req.inject_system("CTX")
+
+if __name__ == "__main__":
+    main()
+"""
+
+
+def hook_spec(path):
+    return HookConfig(name="inject", path=str(path), timeout_ms=5000)
+
+
+async def test_stream_prepends_one_meta_frame_per_hook(tmp_path):
+    script = tmp_path / "inject.py"
+    script.write_text(HOOK_INJECT, encoding="utf-8")
+
+    async def handler(request):
+        return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                              stream=Chunks(stream_frames()))
+
+    client = RouterClient("http://router", transport=httpx.MockTransport(handler))
+    hm = HookManager([hook_spec(script)])
+    gw = Gateway(UIConfig(), client, Metrics(), hm)
+    try:
+        req = make_request(b'{"model":"m","messages":[{"role":"user","content":"q"}],"stream":true}')
+        res = await gw.handle(req, "/v1/chat/completions")
+        out = (await read_response(res)).decode()
+        first = out.split("\n\n")[0]
+        assert first.startswith("event: ui-hooks")
+        hooks = json.loads(first.split("data: ", 1)[1])["hooks"]
+        assert [h["name"] for h in hooks] == ["inject"]
+        assert '+  {"role": "system", "content": "CTX"},' in hooks[0]["diff"]
+        # The upstream frames still follow unchanged.
+        assert "data: {\"choices\"" in out
+    finally:
+        await client.close()
+
+
+async def test_non_stream_reports_the_hook_diff_in_a_header(tmp_path):
+    script = tmp_path / "inject.py"
+    script.write_text(HOOK_INJECT, encoding="utf-8")
+
+    async def handler(request):
+        return httpx.Response(200, json={"id": "x", "choices": []})
+
+    client = RouterClient("http://router", transport=httpx.MockTransport(handler))
+    hm = HookManager([hook_spec(script)])
+    gw = Gateway(UIConfig(), client, Metrics(), hm)
+    try:
+        res = await gw.handle(make_request(b'{"model":"m","messages":[]}'), "/v1/chat/completions")
+        encoded = res.headers["x-ui-hook-diffs"]
+        import base64
+        hooks = json.loads(base64.urlsafe_b64decode(encoded))
+        assert hooks[0]["name"] == "inject"
+        assert "CTX" in hooks[0]["diff"]
+        assert res.headers["x-ui-hooks"] == "inject"
+    finally:
+        await client.close()

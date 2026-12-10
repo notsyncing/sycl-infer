@@ -43,7 +43,7 @@
 
             <Select.Root
                 type="single"
-                value={store.current?.model || ""}
+                value={store.model}
                 onValueChange={(v) => void store.setModel(v)}
             >
                 <Select.Trigger class="h-8 w-44 sm:w-56">
