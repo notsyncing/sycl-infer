@@ -5019,7 +5019,12 @@ void engine::q4_handoff_res(int from, int to, int n_tok) {
 }
 
 bool engine::q4_decode_graph_usable(int n_rows, int pos0) const {
-    if (si::env::i32("PF_Q4_DEC_GRAPH", 0) == 0) {
+    // Default ON: the recorded decode graph is correct (test_decode_vs_prefill
+    // 8/8, test_forward 248068, real text Tokyo) and cuts host CPU from ~48 to
+    // ~28 ms/step.  It is wall-neutral on an idle box (the decode is device
+    // bound), but the host saving matters when the CPU is the constraint (server
+    // under load).  Falls back to the direct forward when not usable.
+    if (si::env::i32("PF_Q4_DEC_GRAPH", 1) == 0) {
         return false;
     }
     if (n_rows != 1 || cpu_mode || q4_dec_band_) {

@@ -423,7 +423,7 @@ Model weight bytes (decoded): **20.7 GB experts + 2.05 GB dense + 0.89 GB head =
 * **GPU overlap is a no-go for this model; the ~34 ms is a serial two-card chain.**  Per-card
   spans are ~14.3 ms (layers 0-19) + ~16.5 ms (20-39) + head: they run one after the other, and a
   rebalanced map (`0-21/22-39`, `0-16/17-39`) measured 34.0/34.5 vs 34.2 ms - the total is
-  invariant, as a serial sum must be.  `PF_Q4_DEC_GRAPH=1` is wall-neutral (35.5 vs 34.1), so the
+  invariant, as a serial sum must be.  `PF_Q4_DEC_GRAPH` (default on) cuts host CPU 48->28 ms/step and is wall-neutral on an idle pair (35.5 vs 34.1) but faster under CPU pressure (2-core taskset: 36.1->34.1 ms), so the
   step is device-bound.  A new per-phase ablation set (2026-12-10) prices one step at: dense GEMV
   9.8 ms, token mixer 3.6, routed experts 4.5, shared expert 2.05, PLE 1.5, HC elementwise 2.7,
   LM head 1.75, residual ~10-12 ms.  Expert-parallel is a no-go (experts are 13% and the
