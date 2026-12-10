@@ -591,14 +591,29 @@ decode's host selector reads it.  Measured 2026-12-10, 2x A770,
 `--layer-map 0-19:gpu.0,20-39:gpu.1`, `PF_PREFIX_CACHE=0 PF_MOE_VRAM_MB=22000`,
 AOT, one process per cell:
 
-| prefill tok/s | 1k | 8k | 16k | 64k |
-|---|---:|---:|---:|---:|
-| host selector (`PF_QSA_PF_SEL_DEV=0`) | 1021 | 516 | 465 | 410 |
-| device selector (default) | 1017 | **616** | **575** | **546** |
+| prefill tok/s | 1k | 8k | 16k | 64k | 128k |
+|---|---:|---:|---:|---:|---:|
+| host selector (`PF_QSA_PF_SEL_DEV=0`) | 1021 | 516 | 465 | 410 | 63.7 (i8) |
+| device selector, f16 (`PF_QSA_PF_SEL_DEV=1`) | 1017 | 616 | 575 | 546 | OOM (f16 capacity) |
+| device, i8 + staged (`afd33c7`, default; 128k auto-staged) | 1011 | 637 | **639** | **603** | **438.6** |
+
+**128k needed i8 KV (f16 OOMs on capacity) and the first device selector was
+f16-only, so i8 silently fell back to the host path there — the super-linear
+term (`sel` grew 15.6x for an 8x pool, host re-scoring the whole pool per row,
+64 tok/s / 34 min).**  The fix makes the gather dtype-generic (i8/i4 per-32 fp16
+scale plane, `qsa_half_trunc` reproduces ggml's f16 truncation so the device
+pool is bit-identical) and, past ~80k, stages only the current layer's pool to
+one per-device f16 buffer in 16-row tiles (a per-layer f16 pool does not fit
+beside the 1.3 GB i8 KV + full-residency bank; a 128-row tile is 2^27 work-items
+Level Zero rejects at the final chunk).  Per-chunk total then grows 1.14x
+instead of 340x, `sel` flat at 23-36 ms: **128k 63.7 -> 438.6 tok/s**.  128k is
+now expert-bound (~2 s of the ~2.5 s chunk is the routed-expert prefill); the
+staged `upd` is the last growing QSA term (~15%).
 
 Decode is unchanged (host selector on the synced pool): 22.8 tok/s at 16k,
 17.4 at 64k (the decode QSA `copy` is host-blocked-on-device time, so removing
-it does not move a device-bound step).  The per-chunk device split after the
+it does not move a device-bound MoE step; **long-context tg is MoE-bound, not
+QSA-bound** — see the GPU-overlap blocker in §4.4.3.2).  The per-chunk device split after the
 optimisation (PF_QSA_PF_SYNC, a serialising diagnostic): indexer 177 ms, update
 3, score+topk 30-42, gather+attn enqueue 70, against 262 / 215 / 150-367 / 72
 before.  The 2064-token `test_decode_vs_prefill` case is byte-identical with and
