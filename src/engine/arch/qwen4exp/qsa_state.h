@@ -86,6 +86,13 @@ struct qsa_state {
     // MoE), so it defaults off; `=0` keeps the host ring/pool/selector (the
     // step-2 path).
     bool sel_dev = false;
+    // PF_QSA_PF_SEL_DEV (opt-in): the whole QSA selector for a *prefill chunk*
+    // runs on the device, so the host no longer drains the in-order queue
+    // between the layer's rope and `wo` to run the indexer GEMV, the per-row
+    // score and the host top-k.  Requires sel_dev (the device owns the pool
+    // across prefill and decode) and no prefix-cache checkpoints (the host pool
+    // is not advanced while the device path owns the state).
+    bool pf_sel_dev = false;
     struct idx_slot_dev {
         int dev = -1;
         float * pool = nullptr; // [(max_seq/kp)+1][idx_head_dim]
@@ -169,6 +176,11 @@ struct qsa_state {
         int32_t * htab = nullptr; // pinned staging for the one-time table copy
         float * scores = nullptr; // PF_QSA_SEL_DEV: per-pool selector scores [max_seq/kp+1]
         int32_t * dpools = nullptr; // PF_QSA_SEL_DEV: selected pool ids
+        // PF_QSA_PF_SEL_DEV: per-row scores/pools for a prefill chunk.
+        float * r_scores = nullptr; // [cap_rows][cap_sc_pool]
+        int32_t * r_pools = nullptr; // [cap_rows][512]
+        int cap_rows = 0;
+        int cap_sc_pool = 0;
         int cap_keys = 0;
         int cap_blocks = 0;
         int cap_wave = 0; // prefill rows per compact pool

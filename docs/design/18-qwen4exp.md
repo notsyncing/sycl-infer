@@ -438,6 +438,56 @@ its ~2 080 keys) and the existing paged attention.  Decode is unchanged (its
 113 ms matches the cell without the new path; the 131-149 ms spread of the
 host-prefill cells is the expert bank state the different prefill leaves).
 
+**Stage 4: the whole sparse-prefill selector on the device (`PF_QSA_PF_SEL_DEV`, default on).**
+Stage 3 kept the selector on the host: for every sparse chunk the host drained
+the in-order queue between a layer's rope and its `wo` (the `copy` phase), ran a
+BF16 indexer GEMV, a per-row score and a `std::partial_sort` top-k, then handed
+the ids back for the device attention.  On the 16k 35B cell that is ~836 ms of a
+~2 450 ms chunk (copy 138, gemv 140, upd 34, sel 490, attn 49), and the selector
+is the expensive half because the 2 MB indexer pool is scored once per *row*
+(1 024x per layer) on the host.  Stage 4 moves all four phases onto the card:
+
+* `qsa_indexer_batch_launch` projects the whole chunk: one work-group per token,
+  the `mixed` activation staged in SLM, one sub-group per output row (coalesced
+  weight reads, the activation read once instead of 640x).  Its dot order is the
+  same as `qsa_indexer_launch`, so the prefill q/k agree with the decode
+  indexer.
+* `qsa_idx_update_batch_launch` completes every pool in parallel from its `kp`
+  raw keys instead of walking the chunk on one work-group; only the first pool
+  may straddle `pos0`, and its pre-chunk members are the handed-off ring cells.
+  The final `kp` tokens are written back to the ring afterwards.
+* `qsa_score_rows_launch` scores eight pools per work-group with the q row in
+  SLM and a 32-lane dot (the per-(row,pool) form was latency-bound on a 512-long
+  dependent FMA chain and uncoalesced pool reads).
+* `qsa_topk_rows_launch` runs the same radix select / canonical expansion per
+  row that `PF_QSA_SEL_DEV` uses for decode.
+
+The selected rows feed the existing `qsa_devattn_prefill_run` gather/attention
+without a host `sel` round-trip.  The device ring/pool is the owner while the
+path runs; the host `slot_state` is synced back lazily (`qsa_idx_sync_host`)
+before the host selector/update first touches the slot, so **decode keeps the
+proven host selector** (the path is independent of `PF_QSA_SEL_DEV`).  Each
+batch/rows kernel is compared to its single-token form in
+`test_kernel_units_moe_qsa`; the 2064-token `test_decode_vs_prefill` case is
+byte-identical with and without the path (the `prefill` and `decode` argmaxes
+match to the digit).
+
+Measured 2026-12-10 on 2x A770, `--layer-map 0-19:gpu.0,20-39:gpu.1`,
+`PF_PREFIX_CACHE=0 PF_MOE_VRAM_MB=22000`, one process per cell, AOT:
+
+| prefill tok/s | 1k | 8k | 16k | 64k |
+|---|---:|---:|---:|---:|
+| host selector (`PF_QSA_PF_SEL_DEV=0`) | 1021 | 516 | 465 | 410 |
+| device selector (default) | 1017 | **616** | **575** | **546** |
+
+Decode is unchanged (the host selector runs on the synced pool): 16k 22.8 tok/s,
+64k 17.4 tok/s, 1k 28.5.  Per-chunk device QSA cost at 16k (PF_QSA_PF_SYNC, a
+diagnostic that serialises the queue and so over-counts): indexer 177 ms,
+update 3 ms, score+topk 30-42 ms, gather+attn enqueue 70 ms, against the
+pre-optimisation 262 / 215 / 150-367 / 72.  The remaining indexer cost is the
+weight stream re-read once per token; it is the next target, not a correctness
+question.  `PF_QSA_PF_SYNC` never belongs in a throughput number.
+
 **Correctness and the old f16 rounding caveat (superseded).**  This paragraph
 described the removed host mirror: it used `ggml_float_to_half` (truncating)
 while the device KV store casts to `sycl::half` (round-to-nearest), a one-ulp

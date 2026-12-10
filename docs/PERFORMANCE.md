@@ -553,6 +553,33 @@ GEMV A/B knobs (measured neutral here).  Gates: `test_forward` (argmax 248068),
 through the qwen3vl mmproj (`projection_dim 2048`).  `test_gpu_vs_ref` does not apply - `cpu_ref`
 has no HC/PLE/QSA forward, the same as the 104 GiB model.
 
+**The whole sparse-prefill QSA selector runs on the device** (`PF_QSA_PF_SEL_DEV`,
+default on; `=0` restores the host selector).  The host path drained the queue
+between every attention layer's rope and `wo` and ran a BF16 indexer GEMV, a
+per-row score and a host top-k while the card idled; on the 35B at 16k that was
+~836 ms of a ~2 450 ms 1024-token chunk (copy 138 / gemv 140 / upd 34 / sel 490
+/ attn 49).  The device path runs the indexer (SLM activation, sub-group per
+row), the parallel ring/pool update, a 32-lane per-row score and the per-row
+radix top-k, feeding the existing `qsa_devattn_prefill_run` gather/attention
+with no host `sel` round-trip; the device pool is synced back to the host before
+decode's host selector reads it.  Measured 2026-12-10, 2x A770,
+`--layer-map 0-19:gpu.0,20-39:gpu.1`, `PF_PREFIX_CACHE=0 PF_MOE_VRAM_MB=22000`,
+AOT, one process per cell:
+
+| prefill tok/s | 1k | 8k | 16k | 64k |
+|---|---:|---:|---:|---:|
+| host selector (`PF_QSA_PF_SEL_DEV=0`) | 1021 | 516 | 465 | 410 |
+| device selector (default) | 1017 | **616** | **575** | **546** |
+
+Decode is unchanged (host selector on the synced pool): 22.8 tok/s at 16k,
+17.4 at 64k (the decode QSA `copy` is host-blocked-on-device time, so removing
+it does not move a device-bound step).  The per-chunk device split after the
+optimisation (PF_QSA_PF_SYNC, a serialising diagnostic): indexer 177 ms, update
+3, score+topk 30-42, gather+attn enqueue 70, against 262 / 215 / 150-367 / 72
+before.  The 2064-token `test_decode_vs_prefill` case is byte-identical with and
+without the path; the batch kernels are unit-tested against their single-token
+forms.
+
 #### 4.4.4 Opt-in settings (non-default)
 
 | setting | measured | note |

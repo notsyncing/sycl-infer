@@ -651,6 +651,147 @@ static void test_qsa(queue & q) {
     free(d_qa, q); free(d_pool, q); free(d_sc, q); free(d_scores, q); free(d_pools, q);
 }
 
+// PF_QSA_PF_SEL_DEV batch/rows selectors: compared to the single-token forms
+// (the oracle ladder - the single indexer/update/score/topk already have their
+// own model-free tests above).
+static void test_qsa_indexer_batch(queue & q) {
+    const int K = 64, id = 32, inh = 2, n_rot = 16;
+    const int qrows = inh * id;
+    std::vector<uint16_t> qw((size_t)qrows * K), kw((size_t)id * K);
+    for (size_t i = 0; i < qw.size(); i++) {
+        const float v = rnd((int)i + 3000) * 0.1f;
+        uint32_t b;
+        std::memcpy(&b, &v, 4);
+        qw[i] = (uint16_t)(b >> 16);
+    }
+    for (size_t i = 0; i < kw.size(); i++) {
+        const float v = rnd((int)i + 5000) * 0.1f;
+        uint32_t b;
+        std::memcpy(&b, &v, 4);
+        kw[i] = (uint16_t)(b >> 16);
+    }
+    std::vector<float> x((size_t)2 * K), qn(id);
+    for (int t = 0; t < 2; t++) {
+        for (int i = 0; i < K; i++) x[(size_t)t * K + i] = rnd(i + 7000 + t * 97);
+    }
+    for (int i = 0; i < id; i++) qn[i] = 0.5f + 0.1f * (i % 7);
+    uint16_t * d_qw = dev<uint16_t>(q, qw.size()), *d_kw = dev<uint16_t>(q, kw.size());
+    float * d_x = dev<float>(q, x.size()), *d_qn = dev<float>(q, id);
+    float * d_qo = dev<float>(q, (size_t)2 * qrows), *d_ko = dev<float>(q, (size_t)2 * id);
+    float * d_qo0 = dev<float>(q, qrows), *d_ko0 = dev<float>(q, id);
+    float * d_qo1 = dev<float>(q, qrows), *d_ko1 = dev<float>(q, id);
+    float * d_x0 = dev<float>(q, K), *d_x1 = dev<float>(q, K);
+    up(q, d_qw, qw); up(q, d_kw, kw); up(q, d_x, x); up(q, d_qn, qn);
+    up(q, d_x0, std::vector<float>(x.begin(), x.begin() + K));
+    up(q, d_x1, std::vector<float>(x.begin() + K, x.end()));
+    const float base = 10000.f, eps = 1e-6f;
+    qsa_indexer_launch(q, d_x0, d_qw, d_kw, K, inh, id, n_rot, base, 5, d_qn, d_qo0, d_ko0, eps);
+    qsa_indexer_launch(q, d_x1, d_qw, d_kw, K, inh, id, n_rot, base, 6, d_qn, d_qo1, d_ko1, eps);
+    qsa_indexer_batch_launch(q, d_x, d_qw, d_kw, K, inh, id, n_rot, base, 5, d_qn, d_qo, d_ko, eps, 2);
+    std::vector<float> qo((size_t)2 * qrows), ko((size_t)2 * id), q0(qrows), k0(id), q1(qrows), k1(id);
+    dn(q, qo, d_qo);
+    dn(q, ko, d_ko);
+    dn(q, q0, d_qo0);
+    dn(q, k0, d_ko0);
+    dn(q, q1, d_qo1);
+    dn(q, k1, d_ko1);
+    check_f32("qsa_indexer_batch q0", std::vector<float>(qo.begin(), qo.begin() + qrows), q0, 1e-5, 1e-3);
+    check_f32("qsa_indexer_batch q1", std::vector<float>(qo.begin() + qrows, qo.end()), q1, 1e-5, 1e-3);
+    check_f32("qsa_indexer_batch k0", std::vector<float>(ko.begin(), ko.begin() + id), k0, 1e-5, 1e-3);
+    check_f32("qsa_indexer_batch k1", std::vector<float>(ko.begin() + id, ko.end()), k1, 1e-5, 1e-3);
+    free(d_qw, q); free(d_kw, q); free(d_x, q); free(d_qn, q); free(d_qo, q); free(d_ko, q);
+    free(d_qo0, q); free(d_ko0, q); free(d_qo1, q); free(d_ko1, q); free(d_x0, q); free(d_x1, q);
+}
+
+static void test_qsa_idx_update_batch(queue & q) {
+    const int id = 32, kp = 2, n_rot = 16, n_tok = 4;
+    const float base = 10000.f, eps = 1e-6f;
+    std::vector<float> kraw((size_t)n_tok * id), kn(id);
+    for (size_t i = 0; i < kraw.size(); i++) kraw[i] = rnd((int)i + 1000);
+    for (int i = 0; i < id; i++) kn[i] = 0.6f + 0.1f * (i % 5);
+    float * d_kraw = dev<float>(q, kraw.size()), *d_kn = dev<float>(q, id);
+    float * d_ring_s = dev<float>(q, (size_t)kp * id), *d_pool_s = dev<float>(q, (size_t)4 * id);
+    float * d_ring_b = dev<float>(q, (size_t)kp * id), *d_pool_b = dev<float>(q, (size_t)4 * id);
+    up(q, d_kraw, kraw); up(q, d_kn, kn);
+    q.memset(d_ring_s, 0, (size_t)kp * id * 4);
+    q.memset(d_pool_s, 0, (size_t)4 * id * 4);
+    for (int t = 0; t < n_tok; t++) {
+        float * kt = dev<float>(q, id);
+        q.memcpy(kt, d_kraw + (size_t)t * id, (size_t)id * 4).wait();
+        qsa_idx_update_launch(q, kt, t, d_ring_s, d_pool_s, d_kn, id, kp, n_rot, base, eps);
+        free(kt, q);
+    }
+    q.memset(d_ring_b, 0, (size_t)kp * id * 4);
+    q.memset(d_pool_b, 0, (size_t)4 * id * 4);
+    qsa_idx_update_batch_launch(q, d_kraw, 0, d_ring_b, d_pool_b, d_kn, id, kp, n_rot, base, eps, n_tok);
+    std::vector<float> rs((size_t)kp * id), rb((size_t)kp * id);
+    std::vector<float> ps((size_t)4 * id), pb((size_t)4 * id);
+    dn(q, rs, d_ring_s);
+    dn(q, rb, d_ring_b);
+    dn(q, ps, d_pool_s);
+    dn(q, pb, d_pool_b);
+    check_f32("qsa_idx_update_batch ring", rb, rs, 0.0);
+    check_f32("qsa_idx_update_batch pool", pb, ps, 1e-5, 1e-3);
+    free(d_kraw, q); free(d_kn, q); free(d_ring_s, q); free(d_pool_s, q); free(d_ring_b, q); free(d_pool_b, q);
+}
+
+static void test_qsa_score_rows(queue & q) {
+    const int n_tok = 3, n_pool = 10, id = 32, inh = 2;
+    std::vector<float> qa((size_t)n_tok * inh * id), pool((size_t)n_pool * id);
+    for (size_t i = 0; i < qa.size(); i++) qa[i] = rnd((int)i + 200);
+    for (size_t i = 0; i < pool.size(); i++) pool[i] = rnd((int)i + 900);
+    float * d_qa = dev<float>(q, qa.size()), *d_pool = dev<float>(q, pool.size());
+    float * d_sc = dev<float>(q, (size_t)n_tok * n_pool), *d_one = dev<float>(q, n_pool);
+    up(q, d_qa, qa); up(q, d_pool, pool);
+    qsa_score_rows_launch(q, d_qa, d_pool, n_pool, id, inh, 0.7f, d_sc, n_tok);
+    std::vector<float> sc((size_t)n_tok * n_pool), exp((size_t)n_tok * n_pool);
+    dn(q, sc, d_sc);
+    for (int r = 0; r < n_tok; r++) {
+        qsa_score_launch(q, d_qa + (size_t)r * inh * id, d_pool, n_pool, id, inh, 0.7f, d_one);
+        std::vector<float> row(n_pool);
+        dn(q, row, d_one);
+        for (int p = 0; p < n_pool; p++) exp[(size_t)r * n_pool + p] = row[p];
+    }
+    check_f32("qsa_score_rows vs single", sc, exp, 1e-4, 1e-3);
+    free(d_qa, q); free(d_pool, q); free(d_sc, q); free(d_one, q);
+}
+
+static void test_qsa_topk_rows(queue & q) {
+    const int n_tok = 3, kp = 4, n_pool = 25, n_top_max = 8, pos0 = 100, stride = 64;
+    std::vector<float> scores((size_t)n_tok * n_pool);
+    for (size_t i = 0; i < scores.size(); i++) scores[i] = (float)((int)(i * 37) % 1000) / 1000.f;
+    float * d_scores = dev<float>(q, scores.size());
+    up(q, d_scores, scores);
+    int32_t * d_pools = dev<int32_t>(q, (size_t)n_tok * 512);
+    int32_t * d_counts = dev<int32_t>(q, n_tok);
+    int32_t * d_sel = dev<int32_t>(q, (size_t)n_tok * stride);
+    qsa_topk_rows_launch(q, d_scores, n_pool, n_top_max, kp, pos0, stride, d_pools, d_counts, d_sel, n_tok);
+    std::vector<int32_t> cnt(n_tok), sel((size_t)n_tok * stride);
+    dn(q, cnt, d_counts);
+    dn(q, sel, d_sel);
+    int bad = 0;
+    for (int r = 0; r < n_tok; r++) {
+        const int n_vis = pos0 + r + 1;
+        const int npv = n_vis / kp;
+        const int nt = std::min(npv, n_top_max);
+        const int nsel = nt * kp + (n_vis - npv * kp);
+        int32_t * pp = dev<int32_t>(q, 512), * ss = dev<int32_t>(q, (size_t)nsel);
+        float * sr = dev<float>(q, n_pool);
+        q.memcpy(sr, d_scores + (size_t)r * n_pool, (size_t)n_pool * 4).wait();
+        qsa_topk_launch(q, sr, npv, nt, kp, n_vis, pp, ss);
+        std::vector<int32_t> esel(nsel);
+        dn(q, esel, ss);
+        if (cnt[r] != nsel) bad++;
+        for (int j = 0; j < nsel && j < nsel; j++) {
+            if (sel[(size_t)r * stride + j] != esel[j]) bad++;
+        }
+        free(pp, q); free(ss, q); free(sr, q);
+    }
+    std::printf("%-32s %s\n", "qsa_topk_rows vs single", bad == 0 ? "OK" : "FAIL");
+    if (bad) g_fail++;
+    free(d_scores, q); free(d_pools, q); free(d_counts, q); free(d_sel, q);
+}
+
 int main() {
     try {
         queue q{sycl::gpu_selector_v, sycl::property::queue::in_order()};
@@ -661,6 +802,10 @@ int main() {
         test_qsa(q);
         test_qsa_indexer(q);
         test_qsa_idx_update(q);
+        test_qsa_indexer_batch(q);
+        test_qsa_idx_update_batch(q);
+        test_qsa_score_rows(q);
+        test_qsa_topk_rows(q);
     } catch (const sycl::exception & e) {
         std::printf("SYCL exception: %s\n", e.what());
         return 1;

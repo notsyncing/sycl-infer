@@ -387,6 +387,22 @@ void qsa_score_launch(sycl::queue & q, const float * qact, const float * pool, i
                       float inv, float * scores);
 void qsa_topk_launch(sycl::queue & q, const float * scores, int n_pool, int n_top, int kp, int n_vis, int32_t * pools,
                      int32_t * sel);
+// PF_QSA_PF_SEL_DEV: the whole QSA selector for a prefill chunk on the device,
+// so the host no longer drains the queue between the layer's rope and `wo`.
+// The indexer projection is batched over the chunk's tokens (raw key, plus
+// normed+RoPEd q), the ring/pool update replays the host's per-token order, the
+// score/select run per row, and the result lands in the same sel/counts the
+// ordinary `qsa_devattn_prefill_run` gathers from.
+void qsa_indexer_batch_launch(sycl::queue & q, const float * x, const void * qw, const void * kw, int K, int inh, int id,
+                              int n_rot, float rope_base, int pos0, const float * q_norm, float * qout,
+                              float * kout, float eps, int n_tok);
+void qsa_idx_update_batch_launch(sycl::queue & q, const float * kraw, int pos0, float * ring, float * pool,
+                                 const float * k_norm, int id, int kp, int n_rot, float rope_base, float eps,
+                                 int n_tok);
+void qsa_score_rows_launch(sycl::queue & q, const float * qact, const float * pool, int n_pool, int id, int inh,
+                           float inv, float * scores, int n_tok);
+void qsa_topk_rows_launch(sycl::queue & q, const float * scores, int n_pool, int n_top_max, int kp, int pos0,
+                          int row_stride, int32_t * pools, int32_t * counts, int32_t * sel, int n_tok);
 
 void attn_launch(sycl::queue & q, const float * qbuf, const float * gate, const void * kpool, const void * vpool,
                  float * partials, const int32_t * tables, int n_head, int n_head_kv, int head_dim, int n_splits,

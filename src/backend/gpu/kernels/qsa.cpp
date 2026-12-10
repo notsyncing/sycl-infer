@@ -13,6 +13,8 @@
 #include <cassert>
 #include <climits>
 
+#include <algorithm>
+
 #include "kernels.h"
 #include "kernel_utils.h"
 
@@ -380,6 +382,350 @@ void qsa_topk_launch(queue & q, const float * scores, int n_pool, int n_top, int
             }
             if (i < n_top) {
                 pools[i] = sk[i];
+            }
+        });
+    });
+}
+
+// ---------------------------------------------------------------- batch prefill selector
+// PF_QSA_PF_SEL_DEV.  The host selector drains the in-order queue between a
+// layer's rope and its `wo`, then runs a BF16 indexer GEMV, a per-row score and
+// a top-k on the host while the device idles.  These four kernels move that
+// whole chain onto the card for a prefill chunk.  The values are the same
+// (the ring/pool update replays the host's per-token order, and the score/top-k
+// use the same rank rule as the decode selector), so only fp accumulation
+// order differs from the host path.
+
+// Batched indexer projection: one token's BF16 q/k projection, then q_norm and
+// RoPE on the q rows.  `x` is the live `mixed` activation, [n_tok][K].
+void qsa_indexer_batch_launch(queue & q, const float * x, const void * qw, const void * kw, int K, int inh, int id,
+                              int n_rot, float rope_base, int pos0, const float * q_norm, float * qout,
+                              float * kout, float eps, int n_tok) {
+    if (K <= 0 || inh <= 0 || id <= 0 || n_tok <= 0) {
+        return;
+    }
+    const int qrows = inh * id;
+    const int rows = qrows + id;
+    const uint16_t * QW = (const uint16_t *)qw;
+    const uint16_t * KW = (const uint16_t *)kw;
+    // One work-group per token, x staged in SLM, one sub-group per output row.
+    // The activation is read from global once per token (the per-row form read
+    // it 640x and was bandwidth-bound), and each row's dot is split over the
+    // 32 lanes so the weight read is coalesced - the single-thread serial dot
+    // was latency-bound on the weight loads and ~4x slower.
+    constexpr int WG = 256;
+    q.submit([&](handler & h) {
+        local_accessor<float, 1> xs((size_t)K, h);
+        h.parallel_for(nd_range<1>((size_t)n_tok * WG, WG), [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+            const int t = (int)it.get_group(0);
+            const auto sg = it.get_sub_group();
+            const int lane = (int)sg.get_local_id();
+            const int sgi = (int)it.get_local_id(0) / 32;
+            const float * xt = x + (size_t)t * K;
+            for (int i = (int)it.get_local_id(0); i < K; i += WG) {
+                xs[i] = xt[i];
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+            for (int r = sgi; r < rows; r += WG / 32) {
+                const uint16_t * w = r < qrows ? QW + (size_t)r * K : KW + (size_t)(r - qrows) * K;
+                float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+                int k = lane;
+                for (; k + 96 < K; k += 128) {
+                    a0 += qsa_bf2f(w[k]) * xs[k];
+                    a1 += qsa_bf2f(w[k + 32]) * xs[k + 32];
+                    a2 += qsa_bf2f(w[k + 64]) * xs[k + 64];
+                    a3 += qsa_bf2f(w[k + 96]) * xs[k + 96];
+                }
+                for (; k < K; k += 32) {
+                    a0 += qsa_bf2f(w[k]) * xs[k];
+                }
+                float s = reduce_over_group(sg, (a0 + a1) + (a2 + a3), sycl::plus<float>());
+                if (lane == 0) {
+                    if (r < qrows) {
+                        qout[(size_t)t * qrows + r] = s;
+                    } else {
+                        kout[(size_t)t * id + (r - qrows)] = s;
+                    }
+                }
+            }
+        });
+    });
+    q.parallel_for(range<1>((size_t)n_tok * (size_t)inh), [=](sycl::id<1> gi) {
+        const int t = (int)gi / inh;
+        const int h = (int)gi % inh;
+        float * p = qout + (size_t)t * qrows + (size_t)h * id;
+        float ss = 0.f;
+        for (int i = 0; i < id; i++) {
+            ss += p[i] * p[i];
+        }
+        const float s = 1.f / sycl::sqrt(ss / (float)id + eps);
+        for (int i = 0; i < id; i++) {
+            p[i] = p[i] * s * q_norm[i];
+        }
+        const int half = n_rot / 2;
+        const float log2_base = sycl::log2(rope_base);
+        const int pos = pos0 + t;
+        for (int i = 0; i < half; i++) {
+            const float ang = (float)pos * sycl::exp2(-2.0f * i / (float)n_rot * log2_base);
+            const float c = sycl::cos(ang), sn = sycl::sin(ang);
+            const float x0 = p[i], x1 = p[i + half];
+            p[i] = x0 * c - x1 * sn;
+            p[i + half] = x0 * sn + x1 * c;
+        }
+    });
+}
+
+// Batched ring/pool update.  One work-group walks the chunk's tokens in order
+// (the ring is `kp` entries indexed by pos % kp, so a pool completion reads the
+// kp most recent raw keys exactly as the host does).  `kraw` is [n_tok][id].
+void qsa_idx_update_batch_launch(queue & q, const float * kraw, int pos0, float * ring, float * pool,
+                                 const float * k_norm, int id, int kp, int n_rot, float rope_base, float eps,
+                                 int n_tok) {
+    if (id <= 0 || id > 256 || kp <= 1 || n_tok <= 0) {
+        return;
+    }
+    // Pools are independent: each completes from its kp raw keys (positions
+    // p*kp .. p*kp+kp-1), so one work-item per (pool, dim) averages in parallel.
+    // The first pool may straddle pos0; its members before pos0 are the handed-
+    // off ring cells (already f16-rounded), the rest are this chunk's `kraw`.
+    // The ring is rewritten afterwards, so the pool pass reads the old values.
+    const int p0 = pos0 / kp;
+    const int pl = (pos0 + n_tok) / kp - 1;
+    const int npools = pl - p0 + 1;
+    if (npools > 0) {
+        q.parallel_for(range<1>((size_t)npools * (size_t)id), [=](sycl::id<1> gi) {
+            const int p = p0 + (int)(gi / (size_t)id);
+            const int d = (int)(gi % (size_t)id);
+            float acc = 0.f;
+            for (int j = 0; j < kp; j++) {
+                const int qpos = p * kp + j;
+                if (qpos < pos0) {
+                    acc += ring[(size_t)(qpos % kp) * id + d]; // stored f16-rounded
+                } else {
+                    acc += ggml_half_to_float(ggml_float_to_half(kraw[(size_t)(qpos - pos0) * id + d]));
+                }
+            }
+            pool[(size_t)p * id + d] = (1.0f / (float)kp) * acc;
+        });
+        // k_norm + RoPE per completed pool (independent, one work-item each).
+        q.parallel_for(range<1>((size_t)npools), [=](sycl::id<1> pi) {
+            const int p = p0 + (int)pi;
+            float * pp = pool + (size_t)p * id;
+            float ss = 0.f;
+            for (int j = 0; j < id; j++) {
+                ss += pp[j] * pp[j];
+            }
+            const float s = 1.f / sycl::sqrt(ss / (float)id + eps);
+            for (int j = 0; j < id; j++) {
+                pp[j] = pp[j] * s * k_norm[j];
+            }
+            const int half = n_rot / 2;
+            const float log2_base = sycl::log2(rope_base);
+            const int rpos = p * kp; // the pool's RoPE position: last token - (kp-1)
+            for (int i = 0; i < half; i++) {
+                const float ang = (float)rpos * sycl::exp2(-2.0f * i / (float)n_rot * log2_base);
+                const float c = sycl::cos(ang), sn = sycl::sin(ang);
+                const float x0 = pp[i], x1 = pp[i + half];
+                pp[i] = x0 * c - x1 * sn;
+                pp[i + half] = x0 * sn + x1 * c;
+            }
+            for (int j = 0; j < id; j++) {
+                pp[j] = ggml_half_to_float(ggml_float_to_half(pp[j]));
+            }
+        });
+    }
+    // Ring: only the last min(n_tok, kp) tokens are needed for the next partial
+    // group; their slots are distinct, so they can be written in parallel.
+    const int nw = std::min(n_tok, kp);
+    q.parallel_for(range<1>((size_t)nw * (size_t)id), [=](sycl::id<1> gi) {
+        const int t = n_tok - nw + (int)(gi / (size_t)id);
+        const int d = (int)(gi % (size_t)id);
+        const int pos = pos0 + t;
+        ring[(size_t)(pos % kp) * id + d] = ggml_half_to_float(ggml_float_to_half(kraw[(size_t)t * id + d]));
+    });
+}
+
+// Per-row pool score for a prefill chunk: scores[r][p] =
+// sum_h max(dot(q[r][h], pool[p]), 0) * inv.  `qact` is [n_tok][inh*id].
+// One work-group per (row, 8-pool block): the q row is staged in SLM once and
+// reused by the 8 sub-groups, each of which scores one pool with a 32-lane dot
+// (the per-(row,pool) serial form was latency-bound on a 512-long dependent
+// FMA chain and the uncoalesced pool reads).
+void qsa_score_rows_launch(queue & q, const float * qact, const float * pool, int n_pool, int id, int inh, float inv,
+                           float * scores, int n_tok) {
+    if (n_pool <= 0 || id <= 0 || inh <= 0 || n_tok <= 0) {
+        return;
+    }
+    constexpr int WG = 256;
+    constexpr int NPS = WG / 32; // 8 pools per work-group
+    const int blocks = (n_pool + NPS - 1) / NPS;
+    const int qn = inh * id;
+    q.submit([&](handler & h) {
+        local_accessor<float, 1> qs((size_t)qn, h);
+        h.parallel_for(nd_range<1>((size_t)n_tok * (size_t)blocks * WG, WG), [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+            const int wid = (int)it.get_group(0);
+            const int row = wid / blocks;
+            const int pb = wid % blocks;
+            const auto sg = it.get_sub_group();
+            const int lane = (int)sg.get_local_id();
+            const int sgi = (int)it.get_local_id(0) / 32;
+            const float * qr = qact + (size_t)row * qn;
+            for (int i = (int)it.get_local_id(0); i < qn; i += WG) {
+                qs[i] = qr[i];
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+            const int p = pb * NPS + sgi;
+            if (p >= n_pool) {
+                return;
+            }
+            const float * pl = pool + (size_t)p * id;
+            float s = 0.f;
+            for (int h = 0; h < inh; h++) {
+                float d = 0.f;
+                for (int k = lane; k < id; k += 32) {
+                    d += qs[(size_t)h * id + k] * pl[k];
+                }
+                d = reduce_over_group(sg, d, sycl::plus<float>());
+                s += d > 0.f ? d : 0.f;
+            }
+            if (lane == 0) {
+                scores[(size_t)row * n_pool + (size_t)p] = s * inv;
+            }
+        });
+    });
+}
+
+// Per-row selector: the same radix select / canonical expansion as
+// qsa_topk_launch, but each work-group owns one row.  Row r is at position
+// pos0+r, so n_vis/n_pool_vis/n_top are derived, not passed.  A row whose pool
+// count is within the budget is dense-equivalent and selects every key.
+void qsa_topk_rows_launch(queue & q, const float * scores, int n_pool, int n_top_max, int kp, int pos0, int row_stride,
+                          int32_t * pools, int32_t * counts, int32_t * sel, int n_tok) {
+    if (n_tok <= 0 || n_pool <= 0 || n_top_max <= 0 || kp <= 1) {
+        return;
+    }
+    constexpr int WG = 256;
+    q.submit([&](handler & h) {
+        local_accessor<uint32_t, 1> hist(256, h);
+        local_accessor<uint64_t, 1> lprefix(1, h);
+        local_accessor<int, 1> lrem(1, h);
+        local_accessor<int, 1> lpos(1, h);
+        h.parallel_for(nd_range<2>(range<2>((size_t)n_tok, WG), range<2>(1, WG)), [=](nd_item<2> it) {
+            const int r = (int)it.get_global_id(0);
+            const int lane = (int)it.get_local_id(1);
+            const int n_vis = pos0 + r + 1;
+            const int n_pool_vis = n_vis / kp;
+            const int n_top = std::min(n_pool_vis, n_top_max);
+            const float * sc = scores + (size_t)r * n_pool;
+            int32_t * selr = sel + (size_t)r * row_stride;
+            int32_t * poolr = pools + (size_t)r * 512;
+            if (n_pool_vis <= n_top_max) {
+                for (int j = lane; j < n_vis; j += WG) {
+                    selr[j] = j;
+                }
+                if (lane == 0) {
+                    counts[r] = n_vis;
+                }
+                return;
+            }
+            if (lane == 0) {
+                lprefix[0] = 0;
+                lrem[0] = n_top;
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+            for (int shift = 56; shift >= 0; shift -= 8) {
+                for (int i = lane; i < 256; i += WG) {
+                    hist[i] = 0;
+                }
+                it.barrier(sycl::access::fence_space::local_space);
+                const uint64_t mask = shift == 56 ? 0ULL : (~0ULL << (shift + 8));
+                const uint64_t pref = lprefix[0];
+                for (int c = lane; c < n_pool_vis; c += WG) {
+                    const uint64_t key = qsa_rank_key(sc[c], c);
+                    if ((key & mask) != pref) {
+                        continue;
+                    }
+                    const uint32_t b = (uint32_t)((key >> shift) & 0xff);
+                    sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
+                                     sycl::access::address_space::local_space>
+                        a(hist[b]);
+                    a.fetch_add(1);
+                }
+                it.barrier(sycl::access::fence_space::local_space);
+                if (lane == 0) {
+                    const int rem = lrem[0];
+                    int acc = 0, b = -1;
+                    for (int xb = 255; xb >= 0; --xb) {
+                        acc += (int)hist[xb];
+                        if (acc >= rem) {
+                            b = xb;
+                            break;
+                        }
+                    }
+                    if (b >= 0) {
+                        lprefix[0] |= (uint64_t)(uint32_t)b << shift;
+                        lrem[0] = rem - (acc - (int)hist[b]);
+                    }
+                }
+                it.barrier(sycl::access::fence_space::local_space);
+            }
+            const uint64_t cutoff = lprefix[0];
+            if (lane == 0) {
+                lpos[0] = 0;
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+            for (int c = lane; c < n_pool_vis; c += WG) {
+                const uint64_t key = qsa_rank_key(sc[c], c);
+                if (key < cutoff) {
+                    continue;
+                }
+                sycl::atomic_ref<int, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
+                                 sycl::access::address_space::local_space>
+                    a(lpos[0]);
+                const int slot = a.fetch_add(1);
+                if (slot < n_top) {
+                    poolr[slot] = (int32_t)c;
+                }
+            }
+            if (lane == 0) {
+                counts[r] = n_top * kp + (n_vis - n_pool_vis * kp);
+            }
+        });
+    });
+    // Sort each row's <=512 selected pools by index, then expand into `sel`
+    // (complete pools ascending, then the incomplete tail).
+    q.submit([&](handler & h) {
+        local_accessor<int32_t, 1> sk(512, h);
+        h.parallel_for(nd_range<2>(range<2>((size_t)n_tok, 512), range<2>(1, 512)), [=](nd_item<2> it) {
+            const int r = (int)it.get_global_id(0);
+            const int i = (int)it.get_local_id(1);
+            const int n_vis = pos0 + r + 1;
+            const int n_pool_vis = n_vis / kp;
+            const int n_top = std::min(n_pool_vis, n_top_max);
+            if (n_pool_vis <= n_top_max) {
+                return; // dense rows were written by the previous kernel
+            }
+            const int32_t * poolr = pools + (size_t)r * 512;
+            int32_t * selr = sel + (size_t)r * row_stride;
+            sk[i] = i < n_top ? poolr[i] : INT_MAX;
+            it.barrier(sycl::access::fence_space::local_space);
+            for (int k = 2; k <= 512; k <<= 1) {
+                for (int j = k >> 1; j > 0; j >>= 1) {
+                    const int partner = i ^ j;
+                    if (partner > i) {
+                        const bool asc = ((i & k) == 0);
+                        const int32_t a = sk[i], b = sk[partner];
+                        if (asc ? (a > b) : (a < b)) {
+                            sk[i] = b;
+                            sk[partner] = a;
+                        }
+                    }
+                    it.barrier(sycl::access::fence_space::local_space);
+                }
+            }
+            const int nsel = n_top * kp + (n_vis - n_pool_vis * kp);
+            for (int j = i; j < nsel; j += 512) {
+                selr[j] = j < n_top * kp ? sk[j / kp] * kp + (j % kp) : n_pool_vis * kp + (j - n_top * kp);
             }
         });
     });

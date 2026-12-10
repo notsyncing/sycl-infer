@@ -634,6 +634,19 @@ struct engine {
     // chunk; gather/attend/combine run on the device in `cap_wave`-row waves.
     void qsa_devattn_prefill_run(int a, int dev, int n_tok, int slot, const int32_t * hsel, const int32_t * hcnt,
                                  const float * qbuf, float * attn_out);
+    // PF_QSA_PF_SEL_DEV: the selection is already on the device (d.dsel /
+    // d.dcounts, filled by qsa_topk_rows_launch), so this is the same
+    // gather/attend/combine without the host `sel`/`cnt` H2D.
+    void qsa_devattn_prefill_run_dev(int a, int dev, int n_tok, int slot, const float * qbuf, float * attn_out);
+    // PF_QSA_PF_SEL_DEV scratch: per-row pool scores and selected-pool ids.
+    void qsa_pf_sel_ensure(int dev, int n_tok, int n_pool);
+    // PF_QSA_PF_SEL_DEV: hand the host pool/ring for (layer a, slot) to the
+    // device the first time the device selector owns it.
+    void qsa_idx_handoff(int a, int slot, int dev, int pos);
+    // PF_QSA_PF_SEL_DEV: copy the device-owned pool/ring back to the host
+    // `slot_state` before the host selector/update consumes it (decode, or a
+    // prefill fallback).  `pos` is the first position the host will write.
+    void qsa_idx_sync_host(int a, int slot, int dev, int pos);
     void qsa_apply_update(int a, const layer_t & L, int n_tok, const int * posv, const int * slotv,
                           const float * mixed_host, float * qpos, bool with_q,
                           const float * iq_pre = nullptr, const float * ik_pre = nullptr,

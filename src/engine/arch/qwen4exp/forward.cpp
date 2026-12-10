@@ -296,6 +296,16 @@ void engine::q4_alloc() {
                             "%d pools <= 512, idx_head_dim %d <= 256)\n",
                     q4_hp(hp).idx_top_k / kp_cfg, q4_hp(hp).idx_head_dim);
         }
+        // PF_QSA_PF_SEL_DEV (default on after validation): the whole sparse-
+        // prefill selector on the device.  It is independent of the decode
+        // device selector: the device pool is synced back to the host before the
+        // host path consumes it (see qsa_idx_sync_host), so decode keeps the
+        // proven host selector.  =0 restores the host selector/indexer/update.
+        const int pf_sel_env = SI_ENV_I32("PF_QSA_PF_SEL_DEV", 1);
+        q4x_.qsa.pf_sel_dev = pf_sel_env != 0 && q4x_.qsa.devattn && sel_cap;
+        if (pf_sel_env != 0 && !q4x_.qsa.pf_sel_dev) {
+            si::logf("[q4] QSA: device prefill selector disabled (needs PF_QSA_DEVATTN and the same caps)\n");
+        }
         // Sparse prefill on the device (the selector stays on the host).  The
         // wave is bounded by kMaxB because the scratch step_info is kMaxB rows.
         q4x_.qsa.pf_dev = SI_ENV_I32("PF_QSA_PF_DEV", 1) != 0;

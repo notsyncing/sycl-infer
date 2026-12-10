@@ -230,8 +230,71 @@ void attn_head_avx512_h(const float * q, const uint16_t * kbase, const uint16_t 
 
 // Serial on purpose: 512 pools x 4 heads x 128 values is ~2.7 us for a layer
 // with AVX-512, below the cost of waking the thread pool once per layer.
+//
+// The shipped geometry is id=128, inh=4.  The naive form calls dot_avx512 once
+// per head, so the 512 B pool row is read from memory four times per pool and
+// the 1024-row prefill selector is bandwidth-bound on those redundant reads.
+// The k4 form below loads each pool block once and feeds all four heads from
+// registers; the per-head accumulator/bank layout is exactly dot_avx512's
+// (blocks 0..3 -> banks 0..3, blocks 4..7 -> banks 0..3) and the reduce tree is
+// the same, so the scores are bit-identical to the per-head form.
 __attribute__((target("avx512f,avx512bw,avx512vl"))) void score_pools_avx512(
     const float * q, const float * pool, int n_pool, int id, int inh, float inv, float * scores) {
+    if (id == 128 && inh == 4) {
+        const float * q1 = q + 128, *q2 = q + 256, *q3 = q + 384;
+        for (int p = 0; p < n_pool; p++) {
+            const float * pp = pool + (size_t)p * 128;
+            __m512 a00 = _mm512_setzero_ps(), a01 = _mm512_setzero_ps(), a02 = _mm512_setzero_ps(),
+                   a03 = _mm512_setzero_ps();
+            __m512 a10 = _mm512_setzero_ps(), a11 = _mm512_setzero_ps(), a12 = _mm512_setzero_ps(),
+                   a13 = _mm512_setzero_ps();
+            __m512 a20 = _mm512_setzero_ps(), a21 = _mm512_setzero_ps(), a22 = _mm512_setzero_ps(),
+                   a23 = _mm512_setzero_ps();
+            __m512 a30 = _mm512_setzero_ps(), a31 = _mm512_setzero_ps(), a32 = _mm512_setzero_ps(),
+                   a33 = _mm512_setzero_ps();
+#pragma unroll
+            for (int blk = 0; blk < 8; ++blk) {
+                const float * ppb = pp + blk * 16;
+                const __m512 pv = _mm512_loadu_ps(ppb);
+                const int b = blk & 3;
+                const __m512 qv0 = _mm512_loadu_ps(q + blk * 16);
+                const __m512 qv1 = _mm512_loadu_ps(q1 + blk * 16);
+                const __m512 qv2 = _mm512_loadu_ps(q2 + blk * 16);
+                const __m512 qv3 = _mm512_loadu_ps(q3 + blk * 16);
+                if (b == 0) {
+                    a00 = _mm512_fmadd_ps(qv0, pv, a00);
+                    a10 = _mm512_fmadd_ps(qv1, pv, a10);
+                    a20 = _mm512_fmadd_ps(qv2, pv, a20);
+                    a30 = _mm512_fmadd_ps(qv3, pv, a30);
+                } else if (b == 1) {
+                    a01 = _mm512_fmadd_ps(qv0, pv, a01);
+                    a11 = _mm512_fmadd_ps(qv1, pv, a11);
+                    a21 = _mm512_fmadd_ps(qv2, pv, a21);
+                    a31 = _mm512_fmadd_ps(qv3, pv, a31);
+                } else if (b == 2) {
+                    a02 = _mm512_fmadd_ps(qv0, pv, a02);
+                    a12 = _mm512_fmadd_ps(qv1, pv, a12);
+                    a22 = _mm512_fmadd_ps(qv2, pv, a22);
+                    a32 = _mm512_fmadd_ps(qv3, pv, a32);
+                } else {
+                    a03 = _mm512_fmadd_ps(qv0, pv, a03);
+                    a13 = _mm512_fmadd_ps(qv1, pv, a13);
+                    a23 = _mm512_fmadd_ps(qv2, pv, a23);
+                    a33 = _mm512_fmadd_ps(qv3, pv, a33);
+                }
+            }
+            const float d0 = _mm512_reduce_add_ps(_mm512_add_ps(_mm512_add_ps(a00, a01), _mm512_add_ps(a02, a03)));
+            const float d1 = _mm512_reduce_add_ps(_mm512_add_ps(_mm512_add_ps(a10, a11), _mm512_add_ps(a12, a13)));
+            const float d2 = _mm512_reduce_add_ps(_mm512_add_ps(_mm512_add_ps(a20, a21), _mm512_add_ps(a22, a23)));
+            const float d3 = _mm512_reduce_add_ps(_mm512_add_ps(_mm512_add_ps(a30, a31), _mm512_add_ps(a32, a33)));
+            float s = d0 > 0.f ? d0 : 0.f;
+            s += d1 > 0.f ? d1 : 0.f;
+            s += d2 > 0.f ? d2 : 0.f;
+            s += d3 > 0.f ? d3 : 0.f;
+            scores[(size_t)p] = s * inv;
+        }
+        return;
+    }
     for (int p = 0; p < n_pool; p++) {
         float s = 0.f;
         for (int h = 0; h < inh; h++) {
