@@ -349,7 +349,9 @@ void qk_norm_rope_launch(sycl::queue & q, float * qbuf, float * kbuf, float * vb
 // the scratch step_info that presents them as a one-row sequence.
 void qsa_sinfo_launch(sycl::queue & q, step_info * info, int nsel);
 void qsa_gather_launch(sycl::queue & q, const void * kpool, const void * vpool, const int32_t * tables,
-                       const int32_t * sel, int nsel, int n_kv, int head_dim, int block_size, void * ck, void * cv);
+                       const int32_t * sel, int nsel, int n_kv, int head_dim, int block_size, void * ck, void * cv,
+                       const void * kscales = nullptr, const void * vscales = nullptr, void * cks = nullptr,
+                       void * cvs = nullptr, int krow_bytes = 0, int vrow_bytes = 0, int nq = 0);
 // QSA sparse prefill (PF_QSA_PF_DEV): the selector stays on the host and the
 // attention runs on the device for a `n_rows`-row wave.  The scratch step_info
 // presents each row as a one-token sequence whose position is its selected-key
@@ -358,7 +360,9 @@ void qsa_gather_launch(sycl::queue & q, const void * kpool, const void * vpool, 
 void qsa_sinfo_multi_launch(sycl::queue & q, step_info * info, const int32_t * counts, int n_rows);
 void qsa_gather_rows_launch(sycl::queue & q, const void * kpool, const void * vpool, const int32_t * src_table,
                             const int32_t * sel, const int32_t * counts, int row_stride, int cap_blocks, int n_rows,
-                            int n_kv, int head_dim, int block_size, void * ck, void * cv);
+                            int n_kv, int head_dim, int block_size, void * ck, void * cv,
+                            const void * kscales = nullptr, const void * vscales = nullptr, void * cks = nullptr,
+                            void * cvs = nullptr, int krow_bytes = 0, int vrow_bytes = 0, int nq = 0);
 // QSA device indexer (PF_QSA_IDX_DEV): a BF16 GEMV of the two indexer
 // projections over one token, then q_norm + RoPE on the q rows.  `x` is the
 // live `mixed` activation (device USM), `qw`/`kw` are the uploaded BF16
@@ -381,9 +385,9 @@ void qsa_indexer_launch(sycl::queue & q, const float * x, const void * qw, const
 //     select, sorts the selected pools by index, then expands them into the
 //     selected key list (complete pools plus the incomplete tail) exactly as
 //     the host selector's `sel`.
-void qsa_idx_update_launch(sycl::queue & q, const float * kraw, int pos, float * ring, float * pool,
+void qsa_idx_update_launch(sycl::queue & q, const float * kraw, int pos, sycl::half * ring, sycl::half * pool,
                            const float * k_norm, int id, int kp, int n_rot, float rope_base, float eps);
-void qsa_score_launch(sycl::queue & q, const float * qact, const float * pool, int n_pool, int id, int inh,
+void qsa_score_launch(sycl::queue & q, const float * qact, const sycl::half * pool, int n_pool, int id, int inh,
                       float inv, float * scores);
 void qsa_topk_launch(sycl::queue & q, const float * scores, int n_pool, int n_top, int kp, int n_vis, int32_t * pools,
                      int32_t * sel);
@@ -396,10 +400,10 @@ void qsa_topk_launch(sycl::queue & q, const float * scores, int n_pool, int n_to
 void qsa_indexer_batch_launch(sycl::queue & q, const float * x, const void * qw, const void * kw, int K, int inh, int id,
                               int n_rot, float rope_base, int pos0, const float * q_norm, float * qout,
                               float * kout, float eps, int n_tok);
-void qsa_idx_update_batch_launch(sycl::queue & q, const float * kraw, int pos0, float * ring, float * pool,
-                                 const float * k_norm, int id, int kp, int n_rot, float rope_base, float eps,
-                                 int n_tok);
-void qsa_score_rows_launch(sycl::queue & q, const float * qact, const float * pool, int n_pool, int id, int inh,
+void qsa_idx_update_batch_launch(sycl::queue & q, const float * kraw, int pos0, sycl::half * ring, sycl::half * pool,
+                                 float * poolf, const float * k_norm, int id, int kp, int n_rot, float rope_base,
+                                 float eps, int n_tok);
+void qsa_score_rows_launch(sycl::queue & q, const float * qact, const sycl::half * pool, int n_pool, int id, int inh,
                            float inv, float * scores, int n_tok);
 void qsa_topk_rows_launch(sycl::queue & q, const float * scores, int n_pool, int n_top_max, int kp, int pos0,
                           int row_stride, int32_t * pools, int32_t * counts, int32_t * sel, int n_tok);

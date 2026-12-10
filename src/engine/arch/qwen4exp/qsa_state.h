@@ -93,11 +93,21 @@ struct qsa_state {
     // across prefill and decode) and no prefix-cache checkpoints (the host pool
     // is not advanced while the device path owns the state).
     bool pf_sel_dev = false;
+    // PF_QSA_PF_STAGED: the prefill selector keeps ONE staged pool per device
+    // (host-authoritative, f16, copied per layer) instead of the per-(layer,
+    // slot) f16 pools.  The per-layer form is faster (no host round-trip) but
+    // its footprint grows with ctx (42 MB/card at 128k); the staged form is
+    // ~8 MB.  Auto-selected by context depth; PF_QSA_PF_STAGED=0/1 forces it.
+    bool pf_staged = false;
     struct idx_slot_dev {
         int dev = -1;
-        float * pool = nullptr; // [(max_seq/kp)+1][idx_head_dim]
-        float * ring = nullptr; // [kp][idx_head_dim]
-        bool ready = false;     // host pool/ring handed off
+        // f16: the pool values are already f16-rounded (the host stores
+        // ggml_half_to_float(ggml_float_to_half(...))), so f16 storage is
+        // bit-identical and halves the VRAM the device selector needs.  At 128k
+        // the 128k KV + expert bank leave no room for the f32 form.
+        sycl::half * pool = nullptr; // [(max_seq/kp)+1][idx_head_dim]
+        sycl::half * ring = nullptr; // [kp][idx_head_dim]
+        bool ready = false;          // host pool/ring handed off
     };
     std::vector<std::vector<std::unique_ptr<idx_slot_dev>>> idx_slot;
     // Per-device pinned handoff staging for the host -> device pool/ring copy
@@ -170,12 +180,28 @@ struct qsa_state {
         int dev = -1;
         sycl::half * ck = nullptr;
         sycl::half * cv = nullptr;
-        int32_t * dsel = nullptr;  // [kMaxB*kMaxT][cap_keys]
-        int32_t * dcounts = nullptr; // [kMaxB*kMaxT] selected-key count per row
+        // i8/i4 KV: the compact pool carries the same per-32 fp16 scale plane
+        // as the paged pool, so the ordinary (scale-aware) attention kernel can
+        // read it; f16/bf16/f32 leave these null.
+        sycl::half * cks = nullptr;
+        sycl::half * cvs = nullptr;
+        int32_t * dsel = nullptr;  // [id_rows][cap_keys] (whole chunk per-layer, one tile staged)
+        int32_t * dcounts = nullptr; // [id_rows] selected-key count per row
         int32_t * tab = nullptr; // identity compact block table (device)
         int32_t * htab = nullptr; // pinned staging for the one-time table copy
         float * scores = nullptr; // PF_QSA_SEL_DEV: per-pool selector scores [max_seq/kp+1]
         int32_t * dpools = nullptr; // PF_QSA_SEL_DEV: selected pool ids
+        // PF_QSA_PF_SEL_DEV: the *current* layer's selector pool, staged to the
+        // device for the score kernel and overwritten per layer.  The host pool
+        // is authoritative (the host update runs every chunk), so this is one
+        // buffer per device, not one per (layer, slot); at 128k the 128k KV +
+        // full expert residency leave only ~20 MB of device headroom and the
+        // per-layer pools did not fit.
+        sycl::half * pool_stage = nullptr; // [max_seq/kp + 2][idx_head_dim]
+        int cap_pool_stage = 0;
+        // f32 scratch for the per-layer device update's completed-pool average
+        // (the norm/RoPE stage reads it back in f32).  One per device.
+        float * poolf = nullptr; // [kMaxB*kMaxT/kp + 2][idx_head_dim]
         // PF_QSA_PF_SEL_DEV: per-row scores/pools for a prefill chunk.
         float * r_scores = nullptr; // [cap_rows][cap_sc_pool]
         int32_t * r_pools = nullptr; // [cap_rows][512]

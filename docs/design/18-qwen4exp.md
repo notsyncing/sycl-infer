@@ -488,6 +488,49 @@ pre-optimisation 262 / 215 / 150-367 / 72.  The remaining indexer cost is the
 weight stream re-read once per token; it is the next target, not a correctness
 question.  `PF_QSA_PF_SYNC` never belongs in a throughput number.
 
+**i8 KV and the long-context staged selector pool (128k).**  Stage 4 originally required f16
+KV: the compact gather copied `sycl::half` and the compact pool was allocated f16-sized, so the
+128k cell - which must run **i8** because f16 KV OOMs - silently fell back to the host selector
+and the host attention.  At 128k that host path is **63.7 tok/s** (measured 2026-12-11, same
+binary, `PF_QSA_PF_SEL_DEV=0 PF_QSA_PF_DEV=0`): the host `sel` grows 0.9 s -> 14.6 s/chunk as the
+pool grows 4k -> 32k (it re-scores the whole pool once per row and re-reads it from RAM) and the
+host attention is ~7 s/chunk, so the prefill takes ~34 min.  Two changes fix it:
+
+* **The compact gather is dtype-generic.**  `qsa_gather_launch` / `qsa_gather_rows_launch` take
+  the per-row byte count and the i8/i4 per-32 fp16 scale plane, and the compact pool is
+  allocated in the native dtype.  The ordinary scale-aware attention kernel reads it with the
+  identity block table, so i8 takes the same device path as f16.  `qsa_half_trunc` reproduces
+  `ggml_float_to_half`'s truncation (a `sycl::half(float)` cast rounds and differs by 1 ulp), so
+  the device pool stays bit-identical to the host's.
+* **`PF_QSA_PF_STAGED`: one staged pool per device for long context.**  The per-(layer, slot)
+  f16 pools are ~40 MB/card at 128k and do not fit beside the committed i8 KV (1.3 GB) and the
+  full-residency expert bank (~15 GB).  The staged form keeps the host pool authoritative: the
+  host applies the chunk update from the device-computed raw indexer keys (0.5 MB D2H + the same
+  `qsa_apply_update`), then stages the current layer's pool into ONE per-device f16 buffer
+  before the score.  Selection and attention run in 16-row tiles, so only one tile's ids/scores
+  are live (`dsel`/`r_scores` are tile-sized; the 128-row tile was 2^27 work-items and the
+  backend rejected it).  The per-layer form is kept for <= ~80k because it avoids the host
+  round-trip and is faster there.  `PF_QSA_PF_STAGED` is auto-selected from the per-device pool
+  estimate (staged when it exceeds 28 MB/card) and `=0/1` forces it.
+
+Measured 2026-12-11, 2x A770, `--layer-map 0-19:gpu.0,20-39:gpu.1`, `PF_PREFIX_CACHE=0
+PF_MOE_VRAM_MB=22000`, `--engram-ram-mb 20000`, AOT, greedy, one process per cell:
+
+| prefill tok/s (i8) | 1k | 16k | 64k | 128k |
+|---|---:|---:|---:|---:|
+| per-layer device pools (default <= 64k) | 1017 | **639** | **603** | - (does not fit) |
+| staged (auto at 128k) | - | - | - | **438.6** |
+| host selector before (`PF_QSA_PF_SEL_DEV=0 PF_QSA_PF_DEV=0`) | - | - | - | **63.7** |
+
+The f16 per-layer path is unchanged: 16k **616** / 64k **579** tok/s.  Per-chunk QSA at 128k
+(`PF_QSA_TIME=1`; `upd` includes its host wait, the others are enqueue): chunk 3 total 418 ms
+(gemv 3.8, upd 190, sel 36, attn 185), chunk 128 total 477 ms (gemv 0.5, upd 360, sel 23,
+attn 110).  The per-chunk total grows only 1.14x over the run (the `upd` growth is the staged
+pool H2D plus one queue drain per layer), versus the host path's 22.7 s.  The compact attention
+and the staged selector produce the same stream: `test_decode_vs_prefill` passes 8/8 with
+`PF_QSA_PF_STAGED=0` and `=1`, and the 2064-token case is byte-identical to the pre-change
+argmaxes.
+
 **Correctness and the old f16 rounding caveat (superseded).**  This paragraph
 described the removed host mirror: it used `ggml_float_to_half` (truncating)
 while the device KV store casts to `sycl::half` (round-to-nearest), a one-ulp

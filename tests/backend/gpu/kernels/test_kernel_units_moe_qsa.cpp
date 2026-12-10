@@ -462,16 +462,17 @@ static void test_qsa_idx_update(queue & q) {
         k1[i] = rnd(i + 300);
         kn[i] = 0.6f + 0.1f * (i % 5);
     }
-    float * d_ring = dev<float>(q, (size_t)kp * id), *d_pool = dev<float>(q, id);
+    sycl::half * d_ring = dev<sycl::half>(q, (size_t)kp * id), *d_pool = dev<sycl::half>(q, id);
     float * d_k0 = dev<float>(q, id), *d_k1 = dev<float>(q, id), *d_kn = dev<float>(q, id);
     up(q, d_k0, k0); up(q, d_k1, k1); up(q, d_kn, kn);
-    q.memset(d_ring, 0, (size_t)kp * id * 4);
-    q.memset(d_pool, 0, (size_t)id * 4);
+    q.memset(d_ring, 0, (size_t)kp * id * sizeof(sycl::half));
+    q.memset(d_pool, 0, (size_t)id * sizeof(sycl::half));
     qsa_idx_update_launch(q, d_k0, 0, d_ring, d_pool, d_kn, id, kp, n_rot, base, eps);
     qsa_idx_update_launch(q, d_k1, 1, d_ring, d_pool, d_kn, id, kp, n_rot, base, eps);
-    std::vector<float> ring((size_t)kp * id), pool(id);
-    dn(q, ring, d_ring);
-    dn(q, pool, d_pool);
+    std::vector<sycl::half> ringh((size_t)kp * id), poolh(id);
+    dn(q, ringh, d_ring);
+    dn(q, poolh, d_pool);
+    std::vector<float> ring(ringh.begin(), ringh.end()), pool(poolh.begin(), poolh.end());
     std::vector<float> ering((size_t)kp * id), epool(id);
     for (int t = 0; t < kp; t++) {
         const std::vector<float> & src = t == 0 ? k0 : k1;
@@ -554,6 +555,58 @@ static void test_qsa(queue & q) {
     std::printf("%-32s %s\n", "qsa_gather_launch", gok ? "OK" : "FAIL");
     if (!gok) g_fail++;
 
+    // gather_launch on an i8 pool: the values are raw bytes and the per-32
+    // fp16 scale plane is copied alongside, so the compact pool is exactly the
+    // paged pool the ordinary scale-aware attention kernel reads.  head_dim 64
+    // gives two scales per row.
+    {
+        const int n_kv8 = 2, hd8 = 64, bs8 = 32, nsel8 = 5, nq8 = hd8 / 32;
+        std::vector<int8_t> kp8((size_t)2 * n_kv8 * bs8 * hd8), vp8(kp8.size());
+        for (size_t i = 0; i < kp8.size(); i++) {
+            kp8[i] = (int8_t)((int)(rnd((int)i) * 100.0f));
+            vp8[i] = (int8_t)((int)(rnd((int)i + 900) * 100.0f));
+        }
+        std::vector<uint16_t> ks8((size_t)2 * n_kv8 * bs8 * nq8), vs8(ks8.size());
+        for (size_t i = 0; i < ks8.size(); i++) {
+            ks8[i] = ggml_float_to_half(0.01f + std::fabs(rnd((int)i + 700)) * 0.001f);
+            vs8[i] = ggml_float_to_half(0.02f + std::fabs(rnd((int)i + 800)) * 0.001f);
+        }
+        std::vector<int32_t> sel8{0, 3, 31, 32, 40};
+        const int nblk8 = (nsel8 + bs8 - 1) / bs8;
+        const size_t vsz8 = (size_t)nblk8 * n_kv8 * bs8 * hd8;
+        const size_t ssz8 = (size_t)nblk8 * n_kv8 * bs8 * nq8;
+        int8_t * d_kp8 = dev<int8_t>(q, kp8.size()), *d_vp8 = dev<int8_t>(q, vp8.size());
+        uint16_t * d_ks8 = dev<uint16_t>(q, ks8.size()), *d_vs8 = dev<uint16_t>(q, vs8.size());
+        int32_t * d_sel8 = dev<int32_t>(q, sel8.size());
+        int8_t * d_ck8 = dev<int8_t>(q, vsz8), *d_cv8 = dev<int8_t>(q, vsz8);
+        uint16_t * d_cks8 = dev<uint16_t>(q, ssz8), *d_cvs8 = dev<uint16_t>(q, ssz8);
+        up(q, d_kp8, kp8); up(q, d_vp8, vp8); up(q, d_ks8, ks8); up(q, d_vs8, vs8); up(q, d_sel8, sel8);
+        qsa_gather_launch(q, d_kp8, d_vp8, d_tab, d_sel8, nsel8, n_kv8, hd8, bs8, d_ck8, d_cv8, d_ks8, d_vs8,
+                          d_cks8, d_cvs8, hd8, hd8, nq8);
+        std::vector<int8_t> ck8(vsz8), cv8(vsz8);
+        std::vector<uint16_t> cks8(ssz8), cvs8(ssz8);
+        dn(q, ck8, d_ck8); dn(q, cv8, d_cv8); dn(q, cks8, d_cks8); dn(q, cvs8, d_cvs8);
+        bool iok = true;
+        for (int j = 0; j < nsel8; j++) {
+            const int sp = sel8[(size_t)j];
+            const int sb = tables[sp / bs8], so = sp % bs8;
+            for (int kh = 0; kh < n_kv8; kh++) {
+                for (int d = 0; d < hd8; d++) {
+                    const size_t src = ((size_t)sb * n_kv8 + kh) * bs8 * hd8 + (size_t)so * hd8 + d;
+                    const size_t dst = ((size_t)(j / bs8) * n_kv8 + kh) * bs8 * hd8 + (size_t)(j % bs8) * hd8 + d;
+                    iok = iok && ck8[dst] == kp8[src] && cv8[dst] == vp8[src];
+                }
+                for (int s = 0; s < nq8; s++) {
+                    const size_t src = ((size_t)sb * n_kv8 + kh) * bs8 * nq8 + (size_t)so * nq8 + s;
+                    const size_t dst = ((size_t)(j / bs8) * n_kv8 + kh) * bs8 * nq8 + (size_t)(j % bs8) * nq8 + s;
+                    iok = iok && cks8[dst] == ks8[src] && cvs8[dst] == vs8[src];
+                }
+            }
+        }
+        std::printf("%-32s %s\n", "qsa_gather_launch i8", iok ? "OK" : "FAIL");
+        if (!iok) g_fail++;
+    }
+
     // multi-row gather (this path asserts head_dim 256 and block 32).
     const int n_rows = 2, cap_blocks = 1, hd_r = 256, n_kv_r = 1;
     std::vector<uint16_t> kpool_r((size_t)2 * n_kv_r * bs * hd_r), vpool_r(kpool_r.size());
@@ -597,8 +650,13 @@ static void test_qsa(queue & q) {
     std::vector<float> qa((size_t)inh * id), pool((size_t)n_pool * id), sc(n_pool), esc(n_pool);
     for (size_t i = 0; i < qa.size(); i++) qa[i] = rnd((int)i + 2000);
     for (size_t i = 0; i < pool.size(); i++) pool[i] = rnd((int)i + 2300);
-    float * d_qa = dev<float>(q, qa.size()), *d_pool = dev<float>(q, pool.size()), *d_sc = dev<float>(q, n_pool);
-    up(q, d_qa, qa); up(q, d_pool, pool);
+    std::vector<sycl::half> poolh(pool.size());
+    for (size_t i = 0; i < pool.size(); i++) pool[i] = ggml_half_to_float(ggml_float_to_half(pool[i]));
+    for (size_t i = 0; i < pool.size(); i++) poolh[i] = sycl::half(pool[i]);
+    float * d_qa = dev<float>(q, qa.size());
+    sycl::half * d_pool = dev<sycl::half>(q, pool.size());
+    float * d_sc = dev<float>(q, n_pool);
+    up(q, d_qa, qa); up(q, d_pool, poolh);
     qsa_score_launch(q, d_qa, d_pool, n_pool, id, inh, 0.7f, d_sc);
     q.memcpy(sc.data(), d_sc, n_pool * 4).wait();
     for (int p = 0; p < n_pool; p++) {
@@ -710,39 +768,46 @@ static void test_qsa_idx_update_batch(queue & q) {
     for (size_t i = 0; i < kraw.size(); i++) kraw[i] = rnd((int)i + 1000);
     for (int i = 0; i < id; i++) kn[i] = 0.6f + 0.1f * (i % 5);
     float * d_kraw = dev<float>(q, kraw.size()), *d_kn = dev<float>(q, id);
-    float * d_ring_s = dev<float>(q, (size_t)kp * id), *d_pool_s = dev<float>(q, (size_t)4 * id);
-    float * d_ring_b = dev<float>(q, (size_t)kp * id), *d_pool_b = dev<float>(q, (size_t)4 * id);
+    sycl::half * d_ring_s = dev<sycl::half>(q, (size_t)kp * id), *d_pool_s = dev<sycl::half>(q, (size_t)4 * id);
+    sycl::half * d_ring_b = dev<sycl::half>(q, (size_t)kp * id), *d_pool_b = dev<sycl::half>(q, (size_t)4 * id);
+    float * d_poolf = dev<float>(q, (size_t)4 * id);
     up(q, d_kraw, kraw); up(q, d_kn, kn);
-    q.memset(d_ring_s, 0, (size_t)kp * id * 4);
-    q.memset(d_pool_s, 0, (size_t)4 * id * 4);
+    q.memset(d_ring_s, 0, (size_t)kp * id * sizeof(sycl::half));
+    q.memset(d_pool_s, 0, (size_t)4 * id * sizeof(sycl::half));
     for (int t = 0; t < n_tok; t++) {
         float * kt = dev<float>(q, id);
         q.memcpy(kt, d_kraw + (size_t)t * id, (size_t)id * 4).wait();
         qsa_idx_update_launch(q, kt, t, d_ring_s, d_pool_s, d_kn, id, kp, n_rot, base, eps);
         free(kt, q);
     }
-    q.memset(d_ring_b, 0, (size_t)kp * id * 4);
-    q.memset(d_pool_b, 0, (size_t)4 * id * 4);
-    qsa_idx_update_batch_launch(q, d_kraw, 0, d_ring_b, d_pool_b, d_kn, id, kp, n_rot, base, eps, n_tok);
-    std::vector<float> rs((size_t)kp * id), rb((size_t)kp * id);
-    std::vector<float> ps((size_t)4 * id), pb((size_t)4 * id);
-    dn(q, rs, d_ring_s);
-    dn(q, rb, d_ring_b);
-    dn(q, ps, d_pool_s);
-    dn(q, pb, d_pool_b);
+    q.memset(d_ring_b, 0, (size_t)kp * id * sizeof(sycl::half));
+    q.memset(d_pool_b, 0, (size_t)4 * id * sizeof(sycl::half));
+    qsa_idx_update_batch_launch(q, d_kraw, 0, d_ring_b, d_pool_b, d_poolf, d_kn, id, kp, n_rot, base, eps, n_tok);
+    std::vector<sycl::half> rsh((size_t)kp * id), rbh((size_t)kp * id);
+    std::vector<sycl::half> psh((size_t)4 * id), pbh((size_t)4 * id);
+    dn(q, rsh, d_ring_s);
+    dn(q, rbh, d_ring_b);
+    dn(q, psh, d_pool_s);
+    dn(q, pbh, d_pool_b);
+    std::vector<float> rs(rsh.begin(), rsh.end()), rb(rbh.begin(), rbh.end());
+    std::vector<float> ps(psh.begin(), psh.end()), pb(pbh.begin(), pbh.end());
     check_f32("qsa_idx_update_batch ring", rb, rs, 0.0);
     check_f32("qsa_idx_update_batch pool", pb, ps, 1e-5, 1e-3);
     free(d_kraw, q); free(d_kn, q); free(d_ring_s, q); free(d_pool_s, q); free(d_ring_b, q); free(d_pool_b, q);
+    free(d_poolf, q);
 }
 
 static void test_qsa_score_rows(queue & q) {
     const int n_tok = 3, n_pool = 10, id = 32, inh = 2;
     std::vector<float> qa((size_t)n_tok * inh * id), pool((size_t)n_pool * id);
     for (size_t i = 0; i < qa.size(); i++) qa[i] = rnd((int)i + 200);
-    for (size_t i = 0; i < pool.size(); i++) pool[i] = rnd((int)i + 900);
-    float * d_qa = dev<float>(q, qa.size()), *d_pool = dev<float>(q, pool.size());
+    for (size_t i = 0; i < pool.size(); i++) pool[i] = ggml_half_to_float(ggml_float_to_half(rnd((int)i + 900)));
+    std::vector<sycl::half> poolh(pool.size());
+    for (size_t i = 0; i < pool.size(); i++) poolh[i] = sycl::half(pool[i]);
+    float * d_qa = dev<float>(q, qa.size());
+    sycl::half * d_pool = dev<sycl::half>(q, pool.size());
     float * d_sc = dev<float>(q, (size_t)n_tok * n_pool), *d_one = dev<float>(q, n_pool);
-    up(q, d_qa, qa); up(q, d_pool, pool);
+    up(q, d_qa, qa); up(q, d_pool, poolh);
     qsa_score_rows_launch(q, d_qa, d_pool, n_pool, id, inh, 0.7f, d_sc, n_tok);
     std::vector<float> sc((size_t)n_tok * n_pool), exp((size_t)n_tok * n_pool);
     dn(q, sc, d_sc);

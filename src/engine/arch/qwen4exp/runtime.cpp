@@ -124,6 +124,18 @@ void arch_ops_registry::q4_destroy(engine & e) {
         if (d.cv) {
             sycl::free(d.cv, qd);
         }
+        if (d.cks) {
+            sycl::free(d.cks, qd);
+        }
+        if (d.cvs) {
+            sycl::free(d.cvs, qd);
+        }
+        if (d.pool_stage) {
+            sycl::free(d.pool_stage, qd);
+        }
+        if (d.poolf) {
+            sycl::free(d.poolf, qd);
+        }
         if (d.dsel) {
             sycl::free(d.dsel, qd);
         }

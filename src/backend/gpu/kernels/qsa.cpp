@@ -58,19 +58,35 @@ void qsa_sinfo_multi_launch(queue & q, step_info * info, const int32_t * counts,
 // with row r owning blocks [r*cap_blocks, (r+1)*cap_blocks), so the caller's
 // identity block table maps row r straight to them.  Rows past `counts[r]`
 // are left alone: attn's position bound never reads them.
+//
+// The pool is dtype-agnostic: `krow_bytes`/`vrow_bytes` are the bytes of one
+// (token, kv head) row and the copy is a raw byte move, so f16, bf16, f32, i8
+// and i4 all use the same kernel.  i8/i4 additionally carry a per-32 fp16
+// scale plane, copied into `cks`/`cvs` with the same [block][kv][token][nq]
+// indexing the attention kernel reads (see kv_row_scales), so the compact
+// pool is exactly the paged pool the ordinary attention path reads.
 void qsa_gather_rows_launch(queue & q, const void * kpool, const void * vpool, const int32_t * src_table,
                             const int32_t * sel, const int32_t * counts, int row_stride, int cap_blocks, int n_rows,
-                            int n_kv, int head_dim, int block_size, void * ck, void * cv) {
+                            int n_kv, int head_dim, int block_size, void * ck, void * cv, const void * kscales,
+                            const void * vscales, void * cks, void * cvs, int krow_bytes, int vrow_bytes, int nq) {
     assert(block_size == 32 && "QSA prefill gather assumes the engine's KV block size");
     assert(head_dim == 256 && "QSA prefill gather assumes Qwen3.5's 256-wide heads");
     assert(n_rows <= kMaxB && "QSA prefill wave exceeds the step_info row ceiling");
     if (n_rows <= 0 || n_kv <= 0 || head_dim <= 0 || block_size <= 0 || cap_blocks <= 0) {
         return;
     }
-    const sycl::half * K = (const sycl::half *)kpool;
-    const sycl::half * V = (const sycl::half *)vpool;
-    sycl::half * CK = (sycl::half *)ck;
-    sycl::half * CV = (sycl::half *)cv;
+    const int krb = krow_bytes > 0 ? krow_bytes : head_dim * 2;
+    const int vrb = vrow_bytes > 0 ? vrow_bytes : head_dim * 2;
+    const char * K = (const char *)kpool;
+    const char * V = (const char *)vpool;
+    char * CK = (char *)ck;
+    char * CV = (char *)cv;
+    const sycl::half * KS = (const sycl::half *)kscales;
+    const sycl::half * VS = (const sycl::half *)vscales;
+    sycl::half * CKS = (sycl::half *)cks;
+    sycl::half * CVS = (sycl::half *)cvs;
+    const bool ksc = kscales != nullptr && cks != nullptr && nq > 0;
+    const bool vsc = vscales != nullptr && cvs != nullptr && nq > 0;
     const int keys_per_row = cap_blocks * block_size;
     q.parallel_for(range<1>((size_t)n_rows * (size_t)keys_per_row * (size_t)n_kv), [=](id<1> i) {
         const int r = (int)(i / (size_t)(keys_per_row * n_kv));
@@ -87,20 +103,39 @@ void qsa_gather_rows_launch(queue & q, const void * kpool, const void * vpool, c
         const int dd = j % block_size;
         const size_t unit_src = (size_t)sb * n_kv + kvh;
         const size_t unit_dst = (size_t)db * n_kv + kvh;
-        const sycl::half * sk = K + (unit_src * block_size + so) * head_dim;
-        const sycl::half * sv = V + (unit_src * block_size + so) * head_dim;
-        sycl::half * dk = CK + (unit_dst * block_size + dd) * head_dim;
-        sycl::half * dv = CV + (unit_dst * block_size + dd) * head_dim;
+        const char * sk = K + (unit_src * block_size + so) * (size_t)krb;
+        const char * sv = V + (unit_src * block_size + so) * (size_t)vrb;
+        char * dk = CK + (unit_dst * block_size + dd) * (size_t)krb;
+        char * dv = CV + (unit_dst * block_size + dd) * (size_t)vrb;
         int d = 0;
-        for (; d + 8 <= head_dim; d += 8) {
+        for (; d + 16 <= krb; d += 16) {
             *reinterpret_cast<sycl::vec<sycl::half, 8> *>(dk + d) =
                 *reinterpret_cast<const sycl::vec<sycl::half, 8> *>(sk + d);
+        }
+        for (; d < krb; d++) {
+            dk[d] = sk[d];
+        }
+        d = 0;
+        for (; d + 16 <= vrb; d += 16) {
             *reinterpret_cast<sycl::vec<sycl::half, 8> *>(dv + d) =
                 *reinterpret_cast<const sycl::vec<sycl::half, 8> *>(sv + d);
         }
-        for (; d < head_dim; d++) {
-            dk[d] = sk[d];
+        for (; d < vrb; d++) {
             dv[d] = sv[d];
+        }
+        if (ksc) {
+            const sycl::half * s = KS + (unit_src * block_size + so) * (size_t)nq;
+            sycl::half * t = CKS + (unit_dst * block_size + dd) * (size_t)nq;
+            for (int x = 0; x < nq; x++) {
+                t[x] = s[x];
+            }
+        }
+        if (vsc) {
+            const sycl::half * s = VS + (unit_src * block_size + so) * (size_t)nq;
+            sycl::half * t = CVS + (unit_dst * block_size + dd) * (size_t)nq;
+            for (int x = 0; x < nq; x++) {
+                t[x] = s[x];
+            }
         }
     });
 }
@@ -119,6 +154,17 @@ inline float qsa_bf2f(uint16_t h) {
     float f;
     __builtin_memcpy(&f, &b, sizeof(f));
     return f;
+}
+
+// The host stores f16-rounded f32 pool/ring values with ggml_float_to_half,
+// which truncates the mantissa.  sycl::half(float) rounds instead, so a direct
+// cast differs by 1 ulp on many values; use the same truncation to keep the
+// device pool bit-identical to the host's.
+inline sycl::half qsa_half_trunc(float f) {
+    const uint16_t u = ggml_float_to_half(f);
+    sycl::half h;
+    __builtin_memcpy(&h, &u, sizeof(h));
+    return h;
 }
 
 } // namespace
@@ -196,7 +242,7 @@ inline uint64_t qsa_rank_key(float v, int idx) {
     return ((uint64_t)bits.u << 32) | (uint32_t)(0xffffffffu - (uint32_t)idx);
 }
 
-void qsa_idx_update_launch(queue & q, const float * kraw, int pos, float * ring, float * pool, const float * k_norm,
+void qsa_idx_update_launch(queue & q, const float * kraw, int pos, sycl::half * ring, sycl::half * pool, const float * k_norm,
                            int id, int kp, int n_rot, float rope_base, float eps) {
     if (id <= 0 || id > 256 || kp <= 1) {
         return;
@@ -210,15 +256,15 @@ void qsa_idx_update_launch(queue & q, const float * kraw, int pos, float * ring,
             if (d < id) {
                 // The host ring holds f16-rounded f32 values; reproduce that
                 // exact rounding so the pool average is bit-identical.
-                ring[(size_t)slot * id + d] = ggml_half_to_float(ggml_float_to_half(kraw[d]));
+                ring[(size_t)slot * id + d] = qsa_half_trunc(kraw[d]);
             }
             it.barrier(sycl::access::fence_space::local_space);
             if (d == 0 && slot == kp - 1) {
                 const float inv_kp = 1.0f / (float)kp;
                 for (int j = 0; j < id; j++) {
-                    float acc = ring[j];
+                    float acc = (float)ring[j];
                     for (int t = 1; t < kp; t++) {
-                        acc += ring[(size_t)t * id + j];
+                        acc += (float)ring[(size_t)t * id + j];
                     }
                     pl[j] = inv_kp * acc;
                 }
@@ -241,27 +287,27 @@ void qsa_idx_update_launch(queue & q, const float * kraw, int pos, float * ring,
                     pl[i + half] = x0 * sn + x1 * c;
                 }
                 for (int j = 0; j < id; j++) {
-                    pool[(size_t)pidx * id + j] = ggml_half_to_float(ggml_float_to_half(pl[j]));
+                    pool[(size_t)pidx * id + j] = qsa_half_trunc(pl[j]);
                 }
             }
         });
     });
 }
 
-void qsa_score_launch(queue & q, const float * qact, const float * pool, int n_pool, int id, int inh, float inv,
+void qsa_score_launch(queue & q, const float * qact, const sycl::half * pool, int n_pool, int id, int inh, float inv,
                       float * scores) {
     if (n_pool <= 0 || id <= 0 || inh <= 0) {
         return;
     }
     q.parallel_for(range<1>((size_t)n_pool), [=](sycl::id<1> pi) {
         const int p = (int)pi;
-        const float * pl = pool + (size_t)p * id;
+        const sycl::half * pl = pool + (size_t)p * id;
         float s = 0.f;
         for (int h = 0; h < inh; h++) {
             const float * qh = qact + (size_t)h * id;
             float d = 0.f;
             for (int k = 0; k < id; k++) {
-                d += qh[k] * pl[k];
+                d += qh[k] * (float)pl[k];
             }
             s += d > 0.f ? d : 0.f;
         }
@@ -478,9 +524,9 @@ void qsa_indexer_batch_launch(queue & q, const float * x, const void * qw, const
 // Batched ring/pool update.  One work-group walks the chunk's tokens in order
 // (the ring is `kp` entries indexed by pos % kp, so a pool completion reads the
 // kp most recent raw keys exactly as the host does).  `kraw` is [n_tok][id].
-void qsa_idx_update_batch_launch(queue & q, const float * kraw, int pos0, float * ring, float * pool,
-                                 const float * k_norm, int id, int kp, int n_rot, float rope_base, float eps,
-                                 int n_tok) {
+void qsa_idx_update_batch_launch(queue & q, const float * kraw, int pos0, sycl::half * ring, sycl::half * pool,
+                                 float * poolf, const float * k_norm, int id, int kp, int n_rot, float rope_base,
+                                 float eps, int n_tok) {
     if (id <= 0 || id > 256 || kp <= 1 || n_tok <= 0) {
         return;
     }
@@ -500,17 +546,17 @@ void qsa_idx_update_batch_launch(queue & q, const float * kraw, int pos0, float 
             for (int j = 0; j < kp; j++) {
                 const int qpos = p * kp + j;
                 if (qpos < pos0) {
-                    acc += ring[(size_t)(qpos % kp) * id + d]; // stored f16-rounded
+                    acc += (float)ring[(size_t)(qpos % kp) * id + d]; // stored f16-rounded
                 } else {
                     acc += ggml_half_to_float(ggml_float_to_half(kraw[(size_t)(qpos - pos0) * id + d]));
                 }
             }
-            pool[(size_t)p * id + d] = (1.0f / (float)kp) * acc;
+            poolf[(size_t)(p - p0) * id + d] = (1.0f / (float)kp) * acc;
         });
         // k_norm + RoPE per completed pool (independent, one work-item each).
         q.parallel_for(range<1>((size_t)npools), [=](sycl::id<1> pi) {
             const int p = p0 + (int)pi;
-            float * pp = pool + (size_t)p * id;
+            float * pp = poolf + (size_t)(p - p0) * id;
             float ss = 0.f;
             for (int j = 0; j < id; j++) {
                 ss += pp[j] * pp[j];
@@ -530,7 +576,7 @@ void qsa_idx_update_batch_launch(queue & q, const float * kraw, int pos0, float 
                 pp[i + half] = x0 * sn + x1 * c;
             }
             for (int j = 0; j < id; j++) {
-                pp[j] = ggml_half_to_float(ggml_float_to_half(pp[j]));
+                pool[(size_t)p * id + j] = qsa_half_trunc(pp[j]);
             }
         });
     }
@@ -541,7 +587,7 @@ void qsa_idx_update_batch_launch(queue & q, const float * kraw, int pos0, float 
         const int t = n_tok - nw + (int)(gi / (size_t)id);
         const int d = (int)(gi % (size_t)id);
         const int pos = pos0 + t;
-        ring[(size_t)(pos % kp) * id + d] = ggml_half_to_float(ggml_float_to_half(kraw[(size_t)t * id + d]));
+        ring[(size_t)(pos % kp) * id + d] = qsa_half_trunc(kraw[(size_t)t * id + d]);
     });
 }
 
@@ -551,7 +597,7 @@ void qsa_idx_update_batch_launch(queue & q, const float * kraw, int pos0, float 
 // reused by the 8 sub-groups, each of which scores one pool with a 32-lane dot
 // (the per-(row,pool) serial form was latency-bound on a 512-long dependent
 // FMA chain and the uncoalesced pool reads).
-void qsa_score_rows_launch(queue & q, const float * qact, const float * pool, int n_pool, int id, int inh, float inv,
+void qsa_score_rows_launch(queue & q, const float * qact, const sycl::half * pool, int n_pool, int id, int inh, float inv,
                            float * scores, int n_tok) {
     if (n_pool <= 0 || id <= 0 || inh <= 0 || n_tok <= 0) {
         return;
@@ -578,12 +624,12 @@ void qsa_score_rows_launch(queue & q, const float * qact, const float * pool, in
             if (p >= n_pool) {
                 return;
             }
-            const float * pl = pool + (size_t)p * id;
+            const sycl::half * pl = pool + (size_t)p * id;
             float s = 0.f;
             for (int h = 0; h < inh; h++) {
                 float d = 0.f;
                 for (int k = lane; k < id; k += 32) {
-                    d += qs[(size_t)h * id + k] * pl[k];
+                    d += qs[(size_t)h * id + k] * (float)pl[k];
                 }
                 d = reduce_over_group(sg, d, sycl::plus<float>());
                 s += d > 0.f ? d : 0.f;
@@ -732,14 +778,24 @@ void qsa_topk_rows_launch(queue & q, const float * scores, int n_pool, int n_top
 }
 
 void qsa_gather_launch(queue & q, const void * kpool, const void * vpool, const int32_t * tables,
-                       const int32_t * sel, int nsel, int n_kv, int head_dim, int block_size, void * ck, void * cv) {
+                       const int32_t * sel, int nsel, int n_kv, int head_dim, int block_size, void * ck, void * cv,
+                       const void * kscales, const void * vscales, void * cks, void * cvs, int krow_bytes,
+                       int vrow_bytes, int nq) {
     if (nsel <= 0 || n_kv <= 0 || head_dim <= 0 || block_size <= 0) {
         return;
     }
-    const sycl::half * K = (const sycl::half *)kpool;
-    const sycl::half * V = (const sycl::half *)vpool;
-    sycl::half * CK = (sycl::half *)ck;
-    sycl::half * CV = (sycl::half *)cv;
+    const int krb = krow_bytes > 0 ? krow_bytes : head_dim * 2;
+    const int vrb = vrow_bytes > 0 ? vrow_bytes : head_dim * 2;
+    const char * K = (const char *)kpool;
+    const char * V = (const char *)vpool;
+    char * CK = (char *)ck;
+    char * CV = (char *)cv;
+    const sycl::half * KS = (const sycl::half *)kscales;
+    const sycl::half * VS = (const sycl::half *)vscales;
+    sycl::half * CKS = (sycl::half *)cks;
+    sycl::half * CVS = (sycl::half *)cvs;
+    const bool ksc = kscales != nullptr && cks != nullptr && nq > 0;
+    const bool vsc = vscales != nullptr && cvs != nullptr && nq > 0;
     q.parallel_for(range<1>((size_t)nsel * (size_t)n_kv), [=](id<1> i) {
         const int j = (int)(i / (size_t)n_kv);
         const int kvh = (int)(i % (size_t)n_kv);
@@ -750,21 +806,39 @@ void qsa_gather_launch(queue & q, const void * kpool, const void * vpool, const 
         const int dd = j % block_size;
         const size_t unit_src = (size_t)sb * n_kv + kvh;
         const size_t unit_dst = (size_t)db * n_kv + kvh;
-        const sycl::half * sk = K + (unit_src * block_size + so) * head_dim;
-        const sycl::half * sv = V + (unit_src * block_size + so) * head_dim;
-        sycl::half * dk = CK + (unit_dst * block_size + dd) * head_dim;
-        sycl::half * dv = CV + (unit_dst * block_size + dd) * head_dim;
-        // 8 halves = 16 bytes; the rows are 16-byte aligned in both pools.
+        const char * sk = K + (unit_src * block_size + so) * (size_t)krb;
+        const char * sv = V + (unit_src * block_size + so) * (size_t)vrb;
+        char * dk = CK + (unit_dst * block_size + dd) * (size_t)krb;
+        char * dv = CV + (unit_dst * block_size + dd) * (size_t)vrb;
         int d = 0;
-        for (; d + 8 <= head_dim; d += 8) {
+        for (; d + 16 <= krb; d += 16) {
             *reinterpret_cast<sycl::vec<sycl::half, 8> *>(dk + d) =
                 *reinterpret_cast<const sycl::vec<sycl::half, 8> *>(sk + d);
+        }
+        for (; d < krb; d++) {
+            dk[d] = sk[d];
+        }
+        d = 0;
+        for (; d + 16 <= vrb; d += 16) {
             *reinterpret_cast<sycl::vec<sycl::half, 8> *>(dv + d) =
                 *reinterpret_cast<const sycl::vec<sycl::half, 8> *>(sv + d);
         }
-        for (; d < head_dim; d++) {
-            dk[d] = sk[d];
+        for (; d < vrb; d++) {
             dv[d] = sv[d];
+        }
+        if (ksc) {
+            const sycl::half * s = KS + (unit_src * block_size + so) * (size_t)nq;
+            sycl::half * t = CKS + (unit_dst * block_size + dd) * (size_t)nq;
+            for (int x = 0; x < nq; x++) {
+                t[x] = s[x];
+            }
+        }
+        if (vsc) {
+            const sycl::half * s = VS + (unit_src * block_size + so) * (size_t)nq;
+            sycl::half * t = CVS + (unit_dst * block_size + dd) * (size_t)nq;
+            for (int x = 0; x < nq; x++) {
+                t[x] = s[x];
+            }
         }
     });
 }

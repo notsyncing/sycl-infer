@@ -270,6 +270,36 @@ void engine::q4_alloc() {
     q4x_.qsa.on = q4_hp(hp).idx_kpool > 1 && q4_hp(hp).idx_top_k > 0 && max_seq > q4_hp(hp).idx_top_k && q4_hp(hp).idx_n_head > 0;
     if (q4x_.qsa.on) {
         q4x_.qsa.max_seq = max_seq;
+        // Choose the selector-state layout by context depth.  The per-(layer,
+        // slot) f16 pools are the fast path but their size grows with ctx; at
+        // 128k they are ~42 MB/card and do not fit beside the committed i8 KV
+        // and the full-residency expert bank.  The staged form keeps one pool
+        // per device (host-authoritative) for ~8 MB.  Measured on 2x A770:
+        // 64k per-layer (21 MB/card) is 602 tok/s, 128k needs staged.
+        {
+            const int per = q4_hp(hp).idx_kpool > 1 ? q4_hp(hp).idx_kpool : 4;
+            std::vector<int> na;
+            for (int al = 0; al < attn_layers(); al++) {
+                int dv = attn_dev(al);
+                if (dv < 0) {
+                    dv = 0;
+                }
+                if ((int)na.size() <= dv) {
+                    na.resize((size_t)dv + 1, 0);
+                }
+                na[(size_t)dv]++;
+            }
+            int maxna = 0;
+            for (int n : na) {
+                maxna = std::max(maxna, n);
+            }
+            const size_t pool_bytes = (size_t)maxna * ((size_t)max_seq / (size_t)per + 2)
+                                      * (size_t)q4_hp(hp).idx_head_dim * sizeof(sycl::half);
+            const int forced = si::env::i32("PF_QSA_PF_STAGED", -1);
+            q4x_.qsa.pf_staged = forced >= 0 ? (forced != 0) : (pool_bytes > (28ull << 20));
+            si::logf("[q4] QSA: selector pool %s (per-layer pool %.1f MB/card)\n",
+                    q4x_.qsa.pf_staged ? "staged per device (long context)" : "per layer", (double)pool_bytes / 1048576.0);
+        }
         // Default on where the f16 read is a hardware conversion; the scalar
         // fallback keeps the f32 mirror unless F16MIR is set explicitly.
         // Stage 2: on by default for the f16 GPU sparse path; it is 6.6%
@@ -309,7 +339,11 @@ void engine::q4_alloc() {
         // Sparse prefill on the device (the selector stays on the host).  The
         // wave is bounded by kMaxB because the scratch step_info is kMaxB rows.
         q4x_.qsa.pf_dev = SI_ENV_I32("PF_QSA_PF_DEV", 1) != 0;
-        q4x_.qsa.pf_wave = std::max(1, std::min(kMaxB, SI_ENV_I32("PF_QSA_PF_WAVE", 8)));
+        // The staged long-context path uses 4 rows/wave: its per-device QSA
+        // budget is ~20 MB, so wave 8's 17 MB compact pool plus the staged
+        // selector pool did not fit.  The per-layer path keeps e757018's 8.
+        const int wave_default = q4x_.qsa.pf_staged ? 4 : 8;
+        q4x_.qsa.pf_wave = std::max(1, std::min(kMaxB, si::env::i32("PF_QSA_PF_WAVE", wave_default)));
         q4x_.qsa.cache.resize((size_t)attn_layers());
         for (auto & v : q4x_.qsa.cache) {
             v.resize((size_t)state_slots_);

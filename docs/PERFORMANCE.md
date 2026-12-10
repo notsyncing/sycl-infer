@@ -454,6 +454,31 @@ Model weight bytes (decoded): **20.7 GB experts + 2.05 GB dense + 0.89 GB head =
   (top-2048 of pooled key blocks over the whole KV) - work qwen35moe has no equivalent of.  At
   16 384 q4's 104 tok/s is QSA-dominated; qwen35moe is still 1 939 (plain attention is cheap).
 
+### 4.4.3.3 128k QSA sparse prefill (i8): the long-context scaling fix
+
+The device sparse-prefill selector (design 18 Stage 4) was f16-only, so 128k - which must run
+i8 KV - fell back to the host selector and host attention: 63.7 tok/s, with the host `sel`
+growing 0.9 -> 14.6 s/chunk as the pool grows 4k -> 32k (it re-scores the whole pool once per
+row) and the host attention ~7 s/chunk.  The compact gather is now dtype-generic (it carries
+the i8 per-32 fp16 scale plane and stores the pool in the native dtype), so i8 takes the
+device path; `PF_QSA_PF_STAGED` (auto beyond ~80k ctx) uses one staged f16 pool per device
+(~8 MB) instead of the per-layer f16 pools (~40 MB/card) that do not fit beside the committed
+KV and the full-residency expert bank.
+
+Measured 2026-12-11, 2x A770, `--layer-map 0-19:gpu.0,20-39:gpu.1`, `PF_PREFIX_CACHE=0`,
+`--moe-vram-mb 22000`, `--engram-ram-mb 20000`, AOT, `--kv-type i8`, greedy:
+
+| prefill tok/s | 1k | 16k | 64k | 128k |
+|---|---:|---:|---:|---:|
+| before (host selector/attention) | - | - | - | **63.7** |
+| after, per-layer pools (<= 64k) | 1017 | **639** | **603** | - (does not fit) |
+| after, staged (128k) | - | - | - | **438.6** |
+
+The 128k per-chunk QSA total is flat (418 ms at chunk 3, 477 ms at chunk 128) instead of the
+host path's 22.7 s; f16 per-layer 16k/64k is unchanged at 616/579 tok/s.  `test_decode_vs_prefill`
+passes 8/8 on both the per-layer and staged paths.  Detail and the full split are in
+[design 18](design/18-qwen4exp.md).
+
 **What made the biggest difference (this campaign).**  The starting point was ~44 tok/s prefill
 and ~69 ms decode.  Four changes, each measured:
 
