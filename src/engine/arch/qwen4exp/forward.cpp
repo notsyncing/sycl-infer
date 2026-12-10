@@ -255,6 +255,12 @@ void engine::q4_alloc() {
     q4x_.q4_moe_sh_ = (float *)sycl::malloc_host((size_t)R * 2 * hp.n_ff * sizeof(float), q);
     q4x_.q4_moe_shout_ = (float *)sycl::malloc_host((size_t)R * hp.n_embd * sizeof(float), q);
     q4x_.q4_moe_ids_ = (int32_t *)sycl::malloc_host((size_t)R * hp.n_expert_used * sizeof(int32_t), q);
+    // Persistent PLE gather/conv staging (see state.h): the decode graph's conv
+    // kernel reads these by pointer across replays, so they must not be a
+    // per-call stack vector.
+    q4x_.ple_slots_.assign((size_t)R, 0);
+    q4x_.ple_poss_.assign((size_t)R, 0);
+    q4x_.ple_basepos_.assign((size_t)R, 0);
     if (!q4x_.q4_host_res_ || !q4x_.q4_moe_logits_ || !q4x_.q4_moe_acc_ || !q4x_.q4_moe_ids_ || !q4x_.q4_miss_acc_) {
         throw std::runtime_error("qwen4exp: host scratch allocation failed");
     }
@@ -1743,6 +1749,18 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
     const int nblocks = (mode == 2 && n_tok > kMaxT) ? (n_tok + kMaxT - 1) / kMaxT : 1;
     const float inv_hc = 1.0f / (float)hc;
     const bool multi = multi_dev;
+    // Decode command-graph phase recording.  When `cap` is set, this call
+    // records one contiguous device run of a decode forward: it runs only the
+    // phase's embed/layers/head, skips the host prologue/epilogue (the 16-gram
+    // PLE gather, its rolling-history update, the QSA dense update) and skips
+    // every drain, so what it enqueues is exactly what the replayed graph must
+    // contain.  The per-step host work runs in q4_dec_prologue/epilogue around
+    // the replays instead.
+    const bool cap = q4_dec_band_;
+    const md_phase * cap_ph = cap ? &q4_dec_phases_[(size_t)q4_dec_phase_] : nullptr;
+    const bool cap_embed = !cap || cap_ph->embed;
+    const int il_begin = cap ? cap_ph->l0 : 0;
+    const int il_end = cap ? cap_ph->l1 : hp.n_layer;
     auto is_cpu = [&](int d) { return multi ? (dev_kind_[(size_t)d] == 1) : cpu_mode; };
     auto DQ = [&](int d) -> sycl::queue & { return dev_queue(d); };
     auto BE = [&](int d) -> compute_backend & { return multi ? *backends_[(size_t)d] : *be; };
@@ -1896,6 +1914,22 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
     // not the 19.9 ms.
     static const int gs_on = si::env::i32("PF_Q4_GEMVSEG", 1);
     auto seg_alloc = [&](qwen4exp_state::q4_bufs & b, int d, int n) -> int {
+        // A recorded phase uses a monotonically increasing per-device cursor
+        // into the persistent descriptor array, so the graph's memcpy source
+        // (q4x_.dec_host_segs_[d][si]) is never rewritten by a later direct
+        // forward.  Throwing aborts the whole build (caught by the caller).
+        if (cap) {
+            if ((size_t)d >= q4x_.dec_seg_cursor_.size()) {
+                throw std::runtime_error("q4 graph: no descriptor cursor for device");
+            }
+            int & cur = q4x_.dec_seg_cursor_[(size_t)d];
+            if (cur + n > b.segs_cap) {
+                throw std::runtime_error("q4 graph: segment ring overflow");
+            }
+            const int si = cur;
+            cur += n;
+            return si;
+        }
         if (b.seg_alloc + n > b.segs_cap) {
             if (!is_cpu(d)) {
                 DQ(d).wait();
@@ -1907,6 +1941,10 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
         b.seg_used = (si + n) % b.segs_cap;
         b.seg_alloc += n;
         return si;
+    };
+    // Host staging slot the GEMV descriptor is written to and copied from.
+    auto seg_host = [&](qwen4exp_state::q4_bufs & b, int d, int si) -> gemv_seg * {
+        return cap ? &q4x_.dec_host_segs_[(size_t)d][(size_t)si] : b.host_segs + si;
     };
 
     // True when `w` was converted into this device's oneDNN int8 store, keyed
@@ -2017,16 +2055,17 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             if (q4trace) {
                 si::logf("[q4] seg copy d=%d K=%d N=%d\n", d, w.K, w.N);
             }
-            std::memcpy(b.host_segs + si, &s, sizeof(s));
+            gemv_seg * hseg = seg_host(b, d, si);
+            std::memcpy(hseg, &s, sizeof(s));
             if (gs_on) {
-                DQ(d).memcpy(sp, b.host_segs + si, sizeof(s));
+                DQ(d).memcpy(sp, hseg, sizeof(s));
             } else if (q4phase) {
                 const double tc0 = now_ms();
-                DQ(d).memcpy(sp, b.host_segs + si, sizeof(s)).wait();
+                DQ(d).memcpy(sp, hseg, sizeof(s)).wait();
                 tc_last = now_ms() - tc0;
                 t_segc += tc_last;
             } else {
-                DQ(d).memcpy(sp, b.host_segs + si, sizeof(s)).wait();
+                DQ(d).memcpy(sp, hseg, sizeof(s)).wait();
             }
         }
         if (q4phase) {
@@ -2074,7 +2113,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
         }
         qwen4exp_state::q4_bufs & b = buf(d);
         const int base = seg_alloc(b, d, m);
-        gemv_seg * dst = b.host_segs + base;
+        gemv_seg * dst = seg_host(b, d, base);
         int total = 0;
         int j = 0;
         for (int i = 0; i < n; i++) {
@@ -2118,14 +2157,15 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             }
         }
         const double tk0 = q4phase ? now_ms() : 0.0;
+        gemv_seg * hbase = seg_host(b, d, base);
         if (is_cpu(d)) {
-            std::memcpy(b.segs + base, b.host_segs + base, (size_t)m * sizeof(gemv_seg));
+            std::memcpy(b.segs + base, hbase, (size_t)m * sizeof(gemv_seg));
         } else if (gs_on) {
             // Async, ordered before the kernel on the same in-order queue; the
             // source slot is not reusable until the ring wraps (see seg_alloc).
-            DQ(d).memcpy(b.segs + base, b.host_segs + base, (size_t)m * sizeof(gemv_seg));
+            DQ(d).memcpy(b.segs + base, hbase, (size_t)m * sizeof(gemv_seg));
         } else {
-            DQ(d).memcpy(b.segs + base, b.host_segs + base, (size_t)m * sizeof(gemv_seg)).wait();
+            DQ(d).memcpy(b.segs + base, hbase, (size_t)m * sizeof(gemv_seg)).wait();
         }
         if (mixed) {
             BE(d).gemv_mix_q8_f32(b.segs + base, m, n8, n0, wg_warps, wpr0, force_scalar);
@@ -2271,6 +2311,13 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
     int n_gdn_l = 0, n_attn_l = 0;
     static const bool q4time = si::env::flag("PF_Q4_TIME");
     static const bool qsatime = si::env::flag("PF_QSA_TIME");
+    // PF_Q4_STEP_TIME: split the decode wall into host submission (from the
+    // forward entry to the last enqueue, before the QSA-flush wait and the final
+    // drain) and total.  A graph can only recover the submission half, so this
+    // decides whether capture is worth it for a given shape.
+    static const bool steptime = si::env::flag("PF_Q4_STEP_TIME");
+    const double t_step0 = steptime ? now_ms() : 0.0;
+    double t_submit = 0.0;
     const double t_start = (q4time || q4seg) ? now_ms() : 0.0;
     // Wall clock of the whole forward, printed with PF_QSA_TIME.  The `[q4]`
     // line above is emitted before the LM head and the deferred QSA flush, so
@@ -2432,7 +2479,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
     };
     // ---- embedding + hc copies on device 0 --------------------------------
     const int d0 = 0;
-    {
+    if (cap_embed) {
         qwen4exp_state::q4_bufs & b = buf(d0);
         const double t0 = ph0(d0);
         BE(d0).embed(wptr(d0, m.tok_embd.data), m.tok_embd.type, inf, b.mixed, n_embd, m.tok_embd_row_bytes);
@@ -2575,10 +2622,13 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
         return ok;
     };
 
-    int cur_dev = d0;
+    // In a recorded phase the layer loop is one contiguous device run, so
+    // start `cur_dev` at that run's device and the in-loop handoff never fires
+    // (the replay path performs it between graphs).
+    int cur_dev = (cap && il_begin < hp.n_layer) ? (multi ? layer_dev_[(size_t)il_begin] : 0) : d0;
     int attn_idx = 0;
     static bool warned_qsa = false;
-    for (int il = 0; il < hp.n_layer; il++) {
+    for (int il = il_begin; il < il_end; il++) {
         q4_il = il;
         const layer_t & L = m.layers[(size_t)il];
         const int dev = multi ? layer_dev_[(size_t)il] : 0;
@@ -2605,58 +2655,12 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             if (plef) {
                 getrusage(RUSAGE_SELF, &ple_ru0);
             }
-            std::vector<int32_t> idx((size_t)q4_hp(hp).ple_n_heads * n_tok);
-            for (int i = 0; i < n_tok; i++) {
-                const int32_t tok = tok_of(i);
-                const int slot = slot_of(i);
-                int64_t ctx[8];
-                ctx[0] = tok;
-                bool cut = false;
-                for (int s = 1; s < q4_hp(hp).ple_ngram; s++) {
-                    int32_t prev;
-                    if (mode != 0 && i - s >= 0) {
-                        prev = inf->tokens[i - s];
-                    } else {
-                        prev = q4x_.q4_ple_prev_[(size_t)slot * 8 + (q4_hp(hp).ple_ngram - 1 - s)];
-                    }
-                    cut = cut || prev == q4_hp(hp).ple_eos;
-                    ctx[s] = cut ? q4_hp(hp).ple_eos : prev;
-                }
-                for (int ng = 2; ng <= q4_hp(hp).ple_ngram; ng++) {
-                    uint64_t mixed = (uint64_t)ctx[0] * (uint64_t)q4_hp(hp).ple_mult[0];
-                    for (int j = 1; j < ng; j++) {
-                        mixed ^= (uint64_t)ctx[j] * (uint64_t)q4_hp(hp).ple_mult[j];
-                    }
-                    const int base = (ng - 2) * q4_hp(hp).ple_heads_per_ngram;
-                    for (int g = 0; g < q4_hp(hp).ple_heads_per_ngram; g++) {
-                        const int hi = base + g;
-                        idx[(size_t)i * q4_hp(hp).ple_n_heads + hi] =
-                            (int32_t)(mixed % q4_hp(hp).ple_vocab[hi] + q4_hp(hp).ple_off[hi]);
-                    }
-                }
-            }
-            const double pl_g0 = plef ? now_ms() : 0.0;
-            for (int i = 0; i < n_tok; i++) {
-                for (int h = 0; h < q4_hp(hp).ple_n_heads; h++) {
-                    const int32_t row = idx[(size_t)i * q4_hp(hp).ple_n_heads + h];
-                    const size_t rb = quant_row_bytes(q4_model(m).ple_table.type, q4_hp(hp).ple_head_dim);
-                    const char * src = (const char *)q4_model(m).ple_table.data + (size_t)row * rb;
-                    float * dst = q4x_.q4_ple_emb_ + (size_t)i * n_embd + (size_t)h * q4_hp(hp).ple_head_dim;
-                    const uint32_t slot = q4x_.engram_cap_ ? ((uint32_t)row & (uint32_t)(q4x_.engram_cap_ - 1)) : 0;
-                    if (q4x_.engram_cap_ && q4x_.engram_tag_[slot] == row) {
-                        std::memcpy(dst, q4x_.engram_row_.data() + (size_t)slot * q4_hp(hp).ple_head_dim,
-                                    (size_t)q4_hp(hp).ple_head_dim * sizeof(float));
-                        q4x_.engram_hits_++;
-                    } else {
-                        dequantize_row(q4_model(m).ple_table.type, src, dst, q4_hp(hp).ple_head_dim);
-                        if (q4x_.engram_cap_) {
-                            std::memcpy(q4x_.engram_row_.data() + (size_t)slot * q4_hp(hp).ple_head_dim, dst,
-                                        (size_t)q4_hp(hp).ple_head_dim * sizeof(float));
-                            q4x_.engram_tag_[slot] = row;
-                        }
-                        q4x_.engram_misses_++;
-                    }
-                }
+            double pl_g0 = 0.0;
+            // The 16-gram gather is host work; a recorded phase skips it and
+            // the per-step prologue fills q4_ple_emb_ before the replay.
+            if (!cap) {
+                q4_ple_gather(dev, n_tok, mode);
+                pl_g0 = plef ? now_ms() : 0.0;
             }
             dbg_stats("ple_emb", dev, q4x_.q4_ple_emb_, (size_t)n_tok * n_embd, 0);
             const double pl_g1 = plef ? now_ms() : 0.0;
@@ -2690,6 +2694,10 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             static const bool plegpu = si::env::i32("PF_Q4_PLEGPU", 0) != 0;
             static const bool plegpu_pf = si::env::i32("PF_Q4_PLEGPU_PF", 1) != 0;
             static const bool plegpu_t = si::env::flag("PF_Q4_PLEGPU_TIME");
+            // The decode graph records the device PLE projections only when the
+            // user enabled PF_Q4_PLEGPU; otherwise the host hgemv2 runs (it is
+            // not a kernel) and the per-step prologue reproduces it, so the
+            // recorded gate/apply read the same key/value the direct path does.
             const bool ple_dev = !is_cpu(dev) && !abl_nogemv &&
                                  (mode == 0 ? (plegpu && n_tok == 1) : (plegpu_pf && n_tok > 1));
             sycl::event plev[3];
@@ -2762,6 +2770,17 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                 slots[(size_t)i] = slot_of(i);
                 poss[(size_t)i] = pos_of(i);
             }
+            // A recorded phase cannot pass a stack vector to a kernel it will
+            // replay, so the conv reads these persistent arrays instead (the
+            // per-step prologue refreshes them on the replay path).
+            int32_t * cslots = cap ? q4x_.ple_slots_.data() : slots.data();
+            int32_t * cposs = cap ? q4x_.ple_poss_.data() : poss.data();
+            if (cap) {
+                for (int i = 0; i < n_tok; i++) {
+                    cslots[i] = slots[(size_t)i];
+                    cposs[i] = poss[(size_t)i];
+                }
+            }
             // Prefix cache: the PLE history is host state the device checkpoint
             // pool cannot hold.  Keep the pre-call copy so q4_pc_ple_store can
             // rebuild the history at every block boundary this chunk completes
@@ -2792,13 +2811,21 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                     }
                     base_pos[(size_t)i] = poss[(size_t)i] - g;
                 }
+                int32_t * cbase = cap ? q4x_.ple_basepos_.data() : base_pos.data();
+                if (cap) {
+                    for (int i = 0; i < n_tok; i++) {
+                        cbase[i] = base_pos[(size_t)i];
+                    }
+                }
                 q4_ple_gated_norm_launch(DQ(dev), q4x_.q4_ple_val_, q4x_.q4_ple_gate_, wyc,
                                          q4x_.q4_ple_a_, q4x_.q4_ple_b_, nullptr, n_tok, n_embd, hc, hp.rms_eps);
                 q4_ple_conv_residual_launch(DQ(dev), q4x_.q4_ple_a_, q4x_.q4_ple_b_, wcv, b.res,
-                                            q4x_.q4_ple_hist_, q4x_.q4_ple_nhist_, nullptr, slots.data(), poss.data(),
-                                            base_pos.data(), n_tok, n_embd, hc, q4_hp(hp).ple_ngram, q4_hp(hp).ple_conv, hr);
+                                            q4x_.q4_ple_hist_, q4x_.q4_ple_nhist_, nullptr, cslots, cposs,
+                                            cbase, n_tok, n_embd, hc, q4_hp(hp).ple_ngram, q4_hp(hp).ple_conv, hr);
                 // the host hist update (loop 4) reads normed (q4_ple_b_) on the
-                // host, so the conv must have completed first.
+                // host, so the conv must have completed first.  A recorded
+                // phase defers it to the per-step epilogue (q4_ple_commit).
+                if (!cap) {
                 DQ(dev).wait();
                 // loop 4 from cpu_q4_ple_apply: right-aligned per-slot history
                 // append of the normed rows.  The device path runs loops 1-3 in
@@ -2829,6 +2856,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                     q4x_.q4_ple_nhist_[slot] = keep_old + keep;
                     i = end;
                 }
+                }
             } else {
                 cpu_q4_ple_apply(q4x_.q4_ple_val_, q4x_.q4_ple_gate_, q4_layer(L).ple.norm_conv, q4_layer(L).ple.conv,
                                  q4x_.q4_host_res_, q4x_.q4_ple_a_, q4x_.q4_ple_b_, q4x_.q4_ple_hist_, q4x_.q4_ple_nhist_,
@@ -2845,7 +2873,9 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                 from_host(dev, b.res, q4x_.q4_host_res_, (size_t)n_tok * hc_dim * sizeof(float));
             }
             const double pl_c2 = plef ? now_ms() : 0.0;
-            // advance the per-slot token history
+            // advance the per-slot token history.  A recorded phase defers this
+            // to the per-step prologue, which advances it after the gather.
+            if (!cap) {
             for (int i = 0; i < n_tok; i++) {
                 const int slot = slot_of(i);
                 int32_t * p = q4x_.q4_ple_prev_ + (size_t)slot * 8;
@@ -2853,6 +2883,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                     p[j] = p[j + 1];
                 }
                 p[q4_hp(hp).ple_ngram - 2] = tok_of(i);
+            }
             }
             ph1(dev, tp0, t_ple, true);
             seg_mark(1, dev); // PLE (host gather/projections/conv)
@@ -4506,22 +4537,28 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                 q4x_.q4_up_calls_ - up_n0, mib, cms, q4x_.q4_up_enq_ms_ - up_e0, q4x_.q4_up_wait_ms_ - up_w0, dma, rate);
     }
     if (!with_head) {
-        // Apply any deferred QSA update before the chunk's device work is
-        // drained: the copies were enqueued inside the layer loop, so their
-        // event waits return without waiting for the tail of the chunk.
-        if (qsatime) {
-            t_qsa += qsa_flush();
-        } else {
-            qsa_flush();
-        }
-        // A partial chunk returns while its kernels and seg-ring copies may
-        // still be in flight; the next chunk reuses the host staging ring and
-        // the same USM buffers.  Wait, or the driver sees an overwritten copy
-        // source (and the second prefill chunk dies inside urEnqueueUSMMemcpy).
-        if (multi) {
-            sync_all();
-        } else {
-            be_of(0).synchronize();
+        // A recorded phase must contain only the kernels to replay: the QSA
+        // flush is host work and the drain would wait on recorded (not
+        // executing) commands, so both are skipped here and run per step.
+        if (!cap) {
+            // Apply any deferred QSA update before the chunk's device work is
+            // drained: the copies were enqueued inside the layer loop, so their
+            // event waits return without waiting for the tail of the chunk.
+            if (qsatime) {
+                t_qsa += qsa_flush();
+            } else {
+                qsa_flush();
+            }
+            // A partial chunk returns while its kernels and seg-ring copies may
+            // still be in flight; the next chunk reuses the host staging ring
+            // and the same USM buffers.  Wait, or the driver sees an overwritten
+            // copy source (and the second prefill chunk dies inside
+            // urEnqueueUSMMemcpy).
+            if (multi) {
+                sync_all();
+            } else {
+                be_of(0).synchronize();
+            }
         }
         print_qsa();
         return;
@@ -4664,19 +4701,30 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             si::logf("\n");
         }
     }
-    // The deferred QSA update's copies precede the head in the in-order queue,
-    // so its event wait returns while the head still runs; the indexer
-    // projection and the mirror update then overlap the head.
-    if (qsatime) {
-        t_qsa += qsa_flush();
-    } else {
-        qsa_flush();
+    if (steptime) {
+        t_submit = now_ms() - t_step0;
     }
-    ph1(d0, thd0, t_head, true);
-    if (multi) {
-        sync_all();
-    } else {
-        BE(0).synchronize();
+    // A recorded head phase must contain only the kernels to replay: skip the
+    // host QSA flush and the drain (both run in the per-step epilogue).
+    if (!cap) {
+        // The deferred QSA update's copies precede the head in the in-order
+        // queue, so its event wait returns while the head still runs; the
+        // indexer projection and the mirror update then overlap the head.
+        if (qsatime) {
+            t_qsa += qsa_flush();
+        } else {
+            qsa_flush();
+        }
+        ph1(d0, thd0, t_head, true);
+        if (multi) {
+            sync_all();
+        } else {
+            BE(0).synchronize();
+        }
+    }
+    if (steptime && mode == 0) {
+        si::logf("[q4step] n=%d submit=%.2f flush+drain=%.2f total=%.2f ms\n", n_tok, t_submit,
+                now_ms() - t_step0 - t_submit, now_ms() - t_step0);
     }
     if (head_time && mode == 0 && !is_cpu(d0)) {
         try {
@@ -4824,6 +4872,373 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
     }
 }
 
+// ---- qwen4exp decode command graph ----------------------------------------
+//
+// A decode step is ~900 kernel launches whose host code is almost entirely
+// step-invariant (full-residency experts, a static slot map, no router-ids
+// D2H).  Record one command graph per contiguous device run (split_md_phases)
+// and replay them, with the residual handoff between graphs.  The two pieces
+// of genuine per-step host state - the 16-gram PLE gather and the deferred QSA
+// dense update - run in q4_dec_prologue/epilogue around the replays.
+
+// The 16-gram gather used to be inline in the layer loop, but a replayed
+// command graph cannot carry host work: the conv kernel is recorded reading
+// q4_ple_emb_ by pointer, so the host refreshes it before each replay.
+void engine::q4_ple_gather(int dev, int n_tok, int mode) {
+    (void)dev;
+    const hparams & hp = m.hp;
+    const step_info * inf = d_info;
+    const int n_embd = hp.n_embd;
+    auto tok_of = [&](int i) { return inf->tokens[i]; };
+    auto slot_of = [&](int i) { return inf->slot[mode == 2 ? i / kMaxT : i]; };
+    std::vector<int32_t> idx((size_t)q4_hp(hp).ple_n_heads * n_tok);
+    for (int i = 0; i < n_tok; i++) {
+        const int32_t tok = tok_of(i);
+        const int slot = slot_of(i);
+        int64_t ctx[8];
+        ctx[0] = tok;
+        bool cut = false;
+        for (int s = 1; s < q4_hp(hp).ple_ngram; s++) {
+            int32_t prev;
+            if (mode != 0 && i - s >= 0) {
+                prev = inf->tokens[i - s];
+            } else {
+                prev = q4x_.q4_ple_prev_[(size_t)slot * 8 + (q4_hp(hp).ple_ngram - 1 - s)];
+            }
+            cut = cut || prev == q4_hp(hp).ple_eos;
+            ctx[s] = cut ? q4_hp(hp).ple_eos : prev;
+        }
+        for (int ng = 2; ng <= q4_hp(hp).ple_ngram; ng++) {
+            uint64_t mixed = (uint64_t)ctx[0] * (uint64_t)q4_hp(hp).ple_mult[0];
+            for (int j = 1; j < ng; j++) {
+                mixed ^= (uint64_t)ctx[j] * (uint64_t)q4_hp(hp).ple_mult[j];
+            }
+            const int base = (ng - 2) * q4_hp(hp).ple_heads_per_ngram;
+            for (int g = 0; g < q4_hp(hp).ple_heads_per_ngram; g++) {
+                const int hi = base + g;
+                idx[(size_t)i * q4_hp(hp).ple_n_heads + hi] =
+                    (int32_t)(mixed % q4_hp(hp).ple_vocab[hi] + q4_hp(hp).ple_off[hi]);
+            }
+        }
+    }
+    for (int i = 0; i < n_tok; i++) {
+        for (int h = 0; h < q4_hp(hp).ple_n_heads; h++) {
+            const int32_t row = idx[(size_t)i * q4_hp(hp).ple_n_heads + h];
+            const size_t rb = quant_row_bytes(q4_model(m).ple_table.type, q4_hp(hp).ple_head_dim);
+            const char * src = (const char *)q4_model(m).ple_table.data + (size_t)row * rb;
+            float * dst = q4x_.q4_ple_emb_ + (size_t)i * n_embd + (size_t)h * q4_hp(hp).ple_head_dim;
+            const uint32_t slot = q4x_.engram_cap_ ? ((uint32_t)row & (uint32_t)(q4x_.engram_cap_ - 1)) : 0;
+            if (q4x_.engram_cap_ && q4x_.engram_tag_[slot] == row) {
+                std::memcpy(dst, q4x_.engram_row_.data() + (size_t)slot * q4_hp(hp).ple_head_dim,
+                            (size_t)q4_hp(hp).ple_head_dim * sizeof(float));
+                q4x_.engram_hits_++;
+            } else {
+                dequantize_row(q4_model(m).ple_table.type, src, dst, q4_hp(hp).ple_head_dim);
+                if (q4x_.engram_cap_) {
+                    std::memcpy(q4x_.engram_row_.data() + (size_t)slot * q4_hp(hp).ple_head_dim, dst,
+                                (size_t)q4_hp(hp).ple_head_dim * sizeof(float));
+                    q4x_.engram_tag_[slot] = row;
+                }
+                q4x_.engram_misses_++;
+            }
+        }
+    }
+}
+
+// The device PLE epilogue writes the normed rows into q4_ple_b_; the host's
+// rolling history append (loop 4 of cpu_q4_ple_apply) must run after the
+// replayed graph has drained.
+void engine::q4_ple_commit(int n_tok) {
+    const hparams & hp = m.hp;
+    if (q4_hp(hp).ple_layer < 0 || !q4x_.q4_ple_hist_ || !q4x_.q4_ple_b_) {
+        return;
+    }
+    const step_info * inf = d_info;
+    const int hc_dim = q4_hp(hp).hc_mult * hp.n_embd;
+    const int hr = (q4_hp(hp).ple_conv - 1) * q4_hp(hp).ple_ngram;
+    for (int i = 0; i < n_tok;) {
+        const int slot = inf->slot[i];
+        int end = i;
+        while (end < n_tok && inf->slot[end] == slot) {
+            end++;
+        }
+        const int cnt = end - i;
+        float * h = q4x_.q4_ple_hist_ + (size_t)slot * hr * hc_dim;
+        const int valid = q4x_.q4_ple_nhist_[slot];
+        const int keep = cnt < hr ? cnt : hr;
+        const int keep_old = valid < (hr - keep) ? valid : (hr - keep);
+        const int old_dst = hr - keep - keep_old;
+        const int old_src = hr - valid;
+        if (keep_old > 0 && old_dst != old_src) {
+            std::memmove(h + (size_t)old_dst * hc_dim, h + (size_t)old_src * hc_dim,
+                         (size_t)keep_old * hc_dim * sizeof(float));
+        }
+        for (int t = 0; t < keep; t++) {
+            std::memcpy(h + (size_t)(hr - keep + t) * hc_dim,
+                        q4x_.q4_ple_b_ + (size_t)(i + cnt - keep + t) * hc_dim, (size_t)hc_dim * sizeof(float));
+        }
+        q4x_.q4_ple_nhist_[slot] = keep_old + keep;
+        i = end;
+    }
+}
+
+// The residual handoff between two recorded phases: mirror what q4_forward's
+// in-loop `to_host`/`from_host` did across a device boundary.
+void engine::q4_handoff_res(int from, int to, int n_tok) {
+    if (from == to) {
+        return;
+    }
+    const hparams & hp = m.hp;
+    const int hc_dim = q4_hp(hp).hc_mult * hp.n_embd;
+    const size_t bytes = (size_t)n_tok * hc_dim * sizeof(float);
+    sycl::queue & qf = dev_queue(from);
+    qf.wait();
+    qf.memcpy(q4x_.q4_host_res_, q4x_.q4b_[(size_t)from].res, bytes).wait();
+    dev_queue(to).memcpy(q4x_.q4b_[(size_t)to].res, q4x_.q4_host_res_, bytes).wait();
+}
+
+bool engine::q4_decode_graph_usable(int n_rows, int pos0) const {
+    if (si::env::i32("PF_Q4_DEC_GRAPH", 0) == 0) {
+        return false;
+    }
+    if (n_rows != 1 || cpu_mode || q4_dec_band_) {
+        return false;
+    }
+    const hparams & hp = m.hp;
+    if (!q4x_.q4_hot_ || !q4x_.q4_hot_ready_) {
+        return false;
+    }
+    const int n_layer = hp.n_layer;
+    if ((int)q4x_.q4_full_.size() < n_layer || (int)q4x_.q4_bank_layer_.size() < n_layer) {
+        return false;
+    }
+    // Full residency is what makes the layer loop host-free: no router-ids
+    // D2H, no LRU upload, no host expert path.
+    for (int il = 0; il < n_layer; il++) {
+        if (!q4x_.q4_full_[(size_t)il] || !q4x_.q4_bank_layer_[(size_t)il].g) {
+            return false;
+        }
+    }
+    if (multi_dev) {
+        for (int k : dev_kind_) {
+            if (k != 0) {
+                return false; // a CPU partition runs host code, not kernels
+            }
+        }
+    }
+    // QSA must be in its dense-equivalent, deferred mode: the fixed dense
+    // attention covers every visible key, so the only QSA state is the host
+    // pool update the epilogue runs.
+    if (q4x_.qsa.on) {
+        if (q4_hp(hp).idx_top_k > 0 && pos0 + 1 > q4_hp(hp).idx_top_k) {
+            return false;
+        }
+        if (si::env::i32("PF_QSA_DEFER", 1) == 0) {
+            return false;
+        }
+    }
+    if (q4_hp(hp).ple_layer >= 0 && si::env::i32("PF_Q4_PLE_DEV", 1) == 0) {
+        return false; // PLE apply would be host code
+    }
+    if (si::env::flag("PF_Q4_HOSTROUTER") || si::env::i32("PF_Q4_CPU_MISS", 0) != 0
+        || si::env::flag("PF_Q4_HIST") || si::env::flag("PF_Q4_NO_SHGPU")) {
+        return false;
+    }
+    return true;
+}
+
+void engine::q4_build_decode_graphs() {
+    if (q4_dec_state_ != 0) {
+        return;
+    }
+    q4_dec_state_ = 2; // disabled unless the whole build succeeds
+    q4_dec_phases_ = split_md_phases();
+    if (q4_dec_phases_.empty()) {
+        return;
+    }
+    for (const md_phase & ph : q4_dec_phases_) {
+        dev_queue(ph.dev).wait();
+    }
+    // Persistent descriptor arrays + monotonic cursors: the captured memcpy
+    // reads these, and they must not be reused by later direct forwards.
+    const size_t nd = multi_dev ? backends_.size() : 1;
+    if (q4x_.q4b_.size() < nd) {
+        return;
+    }
+    q4x_.dec_host_segs_.assign(nd, {});
+    for (size_t d = 0; d < nd; d++) {
+        q4x_.dec_host_segs_[d].assign((size_t)q4x_.q4b_[d].segs_cap, gemv_seg{});
+    }
+    q4x_.dec_seg_cursor_.assign(nd, 0);
+    const bool old_g = g_capturing_;
+    std::vector<md_cmd_graph> built;
+    bool ok = true;
+    g_capturing_ = true;
+    dnnl_set_capturing(true);
+    for (size_t i = 0; i < q4_dec_phases_.size() && ok; i++) {
+        const md_phase & ph = q4_dec_phases_[i];
+        sycl::queue & qd = dev_queue(ph.dev);
+        md_cmd_graph mg;
+        mg.ph = ph;
+        try {
+            mg.g = std::make_unique<sx::command_graph<sx::graph_state::modifiable>>(qd.get_context(), qd.get_device());
+            mg.g->begin_recording(qd);
+            q4_dec_band_ = true;
+            q4_dec_phase_ = (int)i;
+            q4_forward(0, 1, ph.head);
+            q4_dec_band_ = false;
+            mg.g->end_recording();
+            mg.e = std::make_unique<sx::command_graph<sx::graph_state::executable>>(mg.g->finalize());
+        } catch (const std::exception & e) {
+            q4_dec_band_ = false;
+            si::logf("[q4g] decode command graph disabled at phase %zu: %s\n", i, e.what());
+            ok = false;
+            break;
+        }
+        built.push_back(std::move(mg));
+    }
+    dnnl_set_capturing(false);
+    g_capturing_ = old_g;
+    if (ok) {
+        q4_dec_ = std::move(built);
+        q4_dec_ready_ = true;
+        q4_dec_state_ = 1;
+        si::logf("[q4g] decode command graphs: %zu phase(s) over %zu backend(s)\n", q4_dec_.size(),
+                 multi_dev ? backends_.size() : (size_t)1);
+    } else {
+        q4_dec_.clear();
+        q4_dec_ready_ = false;
+        q4_dec_state_ = 2;
+    }
+}
+
+void engine::q4_dec_prologue(int n_tok) {
+    const hparams & hp = m.hp;
+    const step_info * inf = d_info;
+    const int n_embd = hp.n_embd;
+    if (q4_hp(hp).ple_layer >= 0 && q4_hp(hp).ple_layer < hp.n_layer) {
+        q4_ple_gather(0, n_tok, 0);
+        // Host PLE projections (default PF_Q4_PLEGPU=0 for decode): these are
+        // not kernels, so the graph cannot carry them; reproduce hgemv2 here so
+        // the recorded gate kernel reads the same key/value the direct path
+        // produces.  With PF_Q4_PLEGPU=1 the projections are inside the graph.
+        static const bool plegpu_dec = si::env::i32("PF_Q4_PLEGPU", 0) != 0;
+        if (!plegpu_dec) {
+            const layer_t & L = m.layers[(size_t)q4_hp(hp).ple_layer];
+            const wt & a = q4_layer(L).ple.key;
+            const wt & b = q4_layer(L).ple.value;
+            static const int ple_chunk_env = si::env::i32("PF_Q4_PLE_CHUNK", 1);
+            const int ple_chunk = ple_chunk_env <= 0 ? 0 : (ple_chunk_env == 1 ? kPleChunkRows : ple_chunk_env);
+            float * oa = q4x_.q4_ple_key_;
+            float * ob = q4x_.q4_ple_val_;
+            if (a.type != b.type) {
+                cpu_gemv_seg s{};
+                s.w = a.data;
+                s.type = a.type;
+                s.K = a.K;
+                s.n_rows = a.N;
+                s.x = q4x_.q4_ple_emb_;
+                s.x_stride = n_embd;
+                s.out = oa;
+                s.out_stride = q4_hp(hp).hc_mult * hp.n_embd;
+                s.alpha = 1.0f;
+                cpu_gemv_group(a.type, &s, 1, a.N, n_tok, 0, 0, 0, ple_chunk);
+                s.w = b.data;
+                s.type = b.type;
+                s.K = b.K;
+                s.n_rows = b.N;
+                s.out = ob;
+                s.out_stride = n_embd;
+                cpu_gemv_group(b.type, &s, 1, b.N, n_tok, 0, 0, 0, ple_chunk);
+            } else {
+                cpu_gemv_seg s[2]{};
+                const wt * ws[2] = {&a, &b};
+                float * outs[2] = {oa, ob};
+                const int strides[2] = {q4_hp(hp).hc_mult * hp.n_embd, n_embd};
+                for (int i = 0; i < 2; i++) {
+                    s[i].w = ws[i]->data;
+                    s[i].type = ws[i]->type;
+                    s[i].K = ws[i]->K;
+                    s[i].n_rows = ws[i]->N;
+                    s[i].x = q4x_.q4_ple_emb_;
+                    s[i].x_stride = n_embd;
+                    s[i].out = outs[i];
+                    s[i].out_stride = strides[i];
+                    s[i].alpha = 1.0f;
+                }
+                cpu_gemv_group(a.type, s, 2, a.N + b.N, n_tok, 0, 0, 0, ple_chunk);
+            }
+        }
+        // The recorded conv reads these persistent staging arrays, not a
+        // per-call vector (decode: one token per slot).
+        for (int i = 0; i < n_tok; i++) {
+            q4x_.ple_slots_[(size_t)i] = inf->slot[i];
+            q4x_.ple_poss_[(size_t)i] = inf->pos[i];
+            q4x_.ple_basepos_[(size_t)i] = inf->pos[i];
+        }
+        // Advance the per-slot token history after the gather so the next
+        // step's 16-gram context sees this token as "previous".
+        for (int i = 0; i < n_tok; i++) {
+            const int slot = inf->slot[i];
+            int32_t * p = q4x_.q4_ple_prev_ + (size_t)slot * 8;
+            for (int j = 0; j + 1 < q4_hp(hp).ple_ngram; j++) {
+                p[j] = p[j + 1];
+            }
+            p[q4_hp(hp).ple_ngram - 2] = inf->tokens[i];
+        }
+    }
+    // The deferred QSA update captured each layer's `mixed` D2H; refresh its
+    // host-side pos/slot (the graph cannot) and clear the record-time event.
+    if (q4x_.qsa.on) {
+        for (auto & p : q4x_.qsa.pending) {
+            if (p.active) {
+                p.pos[0] = inf->pos[0];
+                p.slot[0] = inf->slot[0];
+                p.has_ev = false;
+            }
+        }
+    }
+}
+
+void engine::q4_dec_epilogue(int n_tok) {
+    q4_ple_commit(n_tok);
+    qsa_flush();
+}
+
+void engine::q4_replay_decode_graphs(int n_tok) {
+    static const bool st = si::env::flag("PF_Q4_STEP_TIME");
+    auto now = [] { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
+    const double t0 = st ? now() : 0.0;
+    q4_dec_prologue(n_tok);
+    const double t1 = st ? now() : 0.0;
+    for (size_t i = 0; i < q4_dec_.size(); i++) {
+        md_cmd_graph & mg = q4_dec_[i];
+        const double p0 = st ? now() : 0.0;
+        dev_queue(mg.ph.dev).ext_oneapi_graph(*mg.e);
+        if (i + 1 < q4_dec_.size()) {
+            const int nd = q4_dec_[i + 1].ph.dev;
+            if (nd != mg.ph.dev) {
+                q4_handoff_res(mg.ph.dev, nd, n_tok);
+            }
+        }
+        if (st) {
+            si::logf("[q4step] graph phase %zu dev=%d layers=%d..%d embed=%d head=%d span=%.2f ms\n", i, mg.ph.dev,
+                    mg.ph.l0, mg.ph.l1, (int)mg.ph.embed, (int)mg.ph.head, now() - p0);
+        }
+    }
+    const double t2 = st ? now() : 0.0;
+    if (multi_dev) {
+        sync_all();
+    } else {
+        be_of(0).synchronize();
+    }
+    const double t3 = st ? now() : 0.0;
+    q4_dec_epilogue(n_tok);
+    if (st) {
+        si::logf("[q4step] graph n=%d prologue=%.2f enqueue=%.2f drain=%.2f epilogue=%.2f total=%.2f ms\n", n_tok, t1 - t0,
+                t2 - t1, t3 - t2, now() - t3, now() - t0);
+    }
+}
 
 void engine::q4_hist_report() const {
     auto go = [&](const char * tag, const std::vector<uint64_t> & H, size_t pairs) {

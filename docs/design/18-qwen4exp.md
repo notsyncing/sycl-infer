@@ -1355,3 +1355,26 @@ than 17 500.
 * **`nat_gemm` 的 M <= 13 限制**：2026-11-03 起 u4/int8 有 M=14/16/20/24/28/32 的
   `nat_gemm_big`；k5/cb4 仍停在 13。旧的“任何 prefill 都落不进 M<=13 窗口”的结论只对 dense
   prefill（模式 2、`v.split == false`）成立。
+
+## 解码命令图（`PF_Q4_DEC_GRAPH`）
+
+`PF_Q4_DEC_GRAPH=1` 让 qwen4exp 的 decode 走一条 SYCL 命令图回放路径，而不是
+`q4_forward` 的逐 kernel 提交。`q4_build_decode_graphs` 用 `split_md_phases()`
+把层循环切成连续的设备段（本模型是 `[dev0 embed+0..19]`、`[dev1 20..39]`、
+`[dev0 head]`），每段在各自 queue 上 `begin_recording`/`end_recording` 录一张
+图；`q4_replay_decode_graphs` 逐段 `ext_oneapi_graph`，段间的残差用现有的
+host staging handoff（`q4_handoff_res`）。逐 kernel 主机标量被冻结，因此真正的
+每步主机状态放在图外的 prologue/epilogue：`q4_dec_prologue` 做 16-gram PLE
+gather（以及默认 `PF_Q4_PLEGPU=0` 时的 host key/value 投影）并刷新 conv 的
+slot/pos/base 与 QSA pending 的 pos/slot；`q4_dec_epilogue` 做 PLE 历史追加和
+`qsa_flush`。图的可用前提是全驻留专家 bank（无 router-ids D2H / LRU）、全 GPU
+分区、QSA 稠密等价（`pos+1 <= idx_top_k`）且 `PF_QSA_DEFER` 开启；任一不满足或
+录制失败就回落直接路径。默认关。
+
+命令图把每步主机 CPU 从约 48 ms 降到约 28 ms，但在空闲双 A770 上 wall 不变
+（decode 是设备受限的：dev0 段约 14.3 ms、dev1 段约 16.5 ms、head 约 1.5 ms，
+两卡因残差链串行；逐 kernel 提交本就被设备执行遮盖）。在 2 核 `taskset` 约束下
+wall 从 36.1 ms 降到 34.1 ms（主机成为瓶颈时才有收益）。
+
+`PF_Q4_STEP_TIME=1` 是该路径的诊断：直接路径打印 `submit`/`flush+drain`/`total`，
+回放路径打印 `prologue`/`enqueue`/`drain`/`epilogue` 以及每段的设备 span。

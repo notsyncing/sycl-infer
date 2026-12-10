@@ -121,6 +121,19 @@ struct qwen4exp_state {
     float * q4_ple_a_ = nullptr;
     float * q4_ple_b_ = nullptr;
     int32_t * q4_ple_prev_ = nullptr; // [slot][ple_ngram-1] last tokens before the batch
+    // PLE gather/conv staging used by the decode command graph.  The 16-gram
+    // gather is host work, so the recorded conv kernel cannot depend on a
+    // per-call stack vector: the per-step prologue refreshes these persistent
+    // arrays instead and the recorded kernel reads them.  Sized R so the direct
+    // prefill path keeps passing them unchanged.
+    std::vector<int32_t> ple_slots_, ple_poss_, ple_basepos_;
+    // Decode command graph: each recorded phase's GEMV segment descriptors are
+    // copied from a persistent per-device host array.  The normal ring is
+    // reused by later direct forwards, which would silently overwrite the
+    // descriptors a recorded graph's memcpy reads.  Frozen when the graphs are
+    // built and never resized afterwards.
+    std::vector<std::vector<gemv_seg>> dec_host_segs_;
+    std::vector<int> dec_seg_cursor_;
     // Device copy of the F32 PLE epilogue weights (norm_key|norm_query|norm_conv|conv);
     // the weight store does not upload them, so the device gate/apply read this.
     float * q4_ple_wdev_ = nullptr;

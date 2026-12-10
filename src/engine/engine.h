@@ -1359,6 +1359,27 @@ private:
     // `pos0`; false falls back to the direct replay.
     bool vf_graph_usable(int rows, int pos0) const;
 
+    // ---- qwen4exp decode command graph (PF_Q4_DEC_GRAPH) ----------------
+    // The model-owned forward records one SYCL command graph per contiguous
+    // device run (split_md_phases) and replays them with the existing host
+    // residual handoff.  The 16-gram PLE gather and the QSA dense update are
+    // host state, so they run in a per-step prologue/epilogue around the
+    // replays rather than being baked into the graph.
+    std::vector<md_cmd_graph> q4_dec_;
+    bool q4_dec_ready_ = false;
+    int q4_dec_state_ = 0; // 0 = not attempted, 1 = ready, 2 = disabled
+    bool q4_dec_band_ = false; // a phase is being recorded
+    int q4_dec_phase_ = 0;
+    std::vector<md_phase> q4_dec_phases_;
+    bool q4_decode_graph_usable(int n_rows, int pos0) const;
+    void q4_build_decode_graphs();
+    void q4_replay_decode_graphs(int n_tok);
+    void q4_dec_prologue(int n_tok);
+    void q4_dec_epilogue(int n_tok);
+    void q4_ple_gather(int dev, int n_tok, int mode);
+    void q4_ple_commit(int n_tok);
+    void q4_handoff_res(int from, int to, int n_tok);
+
     void record_forward(int mode, const seg_plan & plan, gemv_seg * d_segs, int rows, gemv_seg * d_segs_rows = nullptr,
                         int at_nsp_hint = 0, const md_phase * ph = nullptr, const step_info * info = nullptr);
 

@@ -202,6 +202,19 @@ void arch_ops_registry::q4_decode_batch(engine & e, const int32_t * tokens, cons
         e.d_info->tokens[r] = (r < n_rows) ? tokens[r] : 0;
         e.d_info->n_real_row[r] = 1;
     }
+    // PF_Q4_DEC_GRAPH: replay the recorded per-device decode graphs instead of
+    // the direct forward.  The graph is only usable while the shape stays in
+    // the recorded regime (one row, dense-equivalent QSA); a build failure or a
+    // later crossing falls back to the direct path.
+    if (e.q4_decode_graph_usable(n_rows, poss[0])) {
+        if (e.q4_dec_state_ == 0) {
+            e.q4_build_decode_graphs();
+        }
+        if (e.q4_dec_state_ == 1) {
+            e.q4_replay_decode_graphs(n_rows);
+            return;
+        }
+    }
     e.q4_forward(0, n_rows, true);
 }
 
