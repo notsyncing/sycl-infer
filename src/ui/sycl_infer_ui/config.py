@@ -27,6 +27,11 @@ class RouterModel:
     control_host: str = ""
     control_port: int = 0
     control_token: str = ""
+    # The worker's C API plane: a separate JSON-RPC listener for the Python
+    # binding's surface on the loaded model (not the control plane).
+    capi_host: str = ""
+    capi_port: int = 0
+    capi_token: str = ""
     device_group: str = "default"
     vram_budget_mb: int = 0
     kv_cap_mb: int = -1
@@ -87,6 +92,29 @@ class PythonToolConfig:
 
 
 @dataclass
+class CapiConfig:
+    """Default C API plane endpoint for hooks (the router entry wins)."""
+    url: str = ""
+    token: str = ""
+    timeout_s: float = 120.0
+
+
+@dataclass
+class CapiEndpoint:
+    """One resolved C API plane endpoint handed to a hook."""
+    url: str
+    token: str = ""
+    timeout_s: float = 120.0
+
+
+@dataclass
+class PluginConfig:
+    """Extra import roots and environment shared by hooks and Python tools."""
+    python_path: list[str] = field(default_factory=list)
+    env: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
 class MCPServerConfig:
     name: str
     transport: str = "stdio"
@@ -116,6 +144,8 @@ class UIConfig:
     allow_private_network: bool = False
 
     hooks: list[HookConfig] = field(default_factory=list)
+    plugin: PluginConfig = field(default_factory=PluginConfig)
+    capi: CapiConfig = field(default_factory=CapiConfig)
     curl: CurlConfig = field(default_factory=CurlConfig)
     bash: BashConfig = field(default_factory=BashConfig)
     python_tools: list[PythonToolConfig] = field(default_factory=list)
@@ -129,6 +159,25 @@ class UIConfig:
 
     router_models: list[RouterModel] = field(default_factory=list)
     router_models_error: str = ""
+
+    def capi_for(self, model: str) -> CapiEndpoint | None:
+        """The C API plane for `model`: its worker entry, else the default.
+
+        A hook runs in this UI process (or its child), not next to the model, so
+        a call has to travel to the worker that owns it.  The router config
+        names that worker's C API listener; without it, `capi.url` in ui.json
+        is the fallback.
+        """
+        for m in self.router_models:
+            if m.id == model and m.capi_port > 0:
+                host = m.capi_host or "127.0.0.1"
+                if host in ("0.0.0.0", "::"):
+                    host = "127.0.0.1"
+                return CapiEndpoint(f"http://{host}:{m.capi_port}", m.capi_token,
+                                    self.capi.timeout_s)
+        if self.capi.url:
+            return CapiEndpoint(self.capi.url, self.capi.token, self.capi.timeout_s)
+        return None
 
 
 def _expand(value: Any, env: dict[str, str]) -> Any:
@@ -254,6 +303,15 @@ def load_router_config(path: str, env: dict[str, str] | None = None) -> RouterCo
         tok_file = m.get("control_token_file", "")
         if isinstance(tok_file, str) and tok_file:
             rm.control_token = read_secret_file(tok_file, f"models[{rm.id}].control_token_file")
+        res = m.get("capi", "")
+        if isinstance(res, str) and res:
+            rm.capi_host, rm.capi_port = parse_host_port(res, f"models[{rm.id}].capi")
+        rtok = m.get("capi_token", "")
+        if isinstance(rtok, str):
+            rm.capi_token = rtok
+        rtok_file = m.get("capi_token_file", "")
+        if isinstance(rtok_file, str) and rtok_file:
+            rm.capi_token = read_secret_file(rtok_file, f"models[{rm.id}].capi_token_file")
         dev = m.get("device", {})
         if isinstance(dev, dict) and isinstance(dev.get("group"), str):
             rm.device_group = dev["group"]
@@ -264,6 +322,25 @@ def load_router_config(path: str, env: dict[str, str] | None = None) -> RouterCo
             rm.max_slots = int(mem.get("max_slots", -1) or -1)
         info.models.append(rm)
     return info
+
+
+def _parse_capi(cfg: UIConfig, obj: dict[str, Any], where: str) -> None:
+    _check_keys(obj, {"url", "token", "token_file", "timeout_s"}, where)
+    cfg.capi.url = _str(obj, "url", cfg.capi.url, where)
+    cfg.capi.token = _str(obj, "token", cfg.capi.token, where)
+    if "token_file" in obj:
+        cfg.capi.token = read_secret_file(_str(obj, "token_file", "", where), f"{where}.token_file")
+    if "timeout_s" in obj:
+        v = obj["timeout_s"]
+        if not isinstance(v, (int, float)) or isinstance(v, bool) or v <= 0:
+            raise ConfigError(f"{where}.timeout_s must be a positive number")
+        cfg.capi.timeout_s = float(v)
+
+
+def _parse_plugin(cfg: UIConfig, obj: dict[str, Any], where: str) -> None:
+    _check_keys(obj, {"python_path", "env"}, where)
+    cfg.plugin.python_path = _str_list(obj, "python_path", where)
+    cfg.plugin.env = _str_map(obj, "env", where)
 
 
 def _parse_hooks(obj: dict[str, Any], where: str) -> list[HookConfig]:
@@ -433,7 +510,7 @@ def load_config(cli: dict[str, Any] | None = None, env: dict[str, str] | None = 
             raise ConfigError(f"{path}: the document must be an object")
         doc = _expand(raw, env)
         _check_keys(doc, {"listen", "router", "metrics", "gateway", "security", "hooks",
-                          "tools", "mcp", "web"}, path)
+                          "plugin", "capi", "tools", "mcp", "web"}, path)
 
     if "listen" in doc:
         cfg.listen_host, cfg.listen_port = parse_host_port(doc["listen"], "listen")
@@ -448,6 +525,10 @@ def load_config(cli: dict[str, Any] | None = None, env: dict[str, str] | None = 
         _parse_security(cfg, doc["security"], "security")
     if "hooks" in doc:
         cfg.hooks = _parse_hooks(doc["hooks"], "hooks")
+    if "plugin" in doc:
+        _parse_plugin(cfg, doc["plugin"], "plugin")
+    if "capi" in doc:
+        _parse_capi(cfg, doc["capi"], "capi")
     if "tools" in doc:
         _parse_tools(cfg, doc["tools"], "tools")
     if "mcp" in doc:

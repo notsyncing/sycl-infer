@@ -798,3 +798,75 @@ HTTP API **没有任何鉴权**，而绑定地址一旦不是 loopback 就等于
 
 `/v1/tokenize`、`/v1/detokenize`、`/v1/audio/*`、`/v1/images/*`、
 `/v1/moderations`、`/v1/files`、`/v1/batches` 均未实现。
+
+## 9. C API 面（`--capi-port`）
+
+`serve` 还可以开第三个监听面：把 Python 绑定（`python/sycl_infer`）能调用的 C API
+直接暴露给**别的进程**，跑在本 worker 已经加载的模型上。它存在的理由是不重复加载：
+UI 的 hook 脚本（`sycl-infer-ui`）与模型不在同一进程，想在请求前做分类、摘要、
+tokenize 或 research 探针时，不该在 UI 里再加载一份模型。
+
+| 监听面 | 职责 | 线协议 |
+|---|---|---|
+| OpenAI API（`--port`） | 出 token | HTTP |
+| 控制面（`--control-port`） | 身份、显存、优雅停机 | JSON-RPC 2.0，NDJSON over TCP |
+| C API 面（`--capi-port`） | 绑定的全部方法：生成/对话、tokenize、info/stats、research | 同上 |
+
+三者只共享 `src/common/jsonrpc.h` 的 framing。C API 面有自己的端口、令牌
+（`--capi-token[-file]`）和协议版本（`hello` 握手）：控制面的令牌打不开它，反之亦然。
+默认只绑 loopback；非 loopback 又没有令牌会打印警告。
+
+实现是 `src/server/capi_rpc.{h,cpp}`（`si::server::capi_server`）。它直接使用
+`engine` 与调度器（和 HTTP 请求走同一条连续批处理路径），研究探针调用
+`research/` 里的同一套 C++ 实现。
+
+方法（张量是 base64 的 little-endian float32，`n_*` 字段带形状）：
+
+| 方法 | 参数 | 结果 |
+|---|---|---|
+| `hello` | `protocol`, `token` | `protocol`, `worker`（model id、n_layer、n_ff、n_embd、n_vocab、max_seq、max_slots、prefill_chunk） |
+| `info` | — | 同上 `worker` |
+| `stats` | — | inflight/waiting、KV 池、前缀缓存计数 |
+| `tokenize` | `text`, `parse_special` | `ids` |
+| `detokenize` | `ids` | `text` |
+| `render_chat` | `messages`, `add_generation_prompt`, `enable_thinking`, `tools`/`tools_json` | `text`, `ids` |
+| `generate` | `prompt` 或 `tokens`（也接受 `messages`）, `options`, `stream` | 生成结果（见下） |
+| `chat` | `messages`, `enable_thinking`, `tools`, `options`, `stream` | 同上 |
+| `generate_batch` | `prompts`, `options` | 生成结果数组 |
+| `research.capture_ffn` | `texts`, `layer`, `token_slot`, `wait_ms` | `n_texts`, `n_layers`, `n_ff`, `data` |
+| `research.capture_hidden` | `texts`, `wait_ms` | `n_texts`, `n_layers`, `n_tokens`, `n_embd`, `data` |
+| `research.embedding` | `texts` | `n_texts`, `n_embd`, `data` |
+| `research.pattern_top` | `activations`, `options {top_k, half, zscore}` | `ids`, `z`, `n_texts`, `n_layers`, `top_k`, `dim` |
+| `research.similarity` | `pattern` 或 `activations` + `options`, `layers`, `chance_baseline` | `n`, `matrix`（扁平的 `n*n`） |
+| `research.shared_concepts` | `background`, `words`, `labels`, `concepts {n_concepts, layers, seed}`, `query`, `indices`, `top` | `results[]`, `n`, `overlap`, `overlap_z`, `shared_total` |
+| `research.verify_candidates` | 同上拟合字段 + `member_indices`, `member_counts`, `pair_indices` | `n_pairs`, `n_groups`, `scores` |
+
+`options` 与绑定的 `GenerationOptions` 同名：`max_tokens`、`ignore_eos`、
+`temperature`、`top_p`、`top_k`、`min_p`、`repeat_penalty`、`repeat_last_n`、
+`presence_penalty`、`frequency_penalty`、`seed`、`logprobs`、`top_logprobs`、
+`logit_bias`、`stop`、`timeout_s`。给了 `options` 就完全按它（模型卡的采样预设不覆盖，
+与 C API 一致）；不给则取模型卡预设（chat 的 thinking 由渲染出的 prompt 判断）。
+
+生成结果的字段：`text`、`finish_reason`、`prompt_tokens`、`completion_tokens`、
+`timed_out`、`cancelled`，失败时还有 `error`；`logprobs` 打开时还有逐 token 的
+`tokens[]`。`stream: true` 时先逐 token 发
+`{"jsonrpc":"2.0","id":N,"result":{"token":{...}}}`，最后发一帧
+`{"result":{"generation":{...}}}`；连接断开时该请求被取消。
+
+**采集需要 worker 空闲。** `research.*` 的采集会重置引擎的 per-slot 状态和前缀缓存
+跟踪，所以它先 `scheduler::quiesce(wait_ms)`：停止准入、等在途请求结束、采集、恢复。
+`wait_ms`（默认 5000）是等待上限；`0` 只在已经空闲时采集，超时是 JSON-RPC 错误。
+`embedding` 和纯数学方法不碰引擎状态，不需要静默。
+
+限制：一行请求最多 64 MiB，一个张量最多 32M 个 float（128 MiB），一次采集最多
+1024 条文本；采集串行执行。
+
+配置：
+
+* worker：`--capi-port N [--capi-host H] [--capi-token T | --capi-token-file P]`。
+* router：模型条目的 `capi: "host:port"` 与 `capi_token(_file)`（路由器只转给 worker，
+  自己不用；UI 从同一份配置读取）。
+* UI：`capi.url` / `capi.token_file` / `capi.timeout_s` 是兜底；hook 在 `ctx.capi`
+  里拿到解析后的端点，用 `sycl_infer_ui.plugin.capi` 调用。
+
+ONNX worker 没有这个面。

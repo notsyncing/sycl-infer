@@ -401,6 +401,22 @@ With it, 0.8B runs ~0.13 s/token and `capture_hidden` 231 words in ~20 s.
 The 4B model cannot run on this card at all (a kernel requests a work-group
 larger than the 512-item Iris Xe limit), so GPU experiments use 0.8B.
 
+## The C API plane (RPC)
+
+The same probes are also served to other processes by the worker's **C API
+plane** (`--capi-port`, `src/server/capi_rpc.cpp`), next to the OpenAI API and
+the control plane but with its own port, token and protocol version.  A UI hook
+runs in a different process than the worker that holds the model, so this is
+how it probes the loaded model instead of loading a second copy.  The plane's
+protocol, method table (the `research.*` methods are the C API above) and
+configuration are documented in [09-server.md §9](09-server.md); the caller
+side is `sycl_infer_ui.plugin.capi` in the UI.
+
+Captures are only safe on a quiesced worker: the capture helpers reset the
+engine's per-slot recurrent/conv state and prefix-cache tracking, so the plane
+calls `scheduler::quiesce(wait_ms)` (close admission, wait for active sequences,
+capture, resume) before any `research.*` capture.
+
 ## Verification
 
 `research/test_capi_ffn.cpp` (model-backed, CPU, 0.8B) checks: geometry,
@@ -408,6 +424,13 @@ determinism (two captures are byte-identical), finite values, top-id export,
 and that semantically near words score higher than far words.  It is kept next
 to the research sources in CMake's `test_capi_ffn` target, not under `tests/`,
 to keep the research path isolated from the product test surface.
+
+`tests/server/test_capi_rpc.cpp` (model-backed, CPU, 0.8B) drives the C API
+plane over its socket protocol: the token handshake, generation (blocking,
+streaming and batched), the research methods' geometry, the similarity
+matrix's shape and symmetry, and the quiesce contract (a capture on a busy
+worker is refused with `wait_ms: 0`, waits with a positive one, and admission
+resumes afterwards).
 
 ## Invariants
 
@@ -422,3 +445,9 @@ to keep the research path isolated from the product test surface.
 * The capture must use the same gate/up packing order as the engine's FFN
   output; reordering it silently invalidates any comparison against
   `PF_DUMP_FFN`.
+* The C API plane is not the control plane: do not add lifecycle, memory or
+  shutdown methods to it, and do not let one plane's token open the other.
+  They are different jobs with different trust.
+* Never run a capture without quiescing the scheduler first.  The capture
+  helpers reset engine-wide per-slot state; `e.mtx` alone makes that
+  race-free, not correct.

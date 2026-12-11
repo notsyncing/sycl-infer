@@ -222,6 +222,9 @@ JSON，**允许注释**：`//` 行注释与 `/* */` 块注释都会被剥离。�
 | `models[].control` | 否 | worker 的控制面地址 `host:port`（JSON-RPC over TCP）。给了它，路由器就用它拿模型身份与显存、并优雅停机；不给就退回 HTTP + 信号 |
 | `models[].control_token` | 否 | 控制面的共享密钥（路由器在握手里出示）。**本地模型**：路由器会把它以 `--control-token` 传给 worker；**远程模型**：worker 自己起，令牌要一致 |
 | `models[].control_token_file` | 否 | 从文件读密钥。容器里推荐这个：两端读同一个文件，令牌从不出现在命令行上 |
+| `models[].capi` | 否 | worker 的 **C API 面**地址 `host:port`（JSON-RPC over TCP，见 [09-server.md §9](09-server.md)）。它把 Python 绑定能调用的 C API（生成/对话、tokenize、research 等）开给别的进程。与控制面是分开的监听、协议版本和令牌；路由器自己不用它，只转发给 worker，并让 UI 读到 |
+| `models[].capi_token` | 否 | C API 面的共享密钥（本地模型以 `--capi-token` 传给 worker） |
+| `models[].capi_token_file` | 否 | 从文件读 C API 面密钥（推荐，理由同控制面） |
 | `models[].memory.vram_budget_mb` | 否 | **路由器侧**的准入预算，不是 CLI 参数（§9） |
 | `models[].memory.kv_cap_mb` | 否 | → `--kv-cap-mb N` |
 | `models[].memory.max_slots` | 否 | → `--max-slots N` |
@@ -235,6 +238,7 @@ JSON，**允许注释**：`//` 行注释与 `/* */` 块注释都会被剥离。�
 sycl-infer --model <path> --host <http.host> --port <http.port> \
            [--device K] [--layer-map L] \
            [--control-port N] [--control-token-file P] \
+           [--capi-port N] [--capi-token-file P] \
            [--kv-cap-mb N] [--max-slots N] [--pc-vram-mb N] [--pc-dir D] \
            [args...] serve
 ```

@@ -17,11 +17,12 @@ import fnmatch
 import json
 import logging
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
-from .config import HookConfig
+from .config import CapiEndpoint, HookConfig, PluginConfig
 from .plugin_runner import PluginTimeout, run_plugin
 
 log = logging.getLogger(__name__)
@@ -80,8 +81,14 @@ class HookOutcome:
 
 
 class HookManager:
-    def __init__(self, specs: list[HookConfig], max_concurrency: int = 4) -> None:
+    def __init__(self, specs: list[HookConfig], max_concurrency: int = 4,
+                 plugin: PluginConfig | None = None,
+                 capi: Callable[[str], CapiEndpoint | None] | None = None) -> None:
         self.specs = specs
+        self.plugin = plugin
+        # model id -> C API plane endpoint, so a hook can call the worker
+        # that already holds the model instead of loading its own copy.
+        self.capi = capi
         self._sem = asyncio.Semaphore(max_concurrency)
         self._tasks: set[asyncio.Task[Any]] = set()
 
@@ -90,15 +97,24 @@ class HookManager:
             return False
         return not spec.match_path or any(fnmatch.fnmatch(path, p) for p in spec.match_path)
 
-    @staticmethod
-    def _context(request_id: str, model: str, path: str, client: str) -> dict[str, Any]:
-        return {
+    def _context(self, request_id: str, model: str, path: str, client: str) -> dict[str, Any]:
+        ctx: dict[str, Any] = {
             "request_id": request_id,
             "model": model,
             "path": path,
             "client": client,
             "started_at": datetime.now(UTC).isoformat(),
         }
+        if self.capi is not None:
+            ep = self.capi(model)
+            if ep is not None:
+                # A hook is arbitrary trusted code with this process's
+                # privileges: the boundary is the OS user, not the token (see
+                # the doc's trust model).  Only this plane's token travels,
+                # never the router's or the control plane's.
+                ctx["capi"] = {"url": ep.url, "token": ep.token,
+                                   "timeout_s": ep.timeout_s, "model": model}
+        return ctx
 
     async def run_before_request(self, body: dict[str, Any], *, request_id: str,
                                  model: str, path: str, client: str) -> HookOutcome:
@@ -124,7 +140,7 @@ class HookManager:
                     res = await run_plugin(
                         spec.path, payload, mode=spec.mode,
                         timeout_s=spec.timeout_ms / 1000.0, env=spec.env, cwd=spec.cwd,
-                        max_output=spec.max_output_bytes,
+                        max_output=spec.max_output_bytes, plugin=self.plugin,
                     )
                 if not res.get("ok"):
                     raise RuntimeError(str(res.get("error", "hook failed")))
@@ -198,7 +214,7 @@ class HookManager:
                     res = await run_plugin(
                         spec.path, payload, mode=spec.mode,
                         timeout_s=spec.timeout_ms / 1000.0, env=spec.env, cwd=spec.cwd,
-                        max_output=spec.max_output_bytes,
+                        max_output=spec.max_output_bytes, plugin=self.plugin,
                     )
                 if not res.get("ok"):
                     log.warning("hook '%s' (after_response): %s", spec.name, res.get("error"))

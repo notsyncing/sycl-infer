@@ -94,6 +94,39 @@ int scheduler::waiting_count() {
     return (int)waiting.size();
 }
 
+bool scheduler::quiesce(int timeout_ms) {
+    std::unique_lock<std::mutex> lk(m);
+    pause_depth++;
+    cv.notify_all();
+    auto drained = [&] { return active.empty(); };
+    if (drained()) {
+        return true;
+    }
+    if (timeout_ms <= 0) {
+        pause_depth--;
+        cv.notify_all();
+        return false;
+    }
+    const bool ok = cv_idle.wait_for(lk, std::chrono::milliseconds(timeout_ms),
+                                    [&] { return active.empty() || stopping; });
+    if (!ok || !active.empty()) {
+        pause_depth--;
+        cv.notify_all();
+        return false;
+    }
+    return true;
+}
+
+void scheduler::unquiesce() {
+    {
+        std::lock_guard<std::mutex> lk(m);
+        if (pause_depth > 0) {
+            pause_depth--;
+        }
+    }
+    cv.notify_all();
+}
+
 void scheduler::cancel_all() {
     std::vector<std::shared_ptr<sequence>> all;
     {
@@ -336,7 +369,7 @@ void scheduler::loop() {
             // previous generation had finished, so nothing ever batched.
             // e.mtx still serialises the engine itself.
             std::unique_lock<std::mutex> lk2(m);
-            while (!waiting.empty()) {
+            while (!waiting.empty() && pause_depth == 0) {
                 auto s = waiting.front();
                 const auto now = std::chrono::steady_clock::now();
                 if (s->timeout_ms > 0 && now >= s->deadline) {
@@ -724,13 +757,22 @@ void scheduler::loop() {
                          active.end());
         }
 
+        // A research quiesce waits for this: notify whenever the active set may
+        // have drained (the waiter re-checks the predicate, so no lock here).
+        cv_idle.notify_all();
+
         if (!did_work) {
             // Wake on the next submit/shutdown instead of a fixed 2 ms poll: the
             // old sleep added 0-2 ms to every first token.  The timeout is only
-            // a fallback.
+            // a fallback.  While a research quiesce closes admission, a queued
+            // request must not spin the loop: the predicate ignores it until
+            // unquiesce() notifies.
             std::unique_lock<std::mutex> lk(m);
             cv.wait_for(lk, std::chrono::milliseconds(2),
-                        [&] { return stopping || !waiting.empty() || !active.empty(); });
+                        [&] {
+                            return stopping || !active.empty() ||
+                                   (pause_depth == 0 && !waiting.empty());
+                        });
         }
     }
 }

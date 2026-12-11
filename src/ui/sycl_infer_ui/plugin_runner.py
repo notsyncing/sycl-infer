@@ -17,6 +17,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from . import plugin_env
+from .config import PluginConfig
 from .plugin import dispatch as plugin_dispatch
 
 _PKG_ROOT = str(Path(__file__).resolve().parent.parent)
@@ -30,19 +32,28 @@ class PluginTimeout(PluginError):
     pass
 
 
-def build_child_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+def build_child_env(extra: dict[str, str] | None = None,
+                    plugin: PluginConfig | None = None) -> dict[str, str]:
     """A scrubbed environment: no router/control/UI tokens ever reach a plugin.
 
     The package root is put on PYTHONPATH so a script can import
-    ``sycl_infer_ui.plugin`` in a development checkout as well as an install.
+    ``sycl_infer_ui.plugin`` in a development checkout as well as an install,
+    followed by the roots that make ``import sycl_infer`` work (see
+    plugin_env).  An explicit PYTHONPATH from config comes before the
+    auto-detected binding so an operator can point a script at another copy.
     """
     allow = ("PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TMPDIR", "TZ",
              "USER", "LOGNAME", "SHELL")
     env = {k: os.environ[k] for k in allow if k in os.environ}
+    env.update(plugin_env.extra_env(plugin))
     if extra:
         env.update(extra)
     pp = env.get("PYTHONPATH", "")
-    env["PYTHONPATH"] = _PKG_ROOT + (os.pathsep + pp if pp else "")
+    parts = [_PKG_ROOT]
+    if pp:
+        parts.extend(pp.split(os.pathsep))
+    parts.extend(plugin_env.python_paths(plugin))
+    env["PYTHONPATH"] = os.pathsep.join(dict.fromkeys(p for p in parts if p))
     env.setdefault("PYTHONUNBUFFERED", "1")
     return env
 
@@ -76,14 +87,15 @@ def _kill(proc: asyncio.subprocess.Process) -> None:
 
 async def run_subprocess(path: str, payload: dict[str, Any], *, timeout_s: float,
                          env: dict[str, str] | None = None, cwd: str | None = None,
-                         max_output: int = 1_048_576) -> dict[str, Any]:
+                         max_output: int = 1_048_576,
+                         plugin: PluginConfig | None = None) -> dict[str, Any]:
     proc = await asyncio.create_subprocess_exec(
         sys.executable, path,
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
         start_new_session=True,
-        env=build_child_env(env),
+        env=build_child_env(env, plugin),
         cwd=cwd,
     )
     assert proc.stdin is not None
@@ -135,17 +147,24 @@ def _load_module(path: str) -> Any:
     return mod
 
 
-def run_in_process(path: str, payload: dict[str, Any]) -> dict[str, Any]:
+def run_in_process(path: str, payload: dict[str, Any],
+                   plugin: PluginConfig | None = None) -> dict[str, Any]:
+    # The in-process script shares this interpreter, so the binding has to be
+    # importable here too; appending keeps an installed copy authoritative.
+    for p in plugin_env.python_paths(plugin):
+        if p not in sys.path:
+            sys.path.append(p)
     _load_module(path)
     return plugin_dispatch(payload, script=path)
 
 
 async def run_plugin(path: str, payload: dict[str, Any], *, mode: str, timeout_s: float,
                      env: dict[str, str] | None = None, cwd: str | None = None,
-                     max_output: int = 1_048_576) -> dict[str, Any]:
+                     max_output: int = 1_048_576,
+                     plugin: PluginConfig | None = None) -> dict[str, Any]:
     if mode == "subprocess":
         return await run_subprocess(path, payload, timeout_s=timeout_s, env=env, cwd=cwd,
-                                    max_output=max_output)
+                                    max_output=max_output, plugin=plugin)
     if mode == "in_process":
-        return run_in_process(path, payload)
+        return run_in_process(path, payload, plugin)
     raise PluginError(f"unknown plugin mode '{mode}'")

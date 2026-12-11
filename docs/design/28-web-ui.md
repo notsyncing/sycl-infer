@@ -272,6 +272,21 @@ JSON with comments（与 router 相同）；UI 自己的配置和可选的 route
     "allow_private_network": false
   },
 
+  // C API 面端点的兜底（worker 的 capi 条目在 router 配置里时优先）。
+  // hook 通过 ctx.capi 拿到解析后的端点。
+  "capi": {
+    "url": "",                  // 如 "http://127.0.0.1:18083"
+    // "token_file": "/run/secrets/capi-token",
+    "timeout_s": 120
+  },
+
+  // hook / Python 工具脚本的共享运行环境：额外的 import 根与环境变量。
+  // 默认不需要配置：UI 自动让脚本 import 到本项目的 sycl_infer 绑定。
+  "plugin": {
+    "python_path": [],          // 额外 import 根（显式配置优先于自动定位）
+    "env": {}                   // 额外环境变量（覆盖透传的 SYCL_INFER_LIB 等）
+  },
+
   // 收到请求时运行的 Python 脚本
   "hooks": {
     "scripts": [
@@ -358,6 +373,8 @@ src/ui/
     usage.py                # SSE 帧解析、usage/时序提取（纯函数）
     gateway.py              # /v1/* 代理、tee、取消传播
     hooks.py                # hook 加载、匹配、执行、协议校验
+    plugin_runner.py        # 子进程/in-process 执行插件，环境构造
+    plugin_env.py           # 插件环境：sycl_infer import 根、原生运行时透传
     api.py                  # /ui/api/* 路由
     security.py             # token、CORS/CSP、常量时间比较
     tools/
@@ -382,6 +399,8 @@ src/ui/
     test_control.py
     test_gateway.py
     test_hooks.py
+    test_plugin.py
+    test_plugin_env.py
     test_python_tools.py
     test_builtin_tools.py
     test_mcp.py
@@ -662,7 +681,75 @@ stdout 一个 JSON：
 在响应完整发送后作为后台任务执行，参数含 `status`、`usage`、最终文本（截断）、时序。
 它的返回值只用于记录 `notes`，不能修改已发出的响应。它不阻塞流。
 
-#### 5.10.5 信任模型
+#### 5.10.5 使用项目的 Python 绑定
+
+Hook 与 Python 工具脚本可以直接使用本项目的 Python 绑定（`python/sycl_infer`），
+不需要脚本自己打包或编译依赖：
+
+```python
+import sycl_infer as si
+from sycl_infer_ui.plugin import hook, main
+
+@hook("before_request")
+def classify(req, ctx):
+    with si.Model(ctx.env.get("CLASSIFIER_GGUF", "/models/tiny.gguf"), device="cpu") as m:
+        label = m.generate(req.messages[-1]["content"], max_tokens=8).text
+    req.inject_system(f"input class: {label}")
+
+if __name__ == "__main__":
+    main()
+```
+
+定位规则：
+
+* import 根：UI 解释器里已安装的 `sycl_infer`（wheel 或操作者的 PYTHONPATH），
+  否则是源码 checkout 的 `python/` 目录；`plugin.python_path` 里的路径排在自动定位之前。
+* 原生库：由绑定自己解析（wheel 的 `_lib`，或开发构建的 `SYCL_INFER_LIB`）。
+  UI 把 `SYCL_INFER_LIB` 与 `LD_LIBRARY_PATH` 透传给子进程（都不是凭据）；
+  其余变量用 `plugin.env` / 脚本自己的 `env`。
+* 子进程里 `import sycl_infer` 总是可用；真正创建 `Model` 还要求原生库与驱动就绪，
+  缺库时绑定抛出带提示的 `ImportError`。要复用 worker 已加载的模型（而不是再加载
+  一份），用下一节的 C API 面。
+* `in_process` 模式在 UI 进程内执行：这里加载的模型/上下文直到 UI 退出才会释放，
+  只应给可信脚本。
+
+#### 5.10.6 在 hook 里调用 worker 的 C API
+
+hook 与模型不在同一进程。worker 可以开一个 **C API 面**（`--capi-port`），把
+Python 绑定能调用的 C API 全部开放给它已经加载的模型（生成/对话、tokenize、
+info/stats、research 探针），hook 用 `sycl_infer_ui.plugin.capi` 调用，不必再
+加载一份模型：
+
+```python
+from sycl_infer_ui.plugin import hook, main, capi
+
+@hook("before_request")
+def probe(req, ctx):
+    w = capi.client(ctx)
+    label = w.chat([{"role": "user", "content": "classify: " + req.messages[-1]["content"]}],
+                   options={"max_tokens": 8, "temperature": 0}).text
+    act = w.capture_ffn(["苹果", "梨"], layer=-1)
+    sim = w.similarity(w.pattern(act))
+    req.inject_system(f"class={label} sim={sim[0][1]:.2f}")
+
+if __name__ == "__main__":
+    main()
+```
+
+* 端点来源：`ctx.capi`。优先取 router 配置里该模型 worker 的 `capi` /
+  `capi_token(_file)`；没有 router 配置时用 `ui.json` 的 `capi.url` /
+  `capi.token_file`。
+* C API 面是独立监听、独立令牌、独立协议版本，与控制面互不相通；hook 只会拿到
+  这个面的令牌，永远拿不到 router/控制面的令牌。
+* 生成请求走 worker 的连续批处理，和 HTTP 请求同一条路径；`stream: true` 时逐
+  token 返回（客户端用 `on_token` 回调），连接断开则取消。
+* 采集（capture）会重置引擎的 per-slot 状态，所以它会先让 scheduler 静默：
+  停止准入、等在途请求结束，再采集、再恢复。`wait_ms`（默认 5 s）是等待上限；
+  `wait_ms: 0` 只在 worker 空闲时采集，否则报错。
+* 张量是 base64 float32，不需要 numpy；协议与方法表见
+  [09-server.md §9](09-server.md)。
+
+#### 5.10.7 信任模型
 
 Hook 是操作者安装的任意 Python 代码，默认子进程模式可以超时终止，但**不是安全沙箱**。
 只有可信脚本才应配置；不可信代码应放进单独的容器/用户。UI 不会自动安装或发现 hook，

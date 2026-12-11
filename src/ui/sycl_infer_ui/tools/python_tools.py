@@ -11,7 +11,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from ..config import PythonToolConfig
+from ..config import PluginConfig, PythonToolConfig
 from ..plugin_runner import run_plugin
 
 log = logging.getLogger(__name__)
@@ -22,8 +22,10 @@ class ToolError(RuntimeError):
 
 
 class PythonToolProvider:
-    def __init__(self, configs: list[PythonToolConfig]) -> None:
+    def __init__(self, configs: list[PythonToolConfig],
+                 plugin: PluginConfig | None = None) -> None:
         self.configs = configs
+        self.plugin = plugin
         self._tools: dict[str, tuple[PythonToolConfig, dict[str, Any]]] = {}
         self.errors: dict[str, str] = {}
 
@@ -35,7 +37,7 @@ class PythonToolProvider:
             try:
                 res = await run_plugin(cfg.path, payload, mode=cfg.mode,
                                        timeout_s=cfg.timeout_s, env=cfg.env, cwd=cfg.cwd,
-                                       max_output=cfg.max_output_bytes)
+                                       max_output=cfg.max_output_bytes, plugin=self.plugin)
             except Exception as exc:  # noqa: BLE001 - one bad script is not fatal
                 self.errors[cfg.name] = str(exc)
                 log.warning("python tool script '%s': %s", cfg.name, exc)
@@ -78,7 +80,8 @@ class PythonToolProvider:
                         "call_id": call_id},
         }
         res = await run_plugin(cfg.path, payload, mode=cfg.mode, timeout_s=cfg.timeout_s,
-                               env=cfg.env, cwd=cfg.cwd, max_output=cfg.max_output_bytes)
+                               env=cfg.env, cwd=cfg.cwd, max_output=cfg.max_output_bytes,
+                               plugin=self.plugin)
         if not res.get("ok"):
             raise ToolError(str(res.get("error", "the tool failed")))
         out: dict[str, Any] = {"content": str(res.get("content", ""))}

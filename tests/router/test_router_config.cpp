@@ -230,6 +230,31 @@ void test_onnx_backend() {
     CHECK(!has("serve"), "an ONNX worker has no serve subcommand");
 }
 
+void test_capi_plane() {
+    // The C API plane is a worker flag, separate from the control plane.
+    router_config c = parse_config(one_model(
+            ", \"control\": \"127.0.0.1:18082\", \"capi\": \"127.0.0.1:18083\", "
+            "\"capi_token\": \"sekrit\""));
+    const model_config & m = c.models[0];
+    CHECK(m.capi_port == 18083, "C API port: %d", m.capi_port);
+    CHECK(m.capi_token == "sekrit", "the token must be carried");
+    auto has = [&](const std::string & s) {
+        for (const std::string & x : m.argv) {
+            if (x == s) return true;
+        }
+        return false;
+    };
+    CHECK(has("--capi-port") && has("18083"), "the worker must get --capi-port");
+    CHECK(has("--capi-token") && has("sekrit"), "the worker must get the token");
+    CHECK(has("--control-port") && has("18082"), "the control plane is unchanged");
+
+    // Without a C API entry the worker gets no C API flags.
+    router_config plain = parse_config(one_model(""));
+    for (const std::string & x : plain.models[0].argv) {
+        CHECK(x.rfind("--capi", 0) != 0, "no C API flag without an entry: %s", x.c_str());
+    }
+}
+
 void test_onnx_wire_peek() {
     const std::vector<uint8_t> body = si::onnxwire::encode_request("layout", {});
     std::string model, err;
@@ -344,6 +369,7 @@ int main() {
     test_bearer_tokens();
     test_pipelines();
     test_onnx_backend();
+    test_capi_plane();
     test_onnx_wire_peek();
     if (g_fail) {
         fprintf(stderr, "%d check(s) failed\n", g_fail);

@@ -400,3 +400,19 @@ with si.Model(MODEL, device="gpu", max_slots=8, batch_window_ms=2.0) as model:
 
     print(model.stats)
 ```
+
+---
+
+## 13. 在 UI hook / Python 工具中使用
+
+`sycl-infer-ui` 的 hook 与 Python 工具脚本可以直接 `import sycl_infer`：
+UI 会自动把本绑定（已安装的包，或源码 checkout 的 `python/`）放进脚本的
+import 路径，并把 `SYCL_INFER_LIB`、`LD_LIBRARY_PATH` 透传给脚本进程，脚本
+不需要自己打包或编译依赖。需要额外路径/变量时用 UI 配置的 `plugin`
+段（`python_path`、`env`）。
+
+要在 hook 里复用 worker **已经加载**的模型（而不是再加载一份），用 worker 的
+C API 面：`--capi-port` 开启，hook 里 `sycl_infer_ui.plugin.capi.client(ctx)`
+即可调用生成/对话、tokenize 与 research 探针，协议见
+[09-server.md §9](../design/09-server.md)。见
+[web UI 设计 §5.10](../design/28-web-ui.md) 与 `src/ui/README.md`。

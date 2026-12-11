@@ -272,6 +272,14 @@ add_library(sycl_infer_core STATIC
     # registry is empty by default)
     src/pipeline/registry.cpp
     src/server/pipeline_http.cpp
+    # research probes + the research plane (see research/): the capture helpers
+    # and pure host math live here so the server can serve them over RPC; the
+    # C ABI wrappers around them stay in libsycl_infer.
+    src/capi/errors.cpp
+    research/ffn_capture.cpp
+    research/ffn_pattern.cpp
+    research/ffn_concepts.cpp
+    src/server/capi_rpc.cpp
 )
 target_include_directories(sycl_infer_core PUBLIC
     src                       # so "device/device_profile.h" resolves everywhere
@@ -285,6 +293,14 @@ target_include_directories(sycl_infer_core PUBLIC
     src/server
     src/pipeline
     third_party
+)
+# The research plane also speaks the research C header and shares the C API's
+# error helpers; both stay private to the core (libsycl_infer re-exports only
+# the syi_* ABI).
+target_include_directories(sycl_infer_core PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/src/capi
+    ${CMAKE_SOURCE_DIR}/research
 )
 
 # The CPU kernel library is plain host C++ with AVX2 / AVX-VNNI / AVX-512 target
@@ -615,15 +631,12 @@ if(NOT SI_ROUTER_ONLY AND SI_C_API)
     add_library(sycl_infer_c SHARED
         src/capi/capi.cpp
         src/capi/capi_embedding.cpp
-        src/capi/errors.cpp
         # research-only C API + FFN capture (see research/); links into the same
         # shared object but has its own public header and stays out of the
         # inference sources above.
         research/capi_ffn.cpp
         research/capi_concepts.cpp
-        research/ffn_capture.cpp
-        research/ffn_pattern.cpp
-        research/ffn_concepts.cpp
+        research/capi_exports.cpp
     )
     target_include_directories(sycl_infer_c
         PUBLIC
@@ -769,6 +782,8 @@ si_add_test(test_url_fetch     tests/server/test_url_fetch.cpp)
 si_add_test(test_sampler tests/engine/test_sampler.cpp)
 si_add_test(test_guided  tests/engine/test_guided.cpp)
 si_add_test(test_sched   tests/engine/test_sched.cpp)
+si_add_test(test_capi_rpc tests/server/test_capi_rpc.cpp)
+target_include_directories(test_capi_rpc PRIVATE ${CMAKE_SOURCE_DIR}/research)
 si_add_test(test_q4_batch tests/engine/test_q4_batch.cpp)
 si_add_test(test_inkling2_batch tests/engine/test_inkling2_batch.cpp)
 si_add_test(test_inkling2_spec tests/engine/test_inkling2_spec.cpp)
@@ -978,7 +993,9 @@ if(BUILD_TESTING)
         if(NOT EXISTS "${SI_TEST_08B_MODEL}")
             message(FATAL_ERROR "SI_REGISTER_GPU_TESTS requires SI_TEST_08B_MODEL")
         endif()
-        foreach(name IN ITEMS test_ds41_ops test_gpu_stages test_gpu_vs_ref test_forward test_decode_vs_prefill test_pc_gpu test_sched test_dev_resolve)
+        # test_capi_rpc forces the CPU backend (it needs no GPU), but it still needs the
+# 0.8B GGUF, so it lives with the model-backed tests.
+foreach(name IN ITEMS test_ds41_ops test_gpu_stages test_gpu_vs_ref test_forward test_decode_vs_prefill test_pc_gpu test_sched test_dev_resolve test_capi_rpc)
             add_test(NAME ${name} COMMAND ${name} "${SI_TEST_08B_MODEL}")
             set_tests_properties(${name} PROPERTIES LABELS "gpu;model-0.8b")
         endforeach()

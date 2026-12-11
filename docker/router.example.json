@@ -59,6 +59,12 @@
       // shows command lines).  Mount it as a secret and keep it 0600.
       // "control_token": "change-me",
       // "control_token_file": "/run/secrets/control-token",
+      // The C API plane (JSON-RPC over TCP): the Python binding's surface
+      // (generate/chat, tokenize, research probes) on this worker's loaded
+      // model, for UI hook scripts and tools.  A separate listener with its
+      // own token - not part of the control plane.
+      // "capi": "127.0.0.1:18083",
+      // "capi_token_file": "/run/secrets/capi-token",
       "args": ["--ctx", "20480"],
       // `device` is either the worker's --device value as a string
       // ("cpu" / "gpu" / "auto") or this object.  `kind`, `layer_map` and

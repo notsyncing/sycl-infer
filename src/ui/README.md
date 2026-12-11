@@ -85,11 +85,64 @@ The default mode is `subprocess` (enforced timeout); `in_process` is available
 for trusted scripts.  Hooks rewrite the request body only - never the upstream
 address or credentials.  `after_response` hooks observe the finished request.
 
-In the chat view every `before_request` hook that changed the request is shown
-as its own unified diff, in run order, under the answer: each diff is the
-increment against the previous hook's output, so the chain reads top to bottom.
-The diffs travel in an SSE `ui-hooks` frame (or an `X-UI-Hook-Diffs` header on
-non-streamed replies); they never change the OpenAI response body.
+### Using the engine from a hook
+
+A hook or Python tool can import the project's own binding - no vendoring or
+build step in the script:
+
+```python
+import sycl_infer as si
+from sycl_infer_ui.plugin import hook, main
+
+@hook("before_request")
+def classify(req, ctx):
+    with si.Model("/models/classifier.gguf", device="cpu") as m:
+        label = m.generate(req.messages[-1]["content"], max_tokens=8).text
+    req.inject_system(f"input class: {label}")
+
+if __name__ == "__main__":
+    main()
+```
+
+The UI finds the binding for the script: an installed `sycl_infer` in its
+interpreter, else the source checkout's `python/` directory.  The native engine
+library comes from the wheel's bundled `_lib`, or from `SYCL_INFER_LIB` (with
+`LD_LIBRARY_PATH` for the oneAPI runtime), which the UI passes to the script's
+process.  Configure the `plugin` section (`python_path`, `env`) when the
+binding or its runtime lives elsewhere.  With `mode: in_process` the engine runs
+inside the UI process, so a model loaded there lives until the UI exits - keep
+that mode for trusted, short-lived scripts.
+
+### Calling the worker's C API
+
+Loading a second copy of the model in a hook is usually wasteful.  When the
+worker exposes its **C API plane** (`--capi-port`, and `capi` on its entry in
+the router config), a hook can call everything the Python binding offers on the
+model it already has loaded - generate/chat (blocking or streaming), tokenize,
+info/stats, and the research probes:
+
+```python
+from sycl_infer_ui.plugin import hook, main, capi
+
+@hook("before_request")
+def probe(req, ctx):
+    w = capi.client(ctx)
+    label = w.chat([{"role": "user", "content": "classify: " + req.messages[-1]["content"]}],
+                   options={"max_tokens": 8, "temperature": 0}).text
+    act = w.capture_ffn(["apple", "pear"], layer=-1)
+    sim = w.similarity(w.pattern(act))
+    req.inject_system(f"class={label} sim={sim[0][1]:.2f}")
+
+if __name__ == "__main__":
+    main()
+```
+
+`ctx.capi` is resolved from the model's `capi` entry in the router config, or
+from `capi.url` in `ui.json`.  Generation goes through the worker's continuous
+batching; a capture pauses admission and waits for in-flight requests
+(`wait_ms`, default 5 s) because it resets the engine's per-slot state, and
+`wait_ms: 0` refuses unless the worker is idle.  Tensors are base64 float32, so
+no numpy is needed.  See `docs/design/09-server.md` §9 for the protocol.
 
 ## Tools
 

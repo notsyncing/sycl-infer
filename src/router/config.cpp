@@ -295,6 +295,23 @@ std::vector<std::string> build_worker_argv(const model_config & m) {
         a.push_back(m.device_layer_map);
     }
     control();
+    // The C API plane belongs to the LLM worker only (the ONNX runtime has no
+    // C API surface).  Same shape as `control`, its own port and token.
+    if (m.capi_port > 0 && !m.remote) {
+        a.push_back("--capi-port");
+        a.push_back(std::to_string(m.capi_port));
+        if (!m.capi_host.empty() && m.capi_host != "127.0.0.1" && m.capi_host != "localhost") {
+            a.push_back("--capi-host");
+            a.push_back(m.capi_host);
+        }
+        if (!m.capi_token_file.empty()) {
+            a.push_back("--capi-token-file");
+            a.push_back(m.capi_token_file);
+        } else if (!m.capi_token.empty()) {
+            a.push_back("--capi-token");
+            a.push_back(m.capi_token);
+        }
+    }
     if (m.kv_cap_mb >= 0) {
         a.push_back("--kv-cap-mb");
         a.push_back(std::to_string(m.kv_cap_mb));
@@ -469,6 +486,27 @@ router_config parse_config(const std::string & text) {
                     tok.pop_back();
                 }
                 m.control_token = tok;
+            }
+            // The C API plane (optional, LLM workers only): a separate
+            // listener for the Python binding's surface, not part of the
+            // control plane's lifecycle/memory job.
+            const std::string capi = get_str(e, "capi", "");
+            if (!capi.empty()) {
+                split_host_port(capi, where + ".capi", m.capi_host, m.capi_port);
+            }
+            m.capi_token = get_str(e, "capi_token", "");
+            m.capi_token_file = get_str(e, "capi_token_file", "");
+            if (!m.capi_token_file.empty()) {
+                std::ifstream f(m.capi_token_file, std::ios::binary);
+                if (!f) {
+                    cfg_err(where + ": cannot read the C API token file '" + m.capi_token_file + "'");
+                }
+                std::string tok;
+                std::getline(f, tok);
+                while (!tok.empty() && (tok.back() == '\n' || tok.back() == '\r')) {
+                    tok.pop_back();
+                }
+                m.capi_token = tok;
             }
         }
 

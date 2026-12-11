@@ -73,7 +73,7 @@ subsystem.
 | `docs/design/14-dflash2.md` / `15-moe-ncmoe.md` / `16-router.md` | drafter, routed experts, multi-model front end |
 | `docs/design/17-onnx-service.md` | ONNX graph, transforms, operators, executor, NPU path, wire protocol |
 | `docs/design/19-c-api.md` / `20-python-binding.md` / `22-pipelines.md` | embedded ABI, Python wheel, request pipelines |
-| `docs/design/25-embeddings.md` / `26-research.md` | GGUF BERT encoders; isolated FFN research C API |
+| `docs/design/25-embeddings.md` / `26-research.md` | GGUF BERT encoders; isolated FFN research C API and the worker's C API plane |
 | `docs/design/27-inkling2.md` | Inkling-2-Mini: 48-visit looped MoE, relative attention, shortconv, NVFP4, prefix cache, inkling2v |
 | `docs/PERFORMANCE.md` | **the measured throughput table** with hardware, build, harness, command |
 

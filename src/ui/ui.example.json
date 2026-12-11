@@ -25,6 +25,24 @@
     "allow_private_network": false
   },
 
+  // C API plane endpoints for hook scripts (the worker's `capi` entry in the
+  // router config comes first).  This is the fallback, and the timeout.
+  "capi": {
+    "url": "",
+    // "token_file": "/run/secrets/capi-token",
+    "timeout_s": 120
+  },
+
+  // Shared environment for hook and Python-tool scripts.  Normally no
+  // configuration is needed: scripts can already `import sycl_infer`.
+  "plugin": {
+    // Extra import roots, searched before the auto-detected binding.
+    "python_path": [],
+    // Extra environment variables for the script's process (the UI already
+    // passes SYCL_INFER_LIB and LD_LIBRARY_PATH through).
+    "env": {}
+  },
+
   "hooks": {
     "scripts": [
       {

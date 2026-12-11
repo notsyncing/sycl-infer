@@ -19,7 +19,7 @@ class ToolRegistry:
     def __init__(self, cfg: UIConfig, mcp: MCPManager) -> None:
         self.cfg = cfg
         self.mcp = mcp
-        self.python = PythonToolProvider(cfg.python_tools)
+        self.python = PythonToolProvider(cfg.python_tools, cfg.plugin)
         self._approval: dict[str, str] = {}
 
     async def start(self) -> None:

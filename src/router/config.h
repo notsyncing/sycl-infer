@@ -31,6 +31,15 @@ struct model_config {
     // the config (and out of the process's command line).
     std::string control_token;
     std::string control_token_file;
+    // The worker's C API plane (JSON-RPC over TCP): the Python binding's
+    // surface on the loaded model.  Separate from the control plane on
+    // purpose; optional, and never used by the router itself - it only
+    // forwards it to the worker and publishes it to the UI, which reads this
+    // config.
+    std::string capi_host;
+    int capi_port = 0;
+    std::string capi_token;
+    std::string capi_token_file;
     bool remote = false;    // a remote worker: connect, do not spawn
     std::vector<std::string> args; // extra worker CLI args
     bool is_onnx() const { return backend == "onnx"; }

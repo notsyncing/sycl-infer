@@ -69,7 +69,7 @@ def create_app(cfg: UIConfig) -> FastAPI:
                          startup_timeout_s=cfg.mcp_startup_timeout_s,
                          call_timeout_s=cfg.mcp_call_timeout_s)
         tools = ToolRegistry(cfg, mcp)
-        hooks = HookManager(cfg.hooks)
+        hooks = HookManager(cfg.hooks, plugin=cfg.plugin, capi=cfg.capi_for)
         snapshot = Snapshot(router, poller, metrics, tools, hooks, cfg.poll_ms / 1000.0)
         gateway = Gateway(cfg, router, metrics, hooks)
         st = AppState(cfg, metrics, router, poller, mcp, tools, hooks, snapshot, gateway)

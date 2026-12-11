@@ -3,6 +3,7 @@
 #include "server.h"
 
 #include "control.h"
+#include "capi_rpc.h"
 
 #include <algorithm>
 #include <atomic>
@@ -646,6 +647,35 @@ int serve(engine & e, const server_config & cfg) {
                         "[ctl] bound to %s with NO token - anyone who can reach it can stop this worker and "
                         "read its device report; set --control-token or keep it on a private network\n",
                         cfg.control_host.c_str());
+            }
+        }
+    }
+
+    // ---- the C API plane ---------------------------------------------------
+    // A third listener, only when asked for: the Python binding's whole
+    // surface runs on this process's loaded model (the reason a UI hook can
+    // reuse it instead of loading a second copy).  Its dispatch is
+    // src/server/capi_rpc.cpp.
+    server::capi_rpc_config ccfg;
+    ccfg.host = cfg.capi_host;
+    ccfg.port = cfg.capi_port;
+    ccfg.token = cfg.capi_token;
+    ccfg.model_id = cfg.model_id;
+    server::capi_server capi_plane(e, &sched, std::move(ccfg));
+    if (cfg.capi_port > 0) {
+        std::string err;
+        if (!capi_plane.start(err)) {
+            si::logf("[capi] %s\n", err.c_str());
+        } else {
+            si::logf("[capi] C API plane on %s:%d%s\n", cfg.capi_host.c_str(), capi_plane.port(),
+                    capi_plane.needs_token() ? " (token required)" : " (NO token: loopback only)");
+            if (cfg.capi_host != "127.0.0.1" && cfg.capi_host != "localhost" &&
+                !capi_plane.needs_token()) {
+                si::logf(
+                        "[capi] bound to %s with NO token - anyone who can reach it can generate, run "
+                        "probes and reset this worker's state; set --capi-token or keep it on a private "
+                        "network\n",
+                        cfg.capi_host.c_str());
             }
         }
     }

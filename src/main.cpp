@@ -158,6 +158,14 @@ static void usage(const char * prog) {
             "                               has to present it in the handshake\n"
             "  --control-token-file P       read the secret from a file (a mounted\n"
             "                               secret) instead of the command line\n"
+            "  --capi-port N                enable the C API plane (JSON-RPC over TCP): the\n"
+            "                               Python binding's surface (generate/chat, tokenize,\n"
+            "                               info/stats, research) on the loaded model,\n"
+            "                               separate from the control plane (default: off)\n"
+            "  --capi-host H                the C API plane's bind address (default\n"
+            "                               127.0.0.1)\n"
+            "  --capi-token T               the C API plane's shared secret\n"
+            "  --capi-token-file P          read the secret from a file\n"
             "\n"
             "gen:\n"
             "  --prompt \"...\"               prompt text (chat-templated unless --raw)\n"
@@ -234,6 +242,10 @@ int main(int argc, char ** argv) {
     int control_port = 0;                     // 0 = the control plane is off
     std::string control_token;                // the control plane's shared secret
     std::string control_token_file;           // ... read from a file (a secret)
+    std::string capi_host = "127.0.0.1"; // the C API plane (binding surface)
+    int capi_port = 0;                  // 0 = the C API plane is off
+    std::string capi_token;             // the C API plane's shared secret
+    std::string capi_token_file;        // ... read from a file (a secret)
     std::string device_str = "auto"; // --device, kept as text for the NPU embedding path
     int embed_max_seq = 512;         // --embed-max-seq: fixed axis of the encoder graph
     int ctx = 0; // 0 = auto (kDefaultCtx)
@@ -342,6 +354,14 @@ int main(int argc, char ** argv) {
             control_token = next();
         } else if (a == "--control-token-file") {
             control_token_file = next();
+        } else if (a == "--capi-host") {
+            capi_host = next();
+        } else if (a == "--capi-port") {
+            capi_port = atoi(next().c_str());
+        } else if (a == "--capi-token") {
+            capi_token = next();
+        } else if (a == "--capi-token-file") {
+            capi_token_file = next();
         } else if (a == "--json-schema") {
             json_schema_path = next();
         } else if (a == "--json-object") {
@@ -742,6 +762,22 @@ int main(int argc, char ** argv) {
                 control_token = tok;
             }
             cfg.control_token = control_token;
+            cfg.capi_host = capi_host;
+            cfg.capi_port = capi_port;
+            if (!capi_token_file.empty()) {
+                std::ifstream f(capi_token_file, std::ios::binary);
+                if (!f) {
+                    si::logf("error: cannot read the C API token file '%s'\n", capi_token_file.c_str());
+                    return 1;
+                }
+                std::string tok;
+                std::getline(f, tok);
+                while (!tok.empty() && (tok.back() == '\n' || tok.back() == '\r')) {
+                    tok.pop_back();
+                }
+                capi_token = tok;
+            }
+            cfg.capi_token = capi_token;
             cfg.mmproj_path = mmproj_path;
             cfg.audio_mmproj_path = audio_mmproj_path;
             cfg.max_video_frames = max_video_frames;

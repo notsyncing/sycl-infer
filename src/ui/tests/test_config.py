@@ -64,6 +64,38 @@ def test_unknown_field_is_rejected(tmp_path):
         load_config({"config": str(ui)}, env={})
 
 
+def test_plugin_section(tmp_path):
+    ui = tmp_path / "ui.json"
+    write(ui, """{
+      "plugin": {
+        "python_path": ["/opt/sycl-infer/python"],
+        "env": {"SYCL_INFER_LIB": "/opt/sycl-infer/lib/libsycl_infer.so.1"}
+      }
+    }""")
+    cfg = load_config({"config": str(ui)}, env={})
+    assert cfg.plugin.python_path == ["/opt/sycl-infer/python"]
+    assert cfg.plugin.env["SYCL_INFER_LIB"].endswith(".so.1")
+    assert load_config({}, env={}).plugin.python_path == []
+    write(ui, '{"plugin": {"pythonpath": []}}')
+    with pytest.raises(ConfigError, match="pythonpath"):
+        load_config({"config": str(ui)}, env={})
+
+
+def test_capi_section(tmp_path):
+    ui = tmp_path / "ui.json"
+    write(ui, '{"capi": {"url": "http://127.0.0.1:18083", "timeout_s": 30}}')
+    cfg = load_config({"config": str(ui)}, env={})
+    assert cfg.capi.url == "http://127.0.0.1:18083"
+    assert cfg.capi.timeout_s == 30
+    assert load_config({}, env={}).capi.url == ""
+    write(ui, '{"capi": {"timeout_s": 0}}')
+    with pytest.raises(ConfigError, match="timeout_s"):
+        load_config({"config": str(ui)}, env={})
+    write(ui, '{"capi": {"urll": "x"}}')
+    with pytest.raises(ConfigError, match="urll"):
+        load_config({"config": str(ui)}, env={})
+
+
 def test_router_config_supplies_address_token_and_workers(tmp_path, monkeypatch):
     token = tmp_path / "control-token"
     token.write_text("ctl-secret\n", encoding="utf-8")

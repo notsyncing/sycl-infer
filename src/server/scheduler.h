@@ -215,6 +215,10 @@ struct scheduler {
     std::thread th;
     bool stopping = false;
     int next_id = 1;
+    // Research quiesce (see quiesce()): admission is closed while > 0, and
+    // cv_idle is notified whenever the active set drains.
+    int pause_depth = 0;
+    std::condition_variable cv_idle;
     // Optional C-API cap on decode rows (0 = the model profile / kMaxB).
     int decode_row_cap = 0;
 
@@ -236,6 +240,14 @@ struct scheduler {
     // has to be read under the same lock the loop uses.
     int inflight();
     int waiting_count();
+    // Research quiesce: close admission and wait until every active sequence
+    // has retired, so a research probe can reset the engine's per-slot state
+    // (reset_state zeroes all slots and the prefix-cache tracking) without
+    // corrupting a live request.  Returns false on timeout, or immediately
+    // when timeout_ms <= 0 and the worker is not already idle; a true return
+    // must be paired with unquiesce().  Waiting requests stay queued.
+    bool quiesce(int timeout_ms);
+    void unquiesce();
     // Cancel every waiting/active sequence (used by the C API's model
     // shutdown).  The loop retires them and releases their slots.
     void cancel_all();
