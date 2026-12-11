@@ -48,7 +48,13 @@ static bool same_policy(const model_profile & a, const model_profile & b) {
            && a.policy.auto_layer_map_one_gpu == b.policy.auto_layer_map_one_gpu
            && a.policy.md_splits == b.policy.md_splits
            && a.policy.engram_ram_mb_default == b.policy.engram_ram_mb_default
-           && a.policy.keep_file_cache == b.policy.keep_file_cache;
+           && a.policy.keep_file_cache == b.policy.keep_file_cache
+           && a.policy.kv_tiers[0].min_embd == b.policy.kv_tiers[0].min_embd
+           && a.policy.kv_tiers[0].i8_above == b.policy.kv_tiers[0].i8_above
+           && a.policy.kv_tiers[0].i4_above == b.policy.kv_tiers[0].i4_above
+           && a.policy.kv_tiers[1].min_embd == b.policy.kv_tiers[1].min_embd
+           && a.policy.kv_tiers[1].i8_above == b.policy.kv_tiers[1].i8_above
+           && a.policy.kv_tiers[1].i4_above == b.policy.kv_tiers[1].i4_above;
 }
 
 static bool same_rep(const model_profile & a, const model_profile & b) {
@@ -206,6 +212,11 @@ int main() {
     printf("qwen4exp profile values\n");
     const model_profile & q4 = qwen4exp_profile();
     CHECK(q4.fwd == model_profile::fwd_kind::hc_ple_qsa, "forward kind is hc_ple_qsa");
+    CHECK(q4.policy.kv_tiers[0].min_embd == 2560 && q4.policy.kv_tiers[0].i8_above == 0,
+          "qwen4exp 104GiB (n_embd 2560) keeps f16 KV");
+    CHECK(q4.policy.kv_tiers[1].min_embd == 2048 && q4.policy.kv_tiers[1].i8_above == 65536
+              && q4.policy.kv_tiers[1].i4_above == 262144,
+          "qwen4exp 35B (n_embd 2048): >64k i8, >256k i4");
     CHECK(q4.policy.max_decode_rows == 1, "max_decode_rows is 1 (2 rows measured 0.85x)");
     CHECK(q4.policy.prefix_cache, "prefix cache is on (PLE/QSA state is checkpointed)");
     CHECK(q4.policy.prefill == model_profile::prefill_kind::whole_prompt, "prefill is whole_prompt");

@@ -130,6 +130,21 @@ struct model_profile {
         // latent) names its fixed type here, because the shared switch cannot
         // reach it.
         const char * kv_type = "";
+        // Auto KV precision by context, per model size.  Tiers are selected by
+        // the model's n_embd (the largest tier with min_embd <= n_embd wins),
+        // so ONE architecture (qwen4exp = 35B n_embd 2048 and the 104 GiB model
+        // n_embd 2560) can declare a different default: e.g. the 35B downscales
+        // to i8 past 64k and i4 past 256k (1M cannot hold f16 KV on 2x16GB),
+        // while the 104 GiB model keeps f16 (its i8 KV dequant decays).  When no
+        // --kv-type / PF_KV_TYPE is given: keep the default (f16 for
+        // prefer_f16_kv models) up to i8_above, i8 above, i4 above i4_above
+        // (0 = disabled).  Explicit --kv-type always wins.
+        struct kv_ctx_tier {
+            int min_embd = 0;
+            int i8_above = 0;
+            int i4_above = 0;
+        };
+        kv_ctx_tier kv_tiers[3] = {};
     } policy;
 
     // The vendor's recommended sampling for this architecture, from its model

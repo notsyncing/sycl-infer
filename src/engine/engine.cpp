@@ -248,6 +248,27 @@ engine::engine(const engine_config & cfg)
         kv_k_ = kv_dtype_t::f16;
         kv_v_ = kv_dtype_t::f16;
     }
+    // Auto KV precision by context, per model size (model profile policy): the
+    // tier with the largest min_embd <= n_embd is selected, then the default KV
+    // is kept up to its i8_above tokens, i8 above, i4 above i4_above.  So one
+    // architecture can scale the 35B (n_embd 2048) to i8/i4 at long context
+    // while the 104 GiB model (n_embd 2560) keeps f16.  Explicit --kv-type /
+    // PF_KV_TYPE still wins (checked above).
+    if (!(cfg.kv_k >= 0) && !si::env::str("PF_KV_TYPE") && mp_) {
+        const model_profile::policy_t::kv_ctx_tier * tier = nullptr;
+        for (const auto & t : mp_->policy.kv_tiers) {
+            if (m.hp.n_embd >= t.min_embd && (tier == nullptr || t.min_embd > tier->min_embd)) {
+                tier = &t;
+            }
+        }
+        if (tier) {
+            if (tier->i4_above > 0 && max_seq > tier->i4_above) {
+                kv_k_ = kv_v_ = kv_dtype_t::i4;
+            } else if (tier->i8_above > 0 && max_seq > tier->i8_above) {
+                kv_k_ = kv_v_ = kv_dtype_t::i8;
+            }
+        }
+    }
     // Installed only now (after the model profile resolves) so a model that
     // prefers f16 KV can override the shared default, but it must live for the
     // whole engine: kv_block_bytes()/kv_bytes_cap() and the prefix-cache

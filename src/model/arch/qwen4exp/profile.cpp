@@ -68,6 +68,10 @@ const model_profile kQwen4ExpProfile = {
         .md_splits = true,
         .engram_ram_mb_default = 4096,
         .keep_file_cache = true,
+        // KV dtype by context, per model size (n_embd): the 104 GiB model
+        // (n_embd 2560) keeps f16; the 35B (n_embd 2048) downscales to i8
+        // past 64k and i4 past 256k.  Explicit --kv-type still wins.
+        .kv_tiers = {{2560, 0, 0}, {2048, 65536, 262144}, {0, 65536, 262144}},
     },
 
     // Qwen3.8-Flash-Next model card (huggingface.co/Qwen/Qwen3.8-Flash-Next,

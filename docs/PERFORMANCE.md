@@ -610,72 +610,31 @@ instead of 340x, `sel` flat at 23-36 ms: **128k 63.7 -> 438.6 tok/s**.  128k is
 now expert-bound (~2 s of the ~2.5 s chunk is the routed-expert prefill); the
 staged `upd` is the last growing QSA term (~15%).
 
-Decode is unchanged (host selector on the synced pool): 22.8 tok/s at 16k,
-17.4 at 64k (the decode QSA `copy` is host-blocked-on-device time, so removing
-it does not move a device-bound MoE step; **long-context tg is MoE-bound, not
-QSA-bound** — see the GPU-overlap blocker in §4.4.3.2).  The per-chunk device split after the
-optimisation (PF_QSA_PF_SYNC, a serialising diagnostic): indexer 177 ms, update
-3, score+topk 30-42, gather+attn enqueue 70, against 262 / 215 / 150-367 / 72
-before.  The 2064-token `test_decode_vs_prefill` case is byte-identical with and
-without the path; the batch kernels are unit-tested against their single-token
-forms.
+### KV precision auto-scales with context
 
-#### 4.4.4 Opt-in settings (non-default)
+`model_profile::policy.kv_{i8,i4}_above` picks the KV dtype from the requested
+window when no `--kv-type`/`PF_KV_TYPE` is given (which still wins): qwen4exp
+uses f16 up to 64k, i8 above (128k fits, 620 -> i8; f16 OOMs), and i4 above
+256k (1M needs i4).  This replaces the manual `--kv-type` for long contexts.
 
-| setting | measured | note |
-|---|---|---|
-| `PF_Q4_GEMV8_SPLIT_ROWS=4096` (with `PF_Q4_GEMV8_WPR=8`) | depth 512, 96-token greedy: 84.8-85.1 vs 88.6-88.7 ms/step | -3.8 ms (4.2 %); changes the sum order and flips a near-tie (KL 4.9e-5 at step 12) |
-| `PF_Q4_HEAD_W4=1` | same 96-token cell: head span 1.885 -> 1.006 ms; decode -0.879 ms/token | reads the native-u4 head store; lossy (KL 0.0165 at step 12); the first decode step pays ~12 ms |
-| `PF_QSA_SEL_DEV=1` | 3.6k: +3.1 ms/step; 14.6k: a wash | correct (512/512 pools, identical 32-token stream); its device work contends with the routed experts |
-| `PF_Q4_Q5SB=1` | Q5_1 down: 0.1797 -> 0.2073 ms/layer | byte-neutral 128-value panel repack; bit-identical but slower |
-| `--q4-tail-skip 7` | 3.6k: 105.8 ms/step (9.45 tok/s) | drops a miss whose best batch rank is >= 7; approximate (can flip a near-tie) |
+### 1M context on 2x A770 - memory wall, needs pooled QSA KV
 
-The default is 0 (the exact expert set); `--q4-tail-skip N` / `PF_Q4_TAIL_SKIP=N` opts in (1..9
-meaningful).  Every row in this table was measured on the same A/B binary as the default cell it
-is compared with.
+The 1M window on 2x16GB does NOT fit at full expert speed with the full-paged
+KV.  The memory: ~10 GB of experts (u4 gate/up + down int8 stores) + ~1.8 GB
+weights + the full-paged 1M i4 KV (~3.4 GB/card) leaves no room for the hot
+expert bank on a 16 GB card.  The hot bank is what makes prefill fast - MVMB=0
+collapses to **22 tok/s** (host experts); MVMB=4000 measures the same as 22000
+(the default 22000 is over-provisioned; 4000 keeps full speed).  But MVMB=4000
++ 3.4 GB KV does not fit 1M, so 1M either OOMs (fast bank) or runs at ~22
+tok/s (shed bank, impractical).  Only **i4** KV fits at all (f16/i8 OOM);
+128k itself needs the bank shed or i8 (auto-KV now picks i8 >64k).  KV precision
+auto-scales with context now, so the missing piece is the KV **store**: QSA
+only attends the top-2048 pooled keys, so storing per-token keys is 4x the
+needed bytes.  Storing them **pooled** (depth/kpool, ~850 MB at 1M) lets a real
+hot bank (MVMB~4000) fit, which is the required change for 1M at full pp; 1M
+decode additionally needs the depth selector/attention (attention is
+O(depth)/token - ~10 tok/s at 2k already).
 
-#### 4.4.5 The GSQ-RCO-Q2_0 quant
-
-`Qwen3.8-Flash-Next-GSQ-RCO-Q2_0` (2 shards, 63 GiB) stores its 512x3 routed expert tensors,
-most shared experts and a few attention projections as mainline GGML `Q2_0` (type 42: 64 values
-in 18 bytes, one f16 scale and 16 bytes of 2-bit codes, `(code-1)*d`).  The parser, host/device
-dequantizers, generic GEMV, MoE gate/up/down kernels and the expert bank accept the type;
-`ple_conv1d` also ships as f16 and is converted once at load.  OneDNN's exact int8 conversion
-stores each 2-bit code as `int8` with the block's f16 `d` as its scale, so no weight value is
-rounded.
-
-Same 2x A770, AOT Release (`acm-g10`), 608-token prompt, 48 decode tokens, `--layer-map
-0-19:gpu.0,20-47:gpu.1 --moe-vram-mb 17500 --cpu-threads 28 --kv-type f16 --max-slots 16 --ctx
-4096`, `PF_PREFIX_CACHE=0`:
-
-| quant | prefill (608 tokens) | decode | bank |
-|---|---|---|---|
-| UD-Q4_K_XL | 12.6 s (48.3 tok/s) | ~95 ms/token | 104 slots/layer |
-| GSQ-RCO-Q2_0 | 30.6 s (19.9 tok/s) | ~225 ms/token | 237 slots/layer |
-
-The bank stops being the limiter: Q2_0's expert planes are 31.6 GiB, so 237 slots/layer fit in
-the same 17.1 GiB budget and decode misses 0-1 pair per layer (`gu=0.3`, `dn=0.2` ms/layer).
-The cost moves to the dense token mixer (`pre=2.7` ms/layer under `PF_Q4_HOT_TIME=1`, against
-0.4 for Q4_K_XL) and to the Q2_0 shared experts.  The exact int8 dense conversion recovers ~7%
-(225 -> 213 ms/token; 47.0 -> 43.6 s end to end).  A dedicated exact Q2_0 decode/prefill GEMV
-(`q2_0_gemv_launch`, one lane per eight consecutive values of a single 64-value block, two
-16-bit weight loads) and a vectorized typed GEMV for F16/BF16/Q3_K/IQ4_XS (`gemv_dec_vt_launch`,
-with a K-split variant) were added and unit-tested (`test_q2_0_gemv`, `test_gemv_dec_vt`).
-Neither moves the end-to-end number: the Q2_0 kernel is opt-in and the typed kernel measured
-**slower** than the generic path (214 -> 245 ms/token), so both default off.  Synthetic
-microbenchmarks of the typed kernel lose to the generic path for Q3_K/IQ4_XS/BF16 even with
-WPR=8. Decode ablations on the same AOT binary: `PF_Q4_ABL_NOGEMV=1` removes only 38 ms/token
-(211 -> 174); `PF_Q4_ABL_NOMIX=1` removes none; `PF_Q4_DNNL_DEC=1` and exact-Q2_0 prefill
-routing also move nothing.  The Q4_K_XL baseline is ~85 ms/token, so even a perfect dense-GEMV
-kernel would leave Q2_0 at ~174 ms/token, above the 2x target (~43 ms).  The missing native
-stores were added as opt-in A/B paths: `q3t` (Q3_K), the exact Q2_0 store in `w2t`, and an
-f16-round-trip-gated BF16 store.  All-native decode measured ~225 ms/token against ~211 for the
-default path; Q3 alone measured ~219 against ~207, and the BF16 store accepted no tensor on this
-model because its f16 round-trip is inexact.  No lossy switch was used for any cell above.
-
-Detailed logs - the QSA stages, the 2-row breakdown, tail-skip, the MTP no-go, the prefill
-ceiling, the per-stage budget and the dead ends - are in
-[`design/18-qwen4exp.md`](design/18-qwen4exp.md) §4, §6, §7 and §9.
 
 ### 4.5 On the Arc 140V (Lunar Lake), one card
 
