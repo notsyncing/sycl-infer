@@ -50,6 +50,10 @@ static bool same_policy(const model_profile & a, const model_profile & b) {
            && a.policy.engram_ram_mb_default == b.policy.engram_ram_mb_default
             && a.policy.keep_file_cache == b.policy.keep_file_cache
             && a.policy.u4_expert_bank == b.policy.u4_expert_bank
+            && a.policy.decode_graph == b.policy.decode_graph && a.policy.ple_device == b.policy.ple_device
+            && a.policy.full_residency_slotmap == b.policy.full_residency_slotmap
+            && a.policy.bank_q5k == b.policy.bank_q5k && a.policy.qsa_pool == b.policy.qsa_pool
+            && a.policy.qsa_sel_dev_depth == b.policy.qsa_sel_dev_depth
            && a.policy.kv_dense_tokens == b.policy.kv_dense_tokens
            && a.policy.kv_tiers[0].min_embd == b.policy.kv_tiers[0].min_embd
            && a.policy.kv_tiers[0].i8_above == b.policy.kv_tiers[0].i8_above
@@ -235,6 +239,11 @@ int main() {
     CHECK(q4.policy.engram_ram_mb_default == 4096u, "engram default is 4096 MiB");
     CHECK(q4.policy.keep_file_cache, "shard page cache is kept across page_out_host");
     CHECK(q4.policy.u4_expert_bank, "Q4_K gate/up repacks into the fused u4 expert bank");
+    CHECK(q4.policy.decode_graph && q4.policy.ple_device && q4.policy.full_residency_slotmap,
+          "qwen4exp declares the decode graph, device PLE and full-residency slot map");
+    CHECK(q4.policy.bank_q5k, "Q5_K gate/up are banked");
+    CHECK(q4.policy.qsa_pool && q4.policy.qsa_sel_dev_depth == 16384,
+          "pooled main K/V on; device decode selector at/above 16k depth");
     CHECK(q4.residual.hyper && q4.residual.streams == 4 && q4.residual.low_rank == 0,
           "hyper-connections are 4 streams, low_rank is a per-file fact (0 = wildcard)");
     CHECK(q4.extras.ple, "PLE is declared");

@@ -78,6 +78,12 @@ const model_profile kQwen4ExpProfile = {
         .engram_ram_mb_default = 4096,
         .keep_file_cache = true,
         .u4_expert_bank = true, // Q4_K gate/up repack; PF_Q4_U4BANK=0 reverts
+        .decode_graph = true,           // recorded decode graph: host CPU 48->28 ms/step
+        .ple_device = true,             // device PLE gate/apply (in place)
+        .full_residency_slotmap = true, // full residency -> identity slot map, no per-chunk upload
+        .bank_q5k = true,               // bank Q5_K gate/up; without it 8 layers run the host path
+        .qsa_pool = true,               // pooled main K/V past idx_top_k (1M fits)
+        .qsa_sel_dev_depth = 16384,     // host selector below 16k, device at/above (O(depth) host scan)
         // KV dtype by context, per model size (n_embd): the 104 GiB model
         // (n_embd 2560) keeps f16; the 35B (n_embd 2048) downscales to i8
         // past 64k and i4 past 256k.  Explicit --kv-type still wins.

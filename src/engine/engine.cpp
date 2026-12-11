@@ -886,7 +886,8 @@ engine::engine(const engine_config & cfg)
         // QSA pooling: only the dense-equivalent region keeps per-token K/V.
         // Shrink the committed pool to `dense blocks * slots + one dummy block`
         // (positions beyond it are mapped to the dummy and use the pooled copy).
-        if (mp_ && mp_->policy.kv_dense_tokens > 0 && !cpu_mode && si::env::i32("PF_QSA_POOL", 1) != 0) {
+        if (mp_ && mp_->policy.kv_dense_tokens > 0 && mp_->policy.qsa_pool && !cpu_mode && m.hp.head_dim == 256
+            && si::env::i32("PF_QSA_POOL", mp_->policy.qsa_pool ? 1 : 0) != 0) {
             kv_dense_tokens_ = std::min(max_seq, mp_->policy.kv_dense_tokens);
             const int dense_blocks = (kv_dense_tokens_ + kBlockSize - 1) / kBlockSize;
             const int slots = std::max(1, max_slots);

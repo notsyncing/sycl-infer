@@ -154,6 +154,18 @@ struct model_profile {
         // generic MoE keeps its own `PF_MOE_U4BANK` native bank.  An explicit
         // `PF_Q4_U4BANK=0/1` still overrides it for an A/B.
         bool u4_expert_bank = false;
+        // The qwen4exp forward's own mechanisms, declared as capabilities of the
+        // architecture rather than global env defaults (the env var still wins
+        // for an A/B in each case).  A generic model leaves all of them false/0,
+        // so a future generic read cannot silently inherit a qwen4exp default.
+        bool decode_graph = false;             // PF_Q4_DEC_GRAPH: replay recorded decode graphs
+        bool ple_device = false;               // PF_Q4_PLE_DEV: PLE gate/apply on the device
+        bool full_residency_slotmap = false;   // PF_Q4_FULLRES: identity expert slot map at full residency
+        bool bank_q5k = false;                 // PF_Q4_BANK_Q5K: bank Q5_K routed gate/up planes
+        bool qsa_pool = false;                 // PF_QSA_POOL: pool main K/V past kv_dense_tokens (head_dim 256)
+        // PF_QSA_SEL_DEV_DEPTH: first decoder position that uses the device QSA
+        // selector (0 = host everywhere).  The host selector is O(depth).
+        int qsa_sel_dev_depth = 0;
         // The KV storage type this model's forward actually uses.  Empty means
         // the shared `--kv-type K:V` applies.  A model-owned forward that keeps
         // its own rings (Inkling-2's per-visit f16 rings, DeepSeek's K==V

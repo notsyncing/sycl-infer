@@ -170,7 +170,7 @@ void engine::q4_build_down_i8() {
     // Default ON: without it the Q5_K gate/up layers (32-39 on the 35B) are
     // not banked and their prefill runs the host expert path - 71 vs 828 tok/s
     // at 1024 (measured).  PF_Q4_BANK_Q5K=0 restores the old opt-in default.
-    static const bool bank_q5k_gen = si::env::i32("PF_Q4_BANK_Q5K", 1) != 0;
+    static const bool bank_q5k_gen = si::env::i32("PF_Q4_BANK_Q5K", mp_ && mp_->policy.bank_q5k ? 1 : 0) != 0;
     const double c0 = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
     size_t bytes = 0;
     int nlayers = 0;
@@ -318,14 +318,47 @@ void engine::q4_alloc() {
         // Step 3: device ring/pool + selector.  It needs the device indexer and
         // the device attention the selection feeds, and the canonical selector
         // caps at 512 pools (the shipped model's top_k 2048 / pool 4).
+        //
+        // The host selector is O(depth): it rescores and top-k's every visible
+        // pool per attention layer per decode token, which is the 1M-context
+        // decode wall.  The device selector is O(1) host-side but its chain
+        // competes with the MoE, so it only wins once the host scan is the
+        // larger cost.  Default: host below the threshold, device at/above it.
+        //   PF_QSA_SEL_DEV=1        force the device selector at every position
+        //   PF_QSA_SEL_DEV=0        force the host selector (pre-change default)
+        //   PF_QSA_SEL_DEV_DEPTH=N  auto switch depth; 0/negative disables auto
+        //                           (host always).  Unset uses the model
+        //                           profile's qsa_sel_dev_depth (qwen4exp 16384).
+        // Measured on 2x A770, Qwen4-35B, pooled KV, best-of: the device chain
+        // is 1.8 ms/token slower at 3.6k and 0.8 ms at 4k, neutral to ~12k, and
+        // 3.0 / 5.6 / 16.2 ms/token faster at 16k / 32k / 64k (f16 KV); at
+        // 128k (i8 KV, which masks part of the win) it is 10.8 ms faster.  16k
+        // is the measured crossover (the host selector scan only becomes the
+        // dominant term there), so that is the default depth rather than 0
+        // (all decode).
         const int kp_cfg = q4_hp(hp).idx_kpool > 1 ? q4_hp(hp).idx_kpool : 4;
         const bool sel_cap = q4_hp(hp).idx_top_k / kp_cfg <= 512 && q4_hp(hp).idx_head_dim <= 256;
-        const int sel_env = SI_ENV_I32("PF_QSA_SEL_DEV", 0);
-        q4x_.qsa.sel_dev = sel_env != 0 && q4x_.qsa.idx_dev && q4x_.qsa.devattn && sel_cap;
-        if (sel_env != 0 && !q4x_.qsa.sel_dev) {
+        const int sel_env = SI_ENV_I32("PF_QSA_SEL_DEV", -1);
+        int sel_depth = 0x7fffffff; // INT_MAX: never switch to the device
+        bool sel_want = false;
+        if (sel_env < 0) {
+            const int d = si::env::i32("PF_QSA_SEL_DEV_DEPTH",
+                                       mp_ && mp_->policy.qsa_sel_dev_depth > 0 ? mp_->policy.qsa_sel_dev_depth : 0);
+            sel_want = d > 0;
+            sel_depth = d > 0 ? d : 0x7fffffff;
+        } else if (sel_env != 0) {
+            sel_want = true;
+            sel_depth = 0; // forced: every decode position
+        }
+        q4x_.qsa.sel_dev = sel_want && q4x_.qsa.idx_dev && q4x_.qsa.devattn && sel_cap;
+        q4x_.qsa.sel_dev_depth = q4x_.qsa.sel_dev ? sel_depth : 0x7fffffff;
+        if (sel_want && !q4x_.qsa.sel_dev) {
             si::logf("[q4] QSA: device selector disabled (needs PF_QSA_IDX_DEV, PF_QSA_DEVATTN, "
                             "%d pools <= 512, idx_head_dim %d <= 256)\n",
                     q4_hp(hp).idx_top_k / kp_cfg, q4_hp(hp).idx_head_dim);
+        } else if (q4x_.qsa.sel_dev) {
+            si::logf("[q4] QSA: device decode selector %s (depth %d)\n",
+                    sel_depth == 0 ? "on" : "auto above", sel_depth == 0 ? 0 : sel_depth);
         }
         // PF_QSA_PF_SEL_DEV (default on after validation): the whole sparse-
         // prefill selector on the device.  It is independent of the decode
@@ -362,7 +395,7 @@ void engine::q4_alloc() {
         // block and point the beyond-dense table entries at it.  GPU only:
         // head_dim 256 and a device gather/attn path must exist.
         q4x_.qsa.pooled = !cpu_mode && hp.head_dim == 256 && mp_ && mp_->policy.kv_dense_tokens > 0
-                          && si::env::i32("PF_QSA_POOL", 1) != 0;
+                          && si::env::i32("PF_QSA_POOL", mp_->policy.qsa_pool ? 1 : 0) != 0;
         q4x_.qsa.dense_switch = q4x_.qsa.pooled ? std::min(max_seq, mp_->policy.kv_dense_tokens) : 0;
         if (q4x_.qsa.pooled) {
             kv_pool_finalize();
@@ -865,7 +898,7 @@ void engine::q4_alloc_banks() {
         // down has its own dp4a kernel (`moe_down_q8_0_launch`), which is what
         // lets the four Q4_K-gate/Q8_0-down layers 4, 30, 46 and 47 bank too;
         // before it they ran their routed experts on the host.
-        static const bool bank_q5k = si::env::i32("PF_Q4_BANK_Q5K", 1) != 0;
+        static const bool bank_q5k = si::env::i32("PF_Q4_BANK_Q5K", mp_ && mp_->policy.bank_q5k ? 1 : 0) != 0;
         // The down type must be one the bank's down dispatch covers: Q5_1(7)/
         // Q8_0(8) have dedicated dp4a kernels, Q5_K(13)/Q6_K(14) take the
         // grouped down, IQ4_XS(23) the fp32-lane fallback (all on the device
@@ -1099,7 +1132,7 @@ void engine::q4_alloc_banks() {
         // enq 2.4 s + dma 1.4 s) for experts it could keep.  Decode likewise
         // reads the identity map with no per-layer ids D2H / host select.
         int nfull = 0;
-        if (si::env::i32("PF_Q4_FULLRES", 1) != 0) {
+        if (si::env::i32("PF_Q4_FULLRES", mp_ && mp_->policy.full_residency_slotmap ? 1 : 0) != 0) {
             q4x_.q4_full_.assign((size_t)hp.n_layer, 0);
             for (int il = 0; il < hp.n_layer; il++) {
                 qwen4exp_state::q4_bank_t & b = q4x_.q4_bank_layer_[(size_t)il];
@@ -2799,7 +2832,8 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             // from_host at the end is needed.  Host USM val/key/gate/normed/hist
             // are read/written by the device over PCIe.  Near-tie vs the host AVX
             // reductions (same contract as the device PLE projection).
-            static const bool ple_adev_on = si::env::i32("PF_Q4_PLE_DEV", 1) != 0;
+            static const bool ple_adev_on =
+                    si::env::i32("PF_Q4_PLE_DEV", mp_ && mp_->policy.ple_device ? 1 : 0) != 0;
             const bool ple_adev = ple_adev_on && !is_cpu(dev) && !inf->pc_active;
             if (!ple_adev) {
                 to_host(dev, q4x_.q4_host_res_, b.res, (size_t)n_tok * hc_dim * sizeof(float));
@@ -3197,7 +3231,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
         // PF_Q4_BANK_Q5K: the same gate as q4_alloc_banks(), so a bank that
         // exists is always used and a layer without one always falls through
         // to the host path.  Read once per process (the env cannot change).
-        static const bool bank_q5k_fwd = si::env::i32("PF_Q4_BANK_Q5K", 1) != 0;
+        static const bool bank_q5k_fwd = si::env::i32("PF_Q4_BANK_Q5K", mp_ && mp_->policy.bank_q5k ? 1 : 0) != 0;
         // Keep this predicate in step with q4_alloc_banks()'s `bankable`: a
         // layer the allocator banked must be reachable here, and vice versa.
         // Qwen4-35B-A3B adds IQ4_XS(23)/Q4_K(12) gate-up with Q5_K/Q6_K/IQ4_XS
@@ -5099,7 +5133,7 @@ bool engine::q4_decode_graph_usable(int n_rows, int pos0) const {
     // ~28 ms/step.  It is wall-neutral on an idle box (the decode is device
     // bound), but the host saving matters when the CPU is the constraint (server
     // under load).  Falls back to the direct forward when not usable.
-    if (si::env::i32("PF_Q4_DEC_GRAPH", 1) == 0) {
+    if (si::env::i32("PF_Q4_DEC_GRAPH", mp_ && mp_->policy.decode_graph ? 1 : 0) == 0) {
         return false;
     }
     if (n_rows != 1 || cpu_mode || q4_dec_band_) {
@@ -5138,7 +5172,7 @@ bool engine::q4_decode_graph_usable(int n_rows, int pos0) const {
             return false;
         }
     }
-    if (q4_hp(hp).ple_layer >= 0 && si::env::i32("PF_Q4_PLE_DEV", 1) == 0) {
+    if (q4_hp(hp).ple_layer >= 0 && si::env::i32("PF_Q4_PLE_DEV", mp_ && mp_->policy.ple_device ? 1 : 0) == 0) {
         return false; // PLE apply would be host code
     }
     if (si::env::flag("PF_Q4_HOSTROUTER") || si::env::i32("PF_Q4_CPU_MISS", 0) != 0

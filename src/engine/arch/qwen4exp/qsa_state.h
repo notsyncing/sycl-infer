@@ -79,13 +79,18 @@ struct qsa_state {
         int cap = 0;
     };
     std::vector<idx_dev_buf_t> idx_dev_buf;
-    // PF_QSA_SEL_DEV (step 3, opt-in): the raw-key ring and pool live on the
-    // card per (attention layer, slot), the selector runs there, and Stage 3's
-    // gather consumes the device selection directly.  Measured a wash at
-    // 14.6k and 3.2 ms/token slower at 3.6k (the device chain competes with the
-    // MoE), so it defaults off; `=0` keeps the host ring/pool/selector (the
-    // step-2 path).
+    // PF_QSA_SEL_DEV (step 3): the raw-key ring and pool live on the card per
+    // (attention layer, slot), the selector runs there, and Stage 3's gather
+    // consumes the device selection directly.  Enabled by default but only at
+    // and above `sel_dev_depth` (decoder position), because the device chain
+    // competes with the MoE and is slower while the host O(depth) scan is
+    // still cheap.  `PF_QSA_SEL_DEV=0`/`PF_QSA_SEL_DEV_DEPTH=0` keep the host
+    // ring/pool/selector at every position (the pre-change behavior);
+    // `PF_QSA_SEL_DEV=1` forces the device selector everywhere.
     bool sel_dev = false;
+    // First decoder position at which the device selector is used.  INT_MAX
+    // means the device selector is never selected; 0 means every position.
+    int sel_dev_depth = 0x7fffffff;
     // PF_QSA_PF_SEL_DEV (opt-in): the whole QSA selector for a *prefill chunk*
     // runs on the device, so the host no longer drains the in-order queue
     // between the layer's rope and `wo` to run the indexer GEMV, the per-row

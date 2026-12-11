@@ -321,7 +321,7 @@ void engine::qsa_early_indexer(int a, const layer_t & L, int dev, int mode, int 
     // sparse token (a prompt that crossed top_k built it, and a decode that
     // crossed it flushed the deferred dense update at the end of that step).
     const bool have_host = slot < (int)q4x_.qsa.cache[(size_t)a].size() && q4x_.qsa.cache[(size_t)a][(size_t)slot] != nullptr;
-    if (q4x_.qsa.sel_dev && have_host) {
+    if (q4x_.qsa.sel_dev && pos >= q4x_.qsa.sel_dev_depth && have_host) {
         qsa_idx_dev_ensure(dev, n_tok);
         qsa_state::idx_dev_buf_t & b = q4x_.qsa.idx_dev_buf[(size_t)dev];
         sycl::queue & q = dev_queue(dev);
@@ -1676,7 +1676,8 @@ bool engine::qsa_attention(int a, const layer_t & L, int dev, int n_tok, const s
     // token's update).  No host wait is needed: the gather/attention are
     // enqueued here, after qk_norm_rope, on the same in-order queue.
     bool dev_sel = false;
-    if (q4x_.qsa.sel_dev && need && n_tok == 1 && a < (int)q4x_.qsa.early_ev.size()) {
+    if (q4x_.qsa.sel_dev && need && n_tok == 1 && posv[0] >= q4x_.qsa.sel_dev_depth
+        && a < (int)q4x_.qsa.early_ev.size()) {
         qsa_state::early_copy & ec = q4x_.qsa.early_ev[(size_t)a];
         if (ec.valid && ec.kind == 2 && ec.dev == dev) {
             dev_sel = true;
