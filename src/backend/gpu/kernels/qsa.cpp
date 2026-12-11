@@ -12,11 +12,13 @@
 //     before the previous attention kernel had read it.
 #include <cassert>
 #include <climits>
+#include <type_traits>
 
 #include <algorithm>
 
 #include "kernels.h"
 #include "kernel_utils.h"
+#include <sycl/ext/oneapi/bfloat16.hpp>
 
 namespace si {
 
@@ -321,7 +323,7 @@ void qsa_score_launch(queue & q, const float * qact, const sycl::half * pool, in
 // follows, by index, then the expansion into the host selector's `sel` order
 // (pools ascending, kp keys each, then the incomplete tail).
 void qsa_topk_launch(queue & q, const float * scores, int n_pool, int n_top, int kp, int n_vis, int32_t * pools,
-                     int32_t * sel) {
+                     int32_t * sel, int expand_tokens) {
     if (n_pool <= 0 || n_top <= 0 || n_top > 512 || kp <= 1) {
         return;
     }
@@ -422,6 +424,15 @@ void qsa_topk_launch(queue & q, const float * scores, int n_pool, int n_top, int
                 }
             }
             const int npool = n_vis / kp;
+            if (!expand_tokens) {
+                if (i < n_top) {
+                    sel[i] = sk[i];
+                }
+                if (i < n_top) {
+                    pools[i] = sk[i];
+                }
+                return;
+            }
             const int nsel = n_top * kp + (n_vis - npool * kp);
             for (int j = i; j < nsel; j += 512) {
                 sel[j] = j < n_top * kp ? sk[j / kp] * kp + (j % kp) : npool * kp + (j - n_top * kp);
@@ -646,7 +657,7 @@ void qsa_score_rows_launch(queue & q, const float * qact, const sycl::half * poo
 // pos0+r, so n_vis/n_pool_vis/n_top are derived, not passed.  A row whose pool
 // count is within the budget is dense-equivalent and selects every key.
 void qsa_topk_rows_launch(queue & q, const float * scores, int n_pool, int n_top_max, int kp, int pos0, int row_stride,
-                          int32_t * pools, int32_t * counts, int32_t * sel, int n_tok) {
+                          int32_t * pools, int32_t * counts, int32_t * sel, int n_tok, int expand_tokens) {
     if (n_tok <= 0 || n_pool <= 0 || n_top_max <= 0 || kp <= 1) {
         return;
     }
@@ -666,11 +677,12 @@ void qsa_topk_rows_launch(queue & q, const float * scores, int n_pool, int n_top
             int32_t * selr = sel + (size_t)r * row_stride;
             int32_t * poolr = pools + (size_t)r * 512;
             if (n_pool_vis <= n_top_max) {
-                for (int j = lane; j < n_vis; j += WG) {
+                const int nsel = expand_tokens ? n_vis : n_pool_vis;
+                for (int j = lane; j < nsel; j += WG) {
                     selr[j] = j;
                 }
                 if (lane == 0) {
-                    counts[r] = n_vis;
+                    counts[r] = nsel;
                 }
                 return;
             }
@@ -734,7 +746,7 @@ void qsa_topk_rows_launch(queue & q, const float * scores, int n_pool, int n_top
                 }
             }
             if (lane == 0) {
-                counts[r] = n_top * kp + (n_vis - n_pool_vis * kp);
+                counts[r] = expand_tokens ? (n_top * kp + (n_vis - n_pool_vis * kp)) : n_top;
             }
         });
     });
@@ -768,6 +780,12 @@ void qsa_topk_rows_launch(queue & q, const float * scores, int n_pool, int n_top
                     }
                     it.barrier(sycl::access::fence_space::local_space);
                 }
+            }
+            if (!expand_tokens) {
+                if (i < n_top) {
+                    selr[i] = sk[i];
+                }
+                return;
             }
             const int nsel = n_top * kp + (n_vis - n_pool_vis * kp);
             for (int j = i; j < nsel; j += 512) {
@@ -841,6 +859,192 @@ void qsa_gather_launch(queue & q, const void * kpool, const void * vpool, const 
             }
         }
     });
+}
+
+// ---------------------------------------------------------------------------
+// Pooled QSA K/V store.  The QSA attention only ever reads the selected
+// `idx_top_k/kp` pools, so the main K/V of a QSA layer is stored once per pool
+// of `kp` tokens instead of once per token.  This kernel runs after
+// qk_norm_rope (which produced the post-norm, post-RoPE K/V in `kbuf`/`vbuf`)
+// and writes the *mean* of each completed pool into the pooled pool, laid out
+// exactly like the paged pool ([block][kv head][kBlockSize pool][head_dim] +
+// the same per-32 scale plane) so the ordinary gather/attention kernels read
+// it unchanged with an identity block table.  A small f32 `ring` carries the
+// incomplete pools across calls.
+//
+// `rk`/`rv` are [kp][nkv*head_dim] f32.  Pools are complete at every `kp`-th
+// token, so a prefill chunk (many tokens, possibly spanning a pool) averages
+// the chunk's rows directly; a decode token (n_tok == 1) writes its ring cell
+// and, on a pool boundary, averages the ring.  The position arithmetic is the
+// same `pool = pos/kp` the selector uses.
+namespace {
+
+// Device-side store of one pooled row (`vals[i]` is the lane's value of the
+// 32-wide dim block `lane+32*i`).  Mirrors qk_norm_rope's store: f32/bf16/f16
+// cast, i8/i4 use one fp16 scale per 32 dims and the same nibble packing.
+template <typename VT>
+inline void qsa_pool_store_row(VT * dst, sycl::half * sc, const float * vals, int kvh, int pool, int nkv,
+                               int head_dim, const sycl::sub_group & sgg, int lane) {
+    constexpr bool I8 = std::is_same_v<VT, int8_t>;
+    constexpr bool I4 = std::is_same_v<VT, uint8_t>;
+    const int nq = head_dim / 32;
+    const int blk = pool / kBlockSize;
+    const int so = pool % kBlockSize;
+    const size_t unit = (size_t)blk * (size_t)nkv + (size_t)kvh;
+    VT * row = dst + (unit * kBlockSize + so) * (size_t)(I4 ? head_dim / 2 : head_dim);
+    sycl::half * scp = sc ? sc + (unit * kBlockSize + so) * (size_t)nq : nullptr;
+    for (int i = 0; i < nq; i++) {
+        const float v = vals[i];
+        if constexpr (I8) {
+            const float m = si::kd::sg_max(sycl::fabs(v), sgg);
+            const float sf = m > 0.f ? m / 127.f : 1.f;
+            row[lane + 32 * i] = (int8_t)si::kd::i8_quant(v, sf);
+            if (lane == 0) {
+                scp[i] = (sycl::half)sf;
+            }
+        } else if constexpr (I4) {
+            const float m = si::kd::sg_max(sycl::fabs(v), sgg);
+            const float sf = m > 0.f ? m / 7.f : 1.f;
+            const uint32_t nib = (uint32_t)((uint8_t)si::kd::i4_quant(v, sf) & 0xF);
+            const uint32_t nb = sycl::permute_group_by_xor(sgg, nib, 1);
+            if ((lane & 1) == 0) {
+                row[(i * 32 + lane) / 2] = (uint8_t)(nib | (nb << 4));
+            }
+            if (lane == 0) {
+                scp[i] = (sycl::half)sf;
+            }
+        } else {
+            row[lane + 32 * i] = (VT)v;
+        }
+    }
+}
+
+} // namespace
+
+void qsa_pool_store_launch(queue & q, const float * kbuf, const float * vbuf, float * rk, float * rv,
+                           int row_stride, int nkv, int head_dim, int kp, int pos0, int n_tok, void * kpool,
+                           void * vpool, void * kscales, void * vscales, const step_info * info) {
+    if (n_tok <= 0 || nkv <= 0 || head_dim <= 0 || head_dim > 256 || (head_dim % 32) != 0 || kp <= 1) {
+        return;
+    }
+    const int nq = head_dim / 32;
+    auto launch = [&](auto * kdst_base, auto * vdst_base, sycl::half * ksc_base, sycl::half * vsc_base) {
+        if (n_tok == 1) {
+            const int rc0 = pos0 % kp;
+            const int pool0 = pos0 / kp;
+            q.parallel_for(nd_range<1>((size_t)nkv * 32, 32), [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+                // A recorded decode graph freezes the host argument, so read the
+                // position from step_info (host USM, current at replay) when given.
+                const int pos = info ? info->pos[0] : pos0;
+                const int rc = info ? (pos % kp) : rc0;
+                const int pool = info ? (pos / kp) : pool0;
+                const int kvh = (int)it.get_group(0);
+                const int lane = (int)it.get_local_id(0);
+                const sycl::sub_group sgg = it.get_sub_group();
+                float kv[8], vv[8];
+                for (int i = 0; i < nq; i++) {
+                    kv[i] = kbuf[(size_t)kvh * head_dim + lane + 32 * i];
+                    vv[i] = vbuf[(size_t)kvh * head_dim + lane + 32 * i];
+                    rk[(size_t)rc * row_stride + (size_t)kvh * head_dim + lane + 32 * i] = kv[i];
+                    rv[(size_t)rc * row_stride + (size_t)kvh * head_dim + lane + 32 * i] = vv[i];
+                }
+                it.barrier(sycl::access::fence_space::global_space);
+                if (rc == kp - 1) {
+                    float ka[8], va[8];
+                    for (int i = 0; i < nq; i++) {
+                        float a = 0.f, b = 0.f;
+                        for (int j = 0; j < kp; j++) {
+                            a += rk[(size_t)j * row_stride + (size_t)kvh * head_dim + lane + 32 * i];
+                            b += rv[(size_t)j * row_stride + (size_t)kvh * head_dim + lane + 32 * i];
+                        }
+                        ka[i] = a / (float)kp;
+                        va[i] = b / (float)kp;
+                    }
+                    qsa_pool_store_row(kdst_base, ksc_base, ka, kvh, pool, nkv, head_dim, sgg, lane);
+                    qsa_pool_store_row(vdst_base, vsc_base, va, kvh, pool, nkv, head_dim, sgg, lane);
+                }
+            });
+        } else {
+            const int p0 = pos0 / kp;
+            const int p1 = (pos0 + n_tok) / kp;
+            const int np = p1 - p0;
+            if (np > 0) {
+                q.parallel_for(nd_range<1>((size_t)np * (size_t)nkv * 32, 32), [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+                    const int gi = (int)it.get_group(0);
+                    const int pool = p0 + gi / nkv;
+                    const int kvh = gi % nkv;
+                    const int lane = (int)it.get_local_id(0);
+                    const sycl::sub_group sgg = it.get_sub_group();
+                    float ka[8], va[8];
+                    for (int i = 0; i < nq; i++) {
+                        ka[i] = 0.f;
+                        va[i] = 0.f;
+                    }
+                    for (int j = 0; j < kp; j++) {
+                        const int pos = pool * kp + j;
+                        const float * ks;
+                        const float * vs;
+                        if (pos < pos0) {
+                            ks = rk + (size_t)(pos % kp) * row_stride + (size_t)kvh * head_dim;
+                            vs = rv + (size_t)(pos % kp) * row_stride + (size_t)kvh * head_dim;
+                        } else {
+                            const size_t row = (size_t)(pos - pos0);
+                            ks = kbuf + row * row_stride + (size_t)kvh * head_dim;
+                            vs = vbuf + row * row_stride + (size_t)kvh * head_dim;
+                        }
+                        for (int i = 0; i < nq; i++) {
+                            ka[i] += ks[lane + 32 * i];
+                            va[i] += vs[lane + 32 * i];
+                        }
+                    }
+                    for (int i = 0; i < nq; i++) {
+                        ka[i] /= (float)kp;
+                        va[i] /= (float)kp;
+                    }
+                    qsa_pool_store_row(kdst_base, ksc_base, ka, kvh, pool, nkv, head_dim, sgg, lane);
+                    qsa_pool_store_row(vdst_base, vsc_base, va, kvh, pool, nkv, head_dim, sgg, lane);
+                });
+            }
+            const int trail0 = p1 * kp;
+            const int ntr = pos0 + n_tok - trail0;
+            if (ntr > 0) {
+                q.parallel_for(nd_range<1>((size_t)ntr * (size_t)nkv * 32, 32), [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+                    const int gi = (int)it.get_group(0);
+                    const int t = gi / nkv;
+                    const int kvh = gi % nkv;
+                    const int lane = (int)it.get_local_id(0);
+                    const int pos = trail0 + t;
+                    const int rc = pos % kp;
+                    const size_t row = (size_t)(pos - pos0);
+                    for (int i = 0; i < nq; i++) {
+                        rk[(size_t)rc * row_stride + (size_t)kvh * head_dim + lane + 32 * i] =
+                                kbuf[row * row_stride + (size_t)kvh * head_dim + lane + 32 * i];
+                        rv[(size_t)rc * row_stride + (size_t)kvh * head_dim + lane + 32 * i] =
+                                vbuf[row * row_stride + (size_t)kvh * head_dim + lane + 32 * i];
+                    }
+                });
+            }
+        }
+    };
+    auto ksc = (sycl::half *)kscales;
+    auto vsc = (sycl::half *)vscales;
+    using bf16 = sycl::ext::oneapi::bfloat16;
+    auto with_k = [&](auto * kp_, sycl::half * ksc_p) {
+        switch (kv_v_dtype()) {
+        case kv_dtype_t::f32: launch(kp_, (float *)vpool, ksc_p, vsc); break;
+        case kv_dtype_t::bf16: launch(kp_, (bf16 *)vpool, ksc_p, vsc); break;
+        case kv_dtype_t::f16: launch(kp_, (sycl::half *)vpool, ksc_p, vsc); break;
+        case kv_dtype_t::i8: launch(kp_, (int8_t *)vpool, ksc_p, vsc); break;
+        case kv_dtype_t::i4: launch(kp_, (uint8_t *)vpool, ksc_p, vsc); break;
+        }
+    };
+    switch (kv_k_dtype()) {
+    case kv_dtype_t::f32: with_k((float *)kpool, nullptr); break;
+    case kv_dtype_t::bf16: with_k((bf16 *)kpool, nullptr); break;
+    case kv_dtype_t::f16: with_k((sycl::half *)kpool, nullptr); break;
+    case kv_dtype_t::i8: with_k((int8_t *)kpool, ksc); break;
+    case kv_dtype_t::i4: with_k((uint8_t *)kpool, ksc); break;
+    }
 }
 
 } // namespace si

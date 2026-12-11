@@ -769,6 +769,26 @@ void engine::free_block(int b) {
     }
 }
 
+// ---------------------------------------------------------------------------
+void engine::kv_pool_finalize() {
+    if (kv_dense_tokens_ <= 0 || kv_dummy_block_ >= 0) {
+        return;
+    }
+    kv_dummy_block_ = alloc_block();
+    if (kv_dummy_block_ < 0) {
+        throw std::runtime_error("QSA pooling: no KV block for the dummy sink");
+    }
+    const int dense_blocks = (kv_dense_tokens_ + kBlockSize - 1) / kBlockSize;
+    for (int s = 0; s < kMaxB; s++) {
+        for (int i = dense_blocks; i < max_blocks; i++) {
+            h_tables[(size_t)s * max_blocks + (size_t)i] = (int32_t)kv_dummy_block_;
+        }
+    }
+    q.memcpy(d_tables, h_tables.data(), h_tables.size() * sizeof(int32_t)).wait();
+    si::logf("[kv] QSA pooling: per-token KV limited to %d tokens (%d blocks/slot), dummy block %d, pool cap %d\n",
+            kv_dense_tokens_, dense_blocks, kv_dummy_block_, pool_cap);
+}
+
 void engine::set_table(int slot, const std::vector<int> & blocks) {
     if (slot < 0 || slot >= kMaxB) {
         return;
@@ -796,8 +816,13 @@ void engine::set_table(int slot, const std::vector<int> & blocks) {
     // Zero past `n` as well: re-arming a slot with a SHORTER list than last time
     // otherwise leaves the previous run's block indices behind, which is the same
     // class of silent corruption - a valid-looking index into a freed block.
+    // With QSA pooling the entries past the dense region must point at the
+    // reserved dummy block: qk_norm_rope still indexes them for the (discarded)
+    // per-token store, and a freed block id there would corrupt another slot's
+    // dense K/V.  The sparse attention never reads them.
+    const int32_t fill = kv_dummy_block_ >= 0 ? (int32_t)kv_dummy_block_ : 0;
     for (size_t i = n; i < (size_t)max_blocks; i++) {
-        h_tables[(size_t)slot * max_blocks + i] = 0;
+        h_tables[(size_t)slot * max_blocks + i] = fill;
     }
     // multi-device: the block table is host USM read by every queue, so write
     // it on the host instead of enqueuing a copy on the primary queue (which
@@ -813,7 +838,8 @@ void engine::set_table(int slot, const std::vector<int> & blocks) {
 // grow so slot `pos + lookahead` still fits a fresh KV block (the generate
 // loops' common check)
 bool engine::ensure_block_headroom(std::vector<int> & blocks, int pos, int lookahead) {
-    const int need = (pos + lookahead + kBlockSize - 1) / kBlockSize;
+    const int need_full = (pos + lookahead + kBlockSize - 1) / kBlockSize;
+    const int need = std::min(need_full, kv_block_limit());
     bool grew = false;
     while ((int)blocks.size() < need) {
         int b = alloc_block();

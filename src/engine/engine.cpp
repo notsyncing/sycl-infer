@@ -864,6 +864,22 @@ engine::engine(const engine_config & cfg)
             pool_cap = std::max(pool_cap, pc_max_states);
         }
         pool_initial = cfg.n_blocks;
+        // QSA pooling: only the dense-equivalent region keeps per-token K/V.
+        // Shrink the committed pool to `dense blocks * slots + one dummy block`
+        // (positions beyond it are mapped to the dummy and use the pooled copy).
+        if (mp_ && mp_->policy.kv_dense_tokens > 0 && !cpu_mode && si::env::i32("PF_QSA_POOL", 1) != 0) {
+            kv_dense_tokens_ = std::min(max_seq, mp_->policy.kv_dense_tokens);
+            const int dense_blocks = (kv_dense_tokens_ + kBlockSize - 1) / kBlockSize;
+            const int slots = std::max(1, max_slots);
+            int cap = dense_blocks * slots + 1;
+            if (pc_enabled) {
+                cap = std::max(cap, pc_max_states);
+            }
+            pool_cap = cap;
+            if (cfg.n_blocks > pool_cap) {
+                pool_initial = pool_cap;
+            }
+        }
     }
     {
         const char * eg = si::env::str("PF_KV_GROW");
@@ -4920,7 +4936,7 @@ std::vector<float> engine::eval(const std::vector<int> & tokens) {
     }
     // assign blocks for the whole prompt
     std::vector<int> blocks;
-    const int need = ((int)tokens.size() + kBlockSize - 1) / kBlockSize;
+    const int need = std::min(((int)tokens.size() + kBlockSize - 1) / kBlockSize, kv_block_limit());
     for (int i = 0; i < need; i++) {
         int b = alloc_block();
         if (b < 0) {
@@ -5023,7 +5039,7 @@ std::vector<int> engine::generate_impl(const std::vector<int> & prompt, const mm
     }
 
     std::vector<int> blocks;
-    const int need = (std::max(nprompt, 1) + kBlockSize - 1) / kBlockSize;
+    const int need = std::min((std::max(nprompt, 1) + kBlockSize - 1) / kBlockSize, kv_block_limit());
     for (int i = 0; i < need; i++) {
         int b = alloc_block();
         if (b < 0) {

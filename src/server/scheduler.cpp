@@ -189,7 +189,7 @@ bool scheduler::admit(std::shared_ptr<sequence> & s) {
     s->reused = matched;
     // allocate blocks for the first prefill chunk
     const int first_end = std::min<int>(matched + kMaxT, (int)s->prompt.size());
-    const int need = (std::max(first_end, 1) + kBlockSize - 1) / kBlockSize;
+    const int need = std::min((std::max(first_end, 1) + kBlockSize - 1) / kBlockSize, e.kv_block_limit());
     for (int i = (int)blocks.size(); i < need; i++) {
         int b = e.alloc_block();
         if (b < 0) {
@@ -440,7 +440,8 @@ void scheduler::loop() {
                         n = rem;
                     } else {
                         for (int cand = e.batched_prefill_fit(rem); cand >= kMaxT; cand -= kMaxT) {
-                            const int need = (s->prompt_pos + cand + kBlockSize - 1) / kBlockSize;
+                            const int need = std::min((s->prompt_pos + cand + kBlockSize - 1) / kBlockSize,
+                                                      e.kv_block_limit());
                             bool ok = true;
                             while ((int)s->blocks.size() < need) {
                                 int b = e.alloc_block();
@@ -466,7 +467,7 @@ void scheduler::loop() {
                         // whole_prompt profile, whose prefill_text call below
                         // prefills it)
                         const int end = s->prompt_pos + n;
-                        const int need = (end + kBlockSize - 1) / kBlockSize;
+                        const int need = std::min((end + kBlockSize - 1) / kBlockSize, e.kv_block_limit());
                         while ((int)s->blocks.size() < need) {
                             int b = e.alloc_block();
                             if (b < 0) {
@@ -478,7 +479,13 @@ void scheduler::loop() {
                     }
                     // the pool (or another sequence) may have starved this chunk:
                     // prefill must not write through unallocated block-table slots
-                    if ((int)s->blocks.size() * kBlockSize < s->prompt_pos + n) {
+                    // With QSA pooling, per-token KV beyond `kv_dense_tokens_`
+                    // is not block-backed (it goes to the pooled copy), so only
+                    // the dense prefix needs coverage.
+                    const int covered = e.kv_dense_tokens_ > 0
+                                                ? std::min(s->prompt_pos + n, e.kv_dense_tokens_)
+                                                : s->prompt_pos + n;
+                    if ((int)s->blocks.size() * kBlockSize < covered) {
                         retire(s, "length");
                         break;
                     }
@@ -665,7 +672,7 @@ void scheduler::loop() {
                 }
                 // grow the block table if needed
                 const int pos = (int)s->recent.size(); // next position to write
-                const int need = (pos + kBlockSize - 1) / kBlockSize;
+                const int need = std::min((pos + kBlockSize - 1) / kBlockSize, e.kv_block_limit());
                 while ((int)s->blocks.size() < need) {
                     int b = e.alloc_block();
                     if (b < 0) {
@@ -677,7 +684,8 @@ void scheduler::loop() {
                 // the decode writes the KV of recent.back() at position pos-1;
                 // it must be below max_seq and backed by an allocated block
                 const int wpos = pos - 1;
-                if (wpos >= e.max_seq || wpos >= (int)s->blocks.size() * kBlockSize) {
+                const int store_cap = e.kv_dense_tokens_ > 0 ? e.max_seq : (int)s->blocks.size() * kBlockSize;
+                if (wpos >= e.max_seq || wpos >= store_cap) {
                     retire(s, "length");
                     continue;
                 }

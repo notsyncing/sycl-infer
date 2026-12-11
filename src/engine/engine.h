@@ -365,6 +365,16 @@ struct engine {
     int ffn_stride;              // 2 * n_ff
     int n_blocks;                // reserved KV blocks (virtual address range size)
     int max_blocks;              // block table size per sequence
+    // Per-token KV is stored only up to this position when the model pools its
+    // QSA KV (model_profile::policy.kv_dense_tokens); 0 = full per-token pool.
+    // Positions beyond it are mapped to `kv_dummy_block_` so the shared
+    // qk_norm_rope store stays in bounds without a kernel change; the sparse
+    // attention reads the pooled copy instead.
+    int kv_dense_tokens_ = 0;
+    int kv_dummy_block_ = -1;
+    int kv_block_limit() const {
+        return kv_dense_tokens_ > 0 ? (kv_dense_tokens_ + kBlockSize - 1) / kBlockSize : max_blocks;
+    }
     size_t kv_layer_stride;      // K pool bytes per attention layer
     size_t kv_v_layer_stride = 0; // V pool bytes per attention layer (== kv_layer_stride
                                   // unless --kv-type K:V mixes i4 with i8)
@@ -640,6 +650,12 @@ struct engine {
     void qsa_devattn_prefill_run_dev(int a, int dev, int n_tok, int slot, const float * qbuf, float * attn_out);
     // PF_QSA_PF_SEL_DEV scratch: per-row pool scores and selected-pool ids.
     void qsa_pf_sel_ensure(int dev, int n_tok, int n_pool);
+    // Pooled QSA K/V: one entry per `kp` tokens, gathered by the sparse paths.
+    void qsa_pooled_ensure(int a, int slot, int dev);
+    void qsa_pooled_release(int slot);
+    void qsa_pool_flush(int a, int dev, const float * kbuf, const float * vbuf, int n_tok, const step_info * inf);
+    bool qsa_pool_ptrs(int a, int slot, int dev, const void *& kp, const void *& vp, const void *& ksc,
+                       const void *& vsc, const int32_t *& tab, int & nblk);
     // PF_QSA_PF_SEL_DEV: hand the host pool/ring for (layer a, slot) to the
     // device the first time the device selector owns it.
     void qsa_idx_handoff(int a, int slot, int dev, int pos);
@@ -1420,6 +1436,9 @@ private:
     std::vector<int> block_extent_;   // [n_blocks] extent index or -1
     int kv_align_blocks = 32;         // blocks per 2 MB mapping granule
     void kv_setup(int n_attn, int initial_blocks);
+    // QSA pooling: reserve the dummy block that absorbs the per-token store past
+    // the dense region, and point every slot's table entries there.
+    void kv_pool_finalize();
     bool kv_grow(int want);
     void kv_shrink();
     void kv_release_pool();

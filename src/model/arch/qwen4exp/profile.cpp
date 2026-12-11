@@ -72,6 +72,10 @@ const model_profile kQwen4ExpProfile = {
         // (n_embd 2560) keeps f16; the 35B (n_embd 2048) downscales to i8
         // past 64k and i4 past 256k.  Explicit --kv-type still wins.
         .kv_tiers = {{2560, 0, 0}, {2048, 65536, 262144}, {0, 65536, 262144}},
+        // QSA only attends the selected pools, so per-token KV is only needed
+        // for the dense-equivalent region below idx_top_k.  Beyond it the sparse
+        // path reads one pooled K/V per idx_kpool tokens (see qsa.cpp).
+        .kv_dense_tokens = 2048,
     },
 
     // Qwen3.8-Flash-Next model card (huggingface.co/Qwen/Qwen3.8-Flash-Next,

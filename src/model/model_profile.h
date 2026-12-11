@@ -145,6 +145,12 @@ struct model_profile {
             int i4_above = 0;
         };
         kv_ctx_tier kv_tiers[3] = {};
+        // Per-token KV is only stored for the first `kv_dense_tokens` positions
+        // of a sequence; beyond it a QSA model stores one K/V per pool
+        // (idx_kpool tokens) and the sparse attention reads the pooled copy.
+        // 0 = keep the full per-token paged pool (no pooling).  This is the
+        // model's dense-equivalence budget, not a per-file/run fact.
+        int kv_dense_tokens = 0;
     } policy;
 
     // The vendor's recommended sampling for this architecture, from its model

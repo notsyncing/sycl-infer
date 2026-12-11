@@ -857,6 +857,149 @@ static void test_qsa_topk_rows(queue & q) {
     free(d_scores, q); free(d_pools, q); free(d_counts, q); free(d_sel, q);
 }
 
+
+// Pooled QSA K/V store: one entry per kp tokens, in the paged layout.  Checks
+// (1) a prefill chunk that completes whole pools, (2) decode tokens that finish
+// a pool spanning the chunk boundary via the ring, and (3) each storage dtype.
+static void test_qsa_pool_store(queue & q) {
+    const int nkv = 2, hd = 64, kp = 4, nb = 4;
+    const int row_stride = nkv * hd;
+    const int n_tok = 12;
+    const int n_pool = 3; // positions 0..11 -> pools 0..2 complete
+    std::vector<float> kv((size_t)n_tok * row_stride);
+    for (size_t i = 0; i < kv.size(); i++) kv[i] = rnd((int)i + 5000);
+    float * d_kb = dev<float>(q, kv.size());
+    float * d_vb = dev<float>(q, kv.size());
+    up(q, d_kb, kv);
+    up(q, d_vb, kv);
+    float * d_rk = dev<float>(q, (size_t)kp * row_stride);
+    float * d_rv = dev<float>(q, (size_t)kp * row_stride);
+    q.memset(d_rk, 0, (size_t)kp * row_stride * 4);
+    q.memset(d_rv, 0, (size_t)kp * row_stride * 4);
+
+    auto run = [&](int n_tok_arg) {
+        // chunk 0..7 (pools 0,1) then decode 8,9,10,11 individually (pool 2)
+        qsa_pool_store_launch(q, d_kb, d_vb, d_rk, d_rv, row_stride, nkv, hd, kp, 0, 8, nullptr, nullptr,
+                              nullptr, nullptr);
+        (void)n_tok_arg;
+    };
+    (void)run;
+
+    auto expect = [&](std::vector<float> & e) {
+        e.assign((size_t)n_pool * row_stride, 0.f);
+        for (int p = 0; p < n_pool; p++) {
+            for (int d = 0; d < row_stride; d++) {
+                float a = 0.f;
+                for (int j = 0; j < kp; j++) {
+                    a += kv[(size_t)(p * kp + j) * row_stride + d];
+                }
+                e[(size_t)p * row_stride + d] = a / (float)kp;
+            }
+        }
+    };
+
+    auto idx = [&](int p, int kvh, int row_elems) { return ((size_t)kvh * kBlockSize + p) * (size_t)row_elems; };
+
+    // f16
+    kv_dtype_set_kv(kv_dtype_t::f16, kv_dtype_t::f16);
+    sycl::half * d_kf = dev<sycl::half>(q, (size_t)nb * nkv * kBlockSize * hd);
+    sycl::half * d_vf = dev<sycl::half>(q, (size_t)nb * nkv * kBlockSize * hd);
+    q.memset(d_kf, 0, (size_t)nb * nkv * kBlockSize * hd * 2);
+    q.memset(d_vf, 0, (size_t)nb * nkv * kBlockSize * hd * 2);
+    qsa_pool_store_launch(q, d_kb, d_vb, d_rk, d_rv, row_stride, nkv, hd, kp, 0, 8, d_kf, d_vf, nullptr, nullptr);
+    for (int t = 8; t < 12; t++) {
+        qsa_pool_store_launch(q, d_kb + (size_t)t * row_stride, d_vb + (size_t)t * row_stride, d_rk, d_rv, row_stride,
+                              nkv, hd, kp, t, 1, d_kf, d_vf, nullptr, nullptr);
+    }
+    q.wait();
+    std::vector<sycl::half> hf((size_t)nb * nkv * kBlockSize * hd);
+    dn(q, hf, d_kf);
+    std::vector<float> exp;
+    expect(exp);
+    std::vector<float> got;
+    for (int p = 0; p < n_pool; p++) {
+        for (int kvh = 0; kvh < nkv; kvh++) {
+            const size_t o = idx(p, kvh, hd);
+            for (int d = 0; d < hd; d++) got.push_back((float)hf[o + (size_t)d]);
+        }
+    }
+    std::vector<float> ex2;
+    for (int p = 0; p < n_pool; p++) {
+        for (int kvh = 0; kvh < nkv; kvh++) {
+            for (int d = 0; d < hd; d++) ex2.push_back(exp[(size_t)p * row_stride + kvh * hd + d]);
+        }
+    }
+    check_f32("qsa_pool_store f16", got, ex2, 1e-3, 1e-2);
+
+    // i8 (dequantize with the stored per-32 scale)
+    kv_dtype_set_kv(kv_dtype_t::i8, kv_dtype_t::i8);
+    int8_t * d_ki = dev<int8_t>(q, (size_t)nb * nkv * kBlockSize * hd);
+    int8_t * d_vi = dev<int8_t>(q, (size_t)nb * nkv * kBlockSize * hd);
+    sycl::half * d_ks = dev<sycl::half>(q, (size_t)nb * nkv * kBlockSize * (hd / 32));
+    sycl::half * d_vs = dev<sycl::half>(q, (size_t)nb * nkv * kBlockSize * (hd / 32));
+    q.memset(d_ki, 0, (size_t)nb * nkv * kBlockSize * hd);
+    q.memset(d_vi, 0, (size_t)nb * nkv * kBlockSize * hd);
+    q.memset(d_ks, 0, (size_t)nb * nkv * kBlockSize * (hd / 32) * 2);
+    q.memset(d_vs, 0, (size_t)nb * nkv * kBlockSize * (hd / 32) * 2);
+    qsa_pool_store_launch(q, d_kb, d_vb, d_rk, d_rv, row_stride, nkv, hd, kp, 0, 8, d_ki, d_vi, d_ks, d_vs);
+    for (int t = 8; t < 12; t++) {
+        qsa_pool_store_launch(q, d_kb + (size_t)t * row_stride, d_vb + (size_t)t * row_stride, d_rk, d_rv, row_stride,
+                              nkv, hd, kp, t, 1, d_ki, d_vi, d_ks, d_vs);
+    }
+    q.wait();
+    std::vector<int8_t> hi((size_t)nb * nkv * kBlockSize * hd);
+    std::vector<sycl::half> hs((size_t)nb * nkv * kBlockSize * (hd / 32));
+    dn(q, hi, d_ki);
+    dn(q, hs, d_ks);
+    got.clear();
+    for (int p = 0; p < n_pool; p++) {
+        for (int kvh = 0; kvh < nkv; kvh++) {
+            const size_t o = idx(p, kvh, hd);
+            const size_t so = idx(p, kvh, hd / 32);
+            for (int d = 0; d < hd; d++) got.push_back((float)hi[o + (size_t)d] * (float)hs[so + (size_t)(d / 32)]);
+        }
+    }
+    check_f32("qsa_pool_store i8", got, ex2, 0.02, 0.2);
+
+    // i4 (two signed nibbles per byte, same scale plane)
+    kv_dtype_set_kv(kv_dtype_t::i4, kv_dtype_t::i4);
+    uint8_t * d_k4 = dev<uint8_t>(q, (size_t)nb * nkv * kBlockSize * (hd / 2));
+    uint8_t * d_v4 = dev<uint8_t>(q, (size_t)nb * nkv * kBlockSize * (hd / 2));
+    sycl::half * d_k4s = dev<sycl::half>(q, (size_t)nb * nkv * kBlockSize * (hd / 32));
+    sycl::half * d_v4s = dev<sycl::half>(q, (size_t)nb * nkv * kBlockSize * (hd / 32));
+    q.memset(d_k4, 0, (size_t)nb * nkv * kBlockSize * (hd / 2));
+    q.memset(d_v4, 0, (size_t)nb * nkv * kBlockSize * (hd / 2));
+    q.memset(d_k4s, 0, (size_t)nb * nkv * kBlockSize * (hd / 32) * 2);
+    q.memset(d_v4s, 0, (size_t)nb * nkv * kBlockSize * (hd / 32) * 2);
+    qsa_pool_store_launch(q, d_kb, d_vb, d_rk, d_rv, row_stride, nkv, hd, kp, 0, 8, d_k4, d_v4, d_k4s, d_v4s);
+    for (int t = 8; t < 12; t++) {
+        qsa_pool_store_launch(q, d_kb + (size_t)t * row_stride, d_vb + (size_t)t * row_stride, d_rk, d_rv, row_stride,
+                              nkv, hd, kp, t, 1, d_k4, d_v4, d_k4s, d_v4s);
+    }
+    q.wait();
+    std::vector<uint8_t> h4((size_t)nb * nkv * kBlockSize * (hd / 2));
+    std::vector<sycl::half> h4s((size_t)nb * nkv * kBlockSize * (hd / 32));
+    dn(q, h4, d_k4);
+    dn(q, h4s, d_k4s);
+    got.clear();
+    for (int p = 0; p < n_pool; p++) {
+        for (int kvh = 0; kvh < nkv; kvh++) {
+            const size_t o = idx(p, kvh, hd / 2);
+            const size_t so = idx(p, kvh, hd / 32);
+            for (int d = 0; d < hd; d++) {
+                const uint8_t by = h4[o + (size_t)(d / 2)];
+                const int v = (d & 1) ? (by >> 4) : (by & 0xF);
+                got.push_back((float)((v ^ 8) - 8) * (float)h4s[so + (size_t)(d / 32)]);
+            }
+        }
+    }
+    check_f32("qsa_pool_store i4", got, ex2, 0.25, 0.5);
+    kv_dtype_set_kv(kv_dtype_t::f16, kv_dtype_t::f16);
+
+    free(d_kb, q); free(d_vb, q); free(d_rk, q); free(d_rv, q);
+    free(d_kf, q); free(d_vf, q); free(d_ki, q); free(d_vi, q); free(d_ks, q); free(d_vs, q); free(d_k4, q); free(d_v4, q); free(d_k4s, q); free(d_v4s, q);
+}
+
 int main() {
     try {
         queue q{sycl::gpu_selector_v, sycl::property::queue::in_order()};
@@ -871,6 +1014,7 @@ int main() {
         test_qsa_idx_update_batch(q);
         test_qsa_score_rows(q);
         test_qsa_topk_rows(q);
+        test_qsa_pool_store(q);
     } catch (const sycl::exception & e) {
         std::printf("SYCL exception: %s\n", e.what());
         return 1;

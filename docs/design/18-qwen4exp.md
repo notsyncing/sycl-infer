@@ -488,6 +488,41 @@ pre-optimisation 262 / 215 / 150-367 / 72.  The remaining indexer cost is the
 weight stream re-read once per token; it is the next target, not a correctness
 question.  `PF_QSA_PF_SYNC` never belongs in a throughput number.
 
+**Pooled main K/V (`PF_QSA_POOL`, default on).**  The sparse attention only
+reads the selected pools, so past the dense-equivalent region the main K/V of a
+QSA layer is stored **once per `idx_kpool` tokens** instead of once per token.
+This is what makes a 1M context fit beside a full-speed expert bank on 2x16 GB:
+the per-token 1M i4 KV is ~3.4 GB/card, while the pooled copy is one entry per
+pool (8193 blocks/layer at 1M/kp=4, 64 MB K + 64 MB V per layer).
+
+* **Storage.**  A per-(attention layer, slot) device buffer laid out exactly
+  like the paged pool, `[block][kv head][kBlockSize pool][head_dim]` plus the
+  same per-32 fp16 scale plane (i8/i4).  The existing
+  `qsa_gather_launch`/`qsa_gather_rows_launch` read it unchanged with an
+  identity block table (`qsa_state::ptab`); decode and prefill therefore gather
+  pooled entries with the ordinary compact-pool + `attn` kernels.
+* **Write.**  `qsa_pool_store_launch` runs after `qk_norm_rope` (which leaves the
+  post-norm, post-RoPE K/V in `kbuf`/`vbuf`).  A prefill chunk averages each
+  completed pool's rows directly; a decode token writes an f32 `kp`-row ring and
+  flushes the pool on the boundary (`pos % kp == kp-1`), so a pool spanning a
+  chunk->decode boundary is exact.  The kernel reads the decode position from
+  `step_info` when given, so a recorded decode graph replay advances the ring
+  instead of freezing the record-time position.
+* **Dense region.**  Per-token paged K/V is kept only for `pos < idx_top_k`
+  (`model_profile::policy.kv_dense_tokens`); the engine sets `max_blocks` and
+  the committed pool from it and maps positions past it to a reserved dummy
+  block (`kv_dummy_block_`) so the shared `qk_norm_rope` store stays in bounds
+  without a kernel change.  `PF_QSA_POOL=0` restores the full per-token pool for
+  an A/B (dense-only cells are identical).
+* **Selection.**  A sparse row selects **pool indices** (top
+  `idx_top_k/kp`), not their `kp` token positions, and the incomplete tail is
+  dropped; both the host `select_row` and the device selector
+  (`qsa_topk_*` + `expand_tokens=0`) follow that rule.  The dense region
+  (`pos < idx_top_k`) is still the exact per-token `be.attn` path.
+* **Prefix cache.**  The pooled copy is not a checkpointed blob, so a resume
+  that lands past `idx_top_k` must re-prefill that region; run long-context
+  cells with `PF_PREFIX_CACHE=0`.
+
 **i8 KV and the long-context staged selector pool (128k).**  Stage 4 originally required f16
 KV: the compact gather copied `sycl::half` and the compact pool was allocated f16-sized, so the
 128k cell - which must run **i8** because f16 KV OOMs - silently fell back to the host selector
@@ -1306,6 +1341,7 @@ does not exist either: rebalancing the map (`0-21/22-39`, `0-16/17-39`) measured
 | `PF_QSA_IDX_DEV=0` | on | host indexer projection + 10 KB `mixed` D2H; `=1` runs the BF16 GEMV + q norm/RoPE on the card and D2Hs 2.5 KB (step 2, see §4) |
 | `PF_QSA_SEL_DEV=1` | off | device ring/pool + canonical device selector + no-H2D selection (step 3, see §4); measured a wash at 14.6k and +3.1 ms at 3.6k, so opt-in |
 | `PF_QSA_EARLY=0` | on | old `mixed` placement and the blocking `sel` H2D; the default is -3.5 ms/token at 3.6k and bit-identical |
+| `PF_QSA_POOL=0` | on | disable pooled main K/V: keep the full per-token paged pool instead of one K/V per `idx_kpool` tokens past `idx_top_k` (dense-only A/B; the 1M footprint is the point). See the pooled section in §4. |
 | `PF_Q4_HIST=1`, `PF_Q4_TIME`, `PF_Q4_PHASE`, `PF_Q4_HCTIME`, `PF_Q4_HOT_TIME` | off | routing histogram / phase attribution |
 | `PF_Q4_PREFAULT=0` / `PF_Q4_NOPLE=1` / `PF_Q4_FFCMP=<layer>` | on / off / off | skip prefault / skip PLE / routed-FFN host oracle |
 

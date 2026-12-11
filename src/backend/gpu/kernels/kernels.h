@@ -390,7 +390,7 @@ void qsa_idx_update_launch(sycl::queue & q, const float * kraw, int pos, sycl::h
 void qsa_score_launch(sycl::queue & q, const float * qact, const sycl::half * pool, int n_pool, int id, int inh,
                       float inv, float * scores);
 void qsa_topk_launch(sycl::queue & q, const float * scores, int n_pool, int n_top, int kp, int n_vis, int32_t * pools,
-                     int32_t * sel);
+                     int32_t * sel, int expand_tokens = 1);
 // PF_QSA_PF_SEL_DEV: the whole QSA selector for a prefill chunk on the device,
 // so the host no longer drains the queue between the layer's rope and `wo`.
 // The indexer projection is batched over the chunk's tokens (raw key, plus
@@ -406,7 +406,17 @@ void qsa_idx_update_batch_launch(sycl::queue & q, const float * kraw, int pos0, 
 void qsa_score_rows_launch(sycl::queue & q, const float * qact, const sycl::half * pool, int n_pool, int id, int inh,
                            float inv, float * scores, int n_tok);
 void qsa_topk_rows_launch(sycl::queue & q, const float * scores, int n_pool, int n_top_max, int kp, int pos0,
-                          int row_stride, int32_t * pools, int32_t * counts, int32_t * sel, int n_tok);
+                          int row_stride, int32_t * pools, int32_t * counts, int32_t * sel, int n_tok,
+                          int expand_tokens = 1);
+// Pooled QSA K/V store: writes one pooled K/V per `kp` tokens into a pool laid
+// out like the paged pool (so gather/attn read it with an identity table).  A
+// decode token (n_tok==1) updates an f32 `ring` of `kp` rows and flushes the
+// pool on the boundary; a prefill chunk averages each complete pool's `kbuf`/
+// `vbuf` rows.  `rk`/`rv` are [kp][nkv*head_dim] f32.
+void qsa_pool_store_launch(sycl::queue & q, const float * kbuf, const float * vbuf, float * rk, float * rv,
+                           int row_stride, int nkv, int head_dim, int kp, int pos0, int n_tok, void * kpool,
+                           void * vpool, void * kscales = nullptr, void * vscales = nullptr,
+                           const step_info * info = nullptr);
 
 void attn_launch(sycl::queue & q, const float * qbuf, const float * gate, const void * kpool, const void * vpool,
                  float * partials, const int32_t * tables, int n_head, int n_head_kv, int head_dim, int n_splits,

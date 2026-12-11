@@ -49,6 +49,7 @@ static bool same_policy(const model_profile & a, const model_profile & b) {
            && a.policy.md_splits == b.policy.md_splits
            && a.policy.engram_ram_mb_default == b.policy.engram_ram_mb_default
            && a.policy.keep_file_cache == b.policy.keep_file_cache
+           && a.policy.kv_dense_tokens == b.policy.kv_dense_tokens
            && a.policy.kv_tiers[0].min_embd == b.policy.kv_tiers[0].min_embd
            && a.policy.kv_tiers[0].i8_above == b.policy.kv_tiers[0].i8_above
            && a.policy.kv_tiers[0].i4_above == b.policy.kv_tiers[0].i4_above

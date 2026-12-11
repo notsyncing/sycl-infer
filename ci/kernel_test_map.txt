@@ -120,6 +120,7 @@ qsa_indexer_batch_launch = tests/backend/gpu/kernels/test_kernel_units_moe_qsa.c
 qsa_idx_update_batch_launch = tests/backend/gpu/kernels/test_kernel_units_moe_qsa.cpp
 qsa_score_rows_launch = tests/backend/gpu/kernels/test_kernel_units_moe_qsa.cpp
 qsa_topk_rows_launch = tests/backend/gpu/kernels/test_kernel_units_moe_qsa.cpp
+qsa_pool_store_launch = tests/backend/gpu/kernels/test_kernel_units_moe_qsa.cpp
 rmsnorm_launch = tests/backend/gpu/kernels/rmsnorm_stage.cpp
 vit_add_bias_launch = tests/backend/gpu/kernels/test_kernel_units.cpp
 vit_add_launch = tests/backend/gpu/kernels/test_kernel_units.cpp

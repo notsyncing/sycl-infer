@@ -229,6 +229,40 @@ struct qsa_state {
         int dsel_par = 0;
     };
     std::vector<dev_aux> aux;
+    // ---- pooled QSA KV ----------------------------------------------------
+    // The QSA attention only reads the selected `idx_top_k/kp` pools, so each
+    // QSA layer stores ONE pooled K/V per `kp` tokens in a per-(layer, slot)
+    // device buffer laid out exactly like the paged pool
+    // ([block][kv head][kBlockSize pool][head_dim] + the per-32 scale plane).
+    // The gather/attn kernels read it with an identity block table (`ptab`), so
+    // the 1M KV is depth/kp entries instead of depth.  `rk`/`rv` are the f32
+    // ring of `kp` rows that carries incomplete pools across calls.  The paged
+    // pool still holds the per-token K/V of the dense region (`pos <
+    // dense_switch`), which is all the dense-equivalent path reads.
+    struct pooled_t {
+        int dev = -1;
+        char * k = nullptr;        // [nb][nkv][kBlockSize][head_dim] in kv_k dtype
+        char * v = nullptr;        // ... kv_v dtype
+        sycl::half * ks = nullptr; // scale plane (i8/i4 K), else null
+        sycl::half * vs = nullptr;
+        float * rk = nullptr;      // [kp][nkv*head_dim] f32
+        float * rv = nullptr;
+        int nb = 0;                // blocks (pooled entries / kBlockSize)
+        int n_pool = 0;            // pooled entry capacity = nb*kBlockSize
+        bool valid = false;
+    };
+    std::vector<std::vector<std::unique_ptr<pooled_t>>> pool_kv; // [attn layer][slot]
+    // Identity block table of the pooled buffer, one per device, shared by every
+    // layer/slot (the buffer's block ids are local to each [layer][slot]).
+    std::vector<int32_t *> ptab;
+    std::vector<int> ptab_cap;
+    // Pooling is on only when every sparse path can read the pooled buffer
+    // (GPU, head_dim 256, a device-supported KV type).  Set in q4 setup.
+    bool pooled = false;
+    // First position that uses pooled attention (chunk-aligned, = the dense
+    // per-token region's exclusive end).  `pos < dense_switch` is dense.
+    int dense_switch = 0;
+
     // PF_QSA_TIME: the host QSA split, accumulated over one forward.  `copy`
     // is the D2H waits, `gemv` the indexer projections (q is skipped when no
     // selector runs), `upd` the per-token norm/RoPE/pool/mirror update, `sel`
