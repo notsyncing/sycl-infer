@@ -26,6 +26,7 @@
 #include <unistd.h>
 
 #include "engine.h"
+#include "engine/prefill_progress.h"
 #include "arch/qwen4exp/accessors.h"
 #include "arch/qwen4exp/hparams.h"
 #include "device/device_profile.h"
@@ -1604,6 +1605,7 @@ void engine::q4_prefill_common(const std::vector<int> & toks, int slot, int n, i
         pc_commit(slot, toks, blocks, done_abs);
     };
     int done = 0;
+    si::prefill_progress pfp(n, si::env::i32("PF_PF_PROGRESS", 1) != 0);
     while (done < n) {
         const int c = std::min(R, n - done);
         const int full = (c / kMaxT) * kMaxT;
@@ -1646,6 +1648,7 @@ void engine::q4_prefill_common(const std::vector<int> & toks, int slot, int n, i
             inf->pc_active = 0;
             done += full;
             pc_commit_chunk(start + done);
+            pfp.report(done, last);
             // Do not fall through with the rest of the prompt as a "tail": the
             // tail path is a single mode-1 row of at most kMaxT tokens, and a
             // 1038-token remainder here wrote past step_info::tokens and then
@@ -1689,6 +1692,7 @@ void engine::q4_prefill_common(const std::vector<int> & toks, int slot, int n, i
             inf->pc_active = 0;
             done += rem;
             pc_commit_chunk(start + done);
+            pfp.report(done, true);
         }
     }
     // The per-expert bank's LRU starts empty and only learns from the decode

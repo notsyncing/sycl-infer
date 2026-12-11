@@ -1,6 +1,7 @@
 #include "log.h"
 
 #include "engine.h"
+#include "prefill_progress.h"
 #include "device/device_profile.h"
 #include "device/device_select.h"
 #include "model_profile.h"
@@ -4545,6 +4546,7 @@ void engine::prefill_text(const std::vector<int> & toks, int slot, int n, int st
     const bool direct_pf = use_dnnl || (multi_dev && dnnl_any_dev());
     const int maxfit = kMaxB * kMaxT;
     int nb_left = direct_pf ? (n + maxfit - 1) / maxfit : 0;
+    si::prefill_progress pfp(n, si::env::i32("PF_PF_PROGRESS", 1) != 0);
     while (pos < end) {
         const int rem = end - pos;
         int fit = cpu_mode ? 0 : batched_prefill_fit(rem);
@@ -4566,6 +4568,7 @@ void engine::prefill_text(const std::vector<int> & toks, int slot, int n, int st
             prefill_chunk(toks, pos, c, slot);
             pos += c;
         }
+        pfp.report(pos - start, pos >= end);
     }
 }
 
