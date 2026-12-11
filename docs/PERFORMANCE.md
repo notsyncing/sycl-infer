@@ -375,39 +375,41 @@ mirror removal.
 sibling of Qwen3.8-Flash-Next with the same HC + PLE + QSA forward but 40 trunk layers + a
 bundled NextN block (`block_count 41`, `nextn_predict_layers 1`, so `n_layer 40`), `n_embd 2048`,
 16 query / 2 KV heads x 256, hyper-connection 4 streams / low_rank **256**, 256 routed experts
-top-8 (expert_ff 512), and (unlike the 104 GiB file) **merged tensors**: `attn_qkv_gate` (qkv|z),
-`ssm_beta_alpha` (beta|alpha) and `hc_*_down_inject` (down|inject) are single row-concatenations
-that the loader binds as interior-view `wt` slices.  Expert types vary per layer: gate/up
-IQ4_XS on 0-7, Q4_K on 8-31, Q5_K on 32-39; down Q5_K on 0-31 (Q5_1/Q8_0 elsewhere) and Q6_K on
-the last eight.
+top-8 (expert_ff 512), and (unlike the 104 GiB file) **merged tensors**: `attn_qkv_gate`,
+`ssm_beta_alpha` and `hc_*_down_inject` are single row-concatenations the loader binds as
+interior-view `wt` slices.  Expert types vary per layer: gate/up IQ4_XS on 0-7, Q4_K on 8-31,
+Q5_K on 32-39; down Q5_K on 0-31 (Q5_1/Q8_0 elsewhere) and Q6_K on the last eight.
 
-Measured 2026-12-06 on 2x A770 (AOT Release, i8 KV, `PF_PREFIX_CACHE=0`), `dev/bench_conc` shape
-(engine `prefill_text` then one `decode_batch` per step), `--layer-map 0-19:gpu.0,20-39:gpu.1`,
-`--moe-vram-mb 22000` (full residency: 279 slots/layer, all 256 experts resident, static identity
-slot map, zero per-chunk expert re-upload), `PF_Q4_BANK_Q5K=1`, `--engram-ram-mb 20000`:
+**Shipped configuration** (2x A770, AOT Release, `PF_PREFIX_CACHE=0`): the layer map is the
+profile's auto split (`0-16:gpu.0,17-39:gpu.1` from `policy.md_split_tiers`), `--moe-vram-mb 22000`
+(full residency: all 256 experts resident, static identity slot map, zero per-chunk expert
+re-upload), `--engram-ram-mb 20000`, and KV auto by context (f16 <= 64k, i8 > 64k, i4 > 256k; an
+explicit `--kv-type` wins).  Every one of these defaults is declared in the model profile
+(`policy.*`), so it does not leak to another model or size; each remains overridable by its `PF_*`
+A/B.  The full change log - the per-step campaigns, their gates and their dead ends - is in
+[design 18](design/18-qwen4exp.md); this section keeps the measured result.
 
 ### 4.4.3.1 By context depth, one stream
 
-| depth | prompt | prefill wall | prefill rate | decode | ms/step | qwen35moe prefill / decode |
-|---:|---:|---:|---:|---:|---:|---:|
-| 512 | 512 | 0.57 s | 900 tok/s | 25.0 tok/s | 40.0 | 1010 tok/s / 22.7 ms |
-| 2 048 | 2 048 | 2.1 s | 985 tok/s | 25.2 tok/s | 39.8 | 1860 tok/s / 22.6 ms |
-| 1024 | 1024 | 1.0 s | 1020 tok/s | 25.2 tok/s | 39.4 | 1860 tok/s / 22.6 ms |
-| 4 096 | 4 096 | 7.2 s | 578 tok/s | 25.5 tok/s | 39.3 | 1860 tok/s / 22.6 ms |
-| 16 384 | 16 384 | 43.7 s | 375 tok/s | 22.9 tok/s | 43.7 | 1939 tok/s / 24.1 ms |
+Warm (a repeat in the same process; the first prefill of a process also calibrates the expert bank
+and is ~0.2 s slower).  `dev/bench_conc` shape: engine `prefill_text` then one `decode_batch` per
+step.
 
-The depth curve is **flat** with f16 KV (the model's default, see 4.4.3.2): prefill 897/1006(1024) -> 985 ->
-~630 -> ~440 tok/s (the 2k peak is chunk amortization: the default chunk is 512 tokens, so 512 is
-one chunk and 2k is four that share the warm expert bank) and decode 41 -> 44 ms from 512 to
-16 384.  These are **warm** (a repeat in the same process); the first prefill of a process also
-calibrates the expert bank and is ~0.2 s slower (512 cold ~650, warm 897).  qwen35moe's column is
-warm too (1010 at 512 warm, 613 cold).  The prefill is 44->897 tok/s over the original port (the PLE device projection, the u4
-gate/up bank, the tiled down GEMM and the int8 PLE conversion, 4.4.3)
-added ~12%.  With the shared **i8** default it
-decayed badly (prefill 457 -> 182 -> 104, decode 37 -> 64 -> 71 ms) because qwen4exp's ungraphed
-per-layer attention dequantizes i8 KV per key at every step; f16 removes that.  Batched decode is
-not available: a `qwen4exp` forward is `max_decode_rows 1` and serialises rows (N=2 measures
-261 ms/step), so only the one-stream column is meaningful.
+| depth | KV | prefill | decode | ms/step |
+|---:|:--:|---:|---:|---:|
+| 512 | f16 | 906 tok/s | 29.10 tok/s | 34.37 |
+| 2 048 | f16 | 991 tok/s | 25.37 tok/s | 39.42 |
+| 4 096 | f16 | 799 tok/s | 24.15 tok/s | 41.40 |
+| 16 384 | f16 | 682 tok/s | 23.64 tok/s | 42.30 |
+| 65 536 | f16 | 651 tok/s | 23.37 tok/s | 42.78 |
+| 131 072 | i8 | 479 tok/s | 14.34 tok/s | 69.75 |
+
+The 2k prefill peak is chunk amortisation (the default chunk is 512 tokens, so 512 is one chunk
+and 2k is four that share the warm expert bank).  Decode is **flat with f16** (34 -> 43 ms from 512
+to 64k) and decays with **i8** (i8 dequantizes KV per key in the ungraphed attention; 128k is
+70 ms).  That i8 decay - not the QSA selector - is why 128k is slower than 64k; the profile keeps
+f16 up to 64k for exactly this.  A `qwen4exp` forward is `max_decode_rows 1` and serialises rows
+(N=2 measures 261 ms/step), so only the one-stream column is meaningful.
 
 ### 4.4.3.2 Where the time goes vs the hardware roofline
 
@@ -415,253 +417,125 @@ Model weight bytes (decoded): **20.7 GB experts + 2.05 GB dense + 0.89 GB head =
 `dev/bench_bw` on one A770 sustains **220 GB/s pure-read (310 GB/s vectorized, 393 GB/s D2D)**.
 
 * **Decode reads 3.59 GB/token** (top-8 experts 0.65 + dense+head 2.94), 1.79 GB/card.  The
-  memory roofline is **~6-8 ms/step**; measured **40 ms** => **~5x off**.  Effective weight
-  bandwidth is ~45 GB/s of 220.  It is **launch/queue-bound**, not bandwidth-bound: ~800 small
-  kernels a token, un-graphed (`qwen4exp` is an `owns_request_path`/`max_decode_rows 1` forward;
-  the generic recorded decode graph does not apply).  qwen35moe replays a 3-phase command graph
-  at ~0 CPU/token, which is why it is 22 ms where this is 40.
-* **GPU overlap is a no-go for this model; the ~34 ms is a serial two-card chain.**  Per-card
-  spans are ~14.3 ms (layers 0-19) + ~16.5 ms (20-39) + head: they run one after the other, and a
-  rebalanced map (`0-21/22-39`, `0-16/17-39`) measured 34.0/34.5 vs 34.2 ms - the total is
-  invariant, as a serial sum must be.  `PF_Q4_DEC_GRAPH` (default on) cuts host CPU 48->28 ms/step and is wall-neutral on an idle pair (35.5 vs 34.1) but faster under CPU pressure (2-core taskset: 36.1->34.1 ms), so the
-  step is device-bound.  A new per-phase ablation set (2026-12-10) prices one step at: dense GEMV
-  9.8 ms, token mixer 3.6, routed experts 4.5, shared expert 2.05, PLE 1.5, HC elementwise 2.7,
-  LM head 1.75, residual ~10-12 ms.  Expert-parallel is a no-go (experts are 13% and the
-  per-layer handoff/reduce eats the ~2 ms it halves); pipelining cannot overlap one dependency
-  chain; tensor-parallel is the only path but caps ~1.4-1.5x (~22 ms splittable vs ~12 ms
-  residual) and needs K-split GEMV + head-offset mixer + HC channel split + a reduction per
-  sub-layer - a row-split of the LM head (bit-identical, no reduction) measured a wash, so the
-  per-layer machinery is unlikely to clear its own cost.  Full analysis in
+  memory roofline is **~6-8 ms/step**; the measured **34-43 ms** is **~5x off** and
+  **launch/queue-bound**, not bandwidth-bound: ~800 small kernels a token, un-graphed.  The
+  recorded decode command graph (`policy.decode_graph`) cuts host CPU 48 -> 28 ms/step; it is
+  wall-neutral on an idle pair (the step is device-bound) but faster under CPU pressure (2-core
+  taskset 36.1 -> 34.1 ms).  qwen35moe replays a 3-phase graph at ~0 CPU/token, which is why it is
+  ~22 ms.
+* **GPU overlap is a no-go for this model; the time is a serial two-card chain.**  Per-card spans
+  run one after the other, and a rebalanced map (`0-21/22-39`, `0-16/17-39`) measures 34.0/34.5 vs
+  34.2 ms - the total is invariant, as a serial sum must be.  A per-phase ablation prices one step
+  at: dense GEMV 9.8 ms, token mixer 3.6, routed experts 4.5, shared expert 2.05, PLE 1.5, HC
+  elementwise 2.7, LM head 1.75, residual ~10-12 ms.  Expert-parallel is a no-go (experts are 13%
+  and the per-layer handoff/reduce eats the ~2 ms it halves); pipelining cannot overlap one
+  dependency chain; tensor-parallel is the only path but caps ~1.4-1.5x and needs K-split GEMV +
+  head-offset mixer + HC channel split + a reduction per sub-layer.  Full analysis in
   [design 18 §7.4](design/18-qwen4exp.md#74-decode-gpu-overlap-measured-blocker-2026-12-10).
-* **KV type is the depth lever, and f16 is this model's default.**  i8 KV dequantizes per key in
-  the ungraphed decode/prefill attention and that is what made the depth curve decay
-  (i8 prefill 457->182->104 tok/s, decode 37->64->71 ms from 512 to 16k).  f16 KV flattens it
-  (457->372->311 tok/s, 40->43->45 ms) at negligible capacity cost (10 full-attn layers x 2
-  heads x 256 is < 0.7 GiB at 32k against 20 GiB of weights).  The profile declares
-  `prefer_f16_kv` (honoured only when the user did not pass `--kv-type`; an explicit choice
-  always wins).  Enabling it also required a **decode-attention fix**: the split count sets the
-  fp accumulation order, so a decode step with `dec_splits` (~120) diverged from a one-token
-  prefill with nsp=1 at the near-tie boundary (prompt 512, decode 938 vs prefill 856, margin
-  2.24).  The decode now uses **nsp = 1** (matching a short-context prefill; `PF_DEC_SPLIT`
-  1..320 is perf-neutral at 4k, so nothing is lost) and `test_decode_vs_prefill` passes 8/8 on
-  both f16 and i8.
-* **Prefill expert GEMM** reads all 256 experts per chunk (raw, 20.7 GB) at **~22 GB/s** - 10x
-  below the card.  That is the grouped-dp4a kernel's limit on the raw Q4_K/Q5_K/IQ4_XS layout
-  (32 B per 8-lane group); qwen35moe reads a **u4** bank (half the bytes, 128 B loads) through
-  `moe_grp_u4_launch`.  At 512 tokens the expert GEMM is 479 ms of the chunk (= 1069 tok/s
-  expert-only) and the whole forward is 456 tok/s, so the experts are ~all of it.
-* **Prefill falls with depth** because above 2 048 keys `qwen4exp` runs its **QSA indexer**
-  (top-2048 of pooled key blocks over the whole KV) - work qwen35moe has no equivalent of.  At
-  16 384 q4's 104 tok/s is QSA-dominated; qwen35moe is still 1 939 (plain attention is cheap).
+* **Prefill is expert-bound.**  The expert GEMM reads all 256 experts per chunk (raw, 20.7 GB) at
+  **~22 GB/s** - 10x below the card - which is the grouped-dp4a kernel's limit on the raw
+  Q4_K/Q5_K/IQ4_XS layout (32 B per 8-lane group).  qwen35moe reads a **u4** bank (half the bytes,
+  128 B loads) through `moe_grp_u4_launch`, which is its prefill edge.  Closing this needs a u4
+  prefill GEMM over the bank (not done here); the decode is separately bound and would need a
+  cellable decode graph.
 
-### 4.4.3.3 128k QSA sparse prefill (i8): the long-context scaling fix
+### 4.4.3.3 Long context: QSA prefill selector, decode selector, pooled KV, 1M
 
-The device sparse-prefill selector (design 18 Stage 4) was f16-only, so 128k - which must run
-i8 KV - fell back to the host selector and host attention: 63.7 tok/s, with the host `sel`
-growing 0.9 -> 14.6 s/chunk as the pool grows 4k -> 32k (it re-scores the whole pool once per
-row) and the host attention ~7 s/chunk.  The compact gather is now dtype-generic (it carries
-the i8 per-32 fp16 scale plane and stores the pool in the native dtype), so i8 takes the
-device path; `PF_QSA_PF_STAGED` (auto beyond ~80k ctx) uses one staged f16 pool per device
-(~8 MB) instead of the per-layer f16 pools (~40 MB/card) that do not fit beside the committed
-KV and the full-residency expert bank.
+**Prefill selector on the device** (`policy` default; `PF_QSA_PF_SEL_DEV=0` restores the host).
+The host path drained the queue between every attention layer's rope and `wo` and ran a BF16
+indexer GEMV, a per-row score and a host top-k while the card idled.  The device path runs the
+indexer (SLM activation, sub-group per row), the parallel ring/pool update, a 32-lane per-row
+score and the per-row radix top-k, feeding the gather/attention with no host round-trip.  Same
+map, f16:
 
-Measured 2026-12-11, 2x A770, `--layer-map 0-19:gpu.0,20-39:gpu.1`, `PF_PREFIX_CACHE=0`,
-`--moe-vram-mb 22000`, `--engram-ram-mb 20000`, AOT, `--kv-type i8`, greedy:
+| depth | host selector | device selector |
+|---:|---:|---:|
+| 16 384 | 531 tok/s | **682 tok/s** |
+| 65 536 | 473 tok/s | **651 tok/s** |
 
-| prefill tok/s | 1k | 16k | 64k | 128k |
-|---|---:|---:|---:|---:|
-| before (host selector/attention) | - | - | - | **63.7** |
-| after, per-layer pools (<= 64k) | 1017 | **639** | **603** | - (does not fit) |
-| after, staged (128k) | - | - | - | **438.6** |
+At 128k the selector must run on **i8** KV (f16 OOMs on capacity); the gather is dtype-generic
+(i8/i4 per-32 fp16 scale plane, `qsa_half_trunc` reproduces ggml's f16 truncation so the device
+pool is bit-identical), and past ~80k only the current layer's pool is staged to one per-device
+f16 buffer in 16-row tiles (a per-layer f16 pool does not fit beside the i8 KV + full-residency
+bank).  128k prefill is **479 tok/s** (was 63.7 tok/s on the host path, whose cost was the host
+re-scoring the whole pool per row).
 
-The 128k per-chunk QSA total is flat (418 ms at chunk 3, 477 ms at chunk 128) instead of the
-host path's 22.7 s; f16 per-layer 16k/64k is unchanged at 616/579 tok/s.  `test_decode_vs_prefill`
-passes 8/8 on both the per-layer and staged paths.  Detail and the full split are in
-[design 18](design/18-qwen4exp.md).
+**Decode selector at depth** (`policy.qsa_sel_dev_depth` = 16384; `PF_QSA_SEL_DEV_DEPTH` overrides,
+`PF_QSA_SEL_DEV=1` forces device, `=0` host everywhere).  The host decode selector is O(depth): it
+rescores and top-k's every visible pool per attention layer per token.  The device selector is
+O(1) host-side but its chain competes with the MoE, so it only wins once the host scan dominates.
+Same model, host vs device, ms/step:
 
-**What made the biggest difference (this campaign).**  The starting point was ~44 tok/s prefill
-and ~69 ms decode.  Four changes, each measured:
+| depth | host | device |
+|---:|---:|---:|
+| 3 600 | 40.4 | 42.2 |
+| 16 384 | 44.1 | **41.0** |
+| 32 768 | 49.5 | **43.9** |
+| 65 536 (f16) | 58.0 | **41.7** |
+| 131 072 (i8) | 73.0 | **62.2** |
 
-1. **Bankable-predicate fix** - `q4_alloc_banks`'s `bankable` and the forward's `gate_ok` must
-   accept IQ4_XS(23)/Q4_K(12) gate-up with Q5_K(13)/Q6_K(14) down and Q5_K gate-up with Q6_K
-   down.  If they miss the types, NO layer banks and the model silently falls to the host-expert
-   path at **~219 ms/step**, **44 tok/s prefill** (the `[q4] hot expert bank: N slots/layer` line
-   is the only evidence).  Keeping the two predicates in step is mandatory.
-2. **Q5_K gate/up banked in prefill, not just decode** - it used to be `mode == 0` only; a 512
-   prefill then ran the host expert path for those 8 layers (~250 ms/token of CPU MoE).  Removing
-   the `mode == 0` gate took prefill **62 -> 371 tok/s**.
-3. **Full-residency static identity map** - at `--moe-vram-mb 22000` all 256 experts fit, so the
-   bank is uploaded once to slot `e` and its slot map frozen; prefill/decode skip the per-chunk
-   expert re-upload (which was 7 GB of PCIe per chunk, `enq` 2.4 s + `dma` 1.4 s) and the per-layer
-   router-ids D2H.  Expert uploads drop to **0**.
-4. **HC dense linears to the oneDNN int8 store** (`arch_layer::visit_dense_wts`) - the
-   hyper-connection `down`/`up` (8192x256 / 256x8192 Q8_0, twice per layer per chunk) ran the
-   fp32 GEMV at M=chunk; converting them and routing the HC `up` through `gemv()` at M>1 took a
-   512 prefill's hyper-connection time **1968 -> 155 ms** (device phase sum 2749 -> 847 ms).
-5. **IQ4_XS grouped dp4a** - layers 0-7 store gate/up as IQ4_XS, whose values are the signed
-   `kvalues_iq4nl` codebook.  A dp4a path (`dp4a_s8s8`, `dmin=0`, per-32-group `d*(ls-32)` scale)
-   replaced the fp32-lane fallback: those 8 layers' gate/up went **329 -> 64 ms**, the 512-token
-   expert total **746 -> 479 ms**, prefill **371 -> 456 tok/s**.  Pinned by
-   `test_kernel_units_moe2` (`moe_grp_gate_up_launch IQ4_XS`, rel 2.7e-8) and the earlier
-   fp32-lane case in `test_moe_kernels`.
-6. **f16 KV by default + decode nsp=1** - the depth decay was i8 KV dequant in the ungraphed
-   attention; f16 flattens the curve and nsp=1 makes decode agree with a one-token prefill (see
-   4.4.3.2).  `test_decode_vs_prefill` 8/8 on f16 and i8.
+16k is the measured crossover (0.8 ms slower at 4k), so the profile switches there.
 
-**Why decode is ~5x and prefill ~2x off, and what would close it.**  Both gaps are the same
-fact: the raw GGUF expert layout read by the grouped dp4a kernel is ~20-48 GB/s of the 220 the
-card sustains, and the decode is un-graphed.  qwen35moe is faster on both because it (a) keeps the
-experts in a **u4** bank (half the bytes, wide loads) driven by `moe_grp_u4_launch`, (b) has **no
-HC/PLE/QSA**, and (c) replays a **command graph**.  The next step to reach qwen35moe prefill is a
-u4 prefill GEMM over the bank (the `moe_grp_u4_launch` path already exists for qwen35moe); the
-next step for decode is a cellable decode graph.  Neither is done here.
-
-**Usage and correctness.**  The loader handles the merged-tensor slices (`bind_tensor_rows`), the
-bundled-NextN exclusion (`n_layer = block_count - nextn_predict_layers`), and a tokenizer
-`pre = "qwen4"` (QWEN35 pre-type + `ignore_merges`).  `--moe-vram-mb 22000` + `PF_Q4_BANK_Q5K=1`
-+ **The PLE value projection is BF16 and is converted to int8** (`rep.dense_bf16_int8`).  The
-PLE key/value run once per prefill at M = chunk.  The key is Q8_0 and already in the oneDNN int8
-store; the **value is BF16** (`type 30`), which the generic text path deliberately leaves off the
-int8 store, so `gemv()` fell to the 32-token-block segment GEMV and read the 4 MB BF16 plane once
-per block (16x at M=512) = ~150 ms of the 910 ms 512-token prefill, the largest non-expert phase
-after the experts.  `model_profile::rep.dense_bf16_int8` (true for qwen4exp) declares the arch's
-dense extras convertible, so the value takes the int8 store and one int8 GEMM: 512 prefill 630 ->
-761 tok/s (+21%), 2k 663 -> 811.  Judged on semantic quality, not bit-identity - the output text
-is identical to the BF16 path on the measured prompts ("Tokyo", correct photosynthesis/water
-cycle).  An earlier "confident decode-vs-prefill flip at prompt 65" that made this look like a
-regression was **not** the PLE: it was a broken device argmax (next bullet).
-+ **qwen4exp's device argmax is disabled (host argmax).**  The in-forward device greedy argmax
-returned an out-of-vocabulary id (~1.1e9 - the float logit's bit pattern read as int), which
-poisoned the sampled token and made `test_decode_vs_prefill` report a confident flip at prompt
-65 while every other length's `gen0` was also garbage.  `arch_ops::device_argmax` is false for
-hc_ple_qsa; the host argmax (sample_token's greedy scan) is correct **and** slightly faster
-(38.4 vs 39.4 ms/step at 512 depth), so the device path bought nothing.  With it off the matrix
-passes 8/8.
-+ `--engram-ram-mb 20000` is the fast configuration; `PF_Q4_FULLRES=1` (default) enables the
-full-residency static identity expert map.  **The Q4_K gate/up layers repack into a fused u4
-bank** (`PF_Q4_U4BANK=1`, default) and the grouped u4 GEMM reads them ~5x faster than the raw
-grouped dp4a at this file's 16-pairs/expert density (measured 1.35 vs 7.0 ms/layer on the
-2048x512 Q4_K shape, 256 experts); the repack is a lossless nibble copy and its raw gate/up
-planes are paged out and replaced in the weight map, so it is a VRAM win too (the per-card hot
-bank drops 21.4 -> 13.7 GiB).  Only Q4_K layers qualify; IQ4_XS/Q5_K gate/up stay on the raw
-grouped path.  The **router logits** GEMM (`moe_router_logits_tiled`) uses an **EB=8** expert tile across all prefill
-lengths, not the old EB=16 above 64 rows: 16 accumulators spill and a 1024-token router costs 1.73 ms
-at EB=16 vs 0.65 ms at EB=8, so the 128..2048-token prefill is +0.5..2.8% (1024: 986->1014, 512:
-877->895).  EB only groups experts per tile, so the logits are bit-identical (test_forward 248068).  Q6_K (14) down likewise takes the tiled GEMM now (its per-16 scale maps to one lane of 16
-values, 210-byte super-block): the Q6_K down was the largest remaining expert item (the 8
-Q5_K-gate layers' down, ~9.4 ms/layer raw grouped), and tiled drops it to ~3 ms/layer, exact
-against `dequantize_block_q6_K` (test_moe_tiled `down Q6_K` max|d|=0).  Q5_K (13) gate/up takes the **tiled BM-row GEMM** (`moe_tiled_gemm_launch`, previously down-only):
-it reads the raw Q5_K bank plane directly (no repack, no extra VRAM) and at the prefill's ~32
-pairs/expert is ~23% faster than the raw grouped dp4a, lifting the 8 Q5_K layers (32-39) the
-same way (`PF_MOE_TILED_GU=0` opts out).  IQ4_XS (23) gate/up takes a **codebook (cb4) bank** on the same fused plane: the plane stores the
-native 4-bit IQ4_XS indices (lossless - kvalues_iq4nl applied in the kernel) plus the per-32 f16
-scale, and the kernel expands via the 16-entry codebook with dp4a_s8s8 (`moe_grp_cb4_launch`
-prefill, `moe_cb4_gemv_launch` decode).  Same wide [N][K] layout as u4, so the 8 IQ4_XS layers
-(0-7) match the u4 rate instead of the raw grouped dp4a: 1024-token prefill 877 -> 924 tok/s
-(`test_decode_vs_prefill` 8/8 with identical token ids, test_forward 248068, the kernels'
-`moe_grp_cb4_launch`/`moe_cb4_gemv_launch` unit tests compare to the codebook dequant).  The grouped u4 gate/up GEMM's output-column tile is per-card (`moe.grp_bn`): BN=64 on the
-A770 beats BN=128 (1024-token prefill 857->877, 2048 848->863 tok/s; `test_decode_vs_prefill`
-8/8, identical tokens), and `PF_MOE_GRP_BN` overrides it.  Decode reads the u4 bank through the M=1 fused GEMV.  `PF_Q4_U4BANK=0` keeps the
-raw path.  **The down projection** (Q5_K/Q4_K) uses the tiled BM-row GEMM (`moe_tiled_gemm_launch`, `PF_Q4_TILED_DN=1` default): the down is wide-N/narrow-K (2048 x 512), the shape the tiled superblock-in-SLM kernel amortizes best; the Q5_1/Q8_0 down layers keep their dedicated grouped kernels.  Its tile is chosen from the batch's pairs/expert (`tiled_bm`): BM=64 at >=16 pairs/expert for **both** projections (the down used to stop at BM=32), BM=32 at 8..15, BM=8 below.  At the prefill's ~32 pairs/expert BM=64 halves the weight re-read: 512 prefill 763 -> 786, 1024 827 -> 856, 2048 814 -> 841 tok/s (`test_decode_vs_prefill` 8/8, identical tokens; `test_moe_tiled` OK).  `PF_MOE_TILED_BM=8|32|64` pins it.  625 -> 663 @2k with the tiled GEMM on.  Measured 512-token prefill 535 -> 585 tok/s, 2k 559 -> 612; `test_forward` argmax
-unchanged (248068) and `test_decode_vs_prefill` passes 8/8.  **The PLE projections run on the device in a prefill
-by default** (`PF_Q4_PLEGPU_PF=0` restores the host `hgemv2`): the host path is the single
-largest non-expert prefill phase (194 ms after the device projection, 347 ms before, of a 1.28 s
-512-token prefill at ~21 GB/s) while the device GEMV reaches ~183 GB/s.  The PLE key/value are
-Q8_0 at K=2560, so `gemv()` takes the batched oneDNN int8 GEMM at M>1 (not the raw per-segment
-GEMV that corrupts K=320).  Measured 512-token prefill 380 -> 425 tok/s, 4k 372 -> 412, 16k 311 ->
-339; `test_forward` argmax is unchanged (248068) and `test_decode_vs_prefill` passes.  Decode
-stays on the host path (`PF_Q4_PLEGPU=1` opts into the device M=1 GEMV, which is not
-byte-identical - see 4.4.4).  `PF_Q4_DEC_NATIVE`/`PF_Q4_VT_GEMV` are decode
-GEMV A/B knobs (measured neutral here).  Gates: `test_forward` (argmax 248068),
-`test_decode_vs_prefill` 8/8, `test_sched`, `test_moe_kernels` (IQ4_XS fp32-lane rel 4.9e-7),
-`test_kernel_units_moe2` (IQ4_XS grouped dp4a rel 2.7e-8), and a coherent image description
-through the qwen3vl mmproj (`projection_dim 2048`).  `test_gpu_vs_ref` does not apply - `cpu_ref`
-has no HC/PLE/QSA forward, the same as the 104 GiB model.
-
-**The whole sparse-prefill QSA selector runs on the device** (`PF_QSA_PF_SEL_DEV`,
-default on; `=0` restores the host selector).  The host path drained the queue
-between every attention layer's rope and `wo` and ran a BF16 indexer GEMV, a
-per-row score and a host top-k while the card idled; on the 35B at 16k that was
-~836 ms of a ~2 450 ms 1024-token chunk (copy 138 / gemv 140 / upd 34 / sel 490
-/ attn 49).  The device path runs the indexer (SLM activation, sub-group per
-row), the parallel ring/pool update, a 32-lane per-row score and the per-row
-radix top-k, feeding the existing `qsa_devattn_prefill_run` gather/attention
-with no host `sel` round-trip; the device pool is synced back to the host before
-decode's host selector reads it.  Measured 2026-12-10, 2x A770,
-`--layer-map 0-19:gpu.0,20-39:gpu.1`, `PF_PREFIX_CACHE=0 PF_MOE_VRAM_MB=22000`,
-AOT, one process per cell:
-
-| prefill tok/s | 1k | 8k | 16k | 64k | 128k |
-|---|---:|---:|---:|---:|---:|
-| host selector (`PF_QSA_PF_SEL_DEV=0`) | 1021 | 516 | 465 | 410 | 63.7 (i8) |
-| device selector, f16 (`PF_QSA_PF_SEL_DEV=1`) | 1017 | 616 | 575 | 546 | OOM (f16 capacity) |
-| device, i8 + staged (`afd33c7`, default; 128k auto-staged) | 1011 | 637 | **639** | **603** | **438.6** |
-
-**128k needed i8 KV (f16 OOMs on capacity) and the first device selector was
-f16-only, so i8 silently fell back to the host path there — the super-linear
-term (`sel` grew 15.6x for an 8x pool, host re-scoring the whole pool per row,
-64 tok/s / 34 min).**  The fix makes the gather dtype-generic (i8/i4 per-32 fp16
-scale plane, `qsa_half_trunc` reproduces ggml's f16 truncation so the device
-pool is bit-identical) and, past ~80k, stages only the current layer's pool to
-one per-device f16 buffer in 16-row tiles (a per-layer f16 pool does not fit
-beside the 1.3 GB i8 KV + full-residency bank; a 128-row tile is 2^27 work-items
-Level Zero rejects at the final chunk).  Per-chunk total then grows 1.14x
-instead of 340x, `sel` flat at 23-36 ms: **128k 63.7 -> 438.6 tok/s**.  128k is
-now expert-bound (~2 s of the ~2.5 s chunk is the routed-expert prefill); the
-staged `upd` is the last growing QSA term (~15%).
-
-### KV precision auto-scales with context
-
-`model_profile::policy.kv_{i8,i4}_above` picks the KV dtype from the requested
-window when no `--kv-type`/`PF_KV_TYPE` is given (which still wins): qwen4exp
-uses f16 up to 64k, i8 above (128k fits, 620 -> i8; f16 OOMs), and i4 above
-256k (1M needs i4).  This replaces the manual `--kv-type` for long contexts.
-
-### 1M context on 2x A770 - pooled QSA KV (2026-12-11)
-
-**Implemented.**  Past `idx_top_k` a QSA layer stores one main K/V per
-`idx_kpool` tokens instead of every token (`qsa_pool_store_launch`, design 18
-*Pooled main K/V*).  The dense region (`pos < idx_top_k`) keeps the exact
-per-token paged path; the engine sizes that pool from
-`model_profile::policy.kv_dense_tokens` and maps positions past it to a reserved
-dummy block.  `PF_QSA_POOL=0` restores the full per-token pool for an A/B.
-
-**1M footprint (i4, kp=4, 8193 pooled blocks/layer).**  Pooled main K/V is
-64 MB K + 64 MB V per attention layer = 128 MB/layer (10 layers -> ~1.28 GB,
-plus ~84 MB of fp16 scale planes): **~0.54 GB on gpu0** (4 attention layers)
-and **~0.82 GB on gpu1** (6).  The per-token dense pool is 65 blocks = 10 MB
-total, and the staged selector pool is ~64 MB/device.  The full per-token 1M i4
-KV would be ~2.6 GB/card, which does not fit beside the bank on a 16 GB card.
-The bank at `MVMB=4000` is 1.9 GiB (44 slots/layer).
-
-Measured 2x A770, AOT, `PF_PREFIX_CACHE=0`, map `0-16:gpu.0,17-39:gpu.1`,
-`MVMB=4000 ENGR=20000`, one process per cell.  A/C is the same binary,
-`PF_QSA_POOL=1` (pooled) vs `=0` (full per-token):
+**Pooled main K/V** (`policy.qsa_pool`; `PF_QSA_POOL=0` is the A/B).  Past `idx_top_k` a QSA layer
+stores one main K/V per `idx_kpool` tokens instead of every token (`qsa_pool_store_launch`); the
+dense region (`pos < idx_top_k`) keeps the exact per-token paged path, sized from
+`policy.kv_dense_tokens`.  Same binary (**with the host decode selector** - the pooling A/B
+predates the device-selector default), `MVMB=4000` (1.9 GiB bank), map `0-16/17-39`, pooled vs
+full per-token:
 
 | cell | pooled pp | pooled tg | per-token pp | per-token tg |
 |---|---:|---:|---:|---:|
-| 16k  | 342.1 | 19.05 (52.5 ms) | 351.7 | 19.58 (51.1 ms) |
-| 64k  | 332.3 | 13.96 (71.6 ms) | 308.5 | 4.74 (210.8 ms) |
+| 16k | 342.1 | 19.05 (52.5 ms) | 351.7 | 19.58 (51.1 ms) |
+| 64k | 332.3 | 13.96 (71.6 ms) | 308.5 | 4.74 (210.8 ms) |
 | 128k | 281.9 | 13.92 (71.9 ms) | 254.6 | 4.34 (230.5 ms) |
 | **1M** | **174.2** | **3.24 (309 ms)** | OOM (does not fit with the bank) | - |
 
-Pooled is ~3% slower at 16k (the store cost; no memory pressure), then wins as
-the per-token KV crowds the bank: **+8/+11% prefill and 2.9-3.2x decode** at
-64k/128k.  The 1M cell completed in **100.3 min** (1,048,560 tokens) with the
-full bank and no OOM; it is not the ~40 min estimate because the selector scores
-every pooled indexer key per row (O(depth) per token, O(depth^2) over prefill)
-and the routed experts dominate the rest.  The published-config cells with
-`MVMB=22000` and map `0-19/20-39` measure **694.5 / 668.6 / 479.1 tok/s**
-(16k/64k/128k) against the earlier 639 / 603 / 438.6, so the pooling change does
-not regress them.
+Pooled is ~3% slower at 16k (the store cost; no memory pressure), then wins as the per-token KV
+crowds the bank: **+8/+11% prefill and 2.9-3.2x decode** at 64k/128k.  **1M footprint** (i4, kp=4,
+8193 pooled blocks/layer): pooled main K/V 64 MB K + 64 MB V per attention layer = 128 MB/layer,
+**~0.54 GB on gpu0** (4 attention layers) + **~0.82 GB on gpu1** (6), plus ~84 MB of scale planes;
+the per-token dense pool is 10 MB and the staged selector pool ~64 MB/device.  The full per-token
+1M i4 KV would be ~2.6 GB/card, which does not fit beside the bank on a 16 GB card.  The 1M
+prefill completed in **100.3 min** (1,048,560 tokens, full bank, no OOM): the selector scores
+every pooled indexer key per row (O(depth) per token, O(depth^2) over prefill), and at
+`MVMB=4000` the routed experts are streamed over PCIe (4.4.3.4), so the cumulative rate decays
+from ~315 tok/s on the first chunk to **174 tok/s** over the run.
 
-**Remaining 1M blocker:** decode is selector-bound, not attention- or
-KV-bound.  A 1M-token step scores depth/kp = 262k indexer pools on the host
-(plus the MoE); pooling the *main* KV does not shrink that scan (the indexer was
-already pooled).  The next step is the device selector at depth
-(`PF_QSA_SEL_DEV`, off by default) or a hierarchical/approximate selector, not a
-smaller KV.
+**1M decode, measured** (32 greedy steps): **258.5 ms/step at `MVMB=4000`**, **291 ms/step at
+`MVMB=16000`** - the bank does not help decode (if anything it is slightly worse this run), because
+the step is **selector-bound**.  The device selector is only **1.2x** over the host-selector cell
+above (3.24 tok/s / 309 ms), not the ~60-100 ms extrapolating 64k/128k suggested: it is the same
+**O(depth) scan on the card** (41.7 ms at 64k -> 62.2 at 128k -> ~260-290 at 1M).  Expert streaming
+is *not* the 1M decode wall either (16k decode moves only 41.4 -> 47.0 ms across `MVMB` 22000 ->
+4000).  So **1M decode stays selector-bound**; a hierarchical/approximate selector is the next step,
+not a smaller KV or a bigger bank.
 
+### 4.4.3.4 Long-context prefill: the PCIe-stream residency knee (and the 1M bank)
+
+An earlier 1M cell ran `MVMB=4000` (44 of 256 experts/layer, 1.9 GiB bank) as a conservative guess;
+there the prefill re-streamed the non-resident experts from pinned host USM over PCIe every chunk
+(174.2 tok/s).  **That guess was too conservative - 1M fits far more bank.**  A 1M-sized footprint
+takes `MVMB=16000` (178 slots/layer, 7.8 GiB, >2 GB free/card) and even `MVMB=22000` (245/256 slots,
+10.8 GiB, but only ~0.4 GB free on gpu1).  Re-running the full 1M at `MVMB=16000` gives **pp 228.5
+tok/s (vs 174.2, 1.31x)** with decode flat at ~291 ms (selector-bound).  Below the knee prefill is
+PCIe-bound, above it compute-bound.
+
+A warm 16k `MVMB` sweep (same map, f16, KV resident) isolates the knee:
+
+| `MVMB` | bank | prefill | decode ms/step |
+|---:|---|---:|---:|
+| 22000 | full residency | 700 tok/s | 41.4 |
+| 16000 | | 700 tok/s | 41.1 |
+| 12000 | | 675 tok/s | 42.3 |
+| 8000 | | 529 tok/s | 43.7 |
+| 4000 | 44/layer | **341 tok/s** | 47.0 |
+
+Prefill nearly doubles (341 -> 700 tok/s) from `MVMB=4000` to `12000` with identical compute - the
+deficit is entirely the expert stream.  A pinned-USM host->device microbenchmark on this box
+measures only **~5.2 and ~10.0 GB/s** H2D across the two cards (PCIe 3.0 x8 and x16), so streaming
+~7-10 GB of experts per 512-token chunk costs ~1-1.5 s - exactly the ~341 tok/s regime.  The knee is
+~10-12 GiB of bank, and with pooled KV a 1M cell has room to clear it: `MVMB=16000` is a safe
+long-context default (a run flag, not a profile field), not the 4000 that was shipped first.
 
 ### 4.5 On the Arc 140V (Lunar Lake), one card
 
