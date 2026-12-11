@@ -25,9 +25,12 @@
 // PLE/QSA state in the checkpoint, the engram cache's 4096 MB default, and the
 // raw-GGUF decode because Q8_0/Q5_1/BF16 do not convert to SIn or oneDNN int8.
 //
-// NOT here: any per-layer expert plane size, the bank budget, the KV type or the
-// layer map.  Those are properties of a specific file/run (the file mixes Q4_K,
-// Q5_K, Q5_1 and Q8_0 down projections, so even the strides are per layer).
+// NOT here: any per-layer expert plane size, the bank budget, the KV type or a
+// specific run's --layer-map.  Those are properties of a specific file/run (the
+// file mixes Q4_K, Q5_K, Q5_1 and Q8_0 down projections, so even the strides are
+// per layer).  The *recommended auto* split, per model size, does live here
+// (`policy.md_split_tiers`, keyed by n_embd): it is what the engine uses when no
+// --layer-map was given, not a per-run placement.
 #include "load.h"
 #include "model_profile.h"
 
@@ -65,9 +68,16 @@ const model_profile kQwen4ExpProfile = {
         .prefix_cache = true,
         .auto_layer_map = true,
         .auto_layer_map_one_gpu = false,
+        // Recommended two-GPU auto split by model size (n_embd), same shape as
+        // kv_tiers.  35B (n_embd 2048): 17 of 40 layers on gpu.0 = the measured
+        // `0-16:gpu.0,17-39:gpu.1`; a naive even split places the PLE layer and
+        // the cheap early trunk on the busy second card.  The 104 GiB model
+        // (n_embd 2560) keeps the even split.  --layer-map still wins.
+        .md_split_tiers = {{2560, 0}, {2048, 17}, {0, 0}},
         .md_splits = true,
         .engram_ram_mb_default = 4096,
         .keep_file_cache = true,
+        .u4_expert_bank = true, // Q4_K gate/up repack; PF_Q4_U4BANK=0 reverts
         // KV dtype by context, per model size (n_embd): the 104 GiB model
         // (n_embd 2560) keeps f16; the 35B (n_embd 2048) downscales to i8
         // past 64k and i4 past 256k.  Explicit --kv-type still wins.

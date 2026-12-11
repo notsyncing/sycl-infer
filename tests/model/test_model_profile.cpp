@@ -48,14 +48,19 @@ static bool same_policy(const model_profile & a, const model_profile & b) {
            && a.policy.auto_layer_map_one_gpu == b.policy.auto_layer_map_one_gpu
            && a.policy.md_splits == b.policy.md_splits
            && a.policy.engram_ram_mb_default == b.policy.engram_ram_mb_default
-           && a.policy.keep_file_cache == b.policy.keep_file_cache
+            && a.policy.keep_file_cache == b.policy.keep_file_cache
+            && a.policy.u4_expert_bank == b.policy.u4_expert_bank
            && a.policy.kv_dense_tokens == b.policy.kv_dense_tokens
            && a.policy.kv_tiers[0].min_embd == b.policy.kv_tiers[0].min_embd
            && a.policy.kv_tiers[0].i8_above == b.policy.kv_tiers[0].i8_above
            && a.policy.kv_tiers[0].i4_above == b.policy.kv_tiers[0].i4_above
            && a.policy.kv_tiers[1].min_embd == b.policy.kv_tiers[1].min_embd
-           && a.policy.kv_tiers[1].i8_above == b.policy.kv_tiers[1].i8_above
-           && a.policy.kv_tiers[1].i4_above == b.policy.kv_tiers[1].i4_above;
+            && a.policy.kv_tiers[1].i8_above == b.policy.kv_tiers[1].i8_above
+            && a.policy.kv_tiers[1].i4_above == b.policy.kv_tiers[1].i4_above
+            && a.policy.md_split_tiers[0].min_embd == b.policy.md_split_tiers[0].min_embd
+            && a.policy.md_split_tiers[0].first_gpu0_layers == b.policy.md_split_tiers[0].first_gpu0_layers
+            && a.policy.md_split_tiers[1].min_embd == b.policy.md_split_tiers[1].min_embd
+            && a.policy.md_split_tiers[1].first_gpu0_layers == b.policy.md_split_tiers[1].first_gpu0_layers;
 }
 
 static bool same_rep(const model_profile & a, const model_profile & b) {
@@ -222,9 +227,14 @@ int main() {
     CHECK(q4.policy.prefix_cache, "prefix cache is on (PLE/QSA state is checkpointed)");
     CHECK(q4.policy.prefill == model_profile::prefill_kind::whole_prompt, "prefill is whole_prompt");
     CHECK(q4.policy.auto_layer_map, "auto layer map is on (split GGUF needs per-tensor upload)");
+    CHECK(q4.policy.md_split_tiers[1].min_embd == 2048 && q4.policy.md_split_tiers[1].first_gpu0_layers == 17,
+          "qwen4exp 35B auto-splits 17/40 layers onto gpu.0 (measured 0-16/17-39)");
+    CHECK(q4.policy.md_split_tiers[0].min_embd == 2560 && q4.policy.md_split_tiers[0].first_gpu0_layers == 0,
+          "qwen4exp 104GiB (n_embd 2560) keeps the even auto split");
     CHECK(q4.policy.md_splits, "md_splits keeps the attention K-split");
     CHECK(q4.policy.engram_ram_mb_default == 4096u, "engram default is 4096 MiB");
     CHECK(q4.policy.keep_file_cache, "shard page cache is kept across page_out_host");
+    CHECK(q4.policy.u4_expert_bank, "Q4_K gate/up repacks into the fused u4 expert bank");
     CHECK(q4.residual.hyper && q4.residual.streams == 4 && q4.residual.low_rank == 0,
           "hyper-connections are 4 streams, low_rank is a per-file fact (0 = wildcard)");
     CHECK(q4.extras.ple, "PLE is declared");

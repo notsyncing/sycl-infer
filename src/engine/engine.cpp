@@ -407,8 +407,26 @@ engine::engine(const engine_config & cfg)
         }
         const int n = m.hp.n_layer;
         if (ngpu >= 2) {
-            const int half = (n + 1) / 2;
-            layer_map = "0-" + std::to_string(half - 1) + ":gpu.0," + std::to_string(half) + "-"
+            // Recommended split for this model size (largest tier with
+            // min_embd <= n_embd wins); 0 / no tier = an even split.  The
+            // profile carries a measured per-size default (same shape as
+            // kv_tiers) because a naive half put the wrong layers on the busy
+            // card for the 35B.
+            int first = (n + 1) / 2;
+            int best = -1;
+            for (const auto & tier : mp_->policy.md_split_tiers) {
+                if (tier.min_embd > m.hp.n_embd || tier.min_embd < 0) {
+                    continue;
+                }
+                if (tier.min_embd >= best) {
+                    best = tier.min_embd;
+                    if (tier.first_gpu0_layers > 0) {
+                        first = tier.first_gpu0_layers;
+                    }
+                }
+            }
+            first = std::max(1, std::min(n - 1, first));
+            layer_map = "0-" + std::to_string(first - 1) + ":gpu.0," + std::to_string(first) + "-"
                         + std::to_string(n - 1) + ":gpu.1";
         } else {
             layer_map = "0-" + std::to_string(n - 1) + ":gpu.0";
@@ -1847,8 +1865,12 @@ bool engine::setup_moe_u4_bank(int dev, dnnl_gemm & D, sycl::queue & qd, bool fo
 }
 
 void engine::moe_u4_setup_all() {
-    static const bool on = si::env::i32("PF_Q4_U4BANK", 1) != 0;
-    if (!on) {
+    // qwen4exp forward mechanism: the default is the model profile's declared
+    // capability, so a generic MoE (which never calls this) is unaffected and
+    // an explicit PF_Q4_U4BANK still wins for an A/B.
+    const bool decl = mp_ && mp_->policy.u4_expert_bank;
+    const char * eu = si::env::str("PF_Q4_U4BANK");
+    if (eu ? atoi(eu) == 0 : !decl) {
         return;
     }
     const int nd = multi_dev ? (int)backends_.size() : 1;

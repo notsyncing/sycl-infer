@@ -22,12 +22,17 @@
 // are wired, and which owner runs its routed experts.
 //
 // A field does NOT belong here when it is:
-//   * a per-card tuning value (splits, work-group widths, u4/k5/cb4 defaults,
-//     occupancy) - that is src/device/<profile>.cpp;
+//   * a per-card tuning value (kernel split counts, work-group widths, u4/k5/cb4
+//     defaults, occupancy) - that is src/device/<profile>.cpp;
 //   * a per-layer expert plane size or any VRAM/memory budget (`sg/su/sd`, the
 //     bank budget, `--moe-vram-mb`, `--ctx`, KV type) - those are properties of
 //     the specific file and the run, not of the architecture, and a profile that
 //     carried them would silently serve the wrong strides for another file.
+//
+// Per-*size* defaults of one architecture (its 35B vs its 104 GiB variant) DO
+// belong here: they are declared as tiers keyed by n_embd (`kv_tiers`,
+// `md_split_tiers`), so same-architecture-different-size models are expressed
+// without naming either file.
 //
 // The static profile is data.  Anything that needs per-engine state stays in the
 // engine; selection is by the GGUF's exact `general.architecture` key (the
@@ -112,6 +117,23 @@ struct model_profile {
         // adds a handoff between the halves without reducing a batch-1 decode,
         // and it keeps the vision tower and the text trunk on one card.
         bool auto_layer_map_one_gpu = false;
+        // Recommended two-GPU split for the synthesised map, per model size.
+        // The tier is selected by n_embd exactly like kv_tiers (the largest tier
+        // with min_embd <= n_embd wins), so one architecture can split its 35B
+        // and its 104 GiB variant differently.  `first_gpu0_layers` = trunk
+        // layers placed on gpu.0 (the rest go to gpu.1); 0 = an even split.  It
+        // is only a *default* for the auto-synthesised map: an explicit
+        // --layer-map always wins, and the engine clamps the value to [1, n-1].
+        // The 35B front-loads 17 of 40 layers onto gpu.0 (measured; a naive
+        // even 20/20 places the PLE layer and the cheap early trunk on the busy
+        // second card), while the 104 GiB model keeps the even split.  This is
+        // not a per-run fact: it is the architecture's recommended auto
+        // placement by size, the same shape as kv_tiers.
+        struct md_split_tier {
+            int min_embd = 0;
+            int first_gpu0_layers = 0;
+        };
+        md_split_tier md_split_tiers[3] = {};
         // Keep the attention K-split on a multi-device run.  The generic
         // multi-device path pins n_splits/dec_splits to 1; a model whose
         // forward derives its own split (qwen4exp) sets this.
@@ -124,6 +146,14 @@ struct model_profile {
         // reads the file more than once and would otherwise pay the disk pass
         // on every start.  The PTEs are still dropped, so RSS is unchanged.
         bool keep_file_cache = false;
+        // Repack the Q4_K routed gate/up planes into a fused u4 expert bank at
+        // startup (a qwen4exp forward mechanism; the grouped u4 GEMM reads it
+        // ~5x faster than the raw grouped dp4a at this density).  It is a
+        // capability of the architecture's forward, not a global engine
+        // default: `moe_u4_setup_all` is called from that forward only, and a
+        // generic MoE keeps its own `PF_MOE_U4BANK` native bank.  An explicit
+        // `PF_Q4_U4BANK=0/1` still overrides it for an A/B.
+        bool u4_expert_bank = false;
         // The KV storage type this model's forward actually uses.  Empty means
         // the shared `--kv-type K:V` applies.  A model-owned forward that keeps
         // its own rings (Inkling-2's per-visit f16 rings, DeepSeek's K==V
