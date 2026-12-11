@@ -617,23 +617,50 @@ window when no `--kv-type`/`PF_KV_TYPE` is given (which still wins): qwen4exp
 uses f16 up to 64k, i8 above (128k fits, 620 -> i8; f16 OOMs), and i4 above
 256k (1M needs i4).  This replaces the manual `--kv-type` for long contexts.
 
-### 1M context on 2x A770 - memory wall, needs pooled QSA KV
+### 1M context on 2x A770 - pooled QSA KV (2026-12-11)
 
-The 1M window on 2x16GB does NOT fit at full expert speed with the full-paged
-KV.  The memory: ~10 GB of experts (u4 gate/up + down int8 stores) + ~1.8 GB
-weights + the full-paged 1M i4 KV (~3.4 GB/card) leaves no room for the hot
-expert bank on a 16 GB card.  The hot bank is what makes prefill fast - MVMB=0
-collapses to **22 tok/s** (host experts); MVMB=4000 measures the same as 22000
-(the default 22000 is over-provisioned; 4000 keeps full speed).  But MVMB=4000
-+ 3.4 GB KV does not fit 1M, so 1M either OOMs (fast bank) or runs at ~22
-tok/s (shed bank, impractical).  Only **i4** KV fits at all (f16/i8 OOM);
-128k itself needs the bank shed or i8 (auto-KV now picks i8 >64k).  KV precision
-auto-scales with context now, so the missing piece is the KV **store**: QSA
-only attends the top-2048 pooled keys, so storing per-token keys is 4x the
-needed bytes.  Storing them **pooled** (depth/kpool, ~850 MB at 1M) lets a real
-hot bank (MVMB~4000) fit, which is the required change for 1M at full pp; 1M
-decode additionally needs the depth selector/attention (attention is
-O(depth)/token - ~10 tok/s at 2k already).
+**Implemented.**  Past `idx_top_k` a QSA layer stores one main K/V per
+`idx_kpool` tokens instead of every token (`qsa_pool_store_launch`, design 18
+*Pooled main K/V*).  The dense region (`pos < idx_top_k`) keeps the exact
+per-token paged path; the engine sizes that pool from
+`model_profile::policy.kv_dense_tokens` and maps positions past it to a reserved
+dummy block.  `PF_QSA_POOL=0` restores the full per-token pool for an A/B.
+
+**1M footprint (i4, kp=4, 8193 pooled blocks/layer).**  Pooled main K/V is
+64 MB K + 64 MB V per attention layer = 128 MB/layer (10 layers -> ~1.28 GB,
+plus ~84 MB of fp16 scale planes): **~0.54 GB on gpu0** (4 attention layers)
+and **~0.82 GB on gpu1** (6).  The per-token dense pool is 65 blocks = 10 MB
+total, and the staged selector pool is ~64 MB/device.  The full per-token 1M i4
+KV would be ~2.6 GB/card, which does not fit beside the bank on a 16 GB card.
+The bank at `MVMB=4000` is 1.9 GiB (44 slots/layer).
+
+Measured 2x A770, AOT, `PF_PREFIX_CACHE=0`, map `0-16:gpu.0,17-39:gpu.1`,
+`MVMB=4000 ENGR=20000`, one process per cell.  A/C is the same binary,
+`PF_QSA_POOL=1` (pooled) vs `=0` (full per-token):
+
+| cell | pooled pp | pooled tg | per-token pp | per-token tg |
+|---|---:|---:|---:|---:|
+| 16k  | 342.1 | 19.05 (52.5 ms) | 351.7 | 19.58 (51.1 ms) |
+| 64k  | 332.3 | 13.96 (71.6 ms) | 308.5 | 4.74 (210.8 ms) |
+| 128k | 281.9 | 13.92 (71.9 ms) | 254.6 | 4.34 (230.5 ms) |
+| **1M** | **174.2** | **3.24 (309 ms)** | OOM (does not fit with the bank) | - |
+
+Pooled is ~3% slower at 16k (the store cost; no memory pressure), then wins as
+the per-token KV crowds the bank: **+8/+11% prefill and 2.9-3.2x decode** at
+64k/128k.  The 1M cell completed in **100.3 min** (1,048,560 tokens) with the
+full bank and no OOM; it is not the ~40 min estimate because the selector scores
+every pooled indexer key per row (O(depth) per token, O(depth^2) over prefill)
+and the routed experts dominate the rest.  The published-config cells with
+`MVMB=22000` and map `0-19/20-39` measure **694.5 / 668.6 / 479.1 tok/s**
+(16k/64k/128k) against the earlier 639 / 603 / 438.6, so the pooling change does
+not regress them.
+
+**Remaining 1M blocker:** decode is selector-bound, not attention- or
+KV-bound.  A 1M-token step scores depth/kp = 262k indexer pools on the host
+(plus the MoE); pooling the *main* KV does not shrink that scan (the indexer was
+already pooled).  The next step is the device selector at depth
+(`PF_QSA_SEL_DEV`, off by default) or a hierarchical/approximate selector, not a
+smaller KV.
 
 
 ### 4.5 On the Arc 140V (Lunar Lake), one card
