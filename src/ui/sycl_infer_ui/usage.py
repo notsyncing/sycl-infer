@@ -193,3 +193,162 @@ class StreamTap:
                 ttft_s = max(self.first_token - self.started, 1e-6)
                 out["prefill_tps"] = self.usage["prompt"] / ttft_s
         return out
+
+
+@dataclass
+class ChoiceAccumulator:
+    """One choice's text, thinking and tool calls from streaming deltas.
+
+    The gateway forwards frames verbatim, so this is the only reader of their
+    content: ``content`` and ``reasoning`` keep emission order, and a streamed
+    tool call is merged by index because it arrives as fragments (the name once,
+    the arguments incrementally).
+    """
+
+    content: list[str] = field(default_factory=list)
+    reasoning: list[str] = field(default_factory=list)
+    # Everything the model emitted as text, in stream order.
+    text_parts: list[str] = field(default_factory=list)
+    tool_calls: dict[int, dict[str, Any]] = field(default_factory=dict)
+    finish_reason: str = ""
+
+    def observe(self, choice: dict[str, Any]) -> None:
+        if choice.get("finish_reason"):
+            self.finish_reason = str(choice["finish_reason"])
+        delta = choice.get("delta")
+        if not isinstance(delta, dict):
+            # /v1/completions streams carry "text" instead of a delta.
+            text = choice.get("text")
+            if isinstance(text, str) and text:
+                self.content.append(text)
+                self.text_parts.append(text)
+            return
+        piece = delta.get("content")
+        if isinstance(piece, str) and piece:
+            self.content.append(piece)
+            self.text_parts.append(piece)
+        thought = delta.get("reasoning_content") or delta.get("reasoning")
+        if isinstance(thought, str) and thought:
+            self.reasoning.append(thought)
+            self.text_parts.append(thought)
+        for call in delta.get("tool_calls") or []:
+            if isinstance(call, dict):
+                self._merge_tool_call(call)
+        legacy = delta.get("function_call")
+        if isinstance(legacy, dict):
+            self._merge_tool_call({"type": "function", "function": legacy})
+
+    def _merge_tool_call(self, call: dict[str, Any]) -> None:
+        index = call.get("index")
+        index = int(index) if isinstance(index, (int, float)) else len(self.tool_calls)
+        slot = self.tool_calls.setdefault(
+            index, {"id": "", "type": "function", "function": {"name": "", "arguments": ""}})
+        if call.get("id"):
+            slot["id"] = str(call["id"])
+        if call.get("type"):
+            slot["type"] = str(call["type"])
+        fn = call.get("function")
+        if isinstance(fn, dict):
+            if fn.get("name"):
+                slot["function"]["name"] += str(fn["name"])
+            if fn.get("arguments"):
+                slot["function"]["arguments"] += str(fn["arguments"])
+
+    def text(self) -> str:
+        """The response as text, in emission order (thinking then answer)."""
+        return "".join(self.text_parts)
+
+    def message(self) -> dict[str, Any]:
+        msg: dict[str, Any] = {"role": "assistant", "content": "".join(self.content)}
+        if self.reasoning:
+            msg["reasoning_content"] = "".join(self.reasoning)
+        if self.tool_calls:
+            msg["tool_calls"] = [self.tool_calls[i] for i in sorted(self.tool_calls)]
+        return msg
+
+
+@dataclass
+class MessageAccumulator:
+    """All choices of one streamed completion, keyed by their index.
+
+    ``n > 1`` streams interleave choices, each delta naming its own index, so a
+    single merged buffer would silently splice samples together.
+    """
+
+    choices: dict[int, ChoiceAccumulator] = field(default_factory=dict)
+
+    def observe(self, choice: dict[str, Any]) -> None:
+        index = choice.get("index")
+        index = int(index) if isinstance(index, (int, float)) else 0
+        self.choices.setdefault(index, ChoiceAccumulator()).observe(choice)
+
+    def first(self) -> ChoiceAccumulator:
+        if 0 in self.choices:
+            return self.choices[0]
+        return self.choices[min(self.choices)] if self.choices else ChoiceAccumulator()
+
+    def text(self) -> str:
+        return self.first().text()
+
+    def message(self) -> dict[str, Any]:
+        return self.first().message()
+
+    def entries(self) -> list[dict[str, Any]]:
+        """One hook-facing record per choice, in index order."""
+        return [{"index": i, "finish_reason": c.finish_reason,
+                 "text": c.text(), "message": c.message()}
+                for i, c in sorted(self.choices.items())]
+
+
+def _message_from_choice(choice: dict[str, Any]) -> dict[str, Any]:
+    msg = choice.get("message")
+    if isinstance(msg, dict):
+        content = msg.get("content")
+        out: dict[str, Any] = {"role": str(msg.get("role") or "assistant"),
+                              "content": "" if content is None else content}
+        thought = msg.get("reasoning_content") or msg.get("reasoning")
+        if thought:
+            out["reasoning_content"] = str(thought)
+        calls = msg.get("tool_calls")
+        if isinstance(calls, list) and calls:
+            out["tool_calls"] = calls
+        elif isinstance(msg.get("function_call"), dict):
+            out["tool_calls"] = [{"id": "", "type": "function",
+                                  "function": msg["function_call"]}]
+        return out
+    text = choice.get("text")
+    if isinstance(text, str):
+        return {"role": "assistant", "content": text}
+    return {"role": "assistant", "content": ""}
+
+
+def choices_from_response(obj: Any) -> list[dict[str, Any]]:
+    """One hook-facing record per choice of a non-streamed completion body."""
+    choices = obj.get("choices") if isinstance(obj, dict) else None
+    if not isinstance(choices, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for i, choice in enumerate(choices):
+        if not isinstance(choice, dict):
+            continue
+        index = choice.get("index")
+        index = int(index) if isinstance(index, (int, float)) else i
+        message = _message_from_choice(choice)
+        out.append({"index": index,
+                    "finish_reason": str(choice.get("finish_reason") or ""),
+                    "text": message_text(message),
+                    "message": message})
+    return out
+
+
+def message_from_response(obj: Any) -> dict[str, Any]:
+    """The first choice's assistant message of a non-streamed completion body."""
+    entries = choices_from_response(obj)
+    return entries[0]["message"] if entries else {"role": "assistant", "content": ""}
+
+
+def message_text(message: dict[str, Any]) -> str:
+    """Reasoning then content, matching the streamed text order."""
+    thought = str(message.get("reasoning_content") or "")
+    content = message.get("content")
+    return thought + (content if isinstance(content, str) else "")

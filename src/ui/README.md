@@ -83,7 +83,9 @@ if __name__ == "__main__":
 
 The default mode is `subprocess` (enforced timeout); `in_process` is available
 for trusted scripts.  Hooks rewrite the request body only - never the upstream
-address or credentials.  `after_response` hooks observe the finished request.
+address or credentials.  `after_response` hooks observe the finished request:
+the full assembled message (answer, thinking text and tool calls), whether the
+response was streamed or not.
 
 ### Using the engine from a hook
 

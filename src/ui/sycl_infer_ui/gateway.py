@@ -32,8 +32,10 @@ from .hooks import HookManager
 from .metrics import Metrics, RequestRecord
 from .router_client import RouterClient
 from .usage import (
+    MessageAccumulator,
     SSEFramer,
     StreamTap,
+    choices_from_response,
     is_usage_only_frame,
     parse_frame,
     usage_from_object,
@@ -273,6 +275,7 @@ class Gateway:
                                        "type": "server_error"}},
                     headers=resp_headers)
             usage = None
+            data: Any = None
             try:
                 data = r.json()
                 if isinstance(data, dict):
@@ -288,6 +291,16 @@ class Gateway:
                 completion_tokens=u.get("completion", 0), cached_tokens=u.get("cached", 0),
                 reasoning_tokens=u.get("reasoning", 0),
                 duration_ms=(time.time() - t0) * 1000.0, source=source, hook_ms=hook_ms))
+            entries = choices_from_response(data)
+            first = entries[0] if entries else {
+                "finish_reason": "", "text": "",
+                "message": {"role": "assistant", "content": ""}}
+            self.hooks.spawn_after_response(
+                request_id=rid, model=model or "-", path=url, client=source,
+                status=r.status_code, usage=u or None, text=first["text"],
+                timings={"duration_ms": (time.time() - t0) * 1000.0},
+                message=first["message"], finish_reason=first["finish_reason"],
+                choices=entries)
             return Response(content=r.content, status_code=r.status_code, headers=out_headers,
                             media_type=r.headers.get("content-type"))
 
@@ -315,11 +328,10 @@ class Gateway:
         out_headers.pop("X-UI-Hook-Diffs", None)
         status = upstream.status_code
         frames = SSEFramer()
-        text_parts: list[str] = []
-        text_len = 0
+        acc = MessageAccumulator()
 
         async def gen():
-            nonlocal status, text_len
+            nonlocal status
             try:
                 if hook_diffs:
                     yield _sse("ui-hooks", {"hooks": hook_diffs})
@@ -331,13 +343,8 @@ class Gateway:
                             choices = frame.data.get("choices")
                             if isinstance(choices, list):
                                 for c in choices:
-                                    if not isinstance(c, dict):
-                                        continue
-                                    d = c.get("delta") or {}
-                                    piece = d.get("content") or d.get("reasoning_content") or ""
-                                    if piece and text_len < 65536:
-                                        text_parts.append(str(piece))
-                                        text_len += len(str(piece))
+                                    if isinstance(c, dict):
+                                        acc.observe(c)
                         if not client_include_usage and is_usage_only_frame(frame.data):
                             continue
                         yield raw
@@ -375,7 +382,10 @@ class Gateway:
                 self._record(rec)
                 self.hooks.spawn_after_response(
                     request_id=rid, model=model or "-", path=url, client=source, status=status,
-                    usage=u or None, text="".join(text_parts), timings=fin)
+                    usage=u or None, text=acc.text(), timings=fin,
+                    message=acc.message(),
+                    finish_reason=fin.get("finish_reason") or acc.first().finish_reason,
+                    choices=acc.entries())
 
         return StreamingResponse(gen(), status_code=status, headers=out_headers,
                                  media_type=upstream.headers.get("content-type"))

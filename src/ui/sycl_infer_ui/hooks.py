@@ -2,8 +2,8 @@
 
 A ``before_request`` hook may rewrite the OpenAI request body (inject system
 content, append messages, change sampling fields, add tools) or short-circuit
-it.  An ``after_response`` hook observes the finished request and cannot change
-what was already sent.
+it.  An ``after_response`` hook observes the finished request - the assembled
+answer, thinking text and tool calls - and cannot change what was already sent.
 
 Both run through the same plugin protocol as tools; by default out of process,
 where a timeout is a real kill.
@@ -183,18 +183,34 @@ class HookManager:
 
     def spawn_after_response(self, *, request_id: str, model: str, path: str, client: str,
                              status: int, usage: dict[str, Any] | None, text: str,
-                             timings: dict[str, Any]) -> None:
+                             timings: dict[str, Any],
+                             message: dict[str, Any] | None = None,
+                             finish_reason: str = "",
+                             choices: list[dict[str, Any]] | None = None) -> None:
         specs = [s for s in self.specs if "after_response" in s.events and self._matches(s, model, path)]
         if not specs:
             return
         task = asyncio.create_task(self._after(request_id, model, path, client, status, usage,
-                                               text, timings, specs))
+                                               text, timings, message, finish_reason, choices,
+                                               specs))
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
     async def _after(self, request_id: str, model: str, path: str, client: str, status: int,
                      usage: dict[str, Any] | None, text: str, timings: dict[str, Any],
+                     message: dict[str, Any] | None, finish_reason: str,
+                     choices: list[dict[str, Any]] | None,
                      specs: list[HookConfig]) -> None:
+        msg = message if isinstance(message, dict) else {"role": "assistant", "content": text}
+        entries = choices if isinstance(choices, list) and choices else [
+            {"index": 0, "finish_reason": finish_reason, "text": text, "message": msg}]
+        first = entries[0] if isinstance(entries[0], dict) else {}
+        first_msg = first.get("message") if isinstance(first.get("message"), dict) else msg
+        # ``message`` is the assembled assistant turn (content, thinking and
+        # tool calls) of choice 0; ``choices`` holds every choice of an n > 1
+        # response.  The flat fields mirror choice 0 so a hook needs no shape
+        # knowledge for the common case, and ``text`` stays the full text for
+        # hooks written against the older payload.
         payload_common = {
             "protocol": 1,
             "kind": "hook",
@@ -203,7 +219,13 @@ class HookManager:
             "response": {
                 "status": status,
                 "usage": usage or {},
-                "text": text[:65536],
+                "finish_reason": first.get("finish_reason") or finish_reason,
+                "text": first.get("text", text),
+                "content": first_msg.get("content") or "",
+                "reasoning": first_msg.get("reasoning_content") or "",
+                "tool_calls": first_msg.get("tool_calls") or [],
+                "message": first_msg,
+                "choices": entries,
                 "timings": timings,
             },
         }

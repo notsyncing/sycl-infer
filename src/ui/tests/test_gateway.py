@@ -279,3 +279,105 @@ async def test_non_stream_reports_the_hook_diff_in_a_header(tmp_path):
         assert res.headers["x-ui-hooks"] == "inject"
     finally:
         await client.close()
+
+
+AFTER_RESPONSE = """
+import json, os
+from sycl_infer_ui.plugin import hook, main
+
+@hook("after_response")
+def note(resp, ctx):
+    with open(os.environ["AFTER_OUT"], "w", encoding="utf-8") as f:
+        json.dump(resp, f, ensure_ascii=False)
+
+if __name__ == "__main__":
+    main()
+"""
+
+
+def after_spec(path, out_file):
+    return HookConfig(name="after", path=str(path), events=["after_response"],
+                      timeout_ms=5000, env={"AFTER_OUT": str(out_file)})
+
+
+async def test_after_response_gets_the_full_streamed_message(tmp_path):
+    out_file = tmp_path / "after.json"
+    script = tmp_path / "after.py"
+    script.write_text(AFTER_RESPONSE, encoding="utf-8")
+    frames = [
+        b'data: {"choices":[{"delta":{"reasoning_content":"think "}}]}\n\n',
+        b'data: {"choices":[{"delta":{"content":"call"}}]}\n\n',
+        b'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function",'
+        b'"function":{"name":"lookup","arguments":"{\\"q\\":"}}]}}]}\n\n',
+        b'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"1}"}}]}}]}\n\n',
+        b'data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}\n\n',
+        b"data: [DONE]\n\n",
+    ]
+
+    async def handler(request):
+        return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                              stream=Chunks(frames))
+
+    client = RouterClient("http://router", transport=httpx.MockTransport(handler))
+    hm = HookManager([after_spec(script, out_file)])
+    gw = Gateway(UIConfig(), client, Metrics(), hm)
+    try:
+        res = await gw.handle(make_request(b'{"model":"m","messages":[],"stream":true}'),
+                              "/v1/chat/completions")
+        await read_response(res)
+        await hm.wait_pending(15)
+    finally:
+        await client.close()
+    resp = json.loads(out_file.read_text(encoding="utf-8"))
+    assert resp["status"] == 200
+    assert resp["finish_reason"] == "tool_calls"
+    assert resp["text"] == "think call"
+    assert resp["content"] == "call"
+    assert resp["reasoning"] == "think "
+    assert resp["tool_calls"] == [{"id": "call_1", "type": "function",
+                                  "function": {"name": "lookup", "arguments": "{\"q\":1}"}}]
+    assert resp["message"] == {"role": "assistant", "content": "call",
+                               "reasoning_content": "think ",
+                               "tool_calls": resp["tool_calls"]}
+
+
+async def test_after_response_gets_a_non_streamed_message(tmp_path):
+    out_file = tmp_path / "after.json"
+    script = tmp_path / "after.py"
+    script.write_text(AFTER_RESPONSE, encoding="utf-8")
+    body = {
+        "id": "x",
+        "choices": [{
+            "index": 0,
+            "finish_reason": "tool_calls",
+            "message": {
+                "role": "assistant",
+                "content": "answer",
+                "reasoning_content": "hmm",
+                "tool_calls": [{"id": "call_2", "type": "function",
+                                "function": {"name": "f", "arguments": "{}"}}],
+            },
+        }],
+        "usage": {"prompt_tokens": 3, "completion_tokens": 4},
+    }
+
+    async def handler(request):
+        return httpx.Response(200, json=body)
+
+    client = RouterClient("http://router", transport=httpx.MockTransport(handler))
+    hm = HookManager([after_spec(script, out_file)])
+    gw = Gateway(UIConfig(), client, Metrics(), hm)
+    try:
+        res = await gw.handle(make_request(b'{"model":"m","messages":[]}'), "/v1/chat/completions")
+        await read_response(res)
+        await hm.wait_pending(15)
+    finally:
+        await client.close()
+    resp = json.loads(out_file.read_text(encoding="utf-8"))
+    assert resp["status"] == 200
+    assert resp["finish_reason"] == "tool_calls"
+    assert resp["text"] == "hmmanswer"
+    assert resp["content"] == "answer"
+    assert resp["reasoning"] == "hmm"
+    assert resp["tool_calls"][0]["id"] == "call_2"
+    assert resp["message"]["content"] == "answer"

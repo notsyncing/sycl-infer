@@ -1,3 +1,5 @@
+import json
+
 import pytest
 
 from sycl_infer_ui.config import HookConfig
@@ -32,13 +34,13 @@ if __name__ == "__main__":
 """
 
 AFTER = """
-import os
+import json, os
 from sycl_infer_ui.plugin import hook, main
 
 @hook("after_response")
 def note(resp, ctx):
     with open(os.environ["AFTER_OUT"], "w", encoding="utf-8") as f:
-        f.write(f"{resp['status']}:{resp['usage'].get('prompt', 0)}:{resp['timings'].get('ttft_ms')}")
+        json.dump(resp, f, ensure_ascii=False)
 
 if __name__ == "__main__":
     main()
@@ -101,17 +103,49 @@ async def test_model_filter(tmp_path):
     assert out.names == []
 
 
-async def test_after_response_sees_the_result(tmp_path):
-    out_file = tmp_path / "after.txt"
+async def test_after_response_sees_the_full_result(tmp_path):
+    out_file = tmp_path / "after.json"
     path = tmp_path / "after.py"
     path.write_text(AFTER, encoding="utf-8")
     hm = HookManager([spec(path, name="after", events=["after_response"],
                           env={"AFTER_OUT": str(out_file)})])
+    message = {
+        "role": "assistant",
+        "content": "the answer",
+        "reasoning_content": "the thinking",
+        "tool_calls": [{"id": "call_1", "type": "function",
+                        "function": {"name": "lookup", "arguments": "{\"q\":1}"}}],
+    }
     hm.spawn_after_response(request_id="r", model="m", path="/v1/chat/completions",
                             client="api", status=200, usage={"prompt": 5},
-                            text="hi", timings={"ttft_ms": 12.5})
+                            text="the thinkingthe answer", timings={"ttft_ms": 12.5},
+                            message=message, finish_reason="tool_calls")
     await hm.wait_pending(15)
-    assert out_file.read_text(encoding="utf-8") == "200:5:12.5"
+    resp = json.loads(out_file.read_text(encoding="utf-8"))
+    assert resp["status"] == 200
+    assert resp["usage"] == {"prompt": 5}
+    assert resp["timings"] == {"ttft_ms": 12.5}
+    assert resp["finish_reason"] == "tool_calls"
+    assert resp["text"] == "the thinkingthe answer"
+    assert resp["content"] == "the answer"
+    assert resp["reasoning"] == "the thinking"
+    assert resp["tool_calls"][0]["function"]["arguments"] == "{\"q\":1}"
+    assert resp["message"] == message
+
+
+async def test_after_response_text_is_not_truncated(tmp_path):
+    out_file = tmp_path / "after.json"
+    path = tmp_path / "after.py"
+    path.write_text(AFTER, encoding="utf-8")
+    hm = HookManager([spec(path, name="after", events=["after_response"],
+                          env={"AFTER_OUT": str(out_file)})])
+    text = "0123456789" * 10_000  # 100k chars, past the old 64 KiB cap
+    hm.spawn_after_response(request_id="r", model="m", path="/v1/chat/completions",
+                            client="api", status=200, usage=None, text=text, timings={})
+    await hm.wait_pending(15)
+    resp = json.loads(out_file.read_text(encoding="utf-8"))
+    assert resp["text"] == text
+    assert len(resp["text"]) == 100_000
 
 
 APPEND = """

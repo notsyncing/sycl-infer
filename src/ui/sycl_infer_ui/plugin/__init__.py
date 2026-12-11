@@ -194,7 +194,8 @@ def dispatch(payload: dict[str, Any], script: str | None = None) -> dict[str, An
         event = payload.get("event", "")
         ctx = _Context(payload.get("context") or {})
         if event == "after_response":
-            # The first argument is the finished response, not a request.
+            # The first argument is the finished response, not a request:
+            # text/content/reasoning/tool_calls/message plus usage and timings.
             resp = payload.get("response") or {}
             for fn in _HOOKS.get(script, {}).get(event, []):
                 fn(resp, ctx)

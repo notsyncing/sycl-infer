@@ -668,7 +668,7 @@ stdout 一个 JSON：
 
 规则：
 
-* 请求/响应各 1 MiB 上限，消息数 512 上限；超限按错误处理。
+* `before_request` 改写后的请求体 1 MiB 上限、消息数 512 上限；脚本输出受 `max_output_bytes` 限制。`after_response` 的响应全文不截断。
 * 脚本只能改请求体，不能改目标 router 地址、认证头或 UI 的监听配置。
 * Hook 按 `order` 链式执行，后一个看到前一个的结果。
 * 子进程模式超时 kill 进程组；`in_process` 模式无法强制超时，只适用于可信脚本（在文档与
@@ -678,7 +678,22 @@ stdout 一个 JSON：
 
 #### 5.10.4 `after_response`
 
-在响应完整发送后作为后台任务执行，参数含 `status`、`usage`、最终文本（截断）、时序。
+在响应完整发送后作为后台任务执行，流式与非流式响应都会触发。`response` 是本次响应的
+全文，不截断：
+
+| 字段 | 说明 |
+|---|---|
+| `status` | 上游 HTTP 状态（客户端中途断开记 499） |
+| `usage` | usage 对象（`prompt` / `completion` / `cached` / `reasoning`） |
+| `finish_reason` | OpenAI 的结束原因（`stop`、`length`、`tool_calls` 等） |
+| `text` | choice 0 按生成顺序拼接的全部文本（思考 + 正文） |
+| `content` | choice 0 的最终答案正文 |
+| `reasoning` | choice 0 的思考过程（`reasoning_content` / `reasoning`） |
+| `tool_calls` | choice 0 聚合后的工具调用列表（流式分片按 `index` 合并） |
+| `message` | choice 0 组装好的 assistant 消息：`role`、`content`、可选 `reasoning_content` 与 `tool_calls` |
+| `choices` | 每个 choice 一条：`index`、`finish_reason`、`text`、`message`（`n > 1` 时不会被合并） |
+| `timings` | 时序（TTFT、decode/prefill tok/s、总耗时等；非流式只有 `duration_ms`） |
+
 它的返回值只用于记录 `notes`，不能修改已发出的响应。它不阻塞流。
 
 #### 5.10.5 使用项目的 Python 绑定
