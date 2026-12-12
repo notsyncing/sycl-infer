@@ -116,6 +116,7 @@ qsa_score_launch = tests/backend/gpu/kernels/test_kernel_units_moe_qsa.cpp
 qsa_sinfo_launch = tests/backend/gpu/kernels/test_kernel_units_moe_qsa.cpp
 qsa_sinfo_multi_launch = tests/backend/gpu/kernels/test_kernel_units_moe_qsa.cpp
 qsa_topk_launch = tests/backend/gpu/kernels/test_kernel_units_moe_qsa.cpp
+qsa_topk_par_launch = tests/backend/gpu/kernels/test_kernel_units_moe_qsa.cpp
 qsa_indexer_batch_launch = tests/backend/gpu/kernels/test_kernel_units_moe_qsa.cpp
 qsa_idx_update_batch_launch = tests/backend/gpu/kernels/test_kernel_units_moe_qsa.cpp
 qsa_score_rows_launch = tests/backend/gpu/kernels/test_kernel_units_moe_qsa.cpp

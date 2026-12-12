@@ -4,6 +4,7 @@
 #include <sycl/sycl.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -709,6 +710,92 @@ static void test_qsa(queue & q) {
     free(d_qa, q); free(d_pool, q); free(d_sc, q); free(d_scores, q); free(d_pools, q);
 }
 
+// PF_QSA_TOPK_PAR: the multi-work-group exact radix select must be
+// byte-identical to the single-work-group oracle at every n_pool, and must be
+// materially faster at 1M depth.  `rnd` draws from a 16-bit hash, so the
+// 262144-pool case is full of score ties - the index tie-break is exercised.
+static void test_qsa_topk_par(queue & q) {
+    const int n_top = 512, kp = 4;
+    const int cases[] = {32768, 65536, 262144};
+    bool all_ok = true;
+    for (int ci = 0; ci < 3; ci++) {
+        const int n_pool = cases[ci];
+        const int n_vis = n_pool * kp;
+        std::vector<float> s(n_pool);
+        for (int i = 0; i < n_pool; i++) s[i] = rnd(i + 9000);
+        float * d_scores = dev<float>(q, n_pool);
+        up(q, d_scores, s);
+        const int nsel = n_top * kp + (n_vis - (n_vis / kp) * kp);
+        int32_t * dp_old = dev<int32_t>(q, 512), *ds_old = dev<int32_t>(q, nsel);
+        int32_t * dp_par = dev<int32_t>(q, 512), *ds_par = dev<int32_t>(q, nsel);
+        uint32_t * hist = dev<uint32_t>(q, 512);
+        uint64_t * pref = dev<uint64_t>(q, 1);
+        int32_t * rem = dev<int32_t>(q, 1), *cnt = dev<int32_t>(q, 1);
+
+        qsa_topk_launch(q, d_scores, n_pool, n_top, kp, n_vis, dp_old, ds_old, 1);
+        qsa_topk_par_launch(q, d_scores, n_pool, n_top, kp, n_vis, dp_par, ds_par, 1, hist, pref, rem, cnt);
+        q.wait();
+        std::vector<int32_t> po(512), pp(512), so(nsel), sp(nsel);
+        dn(q, po, dp_old);
+        dn(q, pp, dp_par);
+        dn(q, so, ds_old);
+        dn(q, sp, ds_par);
+
+        // Host oracle.  The selector clamps negative scores to 0 (qsa_rank_key),
+        // then ranks by (score desc, pool index asc).
+        std::vector<int> order(n_pool);
+        for (int i = 0; i < n_pool; i++) order[i] = i;
+        std::sort(order.begin(), order.end(), [&](int a, int b) {
+            const float va = std::max(s[a], 0.f), vb = std::max(s[b], 0.f);
+            if (va != vb) return va > vb;
+            return a < b;
+        });
+        std::vector<int32_t> epools(order.begin(), order.begin() + n_top);
+        std::sort(epools.begin(), epools.end());
+        bool ok = true;
+        const int npool = n_vis / kp;
+        for (int i = 0; i < n_top; i++) {
+            ok = ok && pp[i] == epools[i] && po[i] == epools[i];
+        }
+        for (int j = 0; j < nsel; j++) {
+            const int32_t e = j < n_top * kp ? epools[j / kp] * kp + (j % kp)
+                                             : npool * kp + (j - n_top * kp);
+            ok = ok && sp[j] == e && so[j] == e;
+        }
+        std::printf("%-30s n_pool=%-6d %s", "qsa_topk_par_launch", n_pool, ok ? "OK" : "FAIL");
+        // Timings at the 1M-relevant shape: warm, then best batch average.
+        if (n_pool == 262144) {
+            const int reps = 20;
+            for (int r = 0; r < 3; r++) qsa_topk_launch(q, d_scores, n_pool, n_top, kp, n_vis, dp_old, ds_old, 1);
+            q.wait();
+            auto t0 = std::chrono::high_resolution_clock::now();
+            for (int r = 0; r < reps; r++) qsa_topk_launch(q, d_scores, n_pool, n_top, kp, n_vis, dp_old, ds_old, 1);
+            q.wait();
+            auto t1 = std::chrono::high_resolution_clock::now();
+            for (int r = 0; r < 3; r++)
+                qsa_topk_par_launch(q, d_scores, n_pool, n_top, kp, n_vis, dp_par, ds_par, 1, hist, pref, rem, cnt);
+            q.wait();
+            auto t2 = std::chrono::high_resolution_clock::now();
+            for (int r = 0; r < reps; r++)
+                qsa_topk_par_launch(q, d_scores, n_pool, n_top, kp, n_vis, dp_par, ds_par, 1, hist, pref, rem, cnt);
+            q.wait();
+            auto t3 = std::chrono::high_resolution_clock::now();
+            const double ms_old = std::chrono::duration<double, std::milli>(t1 - t0).count() / reps;
+            const double ms_par = std::chrono::duration<double, std::milli>(t3 - t2).count() / reps;
+            std::printf("  single-WG=%.3f ms par=%.3f ms (%.2fx)", ms_old, ms_par, ms_par > 0 ? ms_old / ms_par : 0.0);
+        }
+        std::printf("\n");
+        all_ok = all_ok && ok;
+        if (!ok) g_fail++;
+        free(d_scores, q); free(dp_old, q); free(ds_old, q); free(dp_par, q); free(ds_par, q);
+        free(hist, q); free(pref, q); free(rem, q); free(cnt, q);
+    }
+    if (all_ok) {
+        std::printf("%-30s all n_pool byte-identical\n", "qsa_topk_par_launch");
+    }
+}
+
+
 // PF_QSA_PF_SEL_DEV batch/rows selectors: compared to the single-token forms
 // (the oracle ladder - the single indexer/update/score/topk already have their
 // own model-free tests above).
@@ -1008,6 +1095,7 @@ int main() {
         test_moe_down_corr(q);
         test_mtp(q);
         test_qsa(q);
+        test_qsa_topk_par(q);
         test_qsa_indexer(q);
         test_qsa_idx_update(q);
         test_qsa_indexer_batch(q);

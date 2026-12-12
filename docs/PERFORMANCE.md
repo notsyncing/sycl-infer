@@ -501,14 +501,15 @@ every pooled indexer key per row (O(depth) per token, O(depth^2) over prefill), 
 `MVMB=4000` the routed experts are streamed over PCIe (4.4.3.4), so the cumulative rate decays
 from ~315 tok/s on the first chunk to **174 tok/s** over the run.
 
-**1M decode, measured** (32 greedy steps): **258.5 ms/step at `MVMB=4000`**, **291 ms/step at
-`MVMB=16000`** - the bank does not help decode (if anything it is slightly worse this run), because
-the step is **selector-bound**.  The device selector is only **1.2x** over the host-selector cell
-above (3.24 tok/s / 309 ms), not the ~60-100 ms extrapolating 64k/128k suggested: it is the same
-**O(depth) scan on the card** (41.7 ms at 64k -> 62.2 at 128k -> ~260-290 at 1M).  Expert streaming
-is *not* the 1M decode wall either (16k decode moves only 41.4 -> 47.0 ms across `MVMB` 22000 ->
-4000).  So **1M decode stays selector-bound**; a hierarchical/approximate selector is the next step,
-not a smaller KV or a bigger bank.
+**1M decode, measured** (32 greedy steps): **258.5 ms/step at `MVMB=4000`** (old top-k) and
+**251.3 ms/step = 3.98 tok/s at `MVMB=16000` with the parallel exact top-k** - the best 1M decode.
+At the same bank the parallel top-k takes **291 -> 251 ms (1.16x)**, and it is *exact* (byte-identical
+`sel`), so this is pure de-costing, not approximation; the bank alone did not help decode (291 ms at
+16000 with the old single-work-group top-k).  Decode is still **selector-bound**: the device selector
+is O(depth) on the card (41.7 ms at 64k -> 62.2 at 128k -> ~250 at 1M), and after the exact top-k the
+remaining term is the **score scan** (262k pools x 128 dim x heads).  Expert streaming is not the wall
+(16k decode moves only 41.4 -> 47.0 ms across `MVMB` 22000 -> 4000).  Going below ~250 ms needs an
+*approximate* hierarchical score (the top-k is already exact); the exact path is the safe default.
 
 ### 4.4.3.4 Long-context prefill: the PCIe-stream residency knee (and the 1M bank)
 
@@ -517,8 +518,8 @@ there the prefill re-streamed the non-resident experts from pinned host USM over
 (174.2 tok/s).  **That guess was too conservative - 1M fits far more bank.**  A 1M-sized footprint
 takes `MVMB=16000` (178 slots/layer, 7.8 GiB, >2 GB free/card) and even `MVMB=22000` (245/256 slots,
 10.8 GiB, but only ~0.4 GB free on gpu1).  Re-running the full 1M at `MVMB=16000` gives **pp 228.5
-tok/s (vs 174.2, 1.31x)** with decode flat at ~291 ms (selector-bound).  Below the knee prefill is
-PCIe-bound, above it compute-bound.
+tok/s (vs 174.2, 1.31x)**; decode is 291 ms with the old top-k and **251 ms** with the parallel exact
+top-k (4.4.3.3).  Below the knee prefill is PCIe-bound, above it compute-bound.
 
 A warm 16k `MVMB` sweep (same map, f16, KV resident) isolates the knee:
 

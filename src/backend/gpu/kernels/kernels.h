@@ -391,6 +391,15 @@ void qsa_score_launch(sycl::queue & q, const float * qact, const sycl::half * po
                       float inv, float * scores);
 void qsa_topk_launch(sycl::queue & q, const float * scores, int n_pool, int n_top, int kp, int n_vis, int32_t * pools,
                      int32_t * sel, int expand_tokens = 1);
+// Exact multi-work-group form of qsa_topk_launch.  Same cutoff, same selected
+// pools and same `sel` expansion (byte-identical output), but the 8 radix
+// passes run across all Xe cores instead of one work-group, which is the point
+// at 1M depth.  Scratch is `qsa_state::dev_buf` (two 256-bin histograms, pref/
+// rem, gather counter); hist must hold 512 uint32_t (two 256-bin buffers).  The
+// caller falls back to qsa_topk_launch when the scratch is null.
+void qsa_topk_par_launch(sycl::queue & q, const float * scores, int n_pool, int n_top, int kp, int n_vis,
+                         int32_t * pools, int32_t * sel, int expand_tokens, uint32_t * hist, uint64_t * pref,
+                         int32_t * rem, int32_t * cnt);
 // PF_QSA_PF_SEL_DEV: the whole QSA selector for a prefill chunk on the device,
 // so the host no longer drains the queue between the layer's rope and `wo`.
 // The indexer projection is batched over the chunk's tokens (raw key, plus

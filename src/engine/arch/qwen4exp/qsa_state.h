@@ -196,6 +196,16 @@ struct qsa_state {
         int32_t * htab = nullptr; // pinned staging for the one-time table copy
         float * scores = nullptr; // PF_QSA_SEL_DEV: per-pool selector scores [max_seq/kp+1]
         int32_t * dpools = nullptr; // PF_QSA_SEL_DEV: selected pool ids
+        // PF_QSA_TOPK_PAR scratch for the multi-work-group exact radix select:
+        // two global 256-bin histograms (double-buffered so each pass's finalize
+        // zeroes the next buffer and no separate memset launch is needed), the
+        // radix prefix/remaining counters, and the gather's global slot counter.
+        // One set per device; the decode selector and the prefix are enqueued in
+        // order.
+        uint32_t * thist = nullptr; // [2][256]
+        uint64_t * tpref = nullptr; // [1]
+        int32_t * trem = nullptr;   // [1]
+        int32_t * tcnt = nullptr;   // [1]
         // PF_QSA_PF_SEL_DEV: the *current* layer's selector pool, staged to the
         // device for the score kernel and overwritten per layer.  The host pool
         // is authoritative (the host update runs every chunk), so this is one

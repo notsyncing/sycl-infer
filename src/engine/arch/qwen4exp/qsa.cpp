@@ -578,7 +578,13 @@ void engine::qsa_idx_device_chain(int a, const layer_t & L, int dev, int slot, i
     const int n_top = std::min(n_pool_vis, n_pool_max);
     if (n_top > 0) {
         qsa_score_launch(q, b.q, sd.pool, n_pool_vis, id, q4_hp(hp).idx_n_head, 1.0f / std::sqrt((float)id), d.scores);
-        qsa_topk_launch(q, d.scores, n_pool_vis, n_top, kp, n_vis, d.dpools, d.dsel, q4x_.qsa.pooled ? 0 : 1);
+        const bool par = si::env::i32("PF_QSA_TOPK_PAR", 1) != 0 && d.thist && d.tpref && d.trem && d.tcnt;
+        if (par) {
+            qsa_topk_par_launch(q, d.scores, n_pool_vis, n_top, kp, n_vis, d.dpools, d.dsel, q4x_.qsa.pooled ? 0 : 1,
+                                d.thist, d.tpref, d.trem, d.tcnt);
+        } else {
+            qsa_topk_launch(q, d.scores, n_pool_vis, n_top, kp, n_vis, d.dpools, d.dsel, q4x_.qsa.pooled ? 0 : 1);
+        }
     }
 }
 
@@ -909,6 +915,12 @@ void engine::qsa_devattn_ensure(int dev) {
     const int npool_cap = q4x_.qsa.max_seq / per + 2;
     d.scores = (float *)dev_alloc_on(dev, (size_t)npool_cap * sizeof(float));
     d.dpools = (int32_t *)dev_alloc_on(dev, (size_t)npool_cap * sizeof(int32_t));
+    // PF_QSA_TOPK_PAR: global scratch for the multi-work-group exact radix
+    // select (histogram, prefix/remaining, gather counter).
+    d.thist = (uint32_t *)dev_alloc_on(dev, 512 * sizeof(uint32_t));
+    d.tpref = (uint64_t *)dev_alloc_on(dev, sizeof(uint64_t));
+    d.trem = (int32_t *)dev_alloc_on(dev, sizeof(int32_t));
+    d.tcnt = (int32_t *)dev_alloc_on(dev, sizeof(int32_t));
     if (q4x_.qsa.pf_staged) {
         const int stage_pools = q4x_.qsa.max_seq / per + 2;
         d.pool_stage = (sycl::half *)dev_alloc_on(
@@ -918,6 +930,7 @@ void engine::qsa_devattn_ensure(int dev) {
     const int npool_scratch = kMaxB * kMaxT / per + 2;
     d.poolf = (float *)dev_alloc_on(dev, (size_t)npool_scratch * (size_t)q4_hp(hp).idx_head_dim * sizeof(float));
     if (!d.ck || !d.cv || !d.dsel || !d.dcounts || !d.tab || !d.htab || !d.scores || !d.dpools || !d.poolf
+        || !d.thist || !d.tpref || !d.trem || !d.tcnt
         || (q4x_.qsa.pf_staged && !d.pool_stage) || (kscales && !d.cks) || (vscales && !d.cvs)) {
         throw std::runtime_error("qwen4exp: QSA Stage 2 scratch allocation failed");
     }
