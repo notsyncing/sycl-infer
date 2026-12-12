@@ -29,7 +29,13 @@
 // output head is nextn.hc_head_{norm,down,up}, the analogue of the trunk's
 // output_hc_*; the collapsed n_embd hidden then reads the shared LM head.
 #include <cstdint>
+#include <functional>
 #include <vector>
+
+#include <sycl/sycl.hpp>
+
+#include "kernels.h"
+#include "model_types.h"
 
 namespace si {
 
@@ -56,6 +62,125 @@ struct q4_mtp_state {
 
     bool use_cycle = false;
 };
+
+// ---------------------------------------------------------------------------
+// Phase 2: the draft step on the device.  It runs the same one-block arithmetic
+// as the host reference above through the shared GPU kernels (HC norm/mix/
+// combine, the raw GEMV, dense paged attention, the router/CSR/grouped expert
+// GEMMs and the shared expert), with a private f16 KV ring, and reads the shared
+// LM head on the primary device.  The draft block's tensors are uploaded once
+// (they live outside `model::layers`, so the generic upload never sees them).
+struct q4_mtp_gpu_state {
+    int dev = 1; // backend the draft block runs on (the LM head stays on 0)
+    int cap = 0, max_blocks = 0;
+    int hc = 0, hc_dim = 0, low_rank = 0, n_embd = 0, n_head = 0, n_head_kv = 0, head_dim = 0;
+    int n_vocab = 0, n_rot = 0, n_ff = 0, n_expert = 0, top_k = 0, n_ff_exp = 0;
+    float attn_scale = 0, eps = 0, rope_base = 0;
+
+    // private f16 KV ring + identity block table
+    sycl::half * kv_k = nullptr, * kv_v = nullptr;
+    int32_t * tables = nullptr;
+    // host USM step_info (kernels read it)
+    step_info * info = nullptr;
+
+    // device scratch (one row)
+    float * cat = nullptr;    // [hc][2*n_embd]
+    float * res = nullptr;    // [hc*n_embd]
+    float * xn = nullptr;     // [hc*n_embd]
+    float * lo = nullptr;     // [low_rank]
+    float * gate = nullptr;   // [hc*n_embd]
+    float * inj = nullptr;    // [hc]
+    float * mixed = nullptr;  // [n_embd]
+    float * qbuf = nullptr;   // [n_head*2*head_dim]
+    float * kbuf = nullptr;   // [n_head_kv*head_dim]
+    float * vbuf = nullptr;
+    float * attn_out = nullptr; // [n_head*head_dim]
+    float * partials = nullptr; // [n_head*nsp*(2+head_dim)]
+    float * block = nullptr;    // [n_embd]
+    float * sh = nullptr;       // [2*n_ff]
+    float * shout = nullptr;    // [n_embd]
+    float * hout = nullptr;     // [n_embd] on `dev`
+    float * hout0 = nullptr;    // [n_embd] on device 0
+    float * logits = nullptr;   // [n_vocab] on device 0
+    int32_t * argmax = nullptr; // [1] on device 0
+    float * moe_logits = nullptr;
+    int32_t * ids = nullptr, *csr_off = nullptr, *csr_cur = nullptr, *csr_active = nullptr, *csr_pair = nullptr,
+              *csr_nact = nullptr, *slot_map = nullptr;
+    float * wts = nullptr, *moe_h = nullptr, *moe_acc = nullptr;
+    // verify-head scratch on the primary device (the trunk HC head + LM head)
+    float * vxn0 = nullptr, *vlo0 = nullptr, *vgate0 = nullptr;
+    float * vlogits = nullptr; // [8][n_vocab]
+    int vn = 0;                // rows in the current verify
+
+    // device weights
+    std::vector<void *> owned;
+    const void *wq = nullptr, *wk = nullptr, *wv = nullptr, *wo = nullptr;
+    const void *ffn_gate = nullptr, *ffn_up = nullptr, *ffn_down = nullptr;
+    const void *eh_proj = nullptr, *out_head = nullptr;
+    const float *enorm = nullptr, *hnorm = nullptr, *q_norm = nullptr, *k_norm = nullptr;
+    const float *enorm_host = nullptr, *hnorm_host = nullptr;
+    const float *hca_norm = nullptr, *hcf_norm = nullptr, *hc_head_norm = nullptr;
+    const void *hca_down = nullptr, *hca_up = nullptr, *hca_inject = nullptr;
+    const void *hcf_down = nullptr, *hcf_up = nullptr, *hcf_inject = nullptr;
+    const void *hc_head_down = nullptr, *hc_head_up = nullptr;
+    const void *expert_g = nullptr, *expert_u = nullptr, *expert_d = nullptr;
+    size_t pg = 0, pu = 0, pd = 0;
+    uint32_t gt = 0, ut = 0, dt = 0;
+    const void *gate_inp = nullptr, *gate_inp_shexp = nullptr;
+    uint32_t gate_inp_type = 0, gate_inp_shexp_type = 0;
+    wt hca_inject_wt{}, hcf_inject_wt{}, eh_proj_wt{};
+
+    // gemv segment rings (the draft device and the primary device)
+    gemv_seg * segs = nullptr, *hsegs = nullptr;
+    gemv_seg * segs0 = nullptr, *hsegs0 = nullptr;
+    int seg_cap = 0, seg_used = 0;
+
+    std::vector<float> h_emb, h_enorm, h_cat, h_hprev;
+    // same-state reference snapshots (selftest / proofs)
+    std::vector<std::vector<float>> sv_gdn, sv_conv;
+    std::vector<float> sv_ple_hist;
+    std::vector<int32_t> sv_ple_prev;
+    int sv_ple_nhist = 0;
+};
+
+// Upload the draft block's weights and allocate the private KV/scratch.  `cap`
+// is the deepest position the ring must hold.  Returns false (and prints one
+// line) when the draft cannot be staged on `dev`.
+bool q4_mtp_gpu_init(engine & e, q4_mtp_gpu_state & st, int cap, int dev);
+void q4_mtp_gpu_free(engine & e, q4_mtp_gpu_state & st);
+
+// Teacher-forced commit of one prefix position (writes the private KV, no head).
+void q4_mtp_gpu_commit(engine & e, q4_mtp_gpu_state & st, int32_t tok, const float * h_prev_host, int pos);
+
+// One draft step at `pos`: the block + the NextN head + the shared LM head.
+// `h_prev_host` is the raw HC residual of the previous position (null = zeros).
+// The draft's own residual for the next step is written to h_next_host.
+// Returns the argmax token.
+int q4_mtp_gpu_step(engine & e, q4_mtp_gpu_state & st, int32_t tok, const float * h_prev_host, int pos,
+                    float * h_next_host);
+
+// Time one draft step's device span (a barrier pair around step), for the gate
+// measurement.  Returns milliseconds of device time.
+double q4_mtp_gpu_step_timed(engine & e, q4_mtp_gpu_state & st, int32_t tok, const float * h_prev_host, int pos,
+                             float * h_next_host, int * tok_out);
+
+// Verify/rollback (phase 2).  The verify is a batched forward of n consecutive
+// positions at `pos`; it leaves each row's logits in `st.vlogits` (device 0) and
+// snapshots the per-token recurrent state.  On a partial accept, roll back to
+// `j` (0-based last accepted row).
+void q4_mtp_verify(engine & e, q4_mtp_gpu_state & st, const std::vector<int> & toks, int pos);
+void q4_mtp_rollback(engine & e, q4_mtp_gpu_state & st, int j, const std::vector<int> & toks);
+// Whole pre-verify recurrent state (GDN slot 0, conv window, PLE history/ring).
+void q4_mtp_state_save(engine & e, q4_mtp_gpu_state & st);
+void q4_mtp_state_load(engine & e, q4_mtp_gpu_state & st);
+
+// Read one verify row's argmax (device -> host).
+int q4_mtp_verify_argmax(engine & e, q4_mtp_gpu_state & st, int row);
+
+// CLI speculative loop (greedy only), used by `gen --mtp`.  `gp.speculative_greedy()`
+// must hold.  Falls back to the plain generate when the draft is unavailable.
+std::vector<int> q4_mtp_generate(engine & e, const std::vector<int> & prompt, const struct gen_params & gp,
+                                 const std::function<bool(int)> & cb, std::vector<float> * first_logits);
 
 // True when the loaded model carries the bundled NextN block and
 // PF_Q4_MTP_DRAFT is set.

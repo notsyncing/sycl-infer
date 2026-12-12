@@ -538,6 +538,29 @@ measures only **~5.2 and ~10.0 GB/s** H2D across the two cards (PCIe 3.0 x8 and 
 ~10-12 GiB of bank, and with pooled KV a 1M cell has room to clear it: `MVMB=16000` is a safe
 long-context default (a run flag, not a profile field), not the 4000 that was shipped first.
 
+### 4.4.3.5 MTP / NextN speculative decode (short-context win)
+
+The 35B bundles the NextN draft block; `--mtp N` runs speculative decode on the model-owned direct
+path (device draft 4-5 ms/token, a `q4_forward(mode=2, N+1)` verify with exact GDN/conv/PLE
+rollback, and the decode-shaped expert kernels so the verify is not the M=8 prefill tile).  MTP vs
+plain, unique prose, same config both sides (2x A770, dense, `MVMB=16000`, Q8_0 sidecar):
+
+| depth | best k | acc/cycle | MTP ms/tok | plain ms/tok | ratio |
+|---:|---:|---:|---:|---:|---:|
+| 256 | 4 | 2.90 | 24.1 | 35.3 | **1.47x** |
+| 536 | 3 | 2.00 | 28.6 | 35.4 | 1.24x |
+| 1280 | 3 | 1.79 | 31.9 | 37.7 | 1.18x |
+| 2048 | 4 | 2.00 | 31.5 | 38.5 | 1.22x |
+
+The verify (~70 ms for 3-4 positions) is ~1.9 plain steps, but the cause is not the expert union
+(that is only ~2-3 ms/row): it is a fixed **oneDNN M>=2 int8 GEMM penalty** - M=1 (decode) uses the
+fast gemv-like kernel while any M>=2 takes the general `jit:gemm`, ~28 ms across the 40 layers and
+essentially M-independent (full residency and M-padding are both neutral; raw TB=8 is 3x worse).
+Removing it needs a native small-M int8 GEMM, so **~1.47x is the ceiling with the current kernels**.
+At k=4 the 2.9 accepted tokens/cycle pay for it; k=5 adds draft cost without acceptance.
+Correctness: same-state selftest 20/20, near-tie-only divergence.  Dense-only
+(`PF_QSA_POOL=0`/`PF_Q4_NOQSA=1`; pooled-QSA rollback above 2048 is deferred); `--mtp` off is inert.
+
 ### 4.5 On the Arc 140V (Lunar Lake), one card
 
 `--layer-map 0-39:gpu.0`, i8 KV, `PF_W4_GROUP=32 PF_W4_ALL=1 PF_PREFIX_CACHE=0`, u4 dense + u4

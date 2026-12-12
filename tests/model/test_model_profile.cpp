@@ -75,7 +75,7 @@ static bool same_rep(const model_profile & a, const model_profile & b) {
 }
 
 static bool same_spec(const model_profile & a, const model_profile & b) {
-    return a.spec.mtp == b.spec.mtp && a.spec.dflash == b.spec.dflash && a.spec.multimodal == b.spec.multimodal
+    return a.spec.mtp == b.spec.mtp && a.spec.mtp_owned == b.spec.mtp_owned && a.spec.dflash == b.spec.dflash && a.spec.multimodal == b.spec.multimodal
            && a.spec.mm_owned_prefill == b.spec.mm_owned_prefill && std::strcmp(a.spec.why, b.spec.why) == 0;
 }
 
@@ -258,6 +258,7 @@ int main() {
     CHECK(q4.vision == model_profile::vision_kind::qwen3vl,
           "qwen4exp uses the qwen3vl mmproj tower");
     CHECK(!q4.spec.mtp && !q4.spec.dflash && q4.spec.multimodal, "MTP/DFlash off, multimodal on");
+    CHECK(q4.spec.mtp_owned, "qwen4exp owns an opt-in NextN draft/verify path");
     CHECK(q4.spec.mm_owned_prefill, "qwen4exp owns the multimodal prefill chunker");
     CHECK(std::strlen(q4.spec.why) > 0u, "the unsupported capabilities carry a reason");
 

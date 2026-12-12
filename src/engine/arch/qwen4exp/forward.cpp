@@ -268,7 +268,8 @@ void engine::q4_alloc() {
     moe_u4_setup_all();
     q4_alloc_banks();
     q4_build_down_i8();
-    q4x_.qsa.on = q4_hp(hp).idx_kpool > 1 && q4_hp(hp).idx_top_k > 0 && max_seq > q4_hp(hp).idx_top_k && q4_hp(hp).idx_n_head > 0;
+    q4x_.qsa.on = q4_hp(hp).idx_kpool > 1 && q4_hp(hp).idx_top_k > 0 && max_seq > q4_hp(hp).idx_top_k
+                  && q4_hp(hp).idx_n_head > 0 && !si::env::flag("PF_Q4_NOQSA");
     if (q4x_.qsa.on) {
         q4x_.qsa.max_seq = max_seq;
         // Choose the selector-state layout by context depth.  The per-(layer,
@@ -1842,11 +1843,30 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
         q4x_.q4_dec_step_++;
     }
     const hparams & hp = m.hp;
+    // MTP phase-2 verify: per-token GDN snapshots + a batched head.  The flags
+    // live in step_info so the kernels read them on the device; QSA is off for
+    // an MTP run (dense attention), so no indexer state is advanced.
+    if (q4x_.q4_verify_on_ && mode != 0) {
+        d_info->pc_active = 1;
+        d_info->mtp_dt = 1;
+        d_info->mtp_dry = 0;
+        for (int i = 0; i < kPcMapLen; i++) {
+            d_info->pc_row_slot[i] = -1;
+        }
+        for (int t = 0; t < q4x_.q4_verify_n_ && t < kPcMapLen; t++) {
+            d_info->pc_row_slot[t] = t;
+        }
+    }
     const step_info * inf = d_info;
     const int hc = q4_hp(hp).hc_mult;
     const int hc_dim = hc * hp.n_embd;
     const int n_embd = hp.n_embd;
-    const int tb = q4_gemv_tb(mode, n_tok);
+    // The verify is a 3-4 token chunk.  `q4_gemv_tb` returns kMaxT for mode 2
+    // (the prompt's full-width rows), which pads every dense GEMV to 32 rows --
+    // 8-10x the useful work for a 3-token verify.  Use the same bucket a
+    // prefill tail of n tokens gets; the rows above n_real are padding the
+    // downstream state updates already mask.
+    const int tb = q4x_.q4_verify_on_ ? q4_gemv_tb(1, n_tok) : q4_gemv_tb(mode, n_tok);
     const int nblocks = (mode == 2 && n_tok > kMaxT) ? (n_tok + kMaxT - 1) / kMaxT : 1;
     const float inv_hc = 1.0f / (float)hc;
     const bool multi = multi_dev;
@@ -1975,7 +1995,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
     // static initialises on the FIRST call, which is the prefill (mode 1/2),
     // so the knob would be permanently false in this process.
     static const bool q4seg_on = si::env::flag("PF_Q4_SEGTIME");
-    const bool q4seg = q4seg_on && mode == 0;
+    const bool q4seg = q4seg_on && (mode == 0 || q4x_.q4_verify_on_);
     struct q4seg_ev {
         int stage;
         int dev;
@@ -2834,7 +2854,16 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             // reductions (same contract as the device PLE projection).
             static const bool ple_adev_on =
                     si::env::i32("PF_Q4_PLE_DEV", mp_ && mp_->policy.ple_device ? 1 : 0) != 0;
-            const bool ple_adev = ple_adev_on && !is_cpu(dev) && !inf->pc_active;
+            // The verify uses the host PLE path: the device chunk kernel's
+            // per-token window for a k+1 row differs from a single-token decode
+            // at row 0, which showed up as a QKV/conv difference at the layers
+            // after PLE.  The host path is the validated one and the verify is
+            // only k+1 tokens.
+            // Host PLE for the verify: it reproduced the plain decode exactly
+            // over 16 tokens (the device chunk kernel diverged a token later,
+            // at a near tie).  Cost is the same (the batched forward dominates).
+            const bool ple_adev = ple_adev_on && !is_cpu(dev) && (!inf->pc_active || inf->mtp_dt)
+                                  && !q4x_.q4_verify_on_;
             if (!ple_adev) {
                 to_host(dev, q4x_.q4_host_res_, b.res, (size_t)n_tok * hc_dim * sizeof(float));
             }
@@ -2899,7 +2928,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             std::vector<float> ple_hist_before;
             std::vector<int32_t> ple_prev_before;
             int ple_nhist_before = 0;
-            const bool ple_pc = inf->pc_active && q4x_.q4_ple_hist_ != nullptr;
+            const bool ple_pc = inf->pc_active && !q4x_.q4_verify_on_ && q4x_.q4_ple_hist_ != nullptr;
             if (ple_pc) {
                 const int hr = (q4_hp(hp).ple_conv - 1) * q4_hp(hp).ple_ngram;
                 const int hcd = q4_hp(hp).hc_mult * hp.n_embd;
@@ -3061,13 +3090,37 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             const size_t gdn_per = (size_t)hp.dt_rank * hp.d_state * hp.d_state;
             float * cs = (multi ? as_[(size_t)dev].conv_state : d_conv_state) + (size_t)gl * state_slots_ * conv_per;
             float * gs = (multi ? as_[(size_t)dev].gdn_state : d_gdn_state) + (size_t)gl * state_slots_ * gdn_per;
+            // MTP verify: keep this layer's raw conv taps for the k+1 rows so a
+            // partial accept can rebuild the 3-token conv window exactly.
+            if (q4x_.q4_verify_on_ && (int)dev < (int)q4x_.q4_verify_qsave_.size()
+                && q4x_.q4_verify_qsave_[(size_t)dev] != nullptr) {
+                const int cdim = hp.qkv_dim();
+                float * dst = q4x_.q4_verify_qsave_[(size_t)dev]
+                              + (size_t)gl * (size_t)q4x_.q4_verify_n_ * (size_t)cdim;
+                if (!is_cpu(dev)) {
+                    DQ(dev).memcpy(dst, QKV, (size_t)n_tok * (size_t)cdim * sizeof(float));
+                } else {
+                    std::memcpy(dst, QKV, (size_t)n_tok * (size_t)cdim * sizeof(float));
+                }
+            }
             // Prefix cache: the kernels snapshot the GDN state and conv window
             // at every completed 32-token block into the checkpoint pool that
             // pc_capture_begin filled.  The checkpoint is global (layer `gi`,
             // not the partition-local `gl`) and d_pc_states is host USM on the
             // multi-device path (host_act), so every partition can write it.
             pc_snap snap{};
-            if (pc_enabled && d_pc_states) {
+            const bool vfy = q4x_.q4_verify_on_ && (int)dev < (int)q4x_.q4_verify_hist_.size()
+                             && q4x_.q4_verify_hist_[(size_t)dev] != nullptr;
+            if (vfy) {
+                const int ngv = n_gdn_dev_[(size_t)dev];
+                const size_t perv = gdn_per + conv_per;
+                snap.base = q4x_.q4_verify_hist_[(size_t)dev];
+                snap.stride = (int64_t)ngv * (int64_t)perv;
+                snap.layer_off = (int64_t)gl * (int64_t)perv;
+                snap.gdn_per = (int32_t)gdn_per;
+                snap.conv_per = (int32_t)conv_per;
+                snap.cap_floats = (int64_t)q4x_.q4_verify_n_ * snap.stride + (int64_t)perv;
+            } else if (pc_enabled && d_pc_states) {
                 snap.base = d_pc_states;
                 snap.stride = (int64_t)pc_state_floats;
                 snap.layer_off = (int64_t)gi * ((int64_t)gdn_per + (int64_t)conv_per);
@@ -3141,7 +3194,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             const void * ksc = nullptr;
             const void * vsc = nullptr;
             kv_layer_ptrs(attn_idx, (const char *&)kp, (const char *&)vp, (const char *&)ksc, (const char *&)vsc);
-            const int nreal_call = (mode == 2) ? kMaxT : ((mode == 1) ? n_tok : 1);
+            const int nreal_call = (mode == 2) ? (q4x_.q4_verify_on_ ? n_tok : kMaxT) : ((mode == 1) ? n_tok : 1);
             ph_t = ph0(dev);
             be.qk_norm_rope(QBUF, KBUF, VBUF, wf32(dev, L.q_norm), wf32(dev, L.k_norm), kp, vp, d_tables, inf,
                             hp.n_head, hp.n_head_kv, hp.head_dim, hp.n_rot, hp.rope_base, rope_freqs_for(dev),
@@ -3879,7 +3932,13 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             // exact active count on the host; the one-pass path keeps the
             // decode's shape exactly as it was.
             const int n_act = two_pass ? std::min(hp.n_expert, (int)act.size()) : std::min(hp.n_expert, np);
-            const bool dec = (mode == 0);
+            // The verify is a 3-4 token chunk.  `mode 2` would select the
+            // prefill expert GEMMs (BM-tiled / grouped with a wide padded M),
+            // which pay a full tile for 3 real rows.  Run the few real rows
+            // through the decode-shaped expert kernels instead (M=1 per
+            // (token,expert) pair, np = n*top_k): same weight union, no tile
+            // padding.  `dec` otherwise only picks the expert kernels.
+            const bool dec = (mode == 0) || q4x_.q4_verify_on_;
             const bool grp_off = si::env::flag("PF_Q4_NOGRP") || si::env::flag("PF_Q4_NOGRP_DOWN");
             // The panel repack is a per-layer property (bank->q5sb); PF_Q4_Q5SB=0
             // selects the raw Q5_1 kernel for the A/B in the same binary.

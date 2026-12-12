@@ -14,6 +14,7 @@
 #include "cpu_types.h"
 #include "common/exit_codes.h"
 #include "engine.h"
+#include "arch/qwen4exp/mtp.h"
 #include "embedding/embedding_engine.h"
 #include "embedding/embedding_http.h"
 #include "guided.h"
@@ -651,6 +652,19 @@ int main(int argc, char ** argv) {
             return 1;
         }
 
+        // qwen4exp MTP phase 2 runs on the CLI direct path only.  The verify
+        // rolls the recurrent state back per token, which needs the dense
+        // attention path (no pooled/indexer QSA state to unwind), and the paged
+        // KV must cover the whole context.  These are correctness requirements
+        // for --mtp, not performance knobs; they only apply to `gen --mtp`.
+        if (cmd == "gen" && mtp_len > 0) {
+            setenv("PF_Q4_MTP_DRAFT", "1", 0);
+            char kb[16];
+            snprintf(kb, sizeof(kb), "%d", mtp_len);
+            setenv("PF_Q4_MTP_K", kb, 1);
+            setenv("PF_QSA_POOL", "0", 1);
+            setenv("PF_Q4_NOQSA", "1", 1);
+        }
         engine_config ec;
         ec.model_path = model_path;
         ec.max_seq = ctx;
@@ -991,7 +1005,11 @@ int main(int argc, char ** argv) {
             for (int rep = 0; rep < nrep; rep++) {
                 std::vector<int> tcopy = toks_orig;
                 const auto t0 = std::chrono::steady_clock::now();
-                e.generate(tcopy, gp, emit);
+                if (mtp_len > 0 && q4_mtp_enabled(e)) {
+                    q4_mtp_generate(e, tcopy, gp, emit, nullptr);
+                } else {
+                    e.generate(tcopy, gp, emit);
+                }
                 fputs(ub.flush().c_str(), stdout);
                 printf("\n");
                 const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();

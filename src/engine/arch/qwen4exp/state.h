@@ -197,6 +197,24 @@ struct qwen4exp_state {
     // The member functions that drive it stay on `engine`; the data lives here
     // because it is qwen4exp-only (see arch/qwen4exp/qsa_state.h).
     qsa_state qsa;
+
+    // ---- MTP phase 2: verify/rollback state -------------------------------
+    // The verify is a short batched forward (k+1 consecutive positions).  It
+    // snapshots the recurrent state per token (GDN via step_info::mtp_dt, conv
+    // via the raw QKV taps) so a partial accept can be rolled back exactly, and
+    // it writes every row's logits (padded to 8) for the accept test.  QSA is
+    // disabled for an MTP run (dense attention), so there is no indexer pool to
+    // roll back.
+    bool q4_verify_on_ = false;
+    int q4_verify_n_ = 0;
+    std::vector<float *> q4_verify_hist_;  // [dev] [n][ng][gdn_per+conv_per]
+    std::vector<float *> q4_verify_qsave_; // [dev] [ng][n][qkv_dim]
+    std::vector<float *> q4_verify_convsave_; // [dev] [ng][2][qkv_dim] pre-verify window
+    float * q4_verify_logits_ = nullptr;   // device 0 [8][n_vocab]
+    // pre-verify PLE history (host state): snapshot + restore for a partial accept
+    std::vector<float> q4_verify_ple_hist_;
+    std::vector<int32_t> q4_verify_ple_prev_;
+    int q4_verify_ple_nhist_ = 0;
 };
 
 } // namespace si

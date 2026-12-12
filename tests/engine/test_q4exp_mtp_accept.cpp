@@ -157,8 +157,20 @@ int main(int argc, char ** argv) {
     }
 
     // ---- draft head ----
+    const bool gpu_mode = getenv("PF_Q4_MTP_GPU") != nullptr;
     q4_mtp_state st;
-    q4_mtp_init(e, st, ctx + 8);
+    q4_mtp_gpu_state gst;
+    if (gpu_mode) {
+        const int gdev = getenv("PF_Q4_MTP_GPU_DEV") ? atoi(getenv("PF_Q4_MTP_GPU_DEV")) : 1;
+        clk::time_point gi = clk::now();
+        if (!q4_mtp_gpu_init(e, gst, ctx + 8, gdev)) {
+            fprintf(stderr, "GPU draft init failed\n");
+            return 1;
+        }
+        printf("gpu draft init %.1fs (dev %d)\n", ms_since(gi) / 1000.0, gdev);
+    } else {
+        q4_mtp_init(e, st, ctx + 8);
+    }
     std::vector<float> dh((size_t)hc_dim, 0.0f);
     const float * hprev = nullptr;
     const int K = 4;
@@ -171,12 +183,19 @@ int main(int argc, char ** argv) {
     int off_hit[4] = {0, 0, 0, 0};
     int off_tot[4] = {0, 0, 0, 0};
     double step_ms = 0.0;
+    double commit_ms = 0.0;
     long step_n = 0;
     int built = 0;
     auto commit_to = [&](int upto) {
         while (built < upto) {
             const float * h = built > 0 ? hid.data() + (size_t)(built - 1) * hc_dim : nullptr;
-            q4_mtp_commit(e, st, fed[(size_t)built], h, built);
+            if (gpu_mode) {
+                const auto c0 = clk::now();
+                q4_mtp_gpu_commit(e, gst, fed[(size_t)built], h, built);
+                commit_ms += ms_since(c0);
+            } else {
+                q4_mtp_commit(e, st, fed[(size_t)built], h, built);
+            }
             built++;
         }
     };
@@ -186,7 +205,9 @@ int main(int argc, char ** argv) {
     // head's own quality rather than a property of one greedy loop.
     for (int p = 16; p <= ctx - 2; p += K) {
         commit_to(p); // prefix 0..p-1, teacher-forced
-        q4_mtp_cycle_begin(e, st);
+        if (!gpu_mode) {
+            q4_mtp_cycle_begin(e, st);
+        }
         hprev = &hid[(size_t)(p - 1) * hc_dim];
         for (int j = 0; j < K; j++) {
             const int at = p + j;
@@ -194,10 +215,15 @@ int main(int argc, char ** argv) {
                 break;
             }
             const auto s0 = clk::now();
-            q4_mtp_step(e, st, fed[(size_t)at], hprev, at, lg.data(), dh.data());
+            int pred = 0;
+            if (gpu_mode) {
+                pred = q4_mtp_gpu_step(e, gst, fed[(size_t)at], hprev, at, dh.data());
+            } else {
+                q4_mtp_step(e, st, fed[(size_t)at], hprev, at, lg.data(), dh.data());
+                pred = argmax_f(lg.data(), nv);
+            }
             step_ms += ms_since(s0);
             step_n++;
-            const int pred = argmax_f(lg.data(), nv);
             const int want = nxt[(size_t)at]; // == fed[at+1]
             if (getenv("PF_Q4_MTP_TRACE") && p < nprompt && p % 64 == 16) {
                 printf("trace p=%d j=%d fed=%d(%s) pred=%d(%s) want=%d(%s) %s\n", p, j, fed[(size_t)at],
@@ -243,8 +269,14 @@ int main(int argc, char ** argv) {
         tt += tot[j];
         printf("step %d: %4d/%4d = %.1f%%\n", j, hit[j], tot[j], tot[j] ? 100.0 * hit[j] / tot[j] : 0.0);
     }
-    printf("all:  %4d/%4d = %.1f%%   (trunk %.1fs, draft %.1fs, %.2f ms/step over %ld steps)\n", th, tt,
-           tt ? 100.0 * th / tt : 0.0, trunk_s, draft_s, step_n ? step_ms / step_n : 0.0, step_n);
+    printf("all:  %4d/%4d = %.1f%%   (trunk %.1fs, draft %.1fs, %.2f ms/step over %ld steps%s)\n", th, tt,
+           tt ? 100.0 * th / tt : 0.0, trunk_s, draft_s, step_n ? step_ms / step_n : 0.0, step_n,
+           gpu_mode ? " GPU" : " host");
+    if (gpu_mode) {
+        printf("gpu commit: %.2f ms/step over %d commits (total %.1fs)\n", built ? commit_ms / built : 0.0, built,
+               commit_ms / 1000.0);
+        q4_mtp_gpu_free(e, gst);
+    }
     printf("step0 offset probe: pred==nxt[at-1] %.1f%%  nxt[at] %.1f%%  nxt[at+1] %.1f%%  nxt[at+2] %.1f%%\n",
            off_tot[0] ? 100.0 * off_hit[0] / off_tot[0] : 0.0, off_tot[1] ? 100.0 * off_hit[1] / off_tot[1] : 0.0,
            off_tot[2] ? 100.0 * off_hit[2] / off_tot[2] : 0.0, off_tot[3] ? 100.0 * off_hit[3] / off_tot[3] : 0.0);

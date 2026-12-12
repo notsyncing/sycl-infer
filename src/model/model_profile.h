@@ -257,6 +257,12 @@ struct model_profile {
     // user asks for the mechanism.
     struct spec_t {
         bool mtp = true;
+        // The architecture owns a NextN draft/verify path of its own (not the
+        // generic qwen35 seg_plan MTP).  `mtp` above still gates the generic
+        // path; this gates the model-owned one, and the runtime --mtp/spec flag
+        // is still required.  qwen4exp is the precedent (dense-attention verify
+        // with per-token recurrent rollback, CLI direct path only).
+        bool mtp_owned = false;
         bool dflash = true;
         bool multimodal = true;
         // A multimodal prompt must go through the model's own forward chunker.
