@@ -24,6 +24,7 @@ from typing import Any
 
 from .config import CapiEndpoint, HookConfig, PluginConfig
 from .plugin_runner import PluginTimeout, run_plugin
+from .shared import SharedStore
 
 log = logging.getLogger(__name__)
 
@@ -83,12 +84,16 @@ class HookOutcome:
 class HookManager:
     def __init__(self, specs: list[HookConfig], max_concurrency: int = 4,
                  plugin: PluginConfig | None = None,
-                 capi: Callable[[str], CapiEndpoint | None] | None = None) -> None:
+                 capi: Callable[[str], CapiEndpoint | None] | None = None,
+                 shared: SharedStore | None = None) -> None:
         self.specs = specs
         self.plugin = plugin
         # model id -> C API plane endpoint, so a hook can call the worker
         # that already holds the model instead of loading its own copy.
         self.capi = capi
+        # Cross-script state for this process's lifetime.  It is in-memory
+        # only: nothing is persisted and it is gone when the process exits.
+        self.shared = shared if shared is not None else SharedStore()
         self._sem = asyncio.Semaphore(max_concurrency)
         self._tasks: set[asyncio.Task[Any]] = set()
 
@@ -104,6 +109,9 @@ class HookManager:
             "path": path,
             "client": client,
             "started_at": datetime.now(UTC).isoformat(),
+            # A snapshot: the script returns its mutations and they are
+            # applied after it exits, never while it runs.
+            "shared": self.shared.snapshot(),
         }
         if self.capi is not None:
             ep = self.capi(model)
@@ -144,6 +152,9 @@ class HookManager:
                     )
                 if not res.get("ok"):
                     raise RuntimeError(str(res.get("error", "hook failed")))
+                # Commit the script's shared-state edits before its request
+                # rewrite is used, so a rejected commit fails the whole hook.
+                self.shared.apply(res.get("shared"))
                 req = res.get("request")
                 if isinstance(req, dict):
                     if len(json.dumps(req, ensure_ascii=False)) > MAX_BODY_BYTES:
@@ -215,7 +226,6 @@ class HookManager:
             "protocol": 1,
             "kind": "hook",
             "event": "after_response",
-            "context": self._context(request_id, model, path, client),
             "response": {
                 "status": status,
                 "usage": usage or {},
@@ -230,7 +240,10 @@ class HookManager:
             },
         }
         for spec in specs:
-            payload = dict(payload_common, script=spec.name)
+            # The context is rebuilt per hook so a later after_response hook
+            # sees what an earlier one committed to the shared store.
+            payload = dict(payload_common, script=spec.name,
+                           context=self._context(request_id, model, path, client))
             try:
                 async with self._sem:
                     res = await run_plugin(
@@ -240,6 +253,8 @@ class HookManager:
                     )
                 if not res.get("ok"):
                     log.warning("hook '%s' (after_response): %s", spec.name, res.get("error"))
+                else:
+                    self.shared.apply(res.get("shared"))
             except Exception as exc:  # noqa: BLE001 - the response is already sent
                 log.warning("hook '%s' (after_response): %s", spec.name, exc)
 

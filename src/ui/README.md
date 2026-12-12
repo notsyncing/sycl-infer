@@ -87,6 +87,27 @@ address or credentials.  `after_response` hooks observe the finished request:
 the full assembled message (answer, thinking text and tool calls), whether the
 response was streamed or not.
 
+Hooks in one UI process share an in-memory store through `ctx.shared`, so a
+`before_request` hook can leave data for the `after_response` hook of the same
+request:
+
+```python
+@hook("before_request")
+def remember(req, ctx):
+    ctx.shared["req:" + ctx.request_id] = {"model": ctx.model}
+
+@hook("after_response")
+def report(resp, ctx):
+    entry = ctx.shared.pop("req:" + ctx.request_id, None)
+    ctx.log(f"finished: {entry}")
+```
+
+`ctx.shared` is a dict-like snapshot: `set`, `update`, `del`, `pop`, `clear`
+are recorded and committed atomically by the UI process after the script
+exits (a failed script commits nothing; `subprocess` and `in_process` behave
+identically).  Keys are global - namespace them yourself.  The store is capped
+at 1 MiB, never written to disk, and is gone when the UI process exits.
+
 ### Using the engine from a hook
 
 A hook or Python tool can import the project's own binding - no vendoring or

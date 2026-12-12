@@ -622,7 +622,8 @@ if __name__ == "__main__":
 * `req.short_circuit(status, body)`：不转发，直接返回（例如策略拦截）。
 
 `ctx`（`HookContext`）提供：`request_id`、`model`、`path`、`client`（`chat`/`api`）、
-`started_at`、`now()`、`env`（只读的安全环境副本）、`log(message)`。
+`started_at`、`now()`、`env`（只读的安全环境副本）、`log(message)`、
+`shared`（跨脚本共享状态，见 5.10.8）。
 不提供：router token、控制面 token、文件系统/网络特权（脚本本身当然可以用 Python 标准库，
 这是信任模型的一部分）。
 
@@ -671,6 +672,8 @@ stdout 一个 JSON：
 * `before_request` 改写后的请求体 1 MiB 上限、消息数 512 上限；脚本输出受 `max_output_bytes` 限制。`after_response` 的响应全文不截断。
 * 脚本只能改请求体，不能改目标 router 地址、认证头或 UI 的监听配置。
 * Hook 按 `order` 链式执行，后一个看到前一个的结果。
+* `context.shared` 是跨脚本共享状态的快照，结果里的 `shared` 是本次脚本的变更
+  列表（5.10.8）。
 * 子进程模式超时 kill 进程组；`in_process` 模式无法强制超时，只适用于可信脚本（在文档与
   `/ui/api/hooks` 中标注）。
 * stderr 被捕获到日志（截断），不回给模型。
@@ -769,6 +772,45 @@ if __name__ == "__main__":
 Hook 是操作者安装的任意 Python 代码，默认子进程模式可以超时终止，但**不是安全沙箱**。
 只有可信脚本才应配置；不可信代码应放进单独的容器/用户。UI 不会自动安装或发现 hook，
 只在配置里显式列出。
+
+#### 5.10.8 跨脚本共享状态
+
+同一 UI 进程内运行的 hook 脚本共享一份内存状态：`before_request` 写入的数据，
+同一请求的 `after_response`（或链上的下一个 hook）能读到。典型用途是按
+`ctx.request_id` 关联同一请求的前后阶段、跨请求计数器或小缓存。
+
+```python
+from sycl_infer_ui.plugin import hook, main
+
+@hook("before_request")
+def remember(req, ctx):
+    ctx.shared["req:" + ctx.request_id] = {"model": ctx.model, "seen": True}
+
+@hook("after_response")
+def report(resp, ctx):
+    entry = ctx.shared.pop("req:" + ctx.request_id, None)
+    ctx.log(f"finished: {entry}")
+
+if __name__ == "__main__":
+    main()
+```
+
+* `ctx.shared` 是本次调用开始时的**快照**，按字典使用：
+  `ctx.shared[k] = v`、`ctx.shared.update({...})`、`del ctx.shared[k]`、
+  `ctx.shared.pop(k, default)`、`ctx.shared.setdefault`、`ctx.shared.clear()`、
+  `k in ctx.shared`、`len()`、`.keys()/.items()/.values()`。
+* 脚本正常退出后，UI 进程按记录顺序原子地应用它的修改。脚本抛异常则不提交任何
+  修改；同一个 hook 里 `set` 后 `delete` 同一 key，以后一个操作为准。
+* `in_process` 与 `subprocess` 行为一致：脚本拿到的始终是快照，永远看不到其他
+  脚本的中间状态。多个 `after_response` hook 按配置顺序执行，后一个看到前一个
+  已提交的结果；不同请求之间以最后提交者为准（同一 key 后写覆盖先写）。
+* 键空间是全局的，脚本自行管理命名（例如用 `ctx.request_id` 或脚本名前缀）。
+* 线协议：`context.shared` 是快照对象；stdout 结果可带
+  `"shared": [{"op": "set", "key": "k", "value": 1}, {"op": "delete", "key": "k"},
+  {"op": "clear"}]`（见 5.10.3 的 v1 规则）。
+* 上限 1 MiB（每次 hook 调用都会携带一份快照）。超限或非法的修改视为该 hook
+  失败，由 `on_error` 决定 `continue` 还是 `reject`。
+* 只在 UI 进程内存中保存：不落盘、不写日志，进程退出即丢弃。UI 重启后状态为空。
 
 ### 5.11 工具子系统
 
@@ -1413,7 +1455,7 @@ worker 控制面默认只监听 `127.0.0.1`。UI 在容器里时：
 | `test_snapshot.py` | router `/health` + `/router/status` + 控制面报告 fixture 的合并；缺失、陈旧、控制面不可达 |
 | `test_control.py` | 假 JSON-RPC worker：hello/stats、协议版本、错误 token、超时、重连退避 |
 | `test_gateway.py` | 假上游 ASGI/uvicorn：非流式透传、SSE 逐帧、usage 采集、include_usage 强制/抑制、客户端断连 → 上游取消 |
-| `test_hooks.py` | 子进程与 in-process、注入 system/消息/参数、链式顺序、超时 kill、`on_error`、短路、响应头、`after_response` |
+| `test_hooks.py` | 子进程与 in-process、注入 system/消息/参数、链式顺序、超时 kill、`on_error`、短路、响应头、`after_response`、跨脚本共享状态 |
 | `test_python_tools.py` | describe/execute 协议、多个工具、名字冲突、超时、输出截断、stderr 捕获、环境变量 |
 | `test_builtin_tools.py` | curl：本地服务器、重定向、私网拒绝、大小/超时截断、协议限制；bash：默认关闭、审批 deny、超时 kill、输出上限、env 剔除、cwd 限制 |
 | `test_mcp.py` | 假 MCP server（stdio）：列工具、命名空间、调用、文本/结构化/错误结果、server 崩溃重连 |

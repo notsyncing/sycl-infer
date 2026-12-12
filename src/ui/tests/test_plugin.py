@@ -30,6 +30,76 @@ def hook_payload():
             "context": {"request_id": "r1", "model": "m"}}
 
 
+SHARED = """
+from sycl_infer_ui.plugin import hook, main
+
+@hook("before_request")
+def edit(req, ctx):
+    ctx.shared["count"] = ctx.shared.get("count", 0) + 1
+    ctx.shared.update({"who": "writer"})
+    del ctx.shared["drop"]
+    req.set("seen", dict(ctx.shared))
+
+if __name__ == "__main__":
+    main()
+"""
+
+
+def shared_payload():
+    return {"protocol": 1, "kind": "hook", "event": "before_request",
+            "request": {"messages": []},
+            "context": {"request_id": "r1", "model": "m",
+                        "shared": {"count": 4, "drop": True}}}
+
+
+def test_shared_view_records_ordered_mutations(tmp_path):
+    path = tmp_path / "shared.py"
+    path.write_text(SHARED, encoding="utf-8")
+    res = run_in_process(str(path), shared_payload())
+    assert res["ok"] is True
+    # The view behaves like a dict of the snapshot plus this script's edits.
+    assert res["request"]["seen"] == {"count": 5, "who": "writer"}
+    assert res["shared"] == [
+        {"op": "set", "key": "count", "value": 5},
+        {"op": "set", "key": "who", "value": "writer"},
+        {"op": "delete", "key": "drop"},
+    ]
+
+
+async def test_shared_view_is_identical_in_a_subprocess(tmp_path):
+    path = tmp_path / "shared.py"
+    path.write_text(SHARED, encoding="utf-8")
+    res = await run_subprocess(str(path), shared_payload(), timeout_s=10)
+    assert res["request"]["seen"] == {"count": 5, "who": "writer"}
+    assert res["shared"] == [
+        {"op": "set", "key": "count", "value": 5},
+        {"op": "set", "key": "who", "value": "writer"},
+        {"op": "delete", "key": "drop"},
+    ]
+
+
+def test_no_shared_field_when_nothing_changed(tmp_path):
+    path = tmp_path / "hook.py"
+    path.write_text(HOOK, encoding="utf-8")
+    res = run_in_process(str(path), hook_payload())
+    assert "shared" not in res
+
+
+def test_after_response_shared_mutations(tmp_path):
+    path = tmp_path / "after.py"
+    path.write_text(
+        'from sycl_infer_ui.plugin import hook, main\n'
+        '@hook("after_response")\n'
+        'def note(resp, ctx):\n'
+        '    ctx.shared["seen"] = resp["status"]\n'
+        'if __name__ == "__main__":\n'
+        '    main()\n', encoding="utf-8")
+    payload = {"protocol": 1, "kind": "hook", "event": "after_response",
+               "response": {"status": 200}, "context": {"request_id": "r1"}}
+    res = run_in_process(str(path), payload)
+    assert res["shared"] == [{"op": "set", "key": "seen", "value": 200}]
+
+
 async def test_hook_subprocess(tmp_path):
     path = tmp_path / "hook.py"
     path.write_text(HOOK, encoding="utf-8")

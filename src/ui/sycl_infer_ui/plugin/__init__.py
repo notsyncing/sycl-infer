@@ -29,7 +29,7 @@ import json
 import os
 import sys
 import traceback
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, MutableMapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -130,6 +130,48 @@ class RequestView:
                       "content_type": "application/json"}
 
 
+class SharedView(MutableMapping[str, Any]):
+    """One hook script's view of the cross-script shared store.
+
+    Reads see the snapshot the UI sent with this invocation; writes are
+    recorded as ordered mutations and committed by the UI after the script
+    returns.  A script never sees another script's partial edits, and a
+    script that fails commits nothing.
+    """
+
+    def __init__(self, data: dict[str, Any] | None = None) -> None:
+        self._data: dict[str, Any] = dict(data or {})
+        self.ops: list[dict[str, Any]] = []
+
+    def __getitem__(self, key: str) -> Any:
+        return self._data[str(key)]
+
+    def __setitem__(self, key: str, value: Any) -> None:
+        key = str(key)
+        self._data[key] = value
+        self.ops.append({"op": "set", "key": key, "value": value})
+
+    def __delitem__(self, key: str) -> None:
+        key = str(key)
+        del self._data[key]
+        self.ops.append({"op": "delete", "key": key})
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._data)
+
+    def __len__(self) -> int:
+        return len(self._data)
+
+    def clear(self) -> None:
+        self._data.clear()
+        self.ops.append({"op": "clear"})
+
+    def detach(self) -> list[dict[str, Any]]:
+        """The recorded mutations, resetting the record."""
+        ops, self.ops = self.ops, []
+        return ops
+
+
 class _Context:
     def __init__(self, data: dict[str, Any]) -> None:
         self._data = data
@@ -152,7 +194,15 @@ class _Context:
         self.notes.append(str(message))
 
 
-HookContext = _Context
+class HookContext(_Context):
+    """A hook's context: ``_Context`` plus the cross-script shared store."""
+
+    def __init__(self, data: dict[str, Any]) -> None:
+        super().__init__(data)
+        shared = data.get("shared")
+        self.shared = SharedView(shared if isinstance(shared, dict) else {})
+
+
 ToolContext = _Context
 
 
@@ -169,6 +219,14 @@ def _normalize_tool_result(res: Any) -> dict[str, Any]:
             out["attachments"] = res["attachments"]
         return out
     return {"content": json.dumps(res, ensure_ascii=False, default=str)}
+
+
+def _hook_result(ctx: HookContext, **fields: Any) -> dict[str, Any]:
+    out = {"protocol": PROTOCOL_VERSION, "ok": True, **fields, "notes": ctx.notes}
+    ops = ctx.shared.detach()
+    if ops:
+        out["shared"] = ops
+    return out
 
 
 def dispatch(payload: dict[str, Any], script: str | None = None) -> dict[str, Any]:
@@ -192,24 +250,22 @@ def dispatch(payload: dict[str, Any], script: str | None = None) -> dict[str, An
 
     if kind == "hook":
         event = payload.get("event", "")
-        ctx = _Context(payload.get("context") or {})
+        ctx = HookContext(payload.get("context") or {})
         if event == "after_response":
             # The first argument is the finished response, not a request:
             # text/content/reasoning/tool_calls/message plus usage and timings.
             resp = payload.get("response") or {}
             for fn in _HOOKS.get(script, {}).get(event, []):
                 fn(resp, ctx)
-            return {"protocol": PROTOCOL_VERSION, "ok": True, "notes": ctx.notes}
+            return _hook_result(ctx)
         req = RequestView(payload.get("request") or {})
         for fn in _HOOKS.get(script, {}).get(event, []):
             res = fn(req, ctx)
             if isinstance(res, dict):
                 req.body = res
         if req.short is not None:
-            return {"protocol": PROTOCOL_VERSION, "ok": True,
-                    "short_circuit": req.short, "notes": ctx.notes}
-        return {"protocol": PROTOCOL_VERSION, "ok": True, "request": req.body,
-                "notes": ctx.notes}
+            return _hook_result(ctx, short_circuit=req.short)
+        return _hook_result(ctx, request=req.body)
 
     if kind == "tool":
         name = payload.get("name", "")

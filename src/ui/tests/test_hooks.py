@@ -181,6 +181,126 @@ async def test_each_hook_reports_its_own_incremental_diff(tmp_path):
     assert '-  {"role": "user", "content": "q"},' not in append_diff
 
 
+WRITE_SHARED = """
+from sycl_infer_ui.plugin import hook, main
+
+@hook("before_request")
+def write(req, ctx):
+    key = "req:" + ctx.request_id
+    entry = ctx.shared.get(key) or {"count": 0}
+    entry["count"] += 1
+    ctx.shared[key] = entry
+    req.set("shared_seen", dict(ctx.shared))
+
+if __name__ == "__main__":
+    main()
+"""
+
+READ_SHARED = """
+import json, os
+from sycl_infer_ui.plugin import hook, main
+
+@hook("after_response")
+def read(resp, ctx):
+    key = "req:" + ctx.request_id
+    with open(os.environ["SHARED_OUT"], "w", encoding="utf-8") as f:
+        json.dump({"entry": ctx.shared.get(key), "all": dict(ctx.shared)}, f)
+    del ctx.shared[key]
+
+if __name__ == "__main__":
+    main()
+"""
+
+SECOND_READER = """
+import json, os
+from sycl_infer_ui.plugin import hook, main
+
+@hook("after_response")
+def read(resp, ctx):
+    with open(os.environ["SHARED_OUT2"], "w", encoding="utf-8") as f:
+        json.dump(dict(ctx.shared), f)
+
+if __name__ == "__main__":
+    main()
+"""
+
+FAIL_SHARED = """
+from sycl_infer_ui.plugin import hook, main
+
+@hook("before_request")
+def fail(req, ctx):
+    ctx.shared["leak"] = True
+    raise RuntimeError("boom")
+
+if __name__ == "__main__":
+    main()
+"""
+
+
+@pytest.mark.parametrize("mode", ["subprocess", "in_process"])
+async def test_scripts_share_state_for_the_process_lifetime(tmp_path, mode, monkeypatch):
+    one = tmp_path / "one.json"
+    two = tmp_path / "two.json"
+    if mode == "in_process":
+        # env is a subprocess-only setting; an in-process script reads ours.
+        monkeypatch.setenv("SHARED_OUT", str(one))
+        monkeypatch.setenv("SHARED_OUT2", str(two))
+    writer = tmp_path / "writer.py"
+    writer.write_text(WRITE_SHARED, encoding="utf-8")
+    reader = tmp_path / "reader.py"
+    reader.write_text(READ_SHARED, encoding="utf-8")
+    second = tmp_path / "second.py"
+    second.write_text(SECOND_READER, encoding="utf-8")
+    hm = HookManager([
+        spec(writer, name="write", mode=mode),
+        spec(reader, name="read", events=["after_response"], mode=mode,
+             env={"SHARED_OUT": str(one)}),
+        spec(second, name="second", events=["after_response"], mode=mode,
+             env={"SHARED_OUT2": str(two)}),
+    ])
+    # Two requests update the same entry: the second sees the first's write.
+    out = await hm.run_before_request({"messages": []}, request_id="r1", model="m",
+                                      path="/v1/chat/completions", client="chat")
+    assert out.body["shared_seen"] == {"req:r1": {"count": 1}}
+    out = await hm.run_before_request({"messages": []}, request_id="r1", model="m",
+                                      path="/v1/chat/completions", client="chat")
+    assert out.body["shared_seen"] == {"req:r1": {"count": 2}}
+    hm.spawn_after_response(request_id="r1", model="m", path="/v1/chat/completions",
+                            client="chat", status=200, usage=None, text="hi", timings={})
+    await hm.wait_pending(30)
+    first = json.loads(one.read_text(encoding="utf-8"))
+    assert first["entry"] == {"count": 2}
+    assert first["all"] == {"req:r1": {"count": 2}}
+    # The reader deleted the entry; the next after_response hook sees it gone.
+    assert json.loads(two.read_text(encoding="utf-8")) == {}
+
+
+async def test_a_failed_hook_commits_nothing(tmp_path):
+    path = tmp_path / "fail.py"
+    path.write_text(FAIL_SHARED, encoding="utf-8")
+    hm = HookManager([spec(path, on_error="continue")])
+    out = await hm.run_before_request({"messages": []}, request_id="r", model="m",
+                                      path="/v1/chat/completions", client="chat")
+    assert any("boom" in n for n in out.notes)
+    assert hm.shared.snapshot() == {}
+
+
+async def test_an_oversized_shared_write_fails_the_hook(tmp_path):
+    path = tmp_path / "big.py"
+    path.write_text(
+        'from sycl_infer_ui.plugin import hook, main\n'
+        '@hook("before_request")\n'
+        'def big(req, ctx):\n'
+        '    ctx.shared["big"] = "x" * (1048576 + 1)\n'
+        'if __name__ == "__main__":\n'
+        '    main()\n', encoding="utf-8")
+    hm = HookManager([spec(path, mode="in_process", on_error="continue")])
+    out = await hm.run_before_request({"messages": []}, request_id="r", model="m",
+                                      path="/v1/chat/completions", client="chat")
+    assert any("shared state would be" in n for n in out.notes)
+    assert hm.shared.snapshot() == {}
+
+
 async def test_a_hook_that_changes_nothing_has_no_diff(tmp_path):
     noop = tmp_path / "noop.py"
     noop.write_text(
