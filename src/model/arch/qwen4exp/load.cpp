@@ -21,6 +21,7 @@
 #include "arch_util.h"
 #include "arch/qwen4exp/accessors.h"
 #include "arch/qwen4exp/hparams.h"
+#include "common/env.h"
 #include "load.h"
 #include "model.h"
 
@@ -160,13 +161,17 @@ void load_qwen4exp(model & m) {
     m.layers.resize(hp.n_layer);
     m.gdn_layer_index.assign(hp.n_layer, -1);
     int gdn_count = 0;
-    for (int il = 0; il < hp.n_layer; il++) {
-        layer_t & L = m.layers[il];
+    // One qwen4exp block's tensor slots.  Shared by the 40 trunk layers and the
+    // bundled NextN block (`blk.<n_layer>`, which is full attention even though
+    // the periodic formula would call it recurrent).  The draft is bound into a
+    // layer_t held outside `m.layers`, so `hp.n_layer` and every main-forward /
+    // upload loop stay at 40.
+    auto bind_layer = [&](const gguf_file & src, int il, layer_t & L, bool recurrent) {
         const std::string pre = "blk." + std::to_string(il) + ".";
-        L.recurrent = hp.is_recr(il);
+        L.recurrent = recurrent;
         L.extras = std::make_unique<qwen4exp_layer>();
         qwen4exp_layer & X = q4_layer(L);
-        X.hc_attn.norm = bind_f32(f, pre + "hc_attn_norm.weight");
+        X.hc_attn.norm = bind_f32(src, pre + "hc_attn_norm.weight");
         // The converter may fuse each pair of matmuls that read the same input
         // into one [a | b] tensor: hc_attn_down|hc_attn_inject ->
         // hc_*_down_inject, and (below) attn_qkv|attn_gate -> attn_qkv_gate and
@@ -176,82 +181,132 @@ void load_qwen4exp(model & m) {
         // and the merged files then load through the same slots.
         auto bind_pair = [&](const char * merged, const char * a, const char * b, int64_t n_a, int64_t n_b,
                              wt & wa, wt & wb) {
-            if (f.find(pre + merged)) {
-                wa = bind_tensor_rows(f, pre + merged, 0, n_a);
-                wb = bind_tensor_rows(f, pre + merged, n_a, n_b);
+            if (src.find(pre + merged)) {
+                wa = bind_tensor_rows(src, pre + merged, 0, n_a);
+                wb = bind_tensor_rows(src, pre + merged, n_a, n_b);
             } else {
-                wa = bind_tensor(f, pre + a);
-                wb = bind_tensor(f, pre + b);
+                wa = bind_tensor(src, pre + a);
+                wb = bind_tensor(src, pre + b);
             }
         };
         bind_pair("hc_attn_down_inject.weight", "hc_attn_down.weight", "hc_attn_inject.weight", qh.hc_low_rank,
                   qh.hc_mult, X.hc_attn.down, X.hc_attn.inject);
-        X.hc_attn.up = bind_tensor(f, pre + "hc_attn_up.weight");
-        X.hc_ffn.norm = bind_f32(f, pre + "hc_ffn_norm.weight");
+        X.hc_attn.up = bind_tensor(src, pre + "hc_attn_up.weight");
+        X.hc_ffn.norm = bind_f32(src, pre + "hc_ffn_norm.weight");
         bind_pair("hc_ffn_down_inject.weight", "hc_ffn_down.weight", "hc_ffn_inject.weight", qh.hc_low_rank,
                   qh.hc_mult, X.hc_ffn.down, X.hc_ffn.inject);
-        X.hc_ffn.up = bind_tensor(f, pre + "hc_ffn_up.weight");
+        X.hc_ffn.up = bind_tensor(src, pre + "hc_ffn_up.weight");
 
-        if (L.recurrent) {
-            m.gdn_layer_index[il] = gdn_count++;
-            if (f.find(pre + "attn_qkv_gate.weight")) {
+        if (recurrent) {
+            if (il < (int)m.gdn_layer_index.size()) {
+                m.gdn_layer_index[(size_t)il] = gdn_count++;
+            }
+            if (src.find(pre + "attn_qkv_gate.weight")) {
                 // [qkv | z] merged: qkv rows are 2*d_state*n_group + dt_rank*d_state,
                 // the z (gate) rows are d_inner.
                 const int64_t n_qkv = 2LL * hp.d_state * hp.n_group + (int64_t)hp.dt_rank * hp.d_state;
-                L.wqkv = bind_tensor_rows(f, pre + "attn_qkv_gate.weight", 0, n_qkv);
-                L.wgate = bind_tensor_rows(f, pre + "attn_qkv_gate.weight", n_qkv, hp.d_inner);
+                L.wqkv = bind_tensor_rows(src, pre + "attn_qkv_gate.weight", 0, n_qkv);
+                L.wgate = bind_tensor_rows(src, pre + "attn_qkv_gate.weight", n_qkv, hp.d_inner);
             } else {
-                L.wqkv = bind_tensor(f, pre + "attn_qkv.weight");
-                L.wgate = bind_tensor(f, pre + "attn_gate.weight");
+                L.wqkv = bind_tensor(src, pre + "attn_qkv.weight");
+                L.wgate = bind_tensor(src, pre + "attn_gate.weight");
             }
             bind_pair("ssm_beta_alpha.weight", "ssm_beta.weight", "ssm_alpha.weight", hp.dt_rank, hp.dt_rank,
                       L.ssm_beta, L.ssm_alpha);
-            L.ssm_out = bind_tensor(f, pre + "ssm_out.weight");
-            L.ssm_a = bind_f32(f, pre + "ssm_a");
-            L.ssm_dt = bind_f32(f, pre + "ssm_dt.bias");
-            L.ssm_norm = bind_f32(f, pre + "ssm_norm.weight");
-            L.ssm_conv1d = bind_f32(f, pre + "ssm_conv1d.weight");
+            L.ssm_out = bind_tensor(src, pre + "ssm_out.weight");
+            L.ssm_a = bind_f32(src, pre + "ssm_a");
+            L.ssm_dt = bind_f32(src, pre + "ssm_dt.bias");
+            L.ssm_norm = bind_f32(src, pre + "ssm_norm.weight");
+            L.ssm_conv1d = bind_f32(src, pre + "ssm_conv1d.weight");
         } else {
-            L.wq = bind_tensor(f, pre + "attn_q.weight");
-            L.wk = bind_tensor(f, pre + "attn_k.weight");
-            L.wv = bind_tensor(f, pre + "attn_v.weight");
-            L.wo = bind_tensor(f, pre + "attn_output.weight");
-            L.q_norm = bind_f32(f, pre + "attn_q_norm.weight");
-            L.k_norm = bind_f32(f, pre + "attn_k_norm.weight");
-            X.idx.q_proj = bind_tensor(f, pre + "indexer.q_proj.weight");
-            X.idx.k_proj = bind_tensor(f, pre + "indexer.k_proj.weight");
-            X.idx.q_norm = bind_f32(f, pre + "indexer.q_norm.weight");
-            X.idx.k_norm = bind_f32(f, pre + "indexer.k_norm.weight");
+            L.wq = bind_tensor(src, pre + "attn_q.weight");
+            L.wk = bind_tensor(src, pre + "attn_k.weight");
+            L.wv = bind_tensor(src, pre + "attn_v.weight");
+            L.wo = bind_tensor(src, pre + "attn_output.weight");
+            L.q_norm = bind_f32(src, pre + "attn_q_norm.weight");
+            L.k_norm = bind_f32(src, pre + "attn_k_norm.weight");
+            X.idx.q_proj = bind_tensor(src, pre + "indexer.q_proj.weight");
+            X.idx.k_proj = bind_tensor(src, pre + "indexer.k_proj.weight");
+            X.idx.q_norm = bind_f32(src, pre + "indexer.q_norm.weight");
+            X.idx.k_norm = bind_f32(src, pre + "indexer.k_norm.weight");
         }
 
         if (il == qh.ple_layer) {
-            X.ple.key = bind_tensor(f, pre + "ple_key.weight");
-            X.ple.value = bind_tensor(f, pre + "ple_value.weight");
-            X.ple.norm_key = bind_f32(f, pre + "ple_norm_key.weight");
-            X.ple.norm_query = bind_f32(f, pre + "ple_norm_query.weight");
-            X.ple.norm_conv = bind_f32(f, pre + "ple_norm_conv.weight");
-            X.ple.conv = bind_float(f, pre + "ple_conv1d.weight");
+            X.ple.key = bind_tensor(src, pre + "ple_key.weight");
+            X.ple.value = bind_tensor(src, pre + "ple_value.weight");
+            X.ple.norm_key = bind_f32(src, pre + "ple_norm_key.weight");
+            X.ple.norm_query = bind_f32(src, pre + "ple_norm_query.weight");
+            X.ple.norm_conv = bind_f32(src, pre + "ple_norm_conv.weight");
+            X.ple.conv = bind_float(src, pre + "ple_conv1d.weight");
         }
 
         // shared expert -> the ordinary dense FFN slots, as in qwen35moe
-        L.ffn_gate = bind_tensor(f, pre + "ffn_gate_shexp.weight");
-        L.ffn_up = bind_tensor(f, pre + "ffn_up_shexp.weight");
-        L.ffn_down = bind_tensor(f, pre + "ffn_down_shexp.weight");
-        L.moe.gate_exps = bind_moe(f, pre + "ffn_gate_exps.weight");
-        L.moe.up_exps = bind_moe(f, pre + "ffn_up_exps.weight");
-        L.moe.down_exps = bind_moe(f, pre + "ffn_down_exps.weight");
-        const gguf_tensor_info * gi = f.find(pre + "ffn_gate_inp.weight");
+        L.ffn_gate = bind_tensor(src, pre + "ffn_gate_shexp.weight");
+        L.ffn_up = bind_tensor(src, pre + "ffn_up_shexp.weight");
+        L.ffn_down = bind_tensor(src, pre + "ffn_down_shexp.weight");
+        L.moe.gate_exps = bind_moe(src, pre + "ffn_gate_exps.weight");
+        L.moe.up_exps = bind_moe(src, pre + "ffn_up_exps.weight");
+        L.moe.down_exps = bind_moe(src, pre + "ffn_down_exps.weight");
+        const gguf_tensor_info * gi = src.find(pre + "ffn_gate_inp.weight");
         if (!gi) {
             throw std::runtime_error("missing tensor: " + pre + "ffn_gate_inp.weight");
         }
         L.moe.gate_inp = gi->data;
         L.moe.gate_inp_type = gi->type;
-        const gguf_tensor_info * gs = f.find(pre + "ffn_gate_inp_shexp.weight");
+        const gguf_tensor_info * gs = src.find(pre + "ffn_gate_inp_shexp.weight");
         if (!gs) {
             throw std::runtime_error("missing tensor: " + pre + "ffn_gate_inp_shexp.weight");
         }
         L.moe.gate_inp_shexp = gs->data;
         L.moe.gate_inp_shexp_type = gs->type;
+    };
+    for (int il = 0; il < hp.n_layer; il++) {
+        bind_layer(f, il, m.layers[(size_t)il], hp.is_recr(il));
+    }
+
+    // Bundled NextN draft block.  Present in Qwen4-35B-A3B (block_count 41,
+    // nextn_predict_layers 1); a file whose NextN head ships as a separate GGUF
+    // (the 104 GiB reference) has no blk.<n_layer>.nextn.* tensors and leaves
+    // `has_draft` false, exactly like a file with nextn_predict_layers 0.  The
+    // block is full attention (the file's recurrent_layers[40] is 0 and its
+    // compress ratio is 4), NOT the periodic formula's recurrent.
+    // Optional sidecar: the same NextN block in a sharper quantisation
+    // (`mtp-Qwen4-35B-A3B-Q8_0.gguf`).  It owns its mmap; the extras hold it
+    // alive.  The trunk's token_embd/output are still used, so only the draft
+    // block's own quantisation changes.
+    const gguf_file * dsrc = &f;
+    bool sidecar = false;
+    const bool want_draft = si::env::flag("PF_Q4_MTP_DRAFT");
+    const char * dpath = want_draft ? si::env::str("PF_Q4_MTP_DRAFT_FILE") : nullptr;
+    if (dpath && dpath[0]) {
+        auto sf = std::make_shared<gguf_file>();
+        sf->load(dpath);
+        if (sf->get_u32("qwen4exp.embedding_length") != (uint32_t)hp.n_embd
+            || sf->get_u32("qwen4exp.hyper_connection.count") != (uint32_t)qh.hc_mult
+            || sf->get_u32("qwen4exp.hyper_connection.low_rank") != (uint32_t)qh.hc_low_rank) {
+            throw std::runtime_error("PF_Q4_MTP_DRAFT_FILE: draft geometry does not match the trunk");
+        }
+        MX.draft_file = sf;
+        dsrc = sf.get();
+        sidecar = true;
+    }
+    if (want_draft && (sidecar || n_layer_nextn > 0)) {
+        const std::string dpre = "blk." + std::to_string(hp.n_layer) + ".";
+        if (dsrc->find(dpre + "nextn.eh_proj.weight")) {
+            MX.draft_layer = std::make_unique<layer_t>();
+            bind_layer(*dsrc, hp.n_layer, *MX.draft_layer, /*recurrent=*/false);
+            MX.draft_eh_proj = bind_tensor(*dsrc, dpre + "nextn.eh_proj.weight");
+            MX.draft_enorm = bind_f32(*dsrc, dpre + "nextn.enorm.weight");
+            MX.draft_hnorm = bind_f32(*dsrc, dpre + "nextn.hnorm.weight");
+            // The NextN block's own HC head (the analogue of output_hc_*): the
+            // draft's final HC residual collapses through this before the shared
+            // LM head.
+            MX.draft_head.norm = bind_f32(*dsrc, dpre + "nextn.hc_head_norm.weight");
+            MX.draft_head.down = bind_tensor(*dsrc, dpre + "nextn.hc_head_down.weight");
+            MX.draft_head.up = bind_tensor(*dsrc, dpre + "nextn.hc_head_up.weight");
+            MX.draft_head.inject = wt{}; // hc_wt::ok() requires inject; the head has none
+            MX.has_draft = true;
+        }
     }
 }
 

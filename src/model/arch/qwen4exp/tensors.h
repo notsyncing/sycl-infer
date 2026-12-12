@@ -4,7 +4,9 @@
 // head.  These live in `layer_t::extras` / `model::extras` (see
 // arch/qwen4exp/accessors.h); the scalar hparams are in
 // arch/qwen4exp/hparams.h.
+#include "model.h"
 #include "model_types.h"
+#include "common/env.h"
 
 namespace si {
 
@@ -74,6 +76,29 @@ struct qwen4exp_model_extras : arch_model_extras {
     hc_wt hc_head;
     // The PLE n-gram hash table (26.8 GiB in the reference Q4 file): host-only.
     wt ple_table;
+
+    // ---- NextN draft head (bundled blk.<n_layer> + blk.<n_layer>.nextn.*) --
+    // Qwen4-35B-A3B ships one extra full-attention qwen4exp block after the
+    // 40 trunk layers.  It is kept OUT of `model::layers` so `hp.n_layer` and
+    // every main-forward/upload loop stay at 40.  The block's tensor slots are
+    // the ordinary per-layer ones (a `layer_t` with qwen4exp extras), and the
+    // NextN projection/head live beside it.  The draft is host-side reference
+    // code in this phase (see engine/arch/qwen4exp/mtp.{h,cpp}); the normal
+    // forward never reads any of it.
+    std::unique_ptr<layer_t> draft_layer;
+    // Optional sidecar (`PF_Q4_MTP_DRAFT_FILE`): the sharper Q8_0 MTP file.  It
+    // owns its own mmap, so the extras keep it alive for the bound pointers.
+    std::shared_ptr<gguf_file> draft_file;
+    wt draft_eh_proj;
+    const float * draft_enorm = nullptr;
+    const float * draft_hnorm = nullptr;
+    hc_wt draft_head; // nextn.hc_head_{norm,down,up}
+    bool has_draft = false;
+
+    static bool draft_requested() {
+        return si::env::flag("PF_Q4_MTP_DRAFT");
+    }
+
     void visit_device_weights(const std::function<void(const void *)> &cb) const override;
     void visit_host_keep(bool cpu_partition, const std::function<void(const void *)> &cb) const override;
 };
@@ -125,6 +150,40 @@ inline void qwen4exp_model_extras::visit_host_keep(bool cpu_partition,
         cb(hc_head.up.data);
     }
     cb(ple_table.data);
+    // The NextN draft block runs on the host (engine/arch/qwen4exp/mtp.cpp).
+    // Its tensors are outside `model::layers`, so the generic per-layer keep
+    // loop never sees them; without this the page release drops the block and
+    // every draft step re-faults ~600 MB from the page cache.  Only when the
+    // draft is enabled: a normal run keeps its RSS exactly as before.
+    if (has_draft && draft_requested()) {
+        cb(draft_eh_proj.data);
+        cb(draft_enorm);
+        cb(draft_hnorm);
+        cb(draft_head.norm);
+        cb(draft_head.down.data);
+        cb(draft_head.up.data);
+        if (draft_layer && draft_layer->extras) {
+            static const hparams kNoHp{};
+            draft_layer->extras->visit_weights(kNoHp, 0, cb);
+        }
+        if (draft_layer) {
+            const layer_t & L = *draft_layer;
+            cb(L.ffn_gate.data);
+            cb(L.ffn_up.data);
+            cb(L.ffn_down.data);
+            cb(L.wq.data);
+            cb(L.wk.data);
+            cb(L.wv.data);
+            cb(L.wo.data);
+            cb(L.q_norm);
+            cb(L.k_norm);
+            cb(L.moe.gate_exps.data);
+            cb(L.moe.up_exps.data);
+            cb(L.moe.down_exps.data);
+            cb(L.moe.gate_inp);
+            cb(L.moe.gate_inp_shexp);
+        }
+    }
 }
 
 } // namespace si

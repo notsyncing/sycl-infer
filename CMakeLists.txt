@@ -242,6 +242,7 @@ add_library(sycl_infer_core STATIC
     src/engine/arch/qwen4exp/forward.cpp
     src/engine/arch/qwen4exp/qsa.cpp
     src/engine/arch/qwen4exp/runtime.cpp
+    src/engine/arch/qwen4exp/mtp.cpp
     src/engine/arch/deepseek41/forward_host.cpp
     src/engine/arch/deepseek41/forward_gpu.cpp
     src/engine/arch/deepseek41/dense_store.cpp
@@ -788,6 +789,7 @@ si_add_test(test_q4_batch tests/engine/test_q4_batch.cpp)
 si_add_test(test_inkling2_batch tests/engine/test_inkling2_batch.cpp)
 si_add_test(test_inkling2_spec tests/engine/test_inkling2_spec.cpp)
 si_add_test(test_q4_verify tests/engine/test_q4_verify.cpp)
+si_add_test(test_q4exp_mtp_accept tests/engine/test_q4exp_mtp_accept.cpp)
 si_add_test(test_27b_prefill tests/engine/test_27b_prefill.cpp)
 si_add_test(test_multimodal  tests/mm/test_multimodal.cpp)
 si_add_test(test_mm_step     tests/mm/test_mm_step.cpp)
@@ -985,6 +987,7 @@ if(BUILD_TESTING)
     # a green `ctest -L gpu` said nothing about qwen4exp, deepseek41 or
     # inkling2 - the models existed in the tree and outside the regression net.
     set(SI_TEST_Q4_MODEL "" CACHE FILEPATH "qwen4exp (Qwen3.8-Flash-Next) shard-1 GGUF")
+    set(SI_TEST_Q4_35B_MODEL "" CACHE FILEPATH "Qwen4-35B-A3B GGUF (bundled NextN block) for the MTP acceptance test")
     set(SI_TEST_INK_MODEL "" CACHE FILEPATH "Inkling-2-Mini GGUF")
     set(SI_TEST_INK_DRAFT_MODEL "" CACHE FILEPATH "DSpark drafter GGUF for Inkling-2")
     set(SI_TEST_MM_MODEL "" CACHE FILEPATH "text GGUF for the multimodal test")
@@ -1061,6 +1064,15 @@ foreach(name IN ITEMS test_ds41_ops test_gpu_stages test_gpu_vs_ref test_forward
             add_test(NAME test_q4_verify COMMAND test_q4_verify "${SI_TEST_Q4_MODEL}")
             set_tests_properties(test_q4_verify PROPERTIES LABELS "gpu;model-q4exp"
                 ENVIRONMENT "TEST_LAYER_MAP=0-23:gpu.0,24-47:gpu.1")
+        endif()
+        if(SI_TEST_Q4_35B_MODEL)
+            if(NOT EXISTS "${SI_TEST_Q4_35B_MODEL}")
+                message(FATAL_ERROR "SI_TEST_Q4_35B_MODEL does not exist")
+            endif()
+            add_test(NAME test_q4exp_mtp_accept COMMAND test_q4exp_mtp_accept "${SI_TEST_Q4_35B_MODEL}"
+                "0-16:gpu.0,17-39:gpu.1" 256)
+            set_tests_properties(test_q4exp_mtp_accept PROPERTIES LABELS "gpu;model-q4exp;spec"
+                ENVIRONMENT "MVMB=16000;ENGR=20000")
         endif()
         if(SI_TEST_INK_MODEL)
             if(NOT EXISTS "${SI_TEST_INK_MODEL}")
