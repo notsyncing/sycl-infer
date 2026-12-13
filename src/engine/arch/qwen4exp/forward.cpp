@@ -959,7 +959,14 @@ void engine::q4_alloc_banks() {
             return;
         }
     }
-    const size_t budget = moe_cfg_.vram_mb * 1024ull * 1024ull;
+    // --moe-vram-mb unset + profile auto_capacity: fill each card.  The
+    // capacity clamp below turns an effectively unbounded budget into the
+    // largest bank that fits, so residency adapts to the GPUs present instead
+    // of defaulting to none.  PF_Q4_AUTO_BANK=0 disables for the A/B.
+    static const bool auto_cap =
+            si::env::i32("PF_Q4_AUTO_BANK", (mp_ && mp_->policy.auto_capacity) ? 1 : 0) != 0;
+    const size_t budget = moe_cfg_.vram_mb ? moe_cfg_.vram_mb * 1024ull * 1024ull
+                                           : (auto_cap ? (size_t)-1 : 0);
     if (budget == 0) {
         return;
     }
@@ -1126,7 +1133,12 @@ void engine::q4_alloc_banks() {
         int R = 512;
         for (int d = 0; d < nd; d++) {
             if (sum_e[(size_t)d] > 0) {
-                const int rd = clamp_budget(d, std::min(512, (int)(per_dev / sum_e[(size_t)d])));
+                const size_t slots = per_dev / sum_e[(size_t)d];
+                int rd = (int)std::min<size_t>(512, slots);
+                if (auto_cap) {
+                    rd = std::min(rd, E); // no point holding more slots than experts
+                }
+                rd = clamp_budget(d, rd);
                 q4x_.R_cur_[(size_t)d] = rd;
                 R = std::min(R, rd);
             }
@@ -1929,6 +1941,34 @@ void engine::q4_prefill_common(const std::vector<int> & toks, int slot, int n, i
             done += rem;
             pc_commit_chunk(start + done);
             pfp.report(done, true);
+        }
+    }
+    // Shared-memory iGPU (Arc 140V): the bank fill faulted each full-residency
+    // layer's expert mmap pages in on top of the device copies, so host+device
+    // were doubled (~37 GiB for the 35B) and thrashed swap.  The load-time
+    // release_host_weight_pages() runs before the fill and cannot drop them (the
+    // generic !moe_resident keep set holds every expert tensor), so drop them
+    // here once the prefill has filled the bank.  Only full-residency layers
+    // (static identity map, reads served by the device) and only the mmap source
+    // (PIN_SRC=0) are dropped; a host-streamed layer keeps its pages.
+    if (si::env::i32("PF_Q4_FREE_FILLED", 1) != 0 && q4x_.q4_pin_src_.empty() && !m.keep_file_cache) {
+        const size_t pg = 4096;
+        auto drop = [&](const void * p, size_t n) {
+            if (!p || !n) {
+                return;
+            }
+            const size_t a0 = (size_t)p & ~(pg - 1);
+            const size_t a1 = ((size_t)p + n + pg - 1) & ~(pg - 1);
+            madvise((void *)a0, a1 - a0, MADV_DONTNEED);
+        };
+        for (int il = 0; il < m.hp.n_layer; il++) {
+            if ((size_t)il >= q4x_.q4_full_.size() || !q4x_.q4_full_[(size_t)il]) {
+                continue;
+            }
+            const layer_t & L = m.layers[(size_t)il];
+            drop(L.moe.gate_exps.data, (size_t)L.moe.gate_exps.E * (size_t)L.moe.gate_exps.plane_bytes);
+            drop(L.moe.up_exps.data, (size_t)L.moe.up_exps.E * (size_t)L.moe.up_exps.plane_bytes);
+            drop(L.moe.down_exps.data, (size_t)L.moe.down_exps.E * (size_t)L.moe.down_exps.plane_bytes);
         }
     }
     // The per-expert bank's LRU starts empty and only learns from the decode
@@ -5391,6 +5431,19 @@ void engine::q4_ple_gather(int dev, int n_tok, int mode) {
                 q4x_.engram_hits_++;
             } else {
                 dequantize_row(q4_model(m).ple_table.type, src, dst, q4_hp(hp).ple_head_dim);
+                // Disk-tier engram (engram_ram_mb == 0): the table lives on the
+                // SSD and this read faults the row's page into page cache.  On a
+                // shared-memory iGPU (Arc 140V: ~28 GiB GTT carved from 31.8 GiB
+                // RAM) those pages evict the ~27 GiB of weights, pushing the
+                // experts back to the SSD.  Drop the row's page(s) after use so
+                // the engram stays on disk and the weights stay resident.
+                // PF_Q4_PLE_DONTNEED overrides (default on when engram is disk-tier).
+                if (si::env::i32("PF_Q4_PLE_DONTNEED", q4x_.engram_ram_mb_ == 0 ? 1 : 0) != 0) {
+                    const size_t pg = 4096;
+                    const size_t a0 = (size_t)src & ~(pg - 1);
+                    const size_t a1 = ((size_t)src + rb + pg - 1) & ~(pg - 1);
+                    madvise((void *)a0, a1 - a0, MADV_DONTNEED);
+                }
                 if (q4x_.engram_cap_) {
                     std::memcpy(q4x_.engram_row_.data() + (size_t)slot * q4_hp(hp).ple_head_dim, dst,
                                 (size_t)q4_hp(hp).ple_head_dim * sizeof(float));

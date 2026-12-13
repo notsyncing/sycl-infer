@@ -164,3 +164,4 @@ PF_YARN_ORIG_CTX               # AGENTS.md lists this as a _SUFFIX shorthand, no
 PF_Q4_PLE_DEV
 PF_Q4_ATTN_NSP_MIN
 PF_Q4_DNNL_DEC
+PF_Q4_AUTO_BANK

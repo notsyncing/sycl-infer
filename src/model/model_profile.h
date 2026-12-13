@@ -117,6 +117,12 @@ struct model_profile {
         // adds a handoff between the halves without reducing a batch-1 decode,
         // and it keeps the vision tower and the text trunk on one card.
         bool auto_layer_map_one_gpu = false;
+        // Fill each card's routed-expert bank when --moe-vram-mb is not given:
+        // the engine's capacity clamp turns an effectively unbounded budget
+        // into the largest bank that fits beside the KV pool, so residency
+        // adapts to whatever GPUs are present instead of defaulting to none.
+        // It is a *default* only - an explicit --moe-vram-mb always wins.
+        bool auto_capacity = false;
         // Recommended two-GPU split for the synthesised map, per model size.
         // The tier is selected by n_embd exactly like kv_tiers (the largest tier
         // with min_embd <= n_embd wins), so one architecture can split its 35B

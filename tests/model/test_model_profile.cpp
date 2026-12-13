@@ -46,6 +46,7 @@ static bool same_policy(const model_profile & a, const model_profile & b) {
     return a.policy.max_decode_rows == b.policy.max_decode_rows && a.policy.prefill == b.policy.prefill
            && a.policy.prefix_cache == b.policy.prefix_cache && a.policy.auto_layer_map == b.policy.auto_layer_map
            && a.policy.auto_layer_map_one_gpu == b.policy.auto_layer_map_one_gpu
+           && a.policy.auto_capacity == b.policy.auto_capacity
            && a.policy.md_splits == b.policy.md_splits
            && a.policy.engram_ram_mb_default == b.policy.engram_ram_mb_default
             && a.policy.keep_file_cache == b.policy.keep_file_cache
@@ -231,6 +232,7 @@ int main() {
     CHECK(q4.policy.prefix_cache, "prefix cache is on (PLE/QSA state is checkpointed)");
     CHECK(q4.policy.prefill == model_profile::prefill_kind::whole_prompt, "prefill is whole_prompt");
     CHECK(q4.policy.auto_layer_map, "auto layer map is on (split GGUF needs per-tensor upload)");
+    CHECK(q4.policy.auto_capacity, "qwen4exp fills the expert bank per card when --moe-vram-mb is unset");
     CHECK(q4.policy.md_split_tiers[1].min_embd == 2048 && q4.policy.md_split_tiers[1].first_gpu0_layers == 17,
           "qwen4exp 35B auto-splits 17/40 layers onto gpu.0 (measured 0-16/17-39)");
     CHECK(q4.policy.md_split_tiers[0].min_embd == 2560 && q4.policy.md_split_tiers[0].first_gpu0_layers == 0,

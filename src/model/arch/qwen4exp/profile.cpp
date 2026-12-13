@@ -68,6 +68,11 @@ const model_profile kQwen4ExpProfile = {
         .prefix_cache = true,
         .auto_layer_map = true,
         .auto_layer_map_one_gpu = false,
+        // With no --moe-vram-mb, fill each card's expert bank to whatever fits
+        // (the capacity clamp decides): the 104 GiB model then runs at the
+        // measured ~13.2 GiB / 81 slots/layer instead of falling back to the
+        // slow all-host expert path, and a fully-resident model still packs.
+        .auto_capacity = true,
         // Recommended two-GPU auto split by model size (n_embd), same shape as
         // kv_tiers.  35B (n_embd 2048): 17 of 40 layers on gpu.0 = the measured
         // `0-16:gpu.0,17-39:gpu.1`; a naive even split places the PLE layer and
