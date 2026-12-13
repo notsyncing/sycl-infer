@@ -141,7 +141,8 @@ struct shape {
 };
 
 template <int BM, int BN, int TC, bool CB>
-void grp_u4_impl(queue & q, const uint8_t * bank, size_t plane_bytes, const int32_t * off,
+void grp_u4_impl(queue & q, const uint8_t * bank, size_t plane_bytes, const int32_t * slot_map,
+                 const int32_t * off,
                  const int32_t * pair, const int32_t * active, const int32_t * n_active, int n_act_max,
                  const int8_t * xq, const uint16_t * asa, const float * xs, float * out, int out_stride, int K,
                   int N, int top_k, const float * gate, int abl, int proj, bool single) {
@@ -182,13 +183,22 @@ void grp_u4_impl(queue & q, const uint8_t * bank, size_t plane_bytes, const int3
             if (np <= 0) {
                 return;
             }
+            // slot_map: the on-demand path packs each selected expert into an LRU
+            // slot, so the bank is indexed by slot, not expert id.  A negative
+            // slot (not resident, e.g. a tail skip) contributes zero, the same
+            // contract as the raw grouped kernel.  nullptr = identity (full
+            // residency, slot == expert).
+            const int slot = slot_map ? slot_map[e] : e;
+            if (slot < 0) {
+                return;
+            }
             const int tid = (int)it.get_local_id(0);
             const int mg = tid >> 5; // 8 row groups
             const int cg = tid & 31; // 32 column groups
             const int m0 = mg * TM;
             const int c0 = cg * TC;
             const size_t col0 = (size_t)cb * BN;
-            const uint8_t * exp = bank + (size_t)e * plane_bytes;
+            const uint8_t * exp = bank + (size_t)slot * plane_bytes;
             const uint8_t * plane = exp + (single ? 0 : (size_t)proj * vb);
             const uint16_t * scl =
                 reinterpret_cast<const uint16_t *>(exp + (single ? vb : 2 * vb));
@@ -361,7 +371,8 @@ void grp_u4_impl(queue & q, const uint8_t * bank, size_t plane_bytes, const int3
 } // namespace
 
 template <bool CB>
-static bool grp_u4_dispatch(queue & q, const uint8_t * bank, size_t plane_bytes, const int32_t * off,
+static bool grp_u4_dispatch(queue & q, const uint8_t * bank, size_t plane_bytes, const int32_t * slot_map,
+                            const int32_t * off,
                             const int32_t * pair, const int32_t * active, const int32_t * n_active, int n_act_max,
                             const int8_t * xq, const uint16_t * asa, const float * xs, float * out, int out_stride,
                             int K, int N, int top_k, const float * gate, int proj, bool single) {
@@ -386,20 +397,20 @@ static bool grp_u4_dispatch(queue & q, const uint8_t * bank, size_t plane_bytes,
     const int abl = si::env::i32("PF_MOE_GRP_ABL", 0); // 1 = staging only, 2 = compute only (wrong results)
     if (bn == 64) {
         if (bm == 64) {
-            grp_u4_impl<64, 64, 2, CB>(q, bank, plane_bytes, off, pair, active, n_active, n_act_max, xq, asa, xs, out,
+            grp_u4_impl<64, 64, 2, CB>(q, bank, plane_bytes, slot_map, off, pair, active, n_active, n_act_max, xq, asa, xs, out,
                                        out_stride, K, N, top_k, gate, abl, proj, single);
         } else {
-            grp_u4_impl<32, 64, 2, CB>(q, bank, plane_bytes, off, pair, active, n_active, n_act_max, xq, asa, xs, out,
+            grp_u4_impl<32, 64, 2, CB>(q, bank, plane_bytes, slot_map, off, pair, active, n_active, n_act_max, xq, asa, xs, out,
                                        out_stride, K, N, top_k, gate, abl, proj, single);
         }
     } else if (bm == 64) {
-        grp_u4_impl<64, 128, 4, CB>(q, bank, plane_bytes, off, pair, active, n_active, n_act_max, xq, asa, xs, out,
+        grp_u4_impl<64, 128, 4, CB>(q, bank, plane_bytes, slot_map, off, pair, active, n_active, n_act_max, xq, asa, xs, out,
                                     out_stride, K, N, top_k, gate, abl, proj, single);
     } else if (bm == 16) {
-        grp_u4_impl<16, 128, 4, CB>(q, bank, plane_bytes, off, pair, active, n_active, n_act_max, xq, asa, xs, out,
+        grp_u4_impl<16, 128, 4, CB>(q, bank, plane_bytes, slot_map, off, pair, active, n_active, n_act_max, xq, asa, xs, out,
                                     out_stride, K, N, top_k, gate, abl, proj, single);
     } else {
-        grp_u4_impl<32, 128, 4, CB>(q, bank, plane_bytes, off, pair, active, n_active, n_act_max, xq, asa, xs, out,
+        grp_u4_impl<32, 128, 4, CB>(q, bank, plane_bytes, slot_map, off, pair, active, n_active, n_act_max, xq, asa, xs, out,
                                     out_stride, K, N, top_k, gate, abl, proj, single);
     }
     return true;
@@ -408,16 +419,16 @@ static bool grp_u4_dispatch(queue & q, const uint8_t * bank, size_t plane_bytes,
 bool moe_grp_u4_launch(queue & q, const uint8_t * bank, size_t plane_bytes, const int32_t * off,
                        const int32_t * pair, const int32_t * active, const int32_t * n_active, int n_act_max,
                        const int8_t * xq, const uint16_t * asa, const float * xs, float * out, int out_stride, int K,
-                        int N, int top_k, const float * gate, int proj, bool single) {
-    return grp_u4_dispatch<false>(q, bank, plane_bytes, off, pair, active, n_active, n_act_max, xq, asa, xs, out,
+                        int N, int top_k, const float * gate, int proj, bool single, const int32_t * slot_map) {
+    return grp_u4_dispatch<false>(q, bank, plane_bytes, slot_map, off, pair, active, n_active, n_act_max, xq, asa, xs, out,
                                   out_stride, K, N, top_k, gate, proj, single);
 }
 
 bool moe_grp_cb4_launch(queue & q, const uint8_t * bank, size_t plane_bytes, const int32_t * off,
                         const int32_t * pair, const int32_t * active, const int32_t * n_active, int n_act_max,
                         const int8_t * xq, const uint16_t * asa, const float * xs, float * out, int out_stride, int K,
-                        int N, int top_k, const float * gate, int proj, bool single) {
-    return grp_u4_dispatch<true>(q, bank, plane_bytes, off, pair, active, n_active, n_act_max, xq, asa, xs, out,
+                        int N, int top_k, const float * gate, int proj, bool single, const int32_t * slot_map) {
+    return grp_u4_dispatch<true>(q, bank, plane_bytes, slot_map, off, pair, active, n_active, n_act_max, xq, asa, xs, out,
                                  out_stride, K, N, top_k, gate, proj, single);
 }
 

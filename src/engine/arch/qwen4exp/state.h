@@ -155,6 +155,7 @@ struct qwen4exp_state {
         void * hd = nullptr;
         bool q5sb = false;       // hd holds the 128-value Q5_1 down panel repack
         bool u4 = false;         // gate/up come from the u4 bank; .g/.u are sentinels, only .d is real
+        bool u4_slots = false;   // gate/up are an on-demand u4 slot bank in .g (packed from raw on upload)
         bool cb4 = false;        // the u4 bank plane is IQ4_XS codebook indices (IQ4_XS layers), not nibbles
     };
     std::vector<q4_bank_t> q4_bank_layer_;

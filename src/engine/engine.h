@@ -606,6 +606,11 @@ struct engine {
     // q4x_.q4_up_last_ev_[dev] before enqueuing the kernels that read the bank.
     void q4_upload_async(int dev, void * dst, const void * src, size_t n, bool pinned = false);
     void q4_upload_impl(int dev, sycl::queue & q, void * dst, const void * src, size_t n, bool async, bool pinned);
+    // On-demand u4 gate/up (PF_Q4_U4_STAGE): pack the raw pinned gate+up planes
+    // into the fused u4 slot layout on the host while staging the H2D, so the
+    // device slot holds u4 and only the packed bytes cross PCIe.
+    void q4_upload_u4(int dev, void * dst, const void * g, const void * u, uint32_t type, int K, int N, bool cb4,
+                      bool async);
     void q4_upload_init(int nd, size_t max_plane);
     void q4_hot_calibrate();
     void q4_hist_report() const;

@@ -1684,7 +1684,8 @@ bool engine::setup_moe_u4_bank(int dev, dnnl_gemm & D, sycl::queue & qd, bool fo
         moe_u4_uplane_.resize(nRows, 0);
     }
     // One pinned staging buffer, sized for the largest tensor this device owns.
-    size_t stage_bytes = 0;
+    // `need_bytes` is the full fused u4 store this device's layers would occupy.
+    size_t stage_bytes = 0, need_bytes = 0;
     for (int il = 0; il < nL; il++) {
         if (layer_dev_[(size_t)il] != dev) {
             continue;
@@ -1697,9 +1698,47 @@ bool engine::setup_moe_u4_bank(int dev, dnnl_gemm & D, sycl::queue & qd, bool fo
         size_t vb, sb, pl;
         u4_plane_of(M.gate_exps.K, M.gate_exps.N, vb, sb, pl);
         stage_bytes = std::max(stage_bytes, 2 * pl * (size_t)M.gate_exps.E);
+        need_bytes += 2 * pl * (size_t)M.gate_exps.E;
     }
     if (!stage_bytes) {
         return false;
+    }
+    // Capacity check.  The u4 gate/up bank is a DEVICE store (oneDNN registers
+    // each expert at a stable address), so it must live beside the dense
+    // weights, the KV pool and the activation scratch that are already
+    // allocated.  A smaller model whose whole expert set fits in u4 (the 35B)
+    // packs it; a model whose set does not (the 104 GiB Qwen3.8-Flash-Next on
+    // 2x16GB) keeps the raw routed experts rather than over-committing the card
+    // - the previous behaviour faulted the copy with DEVICE_LOST.  Whether it
+    // fits is a device fact (card count, free memory after KV), not a model
+    // fact, so it is decided here and not as a profile default: the same 104 GiB
+    // model *can* use the bank on a box with enough per-device memory.
+    {
+        size_t avail = 0;
+        try {
+            const sycl::device dv = qd.get_device();
+            const uint64_t total = dv.get_info<sycl::info::device::global_mem_size>();
+            uint64_t freeb = 0;
+            if (dv.has(sycl::aspect::ext_intel_free_memory)) {
+                freeb = dv.get_info<sycl::ext::intel::info::device::free_memory>();
+            }
+            const size_t own = dev < (int)dev_used_bytes_.size() ? dev_used_bytes_[(size_t)dev] : 0;
+            const size_t own_avail = total > own ? (size_t)(total - own) : 0;
+            // free_memory is the accurate figure when present; own_avail is the
+            // engine-accounting fallback.  Take the smaller so a stale free
+            // aspect cannot let the copy run past the card.
+            avail = freeb ? (size_t)std::min<uint64_t>(freeb, own_avail) : own_avail;
+        } catch (...) {
+            avail = 0; // query unsupported: preserve the old "try it" behaviour
+        }
+        const size_t reserve = 1024ull * 1024ull * 1024ull; // KV headroom + scratch
+        if (avail && need_bytes + reserve > avail) {
+            si::logf(
+                    "[moe] u4 gate/up bank (dev %d): needs %.0f MiB, only %.0f MiB free after a %zu MiB reserve "
+                    "- keeping the raw routed experts\n",
+                    dev, (double)need_bytes / 1048576.0, (double)avail / 1048576.0, reserve / 1048576);
+            return false;
+        }
     }
     uint8_t * stage = sycl::malloc_host<uint8_t>(stage_bytes, qd);
     if (!stage) {
@@ -1866,6 +1905,13 @@ bool engine::setup_moe_u4_bank(int dev, dnnl_gemm & D, sycl::queue & qd, bool fo
 }
 
 void engine::moe_u4_setup_all() {
+    // Opt-in on-demand u4 (PF_Q4_U4_STAGE): the hot bank packs each selected
+    // expert's gate/up into a u4 slot bank during upload instead of building a
+    // full-resident device bank, so the whole set does not need to fit.  Skip
+    // the full-resident build; q4_alloc_banks() owns the staged allocation.
+    if (si::env::i32("PF_Q4_U4_STAGE", 0) != 0) {
+        return;
+    }
     // qwen4exp forward mechanism: the default is the model profile's declared
     // capability, so a generic MoE (which never calls this) is unaffected and
     // an explicit PF_Q4_U4BANK still wins for an A/B.

@@ -23,6 +23,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <sys/resource.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 #include "engine.h"
@@ -31,6 +32,7 @@
 #include "arch/qwen4exp/hparams.h"
 #include "device/device_profile.h"
 #include "common/quant.h"
+#include "common/w4.h"
 #include "backend/cpu/cpu_types.h"
 #include "backend/gpu/kernels/moe_tiled.h"
 
@@ -782,6 +784,106 @@ void engine::q4_upload_async(int dev, void * dst, const void * src, size_t n, bo
 // needs no host expert traffic and no mixed/ids round trip; the layers that do
 // not fit stay on the host.  Unlike the ncmoe slot map, this is a real bank:
 // the kernels read `bank + slot*plane_bytes` from device memory.
+// Fused gate+up u4/cb4 plane (one expert), matching the full-resident bank's
+// layout (setup_moe_u4_bank's pack_fused): vals [2N][K/2] with gate rows then up
+// rows, then one f16 scale plane [K/G][2N] and one f16 off plane of the same
+// shape, each group's N gate entries followed by its N up entries.  The grouped
+// u4 GEMM and the u4 GEMV read exactly this layout.
+static size_t q4_fused_plane_bytes(int K, int N) {
+    const size_t G = (size_t)si::w4_group();
+    const size_t vb = (size_t)N * (size_t)(K / 2);
+    const size_t ng = G ? (size_t)K / G : 0;
+    return 2 * vb + 8 * ng * (size_t)N;
+}
+
+static bool q4_pack_fused(uint32_t type, const void * gsrc, const void * usrc, int K, int N, bool cb4, void * dst) {
+    const int G = si::w4_group();
+    if (G <= 0 || (K % G) != 0) {
+        return false;
+    }
+    const int ng = K / G;
+    const size_t vb = (size_t)N * (size_t)(K / 2);
+    uint8_t * d = (uint8_t *)dst;
+    uint16_t * sc = reinterpret_cast<uint16_t *>(d + 2 * vb);
+    uint16_t * of = sc + (size_t)ng * (size_t)(2 * N);
+    if (cb4) {
+        si::cb4t cg, cu;
+        if (!si::cb4_pack(type, gsrc, K, N, cg) || !si::cb4_pack(type, usrc, K, N, cu)) {
+            return false;
+        }
+        std::memcpy(d, cg.idx.data(), vb);
+        std::memcpy(d + vb, cu.idx.data(), vb);
+        for (int g = 0; g < ng; g++) {
+            std::memcpy(sc + (size_t)g * (2 * N), cg.scale.data() + (size_t)g * N, (size_t)N * 2);
+            std::memcpy(sc + (size_t)g * (2 * N) + N, cu.scale.data() + (size_t)g * N, (size_t)N * 2);
+            std::memset(of + (size_t)g * (2 * N), 0, (size_t)(2 * N) * 2); // IQ4_XS sign is in the codebook
+        }
+    } else {
+        si::w4t sg, su;
+        if (!si::w4_pack(type, gsrc, K, N, sg) || !si::w4_pack(type, usrc, K, N, su)) {
+            return false;
+        }
+        std::memcpy(d, sg.vals.data(), vb);
+        std::memcpy(d + vb, su.vals.data(), vb);
+        for (int g = 0; g < ng; g++) {
+            std::memcpy(sc + (size_t)g * (2 * N), sg.scale.data() + (size_t)g * N, (size_t)N * 2);
+            std::memcpy(sc + (size_t)g * (2 * N) + N, su.scale.data() + (size_t)g * N, (size_t)N * 2);
+            std::memcpy(of + (size_t)g * (2 * N), sg.off.data() + (size_t)g * N, (size_t)N * 2);
+            std::memcpy(of + (size_t)g * (2 * N) + N, su.off.data() + (size_t)g * N, (size_t)N * 2);
+        }
+    }
+    return true;
+}
+
+// On-demand u4 gate/up: pack the raw pinned gate+up planes into the fused u4
+// slot layout on the host while staging the H2D, so the device slot holds u4
+// and only the packed bytes cross PCIe.  This is the path that scales with link
+// bandwidth (the fused plane is ~11% larger than the raw Q4_K gate+up for the
+// 104 GiB model, so it only wins once PCIe is fast enough that the ~5x cheaper
+// grouped-u4 GEMM dominates the upload).
+void engine::q4_upload_u4(int dev, void * dst, const void * g, const void * u, uint32_t type, int K, int N, bool cb4,
+                          bool async) {
+    const size_t pl2 = q4_fused_plane_bytes(K, N);
+    if (!async) {
+        std::vector<uint8_t> tmp(pl2);
+        if (!q4_pack_fused(type, g, u, K, N, cb4, tmp.data())) {
+            return;
+        }
+        dev_queue(dev).memcpy(dst, tmp.data(), pl2).wait();
+        return;
+    }
+    sycl::queue * qc = (dev >= 0 && dev < (int)q4x_.q4_up_q_.size()) ? q4x_.q4_up_q_[(size_t)dev].get() : nullptr;
+    sycl::queue & q = qc ? *qc : dev_queue(dev);
+    const bool have_ring = q4x_.q4_up_slots_ > 0 && dev >= 0 && dev < (int)q4x_.q4_up_stage_.size()
+                           && q4x_.q4_up_stage_[(size_t)dev] && pl2 <= q4x_.q4_up_stride_;
+    if (!have_ring) {
+        std::vector<uint8_t> tmp(pl2);
+        if (!q4_pack_fused(type, g, u, K, N, cb4, tmp.data())) {
+            return;
+        }
+        dev_queue(dev).memcpy(dst, tmp.data(), pl2).wait();
+        return;
+    }
+    int & nx = q4x_.q4_up_next_[(size_t)dev];
+    const int slot = nx;
+    nx = (nx + 1) % q4x_.q4_up_slots_;
+    const size_t idx = (size_t)dev * (size_t)q4x_.q4_up_slots_ + (size_t)slot;
+    if (q4x_.q4_up_live_[idx]) {
+        q4x_.q4_up_ev_[idx].wait();
+        q4x_.q4_up_live_[idx] = 0;
+    }
+    char * st = q4x_.q4_up_stage_[(size_t)dev] + (size_t)slot * q4x_.q4_up_stride_;
+    if (!q4_pack_fused(type, g, u, K, N, cb4, st)) {
+        return;
+    }
+    q4x_.q4_up_ev_[idx] = q.memcpy(dst, st, pl2);
+    if (dev >= 0 && dev < (int)q4x_.q4_up_last_ev_.size()) {
+        q4x_.q4_up_last_ev_[(size_t)dev] = q4x_.q4_up_ev_[idx];
+        q4x_.q4_up_last_live_[(size_t)dev] = 1;
+    }
+    q4x_.q4_up_live_[idx] = 1;
+}
+
 void engine::q4_alloc_banks() {
     const hparams & hp = m.hp;
     q4x_.q4_bank_layer_.assign((size_t)hp.n_layer, {});
@@ -922,8 +1024,18 @@ void engine::q4_alloc_banks() {
             return bank_q5k && gt == 13 && down_bankable(L.moe.down_exps.type);
         };
         const int E = hp.n_expert;
+        // On-demand u4 gate/up (PF_Q4_U4_STAGE): eligible layers pack into a u4
+        // slot bank on upload instead of holding raw gate/up.
+        static const bool stage_u4 = si::env::i32("PF_Q4_U4_STAGE", 0) != 0;
+        auto stage_layer = [&](const layer_t & L, bool is_u4l) {
+            const uint32_t gt = L.moe.gate_exps.type;
+            return stage_u4 && !is_u4l && (gt == 12 || gt == 23) && gt == L.moe.up_exps.type &&
+                   L.moe.gate_exps.K == hp.n_embd && L.moe.gate_exps.N == hp.n_ff_exp &&
+                   L.moe.up_exps.K == L.moe.gate_exps.K && L.moe.up_exps.N == L.moe.gate_exps.N;
+        };
         int nd_gpu = 0;
-        std::vector<size_t> sum_e((size_t)nd, 0);
+        std::vector<size_t> sum_e((size_t)nd, 0);   // nominal per-slot bytes (budget divisor)
+        std::vector<size_t> sum_act((size_t)nd, 0); // bytes a slot ACTUALLY allocates
         for (int il = 0; il < hp.n_layer; il++) {
             const int dev = multi_dev ? layer_dev_[(size_t)il] : 0;
             if (dev < 0 || dev >= nd || (multi_dev ? dev_kind_[(size_t)dev] : (cpu_mode ? 1 : 0)) == 1) {
@@ -933,8 +1045,21 @@ void engine::q4_alloc_banks() {
             if (!bankable(L)) {
                 continue;
             }
-            sum_e[(size_t)dev] += L.moe.gate_exps.plane_bytes + L.moe.up_exps.plane_bytes +
-                                  L.moe.down_exps.plane_bytes;
+            const size_t gbl = L.moe.gate_exps.plane_bytes, ubl = L.moe.up_exps.plane_bytes,
+                         dbl = L.moe.down_exps.plane_bytes;
+            sum_e[(size_t)dev] += gbl + ubl + dbl;
+            // A u4-banked layer keeps only its down plane in the hot bank (the
+            // gate/up come from the fused u4 device store), so its real VRAM
+            // cost per slot is `dbl`, not gbl+ubl+dbl.  A staged-u4 layer holds
+            // the fused u4 gate/up plane plus the raw down.
+            const bool is_u4l = (size_t)il < moe_u4_bank_.size() && moe_u4_bank_[(size_t)il];
+            if (is_u4l) {
+                sum_act[(size_t)dev] += dbl;
+            } else if (stage_layer(L, is_u4l)) {
+                sum_act[(size_t)dev] += q4_fused_plane_bytes(L.moe.gate_exps.K, L.moe.gate_exps.N) + dbl;
+            } else {
+                sum_act[(size_t)dev] += gbl + ubl + dbl;
+            }
         }
         for (int d = 0; d < nd; d++) {
             if (sum_e[(size_t)d] > 0) {
@@ -954,11 +1079,54 @@ void engine::q4_alloc_banks() {
         // fast one.  PF_Q4_PERDEV_R=0 restores the single-R behaviour.
         const size_t per_dev = budget / (size_t)nd_gpu;
         static const bool perdev_r = si::env::i32("PF_Q4_PERDEV_R", 1) != 0;
+        // The budget is a target, not a guarantee: the KV pool, the activation
+        // sets and the dense/u4 weights are already allocated when this runs, so
+        // an oversized --moe-vram-mb (e.g. the pre-pooled-QSA 17500 on a 16 GB
+        // card) used to over-commit and fault the first upload with DEVICE_LOST.
+        // Clamp each card to what is actually free after a reserve.  This only
+        // shrinks a bank that would not fit; a budget the card can hold is left
+        // exactly as given.  On the 35B it trims the slow card's slots (245->190)
+        // but the full-residency layers and the measured decode are unchanged.
+        auto clamp_budget = [&](int d, int rd) {
+            static const bool clamp_on = si::env::i32("PF_Q4_BANK_CLAMP", 1) != 0;
+            if (!clamp_on || rd <= 0 || sum_act[(size_t)d] == 0) {
+                return rd;
+            }
+            size_t avail = 0;
+            try {
+                sycl::queue & qd = dev_queue(d);
+                const sycl::device dv = qd.get_device();
+                const uint64_t total = dv.get_info<sycl::info::device::global_mem_size>();
+                uint64_t freeb = 0;
+                if (dv.has(sycl::aspect::ext_intel_free_memory)) {
+                    freeb = dv.get_info<sycl::ext::intel::info::device::free_memory>();
+                }
+                const size_t own = (size_t)d < dev_used_bytes_.size() ? dev_used_bytes_[(size_t)d] : 0;
+                const size_t own_avail = total > own ? (size_t)(total - own) : 0;
+                avail = freeb ? (size_t)std::min<uint64_t>(freeb, own_avail) : own_avail;
+            } catch (...) {
+                avail = 0;
+            }
+            const size_t reserve = 1024ull * 1024ull * 1024ull; // scratch + driver margin
+            if (!avail) {
+                return rd;
+            }
+            const size_t cap = avail > reserve ? (avail - reserve) / sum_act[(size_t)d] : 0;
+            const int cap_rd = (int)std::min<size_t>(cap, 512);
+            if (cap_rd < rd) {
+                si::logf(
+                        "[q4] hot bank dev %d: --moe-vram-mb asks %d slots/layer, only %d fit in %.0f MiB free "
+                        "- clamping (raise nothing; the budget is already the ceiling)\n",
+                        d, rd, cap_rd, (double)avail / 1048576.0);
+                return cap_rd;
+            }
+            return rd;
+        };
         q4x_.R_cur_.assign((size_t)nd, 0);
         int R = 512;
         for (int d = 0; d < nd; d++) {
             if (sum_e[(size_t)d] > 0) {
-                const int rd = std::min(512, (int)(per_dev / sum_e[(size_t)d]));
+                const int rd = clamp_budget(d, std::min(512, (int)(per_dev / sum_e[(size_t)d])));
                 q4x_.R_cur_[(size_t)d] = rd;
                 R = std::min(R, rd);
             }
@@ -1047,11 +1215,15 @@ void engine::q4_alloc_banks() {
             const size_t gb = L.moe.gate_exps.plane_bytes, ub = L.moe.up_exps.plane_bytes,
                          db = L.moe.down_exps.plane_bytes;
             const bool is_u4 = (size_t)il < moe_u4_bank_.size() && moe_u4_bank_[(size_t)il];
+            const bool stage_l = stage_layer(L, is_u4);
+            const size_t pl2 = stage_l ? q4_fused_plane_bytes(L.moe.gate_exps.K, L.moe.gate_exps.N) : 0;
             // A u4-banked layer reads gate/up from the fused u4 bank (wptr); the
             // raw .g/.u slots here are a 1-element sentinel so the resident
-            // guard accepts the layer and the down still uploads into .d.
-            b.g = dev_alloc_on(dev, is_u4 ? 256 : (size_t)Rl * gb);
-            b.u = dev_alloc_on(dev, is_u4 ? 256 : (size_t)Rl * ub);
+            // guard accepts the layer and the down still uploads into .d.  A
+            // staged-u4 layer allocates its fused u4 slot bank in .g and a
+            // sentinel .u, and packs raw gate+up into .g on each upload.
+            b.g = dev_alloc_on(dev, is_u4 ? 256 : (stage_l ? (size_t)Rl * pl2 : (size_t)Rl * gb));
+            b.u = dev_alloc_on(dev, is_u4 ? 256 : (stage_l ? 256 : (size_t)Rl * ub));
             b.d = dev_alloc_on(dev, (size_t)Rl * db + 256);
             b.sm = (int32_t *)dev_alloc_on(dev, (size_t)E * sizeof(int32_t));
             b.sm2 = (int32_t *)dev_alloc_on(dev, (size_t)E * sizeof(int32_t));
@@ -1069,6 +1241,12 @@ void engine::q4_alloc_banks() {
                 b.u4 = true;
                 b.cb4 = (moe_u4_bank_[(size_t)il] == 2);
                 b.sg = 0;
+                b.su = 0;
+            } else if (stage_l) {
+                // .g is a [Rl] fused u4 gate+up slot bank; .u is a sentinel.
+                b.u4_slots = true;
+                b.cb4 = (L.moe.gate_exps.type == 23);
+                b.sg = pl2;
                 b.su = 0;
             }
             std::vector<int32_t> mh((size_t)E, -1);
@@ -1108,7 +1286,7 @@ void engine::q4_alloc_banks() {
                 }
             }
             q4x_.q4_bank_layer_[(size_t)il] = b;
-            total += is_u4 ? (size_t)Rl * db : (size_t)Rl * (gb + ub + db);
+            total += is_u4 ? (size_t)Rl * db : (stage_l ? (size_t)Rl * (pl2 + db) : (size_t)Rl * (gb + ub + db));
             nbank++;
         }
         q4x_.q4_hot_ = true;
@@ -1137,7 +1315,10 @@ void engine::q4_alloc_banks() {
             q4x_.q4_full_.assign((size_t)hp.n_layer, 0);
             for (int il = 0; il < hp.n_layer; il++) {
                 qwen4exp_state::q4_bank_t & b = q4x_.q4_bank_layer_[(size_t)il];
-                if (!b.g || b.r < E) {
+                // A staged-u4 layer packs into its slot bank on demand; it must
+                // not take the static raw identity upload below (which copies
+                // raw gate/up at the u4 slot stride).  Keep it on the pack path.
+                if (!b.g || b.r < E || b.u4_slots) {
                     continue;
                 }
                 const layer_t & L = m.layers[(size_t)il];
@@ -1166,6 +1347,17 @@ void engine::q4_alloc_banks() {
         }
         si::logf("[q4] hot expert bank: %d slots/layer, %d layers, %.1f GiB (calibrating on first prefill)\n", R,
                 nbank, (double)total / (1024.0 * 1024.0 * 1024.0));
+        {
+            int nstage = 0;
+            for (int il = 0; il < hp.n_layer; il++) {
+                if (q4x_.q4_bank_layer_[(size_t)il].u4_slots) {
+                    nstage++;
+                }
+            }
+            if (nstage) {
+                si::logf("[q4] staged u4 gate/up: %d layer(s), packed on upload (PF_Q4_U4_STAGE)\n", nstage);
+            }
+        }
         if (pin_src) {
             const double gbps = pin_read_s > 0.0 ? (double)pin_bytes / 1e9 / pin_read_s : 0.0;
             si::logf(
@@ -1220,9 +1412,19 @@ void engine::q4_alloc_banks() {
                                 row[(size_t)e] = -1;
                                 continue;
                             }
-                            q4_upload(dev, (char *)b.g + (size_t)i * b.sg, gsrc + (size_t)e * b.sg, b.sg, pin);
-                            q4_upload(dev, (char *)b.u + (size_t)i * b.su, usrc + (size_t)e * b.su, b.su, pin);
-                            q4_upload(dev, (char *)b.d + (size_t)i * b.sd, dsrc + (size_t)e * b.sd, b.sd, pin);
+                            if (b.u4_slots) {
+                                q4_upload_u4(dev, (char *)b.g + (size_t)i * b.sg,
+                                             gsrc + (size_t)e * L.moe.gate_exps.plane_bytes,
+                                             usrc + (size_t)e * L.moe.up_exps.plane_bytes, L.moe.gate_exps.type,
+                                             (int)m.hp.n_embd, (int)m.hp.n_ff_exp, b.cb4, false);
+                            } else if (!b.u4) {
+                                q4_upload(dev, (char *)b.g + (size_t)i * b.sg,
+                                          gsrc + (size_t)e * L.moe.gate_exps.plane_bytes, b.sg, pin);
+                                q4_upload(dev, (char *)b.u + (size_t)i * b.su,
+                                          usrc + (size_t)e * L.moe.up_exps.plane_bytes, b.su, pin);
+                            }
+                            q4_upload(dev, (char *)b.d + (size_t)i * b.sd,
+                                      dsrc + (size_t)e * L.moe.down_exps.plane_bytes, b.sd, pin);
                         }
                         // Upload the validated map, not the raw file row.
                         qd.memcpy(b.sm, row, (size_t)E * sizeof(int32_t));
@@ -1805,14 +2007,21 @@ void engine::q4_hot_calibrate() {
         const char * dsrc = pin ? (const char *)b.hd : (const char *)L.moe.down_exps.data;
         qd.memcpy(b.sm, sm.data(), (size_t)E * sizeof(int32_t));
         int32_t * old = &q4x_.q4_sm_host_[(size_t)il * (size_t)E];
+        const size_t rgb = L.moe.gate_exps.plane_bytes, rub = L.moe.up_exps.plane_bytes,
+                     rdb = L.moe.down_exps.plane_bytes;
         for (int i = 0; i < R; i++) {
             const int e = order[(size_t)i];
             if (old[(size_t)e] == i) {
                 continue; // already in this slot from the previous calibration
             }
-            qd.memcpy((char *)b.g + (size_t)i * b.sg, gsrc + (size_t)e * b.sg, b.sg);
-            qd.memcpy((char *)b.u + (size_t)i * b.su, usrc + (size_t)e * b.su, b.su);
-            qd.memcpy((char *)b.d + (size_t)i * b.sd, dsrc + (size_t)e * b.sd, b.sd);
+            if (b.u4_slots) {
+                q4_upload_u4(dev, (char *)b.g + (size_t)i * b.sg, gsrc + (size_t)e * rgb, usrc + (size_t)e * rub,
+                             L.moe.gate_exps.type, (int)m.hp.n_embd, (int)m.hp.n_ff_exp, b.cb4, false);
+            } else if (!b.u4) {
+                qd.memcpy((char *)b.g + (size_t)i * b.sg, gsrc + (size_t)e * rgb, b.sg);
+                qd.memcpy((char *)b.u + (size_t)i * b.su, usrc + (size_t)e * rub, b.su);
+            }
+            qd.memcpy((char *)b.d + (size_t)i * b.sd, dsrc + (size_t)e * rdb, b.sd);
             copied++;
         }
         std::memcpy(old, sm.data(), (size_t)E * sizeof(int32_t));
@@ -3757,7 +3966,8 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                     if (use_heat) {
                         heat[(size_t)victim] = 1.f;
                     }
-                    const size_t gb = bank->sg, ub = bank->su, db = bank->sd;
+                    const size_t rgb = L.moe.gate_exps.plane_bytes, rub = L.moe.up_exps.plane_bytes,
+                                 db = bank->sd;
                     // The per-device copy queue, not the compute queue: the
                     // copies then run on the copy engine while the CSR and
                     // activation-quantisation kernels below run on the compute
@@ -3766,13 +3976,24 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                     // the ids wait drained the compute queue first, so the
                     // previous layer's kernels are done and cannot still be
                     // reading the slots this overwrites.
-                    if (!bank->u4) {
-                        q4_upload_async(dev, (char *)bank->g + (size_t)victim * gb, gsrc + (size_t)e * gb, gb, pin);
-                        q4_upload_async(dev, (char *)bank->u + (size_t)victim * ub, usrc + (size_t)e * ub, ub, pin);
+                    if (bank->u4) {
+                        upbytes += db; // fused bank holds gate/up; only down uploads
+                    } else if (bank->u4_slots) {
+                        // On-demand u4: pack raw gate+up into the fused u4 slot
+                        // while staging the H2D; only the packed bytes cross PCIe.
+                        q4_upload_u4(dev, (char *)bank->g + (size_t)victim * bank->sg,
+                                     gsrc + (size_t)e * rgb, usrc + (size_t)e * rub, L.moe.gate_exps.type,
+                                     (int)hp.n_embd, (int)hp.n_ff_exp, bank->cb4, true);
+                        upbytes += bank->sg + db;
+                    } else {
+                        q4_upload_async(dev, (char *)bank->g + (size_t)victim * bank->sg,
+                                        gsrc + (size_t)e * rgb, bank->sg, pin);
+                        q4_upload_async(dev, (char *)bank->u + (size_t)victim * bank->su,
+                                        usrc + (size_t)e * rub, bank->su, pin);
+                        upbytes += bank->sg + bank->su + db;
                     }
                     dpend.push_back({e, victim});
                     upmiss++;
-                    upbytes += gb + ub + db;
                     changed = true;
                 }
                 const double l_ev1 = htt ? now_ms() : 0.0;
@@ -3891,7 +4112,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                                 bad += got[(size_t)i] != want[(size_t)i];
                             }
                         };
-                        if (!bank->u4) {
+                        if (!bank->u4 && !bank->u4_slots) {
                             one(bg, (const char *)bank->g, (const char *)L.moe.gate_exps.data, bank->sg);
                             one(bu, (const char *)bank->u, (const char *)L.moe.up_exps.data, bank->su);
                         }
@@ -3987,6 +4208,45 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                                     ok = moe_grp_u4_launch(qd, ubank, gp, A.off, A.pair, A.active, A.nact, n_act,
                                                            A.xq, A.asa, A.xs, A.h, hp.n_ff_exp, n_embd, hp.n_ff_exp,
                                                            k, A.h, 1);
+                                }
+                            }
+                        }
+                    }
+                } else if (bank->u4_slots) {
+                    // On-demand u4 slot bank: same fused layout as the
+                    // full-resident bank, but addressed by the LRU slot map
+                    // (`smap`) instead of the expert id.
+                    const uint8_t * ub = (const uint8_t *)bank->g;
+                    const size_t gp = bank->sg;
+                    if (ub && gp) {
+                        if (dec) {
+                            if (bank->cb4) {
+                                moe_cb4_gemv_launch(qd, ub, gp, smap, A.ids, np, A.xq, A.asa, A.xs, n_embd,
+                                                    2 * hp.n_ff_exp, A.gu, 2 * hp.n_ff_exp, nullptr, k);
+                            } else {
+                                moe_u4_gemv_launch(qd, ub, gp, smap, A.ids, np, A.xq, A.asa, A.xs, n_embd,
+                                                   2 * hp.n_ff_exp, A.gu, 2 * hp.n_ff_exp, nullptr, k);
+                            }
+                            moe_u4_silu_fused_launch(qd, A.gu, np, hp.n_ff_exp, A.h, hp.n_ff_exp);
+                            ok = true;
+                        } else {
+                            if (bank->cb4) {
+                                ok = moe_grp_cb4_launch(qd, ub, gp, A.off, A.pair, A.active, A.nact, n_act, A.xq,
+                                                        A.asa, A.xs, A.h, hp.n_ff_exp, n_embd, hp.n_ff_exp, k, nullptr,
+                                                        0, false, smap);
+                                if (ok) {
+                                    ok = moe_grp_cb4_launch(qd, ub, gp, A.off, A.pair, A.active, A.nact, n_act,
+                                                            A.xq, A.asa, A.xs, A.h, hp.n_ff_exp, n_embd, hp.n_ff_exp,
+                                                            k, A.h, 1, false, smap);
+                                }
+                            } else {
+                                ok = moe_grp_u4_launch(qd, ub, gp, A.off, A.pair, A.active, A.nact, n_act, A.xq,
+                                                       A.asa, A.xs, A.h, hp.n_ff_exp, n_embd, hp.n_ff_exp, k, nullptr,
+                                                       0, false, smap);
+                                if (ok) {
+                                    ok = moe_grp_u4_launch(qd, ub, gp, A.off, A.pair, A.active, A.nact, n_act,
+                                                           A.xq, A.asa, A.xs, A.h, hp.n_ff_exp, n_embd, hp.n_ff_exp,
+                                                           k, A.h, 1, false, smap);
                                 }
                             }
                         }
@@ -4299,6 +4559,8 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                     const char * gsrc = pin ? (const char *)bank->hg : (const char *)L.moe.gate_exps.data;
                     const char * usrc = pin ? (const char *)bank->hu : (const char *)L.moe.up_exps.data;
                     const char * dsrc = pin ? (const char *)bank->hd : (const char *)L.moe.down_exps.data;
+                    const size_t rgb = L.moe.gate_exps.plane_bytes, rub = L.moe.up_exps.plane_bytes,
+                                 rdb = L.moe.down_exps.plane_bytes;
                     for (int i = i0; i < i1; i++) {
                         if (!pf_copy[(size_t)i]) {
                             continue;
@@ -4312,9 +4574,15 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                                 q4_upload(dev, dst, src, n, pin);
                             }
                         };
-                        up((char *)bank->g + (size_t)sl * bank->sg, gsrc + (size_t)e * bank->sg, bank->sg);
-                        up((char *)bank->u + (size_t)sl * bank->su, usrc + (size_t)e * bank->su, bank->su);
-                        up((char *)bank->d + (size_t)sl * bank->sd, dsrc + (size_t)e * bank->sd, bank->sd);
+                        if (bank->u4_slots) {
+                            q4_upload_u4(dev, (char *)bank->g + (size_t)sl * bank->sg, gsrc + (size_t)e * rgb,
+                                         usrc + (size_t)e * rub, L.moe.gate_exps.type, (int)hp.n_embd,
+                                         (int)hp.n_ff_exp, bank->cb4, pipe);
+                        } else if (!bank->u4) {
+                            up((char *)bank->g + (size_t)sl * bank->sg, gsrc + (size_t)e * rgb, bank->sg);
+                            up((char *)bank->u + (size_t)sl * bank->su, usrc + (size_t)e * rub, bank->su);
+                        }
+                        up((char *)bank->d + (size_t)sl * bank->sd, dsrc + (size_t)e * rdb, bank->sd);
                     }
                     std::memcpy(sm, row.data(), (size_t)E * sizeof(int32_t));
                     if (pipe) {

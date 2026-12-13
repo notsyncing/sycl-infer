@@ -262,62 +262,78 @@ margins move by <1 logit — a near-tie-level accumulation change); `test_moe_gr
 
 `Qwen3.8-Flash-Next-UD-Q4_K_XL` (4 shards, `qwen4exp`): 48 layers, 512 routed experts (top-10),
 a 5.3 GiB dense trunk and a 71.7 GiB host-resident expert bank behind a per-expert LRU on the
-cards.  **Current configuration** (AOT Release, 2x Arc A770): `--layer-map
-0-19:gpu.0,20-47:gpu.1 --moe-vram-mb 17500 --cpu-threads 28 --kv-type f16 --max-slots 16`,
-tail-skip 0 (the exact expert set), `PF_QSA_IDX_DEV=1`, `PF_QSA_PF_DEV=1`, `PF_QSA_SEL_DEV=0`,
-`PF_Q4_GEMV8_SPLIT_ROWS`/`WPR` at the profile's 512/8, `PF_HEAD_U4=1` store but
-`PF_Q4_HEAD_W4=0` (the raw Q8_0 head read), and `PF_PREFIX_CACHE=0` (a benchmark condition: a
-warm cache inside one process would change the cells). is the x8 slot, so the 20/28 layer split
-gives the x16 card more layers; the 17 500 MB bank is per device (152 slots/layer on device 0,
-104 on device 1). One process per cell; the box drifts ~3 % between runs, so only cells measured
-in the same run are compared.
+cards.  **Configuration** (AOT Release, 2x Arc A770): `--layer-map
+0-19:gpu.0,20-47:gpu.1 --moe-vram-mb 14000 --cpu-threads 28 --kv-type f16 --max-slots 16`,
+tail-skip 0 (the exact expert set), pooled QSA (`PF_QSA_POOL`) with the device selector at/above
+16k, `PF_HEAD_U4=1` store but `PF_Q4_HEAD_W4=0` (the raw Q8_0 head read), and `PF_PREFIX_CACHE=0`
+(a benchmark condition).  The 20/28 split is the x8 slot, so the x16 card gets more layers.
+
+**`--moe-vram-mb` is a ceiling, not a guarantee.**  The KV pool, activation sets and u4 LM-head
+store are allocated before the hot bank is sized, so the bank is capacity-clamped to what fits: a
+14000 target measures **81 slots/layer at the minimum card, 13.2 GiB total** (each card gets its
+own count, `PF_Q4_PERDEV_R`), and a larger budget lands on the same fit rather than faulting
+(`PF_Q4_BANK_CLAMP=0` restores the unclamped budget for an A/B).
+The **fused u4 gate/up bank is skipped for this file** - the whole set needs 19000/28000 MiB and
+does not fit beside the KV pool on 16 GB cards (`needs X MiB, only Y MiB free - keeping the raw
+routed experts`), so routed gate/up run the raw grouped-dp4a kernels.  The same bank does pack on
+the 35B (4.4.3).  The opt-in on-demand u4 slot bank (`PF_Q4_U4_STAGE`) is experimental and, at
+~5-10 GB/s/card, slower; see below and AGENTS.md.
+
+**On-demand u4 on a high-bandwidth link (estimated, not measured).**  Moving the miss experts
+from the host CPU to the GPU (`PF_Q4_U4_STAGE`) needs the link, not the compute.  Decode streams
+~1.35 GB/token (403 miss experts x ~3.35 MiB at 16% residency) and a 352-token prefill chunk
+~40 GB.  Against the measured host cost (~58 ms/token decode, ~7.75 s/chunk prefill) the
+break-even is **~23 GB/s for decode** and **~5 GB/s for prefill**, *if the u4 pack is off the
+critical path*; the GPU side computes these in ~1 ms/token and ~0.3 s/chunk.  So PCIe4 x16
+(~25 GB/s) is marginal for decode, PCIe5 x16 (~50 GB/s) gives ~1.8x decode and several-x prefill,
+CXL/PCIe6 more.  The catch is the pack: the current path packs raw->u4 on one CPU thread during
+the H2D (~2 GB/s), which is why it is 3.3x *slower* here; it must pre-pack u4 into host RAM once
+at load (71.7 -> ~80 GiB, fits) or pack on the GPU before the link is the limit.  On this 2xA770
+the CPU path wins, and more VRAM (the full-resident u4 bank needs 19-28 GB/device) is the better
+answer when capacity allows.
 
 **Startup and footprint.**  Warm restart to first token: **28.0-28.7 s**.  A cold start with the
 four shard page caches dropped (`posix_fadvise(DONTNEED)` after `sync`): **109.4 s**.  Peak
-process RSS is **5.8 GiB** and the shards stay in the page cache (**~99 GiB**), because the
-pinned expert source is locked physical memory.  The 69.8 GiB pinned source is filled in **7.1
-s** warm by parallel `pread` over 8 workers (**10.49 GB/s**); the prefault touches 1.9 GiB and
-skips the other **70.3 GiB** that is already pinned or device-resident.  The cold floor is the
-drive (~1.0-1.15 GB/s sequential), not the engine.  The routed-down int8 host store is built
-only for the layers that do not run in the bank (0.9 GiB); the 71.7 GiB routed bank stays
-host-resident.
+process RSS is **5.8 GiB**; the shards stay in the page cache (~99 GiB) because the pinned expert
+source is locked physical memory.  The 71.7 GiB pinned source (48 layers) is filled by parallel
+`pread` over 8 workers at **6.95-10.49 GB/s**; the prefault touches only the ~2 GiB that is not
+already pinned or device-resident.  The cold floor is the drive (~1.0-1.15 GB/s sequential), not
+the engine.  The 71.7 GiB routed bank stays host-resident; the routed-down host int8 store is
+built only for the layers that do not bank (0.9 GiB).
 
-**Column definitions.** `pp` is `prompt tokens / warm prefill`, from the engine's own `[q4] fwd
-n=<rows>` prefill rows (a repeat in the same process; the first prefill of a process also
-calibrates the expert bank and is 2-3 s slower).  `ms/step` is the mean wall clock of one decode
-forward, i.e. the engine's `[q4] fwd n=1` line, and `tg = 1000 / ms/step`.  The first decode
-step after a prefill is 1.5-2x slower while the bank warms, so a short generation reads high;
-the cells below are steady-state values.
+**Column definitions.**  `pp` is `prompt tokens / the process's first prefill`, from the engine's
+own `[q4] fwd n=<rows>` rows.  One process per cell, so the first prefill also calibrates the
+expert bank (~2-3 s): the 373-token cell reads low and the deeper cells amortize it.  `ms/step`
+is the mean of the last 64 of 95 decode forwards (`[q4] fwd n=1`), steady-state after the bank
+warms (`tg = 1000 / ms/step`).  The box drifts ~10 % between runs; each cell is the best of two.
 
 #### 4.4.1 By context depth, one stream
 
 | depth | prompt | pp | tg | ms/step | conditions |
 |---:|---:|---:|---:|---:|---|
-| 512 | 468-token prose | **51.7 tok/s** (9.05 s warm) | **11.34 tok/s** | **88.2** | `--ctx 2048`, 95 decode steps, raw head (`PF_Q4_HEAD_W4=0`); pp at `--ctx 4096` |
-| 3 660 | 3 660-token prose | **55.9 tok/s** (65.4 s warm) | 9.07 tok/s | 110.2 | `--ctx 4096`, QSA sparse prefill on device (`PF_QSA_PF_DEV=1`) |
-| 14 607 | 14 607-token repeated text | – | 8.35 tok/s | 119.7 | `--ctx 32768`, sparse QSA decode |
+| 373 | 373-token prose | **41.1 tok/s** (9.08 s) | **11.49 tok/s** | **87.0** | `--ctx 4096`, 95 steps, f16; host PLE (`PF_Q4_PLE_DEV=0`) so the greedy stream reaches 95 tokens |
+| 4 114 | 4 114-token repeated prose | **67.6 tok/s** (60.8 s) | **10.27 tok/s** | **97.4** | `--ctx 8192`, pooled/sparse QSA, 95 steps |
+| 14 960 | 14 960-token repeated prose | **68.7 tok/s** (217.7 s) | **8.70 tok/s** | **114.9** | `--ctx 32768`, sparse QSA, 63 steps |
 
-The 14.6k prompt is **synthetic** (a repeated phrase, because a 14.6k-token prose prompt exceeds
-the 128 KB single-argument limit), so its routing is degenerate and it is not directly
-comparable to a document.  The 512 cell is the dense QSA path (the selector is dense-equivalent
-under 2 048 keys and its deferred update is hidden under the LM head); the 3.6k and 14.6k cells
-take the sparse path, which selects the top 2 048 pooled keys and attends to those on the
-device.  The 3.6k decode includes the device indexer projection (`PF_QSA_IDX_DEV=1`, -3.3
-ms/token against the host projection at this depth); the prefill row is the 3,660-token cell and
-the 468-token cell is 9.05 s (51.7 tok/s), so neither is an isolated 512-token chunk.
+The two deeper prompts are **synthetic** (the prose repeated; a 15k-token unique document exceeds
+the 128 KB single-argument limit), so their routing is degenerate and they are not directly
+comparable to a document.  `pp` rises with depth because the one-time bank calibration is
+amortized: the 373-token cell's 9.08 s is ~2-3 s calibration, while the 4k/15k cells are the
+steady regime at ~68 tok/s.  The 373-token cell is the dense QSA path (the selector is
+dense-equivalent under 2 048 keys); the 4k/15k cells take the sparse path (top 2 048 pooled keys
+attended on the device) and the device indexer projection.  Decode `ms/step` is flat-ish to ~4k
+and gains ~18 ms by 15k (114.9 vs 97.4) from the QSA selector and attention.
 
-**KV type and the depth curve.**  These cells were measured on **i8** KV (the pre-Task default);
-the model now defaults to **f16** (`prefer_f16_kv`), which is faster on both axes because the
-ungraphed QSA/attention dequantizes i8 KV per key at every step.  At the 3 660-token depth the
-same harness measures i8 53.3 tok/s prefill / 133.6 ms decode against **f16 64.7 tok/s / 114 ms**
-(+21% prefill, +17% decode); the 35B file shows the same direction more strongly.  `--kv-type i8`
-restores the cells above.  See 4.4.3.2 for why.
+**KV type.**  The model defaults to **f16** (`prefer_f16_kv`): this model's ungraphed
+QSA/attention dequantizes i8 KV per key at every step, so i8 is slower on both axes here.
+`--kv-type i8` still works for capacity; `PF_KV_TYPE`/`--kv-type` override the default.
 
 **Numerics.**  Tail-skip 0 is the exact expert set.  The two QSA device paths are numerically
 reordered: the sparse prefill attention can flip a near-tie on a full prompt (the dense
 <=2,048-key path is byte-identical), and the indexer is a device dot (its selected pools and
 32-token stream are identical on the measured cells).  `PF_QSA_PF_DEV=0` / `PF_QSA_IDX_DEV=0`
-restore the host paths.
+restore the host paths.  The device PLE epilogue is likewise a near-tie vs the host path
+(`PF_Q4_PLE_DEV=0` restores host).
 
 **The HC `up` M>1 fast path is gated on `hc_low_rank % 256 == 0`.**  Routing the HC up through
 `gemv()` (the oneDNN int8 GEMM) at prefill M is correct only when the low-rank K is a 256

@@ -77,7 +77,15 @@ const model_profile kQwen4ExpProfile = {
         .md_splits = true,
         .engram_ram_mb_default = 4096,
         .keep_file_cache = true,
-        .u4_expert_bank = true, // Q4_K gate/up repack; PF_Q4_U4BANK=0 reverts
+        // Q4_K gate/up repack (PF_Q4_U4BANK=0 reverts).  This declares the
+        // CAPABILITY, not that every size fits: the fused u4 store is a device
+        // allocation, so setup_moe_u4_bank() packs it only when the whole expert
+        // set fits beside the KV pool on each card.  The 104 GiB model on
+        // 2x16GB does not (it keeps the raw routed experts, printed at startup);
+        // the 35B does.  A size tier here would be wrong - whether it fits is a
+        // device fact (card count, free memory after KV), and the same 104 GiB
+        // file packs on a box with more per-device memory.
+        .u4_expert_bank = true,
         .decode_graph = true,           // recorded decode graph: host CPU 48->28 ms/step
         .ple_device = true,             // device PLE gate/apply (in place)
         .full_residency_slotmap = true, // full residency -> identity slot map, no per-chunk upload

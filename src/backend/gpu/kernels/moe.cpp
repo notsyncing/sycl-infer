@@ -4040,6 +4040,9 @@ static void moe_u4_gemv_impl(queue & q, const uint8_t * bank, size_t plane_bytes
             const int n0 = (gid - p * nwg) * RB;
             const int e = ids[p];
             const int slot = slot_map ? slot_map[e] : e;
+            if (slot < 0) {
+                return; // not resident (tail skip / cache miss): zero contribution
+            }
             const uint8_t * plane = bank + (size_t)slot * plane_bytes;
             const uint16_t * scale = reinterpret_cast<const uint16_t *>(plane + vb);
             const uint16_t * off = scale + (size_t)ngw * (size_t)N;
