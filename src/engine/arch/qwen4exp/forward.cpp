@@ -753,6 +753,22 @@ void engine::q4_upload_impl(int dev, sycl::queue & q, void * dst, const void * s
     char * st = q4x_.q4_up_stage_[(size_t)dev] + (size_t)slot * q4x_.q4_up_stride_;
     const auto c0 = upstat ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
     std::memcpy(st, src, n);
+    // Streamed fill on a shared-memory iGPU (Arc 140V): the source is the GGUF
+    // mmap; reading it here faults its pages in, and across the bank fill that
+    // would hold every expert plane twice (mmap page cache + the device copy)
+    // in the one RAM pool, so the full-residency fill OOMs.  The pinned ring
+    // slot now holds the bytes and the H2D reads the ring, not src, so drop the
+    // mmap source page(s) immediately: the fill stays ~ring-sized.  Range-checked
+    // to the GGUF reservation so a non-mmap source is never DONTNEED'd.
+    if (si::env::i32("PF_Q4_STREAM_SRC", 1) != 0 && m.gguf.map_base) {
+        const size_t sb = (size_t)src, mb = (size_t)m.gguf.map_base, me = mb + m.gguf.map_size;
+        if (sb >= mb && sb + n <= me) {
+            const size_t pg = 4096;
+            const size_t a0 = sb & ~(pg - 1);
+            const size_t a1 = (sb + n + pg - 1) & ~(pg - 1);
+            madvise((void *)a0, a1 - a0, MADV_DONTNEED);
+        }
+    }
     const auto c1 = upstat ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
     q4x_.q4_up_ev_[idx] = q.memcpy(dst, st, n);
     if (async && dev >= 0 && dev < (int)q4x_.q4_up_last_ev_.size()) {
