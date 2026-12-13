@@ -343,6 +343,14 @@ engine::engine(const engine_config & cfg)
             mtp.mtp_k = v;
         }
     }
+    // Profile auto-on: only for the generic NextN path (spec.mtp), only when the
+    // file actually bundles the head, and only when nothing asked for MTP yet.
+    // A model-owned MTP (spec.mtp_owned) is not auto-enabled here - it is a
+    // near-greedy, short-context, single-stream win that the server disables.
+    if (mtp.mtp_k <= 0 && mp_->policy.auto_mtp && mp_->spec.mtp && m.has_mtp) {
+        mtp.mtp_k = 4;
+        si::logf("[mtp] %s: auto-enabled k=4 (auto_mtp, NextN head present)\n", mp_->key);
+    }
     if (mtp.mtp_k > 0 && !mp_->spec.mtp) {
         // A declared capability, not a fallback: say why once and stay off.
         // The has_mtp check below would also catch this file, but the profile
