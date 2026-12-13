@@ -48,7 +48,7 @@ shard's own file range before `posix_fadvise`.
 reuses the existing GDN, attention, GEMV and paged-KV machinery.  The plan
 builders and recorded decode graphs are deliberately skipped; the prefix cache
 has its own hooks inside the walk (§3.4).
-MTP is declared unsupported and gated with a printed reason; DFlash has no q4
+MTP is wired on the 35B variant (bundled NextN block + a Q8_0 sidecar, device draft + mode-2 verify; §12); the 104 GiB model's separate NextN head is not wired, so its `spec.mtp` stays false and `--mtp` prints one line.  DFlash has no q4
 draft/verify path in this build; multimodal is routed through the model's own
 chunker (§3.2).  The server's
 q4 `prefill_batch` has no recorded variant, and batched q4exp decode is now
@@ -100,9 +100,9 @@ const, and `model::load` requires the profile's key to be the GGUF's exact
 | `fwd` | `hc_ple_qsa` (the model-owned walk; `generic_plan` is the shared `seg_plan`) |
 | `residual` | hyper-connections, 4 streams, low rank 320 |
 | `extras` | PLE on; QSA on, top_k 2048, pool 4, indexer 4 heads x 128 |
-| `policy` | `max_decode_rows = 1`, prefill `whole_prompt`, prefix cache **yes**, auto layer map **yes**, md_splits **yes**, engram default 4096 MiB |
+| `policy` | `max_decode_rows = 1`, prefill `whole_prompt`, prefix cache **yes**, auto layer map **yes** (`md_split_tiers`: 35B 17/40, 104 GiB even), md_splits **yes**, engram default 4096 MiB, `kv_tiers` (f16 <=64k, i8 >64k, i4 >256k by `n_embd`), and the forward mechanisms `decode_graph`/`ple_device`/`full_residency_slotmap`/`u4_expert_bank`/`bank_q5k`/`qsa_pool`/`qsa_sel_dev_depth` |
 | `rep` | `sin_w8 = false`, `dnnl_int8 = false`, `raw_gemv_decode = true`, `split_per_tensor_upload = true` |
-| `spec` | `mtp`/`dflash` declared false with one `why` (no NextN block in the trunk, and the walk does not produce the per-token GDN/conv snapshots the verify needs); multimodal **on**, `vision = qwen3vl`, routed through the model-owned chunker (the profile's `spec.mm_owned_prefill`) |
+| `spec` | `mtp` stays false (generic NextN path), `mtp_owned` **true on the 35B** (bundled NextN + Q8 sidecar; §12), `dflash` false (no q4 draft path); multimodal **on**, `vision = qwen3vl`, routed through the model-owned chunker (the profile's `spec.mm_owned_prefill`) |
 | `moe` | `runtime_bank` (not the generic three-tier cache) |
 
 The engine stores `mp_ = m.prof` and every policy branch reads it:
@@ -1304,7 +1304,7 @@ does not exist either: rebalancing the map (`0-21/22-39`, `0-16/17-39`) measured
 | `--engram-ram-mb MB` | profile (4096) | PLE row cache in host RAM; unset = `policy.engram_ram_mb_default`, 0 disables |
 | `--moe-ram-mb MB` | 0 | generic ncmoe host tier; not used by qwen4exp |
 | `PF_Q4_BANK=0` / `PF_Q4_BANK_LAYER=1` | on / off | all-host path / whole-layer bank (A/B) |
-| `PF_Q4_BANK_Q5K=1` | off | layer 2 bank, decode-only (48 layers, 107.2 ms vs 93.3, off) |
+| `PF_Q4_BANK_Q5K` | on | bank the Q5_K gate/up routed planes (profile `bank_q5k`); `=0` restores raw (without it 8 layers run the host path) |
 | `PF_Q4_PIN_SRC=0` | on | stage from the mmap instead of the pinned expert source |
 | `PF_Q4_PREAD=0` / `PF_Q4_PREAD_WORKERS=N` | on / 8 | read the pinned expert source with parallel `pread` from each shard fd; `=0` restores the serial memcpy; 8 and 16 workers both measure the drive's ~1.15 GB/s ceiling |
 | `PF_Q4_PREFAULT_ALL=1` | off | touch every tensor in the prefault again (the old behaviour); the default skips a banked layer's experts and the GPU-resident shared/router tensors |
@@ -1339,9 +1339,14 @@ does not exist either: rebalancing the map (`0-21/22-39`, `0-16/17-39`) measured
 | ~~`PF_QSA_F16MIR`~~ / ~~`PF_QSA_COPYQ`~~ | — | **removed with the host K/V mirror**: the host sparse path gathers/dequantizes from the paged pool (no mirror, no K/V copy queue) |
 | `PF_QSA_DEVATTN=1` | on | Stage 2 device sparse attention for f16 GPU decode; host selector unchanged; `=0` host Stage 1; see §7.1 |
 | `PF_QSA_IDX_DEV=0` | on | host indexer projection + 10 KB `mixed` D2H; `=1` runs the BF16 GEMV + q norm/RoPE on the card and D2Hs 2.5 KB (step 2, see §4) |
-| `PF_QSA_SEL_DEV=1` | off | device ring/pool + canonical device selector + no-H2D selection (step 3, see §4); measured a wash at 14.6k and +3.1 ms at 3.6k, so opt-in |
+| `PF_QSA_SEL_DEV` | auto | device ring/pool + canonical device selector; unset = host below `PF_QSA_SEL_DEV_DEPTH` (16384) and device at/above, `=1` forces device, `=0` host.  Device is 3.0/5.6/16.2/10.8 ms/token faster at 16k/32k/64k/128k, +0.8 at 4k. See §11. |
 | `PF_QSA_EARLY=0` | on | old `mixed` placement and the blocking `sel` H2D; the default is -3.5 ms/token at 3.6k and bit-identical |
 | `PF_QSA_POOL=0` | on | disable pooled main K/V: keep the full per-token paged pool instead of one K/V per `idx_kpool` tokens past `idx_top_k` (dense-only A/B; the 1M footprint is the point). See the pooled section in §4. |
+| `PF_QSA_SEL_DEV_DEPTH=N` | 16384 | first decode position that uses the device selector (0 = host everywhere); see §11 |
+| `PF_QSA_TOPK_PAR=0` | on | single-work-group radix select instead of the multi-work-group exact top-k (byte-identical; the parallel form removes the O(depth)-on-one-EU wall at 1M); see §11 |
+| `PF_QSA_PF_SEL_DEV=0` | on | host sparse-prefill selector instead of the device one (16k/64k 531/473 vs 682/651 tok/s); see §11 |
+| `--mtp N` / `PF_Q4_MTP_DRAFT` / `PF_Q4_MTP_DRAFT_FILE` | off / off / – | qwen4exp MTP: draft count (CLI `--mtp`), bind the bundled NextN block, use a Q8_0 sidecar GGUF; see §12 |
+| `PF_Q4_MTP_GPU_DEV` / `PF_Q4_NOQSA` | 1 / off | device the draft runs on / force dense attention (an `--mtp` run sets it together with `PF_QSA_POOL=0`) |
 | `PF_Q4_HIST=1`, `PF_Q4_TIME`, `PF_Q4_PHASE`, `PF_Q4_HCTIME`, `PF_Q4_HOT_TIME` | off | routing histogram / phase attribution |
 | `PF_Q4_PREFAULT=0` / `PF_Q4_NOPLE=1` / `PF_Q4_FFCMP=<layer>` | on / off / off | skip prefault / skip PLE / routed-FFN host oracle |
 
@@ -1540,6 +1545,22 @@ than 17 500.
 * **`nat_gemm` 的 M <= 13 限制**：2026-11-03 起 u4/int8 有 M=14/16/20/24/28/32 的
   `nat_gemm_big`；k5/cb4 仍停在 13。旧的“任何 prefill 都落不进 M<=13 窗口”的结论只对 dense
   prefill（模式 2、`v.split == false`）成立。
+
+## 11. 长上下文：pooled 主 K/V、KV 精度自动分档、设备选择器、并行精确 top-k、1M
+
+除了 QSA 索引器自己的 pool，**主 K/V 也可以 pool**（`policy.qsa_pool`，默认开，`PF_QSA_POOL=0` 关闭）：`pos >= idx_top_k` 之后每 `idx_kpool` 个 token 存一份主 K/V（`qsa_pool_store_launch`），而稠密区（`pos < idx_top_k`，`policy.kv_dense_tokens = 2048`）仍是精确的逐 token paged 路径。1M 下 pooled 主 K/V 约 **0.54 GB(gpu0) + 0.82 GB(gpu1)**，逐 token 的 i4 1M KV 则要 ~2.6 GB/卡——这是 1M 能与大 expert bank 共存的关键。**KV 精度按 ctx 自动分档**（`policy.kv_tiers`，按 `n_embd` 选档，显式 `--kv-type` 覆盖）：35B f16 <= 64k、i8 > 64k、i4 > 256k。
+
+**设备选择器。** prefill 的 QSA 选择器（`PF_QSA_PF_SEL_DEV`，默认开）整段在设备上跑（索引器 GEMV + 逐行 radix top-k）：16k/64k 从主机 531/473 提到设备 **682/651 tok/s**；128k 需要 i8 KV（f16 容量不够），>80k 时按 16 行把当前层的 pool staging 成 per-device f16 缓冲。decode 选择器在 `policy.qsa_sel_dev_depth`（35B 16384，`PF_QSA_SEL_DEV_DEPTH` 覆盖，`PF_QSA_SEL_DEV=0/1` 强制）之上改用设备端——16k/32k/64k/128k 比主机选择器快 3.0/5.6/16.2/10.8 ms/token，4k 慢 0.8——因为主机选择器是 O(depth)。
+
+**并行精确 top-k**（`PF_QSA_TOPK_PAR`，默认开）。decode 选择器的 radix 选择原本在单个 256 线程 work-group 上扫描全部 `n_pool`（1M 时 262k，单 EU ~8192 iter/lane），是 1M decode 的墙。改成多 work-group（每 8-bit 一趟全局 256-bin 直方图 + 单 WG finalize 推进 cutoff + 并行 gather），沿用同一 `qsa_rank_key` 顺序，输出与单 WG **逐位一致**；`n_pool=262144` 时 2.755 → 0.229 ms（~12x），`=0` 回退单 WG。
+
+**1M 实测**（2x A770，map `0-16/17-39`，`PF_PREFIX_CACHE=0`）：`MVMB=16000`（178/256 slots、7.8 GiB、>2 GiB free/card）**pp 228.5 tok/s，decode 3.98 tok/s（251 ms）**；`MVMB=4000`（44 slots）为 174.2 tok/s / 258.5 ms。1M 预填在 `MVMB` 低于 ~10-12 GiB 脊线时是 **PCIe 流送受限**（16k `MVMB` 扫描：4000 时 341 tok/s，12000 时 700；pinned H2D 仅 ~5.2/10.0 GB/s，PCIe 3.0 x8/x16），高于脊线则 compute-bound。1M decode 仍是选择器受限。
+
+## 12. MTP / NextN（35B）
+
+trunk 自带 `blk.40`（完整 HC/QSA/MoE 块）+ `nextn.{eh_proj,enorm,hnorm,hc_head_norm,down,up}`；loader 把它绑到 `qwen4exp_model_extras::draft_layer`（`m.layers` 之外，`n_layer` 仍 40），`PF_Q4_MTP_DRAFT=1` 才绑定/保留页，`PF_Q4_MTP_DRAFT_FILE=<mtp-*.gguf>` 用更锐利的 Q8_0 sidecar（trunk 的 Q4_K_M 头接受率是 no-go，40-55% step-0）。`--mtp N` 走模型自有直连路径：设备端 draft（一个 blk.40 块 + LM head，4-5 ms/token，argmax 与 host 参考一致；Q8_0 sidecar teacher-forced 接受率 62-83%/step），`q4_forward(mode=2, N+1)` verify 对 GDN/conv/PLE 历史 + 位置式 KV 做**精确回滚**（同状态自测 20/20，仅近 tie 分歧，margin<2）。draft 的逐流输入是 `eh_proj([enorm(emb(t_p)); hnorm(h_{p-1})])`，其中 `hnorm` 对整个 `hc*n_embd` 做**一次** RMS（对 stream 取均值会崩，37.5%→62-80%）。
+
+**关键性能点：** verify 不能用 prefill 的 M=8 expert tile 跑 3-5 个真实行——改用 decode 形状的 expert 核（`dec = (mode == 0) || q4_verify_on_`），verify 84 → 70 ms。**实测**（唯一文本，同配置两侧）：**k=4 1.47x @256**，k=3 1.24x @536 / 1.18x @1280，k=4 1.22x @2048（最佳 k 随深度）。残余 verify ~1.9 step **不是** expert 并集（那只有 ~2-3 ms/行），而是固定的 **oneDNN M>=2 int8 GEMM 惩罚**：M=1 走快 GEMV 类核，任何 M>=2 走通用 `jit:gemm`，40 层累计 ~28 ms 且基本与 M 无关（全驻留、M-pad 都中性；raw TB=8 反而 3x 更差；逐行 M=1 是 3x 带宽）。要再快需要原生 small-M int8 GEMM，所以 **~1.47x 是当前内核库的上限**。MTP 运行是 dense（`PF_QSA_POOL=0`/`PF_Q4_NOQSA=1`）；>2048 的 pooled-QSA 回滚未实现（会打印 divergence 警告）。
 
 ## 解码命令图（`PF_Q4_DEC_GRAPH`）
 

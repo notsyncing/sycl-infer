@@ -223,7 +223,7 @@ places in the same change.
 | geometry | `residual` (HC streams / low rank), `extras` (PLE, QSA) |
 | policy | `max_decode_rows`, `prefill`, `prefix_cache`, `auto_layer_map`, `md_splits`, `engram_ram_mb_default`, `keep_file_cache` |
 | representation | `rep.sin_w8`, `rep.dnnl_int8`, `rep.raw_gemv_decode`, `rep.split_per_tensor_upload` |
-| capabilities | `spec.mtp` / `dflash` / `multimodal` + `why`, `spec.mm_owned_prefill` |
+| capabilities | `spec.mtp` / `mtp_owned` / `dflash` / `multimodal` + `why`, `spec.mm_owned_prefill` |
 | experts | `moe` owner (engine cache / runtime bank / host only) |
 
 `spec.mm_owned_prefill` is a forward capability, not a runtime hook: it says a

@@ -52,9 +52,10 @@ its conditions, is in **[`docs/PERFORMANCE.md`](docs/PERFORMANCE.md)**.
 - **Multimodal** — images (clip mmproj), video (sampled frames) and audio
   (separate AuT tower), freely mixed in one prompt; 4-section M-RoPE positions,
   media tokens bypass the prefix cache. Remote media URLs are off by default.
-- **Speculative decoding** — `--mtp N` uses the model's own NextN head and
-  `--spec-type dflash2` uses a separate block drafter; both are single-request
-  greedy paths and their speedup depends entirely on prompt acceptance.
+- **Speculative decoding** — `--mtp N` uses the model's own NextN head (qwen4exp
+  35B: the bundled block or the sharper Q8_0 sidecar; measured k=4 ≈1.47× at
+  256) and `--spec-type dflash2` uses a separate block drafter; both are
+  single-request greedy paths and their speedup depends on prompt acceptance.
 - **Embedding models** — GGUF BERT encoders (e.g. BGE-M3) on CPU, GPU or NPU,
   with a SentencePiece tokenizer, `/v1/embeddings`, an `embed` CLI command and
   a C ABI handle. See [Embedding models](#embedding-models).
@@ -71,6 +72,7 @@ its conditions, is in **[`docs/PERFORMANCE.md`](docs/PERFORMANCE.md)**.
 | Qwen3.8-27B (UD-Q4_K_M) | `qwen35` | dense, 64 layers; needs the two-card split |
 | Qwen3.6-35B-A3B (UD-Q4_K_M) | `qwen35moe` | routed MoE, 256 experts / 8 active, 40 layers; needs the two-card split |
 | Qwen3.8-Flash-Next (UD-Q4_K_XL, 4 shards) | `qwen4exp` | hyper-connections + n-gram PLE + 512-expert MoE + QSA. Recommended: `--layer-map 0-19:gpu.0,20-47:gpu.1 --moe-vram-mb 17500 --ctx 2048 --kv-type f16`. [Design 18](docs/design/18-qwen4exp.md) |
+| Qwen4-35B-A3B (UD-Q4_K_M, 2 shards) | `qwen4exp` | the 35B `qwen4exp` (40 layers + bundled NextN, HC/PLE/QSA, 256 experts top-8). Auto layer map `0-16:gpu.0,17-39:gpu.1`; `--moe-vram-mb 16000` (near-full bank at 1M); KV auto (f16 <=64k, i8 >64k, i4 >256k). MTP: `--mtp 4` with the Q8_0 sidecar. [Design 18](docs/design/18-qwen4exp.md) |
 | DeepSeek-V4.1-Flash (IQ2_XS, 6+Engram shards) | `deepseek41` | 40-layer all-MoE: MLA (K==V 512-wide latent), group-shared compressed KV, two-level DSA, 4-stream mHC, Engram. Needs `--device gpu --layer-map ... --moe-vram-mb 16000 --ctx 512 --max-slots 1`. [Design 23](docs/design/23-deepseek41.md) |
 | MinerU2.5-Pro-2605-1.2B | `qwen2vl` | dense Qwen2-VL (24 layers, head_dim 64) behind the standalone `sycl-infer-mineru` client; needs its mmproj. [Design 21](docs/design/21-mineru-qwen2vl.md) |
 | BGE-M3 (GGUF BERT) | `bert` | bidirectional encoder, routed away from `engine`; see [Embedding models](#embedding-models) |
@@ -159,10 +161,14 @@ Common flags:
 | `--raw` / `--thinking` | off | verbatim prompt / reasoning flag |
 | `-h` / `--help` | – | print the built-in flag list |
 
-`--mtp` needs a GGUF with `blk.<n>.nextn.*` **and** a multi-device oneDNN int8
-partition; otherwise the engine prints one `[mtp]` line and decodes plainly.
-`--spec-type dflash2` needs a matching draft GGUF. Both are greedy-only and do
-not compose with batching, so the server keeps them off by default.
+`--mtp` for qwen35 needs a GGUF with `blk.<n>.nextn.*` **and** a multi-device
+oneDNN int8 partition (otherwise one `[mtp]` line and plain decode). For
+qwen4exp 35B it uses the bundled `blk.40`+`nextn` head, or a Q8_0 sidecar
+(`PF_Q4_MTP_DRAFT=1 PF_Q4_MTP_DRAFT_FILE=<mtp-*.gguf>`); k=4 is the measured
+optimum and it is a short-context win (it runs dense, so a >2048 `--mtp` run
+differs from the pooled path). `--spec-type dflash2` needs a matching draft
+GGUF. All are greedy-only and do not compose with batching, so the server keeps
+them off by default.
 
 HTTP endpoints:
 
@@ -272,6 +278,7 @@ tables, harnesses and commands are in **[`docs/PERFORMANCE.md`](docs/PERFORMANCE
 | Qwen3.8-27B | 2 cards | 507 tok/s (512) | 13.4 tok/s |
 | Qwen3.6-35B-A3B | 2 cards | 929.7 tok/s (512) | 44.6 tok/s |
 | Qwen3.8-Flash-Next | 2 cards, LRU bank, pinned source | 55.9 tok/s (3 660) | 11.3 tok/s |
+| Qwen4-35B-A3B (qwen4exp) | 2 cards, auto 17/40 split | 906 tok/s (512, warm) | 29.1 tok/s |
 
 Decode scales with context depth (`~22 ms + 0.145 µs × depth` for the
 35B) and aggregates with concurrency (current A770 default, N=1/2/4/8/16/32 →
@@ -280,6 +287,17 @@ correct but 0.85×, so
 the scheduler serialises its sequences. MTP and DFlash2 buy single-request
 latency only when the prompt supports the draft; on a story opener DFlash2 is
 *slower* than no drafter. Acceptance, not engine work, is the variable.
+
+**Qwen4-35B-A3B long context.** Device QSA selectors plus pooled main K/V make
+1M fit: 16k/64k/128k prefill **682/651/479 tok/s** (f16; 128k needs i8), and at
+1M with `--moe-vram-mb 16000` (178/256 experts resident, 7.8 GiB, >2 GiB free/card)
+**pp 228.5 tok/s**, decode **251 ms** (3.98 tok/s) — the earlier `MVMB=4000` cell
+was 174.2 tok/s, because below the ~10–12 GiB residency knee the prefill is
+PCIe-stream-bound. Decode uses the device selector at/above 16k and the parallel
+exact top-k (the 1M step is still selector-bound). MTP (`--mtp 4` + Q8_0 sidecar)
+is a short-context win: **1.47× @256**, 1.24× @536, 1.18× @1280, 1.22× @2048; the
+residual verify is a fixed oneDNN small-M (M≥2) int8 GEMM penalty. Tables in
+[`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) §4.4.3.
 
 The 35B also runs single-device on an Arc 140V (Lunar Lake): 641 tok/s prefill
 and ~30 tok/s decode; its shared-memory capacity, expert-bank governor and
@@ -297,6 +315,9 @@ Runtime tuning is via environment variables; the most useful:
 | `PF_PREFIX_CACHE` / `PF_PC_STATES` / `PF_PC_DIR` | on / 8 / – | prefix cache and its tiers |
 | `PF_DP4A` / `PF_GEMM_DNNL` / `PF_ATTN_XMX` / `PF_W4` / `PF_K5` / `PF_CB4` | on | compute-path switches; `0` selects the slower reference path |
 | `PF_MTP` / `PF_DFLASH_NMAX` | – / 5 | draft length overrides |
+| `PF_Q4_MTP_DRAFT` / `PF_Q4_MTP_DRAFT_FILE` | off / – | qwen4exp MTP: bind the NextN draft block / use a Q8_0 sidecar GGUF |
+| `PF_QSA_POOL` / `PF_QSA_SEL_DEV_DEPTH` / `PF_QSA_TOPK_PAR` | on / 16384 / 1 | qwen4exp: pooled 1M main K/V, device decode-selector depth, parallel exact top-k |
+| `PF_PF_PROGRESS` | on | llama.cpp-style prompt-processing progress on stderr (`=0` silences) |
 | `PF_DEVICE_PROFILE` / `PF_DEVICE_INFO` / `PF_MODEL_INFO` | – | pin or dump the resolved profiles |
 | `PF_MM_URL_FETCH` / `PF_MM_URL_ALLOW_PRIVATE` | off | allow remote media URLs (the latter also private hosts) |
 | `PF_YARN` / `PF_YARN_FACTOR` | off / derive | YaRN context extension |
