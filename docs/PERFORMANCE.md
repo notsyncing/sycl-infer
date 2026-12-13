@@ -577,6 +577,37 @@ At k=4 the 2.9 accepted tokens/cycle pay for it; k=5 adds draft cost without acc
 Correctness: same-state selftest 20/20, near-tie-only divergence.  Dense-only
 (`PF_QSA_POOL=0`/`PF_Q4_NOQSA=1`; pooled-QSA rollback above 2048 is deferred); `--mtp` off is inert.
 
+### 4.4.4 Qwen4-35B-A3B on the Arc 140V (Lunar Lake handheld)
+
+The same 35B `qwen4exp` file on a 31.8 GiB-RAM Lunar Lake iGPU (64 Xe2 EUs, ~28 GiB shared
+GTT, SATA SSD).  It runs and answers coherently at prefill **~110-200 tok/s** (warm ~198) and decode
+**~65 ms/token (15.4 tok/s) warm** with a memory layout that fits the single shared pool:
+
+- **Engram/PLE table on SSD** (`--engram-ram-mb 0`): the host gather reads the mmap, and
+  `PF_Q4_PLE_DONTNEED` (default on for a disk-tier engram) `MADV_DONTNEED`s each gathered row's
+  page so the large PLE table does not evict the weights on a shared-memory iGPU.
+- **Streamed expert fill, no doubling**: `PF_Q4_STREAM_SRC` drops each GGUF-mmap source page
+  after it is staged into the pinned ring, and `PF_Q4_FREE_FILLED` drops the full-residency
+  layers' expert pages once the bank holds them; together the fill never holds source+device at
+  once, so the 18.8 GiB expert set fits without swap.  `PF_Q4_PIN_SRC=0` (an 18.8 GiB pinned
+  host mirror would double) and `PF_Q4_KEEPCACHE=0`.
+- **Bank clamp bypass**: the iGPU's Level-Zero free-memory query is unreliable, so
+  `PF_Q4_BANK_CLAMP=0` lets the bank use the real device limit (prefill +44%; `mv=12000`).
+- **Two Xe2 kernel faults worked around**: the device-PLE apply faults -> `PF_Q4_PLE_DEV=0`
+  (host PLE); the persistent GEMV descriptor ring races on multi-step decode (3rd token) ->
+  `PF_Q4_GEMVSEG=0` (blocking copies).  The A770-only SB128 16-byte superblock load faulted on
+  Xe2; fixed with aligned 4x32-bit loads (no decode gain).
+
+**Decode is at the structural ceiling of the current kernel set.**  The silicon streams
+**107.5 GB/s**, but decode reads 3.6 GB/token at only ~**55 GB/s** (warm), and the step is flat ~65-78 ms
+across every lever measured: bank 6k-40k, SB128 on/off, GEMV rows/wg 4/8/16, f32 split,
+oneDNN/native.
+The gap is many small per-token decode GEMV/elementwise GEMV launches at low occupancy on 64 EUs;
+reaching ~40 ms needs a kernel-architecture rewrite (fuse the small decode kernels into fewer,
+wider, high-occupancy Xe2 dispatches), not a flag.  A 22.6 GiB sibling (qwen35moe) does not fit
+this GTT either (`OUT_OF_DEVICE_MEMORY`), so the 35.2 GiB qwen4exp file is inherently partial-
+resident here.
+
 ### 4.5 On the Arc 140V (Lunar Lake), one card
 
 `--layer-map 0-39:gpu.0`, i8 KV, `PF_W4_GROUP=32 PF_W4_ALL=1 PF_PREFIX_CACHE=0`, u4 dense + u4
