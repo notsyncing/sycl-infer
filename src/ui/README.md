@@ -108,6 +108,17 @@ exits (a failed script commits nothing; `subprocess` and `in_process` behave
 identically).  Keys are global - namespace them yourself.  The store is capped
 at 1 MiB, never written to disk, and is gone when the UI process exits.
 
+### Reloading an edited hook
+
+The Hooks card of the web UI lists every configured script (file path, mtime,
+declared events) and has a refresh button per script; `POST
+/ui/api/hooks/refresh` with `{"name": "..."}` (or `{}` for all) does the same
+over HTTP.  A `subprocess` script is re-read on every call anyway, so an edit
+is live immediately; an `in_process` script is cached and the refresh drops the
+module and its registrations before re-executing it.  A script that no longer
+loads is reported and the old code keeps serving.  Only the hook file itself
+is reloaded - helper modules it imports stay in `sys.modules`.
+
 ### Using the engine from a hook
 
 A hook or Python tool can import the project's own binding - no vendoring or

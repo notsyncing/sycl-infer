@@ -146,11 +146,23 @@ async def mcp(request: Request) -> dict[str, Any]:
 @router.get("/ui/api/hooks")
 async def hooks(request: Request) -> list[dict[str, Any]]:
     await require_auth(request)
-    return [
-        {"name": h.name, "events": h.events, "mode": h.mode, "order": h.order,
-         "match_model": h.match_model, "match_path": h.match_path}
-        for h in _state(request).hooks.specs
-    ]
+    return _state(request).hooks.describe()
+
+
+class HookRefreshBody(BaseModel):
+    # Empty refreshes every configured script.
+    name: str = ""
+
+
+@router.post("/ui/api/hooks/refresh")
+async def hooks_refresh(request: Request, body: HookRefreshBody | None = None) -> dict[str, Any]:
+    await require_auth(request)
+    name = body.name if body is not None else ""
+    st = _state(request)
+    if name and not any(h.name == name for h in st.hooks.specs):
+        raise HTTPException(status_code=404, detail=f"unknown hook '{name}'")
+    results = await st.hooks.refresh(name)
+    return {"results": results, "ok": all(r.get("ok") for r in results)}
 
 
 @router.post("/ui/api/metrics/reset")

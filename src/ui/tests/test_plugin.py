@@ -1,4 +1,6 @@
-from sycl_infer_ui.plugin_runner import run_in_process, run_subprocess
+import pytest
+
+from sycl_infer_ui.plugin_runner import refresh_in_process, run_in_process, run_subprocess
 
 HOOK = """
 from sycl_infer_ui.plugin import hook, main
@@ -134,3 +136,73 @@ async def test_in_process_uses_the_scripts_own_registry(tmp_path):
     assert rb["content"] == "got 2"
     # a script must not see the other's declarations
     assert run_in_process(str(a), {"protocol": 1, "kind": "tool", "name": "tool_b", "arguments": {}})["ok"] is False
+
+
+REFRESH = """
+from sycl_infer_ui.plugin import hook, main
+
+@hook("before_request")
+def add(req, ctx):
+    req.messages.append({{"role": "user", "content": "{marker}"}})
+
+if __name__ == "__main__":
+    main()
+"""
+
+
+def _markers(res):
+    return [m["content"] for m in res["request"]["messages"] if m["content"] != "hi"]
+
+
+def test_refresh_reloads_an_in_process_script_exactly_once(tmp_path):
+    path = tmp_path / "hook.py"
+    path.write_text(REFRESH.format(marker="v1"), encoding="utf-8")
+    first = run_in_process(str(path), hook_payload())
+    assert _markers(first) == ["v1"]
+
+    # Rewrite with the same size and force the source mtime back to what the
+    # .pyc recorded: Python's bytecode validity check compares exactly that
+    # pair, so without dropping the cache the reload would run the old code.
+    import importlib.util
+    import os
+    import struct
+
+    pyc = importlib.util.cache_from_source(str(path))
+    if not os.path.exists(pyc):
+        pytest.skip("bytecode cache is disabled in this environment")
+    with open(pyc, "rb") as f:
+        header = f.read(16)
+    mtime, size = struct.unpack("<II", header[8:16])
+    path.write_text(REFRESH.format(marker="v2"), encoding="utf-8")
+    assert size == path.stat().st_size
+    os.utime(path, (mtime, mtime))
+
+    cached = run_in_process(str(path), hook_payload())
+    assert _markers(cached) == ["v1"], "an edit is invisible until the module is refreshed"
+
+    desc = refresh_in_process(str(path))
+    assert [h["event"] for h in desc["hooks"]] == ["before_request"]
+    after = run_in_process(str(path), hook_payload())
+    # Exactly one registration survives the reload; a duplicated decorator
+    # entry would append the marker twice.
+    assert _markers(after) == ["v2"]
+
+
+def test_a_broken_refresh_keeps_the_running_script(tmp_path):
+    path = tmp_path / "hook.py"
+    path.write_text(REFRESH.format(marker="good"), encoding="utf-8")
+    assert _markers(run_in_process(str(path), hook_payload())) == ["good"]
+
+    path.write_text("def broken(:\n", encoding="utf-8")
+    with pytest.raises(SyntaxError):
+        refresh_in_process(str(path))
+    # The old module and its registry entries are restored: the hook still runs.
+    assert _markers(run_in_process(str(path), hook_payload())) == ["good"]
+
+
+def test_describe_of_an_unloaded_script_imports_nothing(tmp_path):
+    from sycl_infer_ui.plugin_runner import describe_in_process
+
+    path = tmp_path / "never.py"
+    path.write_text("raise RuntimeError('must not run')\n", encoding="utf-8")
+    assert describe_in_process(str(path)) is None

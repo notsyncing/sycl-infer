@@ -136,13 +136,40 @@ export interface McpServer {
     error?: string;
 }
 
+export interface HookFileInfo {
+    path: string;
+    exists: boolean;
+    mtime: number | null;
+    size: number | null;
+}
+
+export interface HookDeclared {
+    hooks: string[];
+    tools: string[];
+}
+
 export interface HookSpec {
     name: string;
+    path: string;
     events: string[];
     mode: string;
     order: number;
     match_model: string[];
     match_path: string[];
+    timeout_ms: number;
+    file: HookFileInfo;
+    declared: HookDeclared;
+    last_error: string;
+    refreshed_at: string | null;
+}
+
+export interface HookRefreshResult {
+    name: string;
+    path: string;
+    mode: string;
+    ok: boolean;
+    declared: HookDeclared;
+    error: string;
 }
 
 export interface UiConfig {

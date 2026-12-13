@@ -1,9 +1,10 @@
 <script lang="ts">
     import { onMount } from "svelte";
+    import { toast } from "svelte-sonner";
     import RefreshCwIcon from "@lucide/svelte/icons/refresh-cw";
     import MessageSquareIcon from "@lucide/svelte/icons/message-square";
     import { api } from "$lib/api";
-    import type { HookSpec, McpServer, ToolSpec, UiConfig, Worker } from "$lib/types";
+    import type { HookRefreshResult, HookSpec, McpServer, ToolSpec, UiConfig, Worker } from "$lib/types";
     import { fmtBytes, fmtDuration, fmtInt } from "$lib/stats";
     import { router } from "$lib/router.svelte";
     import { Alert, AlertDescription, AlertTitle } from "$lib/components/ui/alert/index.js";
@@ -22,6 +23,7 @@
     let cfg = $state<UiConfig>({});
     let error = $state("");
     let loading = $state(false);
+    let refreshing = $state<Record<string, boolean>>({});
     let guard = false;
 
     async function load() {
@@ -57,6 +59,38 @@
         }, 3000);
         return () => clearInterval(timer);
     });
+
+    async function refreshHooks(name = "") {
+        const key = name || "*";
+        refreshing = { ...refreshing, [key]: true };
+        try {
+            const res = await api<{ results: HookRefreshResult[]; ok: boolean }>("/ui/api/hooks/refresh", {
+                method: "POST",
+                body: name ? { name } : {},
+            });
+            for (const r of res.results) {
+                if (r.ok) {
+                    const declared = [...r.declared.hooks, ...r.declared.tools.map((t) => "tool:" + t)];
+                    toast.success(`已刷新 ${r.name}${declared.length ? " · " + declared.join(", ") : ""}`);
+                } else {
+                    toast.error(`刷新 ${r.name} 失败：${r.error || "未知错误"}`);
+                }
+            }
+            if (!res.results.length) toast.info("没有配置 hook");
+            await load();
+        } catch (err) {
+            toast.error(err instanceof Error ? err.message : String(err));
+        } finally {
+            const next = { ...refreshing };
+            delete next[key];
+            refreshing = next;
+        }
+    }
+
+    function fmtTime(mtime: number | null | undefined): string {
+        if (!mtime) return "--";
+        return new Date(mtime * 1000).toLocaleString();
+    }
 
     function deviceTotals(w: Worker) {
         const devices = w.control?.devices || [];
@@ -260,16 +294,28 @@
     </div>
 
     <Card>
-        <CardHeader><CardTitle>Hooks</CardTitle></CardHeader>
+        <CardHeader>
+            <div class="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                    <CardTitle>Hooks</CardTitle>
+                    <CardDescription>已加载的 hook 脚本；修改脚本后点“刷新”即可生效，无需重启 UI。</CardDescription>
+                </div>
+                <Button variant="outline" size="sm" onclick={() => refreshHooks()} disabled={!!refreshing["*"]}>
+                    <RefreshCwIcon class="size-4 {refreshing['*'] ? 'animate-spin' : ''}" /> 刷新全部
+                </Button>
+            </div>
+        </CardHeader>
         <CardContent>
             <Table.Root>
                 <Table.Header>
                     <Table.Row>
                         <Table.Head>名称</Table.Head>
                         <Table.Head>事件</Table.Head>
+                        <Table.Head>脚本声明</Table.Head>
                         <Table.Head>模式</Table.Head>
-                        <Table.Head>顺序</Table.Head>
+                        <Table.Head>文件</Table.Head>
                         <Table.Head>匹配</Table.Head>
+                        <Table.Head class="text-right">操作</Table.Head>
                     </Table.Row>
                 </Table.Header>
                 <Table.Body>
@@ -277,13 +323,43 @@
                         <Table.Row>
                             <Table.Cell><b>{h.name}</b></Table.Cell>
                             <Table.Cell>{(h.events || []).join(", ")}</Table.Cell>
-                            <Table.Cell>{h.mode}</Table.Cell>
-                            <Table.Cell class="tabular-nums">{fmtInt(h.order)}</Table.Cell>
+                            <Table.Cell class="text-xs">
+                                {#if h.declared?.hooks?.length || h.declared?.tools?.length}
+                                    {[...h.declared.hooks, ...h.declared.tools.map((t) => "tool:" + t)].join(", ")}
+                                {:else}
+                                    <span class="text-muted-foreground">未探测</span>
+                                {/if}
+                            </Table.Cell>
+                            <Table.Cell>
+                                {h.mode}
+                                <div class="text-muted-foreground text-xs">{fmtInt(h.timeout_ms)} ms 超时</div>
+                            </Table.Cell>
+                            <Table.Cell class="max-w-64 text-xs">
+                                <div class="truncate font-mono" title={h.file?.path || h.path}>{h.file?.path || h.path}</div>
+                                <div class="text-muted-foreground">
+                                    {#if h.file?.exists}
+                                        {fmtBytes(h.file.size)} · {fmtTime(h.file.mtime)}
+                                    {:else}
+                                        <span class="text-destructive">文件不存在</span>
+                                    {/if}
+                                </div>
+                                {#if h.refreshed_at}
+                                    <div class="text-muted-foreground">探测于 {new Date(h.refreshed_at).toLocaleString()}</div>
+                                {/if}
+                                {#if h.last_error}
+                                    <div class="text-destructive mt-1 truncate" title={h.last_error}>{h.last_error}</div>
+                                {/if}
+                            </Table.Cell>
                             <Table.Cell>{[...(h.match_model || []), ...(h.match_path || [])].join(", ") || "全部 completion 请求"}</Table.Cell>
+                            <Table.Cell class="text-right">
+                                <Button variant="outline" size="sm" onclick={() => refreshHooks(h.name)} disabled={!!refreshing[h.name]}>
+                                    <RefreshCwIcon class="size-4 {refreshing[h.name] ? 'animate-spin' : ''}" /> 刷新
+                                </Button>
+                            </Table.Cell>
                         </Table.Row>
                     {:else}
                         <Table.Row>
-                            <Table.Cell colspan={5} class="text-muted-foreground">没有配置 hook。</Table.Cell>
+                            <Table.Cell colspan={7} class="text-muted-foreground">没有配置 hook。</Table.Cell>
                         </Table.Row>
                     {/each}
                 </Table.Body>

@@ -75,6 +75,44 @@ def tool(name: str, description: str = "", parameters: dict[str, Any] | None = N
     return deco
 
 
+def reset(script: str | None = None) -> None:
+    """Drop one script's declarations, or every script's when None.
+
+    Re-executing a module runs its decorators again; without this the same
+    event would hold the old function *and* the new one and the hook would run
+    twice per request after a refresh.
+    """
+    if script is None:
+        _HOOKS.clear()
+        _TOOLS.clear()
+        return
+    owner = os.path.abspath(script)
+    _HOOKS.pop(owner, None)
+    _TOOLS.pop(owner, None)
+
+
+def registry_snapshot(script: str) -> tuple[dict[str, list[Callable[..., Any]]],
+                                           dict[str, ToolDef]]:
+    """A copy of one script's declarations, restorable after a failed reload."""
+    owner = os.path.abspath(script)
+    hooks = {event: list(fns) for event, fns in _HOOKS.get(owner, {}).items()}
+    return hooks, dict(_TOOLS.get(owner, {}))
+
+
+def registry_restore(script: str, snapshot: tuple[dict[str, list[Callable[..., Any]]],
+                                                  dict[str, ToolDef]]) -> None:
+    owner = os.path.abspath(script)
+    hooks, tools = snapshot
+    if hooks:
+        _HOOKS[owner] = hooks
+    else:
+        _HOOKS.pop(owner, None)
+    if tools:
+        _TOOLS[owner] = tools
+    else:
+        _TOOLS.pop(owner, None)
+
+
 class RequestView:
     """A mutable view over the OpenAI request body, with the common edits."""
 

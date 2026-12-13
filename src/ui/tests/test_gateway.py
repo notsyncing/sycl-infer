@@ -381,3 +381,36 @@ async def test_after_response_gets_a_non_streamed_message(tmp_path):
     assert resp["reasoning"] == "hmm"
     assert resp["tool_calls"][0]["id"] == "call_2"
     assert resp["message"]["content"] == "answer"
+
+
+async def test_an_in_process_hook_rewrite_reaches_the_upstream(tmp_path):
+    # The in-process hook mutates the parsed request dict in place.  The
+    # gateway must re-serialize after hooks ran: an identity check on the body
+    # would keep forwarding the pre-hook bytes and silently drop the edit.
+    path = tmp_path / "hook.py"
+    path.write_text(
+        'from sycl_infer_ui.plugin import hook, main\n'
+        '@hook("before_request")\n'
+        'def add(req, ctx):\n'
+        '    req.messages.append({"role": "user", "content": "from-hook"})\n'
+        'if __name__ == "__main__":\n'
+        '    main()\n', encoding="utf-8")
+    seen = []
+
+    async def handler(request):
+        seen.append(request)
+        return httpx.Response(200, json={"id": "x", "choices": [], "usage": {}})
+
+    client = RouterClient("http://router", transport=httpx.MockTransport(handler))
+    hm = HookManager([HookConfig(name="h", path=str(path), mode="in_process")])
+    gw = Gateway(UIConfig(), client, Metrics(), hm)
+    try:
+        req = make_request(b'{"model":"m","messages":[{"role":"user","content":"q"}]}')
+        await gw.handle(req, "/v1/chat/completions")
+        upstream = json.loads(seen[0].content)
+        assert upstream["messages"] == [
+            {"role": "user", "content": "q"},
+            {"role": "user", "content": "from-hook"},
+        ]
+    finally:
+        await client.close()

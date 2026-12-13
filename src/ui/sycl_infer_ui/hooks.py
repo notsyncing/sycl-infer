@@ -16,6 +16,7 @@ import difflib
 import fnmatch
 import json
 import logging
+import os
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -23,7 +24,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from .config import CapiEndpoint, HookConfig, PluginConfig
-from .plugin_runner import PluginTimeout, run_plugin
+from .plugin_runner import PluginTimeout, describe_in_process, refresh_in_process, run_plugin, run_subprocess
 from .shared import SharedStore
 
 log = logging.getLogger(__name__)
@@ -81,6 +82,16 @@ class HookOutcome:
     diffs: list[dict[str, Any]] = field(default_factory=list)
 
 
+def _declared_of(desc: dict[str, Any]) -> dict[str, Any]:
+    """The hook events and tool names a script's describe result reports."""
+    return {
+        "hooks": [h.get("event", "") for h in desc.get("hooks", [])
+                  if isinstance(h, dict)],
+        "tools": [t.get("name", "") for t in desc.get("tools", [])
+                  if isinstance(t, dict)],
+    }
+
+
 class HookManager:
     def __init__(self, specs: list[HookConfig], max_concurrency: int = 4,
                  plugin: PluginConfig | None = None,
@@ -96,11 +107,113 @@ class HookManager:
         self.shared = shared if shared is not None else SharedStore()
         self._sem = asyncio.Semaphore(max_concurrency)
         self._tasks: set[asyncio.Task[Any]] = set()
+        # name -> the last probe of the script on disk (see refresh()).
+        self._status: dict[str, dict[str, Any]] = {}
 
     def _matches(self, spec: HookConfig, model: str, path: str) -> bool:
         if spec.match_model and model not in spec.match_model:
             return False
         return not spec.match_path or any(fnmatch.fnmatch(path, p) for p in spec.match_path)
+
+    @staticmethod
+    def _file_info(spec: HookConfig) -> dict[str, Any]:
+        path = os.path.abspath(spec.path)
+        try:
+            st = os.stat(path)
+        except OSError:
+            return {"path": path, "exists": False, "mtime": None, "size": None}
+        return {"path": path, "exists": True, "mtime": st.st_mtime, "size": st.st_size}
+
+    def _declared_now(self, spec: HookConfig) -> dict[str, Any]:
+        """The last probe's declarations, else what a loaded module declares.
+
+        Used by every failure path so a failed refresh never hides what the
+        hook currently serving requests actually does.
+        """
+        declared = self._status.get(spec.name, {}).get("declared")
+        if declared is not None:
+            return declared
+        if spec.mode == "in_process":
+            desc = describe_in_process(spec.path)
+            if desc is not None:
+                return _declared_of(desc)
+        return {"hooks": [], "tools": []}
+
+    def describe(self) -> list[dict[str, Any]]:
+        """Every configured hook script plus its file state and last probe.
+
+        This never imports or runs a script: a subprocess probe costs a
+        process and an in-process probe executes arbitrary code, so the
+        declared events/tools come from refresh() (or from a module that is
+        already loaded) and stay empty until then.
+        """
+        out: list[dict[str, Any]] = []
+        for spec in self.specs:
+            status = self._status.get(spec.name, {})
+            out.append({
+                "name": spec.name,
+                "path": spec.path,
+                "events": list(spec.events),
+                "mode": spec.mode,
+                "order": spec.order,
+                "match_model": list(spec.match_model),
+                "match_path": list(spec.match_path),
+                "timeout_ms": spec.timeout_ms,
+                "file": self._file_info(spec),
+                "declared": self._declared_now(spec),
+                "last_error": status.get("error", ""),
+                "refreshed_at": status.get("refreshed_at"),
+            })
+        return out
+
+    async def refresh(self, name: str = "") -> list[dict[str, Any]]:
+        """Reload the script(s) from disk so an edit needs no UI restart.
+
+        An in-process script is cached as a module and its decorators are
+        registered once per event, so a refresh must evict both; a subprocess
+        script is re-read on every invocation already, and the probe here just
+        validates the edited file and reports what it declares.
+        """
+        selected = [s for s in self.specs if not name or s.name == name]
+        results: list[dict[str, Any]] = []
+        for spec in selected:
+            results.append(await self._refresh_one(spec))
+        return results
+
+    async def _refresh_one(self, spec: HookConfig) -> dict[str, Any]:
+        info = self._file_info(spec)
+        res: dict[str, Any] = {"name": spec.name, "path": info["path"],
+                              "mode": spec.mode, "ok": False,
+                              "declared": {"hooks": [], "tools": []}, "error": ""}
+        if not info["exists"]:
+            res["error"] = f"{info['path']}: file not found"
+            # The module may still be loaded and serving: keep its declared
+            # events rather than masking them with the missing file.
+            res["declared"] = self._declared_now(spec)
+            self._status[spec.name] = {"error": res["error"],
+                                       "declared": res["declared"],
+                                       "refreshed_at": datetime.now(UTC).isoformat()}
+            return res
+        try:
+            if spec.mode == "in_process":
+                desc = refresh_in_process(spec.path, self.plugin)
+            else:
+                desc = await run_subprocess(
+                    spec.path, {"protocol": 1, "kind": "describe"},
+                    timeout_s=spec.timeout_ms / 1000.0,
+                    env=spec.env, cwd=spec.cwd, max_output=spec.max_output_bytes,
+                    plugin=self.plugin)
+            if desc.get("error"):
+                raise RuntimeError(str(desc["error"]))
+            declared = _declared_of(desc)
+            res.update(ok=True, declared=declared)
+        except Exception as exc:  # noqa: BLE001 - reported to the operator
+            log.warning("hook '%s' refresh failed: %s", spec.name, exc)
+            res["error"] = str(exc)
+            res["declared"] = declared = self._declared_now(spec)
+        self._status[spec.name] = {"error": res["error"], "declared": declared,
+                                   "refreshed_at": datetime.now(UTC).isoformat()}
+        return res
 
     def _context(self, request_id: str, model: str, path: str, client: str) -> dict[str, Any]:
         ctx: dict[str, Any] = {

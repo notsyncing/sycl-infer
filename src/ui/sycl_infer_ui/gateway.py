@@ -172,10 +172,14 @@ class Gateway:
                 if encoded:
                     short_headers["X-UI-Hook-Diffs"] = encoded
                 return JSONResponse(content=payload, status_code=status, headers=short_headers)
-            if outcome.body is not obj:
-                obj = outcome.body
-                body = json.dumps(obj, ensure_ascii=False).encode()
-                model = str(obj.get("model", model))
+            # An in-process hook mutates the parsed body in place, so the
+            # rewritten dict can be the *same object* as the one parsed above:
+            # an identity check would keep forwarding the pre-hook bytes and
+            # silently drop the edit.  Re-serialize whenever hooks were
+            # eligible, which is also what the subprocess path effectively did.
+            obj = outcome.body
+            body = json.dumps(obj, ensure_ascii=False).encode()
+            model = str(obj.get("model", model))
 
         resp_headers = {"X-UI-Request-Id": rid}
         if hook_names:

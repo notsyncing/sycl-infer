@@ -13,6 +13,7 @@
 | 4 | 支持把外部 Python 脚本配置为工具，提供标准插件接口 | 5.11.4 |
 | 5 | 内置网页访问工具 `curl` 与命令执行工具 `bash` | 5.11.2、5.11.3 |
 | 6 | 单独的 Docker 镜像/编排，运行时指定 router API 地址 | 8、5.2 |
+| 7 | 列出已加载的 hook 脚本并支持热刷新（HTTP API + UI 按钮） | 5.10.9 |
 
 ---
 
@@ -424,7 +425,8 @@ src/ui/
 | GET | `/ui/api/tools` | 可用工具：`{name, description, parameters, source, server?, approval, enabled}` |
 | POST | `/ui/api/tools/exec` | 执行工具：`{name, arguments, conversation_id?, call_id?}` → `{content, is_error, duration_ms, attachments?}` |
 | GET | `/ui/api/mcp` | MCP server 状态、工具数、最近错误 |
-| GET | `/ui/api/hooks` | 已配置 hook 与最近一次执行状态（只读） |
+| GET | `/ui/api/hooks` | 已配置 hook 脚本：事件、模式、匹配、脚本文件（路径/修改时间/大小）、已探测的声明与最近错误 |
+| POST | `/ui/api/hooks/refresh` | 重新加载 hook 脚本（body `{name?}`，空表示全部）：`{results: [{name, path, mode, ok, declared: {hooks, tools}, error}], ok}` |
 | POST | `/ui/api/metrics/reset` | 清零 UI 账本（不影响 worker） |
 | POST | `/ui/api/chat/completions` | 聊天页的 completion 入口（与 `/v1/chat/completions` 共用网关，始终可用） |
 | ANY | `/v1/*` | 网关代理；`--no-v1-proxy` 时 404 |
@@ -811,6 +813,23 @@ if __name__ == "__main__":
 * 上限 1 MiB（每次 hook 调用都会携带一份快照）。超限或非法的修改视为该 hook
   失败，由 `on_error` 决定 `continue` 还是 `reject`。
 * 只在 UI 进程内存中保存：不落盘、不写日志，进程退出即丢弃。UI 重启后状态为空。
+
+#### 5.10.9 列出与刷新 hook 脚本
+
+`GET /ui/api/hooks` 列出每个已配置脚本，`POST /ui/api/hooks/refresh`（或 Web UI
+“Hooks”卡片里的每行“刷新”/“刷新全部”按钮）让磁盘上的修改立即生效，不必重启 UI：
+
+* `subprocess` 模式本来就每次调用都重新执行文件，编辑已经生效；刷新只做一次
+  `describe` 探测，用来校验新文件并报告它声明的 `hooks`/`tools`。
+* `in_process` 模式缓存已加载的模块，装饰器也只注册一次。刷新会丢弃该脚本的模块
+  缓存与字节码缓存、清空它的注册表条目，再重新执行并探测；因此同一个事件不会被
+  注册成两份（否则每个请求会跑两次 hook）。
+* 刷新失败（语法错误、文件不存在、探测超时）只报告错误：旧的模块与注册表条目被
+  恢复，正在服务的 hook 继续按旧代码工作。错误显示在该行并在 `last_error` 中保留，
+  直到下一次成功刷新。
+* 只重载 hook 脚本文件本身；脚本导入的辅助模块仍在 `sys.modules` 中，需要重启才能
+  更新（与 Python 的模块缓存一致）。
+* 跨脚本共享状态（5.10.8）不因刷新而清空。
 
 ### 5.11 工具子系统
 
@@ -1455,7 +1474,8 @@ worker 控制面默认只监听 `127.0.0.1`。UI 在容器里时：
 | `test_snapshot.py` | router `/health` + `/router/status` + 控制面报告 fixture 的合并；缺失、陈旧、控制面不可达 |
 | `test_control.py` | 假 JSON-RPC worker：hello/stats、协议版本、错误 token、超时、重连退避 |
 | `test_gateway.py` | 假上游 ASGI/uvicorn：非流式透传、SSE 逐帧、usage 采集、include_usage 强制/抑制、客户端断连 → 上游取消 |
-| `test_hooks.py` | 子进程与 in-process、注入 system/消息/参数、链式顺序、超时 kill、`on_error`、短路、响应头、`after_response`、跨脚本共享状态 |
+| `test_hooks.py` | 子进程与 in-process、注入 system/消息/参数、链式顺序、超时 kill、`on_error`、短路、响应头、`after_response`、跨脚本共享状态、脚本列表与刷新（两种模式、坏脚本不破坏在跑 hook、文件缺失） |
+| `test_api_hooks.py` | `/ui/api/hooks` 列表字段与 `/ui/api/hooks/refresh`（全部/按名、坏脚本返回 `ok:false`、未知名字 404） |
 | `test_python_tools.py` | describe/execute 协议、多个工具、名字冲突、超时、输出截断、stderr 捕获、环境变量 |
 | `test_builtin_tools.py` | curl：本地服务器、重定向、私网拒绝、大小/超时截断、协议限制；bash：默认关闭、审批 deny、超时 kill、输出上限、env 剔除、cwd 限制 |
 | `test_mcp.py` | 假 MCP server（stdio）：列工具、命名空间、调用、文本/结构化/错误结果、server 崩溃重连 |

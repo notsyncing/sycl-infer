@@ -51,6 +51,69 @@ def spec(path, **kw):
     return HookConfig(name=kw.pop("name", "h"), path=str(path), timeout_ms=kw.pop("timeout_ms", 5000), **kw)
 
 
+@pytest.mark.parametrize("mode", ["subprocess", "in_process"])
+async def test_refresh_lists_the_script_and_reports_its_declarations(tmp_path, mode):
+    path = tmp_path / "inject.py"
+    path.write_text(INJECT, encoding="utf-8")
+    hm = HookManager([spec(path, name="inject", mode=mode)])
+    listed = hm.describe()
+    assert listed[0]["name"] == "inject"
+    assert listed[0]["file"]["exists"] is True
+    assert listed[0]["file"]["path"] == str(path)
+    assert listed[0]["declared"] == {"hooks": [], "tools": []}
+
+    res = await hm.refresh()
+    assert res[0]["ok"] is True and res[0]["error"] == ""
+    assert res[0]["declared"]["hooks"] == ["before_request"]
+    assert hm.describe()[0]["declared"]["hooks"] == ["before_request"]
+
+
+async def test_refresh_reloads_an_edited_in_process_hook(tmp_path):
+    path = tmp_path / "inject.py"
+    path.write_text(INJECT, encoding="utf-8")
+    hm = HookManager([spec(path, name="h", mode="in_process")])
+    out = await hm.run_before_request({"messages": []}, request_id="r", model="m",
+                                      path="/v1/chat/completions", client="chat")
+    assert out.body["messages"][0]["content"] == "CTX"
+
+    path.write_text(INJECT.replace('"CTX"', '"NEW"'), encoding="utf-8")
+    out = await hm.run_before_request({"messages": []}, request_id="r", model="m",
+                                      path="/v1/chat/completions", client="chat")
+    assert out.body["messages"][0]["content"] == "CTX", "cached module until refreshed"
+
+    await hm.refresh("h")
+    out = await hm.run_before_request({"messages": []}, request_id="r", model="m",
+                                      path="/v1/chat/completions", client="chat")
+    assert out.body["messages"][0]["content"] == "NEW"
+    # The reload replaced the registration instead of adding a second one.
+    assert len(out.body["messages"]) == 2
+
+
+async def test_refresh_reports_a_broken_script_and_keeps_the_old_hook(tmp_path):
+    path = tmp_path / "inject.py"
+    path.write_text(INJECT, encoding="utf-8")
+    hm = HookManager([spec(path, name="h", mode="in_process")])
+    await hm.run_before_request({"messages": []}, request_id="r", model="m",
+                                path="/v1/chat/completions", client="chat")
+
+    path.write_text("def broken(:\n", encoding="utf-8")
+    res = await hm.refresh("h")
+    assert res[0]["ok"] is False
+    assert "SyntaxError" in res[0]["error"] or "invalid syntax" in res[0]["error"]
+    assert hm.describe()[0]["last_error"]
+    out = await hm.run_before_request({"messages": []}, request_id="r", model="m",
+                                      path="/v1/chat/completions", client="chat")
+    assert out.body["messages"][0]["content"] == "CTX"
+
+
+async def test_refresh_reports_a_missing_file(tmp_path):
+    hm = HookManager([spec(tmp_path / "gone.py", name="gone")])
+    res = await hm.refresh()
+    assert res[0]["ok"] is False
+    assert "not found" in res[0]["error"]
+    assert hm.describe()[0]["file"]["exists"] is False
+
+
 async def test_before_request_injection(tmp_path):
     path = tmp_path / "inject.py"
     path.write_text(INJECT, encoding="utf-8")
@@ -314,3 +377,18 @@ async def test_a_hook_that_changes_nothing_has_no_diff(tmp_path):
     out = await hm.run_before_request({"messages": []}, request_id="r", model="m",
                                       path="/v1/chat/completions", client="chat")
     assert out.diffs == []
+
+
+async def test_a_missing_file_refresh_keeps_the_declared_events(tmp_path):
+    path = tmp_path / "inject.py"
+    path.write_text(INJECT, encoding="utf-8")
+    hm = HookManager([spec(path, name="h", mode="in_process")])
+    await hm.run_before_request({"messages": []}, request_id="r", model="m",
+                                path="/v1/chat/completions", client="chat")
+    assert hm.describe()[0]["declared"]["hooks"] == ["before_request"]
+
+    path.unlink()
+    res = await hm.refresh("h")
+    assert res[0]["ok"] is False and "not found" in res[0]["error"]
+    # The module is still loaded and serving: its declarations are not masked.
+    assert hm.describe()[0]["declared"]["hooks"] == ["before_request"]

@@ -14,12 +14,15 @@ import json
 import os
 import signal
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
 from . import plugin_env
 from .config import PluginConfig
 from .plugin import dispatch as plugin_dispatch
+from .plugin import registry_restore, registry_snapshot
+from .plugin import reset as plugin_reset
 
 _PKG_ROOT = str(Path(__file__).resolve().parent.parent)
 
@@ -131,6 +134,10 @@ async def run_subprocess(path: str, payload: dict[str, Any], *, timeout_s: float
 
 
 _modules: dict[str, Any] = {}
+# In-process scripts share one registry, so a reload must not interleave with
+# a dispatch: both sides run under this lock (RLock because a script may call
+# back into the runner while it executes).
+_lock = threading.RLock()
 
 
 def _load_module(path: str) -> Any:
@@ -147,6 +154,20 @@ def _load_module(path: str) -> Any:
     return mod
 
 
+def _drop_bytecode(path: str) -> None:
+    # A source edit can keep the same size and second-resolution mtime, which
+    # is exactly the pair the .pyc validity check compares: reloading would
+    # silently execute the old code.  Dropping the cache makes refresh honest.
+    try:
+        cached = importlib.util.cache_from_source(path)
+    except (NotImplementedError, ValueError):
+        return
+    try:
+        os.unlink(cached)
+    except OSError:
+        pass
+
+
 def run_in_process(path: str, payload: dict[str, Any],
                    plugin: PluginConfig | None = None) -> dict[str, Any]:
     # The in-process script shares this interpreter, so the binding has to be
@@ -154,8 +175,46 @@ def run_in_process(path: str, payload: dict[str, Any],
     for p in plugin_env.python_paths(plugin):
         if p not in sys.path:
             sys.path.append(p)
-    _load_module(path)
-    return plugin_dispatch(payload, script=path)
+    with _lock:
+        _load_module(path)
+        return plugin_dispatch(payload, script=path)
+
+
+def describe_in_process(path: str) -> dict[str, Any] | None:
+    """What a script declares, if it is already loaded; None imports nothing."""
+    path = os.path.abspath(path)
+    with _lock:
+        if path not in _modules:
+            return None
+        return plugin_dispatch({"protocol": 1, "kind": "describe"}, script=path)
+
+
+def refresh_in_process(path: str, plugin: PluginConfig | None = None) -> dict[str, Any]:
+    """Re-execute one in-process script and describe what it declares now.
+
+    The old module and registry entries are kept until the new source has
+    loaded: a script with a syntax error must not disable the hook that is
+    currently serving requests, the refresh just reports the error.
+    """
+    path = os.path.abspath(path)
+    with _lock:
+        old_module = _modules.get(path)
+        old_registry = registry_snapshot(path)
+        plugin_reset(path)
+        _modules.pop(path, None)
+        _drop_bytecode(path)
+        try:
+            for p in plugin_env.python_paths(plugin):
+                if p not in sys.path:
+                    sys.path.append(p)
+            _load_module(path)
+            return plugin_dispatch({"protocol": 1, "kind": "describe"}, script=path)
+        except BaseException:
+            _modules.pop(path, None)
+            if old_module is not None:
+                _modules[path] = old_module
+            registry_restore(path, old_registry)
+            raise
 
 
 async def run_plugin(path: str, payload: dict[str, Any], *, mode: str, timeout_s: float,
