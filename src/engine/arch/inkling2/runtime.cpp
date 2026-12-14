@@ -103,8 +103,8 @@ std::vector<int> arch_ops_registry::inkling2_generate(engine & e, const std::vec
 // GPU forward has per-slot rings; the host forward has one global state, so a
 // host run of prefill_text is a no-op here (the harness/registry path needs the
 // GPU forward).
-void arch_ops_registry::inkling2_prefill_text(engine & e, const std::vector<int> & toks, int slot, int n,
-                                              int start) {
+void arch_ops_registry::inkling2_prefill_text(engine & e, const std::vector<int> & toks, int slot, int n, int start,
+                                              prefill_watch *) {
     if (!e.ink2x_.gpu) {
         throw std::runtime_error("inkling2: prefill_text needs the GPU forward "
                                  "(use --layer-map 0-11:gpu.0,12-23:gpu.1)");

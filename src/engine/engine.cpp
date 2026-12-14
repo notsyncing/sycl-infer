@@ -4590,7 +4590,7 @@ void engine::reset_single() {
 void engine::prefill_chunk(const std::vector<int> & toks, int start, int n, int slot, bool with_head) {
     kv_scope kv_scope_(kv_k_, kv_v_);
     if (aops_ && aops_->prefill_text) {
-        aops_->prefill_text(*this, toks, slot, n, start);
+        aops_->prefill_text(*this, toks, slot, n, start, nullptr);
         return;
     }
     // a pending pipelined mode-2 chunk must complete (and its device-1 phase be
@@ -4670,10 +4670,14 @@ void engine::prefill_chunk(const std::vector<int> & toks, int start, int n, int 
 // mode 2 (chunk-batched) for every full kMaxT multiple it supports, mode 1
 // (chunked) only for the tail: mode 2 reads each weight once per forward, so it
 // is ~2x the chunked throughput for the same tokens
-void engine::prefill_text(const std::vector<int> & toks, int slot, int n, int start) {
+void engine::prefill_text(const std::vector<int> & toks, int slot, int n, int start, prefill_watch * watch) {
     kv_scope kv_scope_(kv_k_, kv_v_);
+    if (watch) {
+        watch->total.store(start + n, std::memory_order_relaxed);
+        watch->done.store(start, std::memory_order_relaxed);
+    }
     if (aops_ && aops_->prefill_text) {
-        aops_->prefill_text(*this, toks, slot, n, start);
+        aops_->prefill_text(*this, toks, slot, n, start, watch);
         return;
     }
     int pos = start;
@@ -4711,6 +4715,9 @@ void engine::prefill_text(const std::vector<int> & toks, int slot, int n, int st
             pos += c;
         }
         pfp.report(pos - start, pos >= end);
+        if (watch) {
+            watch->done.store(pos, std::memory_order_relaxed);
+        }
     }
 }
 

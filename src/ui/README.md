@@ -7,8 +7,17 @@ The browser app is Svelte 5 + Vite, built from `src/ui/frontend/`.
 ## What it does
 
 * **概况** - router/worker state, device VRAM, KV pool, prefix-cache occupancy,
-  and the request/token ledger: requests, prompt/completion/cached tokens,
-  cache hit rate, TTFT, average prefill and decode speed.
+  the request/token ledger (requests, prompt/completion/cached tokens, cache
+  hit rate, TTFT, average prefill and decode speed), the live request list and
+  the last 100 finished requests.  Both lists carry the client address (peer
+  address plus the proxy's `X-Forwarded-For` when one is in front); a live
+  request shows its phase, prefill progress and generated tokens, refreshed
+  every second.  The gateway tags each upstream request with its own
+  `X-Request-Id`, and the worker echoes it in the control-plane report, so the
+  prefill bar is the scheduler's real progress (including a whole-prompt
+  forward that chunks internally), not an estimate.  Worker sequences with no
+  matching UI request (another client talking to the router) are listed as
+  external rows without an address.
 * **模型** - the loaded model list with its worker (HTTP address, pid, device
   group, budgets, control-plane report), plus tools, MCP servers and hooks.
 * **聊天** - conversations, streaming, reasoning blocks, tool calls (MCP,

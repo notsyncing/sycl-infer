@@ -414,3 +414,82 @@ async def test_an_in_process_hook_rewrite_reaches_the_upstream(tmp_path):
         ]
     finally:
         await client.close()
+
+
+class GatedChunks(httpx.AsyncByteStream):
+    def __init__(self):
+        self.gate = asyncio.Event()
+
+    async def __aiter__(self):
+        yield b'data: {"choices":[{"delta":{"content":"a"}}]}\n\n'
+        await self.gate.wait()
+        yield b'data: {"choices":[{"delta":{"content":"b"}}]}\n\n'
+        yield b"data: [DONE]\n\n"
+
+
+async def test_inflight_is_live_tagged_upstream_and_cleared():
+    seen = []
+    chunks = GatedChunks()
+
+    async def handler(request):
+        seen.append(request)
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=chunks)
+
+    client = RouterClient("http://router", transport=httpx.MockTransport(handler))
+    metrics = Metrics()
+    gw = Gateway(UIConfig(), client, metrics, HookManager([]))
+    try:
+        req = make_request(b'{"model":"m","messages":[],"stream":true}',
+                           headers={"x-forwarded-for": "203.0.113.9, 10.0.0.1"})
+        res = await gw.handle(req, "/v1/chat/completions")
+        it = res.body_iterator
+        await anext(it)
+        live = metrics.inflight()
+        assert len(live) == 1
+        row = live[0]
+        assert row["client_ip"] == "127.0.0.1"
+        assert row["forwarded_for"] == "203.0.113.9"
+        assert row["completion_tokens"] == 1
+        assert row["model"] == "m"
+        # The UI owns the id and sends it upstream: it is the join key with the
+        # worker's sequence progress.
+        assert seen[0].headers["x-request-id"] == row["id"]
+        chunks.gate.set()
+        await read_response(res)
+        assert metrics.inflight() == []
+        rec = metrics.recent(1)[0]
+        assert rec["client_ip"] == "127.0.0.1"
+        assert rec["forwarded_for"] == "203.0.113.9"
+    finally:
+        await client.close()
+
+
+async def test_a_client_request_id_is_replaced_not_forwarded():
+    seen = []
+
+    async def handler(request):
+        seen.append(request)
+        return httpx.Response(200, json={"id": "x", "choices": [], "usage": {}})
+
+    client = RouterClient("http://router", transport=httpx.MockTransport(handler))
+    gw = Gateway(UIConfig(), client, Metrics(), HookManager([]))
+    try:
+        req = make_request(b'{"model":"m","messages":[]}', headers={"x-request-id": "spoofed"})
+        await read_response(await gw.handle(req, "/v1/chat/completions"))
+        assert seen[0].headers["x-request-id"].startswith("ui-")
+    finally:
+        await client.close()
+
+
+async def test_request_ids_are_unique_per_gateway_instance():
+    # The id is the join key with the worker's sequence tag, and a worker can
+    # outlive one UI process: two instances must not emit the same id.
+    ca = RouterClient("http://router")
+    cb = RouterClient("http://router")
+    try:
+        a = Gateway(UIConfig(), ca, Metrics(), HookManager([]))
+        b = Gateway(UIConfig(), cb, Metrics(), HookManager([]))
+        assert a._new_id() != b._new_id()
+    finally:
+        await ca.close()
+        await cb.close()

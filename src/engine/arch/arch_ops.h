@@ -11,6 +11,7 @@ struct engine;
 struct engine_config;
 struct gen_params;
 struct mm_prompt;
+struct prefill_watch;
 
 // The per-architecture hook implementations live in registry_internal.h, which
 // only registry.cpp and the per-arch runtime.cpp include.  The public seam keeps
@@ -75,7 +76,8 @@ struct arch_ops {
                                  const std::function<bool(int)> &, std::vector<float> *, size_t *) = nullptr;
 
     // ---- forward dispatch -------------------------------------------------
-    void (*prefill_text)(engine &, const std::vector<int> &, int slot, int n, int start) = nullptr;
+    void (*prefill_text)(engine &, const std::vector<int> &, int slot, int n, int start,
+                         prefill_watch * watch) = nullptr;
     void (*prefill_mm)(engine &, const mm_prompt &, int slot) = nullptr;
     void (*decode_batch)(engine &, const int32_t *, const int32_t *, const int32_t *, int n_rows) = nullptr;
     std::vector<float> (*run_head)(engine &) = nullptr;

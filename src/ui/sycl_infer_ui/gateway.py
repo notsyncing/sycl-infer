@@ -11,6 +11,11 @@ Cancellation is the ASGI version of the router's chain: when the browser goes
 away Starlette cancels the response generator, whose ``finally`` closes the
 httpx upstream response; the router then sees the closed connection and stops
 the worker.
+
+Every request also gets an id here (``ui-N``) that is sent upstream as
+``X-Request-Id``.  The worker echoes it as its sequence tag, so the dashboard's
+in-flight view can join a request with the scheduler's real prefill progress
+(``Metrics.inflight`` + ``Snapshot.inflight``).
 """
 
 from __future__ import annotations
@@ -20,6 +25,7 @@ import base64
 import itertools
 import json
 import time
+import uuid
 from typing import Any
 from urllib.parse import quote
 
@@ -29,13 +35,14 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from .config import UIConfig
 from .hooks import HookManager
-from .metrics import Metrics, RequestRecord
+from .metrics import InFlight, Metrics, RequestRecord
 from .router_client import RouterClient
 from .usage import (
     MessageAccumulator,
     SSEFramer,
     StreamTap,
     choices_from_response,
+    delta_token_count,
     is_usage_only_frame,
     parse_frame,
     usage_from_object,
@@ -102,11 +109,16 @@ class Gateway:
         self.metrics = metrics
         self.hooks = hooks
         self._ids = itertools.count(1)
+        # The id is the join key with the worker's sequence tag, and a worker can
+        # outlive this process (a restart, or a second UI in front of the same
+        # router), so it must not collide with another UI's.  A per-process
+        # nonce makes it unique without coordination.
+        self._nonce = uuid.uuid4().hex[:8]
 
     def _new_id(self) -> str:
-        return f"ui-{next(self._ids):08d}"
+        return f"ui-{self._nonce}-{next(self._ids):08d}"
 
-    def _headers(self, request: Request, *, strip_client: bool = True) -> dict[str, str]:
+    def _headers(self, request: Request, rid: str = "", *, strip_client: bool = True) -> dict[str, str]:
         out: dict[str, str] = {}
         for k, v in request.headers.items():
             lk = k.lower()
@@ -118,7 +130,14 @@ class Gateway:
             # the UI holds, never the one the browser showed to the UI.
             if lk in ("authorization", "x-ui-token"):
                 continue
+            # The UI owns the request id: it is the key that joins this
+            # request's in-flight row with the worker's sequence progress, so
+            # a client-supplied one is replaced, not forwarded.
+            if lk == "x-request-id":
+                continue
             out[k] = v
+        if rid:
+            out["X-Request-Id"] = rid
         if self.cfg.router_token:
             out["Authorization"] = f"Bearer {self.cfg.router_token}"
         return out
@@ -135,8 +154,11 @@ class Gateway:
         method = request.method
         query = request.url.query
         url = self._url(upstream_path, query)
-        headers = self._headers(request)
+        headers = self._headers(request, rid)
         source = "chat" if request.headers.get("x-ui-client") == "chat" else "api"
+        client_ip = request.client.host if request.client else ""
+        xff = request.headers.get("x-forwarded-for", "")
+        forwarded_for = xff.split(",")[0].strip() if xff else ""
 
         body = b""
         obj: dict[str, Any] | None = None
@@ -151,21 +173,41 @@ class Gateway:
                 pass
 
         model = str(obj.get("model", "")) if obj else ""
+        # Registered before the first upstream byte and removed when the
+        # response is done, so the dashboard can show a request while it is
+        # still in prefill (see Metrics.inflight / InFlight).
+        self.metrics.begin(InFlight(
+            id=rid, t0=t0, model=model or "-", path=upstream_path,
+            stream=bool(obj.get("stream")) if obj else False, source=source,
+            client_ip=client_ip, forwarded_for=forwarded_for))
+        try:
+            return await self._dispatch(request, upstream_path, method, url, headers, body, obj,
+                                        rid, t0, model, source, client_ip, forwarded_for)
+        except BaseException:
+            self.metrics.end(rid)
+            raise
+
+    async def _dispatch(self, request: Request, path: str, method: str, url: str,
+                        headers: dict[str, str], body: bytes, obj: dict[str, Any] | None,
+                        rid: str, t0: float, model: str, source: str, client_ip: str,
+                        forwarded_for: str) -> Response:
         hook_ms = 0.0
         hook_names: list[str] = []
         hook_diffs: list[dict[str, Any]] = []
 
         if obj is not None and self.hooks.specs:
             outcome = await self.hooks.run_before_request(
-                obj, request_id=rid, model=model, path=upstream_path, client=source)
+                obj, request_id=rid, model=model, path=path, client=source)
             hook_ms, hook_names, hook_diffs = outcome.ms, outcome.names, outcome.diffs
             if outcome.short is not None:
                 status = int(outcome.short.get("status", 200))
                 payload = outcome.short.get("body", {})
                 self._record(RequestRecord(
-                    id=rid, t0=t0, model=model or "-", path=upstream_path, stream=False,
+                    id=rid, t0=t0, model=model or "-", path=path, stream=False,
                     status=status, duration_ms=(time.time() - t0) * 1000.0,
-                    source=source, hook_ms=hook_ms))
+                    source=source, hook_ms=hook_ms, client_ip=client_ip,
+                    forwarded_for=forwarded_for))
+                self.metrics.end(rid)
                 short_headers = _cors({"X-UI-Request-Id": rid,
                                        "X-UI-Hooks": _safe_hook_names(hook_names)})
                 encoded = _encode_hook_diffs(hook_diffs)
@@ -189,19 +231,21 @@ class Gateway:
             resp_headers["X-UI-Hook-Diffs"] = encoded
         _cors(resp_headers)
 
-        if upstream_path in COMPLETION_PATHS and obj is not None:
+        if path in COMPLETION_PATHS and obj is not None:
             return await self._forward_completion(
                 method, url, headers, body, obj, rid, t0, model, source, hook_ms, hook_names,
-                hook_diffs, resp_headers)
+                hook_diffs, resp_headers, client_ip, forwarded_for)
 
         content: Any = body if body else (request.stream() if method in ("POST", "PUT", "PATCH") else None)
         return await self._forward_passthrough(
-            request, method, url, headers, content, rid, t0, model, source, hook_ms, resp_headers)
+            request, method, url, headers, content, rid, t0, model, source, hook_ms, resp_headers,
+            client_ip, forwarded_for)
 
     async def _forward_passthrough(self, request: Request, method: str, url: str,
                                    headers: dict[str, str], content: Any, rid: str,
                                    t0: float, model: str, source: str, hook_ms: float,
-                                   resp_headers: dict[str, str]) -> Response:
+                                   resp_headers: dict[str, str], client_ip: str = "",
+                                   forwarded_for: str = "") -> Response:
         client = self.router.http
         try:
             req = client.build_request(
@@ -212,7 +256,9 @@ class Gateway:
             self._record(RequestRecord(id=rid, t0=t0, model=model or "-", path=url,
                                        stream=False, status=502,
                                        duration_ms=(time.time() - t0) * 1000.0,
-                                       source=source, hook_ms=hook_ms, error=str(exc)))
+                                       source=source, hook_ms=hook_ms, error=str(exc),
+                                       client_ip=client_ip, forwarded_for=forwarded_for))
+            self.metrics.end(rid)
             return JSONResponse(
                 status_code=502,
                 content={"error": {"message": f"the router did not answer: {exc}",
@@ -240,7 +286,9 @@ class Gateway:
                 await upstream.aclose()
                 self._record(RequestRecord(
                     id=rid, t0=t0, model=model or "-", path=url, stream=True, status=status,
-                    duration_ms=(time.time() - t0) * 1000.0, source=source, hook_ms=hook_ms))
+                    duration_ms=(time.time() - t0) * 1000.0, source=source, hook_ms=hook_ms,
+                    client_ip=client_ip, forwarded_for=forwarded_for))
+                self.metrics.end(rid)
 
         return StreamingResponse(gen(), status_code=status, headers=out_headers,
                                  media_type=upstream.headers.get("content-type"))
@@ -249,7 +297,8 @@ class Gateway:
                                   body: bytes, obj: dict[str, Any], rid: str, t0: float,
                                   model: str, source: str, hook_ms: float,
                                   hook_names: list[str], hook_diffs: list[dict[str, Any]],
-                                  resp_headers: dict[str, str]) -> Response:
+                                  resp_headers: dict[str, str], client_ip: str = "",
+                                  forwarded_for: str = "") -> Response:
         stream = bool(obj.get("stream"))
         client_include_usage = False
         so = obj.get("stream_options")
@@ -272,7 +321,9 @@ class Gateway:
                 self._record(RequestRecord(id=rid, t0=t0, model=model or "-", path=url,
                                            stream=False, status=502,
                                            duration_ms=(time.time() - t0) * 1000.0,
-                                           source=source, hook_ms=hook_ms, error=str(exc)))
+                                           source=source, hook_ms=hook_ms, error=str(exc),
+                                           client_ip=client_ip, forwarded_for=forwarded_for))
+                self.metrics.end(rid)
                 return JSONResponse(
                     status_code=502,
                     content={"error": {"message": f"the router did not answer: {exc}",
@@ -294,7 +345,9 @@ class Gateway:
                 status=r.status_code, prompt_tokens=u.get("prompt", 0),
                 completion_tokens=u.get("completion", 0), cached_tokens=u.get("cached", 0),
                 reasoning_tokens=u.get("reasoning", 0),
-                duration_ms=(time.time() - t0) * 1000.0, source=source, hook_ms=hook_ms))
+                duration_ms=(time.time() - t0) * 1000.0, source=source, hook_ms=hook_ms,
+                client_ip=client_ip, forwarded_for=forwarded_for))
+            self.metrics.end(rid)
             entries = choices_from_response(data)
             first = entries[0] if entries else {
                 "finish_reason": "", "text": "",
@@ -319,7 +372,9 @@ class Gateway:
             self._record(RequestRecord(id=rid, t0=t0, model=model or "-", path=url,
                                        stream=True, status=502,
                                        duration_ms=(time.time() - t0) * 1000.0,
-                                       source=source, hook_ms=hook_ms, error=str(exc)))
+                                       source=source, hook_ms=hook_ms, error=str(exc),
+                                       client_ip=client_ip, forwarded_for=forwarded_for))
+            self.metrics.end(rid)
             return JSONResponse(
                 status_code=502,
                 content={"error": {"message": f"the router did not answer: {exc}",
@@ -344,6 +399,11 @@ class Gateway:
                         frame = parse_frame(raw)
                         tap.observe(frame)
                         if frame.data is not None and isinstance(frame.data, dict):
+                            # Live per-request count for the in-flight table;
+                            # the final usage chunk is still the exact one.
+                            n_tok = delta_token_count(frame.data)
+                            if n_tok:
+                                self.metrics.token(rid, n_tok)
                             choices = frame.data.get("choices")
                             if isinstance(choices, list):
                                 for c in choices:
@@ -382,8 +442,10 @@ class Gateway:
                     decode_tps=fin.get("decode_tps"), decode_s=decode_s,
                     prefill_tps=fin.get("prefill_tps"),
                     finish_reason=fin.get("finish_reason", ""), source=source,
-                    hook_ms=hook_ms, error=tap.error)
+                    hook_ms=hook_ms, error=tap.error, client_ip=client_ip,
+                    forwarded_for=forwarded_for)
                 self._record(rec)
+                self.metrics.end(rid)
                 self.hooks.spawn_after_response(
                     request_id=rid, model=model or "-", path=url, client=source, status=status,
                     usage=u or None, text=acc.text(), timings=fin,

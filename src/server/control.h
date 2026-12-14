@@ -54,6 +54,21 @@ struct control_report {
 
     uint64_t host_rss_bytes = 0;
     int inflight = 0; // the sequences the scheduler is running
+    // One entry per live sequence (bounded): what each request is doing right
+    // now.  The tag is the client's request id (X-Request-Id), so a front end
+    // that assigned one can join its own in-flight request with this row.
+    struct sequence_t {
+        int id = 0;
+        std::string tag;
+        int slot = -1;
+        int prompt_tokens = 0;
+        int prefill_done = 0;
+        int generated = 0;
+        int cached = 0;
+        std::string phase; // waiting | prefill | decode
+        double age_ms = 0;
+    };
+    std::vector<sequence_t> sequences;
     int64_t uptime_s = 0;
 
     // The model's identity, as the OpenAI API advertises it.

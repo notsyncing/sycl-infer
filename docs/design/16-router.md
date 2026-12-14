@@ -492,6 +492,7 @@ worker 能报什么，取决于它手上有什么：
 | `prefix_cache.vram_bytes` / `.ram_records` / `.disk_records` | `engine::pc_vram_bytes` / `pc_ram_records()` / `pc_disk_records()` |
 | `host.rss_bytes` | `/proc/self/statm` |
 | `inflight` | 调度器在跑的序列数（`scheduler::inflight()`，在同一把锁下读） |
+| `sequences[]` | 每个在途序列一行（`scheduler::progress()`，同一把锁；最多 64 行，运行中的排在排队的前面）：`id`、`tag`、`slot`、`prompt_tokens`、`prefill_done`、`generated`、`cached`、`phase`（`waiting` / `prefill` / `decode`）、`age_ms`。`tag` 是客户端请求 id（HTTP 的 `X-Request-Id`），前端用它把自己的在途请求和 worker 的序列关联起来；`prefill_done` 在整段 prefill 进行中也会前进——`prefill_text` 内部按块推进时由引擎的 `prefill_watch` 更新，而不是等整个 prompt 返回 |
 | `uptime_s` | 进程启动至今 |
 | `model.id` / `.n_ctx` / `.n_vocab` / `.n_layer` | GGUF 的 `general.name` + 引擎的 hparams |
 

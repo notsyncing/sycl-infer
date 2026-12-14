@@ -18,7 +18,7 @@ struct arch_ops_registry {
     static void q4_prefault(engine &);
     static void q4_slot_zero(engine &, int);
     static void q4_hist_report(engine &);
-    static void q4_prefill_text(engine &, const std::vector<int> &, int, int, int);
+    static void q4_prefill_text(engine &, const std::vector<int> &, int, int, int, prefill_watch *);
     static void q4_prefill_mm(engine &, const mm_prompt &, int);
     static void q4_decode_batch(engine &, const int32_t *, const int32_t *, const int32_t *, int);
     static std::vector<float> q4_run_head(engine &);
@@ -41,7 +41,7 @@ struct arch_ops_registry {
     static std::vector<int> inkling2_generate(engine &, const std::vector<int> &, const mm_prompt *,
                                               const gen_params &, const std::function<bool(int)> &,
                                               std::vector<float> *, size_t *);
-    static void inkling2_prefill_text(engine &, const std::vector<int> &, int slot, int, int start);
+    static void inkling2_prefill_text(engine &, const std::vector<int> &, int slot, int, int start, prefill_watch *);
     static void inkling2_decode_batch(engine &, const int32_t *, const int32_t *, const int32_t *, int);
     static void inkling2_slot_zero(engine &, int slot);
 };

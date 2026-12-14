@@ -5,6 +5,11 @@ by ``/ui/api/overview`` and ``/ui/api/usage``.  Cumulative counters answer
 "since when", the bounded ring answers "in the last N minutes" and powers the
 charts; both are kept per model as well.
 
+The live registry (``InFlight``) answers "now": the gateway adds a request when
+it starts proxying and removes it when the response is done, and the dashboard
+joins it with the workers' own sequence progress.  It is state of this process,
+not part of the persisted ledger.
+
 The rates are token-weighted, never an arithmetic mean of per-request rates:
 a 10-token request at 5 tok/s must not weigh as much as a 10k-token one.
 """
@@ -41,6 +46,11 @@ class RequestRecord:
     source: str = "api"
     hook_ms: float = 0.0
     error: str = ""
+    # The peer address (and the proxy's X-Forwarded-For, when one is in front)
+    # the request came from.  The worker is behind the router and never sees
+    # this, so the gateway is the only place that can record it.
+    client_ip: str = ""
+    forwarded_for: str = ""
 
     def to_json(self) -> dict[str, Any]:
         return asdict(self)
@@ -49,6 +59,33 @@ class RequestRecord:
     def from_json(cls, obj: dict[str, Any]) -> RequestRecord:
         known = {f for f in cls.__dataclass_fields__}
         return cls(**{k: v for k, v in obj.items() if k in known})
+
+
+@dataclass
+class InFlight:
+    """One request the UI is currently carrying (between accept and done).
+
+    Mutable on purpose: the gateway updates the live completion count as SSE
+    frames arrive.  ``t0`` is wall-clock so it lines up with RequestRecord.
+    """
+
+    id: str
+    t0: float
+    model: str
+    path: str
+    stream: bool
+    source: str = "api"
+    client_ip: str = ""
+    forwarded_for: str = ""
+    completion_tokens: int = 0
+    first_token_at: float | None = None
+
+    def to_json(self, now: float) -> dict[str, Any]:
+        d = asdict(self)
+        d["elapsed_ms"] = max(0.0, (now - self.t0) * 1000.0)
+        d["first_token_ms"] = (None if self.first_token_at is None
+                               else max(0.0, (self.first_token_at - self.t0) * 1000.0))
+        return d
 
 
 def _empty() -> dict[str, float]:
@@ -120,6 +157,7 @@ class Metrics:
     since: float = field(default_factory=time.time)
     _lifetime: dict[str, float] = field(default_factory=_empty)
     _per_model: dict[str, dict[str, float]] = field(default_factory=dict)
+    _inflight: dict[str, InFlight] = field(default_factory=dict)
     _ring: deque[RequestRecord] = field(init=False)
     _lock: threading.Lock = field(init=False, repr=False)
 
@@ -132,6 +170,35 @@ class Metrics:
             self._ring.append(r)
             _add(self._lifetime, r)
             _add(self._per_model.setdefault(r.model or "-", _empty()), r)
+
+    # ---- live requests -----------------------------------------------------
+    # The gateway registers a request when it starts proxying and removes it
+    # when the response (including a streamed one) is finished.  This is not
+    # part of the persisted ledger: it is state of this process, gone with it.
+
+    def begin(self, r: InFlight) -> None:
+        with self._lock:
+            self._inflight[r.id] = r
+
+    def token(self, request_id: str, n: int = 1) -> None:
+        now = time.time()
+        with self._lock:
+            r = self._inflight.get(request_id)
+            if r is None:
+                return
+            r.completion_tokens += n
+            if r.first_token_at is None:
+                r.first_token_at = now
+
+    def end(self, request_id: str) -> None:
+        with self._lock:
+            self._inflight.pop(request_id, None)
+
+    def inflight(self) -> list[dict[str, Any]]:
+        now = time.time()
+        with self._lock:
+            rows = list(self._inflight.values())
+        return sorted((r.to_json(now) for r in rows), key=lambda r: r["t0"])
 
     def _window_records(self, seconds: int | None) -> list[RequestRecord]:
         if seconds is None:

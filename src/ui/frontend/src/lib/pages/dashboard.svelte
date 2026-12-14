@@ -2,7 +2,7 @@
     import { onMount } from "svelte";
     import RefreshCwIcon from "@lucide/svelte/icons/refresh-cw";
     import { api } from "$lib/api";
-    import type { Overview, RequestRecord, UsageResponse, Worker } from "$lib/types";
+    import type { InFlightRow, Overview, RequestRecord, UsageResponse, Worker } from "$lib/types";
     import { fmtBytes, fmtDuration, fmtInt, fmtMs, fmtPct, fmtRate, fmtTime, fmtTokens } from "$lib/stats";
     import { Badge } from "$lib/components/ui/badge/index.js";
     import { Button } from "$lib/components/ui/button/index.js";
@@ -11,6 +11,7 @@
     import * as Table from "$lib/components/ui/table/index.js";
     import { Alert, AlertDescription, AlertTitle } from "$lib/components/ui/alert/index.js";
     import { Skeleton } from "$lib/components/ui/skeleton/index.js";
+    import { Progress } from "$lib/components/ui/progress/index.js";
     import StatCard from "$lib/components/app/stat-card.svelte";
     import StateBadge from "$lib/components/app/state-badge.svelte";
     import BytesBar from "$lib/components/app/bytes-bar.svelte";
@@ -28,6 +29,8 @@
     let ov = $state<Overview | null>(null);
     let usage = $state<UsageResponse | null>(null);
     let reqs = $state<RequestRecord[]>([]);
+    let live = $state<InFlightRow[]>([]);
+    let liveError = $state("");
     let error = $state("");
     let loading = $state(false);
     let firstLoad = $state(true);
@@ -42,7 +45,7 @@
             const [o, u, r] = await Promise.all([
                 api<Overview>(`/ui/api/overview?window=${windowS}`),
                 api<UsageResponse>(`/ui/api/usage?window=${windowS}&bucket=${Math.max(1, Math.floor(windowS / 30))}`),
-                api<RequestRecord[]>("/ui/api/requests?limit=20"),
+                api<RequestRecord[]>("/ui/api/requests?limit=100"),
             ]);
             ov = o;
             usage = u;
@@ -50,11 +53,18 @@
             error = "";
         } catch (err) {
             error = err instanceof Error ? err.message : String(err);
-        } finally {
-            loading = false;
-            firstLoad = false;
-            loading_guard = false;
         }
+        // The in-flight list is auxiliary: its failure is shown in its own
+        // card instead of hiding the sections that loaded.
+        try {
+            live = await api<InFlightRow[]>("/ui/api/inflight");
+            liveError = "";
+        } catch (err) {
+            liveError = err instanceof Error ? err.message : String(err);
+        }
+        loading = false;
+        firstLoad = false;
+        loading_guard = false;
     }
 
     onMount(() => {
@@ -72,6 +82,25 @@
     const promptSeries = $derived(series.map((s) => s.prompt_tokens));
     const completionSeries = $derived(series.map((s) => s.completion_tokens));
     const reqSeries = $derived(series.map((s) => s.requests));
+
+    const PHASE_LABEL: Record<string, string> = {
+        prefill: "prefill",
+        decode: "decode",
+        waiting: "排队",
+        pending: "等待首 token",
+        forwarding: "转发中",
+        running: "运行中",
+    };
+
+    function phaseClass(phase: string): string {
+        if (phase === "decode") return "border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400";
+        if (phase === "prefill") return "border-amber-500/30 bg-amber-500/10 text-amber-600 dark:text-amber-400";
+        return "text-muted-foreground";
+    }
+
+    function pct(x: number | null | undefined): string {
+        return x == null ? "--" : Math.round(Number(x) * 100) + " %";
+    }
 
     function deviceTotals(w: Worker) {
         const devices = w.control?.devices || [];
@@ -281,12 +310,87 @@
         </Card>
 
         <Card>
+            <CardHeader>
+                <CardTitle>进行中的请求</CardTitle>
+                <CardDescription>
+                    每秒刷新；prefill 进度与生成数来自 worker 控制面（按请求 id 关联）。
+                    未经 UI 的请求显示为外部行（没有来源 IP）；控制面未启用的部署只显示 UI 侧的实时计数。
+                </CardDescription>
+            </CardHeader>
+            <CardContent>
+                {#if liveError}
+                    <p class="text-destructive mb-2 text-sm">进行中请求加载失败：{liveError}</p>
+                {/if}
+                <Table.Root>
+                    <Table.Header>
+                        <Table.Row>
+                            <Table.Head>来源 IP</Table.Head>
+                            <Table.Head>模型 / 请求</Table.Head>
+                            <Table.Head>阶段</Table.Head>
+                            <Table.Head class="min-w-40">prefill</Table.Head>
+                            <Table.Head>已生成</Table.Head>
+                            <Table.Head>缓存</Table.Head>
+                            <Table.Head>已用时</Table.Head>
+                        </Table.Row>
+                    </Table.Header>
+                    <Table.Body>
+                        {#each live as r (r.id + (r.worker || ""))}
+                            <Table.Row>
+                                <Table.Cell>
+                                    {#if r.client_ip}
+                                        <div class="tabular-nums">{r.client_ip}</div>
+                                        {#if r.forwarded_for && r.forwarded_for !== r.client_ip}
+                                            <div class="text-muted-foreground text-xs">via {r.forwarded_for}</div>
+                                        {/if}
+                                        <div class="text-muted-foreground text-xs">{r.source}</div>
+                                    {:else}
+                                        <span class="text-muted-foreground">{r.external ? "外部请求" : "--"}</span>
+                                    {/if}
+                                </Table.Cell>
+                                <Table.Cell>
+                                    <b>{r.model || "--"}</b>
+                                    <div class="text-muted-foreground text-xs">
+                                        {r.id}{r.worker ? " · " + r.worker : ""}{r.worker_sequences && r.worker_sequences > 1
+                                            ? ` · ${r.worker_sequences} 序列` : ""}
+                                    </div>
+                                </Table.Cell>
+                                <Table.Cell>
+                                    <Badge variant="secondary" class={phaseClass(r.phase)}>
+                                        {PHASE_LABEL[r.phase] || r.phase}
+                                    </Badge>
+                                </Table.Cell>
+                                <Table.Cell>
+                                    {#if r.prefill_pct != null}
+                                        <div class="text-xs tabular-nums">
+                                            {fmtTokens(r.prefill_done)} / {fmtTokens(r.prompt_tokens)} ({pct(r.prefill_pct)})
+                                        </div>
+                                        <Progress value={100 * (r.prefill_pct || 0)} class="mt-1.5" />
+                                    {:else}
+                                        <span class="text-muted-foreground">--</span>
+                                    {/if}
+                                </Table.Cell>
+                                <Table.Cell class="tabular-nums">{fmtTokens(r.generated ?? r.completion_tokens)}</Table.Cell>
+                                <Table.Cell class="tabular-nums">{fmtTokens(r.cached_tokens)}</Table.Cell>
+                                <Table.Cell class="tabular-nums">{fmtMs(r.age_ms ?? r.elapsed_ms)}</Table.Cell>
+                            </Table.Row>
+                        {:else}
+                            <Table.Row>
+                                <Table.Cell colspan={7} class="text-muted-foreground">当前没有进行中的请求。</Table.Cell>
+                            </Table.Row>
+                        {/each}
+                    </Table.Body>
+                </Table.Root>
+            </CardContent>
+        </Card>
+
+        <Card>
             <CardHeader><CardTitle>最近请求</CardTitle></CardHeader>
             <CardContent>
                 <Table.Root>
                     <Table.Header>
                         <Table.Row>
                             <Table.Head>时间</Table.Head>
+                            <Table.Head>来源 IP</Table.Head>
                             <Table.Head>模型</Table.Head>
                             <Table.Head>状态</Table.Head>
                             <Table.Head>输入 → 输出</Table.Head>
@@ -301,6 +405,17 @@
                         {#each reqs as r}
                             <Table.Row>
                                 <Table.Cell class="tabular-nums">{fmtTime(r.t0)}</Table.Cell>
+                                <Table.Cell>
+                                    {#if r.client_ip}
+                                        <div class="tabular-nums">{r.client_ip}</div>
+                                        {#if r.forwarded_for && r.forwarded_for !== r.client_ip}
+                                            <div class="text-muted-foreground text-xs">via {r.forwarded_for}</div>
+                                        {/if}
+                                    {:else}
+                                        <span class="text-muted-foreground">--</span>
+                                    {/if}
+                                    <div class="text-muted-foreground text-xs">{r.source}</div>
+                                </Table.Cell>
                                 <Table.Cell>{r.model}</Table.Cell>
                                 <Table.Cell>
                                     <StateBadge state={r.status === 200 ? "ok" : r.status === 499 ? "cancelled" : String(r.status)} />
@@ -314,7 +429,7 @@
                             </Table.Row>
                         {:else}
                             <Table.Row>
-                                <Table.Cell colspan={9} class="text-muted-foreground">窗口内没有经过 UI 的请求。</Table.Cell>
+                                <Table.Cell colspan={10} class="text-muted-foreground">窗口内没有经过 UI 的请求。</Table.Cell>
                             </Table.Row>
                         {/each}
                     </Table.Body>

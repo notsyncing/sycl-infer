@@ -7,10 +7,112 @@ import time
 from typing import Any
 
 from .control import WorkerPoller
+from .gateway import COMPLETION_PATHS
 from .hooks import HookManager
 from .metrics import Metrics
 from .router_client import LastGood, RouterClient
 from .tools.registry import ToolRegistry
+
+
+def _worker_sequence_row(s: dict[str, Any], worker: str, model: str) -> dict[str, Any]:
+    """One scheduler sequence from a worker's control report, as a table row.
+
+    ``external`` marks a request that did not come through this UI (the worker
+    is shared): its source address is simply not known here.
+    """
+    prompt = max(0, int(s.get("prompt_tokens") or 0))
+    done = max(0, min(int(s.get("prefill_done") or 0), prompt)) if prompt else 0
+    phase = str(s.get("phase") or "running")
+    pct = 1.0 if phase == "decode" else (done / prompt if prompt else None)
+    return {
+        "id": f"worker-{worker}-{int(s.get('id') or 0)}",
+        "t0": None,
+        "elapsed_ms": float(s.get("age_ms") or 0.0),
+        "age_ms": float(s.get("age_ms") or 0.0),
+        "model": model,
+        "path": "",
+        "stream": False,
+        "source": "worker",
+        "client_ip": "",
+        "forwarded_for": "",
+        "completion_tokens": int(s.get("generated") or 0),
+        "first_token_ms": None,
+        "phase": phase,
+        "prompt_tokens": prompt,
+        "prefill_done": done,
+        "prefill_pct": pct,
+        "generated": int(s.get("generated") or 0),
+        "cached_tokens": int(s.get("cached") or 0),
+        "worker": worker,
+        "worker_sequences": 1,
+        "external": True,
+    }
+
+
+def _merge_one(row: dict[str, Any], mine: list[dict[str, Any]]) -> dict[str, Any]:
+    """Attach one UI request's worker sequences (n choices share the tag)."""
+    row = dict(row)
+    row["age_ms"] = row.get("elapsed_ms") or 0.0
+    row["external"] = False
+    row["worker_sequences"] = len(mine)
+    row["generated"] = row.get("completion_tokens") or 0
+    row["prompt_tokens"] = 0
+    row["prefill_done"] = 0
+    row["prefill_pct"] = None
+    row["cached_tokens"] = 0
+    row["worker"] = ""
+    if not mine:
+        # No worker sequence (yet): a direct-path request has none by design,
+        # so before the first token all that is known is "still waiting".
+        row["phase"] = "decode" if row.get("first_token_ms") is not None else (
+            "pending" if row.get("path") in COMPLETION_PATHS else "forwarding")
+        return row
+    prompts = [max(0, int(s.get("prompt_tokens") or 0)) for s in mine]
+    dones = [max(0, int(s.get("prefill_done") or 0)) for s in mine]
+    phases = [str(s.get("phase") or "") for s in mine]
+    phase = ("prefill" if "prefill" in phases else
+             "decode" if "decode" in phases else
+             "waiting" if "waiting" in phases else "running")
+    total = sum(prompts)
+    row["prompt_tokens"] = max(prompts)
+    # A choice that is already decoding has finished its prefill; counting it as
+    # done keeps a still-waiting sibling from being reported as 100%.
+    done = sum(p if ph == "decode" else d for p, d, ph in zip(prompts, dones, phases))
+    row["prefill_pct"] = min(1.0, done / total) if total else None
+    if row["prefill_pct"] is not None:
+        row["prefill_done"] = round(row["prefill_pct"] * row["prompt_tokens"])
+    # The worker count is exact but a poll old; the SSE count is live.  Show
+    # whichever is further along.
+    row["generated"] = max(sum(max(0, int(s.get("generated") or 0)) for s in mine),
+                          int(row.get("completion_tokens") or 0))
+    row["cached_tokens"] = max(max(0, int(s.get("cached") or 0)) for s in mine)
+    row["phase"] = phase
+    row["worker"] = str(mine[0].get("worker") or "")
+    return row
+
+
+def merge_inflight(rows: list[dict[str, Any]],
+                   sequences: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Join the UI's in-flight requests with the workers' sequence progress.
+
+    The join key is the request id the gateway assigned and sent upstream as
+    ``X-Request-Id``; the worker echoes it back as the sequence tag.  A worker
+    sequence with no matching UI request is a request from another client and
+    is listed as ``external`` (no source address available here).
+    """
+    by_tag: dict[str, list[dict[str, Any]]] = {}
+    for s in sequences:
+        tag = str(s.get("tag") or "")
+        if tag:
+            by_tag.setdefault(tag, []).append(s)
+    row_tags = {str(r.get("id") or "") for r in rows}
+    out: list[dict[str, Any]] = [_merge_one(r, by_tag.get(str(r.get("id") or ""), [])) for r in rows]
+    for s in sequences:
+        tag = str(s.get("tag") or "")
+        if tag and tag in row_tags:
+            continue
+        out.append(_worker_sequence_row(s, str(s.get("worker") or ""), str(s.get("model") or "")))
+    return out
 
 
 class Snapshot:
@@ -131,6 +233,31 @@ class Snapshot:
                 w["control"] = {"reachable": False, "error": "no control plane configured"}
             out.append(w)
         return out
+
+    def worker_sequences(self) -> list[dict[str, Any]]:
+        """Every live scheduler sequence the workers' control planes report."""
+        out: list[dict[str, Any]] = []
+        for c in self.poller.snapshot():
+            # The poller keeps the last report when a worker stops answering;
+            # its sequences are frozen, not live, so do not present them as
+            # in progress (the worker may be gone or restarting).
+            if not c.get("reachable"):
+                continue
+            rep = c.get("report")
+            if not isinstance(rep, dict):
+                continue
+            seqs = rep.get("sequences")
+            if not isinstance(seqs, list):
+                continue
+            model = (rep.get("model") or {}).get("id") or c["id"]
+            for s in seqs:
+                if isinstance(s, dict):
+                    out.append({**s, "worker": c["id"], "model": model})
+        return out
+
+    def inflight(self) -> list[dict[str, Any]]:
+        """Requests in progress now: the UI's own, enriched with worker progress."""
+        return merge_inflight(self.metrics.inflight(), self.worker_sequences())
 
     def tools_overview(self) -> dict[str, Any]:
         specs = self.tools.specs()

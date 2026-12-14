@@ -1833,7 +1833,8 @@ void engine::q4_pc_restore(int slot, int st, int depth_blocks) {
     // selector's pool/ring above is host state.
 }
 
-void engine::q4_prefill_common(const std::vector<int> & toks, int slot, int n, int start, const mm_prompt * mm) {
+void engine::q4_prefill_common(const std::vector<int> & toks, int slot, int n, int start, const mm_prompt * mm,
+                               prefill_watch * watch) {
     // The CPU kernels do not bound their loops by row_nr, so a partial last row
     // in the mode-2 layout would process padding tokens (and pollute the KV and
     // the GDN state).  Full kMaxT rows go through mode 2; the < kMaxT tail goes
@@ -1901,6 +1902,10 @@ void engine::q4_prefill_common(const std::vector<int> & toks, int slot, int n, i
         pc_commit(slot, toks, blocks, done_abs);
     };
     int done = 0;
+    if (watch) {
+        watch->total.store(start + n, std::memory_order_relaxed);
+        watch->done.store(start, std::memory_order_relaxed);
+    }
     si::prefill_progress pfp(n, si::env::i32("PF_PF_PROGRESS", 1) != 0);
     while (done < n) {
         const int c = std::min(R, n - done);
@@ -1945,6 +1950,9 @@ void engine::q4_prefill_common(const std::vector<int> & toks, int slot, int n, i
             done += full;
             pc_commit_chunk(start + done);
             pfp.report(done, last);
+            if (watch) {
+                watch->done.store(start + done, std::memory_order_relaxed);
+            }
             // Do not fall through with the rest of the prompt as a "tail": the
             // tail path is a single mode-1 row of at most kMaxT tokens, and a
             // 1038-token remainder here wrote past step_info::tokens and then
@@ -1989,6 +1997,9 @@ void engine::q4_prefill_common(const std::vector<int> & toks, int slot, int n, i
             done += rem;
             pc_commit_chunk(start + done);
             pfp.report(done, true);
+            if (watch) {
+                watch->done.store(start + done, std::memory_order_relaxed);
+            }
         }
     }
     // Shared-memory iGPU (Arc 140V): the bank fill faulted each full-residency
@@ -2036,9 +2047,9 @@ void engine::q4_prefill_common(const std::vector<int> & toks, int slot, int n, i
     }
 }
 
-void engine::q4_prefill_text(const std::vector<int> & toks, int slot, int n, int start) {
+void engine::q4_prefill_text(const std::vector<int> & toks, int slot, int n, int start, prefill_watch * watch) {
     kv_scope kv_scope_(kv_k_, kv_v_);
-    q4_prefill_common(toks, slot, n, start, nullptr);
+    q4_prefill_common(toks, slot, n, start, nullptr, watch);
 }
 
 void engine::q4_prefill_mm(const mm_prompt & p, int slot) {

@@ -86,24 +86,34 @@ def _delta_has_text(obj: dict[str, Any]) -> bool:
     return False
 
 
-def _delta_has_token(obj: dict[str, Any]) -> bool:
+def delta_token_count(obj: dict[str, Any]) -> int:
+    """How many choices in this frame carry a token delta.
+
+    One SSE frame is normally one token for one choice; ``n > 1`` streams
+    interleave choices, and a frame may carry several.  The gateway uses this
+    for the live "generated tokens" count of an in-flight request (the final
+    usage chunk remains the exact number).
+    """
     choices = obj.get("choices")
     if not isinstance(choices, list):
-        return False
+        return 0
+    n = 0
     for c in choices:
         if not isinstance(c, dict):
             continue
         d = c.get("delta")
         if isinstance(d, dict):
-            if d.get("content"):
-                return True
-            if d.get("reasoning_content") or d.get("reasoning"):
-                return True
-            if d.get("tool_calls"):
-                return True
-        if c.get("text"):
-            return True
-    return False
+            if d.get("content") or d.get("reasoning_content") or d.get("reasoning"):
+                n += 1
+            elif d.get("tool_calls"):
+                n += 1
+        elif c.get("text"):
+            n += 1
+    return n
+
+
+def _delta_has_token(obj: dict[str, Any]) -> bool:
+    return delta_token_count(obj) > 0
 
 
 def usage_from_object(obj: dict[str, Any]) -> dict[str, int] | None:

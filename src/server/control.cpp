@@ -41,6 +41,21 @@ json control_report_to_json(const control_report & r) {
     j["prefix_cache"]["disk_records"] = r.pc_disk_records;
     j["host"]["rss_bytes"] = r.host_rss_bytes;
     j["inflight"] = r.inflight;
+    json seqs = json::array();
+    for (const control_report::sequence_t & s : r.sequences) {
+        json sj;
+        sj["id"] = s.id;
+        sj["tag"] = s.tag;
+        sj["slot"] = s.slot;
+        sj["prompt_tokens"] = s.prompt_tokens;
+        sj["prefill_done"] = s.prefill_done;
+        sj["generated"] = s.generated;
+        sj["cached"] = s.cached;
+        sj["phase"] = s.phase;
+        sj["age_ms"] = s.age_ms;
+        seqs.push_back(std::move(sj));
+    }
+    j["sequences"] = std::move(seqs);
     j["uptime_s"] = r.uptime_s;
     json model;
     model["id"] = r.model_id;

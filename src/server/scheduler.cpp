@@ -61,8 +61,8 @@ int scheduler::inflight() {
 }
 
 std::shared_ptr<sequence> scheduler::submit(std::vector<int> prompt, const gen_params & gp,
-                                            std::vector<std::string> stops, int64_t timeout_ms,
-                                            bool api_mode) {
+                                            std::vector<std::string> stops, int64_t timeout_ms, bool api_mode,
+                                            std::string tag) {
     auto s = std::make_shared<sequence>();
     {
         std::lock_guard<std::mutex> lk(m);
@@ -70,6 +70,7 @@ std::shared_ptr<sequence> scheduler::submit(std::vector<int> prompt, const gen_p
         s->prompt = std::move(prompt);
         s->gp = gp;
         s->stops = std::move(stops);
+        s->tag = std::move(tag);
         s->api_mode = api_mode;
         s->collect_all = api_mode;
         s->apply_stops = !s->stops.empty();
@@ -92,6 +93,50 @@ std::shared_ptr<sequence> scheduler::submit(std::vector<int> prompt, const gen_p
 int scheduler::waiting_count() {
     std::lock_guard<std::mutex> lk(m);
     return (int)waiting.size();
+}
+
+std::vector<scheduler::progress_row> scheduler::progress() {
+    // Bound the report: active is capped by max_slots, but the waiting queue is
+    // not, and this frame travels on every control poll.  The first 64 rows
+    // (running first, then queued in order) are what an operator can act on.
+    constexpr size_t kMaxRows = 64;
+    std::lock_guard<std::mutex> lk(m);
+    const auto now = std::chrono::steady_clock::now();
+    std::vector<progress_row> out;
+    out.reserve(std::min(waiting.size() + active.size(), kMaxRows));
+    auto add = [&](const std::shared_ptr<sequence> & s, const char * phase) {
+        if (out.size() >= kMaxRows) {
+            return;
+        }
+        progress_row p;
+        p.id = s->id;
+        p.tag = s->tag;
+        p.slot = s->slot;
+        p.prompt_tokens = (int)s->prompt.size();
+        p.prefill_done = std::min(s->prompt_pos, p.prompt_tokens);
+        if (std::string(phase) == "prefill") {
+            // A whole-prompt forward chunks internally, so prompt_pos stays at
+            // the chunk start until it returns; the engine's watch is the only
+            // intra-call progress there is.
+            const int watched = s->pf.done.load(std::memory_order_relaxed);
+            p.prefill_done = std::max(p.prefill_done, std::min(watched, p.prompt_tokens));
+        }
+        p.generated = s->n_generated;
+        p.cached = s->reused;
+        p.phase = phase;
+        p.age_ms = std::chrono::duration<double, std::milli>(now - s->t_submit).count();
+        out.push_back(std::move(p));
+    };
+    for (const auto & s : active) {
+        if (s->finished) {
+            continue;
+        }
+        add(s, s->prompt_pos < (int)s->prompt.size() ? "prefill" : "decode");
+    }
+    for (const auto & s : waiting) {
+        add(s, "waiting");
+    }
+    return out;
 }
 
 bool scheduler::quiesce(int timeout_ms) {
@@ -499,7 +544,7 @@ void scheduler::loop() {
                     lk2.unlock();
                     try {
                         if (whole_prompt) {
-                            e.prefill_text(s->prompt, s->slot, n, s->prompt_pos);
+                            e.prefill_text(s->prompt, s->slot, n, s->prompt_pos, &s->pf);
                         } else if (batch_pf) {
                             e.prefill_batch(s->prompt, s->prompt_pos, n, s->slot, s->prompt_pos);
                         } else {

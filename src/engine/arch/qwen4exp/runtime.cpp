@@ -186,8 +186,9 @@ void arch_ops_registry::q4_reset_extra(engine & e) {
 
 // ---- forward dispatch ------------------------------------------------------
 
-void arch_ops_registry::q4_prefill_text(engine & e, const std::vector<int> & toks, int slot, int n, int start) {
-    e.q4_prefill_text(toks, slot, n, start);
+void arch_ops_registry::q4_prefill_text(engine & e, const std::vector<int> & toks, int slot, int n, int start,
+                                        prefill_watch * watch) {
+    e.q4_prefill_text(toks, slot, n, start, watch);
 }
 
 void arch_ops_registry::q4_prefill_mm(engine & e, const mm_prompt & p, int slot) {

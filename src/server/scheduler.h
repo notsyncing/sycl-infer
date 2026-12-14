@@ -18,6 +18,10 @@ namespace si {
 struct sequence {
     int id = 0;
     int slot = -1;
+    // The client's request id (the UI sends its own as X-Request-Id).  Opaque
+    // here: it is echoed in the control report so a front end can join its
+    // in-flight request with this worker's sequence.
+    std::string tag;
     std::vector<int> prompt; // tokens to prefill
     int prompt_pos = 0;
     std::vector<int> blocks; // KV cache blocks
@@ -30,6 +34,9 @@ struct sequence {
     int n_generated = 0;
     // set of stop strings
     std::vector<std::string> stops;
+    // Live progress of a whole-prompt prefill (filled by prefill_text through
+    // the engine, read by progress() from the control thread).
+    prefill_watch pf;
 
     // One generated token: `text` is the UTF-8-safe piece (empty when the
     // token's bytes are still incomplete) and carries the sampled token id /
@@ -232,14 +239,31 @@ struct scheduler {
     void shutdown();
     // `timeout_ms` is a request-level deadline (0 = none).  It is stored on the
     // sequence before it is queued, so the loop cannot race the submitter.
-    std::shared_ptr<sequence> submit(std::vector<int> prompt, const gen_params & gp,
-                                     std::vector<std::string> stops, int64_t timeout_ms = 0,
-                                     bool api_mode = false);
+    // `tag` is the client's request id, carried into the control report.
+    std::shared_ptr<sequence> submit(std::vector<int> prompt, const gen_params & gp, std::vector<std::string> stops,
+                                     int64_t timeout_ms = 0, bool api_mode = false, std::string tag = {});
 
     // How many sequences are running.  The control plane publishes it, so it
     // has to be read under the same lock the loop uses.
     int inflight();
     int waiting_count();
+    // One row per live sequence for the control plane: the queue's snapshot of
+    // what each request is doing (waiting / prefilling / decoding), how many
+    // prompt tokens it has completed and how many tokens it has generated.
+    // Read under the scheduler lock; bounded so a deep waiting queue cannot
+    // grow the control frame without limit.
+    struct progress_row {
+        int id = 0;
+        std::string tag;
+        int slot = -1;
+        int prompt_tokens = 0;
+        int prefill_done = 0;
+        int generated = 0;
+        int cached = 0;
+        std::string phase; // waiting | prefill | decode
+        double age_ms = 0;
+    };
+    std::vector<progress_row> progress();
     // Research quiesce: close admission and wait until every active sequence
     // has retired, so a research probe can reset the engine's per-slot state
     // (reset_state zeroes all slots and the prefix-cache tracking) without

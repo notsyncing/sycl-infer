@@ -2,7 +2,7 @@ import time
 
 import pytest
 
-from sycl_infer_ui.metrics import Metrics, RequestRecord
+from sycl_infer_ui.metrics import InFlight, Metrics, RequestRecord
 
 
 def rec(i, *, model="m", prompt=100, completion=10, cached=50, ttft=200.0, decode_s=0.5,
@@ -82,3 +82,37 @@ def test_reset():
     m.reset()
     assert m.summary()["requests"] == 0
     assert m.recent() == []
+
+
+def test_inflight_registry_counts_live_tokens():
+    m = Metrics()
+    m.begin(InFlight(id="r1", t0=time.time() - 1.0, model="m", path="/v1/chat/completions",
+                     stream=True, client_ip="127.0.0.1"))
+    m.token("r1", 2)
+    rows = m.inflight()
+    assert len(rows) == 1
+    r = rows[0]
+    assert r["id"] == "r1" and r["client_ip"] == "127.0.0.1"
+    assert r["completion_tokens"] == 2
+    assert r["elapsed_ms"] >= 1000.0
+    assert r["first_token_ms"] is not None
+    m.end("r1")
+    assert m.inflight() == []
+    # an id that is not live is a no-op, not an error
+    m.token("gone")
+    m.end("gone")
+
+
+def test_client_ip_is_persisted(tmp_path):
+    path = str(tmp_path / "metrics.json")
+    m = Metrics()
+    r = rec(1)
+    r.client_ip = "10.1.2.3"
+    r.forwarded_for = "198.51.100.7"
+    m.record(r)
+    m.save(path)
+    n = Metrics()
+    assert n.load(path)
+    row = n.recent(1)[0]
+    assert row["client_ip"] == "10.1.2.3"
+    assert row["forwarded_for"] == "198.51.100.7"

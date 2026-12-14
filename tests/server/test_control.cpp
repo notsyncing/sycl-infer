@@ -97,6 +97,17 @@ control_report sample_report() {
     r.pc_disk_records = 2;
     r.host_rss_bytes = 1234;
     r.inflight = 5;
+    control_report::sequence_t s;
+    s.id = 7;
+    s.tag = "ui-00000007";
+    s.slot = 1;
+    s.prompt_tokens = 1024;
+    s.prefill_done = 512;
+    s.generated = 3;
+    s.cached = 128;
+    s.phase = "prefill";
+    s.age_ms = 42.5;
+    r.sequences.push_back(s);
     r.uptime_s = 42;
     r.model_id = "fake-model";
     r.max_seq = 4096;
@@ -140,6 +151,20 @@ void test_protocol() {
     CHECK(reply.contains("result"), "stats must succeed");
     if (reply.contains("result")) {
         CHECK(reply["result"].value("inflight", 0) == 5, "the inflight count must be reported");
+        // Per-sequence progress: the front end joins on `tag` and draws the
+        // prefill bar from done/total and the generated count.
+        const json & seqs = reply["result"]["sequences"];
+        CHECK(seqs.is_array() && seqs.size() == 1, "the live sequences must be reported");
+        if (seqs.is_array() && seqs.size() == 1) {
+            const json & s = seqs[0];
+            CHECK(s.value("tag", std::string()) == "ui-00000007", "the request tag must round-trip");
+            CHECK(s.value("prompt_tokens", 0) == 1024 && s.value("prefill_done", 0) == 512,
+                  "prompt and prefill progress must be reported");
+            CHECK(s.value("generated", 0) == 3 && s.value("cached", 0) == 128,
+                  "generated and cached tokens must be reported");
+            CHECK(s.value("phase", std::string()) == "prefill", "the phase must be reported");
+            CHECK(s.value("age_ms", 0.0) == 42.5, "the age must be reported");
+        }
     }
 
     // health

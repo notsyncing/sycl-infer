@@ -86,6 +86,13 @@ async def requests(request: Request, limit: int = Query(100, ge=1, le=1000),
     return _state(request).metrics.recent(limit, model, status)
 
 
+@router.get("/ui/api/inflight")
+async def inflight(request: Request) -> list[dict[str, Any]]:
+    """Requests in progress now, joined with the workers' sequence progress."""
+    await require_auth(request)
+    return _state(request).snapshot.inflight()
+
+
 @router.get("/ui/api/requests/{request_id}")
 async def request_one(request: Request, request_id: str) -> dict[str, Any]:
     await require_auth(request)

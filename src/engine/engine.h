@@ -47,6 +47,18 @@ namespace si {
 
 namespace sx = sycl::ext::oneapi::experimental;
 
+// Live progress of one prefill forward, in absolute token positions.
+//
+// The scheduler's own `prompt_pos` only moves when a prefill call returns, so a
+// whole-prompt prefill (a model-owned forward that chunks internally, or a 1M
+// token prompt) would report 0% for its entire run.  The forward updates this
+// watch as it goes and the control plane reads it, so "in progress" is visible
+// while it matters.  Atomics: the writer is the forward thread, the reader is
+// the control-plane thread.
+struct prefill_watch {
+    std::atomic<int> done{0};
+    std::atomic<int> total{0};
+};
 
 // engine's construction inputs, by name.
 //
@@ -696,8 +708,9 @@ struct engine {
     // carries the prompt's M-RoPE positions and image-row mapping, so an image
     // block can span chunk rows without shifting either.  `start` is the
     // prompt-token index, not a RoPE position.
-    void q4_prefill_common(const std::vector<int> & toks, int slot, int n, int start, const mm_prompt * mm);
-    void q4_prefill_text(const std::vector<int> & toks, int slot, int n, int start);
+    void q4_prefill_common(const std::vector<int> & toks, int slot, int n, int start, const mm_prompt * mm,
+                           prefill_watch * watch = nullptr);
+    void q4_prefill_text(const std::vector<int> & toks, int slot, int n, int start, prefill_watch * watch = nullptr);
     // Multimodal prefill: runs the whole expanded prompt through the model's
     // own chunker (mode 2 for full kMaxT rows, mode 1 for the tail), keeping
     // the expert bank calibration and the PLE history on the same path as a
@@ -1075,7 +1088,9 @@ struct engine {
     // assigned in table row `slot`.
     // Prefill `n` tokens starting at their absolute token/KV position `start`.
     // The default covers the ordinary whole-prompt single-sequence path.
-    void prefill_text(const std::vector<int> & toks, int slot, int n, int start = 0);
+    // `watch`, when given, is updated with the absolute position completed so
+    // far (see prefill_watch); it is a display/control-plane aid only.
+    void prefill_text(const std::vector<int> & toks, int slot, int n, int start = 0, prefill_watch * watch = nullptr);
     // chunk-batched prefill: one row per kMaxT chunk, all chunks of one prompt
     // in a single forward (GEMMs segment-major, weights L2-hot).  Replayed
     // directly (mode 2): recorded graphs on single-device dp4a, oneDNN direct on

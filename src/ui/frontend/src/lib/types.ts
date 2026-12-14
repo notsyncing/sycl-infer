@@ -20,6 +20,18 @@ export interface ControlPrefixCache {
     disk_records?: number;
 }
 
+export interface SequenceProgress {
+    id?: number;
+    tag?: string;
+    slot?: number;
+    prompt_tokens?: number;
+    prefill_done?: number;
+    generated?: number;
+    cached?: number;
+    phase?: string;
+    age_ms?: number;
+}
+
 export interface ControlReport {
     reachable?: boolean;
     error?: string;
@@ -29,6 +41,7 @@ export interface ControlReport {
     inflight?: number;
     uptime_s?: number;
     rss_bytes?: number;
+    sequences?: SequenceProgress[];
 }
 
 export interface Worker {
@@ -116,6 +129,35 @@ export interface RequestRecord {
     source?: string;
     hook_ms?: number;
     error?: string | null;
+    client_ip?: string;
+    forwarded_for?: string;
+}
+
+// One row of /ui/api/inflight: a request the UI is carrying right now, joined
+// with the worker's scheduler progress (or a worker sequence from another
+// client, marked external).
+export interface InFlightRow {
+    id: string;
+    t0?: number | null;
+    elapsed_ms?: number;
+    age_ms?: number;
+    model: string;
+    path: string;
+    stream?: boolean;
+    source: string;
+    client_ip: string;
+    forwarded_for: string;
+    completion_tokens?: number;
+    first_token_ms?: number | null;
+    phase: string;
+    prompt_tokens?: number;
+    prefill_done?: number;
+    prefill_pct?: number | null;
+    generated?: number;
+    cached_tokens?: number;
+    worker?: string;
+    worker_sequences?: number;
+    external?: boolean;
 }
 
 export interface ToolSpec {

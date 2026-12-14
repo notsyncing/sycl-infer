@@ -188,14 +188,35 @@ gen_params gp_for_choice(const gen_params & gp, int c) {
     return g;
 }
 
+// The client's request id, echoed in the control report so a front end (the UI
+// sends its own as X-Request-Id) can join its in-flight view with this worker's
+// sequence.  It is client input and travels in every control report, so it is
+// bounded and reduced to printable ASCII here: a raw header byte sequence could
+// be invalid UTF-8, and nlohmann's dump() throws on that - which would kill the
+// control connection thread, not just the report.
+std::string request_tag(const httplib::Request & req) {
+    const std::string raw = req.get_header_value("X-Request-Id");
+    std::string tag;
+    tag.reserve(std::min<size_t>(raw.size(), 128));
+    for (const char ch : raw) {
+        if (tag.size() >= 128) {
+            break;
+        }
+        const unsigned char c = (unsigned char)ch;
+        tag.push_back((c >= 0x20 && c < 0x7f) ? ch : '_');
+    }
+    return tag;
+}
+
 // Run one text sequence to completion, splitting the reply into reasoning /
 // content / tool calls when `chat`.  For the plain completions endpoint the raw
 // text lands in `out.content`.  When the request asks for logprobs (or best_of
 // scoring) the per-token sampled details are collected too; otherwise the hot
 // loop is exactly the pre-logprobs one.
 void run_text_choice(scheduler & sched, const gen_params & gp, const std::vector<std::string> & stops,
-                     std::vector<int> prompt, bool chat, bool thinking, bool parse_tools, choice_out & out) {
-    auto seq = sched.submit(std::move(prompt), gp, stops);
+                     std::vector<int> prompt, bool chat, bool thinking, bool parse_tools, choice_out & out,
+                     const std::string & tag) {
+    auto seq = sched.submit(std::move(prompt), gp, stops, 0, false, tag);
     stop_filter sf(stops);
     const bool collect = gp.wants_logprobs();
     const bool want_lp = gp.logprobs;
@@ -365,9 +386,9 @@ void run_mtp_choice(engine & e, const std::vector<int> & prompt, const gen_param
 }
 void stream_chat_text_choice(std::shared_ptr<sse_session> sc, scheduler & sched, int index, std::vector<int> prompt,
                              const gen_params & gp, const std::vector<std::string> & stops, bool thinking,
-                             bool parse_tools) {
+                             bool parse_tools, const std::string & tag) {
     try {
-        auto seq = sched.submit(std::move(prompt), gp, stops);
+        auto seq = sched.submit(std::move(prompt), gp, stops, 0, false, tag);
         sc->track(seq); // a client disconnect must free the slot too
         sc->q->push(
             "data: " + dump_json(chat_chunk(sc->id, sc->model, sc->created, index, {{"role", "assistant"}}, nullptr))
@@ -549,7 +570,7 @@ void stream_chat_mtp_choices(std::shared_ptr<sse_session> sc, engine & e, std::v
 void stream_completion_text_choice(std::shared_ptr<sse_session> sc, scheduler & sched, int index,
                                    std::vector<int> prompt, const gen_params & gp,
                                    const std::vector<std::string> & stops, bool echo, const std::string & prompt_text,
-                                   const std::string & suffix) {
+                                   const std::string & suffix, const std::string & tag) {
     try {
         auto send = [&](const std::string & t) {
             if (t.empty()) {
@@ -560,7 +581,7 @@ void stream_completion_text_choice(std::shared_ptr<sse_session> sc, scheduler & 
         if (echo) {
             send(prompt_text);
         }
-        auto seq = sched.submit(std::move(prompt), gp, stops);
+        auto seq = sched.submit(std::move(prompt), gp, stops, 0, false, tag);
         sc->track(seq); // a client disconnect must free the slot too
         stop_filter sf(stops);
         sequence::token_out t;
@@ -623,6 +644,19 @@ int serve(engine & e, const server_config & cfg) {
         r.pc_disk_records = e.pc_disk_records();
         r.host_rss_bytes = host_rss_bytes();
         r.inflight = sched.inflight();
+        for (const scheduler::progress_row & p : sched.progress()) {
+            control_report::sequence_t sq;
+            sq.id = p.id;
+            sq.tag = p.tag;
+            sq.slot = p.slot;
+            sq.prompt_tokens = p.prompt_tokens;
+            sq.prefill_done = p.prefill_done;
+            sq.generated = p.generated;
+            sq.cached = p.cached;
+            sq.phase = p.phase;
+            sq.age_ms = p.age_ms;
+            r.sequences.push_back(std::move(sq));
+        }
         r.uptime_s = (int64_t)std::chrono::duration_cast<std::chrono::seconds>(
                          std::chrono::steady_clock::now() - start_time)
                          .count();
@@ -862,6 +896,7 @@ int serve(engine & e, const server_config & cfg) {
         const bool stream = body.value("stream", false);
         const bool include_usage = parse_include_usage(body);
         const std::string id = gen_id();
+        const std::string tag = request_tag(req);
         const uint64_t created = (uint64_t)time(nullptr);
         const std::string model = body.value("model", model_id);
 
@@ -1040,7 +1075,7 @@ int serve(engine & e, const server_config & cfg) {
             long long pu = 0, cu = 0, ru = 0, ca = 0;
             for (int c = 0; c < n; c++) {
                 choice_out out;
-                run_text_choice(sched, gp_for_choice(gp, c), stops, prompt, true, thinking, parse_tools, out);
+                run_text_choice(sched, gp_for_choice(gp, c), stops, prompt, true, thinking, parse_tools, out, tag);
                 json logprobs = gp.logprobs ? chat_logprobs_json(out.chat_lp, e.tk) : json();
                 choices.push_back({{"index", c},
                                    {"message", chat_message_json(out, thinking)},
@@ -1071,8 +1106,9 @@ int serve(engine & e, const server_config & cfg) {
         sc->model = model;
         sc->created = created;
         for (int c = 0; c < n; c++) {
-            sc->ths.emplace_back([&sched, sc, c, prompt, gp, stops, thinking, parse_tools]() {
-                stream_chat_text_choice(sc, sched, c, prompt, gp_for_choice(gp, c), stops, thinking, parse_tools);
+            sc->ths.emplace_back([&sched, sc, c, prompt, gp, stops, thinking, parse_tools, tag]() {
+                stream_chat_text_choice(sc, sched, c, prompt, gp_for_choice(gp, c), stops, thinking, parse_tools,
+                                        tag);
             });
         }
         cors_sse(res);
@@ -1124,6 +1160,7 @@ int serve(engine & e, const server_config & cfg) {
         const bool echo = body.value("echo", false);
         const std::string suffix = body.value("suffix", std::string());
         const std::string id = gen_id();
+        const std::string tag = request_tag(req);
         const uint64_t created = (uint64_t)time(nullptr);
         const std::string model = body.value("model", model_id);
 
@@ -1161,7 +1198,7 @@ int serve(engine & e, const server_config & cfg) {
                         g.need_score = true;
                     }
                     choice_out out;
-                    run_text_choice(sched, g, stops, cp.tokens[pi], false, false, false, out);
+                    run_text_choice(sched, g, stops, cp.tokens[pi], false, false, false, out, tag);
                     outs.push_back(std::move(out));
                 }
                 if (score) {
@@ -1204,9 +1241,9 @@ int serve(engine & e, const server_config & cfg) {
         for (size_t pi = 0; pi < cp.tokens.size(); pi++) {
             for (int c = 0; c < n; c++) {
                 sc->ths.emplace_back([&sched, sc, index, c, prompt = cp.tokens[pi], gp, stops, echo,
-                                      ptext = cp.texts[pi], suffix]() {
+                                      ptext = cp.texts[pi], suffix, tag]() {
                     stream_completion_text_choice(sc, sched, index, prompt, gp_for_choice(gp, c), stops, echo, ptext,
-                                                  suffix);
+                                                  suffix, tag);
                 });
                 index++;
             }

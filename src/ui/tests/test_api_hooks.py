@@ -57,3 +57,16 @@ async def test_hooks_api_lists_and_refreshes(tmp_path):
 
             r = await c.post("/ui/api/hooks/refresh", json={"name": "nope"})
             assert r.status_code == 404
+
+
+async def test_inflight_and_recent_api_are_wired(tmp_path):
+    app, _ = _app(tmp_path)
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
+            r = await c.get("/ui/api/inflight")
+            assert r.status_code == 200
+            assert r.json() == []
+            r = await c.get("/ui/api/requests?limit=5")
+            assert r.status_code == 200
+            assert r.json() == []
