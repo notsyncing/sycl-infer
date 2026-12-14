@@ -195,6 +195,115 @@ static void test_u4_gemv_and_grouped(queue & q) {
 }
 
 // ---------------------------------------------------------------------------
+// The FUSED u4 GEMV: the bank holds [gate | up] per expert (N is 2*n_ff in the
+// launch), pairs carry a top_k, and the slot map is either identity (the
+// per-expert bank) or a permutation (the hot bank's slots).  The single-expert
+// case above only exercises one projection with top_k = 0, which is why the
+// fused/top_k/slot paths had no oracle.
+static void test_u4_gemv_fused(queue & q) {
+    const int K = 256, Nf = 64, ng = K / 32, top_k = 4, nt = 2, np = nt * top_k;
+    const int N = 2 * Nf; // the fused launch width
+    std::vector<w4t> wg(2), wu(2);
+    for (int e = 0; e < 2; e++) {
+        auto bg = make_q4k(Nf, K), bu = make_q4k(Nf, K);
+        for (auto & b : bg) b.d = ggml_float_to_half(ggml_half_to_float(b.d) * (1.0f + 0.1f * (float)e));
+        for (auto & b : bu) b.d = ggml_float_to_half(ggml_half_to_float(b.d) * (0.8f + 0.2f * (float)e));
+        if (!w4_pack(12, bg.data(), K, Nf, wg[(size_t)e]) || !w4_pack(12, bu.data(), K, Nf, wu[(size_t)e])) {
+            return fail("test_u4_gemv_fused", "w4_pack");
+        }
+    }
+    const size_t vb = (size_t)Nf * (size_t)(K / 2);
+    const size_t pl = 2 * vb + 2 * (size_t)ng * (size_t)N * 2;
+    std::vector<std::vector<uint8_t>> planes(2, std::vector<uint8_t>(pl));
+    for (int e = 0; e < 2; e++) {
+        uint8_t * d = planes[(size_t)e].data();
+        std::memcpy(d, wg[(size_t)e].vals.data(), vb);
+        std::memcpy(d + vb, wu[(size_t)e].vals.data(), vb);
+        for (int g = 0; g < ng; g++) {
+            std::memcpy(d + 2 * vb + (size_t)g * N * 2, wg[(size_t)e].scale.data() + (size_t)g * Nf, (size_t)Nf * 2);
+            std::memcpy(d + 2 * vb + (size_t)g * N * 2 + Nf, wu[(size_t)e].scale.data() + (size_t)g * Nf, (size_t)Nf * 2);
+            std::memcpy(d + 2 * vb + (size_t)ng * N * 2 + (size_t)g * N * 2, wg[(size_t)e].off.data() + (size_t)g * Nf,
+                        (size_t)Nf * 2);
+            std::memcpy(d + 2 * vb + (size_t)ng * N * 2 + (size_t)g * N * 2 + Nf,
+                        wu[(size_t)e].off.data() + (size_t)g * Nf, (size_t)Nf * 2);
+        }
+    }
+    // Two slots holding experts {1, 0}; the map below selects which.
+    std::vector<uint8_t> bank(2 * pl);
+    std::memcpy(bank.data(), planes[1].data(), pl);
+    std::memcpy(bank.data() + pl, planes[0].data(), pl);
+    std::vector<int32_t> ids((size_t)np);
+    for (int t = 0; t < nt; t++) {
+        for (int r = 0; r < top_k; r++) ids[(size_t)(t * top_k + r)] = (r % 2);
+    }
+    std::vector<float> x((size_t)nt * K);
+    for (size_t i = 0; i < x.size(); i++) x[i] = rnd((int)i + 700 + (int)(i / K) * 13);
+    std::vector<int8_t> xq((size_t)nt * K);
+    std::vector<uint16_t> asa((size_t)nt * ng);
+    std::vector<float> xs((size_t)nt * ng);
+    for (int t = 0; t < nt; t++) {
+        act a = make_act(std::vector<float>(x.begin() + t * K, x.begin() + (t + 1) * K), K);
+        std::memcpy(xq.data() + (size_t)t * K, a.xq.data(), (size_t)K);
+        std::memcpy(asa.data() + (size_t)t * ng, a.asa.data(), (size_t)ng * 2);
+        std::memcpy(xs.data() + (size_t)t * ng, a.xs.data(), (size_t)ng * sizeof(float));
+    }
+    uint8_t * d_bank = dev<uint8_t>(q, bank.size());
+    int32_t * d_ids = dev<int32_t>(q, np);
+    int8_t * d_xq = dev<int8_t>(q, xq.size());
+    uint16_t * d_asa = dev<uint16_t>(q, asa.size());
+    float * d_xs = dev<float>(q, xs.size());
+    float * d_out = dev<float>(q, (size_t)np * N);
+    up(q, d_bank, bank); up(q, d_ids, ids); up(q, d_xq, xq); up(q, d_asa, asa); up(q, d_xs, xs);
+
+    auto ref = [&](int p, int slot) {
+        const int t = p / top_k;
+        std::vector<float> o((size_t)N, 0.f);
+        const uint8_t * d = planes[(size_t)(slot == 0 ? 1 : 0)].data(); // slot 0 = expert 1, slot 1 = expert 0
+        for (int n = 0; n < N; n++) {
+            double s = 0;
+            for (int g = 0; g < ng; g++) {
+                int32_t qd = 0;
+                for (int i = 0; i < 32; i++) {
+                    const int k = g * 32 + i;
+                    const uint8_t by = (n < Nf ? d : d + vb)[(size_t)(n % Nf) * (K / 2) + k / 2];
+                    const int qv = (k & 1) ? (by >> 4) : (by & 0xF);
+                    qd += qv * xq[(size_t)t * K + k];
+                }
+                const uint16_t * sc = reinterpret_cast<const uint16_t *>(d + 2 * vb);
+                const uint16_t * of = sc + (size_t)ng * N;
+                s += (double)ggml_half_to_float(asa[(size_t)t * ng + g]) *
+                     (ggml_half_to_float(sc[(size_t)g * N + n]) * qd +
+                      ggml_half_to_float(of[(size_t)g * N + n]) * xs[(size_t)t * ng + g]);
+            }
+            o[(size_t)n] = (float)s;
+        }
+        return o;
+    };
+
+    for (int use_map = 0; use_map < 2; use_map++) {
+        int32_t * d_sm = nullptr;
+        std::vector<int32_t> sm{0, 1};
+        if (use_map) {
+            sm = {1, 0};
+            d_sm = dev<int32_t>(q, 2);
+            up(q, d_sm, sm);
+        }
+        moe_u4_gemv_launch(q, d_bank, pl, d_sm, d_ids, np, d_xq, d_asa, d_xs, K, N, d_out, N, nullptr, top_k);
+        std::vector<float> got((size_t)np * N);
+        dn(q, got, d_out);
+        std::vector<float> exp;
+        for (int p = 0; p < np; p++) {
+            const int slot = use_map ? sm[(size_t)ids[(size_t)p]] : ids[(size_t)p];
+            const auto o = ref(p, slot);
+            exp.insert(exp.end(), o.begin(), o.end());
+        }
+        check_f32(use_map ? "moe_u4_gemv_launch fused+map" : "moe_u4_gemv_launch fused", got, exp, 1e-4);
+        if (use_map) sycl::free(d_sm, q);
+    }
+    free(d_bank, q); free(d_ids, q); free(d_xq, q); free(d_asa, q); free(d_xs, q); free(d_out, q);
+}
+
+// ---------------------------------------------------------------------------
 static void test_native_down(queue & q) {
     const int K = 128, N = 5, ng = K / 32; // K whole 128-value panel for the sb form
     std::vector<block_q5_1> q5((size_t)N * ng);
@@ -603,6 +712,7 @@ int main() {
         std::printf("device: %s\n", q.get_device().get_info<sycl::info::device::name>().c_str());
         test_i8_down(q);
         test_u4_gemv_and_grouped(q);
+        test_u4_gemv_fused(q);
         test_cb4_grouped(q);
         test_native_down(q);
         test_grouped_gate_up(q);
