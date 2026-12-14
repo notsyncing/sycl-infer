@@ -4040,10 +4040,16 @@ static void moe_u4_gemv_impl(queue & q, const uint8_t * bank, size_t plane_bytes
             const int n0 = (gid - p * nwg) * RB;
             const int e = ids[p];
             const int slot = slot_map ? slot_map[e] : e;
-            if (slot < 0) {
-                return; // not resident (tail skip / cache miss): zero contribution
-            }
-            const uint8_t * plane = bank + (size_t)slot * plane_bytes;
+            // Not resident (tail skip / cache miss): the contribution must be
+            // ZERO, not stale.  This used to return immediately, which left the
+            // pair's output rows holding the previous layer's values (the down
+            // projection then consumed them with a non-zero weight) - and an
+            // early return before the barrier below is not a legal partial
+            // work-group exit either.  Run the same shape with a zero weight
+            // plane instead: the barrier is joined and the normal write below
+            // stores exactly 0.
+            const bool live = slot >= 0;
+            const uint8_t * plane = bank + (size_t)(live ? slot : 0) * plane_bytes;
             const uint16_t * scale = reinterpret_cast<const uint16_t *>(plane + vb);
             const uint16_t * off = scale + (size_t)ngw * (size_t)N;
             // g-major / row-inner: consecutive lanes read consecutive n
@@ -4067,7 +4073,7 @@ static void moe_u4_gemv_impl(queue & q, const uint8_t * bank, size_t plane_bytes
             const uint16_t * asr = asa + (size_t)arow * (size_t)ng;
             const float * xsr = xs + (size_t)arow * (size_t)ng;
             float acc = 0.f;
-            for (int g = lane; g < ng; g += 32) {
+            for (int g = lane; live && g < ng; g += 32) {
                 // 16 bytes = the group's 32 nibbles, elements 32g..32g+31
                 const uint4 wv = *reinterpret_cast<const uint4 *>(wrow + (size_t)g * 16);
                 const int8_t * xg = xrow + (size_t)g * 32;
@@ -4099,7 +4105,7 @@ static void moe_u4_gemv_impl(queue & q, const uint8_t * bank, size_t plane_bytes
             const float tot = reduce_over_group(sgg, acc, plus<float>());
             if (lane == 0) {
                 const size_t oi = (size_t)p * (size_t)out_stride + n;
-                out[oi] = gate ? silu_f(gate[oi]) * tot : tot;
+                out[oi] = live ? (gate ? silu_f(gate[oi]) * tot : tot) : 0.f;
             }
         });
     });

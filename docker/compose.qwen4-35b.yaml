@@ -1,0 +1,41 @@
+# Qwen4-35B-A3B (qwen4exp, 2 shards) on 2x Arc A770, via the combined
+# router+worker image.
+#
+# The router is the entrypoint and spawns one worker for the model inside the
+# same container; only the router's port is published.  The model directory
+# and the router config are mounted, the prefix-cache disk tier is a named
+# volume.
+#
+#   docker compose -f docker/compose.qwen4-35b.yaml up -d
+#
+# API: http://<host>:18080/v1   (no auth - keep it on a private network)
+
+services:
+  router:
+    image: sycl-infer/all:qwen4-35b-a770
+    container_name: sycl-infer-qwen4-35b
+    restart: unless-stopped
+    ports:
+      - "18080:8080"
+    devices:
+      - "/dev/dri:/dev/dri"
+    # Host group ids: 44 = video, 990 = render (the image has no `render`).
+    group_add:
+      - "44"
+      - "990"
+    volumes:
+      - /data/models:/models:ro
+      - ./router.qwen4-35b.json:/etc/sycl-infer/router.json:ro
+      - pc-qwen4-35b:/var/lib/sycl-infer/pc
+      - router-logs:/var/log/sycl-infer
+    environment:
+      LD_LIBRARY_PATH: "/opt/intel/oneapi/umf/1.2/lib:/opt/intel/oneapi/compiler/2026.2/lib:/opt/intel/oneapi/redist/lib"
+      ONEAPI_DEVICE_SELECTOR: "level_zero:0,1"
+      PF_PREFIX_CACHE: "1"
+    # Multi-device prefill and the worker's control plane use shared memory.
+    shm_size: "1gb"
+    command: ["--config", "/etc/sycl-infer/router.json"]
+
+volumes:
+  pc-qwen4-35b:
+  router-logs:

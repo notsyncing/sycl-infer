@@ -2811,6 +2811,31 @@ inline std::shared_ptr<Context> Context::builtins() {
     }
     return res;
   }));
+  // Jinja's `sort` filter, with the `attribute` keyword the Qwen4 chat template
+  // uses (`order.pending | sort(attribute='position')`).  Without it the
+  // template's tool-call example fails to render and the whole render falls
+  // back to the built-in ChatML form.  Values are compared numerically when
+  // both are numbers, as strings otherwise.
+  globals.set("sort", Value::callable([](const std::shared_ptr<Context> &, ArgumentsValue & args) -> Value {
+    if (args.args.size() != 1) throw std::runtime_error("sort expects exactly 1 positional argument");
+    Value items = args.args.at(0);
+    Value attr = args.get_named("attribute");
+    const bool use_attr = !attr.is_null();
+    const std::string attr_name = use_attr ? attr.get<std::string>() : std::string();
+    Value rev = args.get_named("reverse");
+    const bool reverse = rev.is_boolean() && static_cast<bool>(rev.get<bool>());
+    std::vector<Value> v;
+    for (size_t i = 0, n = items.size(); i < n; i++) v.push_back(items.get(Value((int64_t)i)));
+    auto key = [&](Value x) -> Value { return use_attr ? x.get(Value(attr_name)) : x; };
+    auto less = [&](const Value & a, const Value & b) {
+      Value ka = key(a), kb = key(b);
+      if (ka.is_number() && kb.is_number()) return ka.get<double>() < kb.get<double>();
+      return ka.to_str() < kb.to_str();
+    };
+    std::stable_sort(v.begin(), v.end(), less);
+    if (reverse) std::reverse(v.begin(), v.end());
+    return Value::array(v);
+  }));
   globals.set("join", simple_function("join", { "items", "d" }, [](const std::shared_ptr<Context> &, Value & args) {
     auto do_join = [](Value & items, const std::string & sep) {
       if (!items.is_array()) throw std::runtime_error("object is not iterable: " + items.dump());

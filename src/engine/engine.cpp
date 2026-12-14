@@ -1740,11 +1740,39 @@ bool engine::setup_moe_u4_bank(int dev, dnnl_gemm & D, sycl::queue & qd, bool fo
             avail = 0; // query unsupported: preserve the old "try it" behaviour
         }
         const size_t reserve = 1024ull * 1024ull * 1024ull; // KV headroom + scratch
-        if (avail && need_bytes + reserve > avail) {
+        // The hot bank is what makes a u4 layer CORRECT: its down plane is
+        // the per-layer slot array, and a pair whose expert has no slot
+        // contributes zero.  A u4 bank that fits but
+        // leaves the hot bank starved is therefore not a win - it silently
+        // drops most experts (measured on 2x A770: 65 of 256 slots on the
+        // busier card, and the model emitted `# 1000...` / prompt echoes).  A
+        // layer reaches full residency - and only then gets the static
+        // identity map - when its slots cover all experts, so reserve the
+        // hot bank's full-residency bytes here and let u4 yield to it.  The
+        // hot bank holds only the down plane for a u4 layer, and the down
+        // int8 bank (if the governor keeps it) replaces the down plane, so
+        // price the smallest configuration that still reaches full residency.
+        size_t hot_full = 0;
+        const bool dn_i8 = moe_down_i8_wanted();
+        for (int il = 0; il < nL; il++) {
+            if (layer_dev_[(size_t)il] != dev) {
+                continue;
+            }
+            const moe_t & M = m.layers[(size_t)il].moe;
+            if (!M.ok()) {
+                continue;
+            }
+            hot_full += M.down_exps.plane_bytes;
+            if (!dn_i8) {
+                hot_full += M.gate_exps.plane_bytes + M.up_exps.plane_bytes;
+            }
+        }
+        if (avail && need_bytes + hot_full + reserve > avail) {
             si::logf(
-                    "[moe] u4 gate/up bank (dev %d): needs %.0f MiB, only %.0f MiB free after a %zu MiB reserve "
-                    "- keeping the raw routed experts\n",
-                    dev, (double)need_bytes / 1048576.0, (double)avail / 1048576.0, reserve / 1048576);
+                    "[moe] u4 gate/up bank (dev %d): needs %.0f MiB, only %.0f MiB free after the hot bank's "
+                    "full residency (%.0f MiB) and a %zu MiB reserve - keeping the raw routed experts\n",
+                    dev, (double)need_bytes / 1048576.0, (double)avail / 1048576.0, (double)hot_full / 1048576.0,
+                    reserve / 1048576);
             return false;
         }
     }
@@ -2269,6 +2297,41 @@ void engine::finalize_moe_banks() {
                 // cheapest and let the upload say what failed.
                 keep_gu = false;
             }
+            // The u4 gate/up bank makes the hot bank the correctness-critical
+            // structure: a pair whose expert has no slot contributes zero.  Its
+            // slots hold only the down plane, and the down int8 bank is a
+            // LARGER store for the same plane (int8 is 1.06 B/weight against
+            // Q4_K/Q5_K's 0.56-0.75), so keeping it can starve the hot bank
+            // below a usable coverage while buying ~4% of the prefill.  When the
+            // two conflict, the down bank yields (measured on 2x A770: the
+            // 17/23 map held 108 of 256 experts with it and ~216 without, and
+            // 108 emitted prompt echoes).
+            if (keep_dn && keep_gu) {
+                int dn_dev_layers = 0;
+                for (int il = 0; il < nL; il++) {
+                    if (layer_dev_[(size_t)il] == dev && m.layers[(size_t)il].moe.ok() &&
+                        moe_down_i8_eligible(m.layers[(size_t)il].moe.down_exps)) {
+                        dn_dev_layers++;
+                    }
+                }
+                if (dn_dev_layers > 0) {
+                    // What the hot bank's down plane costs over all this card's
+                    // layers, at one slot per layer, in each store: the int8
+                    // bank (kept) or the raw plane (dropped).
+                    const int64_t hot_down_i8 = (int64_t)dn_bank;
+                    const int64_t hot_down_raw = (int64_t)dn_raw;
+                    // Keep the down int8 bank only if the hot bank still reaches
+                    // ~3/4 of the experts with it.
+                    const int64_t need = hot_down_i8 + hot_down_raw * 3 / 4;
+                    if (room < need) {
+                        keep_dn = false;
+                        si::logf(
+                                "[moe] down int8 bank (dev %d): dropped so the hot bank keeps its residency "
+                                "(%lld MiB free, %lld MiB for a 3/4-resident bank)\n",
+                                dev, (long long)(room / 1048576), (long long)(need / 1048576));
+                    }
+                }
+            }
         } else if (gu_layers) {
             keep_gu = room >= (int64_t)gu_bank;
         } else if (dn_layers) {
@@ -2458,6 +2521,8 @@ bool engine::moe_gate_up_u4(int dev, int moe_il, const moe_t & M, int n_tok, int
         // graph.  The store is fused ([2N] columns), so one GEMV produces both
         // projections and the silu kernel combines them.
         act_quant_grp_run(qq, d_xnorm, K, n_tok, K, A.xq, A.asa, A.xs);
+        // The fused u4 bank is one plane PER EXPERT (setup_moe_u4_bank sizes
+        // it 2*pl*E), so this kernel addresses it by expert id: no slot map.
         moe_u4_gemv_launch(qq, bank_g, gp, nullptr, d_moe_ids, n_pairs, A.xq, A.asa, A.xs, K, 2 * N, A.gu, 2 * N,
                            nullptr, k);
         moe_u4_silu_fused_launch(qq, A.gu, n_pairs, N, d_moe_h, N);

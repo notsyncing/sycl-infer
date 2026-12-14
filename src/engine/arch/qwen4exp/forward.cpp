@@ -1100,8 +1100,26 @@ void engine::q4_alloc_banks() {
         // for both cards; per-device gives device 0 152 and device 1 104, i.e.
         // ~30% fewer misses on the SLOW (x8, 5.17 GB/s) card at no cost on the
         // fast one.  PF_Q4_PERDEV_R=0 restores the single-R behaviour.
-        const size_t per_dev = budget / (size_t)nd_gpu;
         static const bool perdev_r = si::env::i32("PF_Q4_PERDEV_R", 1) != 0;
+        // The budget is shared by the cards IN PROPORTION to what a slot costs
+        // on each, not evenly.  An even split starves the card that owns more
+        // layers: on the profile's own 17/23 map of the 35B it left device 0
+        // with 108 of 256 experts and device 1 with 178, and the starved card
+        // silently dropped three of every four routed experts (the model then
+        // emitted prompt echoes).  Weighting by the per-slot bytes gives both
+        // cards the same number of slots when they have the same free space,
+        // which is what a "slots per layer" budget means.  PF_Q4_PERDEV_R=0
+        // keeps the old even split (and its single-R behaviour below).
+        size_t sum_e_all = 0;
+        for (int d = 0; d < nd; d++) {
+            sum_e_all += sum_e[(size_t)d];
+        }
+        auto dev_budget = [&](int d) -> size_t {
+            if (!perdev_r || sum_e_all == 0) {
+                return budget / (size_t)nd_gpu;
+            }
+            return (size_t)((double)budget * (double)sum_e[(size_t)d] / (double)sum_e_all);
+        };
         // The budget is a target, not a guarantee: the KV pool, the activation
         // sets and the dense/u4 weights are already allocated when this runs, so
         // an oversized --moe-vram-mb (e.g. the pre-pooled-QSA 17500 on a 16 GB
@@ -1141,6 +1159,20 @@ void engine::q4_alloc_banks() {
                         "[q4] hot bank dev %d: --moe-vram-mb asks %d slots/layer, only %d fit in %.0f MiB free "
                         "- clamping (raise nothing; the budget is already the ceiling)\n",
                         d, rd, cap_rd, (double)avail / 1048576.0);
+                // A partial bank is a cache: a pair whose expert has no slot
+                // contributes ZERO (the kernels skip sm[e] = -1), so the layer
+                // computes with fewer experts and no renormalisation.  That is
+                // fine at a high coverage and silently destroys the output at a
+                // low one (measured on 2x A770: 65/256 slots -> `# 1000...`).
+                // Say it out loud instead of leaving it to the reader of this
+                // one line.
+                if (cap_rd * 4 < E * 3) {
+                    si::logf(
+                            "[q4] WARNING: dev %d holds %d of %d experts (%.0f%%): the rest are dropped from "
+                            "every routing, which degrades the output.  Lower the bank budgets (u4 gate/up, "
+                            "down int8) or the KV pool, or raise --moe-vram-mb.\n",
+                            d, cap_rd, E, 100.0 * (double)cap_rd / (double)E);
+                }
                 return cap_rd;
             }
             return rd;
@@ -1149,7 +1181,7 @@ void engine::q4_alloc_banks() {
         int R = 512;
         for (int d = 0; d < nd; d++) {
             if (sum_e[(size_t)d] > 0) {
-                const size_t slots = per_dev / sum_e[(size_t)d];
+                const size_t slots = dev_budget(d) / sum_e[(size_t)d];
                 int rd = (int)std::min<size_t>(512, slots);
                 if (auto_cap) {
                     rd = std::min(rd, E); // no point holding more slots than experts
@@ -4234,16 +4266,28 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                     const uint8_t * ubank = (const uint8_t *)wptr(dev, L.moe.gate_exps.data);
                     const size_t gp = moe_u4_gplane_[(size_t)il];
                     if (ubank && gp) {
-                        if (dec) {
+                        // The fused-GEMV decode path is measurably WRONG for this
+                        // bank: with it the layer's accumulator is all zeros against
+                        // the host reference (FFCMP cos 0.000 at il 5 and 20, cb4 and
+                        // u4 alike) and the model repeats itself; the same grouped
+                        // kernel that the prefill uses is 0.99998 and coherent, for
+                        // ~9% more decode time (40 tokens: 2.12 s vs 1.95 s).  Keep
+                        // the grouped kernel until the GEMV is fixed; =1 re-enables
+                        // the GEMV for the A/B.
+                        static const bool u4_decg = si::env::i32("PF_Q4_U4_DECG", 1) != 0;
+                        if (dec && !u4_decg) {
                             // Decode: the M=1 fused GEMV (one launch over the
                             // [2N] bank) beats the BM=32-padded GEMM, then a
                             // silu combine.  A.id's per-pair expert id addresses
                             // the bank inside the kernel.
                             if (bank->cb4) {
-                                moe_cb4_gemv_launch(qd, ubank, gp, nullptr, A.ids, np, A.xq, A.asa, A.xs, n_embd,
+                                moe_cb4_gemv_launch(qd, ubank, gp, nullptr, ids_out, np, A.xq, A.asa, A.xs, n_embd,
                                                     2 * hp.n_ff_exp, A.gu, 2 * hp.n_ff_exp, nullptr, k);
                             } else {
-                                moe_u4_gemv_launch(qd, ubank, gp, nullptr, A.ids, np, A.xq, A.asa, A.xs, n_embd,
+                                // Identity addressing: the fused u4 gate/up bank is one
+                                // plane PER EXPERT (sized 2*pl*E), unlike the down plane,
+                                // which goes through the hot bank's slot map.
+                                moe_u4_gemv_launch(qd, ubank, gp, nullptr, ids_out, np, A.xq, A.asa, A.xs, n_embd,
                                                    2 * hp.n_ff_exp, A.gu, 2 * hp.n_ff_exp, nullptr, k);
                             }
                             moe_u4_silu_fused_launch(qd, A.gu, np, hp.n_ff_exp, A.h, hp.n_ff_exp);
@@ -4280,7 +4324,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                                 moe_cb4_gemv_launch(qd, ub, gp, smap, A.ids, np, A.xq, A.asa, A.xs, n_embd,
                                                     2 * hp.n_ff_exp, A.gu, 2 * hp.n_ff_exp, nullptr, k);
                             } else {
-                                moe_u4_gemv_launch(qd, ub, gp, smap, A.ids, np, A.xq, A.asa, A.xs, n_embd,
+                                moe_u4_gemv_launch(qd, ub, gp, smap, ids_out, np, A.xq, A.asa, A.xs, n_embd,
                                                    2 * hp.n_ff_exp, A.gu, 2 * hp.n_ff_exp, nullptr, k);
                             }
                             moe_u4_silu_fused_launch(qd, A.gu, np, hp.n_ff_exp, A.h, hp.n_ff_exp);
