@@ -1237,6 +1237,18 @@ std::vector<int> q4_mtp_generate(engine & e, const std::vector<int> & prompt, co
     if (nprompt <= 0) {
         return {};
     }
+    // The draft's private KV ring is sized by positions, so its cost grows with
+    // the context: at a 1M --ctx it alone is several GiB per device and does not
+    // fit beside the trunk (measured: `q4 mtp gpu: device alloc failed`,
+    // UR_RESULT_ERROR_OUT_OF_DEVICE_MEMORY on 2x A770 in serve).  MTP is a win
+    // only at short/medium context anyway, so cap the ring and fall back to
+    // plain decode for a sequence that would not fit.  PF_Q4_MTP_CAP overrides.
+    const int mtp_cap = std::min(e.max_seq, si::env::i32("PF_Q4_MTP_CAP", 65536));
+    if (nprompt + std::max(0, gp.max_tokens) > mtp_cap) {
+        si::logf("[q4mtp] sequence %d+%d exceeds the MTP ring (%d positions) - plain decode\n", nprompt,
+                std::max(0, gp.max_tokens), mtp_cap);
+        return e.generate(prompt, gp, cb, first_logits);
+    }
 
     q4_mtp_gpu_state st;
     const int gdev = si::env::i32("PF_Q4_MTP_GPU_DEV", 1);
@@ -1445,7 +1457,7 @@ std::vector<int> q4_mtp_generate(engine & e, const std::vector<int> & prompt, co
     }
     // The trunk prefill is complete; now stage the draft block and teach it
     // the committed prefix (token t: (emb(t), residual(t-1))).
-    if (!q4_mtp_gpu_init(e, st, e.max_seq, gdev)) {
+    if (!q4_mtp_gpu_init(e, st, mtp_cap, gdev)) {
         return e.generate(prompt, g, cb, first_logits);
     }
     struct guard {

@@ -74,6 +74,13 @@ struct arch_ops {
     void (*hist_report)(engine &) = nullptr;
     std::vector<int> (*generate)(engine &, const std::vector<int> &, const mm_prompt *, const gen_params &,
                                  const std::function<bool(int)> &, std::vector<float> *, size_t *) = nullptr;
+    // The architecture's own speculative loop (draft + batched verify + state
+    // rollback) for one sequence: reached by the server's direct path when the
+    // model declares spec.mtp_owned.  The generic spec/mtp.cpp loop needs the
+    // trunk NextN block and a seg_plan and must not run for a model-owned
+    // forward.
+    std::vector<int> (*mtp_generate)(engine &, const std::vector<int> &, const gen_params &,
+                                    const std::function<bool(int)> &) = nullptr;
 
     // ---- forward dispatch -------------------------------------------------
     void (*prefill_text)(engine &, const std::vector<int> &, int slot, int n, int start,

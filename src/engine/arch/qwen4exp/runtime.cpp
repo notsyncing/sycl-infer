@@ -6,6 +6,7 @@
 // prefix-cache dispatch sites.
 #include "engine.h"
 #include "arch/qwen4exp/hparams.h"
+#include "arch/qwen4exp/mtp.h"
 #include "arch/registry_internal.h"
 
 #include <algorithm>
@@ -185,6 +186,11 @@ void arch_ops_registry::q4_reset_extra(engine & e) {
 }
 
 // ---- forward dispatch ------------------------------------------------------
+
+std::vector<int> arch_ops_registry::q4_mtp_generate_op(engine & e, const std::vector<int> & prompt,
+                                                     const gen_params & gp, const std::function<bool(int)> & cb) {
+    return q4_mtp_generate(e, prompt, gp, cb, nullptr);
+}
 
 void arch_ops_registry::q4_prefill_text(engine & e, const std::vector<int> & toks, int slot, int n, int start,
                                         prefill_watch * watch) {

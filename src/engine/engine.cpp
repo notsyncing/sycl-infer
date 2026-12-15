@@ -351,7 +351,13 @@ engine::engine(const engine_config & cfg)
         mtp.mtp_k = 4;
         si::logf("[mtp] %s: auto-enabled k=4 (auto_mtp, NextN head present)\n", mp_->key);
     }
-    if (mtp.mtp_k > 0 && !mp_->spec.mtp) {
+    // A model-owned NextN path (spec.mtp_owned) is a declared capability too:
+    // its draft/verify lives in the architecture's own forward, so the generic
+    // gate must not switch it off just because the GENERIC path (spec.mtp) is
+    // false.  The server's direct path reaches the arch loop through
+    // generate_spec().
+    const bool mtp_capable = mp_->spec.mtp || mp_->spec.mtp_owned;
+    if (mtp.mtp_k > 0 && !mtp_capable) {
         // A declared capability, not a fallback: say why once and stay off.
         // The has_mtp check below would also catch this file, but the profile
         // gate is what keeps a model without the verify state from being
@@ -359,7 +365,10 @@ engine::engine(const engine_config & cfg)
         si::logf("[mtp] %s: %s - MTP disabled\n", mp_->key, mp_->spec.why ? mp_->spec.why : "unsupported");
         mtp.mtp_k = 0;
     }
-    if (mtp.mtp_k > 0 && !m.has_mtp) {
+    // The head may come from the trunk's own blk.N.nextn.* block or, for a
+    // model-owned path, from a separate sidecar file.
+    const bool mtp_sidecar = si::env::str("PF_Q4_MTP_DRAFT_FILE") != nullptr;
+    if (mtp.mtp_k > 0 && !m.has_mtp && !(mp_->spec.mtp_owned && mtp_sidecar)) {
         si::logf("[mtp] model has no NextN (blk.%d.nextn.*) layer - MTP disabled\n", m.hp.n_layer);
         mtp.mtp_k = 0;
     }
@@ -5111,6 +5120,18 @@ std::vector<int> engine::generate(const std::vector<int> & prompt, const gen_par
     return generate_impl(prompt, nullptr, gp, cb, first_logits);
 }
 
+std::vector<int> engine::generate_spec(const std::vector<int> & prompt, const gen_params & gp,
+                                       const std::function<bool(int)> & cb) {
+    // The architecture's own speculative loop when it has one, else the plain
+    // path.  Deliberately NOT routed through generate_impl: the arch loop falls
+    // back to generate() internally, and dispatching back into the arch loop
+    // there would recurse.
+    if (aops_ && aops_->mtp_generate) {
+        return aops_->mtp_generate(*this, prompt, gp, cb);
+    }
+    return generate(prompt, gp, cb);
+}
+
 std::vector<int> engine::generate_plain(const std::vector<int> & prompt, const gen_params & gp,
                                         const std::function<bool(int)> & cb, std::vector<float> * first_logits) {
     std::lock_guard<std::mutex> lk(mtx);
@@ -5146,7 +5167,10 @@ std::vector<int> engine::generate_impl(const std::vector<int> & prompt, const mm
     if (allow_spec && dfl.dflash_on_ && mm == nullptr && gp.speculative_greedy()) {
         return generate_dflash(prompt, gp, cb, first_logits);
     }
-    if (allow_spec && mtp.mtp_on && mm == nullptr && gp.speculative_greedy()) {
+    // The GENERIC MTP loop needs the trunk NextN block and a seg_plan; a
+    // model-owned MTP (spec.mtp_owned) has its own loop, reached through
+    // generate_spec() on the server's direct path.
+    if (allow_spec && mtp.mtp_on && mp_->spec.mtp && mm == nullptr && gp.speculative_greedy()) {
         return generate_mtp(prompt, gp, cb, first_logits);
     }
     reset_single();

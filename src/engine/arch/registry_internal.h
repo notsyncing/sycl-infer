@@ -29,6 +29,8 @@ struct arch_ops_registry {
     static void q4_pc_clear(engine &, int);
     static void q4_pc_resume_prefixes(engine &, std::vector<int> &, int);
     static bool q4_pc_block_aligned_capture(engine &);
+    static std::vector<int> q4_mtp_generate_op(engine &, const std::vector<int> &, const gen_params &,
+                                              const std::function<bool(int)> &);
     static void ds41_setup(engine &);
     static void ds41_setup_weights(engine &, bool has_gpu);
     static bool ds41_dense_store(const engine &);

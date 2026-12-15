@@ -815,7 +815,17 @@ void engine::qsa_reset_slot(int slot) {
         }
     }
     if (q4x_.qsa.pooled) {
-        qsa_pooled_release(slot);
+        // Keep the pooled K/V across sequences: the recorded decode graphs
+        // bake its device addresses in, so freeing it at the end of one
+        // sequence and reallocating it for the next leaves the graph pointing
+        // at freed memory - the driver then segfaults inside a graph replay
+        // (measured: second request dies in q4_replay_decode_graphs).  The
+        // buffers are per (layer, slot) and already allocated at their peak
+        // while a sequence runs, so holding them costs nothing above it.
+        // Teardown (slot < 0) still releases everything.
+        if (slot < 0) {
+            qsa_pooled_release(slot);
+        }
     }
     if (qdbg) {
         si::logf("[qsa] reset slot=%d: cleared %d layer state(s)\n", slot, had);
@@ -1025,6 +1035,12 @@ void engine::qsa_pooled_release(int slot) {
             }
             qsa_state::pooled_t & p = *layers[s];
             sycl::queue & q = dev_queue(p.dev < 0 ? 0 : p.dev);
+            // The last decode step's kernels may still be reading/writing these
+            // buffers: USM free is a host operation that is not ordered against
+            // the queue, so freeing first is a use-after-free that the next
+            // request (same slot, same addresses) turns into a crash.  The race
+            // hides under a debugger because the kernels finish first.
+            q.wait_and_throw();
             if (p.k) {
                 sycl::free(p.k, q);
             }

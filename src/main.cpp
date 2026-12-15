@@ -672,13 +672,22 @@ int main(int argc, char ** argv) {
         // attention path (no pooled/indexer QSA state to unwind), and the paged
         // KV must cover the whole context.  These are correctness requirements
         // for --mtp, not performance knobs; they only apply to `gen --mtp`.
+        // QSA + MTP: the verify writes at positions like any batched decode, and
+        // the rejected positions are overwritten when the sequence regenerates
+        // them, so the pooled QSA ring does not need a per-token snapshot for
+        // the paged state itself (the GDN/conv/PLE rollback is separate and
+        // already exists).  Opt in with PF_Q4_MTP_QSA=1 until the margin oracle
+        // has run on it; without it --mtp keeps the dense, pool-free config.
+        const bool mtp_qsa = si::env::flag("PF_Q4_MTP_QSA");
         if (cmd == "gen" && mtp_len > 0) {
             setenv("PF_Q4_MTP_DRAFT", "1", 0);
             char kb[16];
             snprintf(kb, sizeof(kb), "%d", mtp_len);
             setenv("PF_Q4_MTP_K", kb, 1);
-            setenv("PF_QSA_POOL", "0", 1);
-            setenv("PF_Q4_NOQSA", "1", 1);
+            if (!mtp_qsa) {
+                setenv("PF_QSA_POOL", "0", 1);
+                setenv("PF_Q4_NOQSA", "1", 1);
+            }
         }
         engine_config ec;
         ec.model_path = model_path;

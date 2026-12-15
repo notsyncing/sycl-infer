@@ -1151,6 +1151,9 @@ struct engine {
     std::vector<float> eval(const std::vector<int> & tokens);
     std::vector<int> generate(const std::vector<int> & prompt, const gen_params & gp,
                               const std::function<bool(int)> & cb, std::vector<float> * first_logits = nullptr);
+    // The architecture's own speculative loop when it has one, else generate().
+    std::vector<int> generate_spec(const std::vector<int> & prompt, const gen_params & gp,
+                                   const std::function<bool(int)> & cb = nullptr);
     // Bypass the speculative router for an independent greedy baseline (tests
     // and diagnostics).  Uses the same single-sequence forward and sampler.
     std::vector<int> generate_plain(const std::vector<int> & prompt, const gen_params & gp,

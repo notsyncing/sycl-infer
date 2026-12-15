@@ -50,6 +50,7 @@ const arch_ops kArchOps[] = {
         .pc_clear = &arch_ops_registry::q4_pc_clear,
         .pc_resume_prefixes = &arch_ops_registry::q4_pc_resume_prefixes,
         .pc_block_aligned_capture = &arch_ops_registry::q4_pc_block_aligned_capture,
+        .mtp_generate = &arch_ops_registry::q4_mtp_generate_op,
     },
     {
         .kind = model_profile::fwd_kind::inkling2,

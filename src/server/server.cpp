@@ -329,7 +329,7 @@ bool mtp_direct(const engine & e, const gen_params & gp, int n, bool logprobs) {
 
 static void run_choice_engine(engine & e, const mm_prompt * mp, const std::vector<int> & prompt, const gen_params & gp,
                               const std::vector<std::string> & stops, bool chat, bool thinking, bool parse_tools,
-                              choice_out & out) {
+                              choice_out & out, bool spec = false) {
     stop_filter sf(stops);
     response_parser parser(thinking, parse_tools, [](const response_piece &) {});
     utf8_stream_buffer ub;
@@ -344,6 +344,10 @@ static void run_choice_engine(engine & e, const mm_prompt * mp, const std::vecto
     };
     if (mp) {
         e.generate_mm(*mp, gp, cb);
+    } else if (spec) {
+        // The direct MTP branch: the architecture's own draft/verify loop when
+        // it has one (qwen4exp's NextN), else the generic spec loop.
+        e.generate_spec(prompt, gp, cb);
     } else {
         e.generate(prompt, gp, cb);
     }
@@ -382,7 +386,14 @@ void run_mm_choice(engine & e, const mm_prompt & mp, const gen_params & gp, cons
 void run_mtp_choice(engine & e, const std::vector<int> & prompt, const gen_params & gp,
                     const std::vector<std::string> & stops, bool chat, bool thinking, bool parse_tools,
                     choice_out & out) {
-    run_choice_engine(e, nullptr, prompt, gp, stops, chat, thinking, parse_tools, out);
+    // The HTTP layer turns an escaping exception into an empty 500; say what it
+    // was in the worker log before rethrowing.
+    try {
+        run_choice_engine(e, nullptr, prompt, gp, stops, chat, thinking, parse_tools, out, /*spec=*/true);
+    } catch (const std::exception & ex) {
+        si::logf("[mtp] direct generation failed: %s\n", ex.what());
+        throw;
+    }
 }
 void stream_chat_text_choice(std::shared_ptr<sse_session> sc, scheduler & sched, int index, std::vector<int> prompt,
                              const gen_params & gp, const std::vector<std::string> & stops, bool thinking,
