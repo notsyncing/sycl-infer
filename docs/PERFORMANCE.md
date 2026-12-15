@@ -438,7 +438,7 @@ per-chunk re-upload apply.
 | setting | value | why |
 |---|---|---|
 | `--ctx` | 1048576 | the model's window; KV is i4 by context tier |
-| `PF_QSA_POOL` | 1 | per-token KV would need ~5 GB/slot at 1M |
+| `PF_QSA_POOL` | 0 | the pooled main K/V (one entry per 8 tokens) is a lossy shortcut that llama.cpp does not take - it pools only the indexer keys: on an 18k prompt with a long system prompt and tools our model kept 0-2 of 7 request facts with pooling against 6 of 7 for the per-token KV, and the llama.cpp reference keeps 6 of 7.  The exact KV is ~6 GB at 1M (i4, `kv_cap_mb 6144`) and the hot bank drops to ~160 slots per card |
 | prefix-cache VRAM | 128 MB | **0 MB disables the cache**: `d_pc_states` lives in VRAM, so a RAM-only tier has no slot to restore into (measured 0 hits, 24 s repeats). 128 MB still leaves the bank fully resident, and repeats reuse 12576/12601 tokens (28 s -> 0.9 s) |
 | `PF_Q4_U4BANK` | 1 (profile default) | the fused gate/up bank is the faster prefill measured (662-686 vs 590-600 tok/s at 2k; decode equal, 36.8 vs 37.9 ms).  An earlier note here blamed it for a garbled long answer, but the llama.cpp reference produces the same fabricated/garbled content for that prompt with no expert bank at all, so it is a model-quality property of this 4-bit MoE, not the bank - do not re-derive it from a free-running stream |
 | `PF_HEAD_U4` / `PF_MOE_DOWN_I8` | 0 | device stores that compete with the hot bank for the same bytes; with them the bank dropped to 135-218 of 256 experts and the output degenerated |

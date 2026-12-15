@@ -31,7 +31,7 @@
       // dense region and the rest is pooled).  It also carries a known crash on
       // a second long generation in the same process; single long requests are
       // stable and that is what the 1M path is used for.
-      "PF_QSA_POOL": "1",
+      "PF_QSA_POOL": "0",
       // These three device stores compete with the hot expert bank for VRAM.
       // With them the bank held ~135-175 of 256 experts per layer and output
       // degenerated (a dropped expert contributes nothing); without them it
@@ -79,7 +79,7 @@
       "memory": {
         // Admission budget over the two cards (2 x 15360 MiB).
         "vram_budget_mb": 30720,
-        "kv_cap_mb": 768,
+        "kv_cap_mb": 6144,
         "max_slots": 1,
         "prefix_cache_vram_mb": 128,
         "prefix_cache_dir": "/var/lib/sycl-infer/pc/qwen4-35b"
