@@ -488,48 +488,6 @@ pre-optimisation 262 / 215 / 150-367 / 72.  The remaining indexer cost is the
 weight stream re-read once per token; it is the next target, not a correctness
 question.  `PF_QSA_PF_SYNC` never belongs in a throughput number.
 
-**Pooled main K/V (`PF_QSA_POOL`, default on).**  The sparse attention only
-reads the selected pools, so past the dense-equivalent region the main K/V of a
-QSA layer is stored **once per `idx_kpool` tokens** instead of once per token.
-This is what makes a 1M context fit beside a full-speed expert bank on 2x16 GB:
-the per-token 1M i4 KV is ~3.4 GB/card, while the pooled copy is one entry per
-pool (8193 blocks/layer at 1M/kp=4, 64 MB K + 64 MB V per layer).
-
-* **Storage.**  A per-(attention layer, slot) device buffer laid out exactly
-  like the paged pool, `[block][kv head][kBlockSize pool][head_dim]` plus the
-  same per-32 fp16 scale plane (i8/i4).  The existing
-  `qsa_gather_launch`/`qsa_gather_rows_launch` read it unchanged with an
-  identity block table (`qsa_state::ptab`); decode and prefill therefore gather
-  pooled entries with the ordinary compact-pool + `attn` kernels.
-* **Write.**  `qsa_pool_store_launch` runs after `qk_norm_rope` (which leaves the
-  post-norm, post-RoPE K/V in `kbuf`/`vbuf`).  A prefill chunk averages each
-  completed pool's rows directly; a decode token writes an f32 `kp`-row ring and
-  flushes the pool on the boundary (`pos % kp == kp-1`), so a pool spanning a
-  chunk->decode boundary is exact.  The kernel reads the decode position from
-  `step_info` when given, so a recorded decode graph replay advances the ring
-  instead of freezing the record-time position.
-* **Lifetime.**  The pooled buffers are kept for the engine's lifetime, not
-  freed when a sequence ends: the recorded decode graphs bake their device
-  addresses in, so freeing and reallocating between requests left a graph
-  pointing at freed memory and the second request died with SIGSEGV inside
-  Level Zero's graph submission (`q4_replay_decode_graphs <- decode_batch <-
-  scheduler::loop`, traced with an LD_PRELOAD backtrace).  They are per
-  (layer, slot) and already allocated at their peak while a sequence runs, so
-  holding them costs nothing above that peak; teardown still releases them.
-* **Dense region.**  Per-token paged K/V is kept only for `pos < idx_top_k`
-  (`model_profile::policy.kv_dense_tokens`); the engine sets `max_blocks` and
-  the committed pool from it and maps positions past it to a reserved dummy
-  block (`kv_dummy_block_`) so the shared `qk_norm_rope` store stays in bounds
-  without a kernel change.  `PF_QSA_POOL=0` restores the full per-token pool for
-  an A/B (dense-only cells are identical).
-* **Selection.**  A sparse row selects **pool indices** (top
-  `idx_top_k/kp`), not their `kp` token positions, and the incomplete tail is
-  dropped; both the host `select_row` and the device selector
-  (`qsa_topk_*` + `expand_tokens=0`) follow that rule.  The dense region
-  (`pos < idx_top_k`) is still the exact per-token `be.attn` path.
-* **Prefix cache.**  The pooled copy is not a checkpointed blob, so a resume
-  that lands past `idx_top_k` must re-prefill that region; run long-context
-  cells with `PF_PREFIX_CACHE=0`.
 
 **i8 KV and the long-context staged selector pool (128k).**  Stage 4 originally required f16
 KV: the compact gather copied `sycl::half` and the compact pool was allocated f16-sized, so the
@@ -1349,13 +1307,12 @@ does not exist either: rebalancing the map (`0-21/22-39`, `0-16/17-39`) measured
 | `PF_QSA_IDX_DEV=0` | on | host indexer projection + 10 KB `mixed` D2H; `=1` runs the BF16 GEMV + q norm/RoPE on the card and D2Hs 2.5 KB (step 2, see §4) |
 | `PF_QSA_SEL_DEV` | auto | device ring/pool + canonical device selector; unset = host below `PF_QSA_SEL_DEV_DEPTH` (16384) and device at/above, `=1` forces device, `=0` host.  Device is 3.0/5.6/16.2/10.8 ms/token faster at 16k/32k/64k/128k, +0.8 at 4k. See §11. |
 | `PF_QSA_EARLY=0` | on | old `mixed` placement and the blocking `sel` H2D; the default is -3.5 ms/token at 3.6k and bit-identical |
-| `PF_QSA_POOL=0` | on | disable pooled main K/V: keep the full per-token paged pool instead of one K/V per `idx_kpool` tokens past `idx_top_k` (dense-only A/B; the 1M footprint is the point). See the pooled section in §4. |
 | `PF_QSA_SEL_DEV_DEPTH=N` | 16384 | first decode position that uses the device selector (0 = host everywhere); see §11 |
 | `PF_QSA_TOPK_PAR=0` | on | single-work-group radix select instead of the multi-work-group exact top-k (byte-identical; the parallel form removes the O(depth)-on-one-EU wall at 1M); see §11 |
 | `PF_QSA_PF_SEL_DEV=0` | on | host sparse-prefill selector instead of the device one (16k/64k 531/473 vs 682/651 tok/s); see §11 |
 | `--mtp N` / `PF_Q4_MTP_DRAFT` / `PF_Q4_MTP_DRAFT_FILE` | off / off / – | qwen4exp MTP: draft count (CLI `--mtp`), bind the bundled NextN block, use a Q8_0 sidecar GGUF; see §12 |
-| `PF_Q4_MTP_GPU_DEV` / `PF_Q4_NOQSA` | 1 / off | device the draft runs on / force dense attention (an `--mtp` run sets it together with `PF_QSA_POOL=0` unless `PF_Q4_MTP_QSA=1`) |
-| `PF_Q4_MTP_QSA` / `PF_Q4_MTP_CAP` | off / 65536 | keep QSA (and pooled main K/V) in an MTP run / cap the draft ring's positions (longer sequences fall back to plain decode) |
+| `PF_Q4_MTP_GPU_DEV` / `PF_Q4_NOQSA` | 1 / off | device the draft runs on / force dense attention (an `--mtp` run sets it unless `PF_Q4_MTP_QSA=1`) |
+| `PF_Q4_MTP_QSA` / `PF_Q4_MTP_CAP` | off / 65536 | keep QSA in an MTP run / cap the draft ring's positions (longer sequences fall back to plain decode) |
 | `PF_Q4_U4_DECG=0` | on | restore the fused u4/cb4 GEMV in decode instead of the grouped kernel.  The GEMV is measurably wrong for this bank (FFCMP cos 0.000 at il 5/20 vs 0.99998 grouped) at ~9% less decode time; the grouped kernel is the default until it is fixed |
 | `PF_Q4_HIST=1`, `PF_Q4_TIME`, `PF_Q4_PHASE`, `PF_Q4_HCTIME`, `PF_Q4_HOT_TIME` | off | routing histogram / phase attribution |
 | `PF_Q4_PREFAULT=0` / `PF_Q4_NOPLE=1` / `PF_Q4_FFCMP=<layer>` | on / off / off | skip prefault / skip PLE / routed-FFN host oracle |
@@ -1556,9 +1513,9 @@ than 17 500.
   `nat_gemm_big`；k5/cb4 仍停在 13。旧的“任何 prefill 都落不进 M<=13 窗口”的结论只对 dense
   prefill（模式 2、`v.split == false`）成立。
 
-## 11. 长上下文：pooled 主 K/V、KV 精度自动分档、设备选择器、并行精确 top-k、1M
+## 11. 长上下文：KV 精度自动分档、设备选择器、并行精确 top-k、1M
 
-除了 QSA 索引器自己的 pool，**主 K/V 也可以 pool**（`policy.qsa_pool`，默认开，`PF_QSA_POOL=0` 关闭）：`pos >= idx_top_k` 之后每 `idx_kpool` 个 token 存一份主 K/V（`qsa_pool_store_launch`），而稠密区（`pos < idx_top_k`，`policy.kv_dense_tokens = 2048`）仍是精确的逐 token paged 路径。1M 下 pooled 主 K/V 约 **0.54 GB(gpu0) + 0.82 GB(gpu1)**，逐 token 的 i4 1M KV 则要 ~2.6 GB/卡——这是 1M 能与大 expert bank 共存的关键。**KV 精度按 ctx 自动分档**（`policy.kv_tiers`，按 `n_embd` 选档，显式 `--kv-type` 覆盖）：35B f16 <= 64k、i8 > 64k、i4 > 256k。
+主 K/V 始终是**逐 token 的精确 paged 存储**：QSA 的稀疏只作用在索引器键的 pool 上，被选中的 pool 再展开成它的全部 cell 去读主 K/V——llama.cpp 的 qwen4exp 实现也是如此。1M 时 i4 的逐 token KV 约 6 GB（`kv_cap_mb 6144`），这是 1M 与中等规模 expert bank 共存的代价；早期"每 8 token 存一份主 K/V"的近似已被删除，因为它在长提示上会丢掉请求本身（18k 提示、长系统提示 + 工具时只保留 0-2/7 个事实，精确 KV 为 6/7，llama.cpp 参考同为 6/7）。**KV 精度按 ctx 自动分档**（`policy.kv_tiers`，按 `n_embd` 选档，显式 `--kv-type` 覆盖）：35B f16 <= 64k、i8 > 64k、i4 > 256k。
 
 **设备选择器。** prefill 的 QSA 选择器（`PF_QSA_PF_SEL_DEV`，默认开）整段在设备上跑（索引器 GEMV + 逐行 radix top-k）：16k/64k 从主机 531/473 提到设备 **682/651 tok/s**；128k 需要 i8 KV（f16 容量不够），>80k 时按 16 行把当前层的 pool staging 成 per-device f16 缓冲。decode 选择器在 `policy.qsa_sel_dev_depth`（35B 16384，`PF_QSA_SEL_DEV_DEPTH` 覆盖，`PF_QSA_SEL_DEV=0/1` 强制）之上改用设备端——16k/32k/64k/128k 比主机选择器快 3.0/5.6/16.2/10.8 ms/token，4k 慢 0.8——因为主机选择器是 O(depth)。
 
@@ -1570,7 +1527,7 @@ than 17 500.
 
 trunk 自带 `blk.40`（完整 HC/QSA/MoE 块）+ `nextn.{eh_proj,enorm,hnorm,hc_head_norm,down,up}`；loader 把它绑到 `qwen4exp_model_extras::draft_layer`（`m.layers` 之外，`n_layer` 仍 40），`PF_Q4_MTP_DRAFT=1` 才绑定/保留页，`PF_Q4_MTP_DRAFT_FILE=<mtp-*.gguf>` 用更锐利的 Q8_0 sidecar（trunk 的 Q4_K_M 头接受率是 no-go，40-55% step-0）。`--mtp N` 走模型自有直连路径：设备端 draft（一个 blk.40 块 + LM head，4-5 ms/token，argmax 与 host 参考一致；Q8_0 sidecar teacher-forced 接受率 62-83%/step），`q4_forward(mode=2, N+1)` verify 对 GDN/conv/PLE 历史 + 位置式 KV 做**精确回滚**（同状态自测 20/20，仅近 tie 分歧，margin<2）。draft 的逐流输入是 `eh_proj([enorm(emb(t_p)); hnorm(h_{p-1})])`，其中 `hnorm` 对整个 `hc*n_embd` 做**一次** RMS（对 stream 取均值会崩，37.5%→62-80%）。
 
-**关键性能点：** verify 不能用 prefill 的 M=8 expert tile 跑 3-5 个真实行——改用 decode 形状的 expert 核（`dec = (mode == 0) || q4_verify_on_`），verify 84 → 70 ms。**实测**（唯一文本，同配置两侧）：**k=4 1.47x @256**，k=3 1.24x @536 / 1.18x @1280，k=4 1.22x @2048（最佳 k 随深度）。残余 verify ~1.9 step **不是** expert 并集（那只有 ~2-3 ms/行），而是固定的 **oneDNN M>=2 int8 GEMM 惩罚**：M=1 走快 GEMV 类核，任何 M>=2 走通用 `jit:gemm`，40 层累计 ~28 ms 且基本与 M 无关（全驻留、M-pad 都中性；raw TB=8 反而 3x 更差；逐行 M=1 是 3x 带宽）。要再快需要原生 small-M int8 GEMM，所以 **~1.47x 是当前内核库的上限**。MTP 运行默认是 dense（`PF_QSA_POOL=0`/`PF_Q4_NOQSA=1`）；`PF_Q4_MTP_QSA=1` 可保留 QSA（3k 提示下与 dense 输出一致）——分页部分按位置回滚，GDN/conv/PLE 的回滚是显式的。draft 的私有 KV ring 按位置分配，由 `PF_Q4_MTP_CAP`（默认 65536）封顶，超出时回退普通解码并打印一行（否则 1M `--ctx` 下会 `UR_RESULT_ERROR_OUT_OF_DEVICE_MEMORY`）。serve 路径在 `PF_MTP_SERVER=1` 且为单个 greedy 选择时，经 `engine::generate_spec`（`arch_ops::mtp_generate` 钩子）运行本架构自己的 draft/verify 循环。
+**关键性能点：** verify 不能用 prefill 的 M=8 expert tile 跑 3-5 个真实行——改用 decode 形状的 expert 核（`dec = (mode == 0) || q4_verify_on_`），verify 84 → 70 ms。**实测**（唯一文本，同配置两侧）：**k=4 1.47x @256**，k=3 1.24x @536 / 1.18x @1280，k=4 1.22x @2048（最佳 k 随深度）。残余 verify ~1.9 step **不是** expert 并集（那只有 ~2-3 ms/行），而是固定的 **oneDNN M>=2 int8 GEMM 惩罚**：M=1 走快 GEMV 类核，任何 M>=2 走通用 `jit:gemm`，40 层累计 ~28 ms 且基本与 M 无关（全驻留、M-pad 都中性；raw TB=8 反而 3x 更差；逐行 M=1 是 3x 带宽）。要再快需要原生 small-M int8 GEMM，所以 **~1.47x 是当前内核库的上限**。MTP 运行默认是 dense（`PF_Q4_NOQSA=1`）；`PF_Q4_MTP_QSA=1` 可保留 QSA（3k 提示下与 dense 输出一致）——分页部分按位置回滚，GDN/conv/PLE 的回滚是显式的。draft 的私有 KV ring 按位置分配，由 `PF_Q4_MTP_CAP`（默认 65536）封顶，超出时回退普通解码并打印一行（否则 1M `--ctx` 下会 `UR_RESULT_ERROR_OUT_OF_DEVICE_MEMORY`）。serve 路径在 `PF_MTP_SERVER=1` 且为单个 greedy 选择时，经 `engine::generate_spec`（`arch_ops::mtp_generate` 钩子）运行本架构自己的 draft/verify 循环。
 
 ## 解码命令图（`PF_Q4_DEC_GRAPH`）
 

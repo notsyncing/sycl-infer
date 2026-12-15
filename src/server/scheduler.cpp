@@ -524,12 +524,7 @@ void scheduler::loop() {
                     }
                     // the pool (or another sequence) may have starved this chunk:
                     // prefill must not write through unallocated block-table slots
-                    // With QSA pooling, per-token KV beyond `kv_dense_tokens_`
-                    // is not block-backed (it goes to the pooled copy), so only
-                    // the dense prefix needs coverage.
-                    const int covered = e.kv_dense_tokens_ > 0
-                                                ? std::min(s->prompt_pos + n, e.kv_dense_tokens_)
-                                                : s->prompt_pos + n;
+                    const int covered = s->prompt_pos + n;
                     if ((int)s->blocks.size() * kBlockSize < covered) {
                         retire(s, "length");
                         break;
@@ -729,7 +724,7 @@ void scheduler::loop() {
                 // the decode writes the KV of recent.back() at position pos-1;
                 // it must be below max_seq and backed by an allocated block
                 const int wpos = pos - 1;
-                const int store_cap = e.kv_dense_tokens_ > 0 ? e.max_seq : (int)s->blocks.size() * kBlockSize;
+                const int store_cap = (int)s->blocks.size() * kBlockSize;
                 if (wpos >= e.max_seq || wpos >= store_cap) {
                     retire(s, "length");
                     continue;

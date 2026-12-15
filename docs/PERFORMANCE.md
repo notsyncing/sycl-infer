@@ -427,26 +427,25 @@ to 64k) and decays with **i8** (i8 dequantizes KV per key in the ungraphed atten
 f16 up to 64k for exactly this.  A `qwen4exp` forward is `max_decode_rows 1` and serialises rows
 (N=2 measures 261 ms/step), so only the one-stream column is meaningful.
 
-### 4.4.3.1a 2x A770 deployment defaults (measured 2026-12-15)
+### 4.4.3.1a 2x A770 deployment (measured 2026-12-15)
 
-The best configuration found on this box, all measured here: 1M `--ctx`, pooled
-main K/V, the prefix cache with **128 MB** of VRAM (2 checkpoints; its state pool
-must live in VRAM, see below), and the expert bank given every remaining byte.
-`40/40` layers hold all 256 experts, so the static identity map and the zero
-per-chunk re-upload apply.
+The configuration this box runs, all measured here: 1M `--ctx` with the exact
+per-token KV (i4, 6 GB, `kv_cap_mb 6144`), the prefix cache with 128 MB of VRAM,
+the u4 gate/up bank on and only the LM-head u4 and down int8 stores off.
 
 | setting | value | why |
 |---|---|---|
-| `--ctx` | 1048576 | the model's window; KV is i4 by context tier |
-| `PF_QSA_POOL` | 0 | the pooled main K/V (one entry per 8 tokens) is a lossy shortcut that llama.cpp does not take - it pools only the indexer keys: on an 18k prompt with a long system prompt and tools our model kept 0-2 of 7 request facts with pooling against 6 of 7 for the per-token KV, and the llama.cpp reference keeps 6 of 7.  The exact KV is ~6 GB at 1M (i4, `kv_cap_mb 6144`) and the hot bank drops to ~160 slots per card |
-| prefix-cache VRAM | 128 MB | **0 MB disables the cache**: `d_pc_states` lives in VRAM, so a RAM-only tier has no slot to restore into (measured 0 hits, 24 s repeats). 128 MB still leaves the bank fully resident, and repeats reuse 12576/12601 tokens (28 s -> 0.9 s) |
-| `PF_Q4_U4BANK` | 1 (profile default) | the fused gate/up bank is the faster prefill measured (662-686 vs 590-600 tok/s at 2k; decode equal, 36.8 vs 37.9 ms).  An earlier note here blamed it for a garbled long answer, but the llama.cpp reference produces the same fabricated/garbled content for that prompt with no expert bank at all, so it is a model-quality property of this 4-bit MoE, not the bank - do not re-derive it from a free-running stream |
-| `PF_HEAD_U4` / `PF_MOE_DOWN_I8` | 0 | device stores that compete with the hot bank for the same bytes; with them the bank dropped to 135-218 of 256 experts and the output degenerated |
+| `--ctx` | 1048576 | the model's window; the KV type is chosen by context tier (i4 here) |
+| main K/V | exact, per token | the sparse attention of this model selects pools of indexer keys and then attends their whole cells with the full per-token K/V, which is what llama.cpp does.  Keeping one main K/V entry per 8 tokens (the old `PF_QSA_POOL` shortcut, now removed) lost the request itself at depth: on an 18k prompt with a long system prompt and tools it kept 0-2 of 7 request facts against 6 of 7 for the exact KV, and the llama.cpp reference keeps 6 of 7 |
+| prefix-cache VRAM | 128 MB | 0 MB disables the cache: the checkpoint state pool lives in VRAM, so a RAM-only tier has nothing to restore into (measured 0 hits, 24 s repeats).  With 128 MB a repeated 12.6k prompt reuses 12576 tokens (28 s -> 0.9 s) |
+| `PF_HEAD_U4` / `PF_MOE_DOWN_I8` | 0 | device stores that compete with the hot bank for the same bytes; the bank falls to ~160 of 256 experts per card |
+| `PF_Q4_U4BANK` | 1 (profile default) | the fused gate/up bank is the faster prefill measured (662-686 vs 590-600 tok/s at 2k; decode equal) |
 
-Prefill: **590-600 tok/s cold at 2k**, **946 tok/s warm at 2k** with full
-residency (the documented 991).  Decode: **31-39 ms/token** (documented
-34-42).  A full 1M-token prefill completes at ~107 tok/s average (2.6 h), a
-301k request at 222 tok/s, a 98k one at 381.
+Measured on the final build: prefill **611 tok/s cold / 742 warm at 2k**
+(the 991 documented cell assumes full expert residency, which the exact 6 GB
+KV no longer leaves room for), decode **32.1 ms/token** (documented 34-42).
+A full 1M-token prefill completes (2.6 h), a 301k request takes 222 tok/s,
+a 98k one 381.
 
 ### 4.4.3.2 Where the time goes vs the hardware roofline
 

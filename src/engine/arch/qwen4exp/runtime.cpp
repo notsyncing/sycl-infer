@@ -111,7 +111,6 @@ void arch_ops_registry::q4_destroy(engine & e) {
     }
     e.q4x_.qsa.idx_dev_buf.clear();
     e.qsa_idx_slot_release_all();
-    e.qsa_pooled_release(-1);
     for (auto & h : e.q4x_.qsa.handoff) {
         if (h.stage) {
             sycl::free(h.stage, e.dev_queue(h.dev < 0 ? 0 : h.dev));

@@ -422,10 +422,6 @@ void qsa_topk_rows_launch(sycl::queue & q, const float * scores, int n_pool, int
 // decode token (n_tok==1) updates an f32 `ring` of `kp` rows and flushes the
 // pool on the boundary; a prefill chunk averages each complete pool's `kbuf`/
 // `vbuf` rows.  `rk`/`rv` are [kp][nkv*head_dim] f32.
-void qsa_pool_store_launch(sycl::queue & q, const float * kbuf, const float * vbuf, float * rk, float * rv,
-                           int row_stride, int nkv, int head_dim, int kp, int pos0, int n_tok, void * kpool,
-                           void * vpool, void * kscales = nullptr, void * vscales = nullptr,
-                           const step_info * info = nullptr);
 
 void attn_launch(sycl::queue & q, const float * qbuf, const float * gate, const void * kpool, const void * vpool,
                  float * partials, const int32_t * tables, int n_head, int n_head_kv, int head_dim, int n_splits,

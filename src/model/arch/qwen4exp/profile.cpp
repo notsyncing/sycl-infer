@@ -95,7 +95,6 @@ const model_profile kQwen4ExpProfile = {
         .ple_device = true,             // device PLE gate/apply (in place)
         .full_residency_slotmap = true, // full residency -> identity slot map, no per-chunk upload
         .bank_q5k = true,               // bank Q5_K gate/up; without it 8 layers run the host path
-        .qsa_pool = true,               // pooled main K/V past idx_top_k (1M fits)
         .qsa_sel_dev_depth = 16384,     // host selector below 16k, device at/above (O(depth) host scan)
         // KV dtype by context, per model size (n_embd): the 104 GiB model
         // (n_embd 2560) keeps f16; the 35B (n_embd 2048) downscales to i8
@@ -104,7 +103,6 @@ const model_profile kQwen4ExpProfile = {
         // QSA only attends the selected pools, so per-token KV is only needed
         // for the dense-equivalent region below idx_top_k.  Beyond it the sparse
         // path reads one pooled K/V per idx_kpool tokens (see qsa.cpp).
-        .kv_dense_tokens = 2048,
     },
 
     // Qwen3.8-Flash-Next model card (huggingface.co/Qwen/Qwen3.8-Flash-Next,

@@ -133,8 +133,7 @@ static void usage(const char * prog) {
             "                               single-sequence; anything else decodes plainly.\n"
             "                               DFlash2: docs/design/14-dflash2.md.\n"
             "                               qwen4exp MTP is a short-context win (k=4 ~1.47x\n"
-            "                               at 256) and runs dense (PF_QSA_POOL=0), so a\n"
-            "                               >2048 --mtp run differs from the pooled path.\n"
+            "                               at 256); it runs dense unless PF_Q4_MTP_QSA=1.\n"
             "  --spec-draft-model <gguf>    DFlash/DFlash2 drafter GGUF (--spec-type\n"
             "                               dflash2).  It reads the target's hidden states\n"
             "                               at the layers its `dflash.target_layers` names\n"
@@ -241,7 +240,7 @@ static void usage(const char * prog) {
             "  PF_MOE_BANK_AUTO (expert-bank governor, default on),\n"
             "  PF_MOE_BANK_RESERVE_MB (device MB to keep free, default 2048),\n"
             "  PF_MOE_DOWN_I8, PF_MOE_U4BANK, PF_MEM_REPORT,\n"
-            "  PF_QSA_POOL, PF_QSA_SEL_DEV_DEPTH, PF_QSA_TOPK_PAR,\n"
+            "  PF_QSA_SEL_DEV_DEPTH, PF_QSA_TOPK_PAR,\n"
             "  PF_Q4_MTP_DRAFT / PF_Q4_MTP_DRAFT_FILE, PF_PF_PROGRESS.\n"
             "  Full list: AGENTS.md.\n",
             prog, kDefaultModel, kDefaultCtx, kBlockSize, kMaxB);
@@ -685,7 +684,6 @@ int main(int argc, char ** argv) {
             snprintf(kb, sizeof(kb), "%d", mtp_len);
             setenv("PF_Q4_MTP_K", kb, 1);
             if (!mtp_qsa) {
-                setenv("PF_QSA_POOL", "0", 1);
                 setenv("PF_Q4_NOQSA", "1", 1);
             }
         }

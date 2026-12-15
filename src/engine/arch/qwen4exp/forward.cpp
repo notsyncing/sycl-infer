@@ -390,28 +390,7 @@ void engine::q4_alloc() {
         q4x_.qsa.idx_slot.resize((size_t)attn_layers());
         si::logf("[q4] QSA: host indexer, top-%d of %d-key pools (ctx %d > %d)\n", q4_hp(hp).idx_top_k, q4_hp(hp).idx_kpool,
                 max_seq, q4_hp(hp).idx_top_k);
-        // Pooled main K/V: the sparse attention only reads the selected pools,
-        // so beyond the dense-equivalent region the per-token paged KV is
-        // replaced by one entry per `idx_kpool` tokens (device buffer, paged
-        // layout).  The engine already sized the paged pool for the dense
-        // region (model_profile::policy.kv_dense_tokens); reserve the dummy sink
-        // block and point the beyond-dense table entries at it.  GPU only:
-        // head_dim 256 and a device gather/attn path must exist.
-        q4x_.qsa.pooled = !cpu_mode && hp.head_dim == 256 && mp_ && mp_->policy.kv_dense_tokens > 0
-                          && si::env::i32("PF_QSA_POOL", mp_->policy.qsa_pool ? 1 : 0) != 0;
-        q4x_.qsa.dense_switch =
-                q4x_.qsa.pooled ? std::min(max_seq, si::env::i32("PF_QSA_DENSE", mp_->policy.kv_dense_tokens)) : 0;
-        if (q4x_.qsa.pooled) {
-            kv_pool_finalize();
-            if (si::env::flag("PF_Q4_QSADBG")) {
-                si::logf("[q4] QSA: pooled main K/V on, dense region %d tokens, %d pool/token\n",
-                        q4x_.qsa.dense_switch, q4_hp(hp).idx_kpool);
-            }
-        } else if (mp_ && mp_->policy.kv_dense_tokens > 0) {
-            si::logf("[q4] QSA: pooled main K/V OFF (cpu or head_dim %d); paged pool keeps every token\n",
-                    hp.head_dim);
-        }
-    }
+   }
     if (q4_hp(hp).ple_layer >= 0 && q4x_.engram_ram_mb_ > 0 && q4_hp(hp).ple_head_dim > 0) {
         const size_t row_bytes = (size_t)q4_hp(hp).ple_head_dim * sizeof(float) + sizeof(int32_t);
         size_t cap = (q4x_.engram_ram_mb_ * 1024ull * 1024ull) / row_bytes;
@@ -3516,13 +3495,6 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             ph1(dev, ph_t, t_ar, true);
             dbg_stats("Qrope", dev, QBUF, (size_t)n_tok * hp.n_head * 2 * hp.head_dim, 0);
             dbg_stats("Krope", dev, KBUF, (size_t)n_tok * hp.n_head_kv * hp.head_dim, 0);
-            // Pooled main K/V: KBUF/VBUF now hold this chunk's post-norm,
-            // post-RoPE K/V, so write one entry per completed pool before the
-            // sparse attention reads it.  Runs for dense rows too: a pool that
-            // completed below the switch is still selectable later.
-            if (!abl_nomix && q4x_.qsa.pooled) {
-                qsa_pool_flush(attn_idx, dev, KBUF, VBUF, n_tok, inf);
-            }
             ph_t = ph0(dev);
             const double q_c0 = qsatime ? now_ms() : 0.0;
             const bool qsa_done = !abl_nomix && q4x_.qsa.on && qsa_attention(attn_idx, L, dev, n_tok, inf, b.mixed, QBUF,

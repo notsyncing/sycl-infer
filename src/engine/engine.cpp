@@ -900,29 +900,6 @@ engine::engine(const engine_config & cfg)
             pool_cap = std::max(pool_cap, pc_max_states);
         }
         pool_initial = cfg.n_blocks;
-        // QSA pooling: only the dense-equivalent region keeps per-token K/V.
-        // Shrink the committed pool to `dense blocks * slots + one dummy block`
-        // (positions beyond it are mapped to the dummy and use the pooled copy).
-        if (mp_ && mp_->policy.kv_dense_tokens > 0 && mp_->policy.qsa_pool && !cpu_mode && m.hp.head_dim == 256
-            && si::env::i32("PF_QSA_POOL", mp_->policy.qsa_pool ? 1 : 0) != 0) {
-            // The dense region is the exact per-token KV, and therefore the
-            // deepest prefix the cache can checkpoint while pooling is on (the
-            // pooled positions share the dummy/pool blocks, which the prefix
-            // cache's one-node-per-block model cannot register).  The profile's
-            // value is the measured default; PF_QSA_DENSE is the A/B for a
-            // deployment that trades KV memory for deeper prefix reuse.
-            kv_dense_tokens_ = std::min(max_seq, si::env::i32("PF_QSA_DENSE", mp_->policy.kv_dense_tokens));
-            const int dense_blocks = (kv_dense_tokens_ + kBlockSize - 1) / kBlockSize;
-            const int slots = std::max(1, max_slots);
-            int cap = dense_blocks * slots + 1;
-            if (pc_enabled) {
-                cap = std::max(cap, pc_max_states);
-            }
-            pool_cap = cap;
-            if (cfg.n_blocks > pool_cap) {
-                pool_initial = pool_cap;
-            }
-        }
     }
     {
         const char * eg = si::env::str("PF_KV_GROW");

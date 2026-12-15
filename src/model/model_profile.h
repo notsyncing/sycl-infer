@@ -174,7 +174,6 @@ struct model_profile {
         bool ple_device = false;               // PF_Q4_PLE_DEV: PLE gate/apply on the device
         bool full_residency_slotmap = false;   // PF_Q4_FULLRES: identity expert slot map at full residency
         bool bank_q5k = false;                 // PF_Q4_BANK_Q5K: bank Q5_K routed gate/up planes
-        bool qsa_pool = false;                 // PF_QSA_POOL: pool main K/V past kv_dense_tokens (head_dim 256)
         // PF_QSA_SEL_DEV_DEPTH: first decoder position that uses the device QSA
         // selector (0 = host everywhere).  The host selector is O(depth).
         int qsa_sel_dev_depth = 0;
@@ -199,12 +198,6 @@ struct model_profile {
             int i4_above = 0;
         };
         kv_ctx_tier kv_tiers[3] = {};
-        // Per-token KV is only stored for the first `kv_dense_tokens` positions
-        // of a sequence; beyond it a QSA model stores one K/V per pool
-        // (idx_kpool tokens) and the sparse attention reads the pooled copy.
-        // 0 = keep the full per-token paged pool (no pooling).  This is the
-        // model's dense-equivalence budget, not a per-file/run fact.
-        int kv_dense_tokens = 0;
     } policy;
 
     // The vendor's recommended sampling for this architecture, from its model
