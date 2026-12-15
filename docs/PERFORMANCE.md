@@ -440,7 +440,7 @@ per-chunk re-upload apply.
 | `--ctx` | 1048576 | the model's window; KV is i4 by context tier |
 | `PF_QSA_POOL` | 1 | per-token KV would need ~5 GB/slot at 1M |
 | prefix-cache VRAM | 128 MB | **0 MB disables the cache**: `d_pc_states` lives in VRAM, so a RAM-only tier has no slot to restore into (measured 0 hits, 24 s repeats). 128 MB still leaves the bank fully resident, and repeats reuse 12576/12601 tokens (28 s -> 0.9 s) |
-| `PF_Q4_U4BANK` | 1 (profile default) | the fused gate/up bank is still the fastest prefill measured, 662-686 tok/s at 2k against 590-600 with it off, at equal decode (36.8 vs 37.9 ms) - even though dev 0 then holds 232 of 256 experts instead of 256 |
+| `PF_Q4_U4BANK` | 1 (profile default) | the fused gate/up bank is the faster prefill measured (662-686 vs 590-600 tok/s at 2k; decode equal, 36.8 vs 37.9 ms).  An earlier note here blamed it for a garbled long answer, but the llama.cpp reference produces the same fabricated/garbled content for that prompt with no expert bank at all, so it is a model-quality property of this 4-bit MoE, not the bank - do not re-derive it from a free-running stream |
 | `PF_HEAD_U4` / `PF_MOE_DOWN_I8` | 0 | device stores that compete with the hot bank for the same bytes; with them the bank dropped to 135-218 of 256 experts and the output degenerated |
 
 Prefill: **590-600 tok/s cold at 2k**, **946 tok/s warm at 2k** with full
