@@ -28,7 +28,8 @@
   → 输出队列。`n > 1` 时每个 choice 一个生产者线程（`server.cpp` 的 `run_text_choice` / `run_mm_choice` / `run_mtp_choice`）。
 * **多模态**（含任意媒体 part）：解码/预处理媒体 → 视觉/音频 tower → 在生产者线程 `engine::generate_mm`，
   **绕过调度器与前缀缓存**，`n` 个 choice 顺序生成。
-* **MTP**（`PF_MTP_SERVER=1` 且引擎开了 `--mtp`）：在生产者线程 `engine::generate`，**同样绕过调度器**；
+* **MTP**（`PF_MTP_SERVER=1` 且引擎开了 `--mtp`）：在生产者线程 `engine::generate_spec`，**同样绕过调度器**；
+  有架构自有循环时（`arch_ops::mtp_generate`，如 qwen4exp 的 NextN）走它，否则回落 `generate()`；
   见 §2.4 的 `mtp_direct` 门控与 §3.6。
 * **Pipeline**（`/v1/pipelines/{id}/run`，见 [22-pipelines.md](22-pipelines.md)）：
   独立的请求级多步编排路径，不进 `/v1/chat/completions` 的分派，也不假装成一个模型。
@@ -512,7 +513,9 @@ on /* PF_MTP_SERVER */ && e.mtp_on && n == 1 && !logprobs && (gp.temperature <= 
 ```
 
 * `PF_MTP_SERVER` **默认关**（`mtp_direct`，`server.cpp`）；`e.mtp_on` 需要启动时 `--mtp N` 且模型带
-  NextN 头 + 多设备 oneDNN int8 分区（见 `AGENTS.md` 的 MTP 一节）。
+  NextN 头（或 `spec.mtp_owned` 的模型自有头 + `PF_Q4_MTP_DRAFT_FILE` sidecar）+ 多设备 oneDNN int8
+  分区（见 `AGENTS.md` 的 MTP 一节）。命中的请求调用 `engine::generate_spec`：架构声明了
+  `mtp_generate` 钩子（qwen4exp）就跑架构自己的 draft/verify 循环，否则仍是通用 `generate_mtp`。
 * `n == 1 && !logprobs` 与 `greedy` 是必须的：MTP 的接受判据是“目标自身的下一 token 的精确相等”，
   采样目标需要 rejection sampling 才精确；而且这条路径拿不到 per-token 采样细节。
 * **默认关是测出来的**：MTP 是单序列循环，运行它等于在整个生成期占住 `engine::mtx`，一切都被串行化

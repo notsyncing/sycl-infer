@@ -991,7 +991,10 @@ MTP 层的 plan 是手工构造的 5 个 call（`build_mtp_plan`，`spec/mtp.cpp
 
 普通 `gen` 的 `generate_impl` 直接分配 KV 块，不用前缀缓存；若贪心请求被分流到
 `generate_mtp`，CLI 与启用了 `PF_MTP_SERVER=1` 的服务端 MTP 路径都会准入、逐批提交，
-并在退出时用 `pc_retire` 归还已缓存块的 pin。DFlash 不准入目标的前缀缓存，
+并在退出时用 `pc_retire` 归还已缓存块的 pin。服务端的 MTP 分支走 `engine::generate_spec`：
+架构声明了 `mtp_generate` 钩子（`spec.mtp_owned`，qwen4exp 的 NextN）就调用架构自己的
+draft/verify 循环，否则回落 `generate()`；通用 `generate_mtp` 现在只在 `spec.mtp` 为真时进入，
+模型自有 forward 不会误入。DFlash 不准入目标的前缀缓存，
 因为其草稿环尚无对应的已恢复状态。
 
 ### 12.7 cycle 的时间分解，以及 2x 是 acceptance 决定的

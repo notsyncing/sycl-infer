@@ -508,6 +508,14 @@ pool (8193 blocks/layer at 1M/kp=4, 64 MB K + 64 MB V per layer).
   chunk->decode boundary is exact.  The kernel reads the decode position from
   `step_info` when given, so a recorded decode graph replay advances the ring
   instead of freezing the record-time position.
+* **Lifetime.**  The pooled buffers are kept for the engine's lifetime, not
+  freed when a sequence ends: the recorded decode graphs bake their device
+  addresses in, so freeing and reallocating between requests left a graph
+  pointing at freed memory and the second request died with SIGSEGV inside
+  Level Zero's graph submission (`q4_replay_decode_graphs <- decode_batch <-
+  scheduler::loop`, traced with an LD_PRELOAD backtrace).  They are per
+  (layer, slot) and already allocated at their peak while a sequence runs, so
+  holding them costs nothing above that peak; teardown still releases them.
 * **Dense region.**  Per-token paged K/V is kept only for `pos < idx_top_k`
   (`model_profile::policy.kv_dense_tokens`); the engine sets `max_blocks` and
   the committed pool from it and maps positions past it to a reserved dummy
@@ -1346,7 +1354,9 @@ does not exist either: rebalancing the map (`0-21/22-39`, `0-16/17-39`) measured
 | `PF_QSA_TOPK_PAR=0` | on | single-work-group radix select instead of the multi-work-group exact top-k (byte-identical; the parallel form removes the O(depth)-on-one-EU wall at 1M); see §11 |
 | `PF_QSA_PF_SEL_DEV=0` | on | host sparse-prefill selector instead of the device one (16k/64k 531/473 vs 682/651 tok/s); see §11 |
 | `--mtp N` / `PF_Q4_MTP_DRAFT` / `PF_Q4_MTP_DRAFT_FILE` | off / off / – | qwen4exp MTP: draft count (CLI `--mtp`), bind the bundled NextN block, use a Q8_0 sidecar GGUF; see §12 |
-| `PF_Q4_MTP_GPU_DEV` / `PF_Q4_NOQSA` | 1 / off | device the draft runs on / force dense attention (an `--mtp` run sets it together with `PF_QSA_POOL=0`) |
+| `PF_Q4_MTP_GPU_DEV` / `PF_Q4_NOQSA` | 1 / off | device the draft runs on / force dense attention (an `--mtp` run sets it together with `PF_QSA_POOL=0` unless `PF_Q4_MTP_QSA=1`) |
+| `PF_Q4_MTP_QSA` / `PF_Q4_MTP_CAP` | off / 65536 | keep QSA (and pooled main K/V) in an MTP run / cap the draft ring's positions (longer sequences fall back to plain decode) |
+| `PF_Q4_U4_DECG=0` | on | restore the fused u4/cb4 GEMV in decode instead of the grouped kernel.  The GEMV is measurably wrong for this bank (FFCMP cos 0.000 at il 5/20 vs 0.99998 grouped) at ~9% less decode time; the grouped kernel is the default until it is fixed |
 | `PF_Q4_HIST=1`, `PF_Q4_TIME`, `PF_Q4_PHASE`, `PF_Q4_HCTIME`, `PF_Q4_HOT_TIME` | off | routing histogram / phase attribution |
 | `PF_Q4_PREFAULT=0` / `PF_Q4_NOPLE=1` / `PF_Q4_FFCMP=<layer>` | on / off / off | skip prefault / skip PLE / routed-FFN host oracle |
 
@@ -1560,7 +1570,7 @@ than 17 500.
 
 trunk 自带 `blk.40`（完整 HC/QSA/MoE 块）+ `nextn.{eh_proj,enorm,hnorm,hc_head_norm,down,up}`；loader 把它绑到 `qwen4exp_model_extras::draft_layer`（`m.layers` 之外，`n_layer` 仍 40），`PF_Q4_MTP_DRAFT=1` 才绑定/保留页，`PF_Q4_MTP_DRAFT_FILE=<mtp-*.gguf>` 用更锐利的 Q8_0 sidecar（trunk 的 Q4_K_M 头接受率是 no-go，40-55% step-0）。`--mtp N` 走模型自有直连路径：设备端 draft（一个 blk.40 块 + LM head，4-5 ms/token，argmax 与 host 参考一致；Q8_0 sidecar teacher-forced 接受率 62-83%/step），`q4_forward(mode=2, N+1)` verify 对 GDN/conv/PLE 历史 + 位置式 KV 做**精确回滚**（同状态自测 20/20，仅近 tie 分歧，margin<2）。draft 的逐流输入是 `eh_proj([enorm(emb(t_p)); hnorm(h_{p-1})])`，其中 `hnorm` 对整个 `hc*n_embd` 做**一次** RMS（对 stream 取均值会崩，37.5%→62-80%）。
 
-**关键性能点：** verify 不能用 prefill 的 M=8 expert tile 跑 3-5 个真实行——改用 decode 形状的 expert 核（`dec = (mode == 0) || q4_verify_on_`），verify 84 → 70 ms。**实测**（唯一文本，同配置两侧）：**k=4 1.47x @256**，k=3 1.24x @536 / 1.18x @1280，k=4 1.22x @2048（最佳 k 随深度）。残余 verify ~1.9 step **不是** expert 并集（那只有 ~2-3 ms/行），而是固定的 **oneDNN M>=2 int8 GEMM 惩罚**：M=1 走快 GEMV 类核，任何 M>=2 走通用 `jit:gemm`，40 层累计 ~28 ms 且基本与 M 无关（全驻留、M-pad 都中性；raw TB=8 反而 3x 更差；逐行 M=1 是 3x 带宽）。要再快需要原生 small-M int8 GEMM，所以 **~1.47x 是当前内核库的上限**。MTP 运行是 dense（`PF_QSA_POOL=0`/`PF_Q4_NOQSA=1`）；>2048 的 pooled-QSA 回滚未实现（会打印 divergence 警告）。
+**关键性能点：** verify 不能用 prefill 的 M=8 expert tile 跑 3-5 个真实行——改用 decode 形状的 expert 核（`dec = (mode == 0) || q4_verify_on_`），verify 84 → 70 ms。**实测**（唯一文本，同配置两侧）：**k=4 1.47x @256**，k=3 1.24x @536 / 1.18x @1280，k=4 1.22x @2048（最佳 k 随深度）。残余 verify ~1.9 step **不是** expert 并集（那只有 ~2-3 ms/行），而是固定的 **oneDNN M>=2 int8 GEMM 惩罚**：M=1 走快 GEMV 类核，任何 M>=2 走通用 `jit:gemm`，40 层累计 ~28 ms 且基本与 M 无关（全驻留、M-pad 都中性；raw TB=8 反而 3x 更差；逐行 M=1 是 3x 带宽）。要再快需要原生 small-M int8 GEMM，所以 **~1.47x 是当前内核库的上限**。MTP 运行默认是 dense（`PF_QSA_POOL=0`/`PF_Q4_NOQSA=1`）；`PF_Q4_MTP_QSA=1` 可保留 QSA（3k 提示下与 dense 输出一致）——分页部分按位置回滚，GDN/conv/PLE 的回滚是显式的。draft 的私有 KV ring 按位置分配，由 `PF_Q4_MTP_CAP`（默认 65536）封顶，超出时回退普通解码并打印一行（否则 1M `--ctx` 下会 `UR_RESULT_ERROR_OUT_OF_DEVICE_MEMORY`）。serve 路径在 `PF_MTP_SERVER=1` 且为单个 greedy 选择时，经 `engine::generate_spec`（`arch_ops::mtp_generate` 钩子）运行本架构自己的 draft/verify 循环。
 
 ## 解码命令图（`PF_Q4_DEC_GRAPH`）
 
