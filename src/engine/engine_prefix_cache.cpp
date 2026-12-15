@@ -583,10 +583,11 @@ int engine::pc_add_node(uint64_t chain, const int32_t * toks, int block, int dep
     if (pc_map_.count(chain)) {
         return -1;
     }
-    if (block < 0 || block >= (int)pc_block_node_.size()) {
-        return -1;
-    }
-    if (pc_block_node_[block] >= 0) {
+    // block < 0: the node owns no KV block.  That is how a pooled-QSA prefix
+    // is chained: positions past the dense region all map to the shared
+    // dummy/pool blocks, which cannot be owned one-node-per-block, and the
+    // pooled contents travel in the recurrent checkpoint instead.
+    if (block >= 0 && (block >= (int)pc_block_node_.size() || pc_block_node_[block] >= 0)) {
         return -1;
     }
     pc_node nd;
@@ -599,7 +600,9 @@ int engine::pc_add_node(uint64_t chain, const int32_t * toks, int block, int dep
     const int ni = (int)pc_nodes_.size();
     pc_nodes_.push_back(nd);
     pc_map_[chain] = ni;
-    pc_block_node_[block] = ni;
+    if (block >= 0) {
+        pc_block_node_[block] = ni;
+    }
     return ni;
 }
 
@@ -773,7 +776,9 @@ void engine::pc_evict_node(int ni) {
         }
     }
     pc_nodes_.pop_back();
-    free_block(nd.block);
+    if (nd.block >= 0) {
+        free_block(nd.block);
+    }
 }
 
 int engine::pc_evict_lru() {
@@ -1000,7 +1005,9 @@ int engine::pc_admit(int slot, const std::vector<int> & prompt, std::vector<int>
                 break;
             }
         }
-        blocks.push_back(pc_nodes_[ni].block);
+        if (pc_nodes_[ni].block >= 0) {
+            blocks.push_back(pc_nodes_[ni].block);
+        }
         reach++;
     }
     auto tier_has_state = [&](int b) {
@@ -1227,7 +1234,11 @@ void engine::pc_commit(int slot, const std::vector<int> & toks, const std::vecto
                     (unsigned long long)h, found);
         }
         if (found < 0) {
-            pc_add_node(h, tk, blocks[i], i + 1);
+            int blk = i < (int)blocks.size() ? blocks[i] : -1;
+            if (blk >= 0 && (blk >= (int)pc_block_node_.size() || pc_block_node_[blk] >= 0)) {
+                blk = -1; // shared pooled/dummy block: chain the node without it
+            }
+            pc_add_node(h, tk, blk, i + 1);
         }
         ps.chain = h;
         ps.registered = i + 1;

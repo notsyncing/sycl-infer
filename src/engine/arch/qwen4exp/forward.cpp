@@ -399,7 +399,8 @@ void engine::q4_alloc() {
         // head_dim 256 and a device gather/attn path must exist.
         q4x_.qsa.pooled = !cpu_mode && hp.head_dim == 256 && mp_ && mp_->policy.kv_dense_tokens > 0
                           && si::env::i32("PF_QSA_POOL", mp_->policy.qsa_pool ? 1 : 0) != 0;
-        q4x_.qsa.dense_switch = q4x_.qsa.pooled ? std::min(max_seq, mp_->policy.kv_dense_tokens) : 0;
+        q4x_.qsa.dense_switch =
+                q4x_.qsa.pooled ? std::min(max_seq, si::env::i32("PF_QSA_DENSE", mp_->policy.kv_dense_tokens)) : 0;
         if (q4x_.qsa.pooled) {
             kv_pool_finalize();
             if (si::env::flag("PF_Q4_QSADBG")) {
