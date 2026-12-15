@@ -379,10 +379,24 @@ void arch_ops_registry::q4_pc_resume_prefixes(engine & e, std::vector<int> & pre
     // q4_prefill_common caps its chunk at kMaxB*kMaxT (R), so an
     // oversized PF_Q4_PF_CHUNK still runs in 1024-token chunks.
     ch = std::min<int>(ch, kMaxB * kMaxT);
-    int ppos = ch;
-    while (ppos < L) {
-        prefixes.push_back(ppos);
-        ppos += ch;
+    // Each cold chunk is a mode-2 batch of whole kMaxT rows followed by a
+    // mode-1 tail.  The end of the mode-2 part is an exact resume point too:
+    // the checkpoint state is snapshotted at that batch's end, and on resume
+    // the suffix is the same tail with the same M as the cold run used.  It
+    // is also the only boundary most prompts ever reach (a 381-token prompt
+    // has full = 352 and no chunk boundary), so without it the cache never
+    // hits on a multi-partition map, where only these listed prefixes are
+    // eligible.
+    for (int ppos = 0; ppos < L; ppos += ch) {
+        if (ppos + ch < L) {
+            prefixes.push_back(ppos + ch);
+            continue;
+        }
+        const int c = L - ppos;
+        const int full = (c / kMaxT) * kMaxT;
+        if (full > 0 && ppos + full < L) {
+            prefixes.push_back(ppos + full);
+        }
     }
     prefixes.push_back(L);
 }

@@ -1940,10 +1940,15 @@ void engine::q4_prefill_common(const std::vector<int> & toks, int slot, int n, i
                 inf->pos[r] = 0;
                 inf->slot[r] = slot;
             }
-            // Only a full-width chunk ends on a boundary the cold run would
-            // have split at; a short mode-2 chunk (the 960-token remainder of a
-            // 3 032-token prompt) ends inside a chunk and is not resumable.
-            pc_capture(start + done, full, ((start + done) % CH) == 0 && (full % CH) == 0);
+            // Capture at the end of every full-width mode-2 batch that starts at
+            // a cold chunk boundary.  The batch always ends on a row boundary
+            // (full is a multiple of kMaxT), the recurrent state is snapshotted
+            // at the end of exactly this batch, and on resume the suffix starts
+            // with the same M the cold run used for it - so the checkpoint is
+            // exact.  The old `full % CH == 0` rule only captured whole
+            // CH-sized chunks, which made the cache miss almost every real
+            // prompt (a 381-token prompt captured nothing at all).
+            pc_capture(start + done, full, ((start + done) % CH) == 0);
             const bool last = (done + full == n);
             q4_forward(2, full, last);
             inf->pc_active = 0;

@@ -1186,6 +1186,7 @@ void engine::pc_capture_begin(int slot, const std::vector<int> & toks, int tok_o
     // boundary.  pc_state_take() evicts the LRU checkpoint when the pool is
     // full; iterate shallow->deep so the deepest slot is the most recent.
     const int nsel = std::min(nneed, std::max(pc_max_states, 0));
+    if (si::env::flag("PF_PC_DEBUG")) si::logf("[pcdbg] cap select nneed=%d nsel=%d\n", nneed, nsel);
     for (int k = nneed - nsel; k < nneed; k++) {
         const int st = pc_state_take();
         if (st < 0) {
@@ -1232,9 +1233,11 @@ void engine::pc_commit(int slot, const std::vector<int> & toks, const std::vecto
         ps.registered = i + 1;
     }
     // attach the checkpoints captured by this forward
+    if (pcdbg) si::logf("[pcdbg] attach pending=%zu\n", pc_pending_.size());
     for (auto & p : pc_pending_) {
         auto it = pc_map_.find(p.first);
         const int ni = it == pc_map_.end() ? -1 : it->second;
+        if (pcdbg) si::logf("[pcdbg] attach h=%llx ni=%d st=%d\n", (unsigned long long)p.first, ni, p.second);
         if (ni >= 0 && pc_nodes_[ni].state < 0) {
             pc_nodes_[ni].state = p.second;
             pc_state_owner[p.second] = ni;

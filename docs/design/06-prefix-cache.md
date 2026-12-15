@@ -212,9 +212,11 @@ prompt 都不会在环内别名，捕获不再有 32768-token 的上限（旧实
   （采样需要它的 logits）。旧实现要求 `(pos0+n)%32==0`，于是 633-token 单批一个检查点都不
   留、1024+309 只留 1024；现在只要 batch 里完成了一个完整块就留最深的那个。conv 在
   `cap_b*32` 结束的那个 row 上写窗口（`pc_row_slot[cap_b] >= 0` 时 `last_row_only` 也处理
-  非末行），所以两个状态是配套的。**qwen4exp 例外**：它只在自己的 cold chunk 边界恢复，
-  `pc_block_aligned_capture` 钩子返回 true（generic 行为返回空），此时保留旧的“批次必须结束在
-  32 块上”规则，最后的不完整 chunk 不捕获。
+  非末行），所以两个状态是配套的。**qwen4exp 例外**：`pc_block_aligned_capture` 钩子返回 true（generic 行为返回空），
+  保留“批次必须结束在 32 块上”的规则。它的 mode-2 批次本来就按 kMaxT=32 行推进、在行边界结束，
+  所以 `q4_prefill_common` 只在整段 mode-2 批次结束处捕获（`(start+done)%CH==0`），并把该批次末尾
+  也列入 `pc_resume_prefixes` 的可恢复边界。此前完整批次要求 `full%CH==0`（必须是整个 chunk），
+  于是 381-token 这样的常见提示一个检查点都不留，多卡映射下（只允许白名单边界）前缀缓存等于失效。
 * 从 `ps.chain` 向前走，收集**缺节点或缺状态**的边界到 `need`。
 * 取 `nsel = min(nneed, pc_max_states)` 个槽。选的是**最深**的 `nsel` 个（`k` 从 `nneed-nsel` 到
   `nneed`），因为后续请求从最深匹配边界恢复；分配时仍**浅→深**迭代，于是最深的槽最新
