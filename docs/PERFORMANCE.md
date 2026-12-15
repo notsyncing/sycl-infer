@@ -427,6 +427,27 @@ to 64k) and decays with **i8** (i8 dequantizes KV per key in the ungraphed atten
 f16 up to 64k for exactly this.  A `qwen4exp` forward is `max_decode_rows 1` and serialises rows
 (N=2 measures 261 ms/step), so only the one-stream column is meaningful.
 
+### 4.4.3.1a 2x A770 deployment defaults (measured 2026-12-15)
+
+The best configuration found on this box, all measured here: 1M `--ctx`, pooled
+main K/V, the prefix cache with **128 MB** of VRAM (2 checkpoints; its state pool
+must live in VRAM, see below), and the expert bank given every remaining byte.
+`40/40` layers hold all 256 experts, so the static identity map and the zero
+per-chunk re-upload apply.
+
+| setting | value | why |
+|---|---|---|
+| `--ctx` | 1048576 | the model's window; KV is i4 by context tier |
+| `PF_QSA_POOL` | 1 | per-token KV would need ~5 GB/slot at 1M |
+| prefix-cache VRAM | 128 MB | **0 MB disables the cache**: `d_pc_states` lives in VRAM, so a RAM-only tier has no slot to restore into (measured 0 hits, 24 s repeats). 128 MB still leaves the bank fully resident, and repeats reuse 12576/12601 tokens (28 s -> 0.9 s) |
+| `PF_Q4_U4BANK` | 1 (profile default) | the fused gate/up bank is still the fastest prefill measured, 662-686 tok/s at 2k against 590-600 with it off, at equal decode (36.8 vs 37.9 ms) - even though dev 0 then holds 232 of 256 experts instead of 256 |
+| `PF_HEAD_U4` / `PF_MOE_DOWN_I8` | 0 | device stores that compete with the hot bank for the same bytes; with them the bank dropped to 135-218 of 256 experts and the output degenerated |
+
+Prefill: **590-600 tok/s cold at 2k**, **946 tok/s warm at 2k** with full
+residency (the documented 991).  Decode: **31-39 ms/token** (documented
+34-42).  A full 1M-token prefill completes at ~107 tok/s average (2.6 h), a
+301k request at 222 tok/s, a 98k one at 381.
+
 ### 4.4.3.2 Where the time goes vs the hardware roofline
 
 Model weight bytes (decoded): **20.7 GB experts + 2.05 GB dense + 0.89 GB head = 23.6 GB**.

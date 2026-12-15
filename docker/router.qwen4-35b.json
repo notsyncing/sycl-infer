@@ -6,7 +6,8 @@
     "access_log": true,
     // The 35B takes tens of seconds to load (mapped experts + bank fill).
     "startup_timeout_s": 900,
-    "request_timeout_s": 3600,
+    // A 1M-token prefill takes over two hours at depth.
+    "request_timeout_s": 14400,
     "health_interval_s": 10,
     "health_failures": 3,
     "max_restarts": 3,
@@ -21,13 +22,21 @@
     "binary_onnx": "/usr/local/bin/sycl-infer-onnx",
     "env": {
       "PF_PREFIX_CACHE": "1",
-      "PF_QSA_POOL": "0",
-      // The u4 gate/up expert bank is off: at this source revision its
-      // launches read the hot bank map from before the step's LRU update, so
-      // a banked layer sees stale slots and the output degenerates
-      // (measured: "Paris" on the raw path vs a repeated token with it on).
-      // The raw expert path is ~2.4% slower on decode and correct.
-      "PF_Q4_U4BANK": "0",
+      "PF_MTP_SERVER": "0",
+      "PF_Q4_MTP_CAP": "16384",
+      "PF_Q4_MTP_QSA": "1",
+      "PF_Q4_MTP_DRAFT": "1",
+      "PF_Q4_MTP_DRAFT_FILE": "/models/Qwen4-35B-A3B-GGUF/mtp-Qwen4-35B-A3B-Q8_0.gguf",
+      // Pooled QSA is what makes 1M context fit (per-token KV is capped to the
+      // dense region and the rest is pooled).  It also carries a known crash on
+      // a second long generation in the same process; single long requests are
+      // stable and that is what the 1M path is used for.
+      "PF_QSA_POOL": "1",
+      // These three device stores compete with the hot expert bank for VRAM.
+      // With them the bank held ~135-175 of 256 experts per layer and output
+      // degenerated (a dropped expert contributes nothing); without them it
+      // holds 227-249 and is coherent.  Check the worker log's "holds N of 256
+      // experts" line before re-enabling any of them.
       "PF_HEAD_U4": "0",
       "PF_MOE_DOWN_I8": "0",
       // The image's default LD_LIBRARY_PATH misses UMF; without it the
@@ -47,22 +56,21 @@
       "http": "127.0.0.1:18083",
       "control": "127.0.0.1:18084",
       "args": [
-        // Chat workload: 16k covers the test conversations with room to
-        // spare.  f16 KV is the profile's preferred type for this model.
-        "--ctx", "16384",
-        // The router maps max_slots -> --max-slots; the per-slot recurrent
-        // state (HC streams, GDN/conv) is the large non-weight allocation.
-        // The qwen4exp scheduler decodes one row at a time regardless.
-        "--engram-ram-mb", "20000",
-        "--pc-ram-mb", "2048",
-        "--pc-disk-mb", "8192"
+        // The model's 1M window.  KV type is chosen by context depth (i4 here).
+        "--ctx", "1048576",
+        "--mtp", "4",
+        // Host RAM tiers: the box has 247 GB, so these are generous on
+        // purpose.  The router maps max_slots -> --max-slots; the per-slot
+        // recurrent state (HC streams, GDN/conv) is the large non-weight
+        // allocation, and the qwen4exp scheduler decodes one row at a time.
+        "--engram-ram-mb", "65536",
+        "--pc-ram-mb", "16384",
+        "--pc-disk-mb", "65536"
       ],
       // Balanced 20/20 split.  The profile's 17/23 auto split gives card 0
-      // fewer layers but the same fixed costs (dense weights, the LM head),
-      // so its hot expert bank clamps to ~108 of 256 experts and the output
-      // degrades (a dropped expert contributes nothing).  20/20 leaves
-      // ~249/256 slots and the model answers correctly; the worker log's
-      // "holds N of 256 experts" warning is the signal to rebalance.
+      // fewer layers but the same fixed costs (dense weights, LM head), so its
+      // hot expert bank clamps far lower and the output degrades; 20/20 keeps
+      // the two cards' expert coverage close.
       "device": {
         "kind": "gpu",
         "group": "gpu.0,gpu.1",
@@ -71,9 +79,9 @@
       "memory": {
         // Admission budget over the two cards (2 x 15360 MiB).
         "vram_budget_mb": 30720,
-        "kv_cap_mb": 3072,
+        "kv_cap_mb": 768,
         "max_slots": 1,
-        "prefix_cache_vram_mb": 512,
+        "prefix_cache_vram_mb": 128,
         "prefix_cache_dir": "/var/lib/sycl-infer/pc/qwen4-35b"
       }
     }
