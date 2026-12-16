@@ -748,6 +748,8 @@ register tile keeps the lane k-order (`lane+32*r`, r ascending) and the GEMV but
 are **bit-identical** (`PF_MOE_RT_CHK=1`: bad=0/131072 maxdiff=0, ids/wts bad=0/4096) and loads
 the weight row once for 4 tokens.  Router segment **44.4 -> 30.5 ms** (40 layers).
 MT=2x8 is also instantiated (EB=8 threshold); MT=1 stays the fallback for non-divisible rows.
+MT=8x2 (same 16 accumulators, half the weight L2 traffic but 8 x loads/r) is bit-identical and
+measured slower (router 35.7 ms vs 30.5 ms), so 4x4 is the default.
 The attention online-softmax branch (`dot>m` warp-uniform, skips `exp(0)`) cut attention core
 50.8 -> 45.9 ms.  Remaining rejected in this round: GDN 32-token `bt/g` broadcast (123.4 ms,
 identical; transcendentals hidden) and Q5 int8 gate/up (no gain, see above).
