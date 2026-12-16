@@ -464,7 +464,11 @@ Q5_K on 32-39; down Q5_K on 0-31 (Q5_1/Q8_0 elsewhere) and Q6_K on the last eigh
 **Measured configuration** (2x A770, AOT Release `acm-g10`, oneDNN 2026.1): `--max-slots 1`,
 `--engram-ram-mb 65536`, `PF_PREFIX_CACHE=0`, `PF_HEAD_U4=0`, `PF_MOE_DOWN_I8=0`,
 `PF_Q4_DEC_GRAPH=0`, the deployment's balanced `0-19:gpu.0,20-39:gpu.1` map, and KV auto by
-context (f16 <= 64k, i8 > 64k, i4 > 256k; an explicit `--kv-type` wins).  Without
+context (f16 <= 64k, i8 > 64k, i4 > 256k; an explicit `--kv-type` wins).  `PF_PREFIX_CACHE=0`
+is the benchmark convention here (fresh prompts each cell); the deployed service leaves the
+profile's prefix cache **enabled** (`policy.prefix_cache=true`, 16 GiB RAM / 64 GiB disk /
+128 MiB VRAM tier; checkpoint states are host USM in the multi-device path and do not compete
+with the full-resident bank).  Without
 `--moe-vram-mb` the profile's `auto_capacity` fills each card: every cell below holds
 **40/40 layers x 256/256 experts** (static identity slot map) and packs the u4 gate/up bank.
 The deployment's 1M-context cell uses i4 KV (5120 MiB total) and declines the u4 bank (its
