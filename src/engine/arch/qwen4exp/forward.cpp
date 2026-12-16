@@ -1924,7 +1924,7 @@ void engine::q4_prefill_common(const std::vector<int> & toks, int slot, int n, i
     // experts its first batch does not find resident.  So the bank keeps the
     // large batch the whole-layer bank and the host path already use, and
     // PF_Q4_PF_CHUNK stays as the A/B override.
-    int CH = kMaxB * kMaxT;
+    int CH = (mp_ && mp_->policy.prefill_chunk > 0) ? mp_->policy.prefill_chunk : (kMaxB * kMaxT);
     if (q4x_.q4_hot_ && pfc) {
         CH = std::max(kMaxT, atoi(pfc));
     }

@@ -106,6 +106,11 @@ struct model_profile {
         // routed weight read doubles and batching measured 0.85x.
         int max_decode_rows = 0;
         prefill_kind prefill = prefill_kind::chunk32;
+        // Cold prefill chunk stride in tokens for a model that chunks its own
+        // prefill (0 = no fixed grid; the generic chunker picks by length).
+        // Prefix-cache checkpoints capture and resume only on multiples of this
+        // stride so the resumed suffix replays the same batch shapes (M).
+        int prefill_chunk = 0;
         // Can the checkpoint/blob represent this model's per-slot state?
         bool prefix_cache = true;
         // Synthesise a layer map when none was given (a split GGUF cannot use

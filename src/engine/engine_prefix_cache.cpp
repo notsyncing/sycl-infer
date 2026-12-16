@@ -1050,12 +1050,18 @@ int engine::pc_admit(int slot, const std::vector<int> & prompt, std::vector<int>
             }
         }
         // Keep Pass 1's deepest resumable boundary when it is not one of the
-        // cold split prefixes (see the comment above).  A multi-partition
-        // layer map stays on the exact aligned-only rule.
+        // cold split prefixes (see the comment above).  A model with a fixed
+        // cold chunk grid resumes only on that grid (a checkpoint outside it
+        // would replay suffix batches with a different M); models without a
+        // fixed grid keep the old fallback (multi-partition stays strict).
         const bool multi_partition = multi_dev && dev_queues_.size() > 1;
+        const int chunk_stride = pc_chunk_tokens();
         const char * reason = "cold-prefix";
         if (aligned > 0) {
             deep = aligned;
+        } else if (chunk_stride > 0) {
+            deep = 0;
+            reason = "no-chunk-aligned-prefix";
         } else if (multi_partition) {
             deep = 0;
             reason = "multidev-no-cold-prefix";
@@ -1243,6 +1249,10 @@ void engine::pc_capture_begin(int slot, const std::vector<int> & toks, int tok_o
         } else if (pos0 + n >= (int)toks.size()) {
             cap_b = ((int)toks.size() - 1) / kBlockSize; // leave the final token
         }
+    }
+    const int stride = pc_chunk_tokens();
+    if (stride > 0 && (cap_b * kBlockSize) % stride != 0) {
+        return;
     }
     if (cap_b <= first) {
         return;

@@ -8,6 +8,7 @@
 #include "arch/qwen4exp/hparams.h"
 #include "arch/qwen4exp/mtp.h"
 #include "arch/registry_internal.h"
+#include "common/env.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -369,39 +370,15 @@ void arch_ops_registry::q4_pc_clear(engine & e, int st) {
 
 void arch_ops_registry::q4_pc_resume_prefixes(engine & e, std::vector<int> & prefixes, int L) {
     prefixes.push_back(0);
-    // qwen4exp chunks its own prefill at a fixed size (kMaxB*kMaxT,
-    // or PF_Q4_PF_CHUNK when the expert bank is active).  Resuming at
-    // one of those boundaries replays the exact suffix batching the
-    // cold run used; resuming at an arbitrary 32-token boundary would
-    // prefill the remainder in a differently sized batch and change M,
-    // which moves the activation quantization and can flip a near tie.
-    int ch = kMaxB * kMaxT;
-    if (e.q4x_.q4_hot_) {
-        if (const char * ev = si::env::str("PF_Q4_PF_CHUNK")) {
-            ch = std::max(kMaxT, atoi(ev));
-        }
-    }
-    ch = std::max(kMaxT, (ch / kMaxT) * kMaxT);
-    // q4_prefill_common caps its chunk at kMaxB*kMaxT (R), so an
-    // oversized PF_Q4_PF_CHUNK still runs in 1024-token chunks.
-    ch = std::min<int>(ch, kMaxB * kMaxT);
-    // Each cold chunk is a mode-2 batch of whole kMaxT rows followed by a
-    // mode-1 tail.  The end of the mode-2 part is an exact resume point too:
-    // the checkpoint state is snapshotted at that batch's end, and on resume
-    // the suffix is the same tail with the same M as the cold run used.  It
-    // is also the only boundary most prompts ever reach (a 381-token prompt
-    // has full = 352 and no chunk boundary), so without it the cache never
-    // hits on a multi-partition map, where only these listed prefixes are
-    // eligible.
+    // Only the model's cold chunk grid is resumable: resuming inside a chunk
+    // (for example at the complete-block end of the final partial chunk) would
+    // replay the suffix with a different batch M than a cold run.
+    const int ch = e.pc_chunk_tokens() > 0 ? e.pc_chunk_tokens() : (kMaxB * kMaxT);
     for (int ppos = 0; ppos < L; ppos += ch) {
         if (ppos + ch < L) {
             prefixes.push_back(ppos + ch);
-            continue;
-        }
-        const int c = L - ppos;
-        const int full = (c / kMaxT) * kMaxT;
-        if (full > 0 && ppos + full < L) {
-            prefixes.push_back(ppos + full);
+        } else {
+            break;
         }
     }
     prefixes.push_back(L);

@@ -204,6 +204,8 @@ struct engine {
     // The single predicate every dispatch site uses; the profile's `fwd` is the
     // only source, there is no per-model flag left.
     bool hc_fwd() const { return mp_ && mp_->fwd == model_profile::fwd_kind::hc_ple_qsa; }
+    // Fixed cold prefill chunk stride declared by the model profile (0 = none).
+    int pc_chunk_tokens() const { return mp_ && mp_->policy.prefill_chunk > 0 ? mp_->policy.prefill_chunk : 0; }
     // DeepSeek-V4.1-Flash owns a completely different forward (MLA + compressed
     // cross-layer KV + DSA + mHC + Engram).  It has no paged KV pool and no
     // seg_plan; its arch_ops row declares both facts and generate_impl hands the
