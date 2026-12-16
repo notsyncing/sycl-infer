@@ -32,7 +32,9 @@ static const profile iris_xe = {
         "trusting these for bandwidth-sensitive work.  THE moe.* GROUP AND THE "
         "shape.w4_rows_per_wg / q8_rows / f32_rows FIELDS ARE ALSO INHERITED AND "
         "UNMEASURED HERE; the expert tile and the K-split thresholds were picked on a "
-        "512-EU card.",
+        "512-EU card.  The caps.* workarounds are INHERITED from arc_a770; "
+        "moe.dpas_expert is 0 because Xe-LP has no DPAS unit, and moe.tiled_wide "
+        "is 0 because the wide tile is a Xe2 shape.",
 
     // measured (sycl): 96 EUs is 1/5.3 of an A770, and the max work-group is HALF
     // it -- 512, not 1024, which is load-bearing (see shape.rmsnorm_wg).
@@ -160,6 +162,23 @@ static const profile iris_xe = {
         .sb128 = 0,      // PF_MOE_SB128: off until an end-to-end A/B pins it
         .grp_bn = 128,   // INHERITED from the pre-BN-tile default (not re-measured on this card)
         .w4_qfuse = 0,
+        // Xe-LP has no XMX/DPAS unit (has_dpas = 0 above), so the DPAS
+        // expert path can neither build nor run here; the profile default is 0
+        // and the use site also gates on has_dpas_for_queue().
+        .dpas_expert = 0,
+        // INHERITED (unmeasured here): the wide BN=512 tile is a Xe2 shape.
+        .tiled_wide = 0,
+    },
+
+    // INHERITED from the A770, unmeasured on this part: PLE device apply, the
+    // persistent descriptor ring, the free-memory bank clamp and the fused u4
+    // gate/up bank are left at the A770's safe values (no evidence of the Xe2
+    // faults here).  Each remains env-overridable for an A/B.
+    .caps = {
+        .ple_device = 1,
+        .desc_ring = 1,
+        .trust_free_mem = 1,
+        .u4_bank = 1,
     },
 };
 

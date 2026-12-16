@@ -7,6 +7,7 @@
 #include <sycl/sycl.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -15,6 +16,8 @@
 #include <vector>
 
 #include "kernels.h"
+#include "common/env.h"
+#include "device/device_profile.h"
 #include "quant.h"
 #include "w4.h"
 #include "cpu_types.h"
@@ -44,7 +47,7 @@ static float rnd(int i, float scale = 2.0f) {
     return ((float)((h >> 8) & 0xffff) / 32768.0f - 1.0f) * scale;
 }
 static float silu_(float v) { return v / (1.0f + std::exp(-v)); }
-template <typename T> static T * dev(queue & q, size_t n) { return malloc_device<T>(n, q); }
+template <typename T> static T * dalloc(queue & q, size_t n) { return malloc_device<T>(n, q); }
 template <typename T> static void up(queue & q, T * d, const std::vector<T> & h) {
     q.memcpy(d, h.data(), h.size() * sizeof(T)).wait();
 }
@@ -109,11 +112,11 @@ static void test_i8_down(queue & q) {
     std::vector<float> x((size_t)K);
     for (size_t i = 0; i < x.size(); i++) x[i] = rnd((int)i + 100);
     act a = make_act(x, K);
-    uint8_t * d_bank = dev<uint8_t>(q, bank.size());
-    int32_t * d_ids = dev<int32_t>(q, 1);
-    int8_t * d_xq = dev<int8_t>(q, K);
-    uint16_t * d_asa = dev<uint16_t>(q, ng);
-    float * d_xs = dev<float>(q, ng), *d_out = dev<float>(q, (size_t)N);
+    uint8_t * d_bank = dalloc<uint8_t>(q, bank.size());
+    int32_t * d_ids = dalloc<int32_t>(q, 1);
+    int8_t * d_xq = dalloc<int8_t>(q, K);
+    uint16_t * d_asa = dalloc<uint16_t>(q, ng);
+    float * d_xs = dalloc<float>(q, ng), *d_out = dalloc<float>(q, (size_t)N);
     up(q, d_bank, bank); up(q, d_ids, std::vector<int32_t>{0}); up(q, d_xq, a.xq); up(q, d_asa, a.asa); up(q, d_xs, a.xs);
     moe_i8_gemv_down_launch(q, d_bank, bank.size(), d_ids, 1, d_xq, d_asa, d_xs, K, N, d_out, N);
     std::vector<float> got(N), exp(N, 0.f);
@@ -148,11 +151,11 @@ static void test_u4_gemv_and_grouped(queue & q) {
     std::vector<float> x((size_t)K);
     for (size_t i = 0; i < x.size(); i++) x[i] = rnd((int)i + 400);
     act a = make_act(x, K);
-    uint8_t * d_bank = dev<uint8_t>(q, bank.size());
-    int32_t * d_ids = dev<int32_t>(q, 1), *d_slot = dev<int32_t>(q, 1);
-    int8_t * d_xq = dev<int8_t>(q, K);
-    uint16_t * d_asa = dev<uint16_t>(q, ng);
-    float * d_xs = dev<float>(q, ng), *d_out = dev<float>(q, (size_t)N), *d_outg = dev<float>(q, (size_t)N);
+    uint8_t * d_bank = dalloc<uint8_t>(q, bank.size());
+    int32_t * d_ids = dalloc<int32_t>(q, 1), *d_slot = dalloc<int32_t>(q, 1);
+    int8_t * d_xq = dalloc<int8_t>(q, K);
+    uint16_t * d_asa = dalloc<uint16_t>(q, ng);
+    float * d_xs = dalloc<float>(q, ng), *d_out = dalloc<float>(q, (size_t)N), *d_outg = dalloc<float>(q, (size_t)N);
     up(q, d_bank, bank); up(q, d_ids, std::vector<int32_t>{0}); up(q, d_slot, std::vector<int32_t>{0});
     up(q, d_xq, a.xq); up(q, d_asa, a.asa); up(q, d_xs, a.xs);
     moe_u4_gemv_launch(q, d_bank, plane, d_slot, d_ids, 1, d_xq, d_asa, d_xs, K, N, d_out, N, nullptr, 0);
@@ -177,8 +180,8 @@ static void test_u4_gemv_and_grouped(queue & q) {
     check_f32("moe_u4_gemv_launch", got, exp, 1e-5, 1e-3);
 
     // grouped u4: the same bank, one expert, one pair, compared with the GEMV.
-    int32_t * d_off = dev<int32_t>(q, 2), *d_pair = dev<int32_t>(q, 1), *d_active = dev<int32_t>(q, 1),
-            *d_nact = dev<int32_t>(q, 1);
+    int32_t * d_off = dalloc<int32_t>(q, 2), *d_pair = dalloc<int32_t>(q, 1), *d_active = dalloc<int32_t>(q, 1),
+            *d_nact = dalloc<int32_t>(q, 1);
     up(q, d_off, std::vector<int32_t>{0, 1}); up(q, d_pair, std::vector<int32_t>{0});
     up(q, d_active, std::vector<int32_t>{0}); up(q, d_nact, std::vector<int32_t>{1});
     const bool ok = moe_grp_u4_launch(q, d_bank, plane, d_off, d_pair, d_active, d_nact, 1, d_xq, d_asa, d_xs, d_outg,
@@ -247,12 +250,12 @@ static void test_u4_gemv_fused(queue & q) {
         std::memcpy(asa.data() + (size_t)t * ng, a.asa.data(), (size_t)ng * 2);
         std::memcpy(xs.data() + (size_t)t * ng, a.xs.data(), (size_t)ng * sizeof(float));
     }
-    uint8_t * d_bank = dev<uint8_t>(q, bank.size());
-    int32_t * d_ids = dev<int32_t>(q, np);
-    int8_t * d_xq = dev<int8_t>(q, xq.size());
-    uint16_t * d_asa = dev<uint16_t>(q, asa.size());
-    float * d_xs = dev<float>(q, xs.size());
-    float * d_out = dev<float>(q, (size_t)np * N);
+    uint8_t * d_bank = dalloc<uint8_t>(q, bank.size());
+    int32_t * d_ids = dalloc<int32_t>(q, np);
+    int8_t * d_xq = dalloc<int8_t>(q, xq.size());
+    uint16_t * d_asa = dalloc<uint16_t>(q, asa.size());
+    float * d_xs = dalloc<float>(q, xs.size());
+    float * d_out = dalloc<float>(q, (size_t)np * N);
     up(q, d_bank, bank); up(q, d_ids, ids); up(q, d_xq, xq); up(q, d_asa, asa); up(q, d_xs, xs);
 
     auto ref = [&](int p, int slot) {
@@ -285,7 +288,7 @@ static void test_u4_gemv_fused(queue & q) {
         std::vector<int32_t> sm{0, 1};
         if (use_map) {
             sm = {1, 0};
-            d_sm = dev<int32_t>(q, 2);
+            d_sm = dalloc<int32_t>(q, 2);
             up(q, d_sm, sm);
         }
         moe_u4_gemv_launch(q, d_bank, pl, d_sm, d_ids, np, d_xq, d_asa, d_xs, K, N, d_out, N, nullptr, top_k);
@@ -320,19 +323,19 @@ static void test_native_down(queue & q) {
     std::vector<float> x((size_t)K);
     for (size_t i = 0; i < x.size(); i++) x[i] = rnd((int)i + 900);
     act a = make_act(x, K);
-    int32_t * d_off = dev<int32_t>(q, 2), *d_pair = dev<int32_t>(q, 1), *d_act = dev<int32_t>(q, 1),
-            *d_nact = dev<int32_t>(q, 1), *d_smap = dev<int32_t>(q, 1);
+    int32_t * d_off = dalloc<int32_t>(q, 2), *d_pair = dalloc<int32_t>(q, 1), *d_act = dalloc<int32_t>(q, 1),
+            *d_nact = dalloc<int32_t>(q, 1), *d_smap = dalloc<int32_t>(q, 1);
     up(q, d_off, std::vector<int32_t>{0, 1}); up(q, d_pair, std::vector<int32_t>{0});
     up(q, d_act, std::vector<int32_t>{0}); up(q, d_nact, std::vector<int32_t>{1}); up(q, d_smap, std::vector<int32_t>{0});
-    int8_t * d_xq = dev<int8_t>(q, K);
-    uint16_t * d_asa = dev<uint16_t>(q, ng);
-    float * d_xs = dev<float>(q, ng), *d_acc = dev<float>(q, (size_t)N);
+    int8_t * d_xq = dalloc<int8_t>(q, K);
+    uint16_t * d_asa = dalloc<uint16_t>(q, ng);
+    float * d_xs = dalloc<float>(q, ng), *d_acc = dalloc<float>(q, (size_t)N);
     up(q, d_xq, a.xq); up(q, d_asa, a.asa); up(q, d_xs, a.xs);
 
     // raw Q5_1
     std::vector<uint8_t> bank5((size_t)N * ng * sizeof(block_q5_1));
     std::memcpy(bank5.data(), q5.data(), bank5.size());
-    uint8_t * d_b5 = dev<uint8_t>(q, bank5.size());
+    uint8_t * d_b5 = dalloc<uint8_t>(q, bank5.size());
     up(q, d_b5, bank5);
     moe_down_q5_1_launch(q, d_b5, d_smap, bank5.size(), d_off, d_pair, d_act, d_nact, 1, 1, 1, d_xq, d_asa, d_xs,
                          d_acc, N, N, K);
@@ -359,7 +362,7 @@ static void test_native_down(queue & q) {
     // panel repack: same numbers by contract
     std::vector<uint8_t> packed((size_t)N * (ng / 4) * 96);
     q5_1_sb_pack(q5.data(), K, N, 1, packed.data());
-    uint8_t * d_bp = dev<uint8_t>(q, packed.size());
+    uint8_t * d_bp = dalloc<uint8_t>(q, packed.size());
     up(q, d_bp, packed);
     moe_down_q5_1_sb_launch(q, d_bp, d_smap, packed.size(), d_off, d_pair, d_act, d_nact, 1, 1, 1, d_xq, d_asa, d_xs,
                             d_acc, N, N, K);
@@ -370,7 +373,7 @@ static void test_native_down(queue & q) {
     // Q8_0
     std::vector<uint8_t> bank8((size_t)N * ng * sizeof(block_q8_0));
     std::memcpy(bank8.data(), q8.data(), bank8.size());
-    uint8_t * d_b8 = dev<uint8_t>(q, bank8.size());
+    uint8_t * d_b8 = dalloc<uint8_t>(q, bank8.size());
     up(q, d_b8, bank8);
     moe_down_q8_0_launch(q, d_b8, d_smap, bank8.size(), d_off, d_pair, d_act, d_nact, 1, 1, 1, d_xq, d_asa, d_xs,
                          d_acc, N, N, K);
@@ -401,20 +404,20 @@ static void test_grouped_gate_up(queue & q) {
     std::vector<float> x((size_t)K);
     for (size_t i = 0; i < x.size(); i++) x[i] = rnd((int)i + 1200);
     act a = make_act(x, K);
-    uint8_t * d_g = dev<uint8_t>(q, g.size() * sizeof(block_q4_K));
-    uint8_t * d_u = dev<uint8_t>(q, u.size() * sizeof(block_q4_K));
+    uint8_t * d_g = dalloc<uint8_t>(q, g.size() * sizeof(block_q4_K));
+    uint8_t * d_u = dalloc<uint8_t>(q, u.size() * sizeof(block_q4_K));
     q.memcpy(d_g, g.data(), g.size() * sizeof(block_q4_K)).wait();
     q.memcpy(d_u, u.data(), u.size() * sizeof(block_q4_K)).wait();
-    int32_t * d_off = dev<int32_t>(q, 2), *d_pair = dev<int32_t>(q, 1), *d_act = dev<int32_t>(q, 1),
-            *d_nact = dev<int32_t>(q, 1), *d_smap = dev<int32_t>(q, 1);
+    int32_t * d_off = dalloc<int32_t>(q, 2), *d_pair = dalloc<int32_t>(q, 1), *d_act = dalloc<int32_t>(q, 1),
+            *d_nact = dalloc<int32_t>(q, 1), *d_smap = dalloc<int32_t>(q, 1);
     up(q, d_off, std::vector<int32_t>{0, 1}); up(q, d_pair, std::vector<int32_t>{0});
     up(q, d_act, std::vector<int32_t>{0}); up(q, d_nact, std::vector<int32_t>{1}); up(q, d_smap, std::vector<int32_t>{0});
-    int8_t * d_xq = dev<int8_t>(q, K);
-    uint16_t * d_asa = dev<uint16_t>(q, K / 32);
-    float * d_xs = dev<float>(q, K / 32);
+    int8_t * d_xq = dalloc<int8_t>(q, K);
+    uint16_t * d_asa = dalloc<uint16_t>(q, K / 32);
+    float * d_xs = dalloc<float>(q, K / 32);
     up(q, d_xq, a.xq); up(q, d_asa, a.asa); up(q, d_xs, a.xs);
     const size_t plane = (size_t)N * row_bytes;
-    float * d_h = dev<float>(q, (size_t)N);
+    float * d_h = dalloc<float>(q, (size_t)N);
     const bool ok = moe_grp_gate_up_launch(q, d_g, d_u, d_smap, plane, plane, d_off, d_pair, d_act, d_nact, 1, 1, 1,
                                            d_xq, d_asa, d_xs, d_h, N, K, N, 1, 12, 12, true);
     if (!ok) {
@@ -472,13 +475,13 @@ static void test_cb4_grouped(queue & q) {
     std::vector<float> x((size_t)K);
     for (size_t i = 0; i < x.size(); i++) x[i] = rnd((int)i + 900);
     act a = make_act(x, K);
-    uint8_t * d_bank = dev<uint8_t>(q, bank.size());
-    int8_t * d_xq = dev<int8_t>(q, K);
-    uint16_t * d_asa = dev<uint16_t>(q, ng);
-    float * d_xs = dev<float>(q, ng), * d_out = dev<float>(q, (size_t)N);
+    uint8_t * d_bank = dalloc<uint8_t>(q, bank.size());
+    int8_t * d_xq = dalloc<int8_t>(q, K);
+    uint16_t * d_asa = dalloc<uint16_t>(q, ng);
+    float * d_xs = dalloc<float>(q, ng), * d_out = dalloc<float>(q, (size_t)N);
     up(q, d_bank, bank); up(q, d_xq, a.xq); up(q, d_asa, a.asa); up(q, d_xs, a.xs);
-    int32_t * d_off = dev<int32_t>(q, 2), *d_pair = dev<int32_t>(q, 1), *d_active = dev<int32_t>(q, 1),
-            *d_nact = dev<int32_t>(q, 1);
+    int32_t * d_off = dalloc<int32_t>(q, 2), *d_pair = dalloc<int32_t>(q, 1), *d_active = dalloc<int32_t>(q, 1),
+            *d_nact = dalloc<int32_t>(q, 1);
     up(q, d_off, std::vector<int32_t>{0, 1}); up(q, d_pair, std::vector<int32_t>{0});
     up(q, d_active, std::vector<int32_t>{0}); up(q, d_nact, std::vector<int32_t>{1});
     const bool ok = moe_grp_cb4_launch(q, d_bank, plane, d_off, d_pair, d_active, d_nact, 1, d_xq, d_asa, d_xs,
@@ -505,8 +508,8 @@ static void test_cb4_grouped(queue & q) {
         }
         check_f32("moe_grp_cb4_launch", got, exp, 1e-5, 1e-3);
         // decode GEMV (M=1) over the same plane: ids={0}, top_k=1, no slot map.
-        int32_t * d_ids = dev<int32_t>(q, 1);
-        float * d_out2 = dev<float>(q, (size_t)N);
+        int32_t * d_ids = dalloc<int32_t>(q, 1);
+        float * d_out2 = dalloc<float>(q, (size_t)N);
         up(q, d_ids, std::vector<int32_t>{0});
         moe_cb4_gemv_launch(q, d_bank, plane, nullptr, d_ids, 1, d_xq, d_asa, d_xs, K, N, d_out2, N, nullptr, 1);
         std::vector<float> got2(N);
@@ -525,20 +528,20 @@ static void test_grouped_gate_up_iq4xs(queue & q) {
     std::vector<float> x((size_t)K);
     for (size_t i = 0; i < x.size(); i++) x[i] = rnd((int)i + 3300);
     act a = make_act(x, K);
-    uint8_t * d_g = dev<uint8_t>(q, g.size() * sizeof(block_iq4_xs));
-    uint8_t * d_u = dev<uint8_t>(q, u.size() * sizeof(block_iq4_xs));
+    uint8_t * d_g = dalloc<uint8_t>(q, g.size() * sizeof(block_iq4_xs));
+    uint8_t * d_u = dalloc<uint8_t>(q, u.size() * sizeof(block_iq4_xs));
     q.memcpy(d_g, g.data(), g.size() * sizeof(block_iq4_xs)).wait();
     q.memcpy(d_u, u.data(), u.size() * sizeof(block_iq4_xs)).wait();
-    int32_t * d_off = dev<int32_t>(q, 2), *d_pair = dev<int32_t>(q, 1), *d_act = dev<int32_t>(q, 1),
-            *d_nact = dev<int32_t>(q, 1), *d_smap = dev<int32_t>(q, 1);
+    int32_t * d_off = dalloc<int32_t>(q, 2), *d_pair = dalloc<int32_t>(q, 1), *d_act = dalloc<int32_t>(q, 1),
+            *d_nact = dalloc<int32_t>(q, 1), *d_smap = dalloc<int32_t>(q, 1);
     up(q, d_off, std::vector<int32_t>{0, 1}); up(q, d_pair, std::vector<int32_t>{0});
     up(q, d_act, std::vector<int32_t>{0}); up(q, d_nact, std::vector<int32_t>{1}); up(q, d_smap, std::vector<int32_t>{0});
-    int8_t * d_xq = dev<int8_t>(q, K);
-    uint16_t * d_asa = dev<uint16_t>(q, K / 32);
-    float * d_xs = dev<float>(q, K / 32);
+    int8_t * d_xq = dalloc<int8_t>(q, K);
+    uint16_t * d_asa = dalloc<uint16_t>(q, K / 32);
+    float * d_xs = dalloc<float>(q, K / 32);
     up(q, d_xq, a.xq); up(q, d_asa, a.asa); up(q, d_xs, a.xs);
     const size_t plane = (size_t)N * row_bytes;
-    float * d_h = dev<float>(q, (size_t)N);
+    float * d_h = dalloc<float>(q, (size_t)N);
     const bool ok = moe_grp_gate_up_launch(q, d_g, d_u, d_smap, plane, plane, d_off, d_pair, d_act, d_nact, 1, 1, 1,
                                            d_xq, d_asa, d_xs, d_h, N, K, N, 1, 23, 23, false);
     if (!ok) {
@@ -570,13 +573,13 @@ static void test_row_gemv(queue & q) {
     std::vector<float> x((size_t)K);
     for (size_t i = 0; i < x.size(); i++) x[i] = rnd((int)i + 1500);
     act a = make_act(x, K);
-    uint8_t * d_b = dev<uint8_t>(q, dwn.size() * sizeof(block_q4_K));
+    uint8_t * d_b = dalloc<uint8_t>(q, dwn.size() * sizeof(block_q4_K));
     q.memcpy(d_b, dwn.data(), dwn.size() * sizeof(block_q4_K)).wait();
-    int32_t * d_ids = dev<int32_t>(q, 1), *d_smap = dev<int32_t>(q, 1);
+    int32_t * d_ids = dalloc<int32_t>(q, 1), *d_smap = dalloc<int32_t>(q, 1);
     up(q, d_ids, std::vector<int32_t>{0}); up(q, d_smap, std::vector<int32_t>{0});
-    int8_t * d_xq = dev<int8_t>(q, K);
-    uint16_t * d_asa = dev<uint16_t>(q, K / 32);
-    float * d_out = dev<float>(q, (size_t)N);
+    int8_t * d_xq = dalloc<int8_t>(q, K);
+    uint16_t * d_asa = dalloc<uint16_t>(q, K / 32);
+    float * d_out = dalloc<float>(q, (size_t)N);
     up(q, d_xq, a.xq); up(q, d_asa, a.asa);
     const bool ok = moe_row_gemv_down_launch(q, d_b, d_smap, (size_t)N * row_bytes, d_ids, 1, d_xq, d_asa, d_out, N,
                                              N, K, 12);
@@ -606,15 +609,15 @@ static void test_row_gate_up(queue & q) {
     std::vector<float> x((size_t)K);
     for (size_t i = 0; i < x.size(); i++) x[i] = rnd((int)i + 1750);
     act a = make_act(x, K);
-    uint8_t * d_g = dev<uint8_t>(q, g.size() * sizeof(block_q4_K));
-    uint8_t * d_u = dev<uint8_t>(q, u.size() * sizeof(block_q4_K));
+    uint8_t * d_g = dalloc<uint8_t>(q, g.size() * sizeof(block_q4_K));
+    uint8_t * d_u = dalloc<uint8_t>(q, u.size() * sizeof(block_q4_K));
     q.memcpy(d_g, g.data(), g.size() * sizeof(block_q4_K)).wait();
     q.memcpy(d_u, u.data(), u.size() * sizeof(block_q4_K)).wait();
-    int32_t * d_ids = dev<int32_t>(q, 1), *d_smap = dev<int32_t>(q, 1);
+    int32_t * d_ids = dalloc<int32_t>(q, 1), *d_smap = dalloc<int32_t>(q, 1);
     up(q, d_ids, std::vector<int32_t>{0}); up(q, d_smap, std::vector<int32_t>{0});
-    int8_t * d_xq = dev<int8_t>(q, K);
-    uint16_t * d_asa = dev<uint16_t>(q, K / 32);
-    float * d_h = dev<float>(q, (size_t)N);
+    int8_t * d_xq = dalloc<int8_t>(q, K);
+    uint16_t * d_asa = dalloc<uint16_t>(q, K / 32);
+    float * d_h = dalloc<float>(q, (size_t)N);
     up(q, d_xq, a.xq); up(q, d_asa, a.asa);
     const bool ok = moe_row_gemv_gate_up_launch(q, d_g, d_u, d_smap, (size_t)N * row_bytes, (size_t)N * row_bytes,
                                                 d_ids, 1, d_xq, d_asa, d_h, N, K, N, 12, 12);
@@ -650,9 +653,9 @@ static void test_gemv_mix_and_kv(queue & q) {
     }
     for (size_t i = 0; i < w0.size(); i++) w0[i] = rnd((int)i + 2000) * 0.1f;
     for (size_t i = 0; i < x.size(); i++) x[i] = rnd((int)i + 2500);
-    block_q8_0 * d_wq = dev<block_q8_0>(q, wq.size());
-    float * d_w0 = dev<float>(q, w0.size()), *d_x = dev<float>(q, K);
-    float * d_o8 = dev<float>(q, N8), *d_o0 = dev<float>(q, N0);
+    block_q8_0 * d_wq = dalloc<block_q8_0>(q, wq.size());
+    float * d_w0 = dalloc<float>(q, w0.size()), *d_x = dalloc<float>(q, K);
+    float * d_o8 = dalloc<float>(q, N8), *d_o0 = dalloc<float>(q, N0);
     up(q, d_wq, wq); up(q, d_w0, w0); up(q, d_x, x);
 
     gemv_seg hs[2] = {};
@@ -666,7 +669,7 @@ static void test_gemv_mix_and_kv(queue & q) {
     if (!planned) {
         fail("gemv_mix_q8_f32_plan", "declined an eligible mixed group");
     } else {
-        gemv_seg * d_segs = dev<gemv_seg>(q, 2);
+        gemv_seg * d_segs = dalloc<gemv_seg>(q, 2);
         q.memcpy(d_segs, hs, 2 * sizeof(gemv_seg)).wait();
         gemv_mix_q8_f32_launch(q, d_segs, 2, n8, n0, wgw, wpr0, fs);
         std::vector<float> g8(N8), g0(N0), e8(N8), e0(N0);
@@ -746,17 +749,17 @@ static void test_dpas_gate_up(queue & q) {
     int32_t act_h[1] = {0};
     std::vector<int32_t> hpair((size_t)np);
     for (int i = 0; i < np; i++) hpair[(size_t)i] = i;
-    uint8_t *dplane = dev<uint8_t>(q, hplane.size());
+    uint8_t *dplane = dalloc<uint8_t>(q, hplane.size());
     up(q, dplane, hplane);
-    int8_t *dxq = dev<int8_t>(q, hxq.size());
+    int8_t *dxq = dalloc<int8_t>(q, hxq.size());
     up(q, dxq, hxq);
-    uint16_t *dasa = dev<uint16_t>(q, hasa.size());
+    uint16_t *dasa = dalloc<uint16_t>(q, hasa.size());
     up(q, dasa, hasa);
-    float *dxs = dev<float>(q, hxs.size());
+    float *dxs = dalloc<float>(q, hxs.size());
     up(q, dxs, hxs);
-    int32_t *dpair = dev<int32_t>(q, hpair.size());
+    int32_t *dpair = dalloc<int32_t>(q, hpair.size());
     up(q, dpair, hpair);
-    float *dh = dev<float>(q, (size_t)np * N);
+    float *dh = dalloc<float>(q, (size_t)np * N);
     const bool ok = moe_dpas_gate_up_layer_launch(q, dplane, hplane.size(), act_h, off_h, 1, dpair, dxq,
                                                   dasa, dxs, dh, N, np + 512, K, N, np, 1);
     q.wait_and_throw();
@@ -837,17 +840,17 @@ static void test_dpas_gate_up_cb4(queue & q) {
     int32_t off_h[2] = {0, np}, act_h[1] = {0};
     std::vector<int32_t> hpair((size_t)np);
     for (int i = 0; i < np; i++) hpair[(size_t)i] = i;
-    uint8_t *dplane = dev<uint8_t>(q, hplane.size());
+    uint8_t *dplane = dalloc<uint8_t>(q, hplane.size());
     up(q, dplane, hplane);
-    int8_t *dxq = dev<int8_t>(q, hxq.size());
+    int8_t *dxq = dalloc<int8_t>(q, hxq.size());
     up(q, dxq, hxq);
-    uint16_t *dasa = dev<uint16_t>(q, hasa.size());
+    uint16_t *dasa = dalloc<uint16_t>(q, hasa.size());
     up(q, dasa, hasa);
-    float *dxs = dev<float>(q, hxs.size());
+    float *dxs = dalloc<float>(q, hxs.size());
     up(q, dxs, hxs);
-    int32_t *dpair = dev<int32_t>(q, hpair.size());
+    int32_t *dpair = dalloc<int32_t>(q, hpair.size());
     up(q, dpair, hpair);
-    float *dh = dev<float>(q, (size_t)np * N);
+    float *dh = dalloc<float>(q, (size_t)np * N);
     const bool ok = moe_dpas_gate_up_cb4_layer_launch(q, dplane, hplane.size(), act_h, off_h, 1, dpair, dxq,
                                                       dasa, dxs, dh, N, np + 512, K, N, np, 1);
     q.wait_and_throw();
@@ -932,23 +935,23 @@ static void test_dpas_down_q6(queue & q) {
     // active[0], so set n_active to 2.
     hact = {0, 1};
     hna[0] = 2;
-    uint8_t *dbank = dev<uint8_t>(q, hbank.size());
+    uint8_t *dbank = dalloc<uint8_t>(q, hbank.size());
     up(q, dbank, hbank);
-    int8_t *dxq = dev<int8_t>(q, hxq.size());
+    int8_t *dxq = dalloc<int8_t>(q, hxq.size());
     up(q, dxq, hxq);
-    uint16_t *dasa = dev<uint16_t>(q, hasa.size());
+    uint16_t *dasa = dalloc<uint16_t>(q, hasa.size());
     up(q, dasa, hasa);
-    int32_t *dpair = dev<int32_t>(q, hpair.size());
+    int32_t *dpair = dalloc<int32_t>(q, hpair.size());
     up(q, dpair, hpair);
-    int32_t *dact = dev<int32_t>(q, hact.size());
+    int32_t *dact = dalloc<int32_t>(q, hact.size());
     up(q, dact, hact);
-    int32_t *doff = dev<int32_t>(q, hoff.size());
+    int32_t *doff = dalloc<int32_t>(q, hoff.size());
     up(q, doff, hoff);
-    int32_t *dslot = dev<int32_t>(q, hslot.size());
+    int32_t *dslot = dalloc<int32_t>(q, hslot.size());
     up(q, dslot, hslot);
-    int32_t *dna = dev<int32_t>(q, 1);
+    int32_t *dna = dalloc<int32_t>(q, 1);
     up(q, dna, hna);
-    float *dout = dev<float>(q, (size_t)np * N);
+    float *dout = dalloc<float>(q, (size_t)np * N);
     const bool ok = moe_dpas_down_q6_layer_launch(q, dbank, (size_t)N * (size_t)rb, dslot, doff, dpair,
                                                   dact, dna, n_exp, dxq, dasa, dout, N, K, N, np);
     q.wait_and_throw();
@@ -1048,23 +1051,23 @@ static void test_dpas_down_q5(queue & q) {
     hslot[1] = slot_of[1];
     hact = {0, 1};
     hna[0] = 2;
-    uint8_t *dbank = dev<uint8_t>(q, hbank.size());
+    uint8_t *dbank = dalloc<uint8_t>(q, hbank.size());
     up(q, dbank, hbank);
-    int8_t *dxq = dev<int8_t>(q, hxq.size());
+    int8_t *dxq = dalloc<int8_t>(q, hxq.size());
     up(q, dxq, hxq);
-    uint16_t *dasa = dev<uint16_t>(q, hasa.size());
+    uint16_t *dasa = dalloc<uint16_t>(q, hasa.size());
     up(q, dasa, hasa);
-    int32_t *dpair = dev<int32_t>(q, hpair.size());
+    int32_t *dpair = dalloc<int32_t>(q, hpair.size());
     up(q, dpair, hpair);
-    int32_t *dact = dev<int32_t>(q, hact.size());
+    int32_t *dact = dalloc<int32_t>(q, hact.size());
     up(q, dact, hact);
-    int32_t *doff = dev<int32_t>(q, hoff.size());
+    int32_t *doff = dalloc<int32_t>(q, hoff.size());
     up(q, doff, hoff);
-    int32_t *dslot = dev<int32_t>(q, hslot.size());
+    int32_t *dslot = dalloc<int32_t>(q, hslot.size());
     up(q, dslot, hslot);
-    int32_t *dna = dev<int32_t>(q, 1);
+    int32_t *dna = dalloc<int32_t>(q, 1);
     up(q, dna, hna);
-    float *dout = dev<float>(q, (size_t)np * N);
+    float *dout = dalloc<float>(q, (size_t)np * N);
     const bool ok = moe_dpas_down_q5_layer_launch(q, dbank, (size_t)N * (size_t)rb, dslot, doff, dpair,
                                                   dact, dna, n_exp, dxq, dasa, dout, N, K, N, np);
     q.wait_and_throw();
@@ -1168,25 +1171,25 @@ static void test_dpas_gate_up_q5(queue & q) {
     hslot[0] = slot_of[0];
     hslot[1] = slot_of[1];
     hna[0] = 2;
-    uint8_t *dg = dev<uint8_t>(q, hg.size());
+    uint8_t *dg = dalloc<uint8_t>(q, hg.size());
     up(q, dg, hg);
-    uint8_t *du = dev<uint8_t>(q, hu.size());
+    uint8_t *du = dalloc<uint8_t>(q, hu.size());
     up(q, du, hu);
-    int8_t *dxq = dev<int8_t>(q, hxq.size());
+    int8_t *dxq = dalloc<int8_t>(q, hxq.size());
     up(q, dxq, hxq);
-    uint16_t *dasa = dev<uint16_t>(q, hasa.size());
+    uint16_t *dasa = dalloc<uint16_t>(q, hasa.size());
     up(q, dasa, hasa);
-    int32_t *dpair = dev<int32_t>(q, hpair.size());
+    int32_t *dpair = dalloc<int32_t>(q, hpair.size());
     up(q, dpair, hpair);
-    int32_t *dact = dev<int32_t>(q, hact.size());
+    int32_t *dact = dalloc<int32_t>(q, hact.size());
     up(q, dact, hact);
-    int32_t *doff = dev<int32_t>(q, hoff.size());
+    int32_t *doff = dalloc<int32_t>(q, hoff.size());
     up(q, doff, hoff);
-    int32_t *dslot = dev<int32_t>(q, hslot.size());
+    int32_t *dslot = dalloc<int32_t>(q, hslot.size());
     up(q, dslot, hslot);
-    int32_t *dna = dev<int32_t>(q, 1);
+    int32_t *dna = dalloc<int32_t>(q, 1);
     up(q, dna, hna);
-    float *dh = dev<float>(q, (size_t)np * N);
+    float *dh = dalloc<float>(q, (size_t)np * N);
     const bool ok = moe_dpas_gate_up_q5_layer_launch(q, dg, (size_t)N * rb, du, (size_t)N * rb, dslot,
                                                      doff, dpair, dact, dna, n_exp, dxq, dasa, dh, N, K, N, np,
                                                      top_k);
@@ -1242,6 +1245,328 @@ static void test_dpas_gate_up_q5(queue & q) {
     free(dact, q); free(doff, q); free(dslot, q); free(dna, q); free(dh, q);
 }
 
+
+// Q4_K gate/up int8 DPAS on separate raw 144-byte-superblock planes: CSR
+// activation rows map pair[p]/top_k, gate into temp, up into h, then
+// silu(gate)*up.  Two experts with partial 16-row tiles (5 and 11 pairs).
+static void test_dpas_gate_up_q4(queue & q) {
+    const int K = 512, N = 16, ng = K / 32, top_k = 2;
+    const int rb = (K / 256) * 144;
+    const int pairs[2] = {5, 11};
+    const int np = pairs[0] + pairs[1];
+    const int n_tok = np / top_k;
+    std::mt19937 rng(321);
+    auto f2h = [](float v) -> uint16_t {
+        sycl::half h(v);
+        uint16_t b;
+        std::memcpy(&b, &h, 2);
+        return b;
+    };
+    auto h2f = [](uint16_t b) -> float {
+        sycl::half h;
+        std::memcpy(&h, &b, 2);
+        return (float)h;
+    };
+    const int nslot = 3, n_exp = 2;
+    const int slot_of[2] = {2, 0};
+    std::vector<uint8_t> hg((size_t)nslot * N * rb), hu((size_t)nslot * N * rb);
+    for (auto &v : hg) v = (uint8_t)(rng() & 0xff);
+    for (auto &v : hu) v = (uint8_t)(rng() & 0xff);
+    for (int e = 0; e < n_exp; e++) {
+        for (int wh = 0; wh < 2; wh++) {
+            std::vector<uint8_t> &hb = wh ? hu : hg;
+            uint8_t *base = hb.data() + (size_t)slot_of[e] * N * rb;
+            for (int n = 0; n < N; n++)
+                for (int b = 0; b < K / 256; b++) {
+                    uint8_t *blk = base + (size_t)n * rb + (size_t)b * 144;
+                    uint16_t d = f2h(0.01f + 0.002f * (float)(rng() % 9));
+                    uint16_t dm = f2h(0.002f + 0.0005f * (float)(rng() % 7));
+                    std::memcpy(blk, &d, 2);
+                    std::memcpy(blk + 2, &dm, 2);
+                }
+        }
+    }
+    std::vector<int8_t> hxq((size_t)n_tok * K);
+    std::vector<uint16_t> hasa((size_t)n_tok * ng);
+    for (auto &v : hxq) v = (int8_t)((int)(rng() % 200) - 100);
+    for (auto &v : hasa) v = f2h(0.003f + 0.0002f * (float)(rng() % 20));
+    std::vector<int32_t> hpair(np), hoff(n_exp + 1, 0), hact{0, 1}, hslot(nslot, -1), hna{2};
+    for (int p = 0; p < np; p++) hpair[p] = (p * 7 + 1) % np;
+    hoff[0] = 0;
+    hoff[1] = pairs[0];
+    hoff[2] = np;
+    hslot[0] = slot_of[0];
+    hslot[1] = slot_of[1];
+    uint8_t *dg = dalloc<uint8_t>(q, hg.size());
+    up(q, dg, hg);
+    uint8_t *du = dalloc<uint8_t>(q, hu.size());
+    up(q, du, hu);
+    int8_t *dxq = dalloc<int8_t>(q, hxq.size());
+    up(q, dxq, hxq);
+    uint16_t *dasa = dalloc<uint16_t>(q, hasa.size());
+    up(q, dasa, hasa);
+    int32_t *dpair = dalloc<int32_t>(q, hpair.size());
+    up(q, dpair, hpair);
+    int32_t *dact = dalloc<int32_t>(q, hact.size());
+    up(q, dact, hact);
+    int32_t *doff = dalloc<int32_t>(q, hoff.size());
+    up(q, doff, hoff);
+    int32_t *dslot = dalloc<int32_t>(q, hslot.size());
+    up(q, dslot, hslot);
+    int32_t *dna = dalloc<int32_t>(q, 1);
+    up(q, dna, hna);
+    float *dh = dalloc<float>(q, (size_t)np * N);
+    const bool ok = moe_dpas_gate_up_q4_layer_launch(q, dg, (size_t)N * rb, du, (size_t)N * rb, dslot,
+                                                     doff, dpair, dact, dna, n_exp, dxq, dasa, dh, N, K, N, np,
+                                                     top_k);
+    q.wait_and_throw();
+    std::vector<float> got((size_t)np * N);
+    dn(q, got, dh);
+    std::vector<float> exp((size_t)np * N, 0.f);
+    auto q4dot = [&](const std::vector<uint8_t> &hb, int e, int tok, int n) {
+        const uint8_t *base = hb.data() + (size_t)slot_of[e] * N * rb;
+        double acc = 0.0;
+        for (int b = 0; b < K / 256; b++) {
+            const uint8_t *blk = base + (size_t)n * rb + (size_t)b * 144;
+            const float d = h2f(((const uint16_t *)(blk + 0))[0]);
+            const float dm = h2f(((const uint16_t *)(blk + 2))[0]);
+            const uint8_t *scales = blk + 4;
+            const uint8_t *qs = blk + 16;
+            for (int sb = 0; sb < 8; sb++) {
+                uint8_t sc8, mi8;
+                get_scale_min_k4(sb, scales, &sc8, &mi8);
+                const float step = d * (float)sc8;
+                const float mf = dm * (float)mi8;
+                for (int k = 0; k < 32; k++) {
+                    const uint8_t qs_b = qs[(sb / 2) * 32 + k];
+                    const int q4 = (sb & 1) ? (qs_b >> 4) : (qs_b & 0xF);
+                    const int kk = b * 256 + sb * 32 + k;
+                    const float xv = (float)hxq[(size_t)tok * K + kk] *
+                                     h2f(hasa[(size_t)tok * ng + (kk >> 5)]);
+                    acc += (double)(step * (float)q4 - mf) * (double)xv;
+                }
+            }
+        }
+        return (float)acc;
+    };
+    for (int e = 0; e < n_exp; e++) {
+        for (int pp = 0; pp < pairs[e]; pp++) {
+            const int p = hoff[e] + pp;
+            const int pid = hpair[p];
+            const int tok = pid / top_k;
+            for (int n = 0; n < N; n++) {
+                const float gv = q4dot(hg, e, tok, n);
+                const float uv = q4dot(hu, e, tok, n);
+                const float sg = gv / (1.f + std::exp(-gv));
+                exp[(size_t)pid * N + n] = sg * uv;
+            }
+        }
+    }
+    if (!ok) fail("dpas_gate_up_q4", "launch declined");
+    check_f32("dpas_gate_up_q4", got, exp, 3e-3, 1.0);
+    free(dg, q); free(du, q); free(dxq, q); free(dasa, q); free(dpair, q);
+    free(dact, q); free(doff, q); free(dslot, q); free(dna, q); free(dh, q);
+}
+
+
+// Opt-in microbenchmark (PF_BENCH_Q4=1, or PF_BENCH_IQ4=1 for IQ4_XS): 35B
+// prefill gate/up shape K=2048, N=512, 256 experts, 4096 pairs.  The bank is
+// zero-filled because this measures traffic/schedule only; PF_BENCH_SKEW=1 uses
+// a 24/8-pair split across experts instead of 16 uniform pairs.
+static void bench_q4_dpas(queue & q) {
+    const bool iq4 = si::env::flag("PF_BENCH_IQ4");
+    const int K = 2048, N = 512, E = 256, top_k = 8, np = 4096;
+    const int ng = K / 32, rb = (K / 256) * (iq4 ? 136 : 144), n_tok = np / top_k;
+    const size_t slot_stride = (size_t)N * (size_t)rb;
+    const uint32_t qt = iq4 ? 23 : 12;
+    std::printf("bench_%s: K=%d N=%d E=%d np=%d rb=%d stride=%zu bytes/bank=%.1f MiB\n",
+                iq4 ? "iq4xs" : "q4k", K, N, E, np, rb, slot_stride,
+                (double)E * slot_stride / (1024.0 * 1024.0));
+    uint8_t *dg = dalloc<uint8_t>(q, (size_t)E * slot_stride);
+    uint8_t *du = dalloc<uint8_t>(q, (size_t)E * slot_stride);
+    q.memset(dg, 0, (size_t)E * slot_stride).wait();
+    q.memset(du, 0, (size_t)E * slot_stride).wait();
+    std::vector<int32_t> hoff(E + 1), hact(E), hslot(E);
+    const bool skew = si::env::flag("PF_BENCH_SKEW");
+    int cur = 0;
+    for (int e = 0; e < E; e++) {
+        hoff[e] = cur;
+        int pe = skew ? ((e < E / 2) ? 24 : 8) : (np / E);
+        cur += pe;
+        hact[e] = e; hslot[e] = e;
+    }
+    hoff[E] = cur;
+    const int np_eff = skew ? cur : np;
+    std::vector<int32_t> hpair((size_t)np_eff);
+    for (int i = 0; i < np_eff; i++) hpair[(size_t)i] = i;
+    std::vector<int8_t> hxq((size_t)n_tok * K, 1);
+    std::vector<uint16_t> hasa((size_t)n_tok * ng, 0x3c00);
+    std::vector<float> hxs((size_t)n_tok * ng, 32.f);
+    int32_t *doff = dalloc<int32_t>(q, hoff.size()); up(q, doff, hoff);
+    int32_t *dpair = dalloc<int32_t>(q, hpair.size()); up(q, dpair, hpair);
+    int32_t *dact = dalloc<int32_t>(q, hact.size()); up(q, dact, hact);
+    int32_t *dslot = dalloc<int32_t>(q, hslot.size()); up(q, dslot, hslot);
+    int32_t *dna = dalloc<int32_t>(q, 1); int32_t na = E; up(q, dna, std::vector<int32_t>{na});
+    int8_t *dxq = dalloc<int8_t>(q, hxq.size()); up(q, dxq, hxq);
+    uint16_t *dasa = dalloc<uint16_t>(q, hasa.size()); up(q, dasa, hasa);
+    float *dxs = dalloc<float>(q, hxs.size()); up(q, dxs, hxs);
+    float *dh = dalloc<float>(q, (size_t)np * N);
+    auto launch = [&]() -> bool {
+        if (iq4)
+            return moe_dpas_gate_up_iq4xs_layer_launch(q, dg, slot_stride, du, slot_stride, dslot, doff,
+                                                       dpair, dact, dna, E, dxq, dasa, dh, N, K, N, np_eff, top_k);
+        return moe_dpas_gate_up_q4_layer_launch(q, dg, slot_stride, du, slot_stride, dslot, doff,
+                                                dpair, dact, dna, E, dxq, dasa, dh, N, K, N, np_eff, top_k);
+    };
+    auto now = [] { return std::chrono::steady_clock::now(); };
+    auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+    bool ok = launch();
+    q.wait();
+    std::printf("%s dpas launch %s\n", iq4 ? "iq4xs" : "q4k", ok ? "ok" : "DECLINED");
+    const int iters = 20;
+    auto t0 = now();
+    for (int it = 0; it < iters; it++) ok = ok && launch();
+    q.wait();
+    auto t1 = now();
+    std::printf("%s dpas gate/up total %.2f ms/layer (%d iters)\n", iq4 ? "iq4xs" : "q4k",
+                ms(t0, t1) / iters, iters);
+    ok = ok && moe_grp_gate_up_launch(q, dg, du, dslot, slot_stride, slot_stride, doff, dpair, dact,
+                                      dna, E, E, np_eff, dxq, dasa, dxs, dh, N, K, N, top_k, qt, qt, false);
+    q.wait();
+    const int giters = 5;
+    t0 = now();
+    for (int it = 0; it < giters; it++)
+        ok = ok && moe_grp_gate_up_launch(q, dg, du, dslot, slot_stride, slot_stride, doff, dpair, dact,
+                                          dna, E, E, np_eff, dxq, dasa, dxs, dh, N, K, N, top_k, qt, qt, false);
+    q.wait();
+    t1 = now();
+    std::printf("%s raw grouped gate/up total %.2f ms/layer (%d iters) ok=%d\n", iq4 ? "iq4xs" : "q4k",
+                ms(t0, t1) / giters, giters, (int)ok);
+    free(dg, q); free(du, q); free(doff, q); free(dpair, q); free(dact, q); free(dslot, q);
+    free(dna, q); free(dxq, q); free(dasa, q); free(dxs, q); free(dh, q);
+}
+
+
+// IQ4_XS gate/up int8 DPAS on separate raw 136-byte blocks: signed codebook
+// expansion, 6-bit sub-block scale (ls-32) and f16 d in the epilogue.  Same
+// two-expert/partial-tile fixture as the Q4/Q5 gate/up tests.
+static void test_dpas_gate_up_iq4xs(queue & q) {
+    const int K = 512, N = 16, ng = K / 32, top_k = 2;
+    const int rb = (K / 256) * 136;
+    const int pairs[2] = {5, 11};
+    const int np = pairs[0] + pairs[1];
+    const int n_tok = np / top_k;
+    std::mt19937 rng(654);
+    auto f2h = [](float v) -> uint16_t {
+        sycl::half h(v);
+        uint16_t b;
+        std::memcpy(&b, &h, 2);
+        return b;
+    };
+    auto h2f = [](uint16_t b) -> float {
+        sycl::half h;
+        std::memcpy(&h, &b, 2);
+        return (float)h;
+    };
+    const int nslot = 3, n_exp = 2;
+    const int slot_of[2] = {2, 0};
+    std::vector<uint8_t> hg((size_t)nslot * N * rb), hu((size_t)nslot * N * rb);
+    for (auto &v : hg) v = (uint8_t)(rng() & 0xff);
+    for (auto &v : hu) v = (uint8_t)(rng() & 0xff);
+    for (int e = 0; e < n_exp; e++) {
+        for (int wh = 0; wh < 2; wh++) {
+            std::vector<uint8_t> &hb = wh ? hu : hg;
+            uint8_t *base = hb.data() + (size_t)slot_of[e] * N * rb;
+            for (int n = 0; n < N; n++)
+                for (int b = 0; b < K / 256; b++) {
+                    uint8_t *blk = base + (size_t)n * rb + (size_t)b * 136;
+                    uint16_t d = f2h(0.01f + 0.002f * (float)(rng() % 9));
+                    std::memcpy(blk, &d, 2);
+                }
+        }
+    }
+    std::vector<int8_t> hxq((size_t)n_tok * K);
+    std::vector<uint16_t> hasa((size_t)n_tok * ng);
+    for (auto &v : hxq) v = (int8_t)((int)(rng() % 200) - 100);
+    for (auto &v : hasa) v = f2h(0.003f + 0.0002f * (float)(rng() % 20));
+    std::vector<int32_t> hpair(np), hoff(n_exp + 1, 0), hact{0, 1}, hslot(nslot, -1), hna{2};
+    for (int p = 0; p < np; p++) hpair[p] = (p * 7 + 1) % np;
+    hoff[0] = 0;
+    hoff[1] = pairs[0];
+    hoff[2] = np;
+    hslot[0] = slot_of[0];
+    hslot[1] = slot_of[1];
+    uint8_t *dg = dalloc<uint8_t>(q, hg.size());
+    up(q, dg, hg);
+    uint8_t *du = dalloc<uint8_t>(q, hu.size());
+    up(q, du, hu);
+    int8_t *dxq = dalloc<int8_t>(q, hxq.size());
+    up(q, dxq, hxq);
+    uint16_t *dasa = dalloc<uint16_t>(q, hasa.size());
+    up(q, dasa, hasa);
+    int32_t *dpair = dalloc<int32_t>(q, hpair.size());
+    up(q, dpair, hpair);
+    int32_t *dact = dalloc<int32_t>(q, hact.size());
+    up(q, dact, hact);
+    int32_t *doff = dalloc<int32_t>(q, hoff.size());
+    up(q, doff, hoff);
+    int32_t *dslot = dalloc<int32_t>(q, hslot.size());
+    up(q, dslot, hslot);
+    int32_t *dna = dalloc<int32_t>(q, 1);
+    up(q, dna, hna);
+    float *dh = dalloc<float>(q, (size_t)np * N);
+    const bool ok = moe_dpas_gate_up_iq4xs_layer_launch(q, dg, (size_t)N * rb, du, (size_t)N * rb, dslot,
+                                                        doff, dpair, dact, dna, n_exp, dxq, dasa, dh, N, K, N,
+                                                        np, top_k);
+    q.wait_and_throw();
+    std::vector<float> got((size_t)np * N);
+    dn(q, got, dh);
+    std::vector<float> exp((size_t)np * N, 0.f);
+    auto iq4dot = [&](const std::vector<uint8_t> &hb, int e, int tok, int n) {
+        const uint8_t *base = hb.data() + (size_t)slot_of[e] * N * rb;
+        double acc = 0.0;
+        for (int b = 0; b < K / 256; b++) {
+            const uint8_t *blk = base + (size_t)n * rb + (size_t)b * 136;
+            const float d = h2f(((const uint16_t *)(blk + 0))[0]);
+            uint16_t sh;
+            std::memcpy(&sh, blk + 2, 2);
+            const uint8_t *sl = blk + 4;
+            const uint8_t *qs = blk + 8;
+            for (int ib = 0; ib < 8; ib++) {
+                const int ls = ((sl[ib / 2] >> (4 * (ib % 2))) & 0xf) |
+                               (((sh >> (2 * ib)) & 3) << 4);
+                const float dl = d * (float)(ls - 32);
+                const float asa = h2f(hasa[(size_t)tok * ng + (b * 8 + ib)]);
+                for (int k = 0; k < 32; k++) {
+                    const uint8_t qb = qs[ib * 16 + (k & 15)];
+                    const int idx = (k < 16) ? (qb & 15) : (qb >> 4);
+                    const int kk = b * 256 + ib * 32 + k;
+                    const float xv = (float)hxq[(size_t)tok * K + kk] * asa;
+                    acc += (double)dl * (double)kvalues_iq4nl[idx] * (double)xv;
+                }
+            }
+        }
+        return (float)acc;
+    };
+    for (int e = 0; e < n_exp; e++) {
+        for (int pp = 0; pp < pairs[e]; pp++) {
+            const int p = hoff[e] + pp;
+            const int pid = hpair[p];
+            const int tok = pid / top_k;
+            for (int n = 0; n < N; n++) {
+                const float gv = iq4dot(hg, e, tok, n);
+                const float uv = iq4dot(hu, e, tok, n);
+                const float sg = gv / (1.f + std::exp(-gv));
+                exp[(size_t)pid * N + n] = sg * uv;
+            }
+        }
+    }
+    if (!ok) fail("dpas_gate_up_iq4xs", "launch declined");
+    check_f32("dpas_gate_up_iq4xs", got, exp, 3e-3, 1.0);
+    free(dg, q); free(du, q); free(dxq, q); free(dasa, q); free(dpair, q);
+    free(dact, q); free(doff, q); free(dslot, q); free(dna, q); free(dh, q);
+}
+
 int main() {
     setenv("PF_ATTN_XMX_MIN", "1", 1);
     setenv("PF_KVSTORE_SUM", "1", 1);
@@ -1256,11 +1581,22 @@ int main() {
         test_u4_gemv_and_grouped(q);
         test_u4_gemv_fused(q);
         test_cb4_grouped(q);
-        test_dpas_gate_up(q);
-        test_dpas_gate_up_cb4(q);
-        test_dpas_down_q6(q);
-        test_dpas_down_q5(q);
-        test_dpas_gate_up_q5(q);
+        moe_dpas_release(q); // no scratch yet: must be a safe no-op
+        if (si::dev::has_dpas_for_queue(q)) {
+            if (si::env::flag("PF_BENCH_Q4") || si::env::flag("PF_BENCH_IQ4")) bench_q4_dpas(q);
+            test_dpas_gate_up(q);
+            test_dpas_gate_up_cb4(q);
+            test_dpas_down_q6(q);
+            test_dpas_down_q5(q);
+            test_dpas_gate_up_q5(q);
+            test_dpas_gate_up_q4(q);
+            test_dpas_gate_up_iq4xs(q);
+            test_dpas_gate_up_iq4xs(q);
+        } else {
+            std::printf("%-34s SKIP (no DPAS on this device)\n", "dpas_*");
+        }
+        moe_dpas_release(q); // frees the queue's DPAS scratch
+        moe_dpas_release(q); // idempotent second release
         test_native_down(q);
         test_grouped_gate_up(q);
         test_grouped_gate_up_iq4xs(q);

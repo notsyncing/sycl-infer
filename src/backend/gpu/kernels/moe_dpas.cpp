@@ -17,12 +17,16 @@
 #include <sycl/ext/intel/experimental/esimd/memory.hpp>
 #include <algorithm>
 #include <map>
+#include <mutex>
+#include <utility>
 #include <vector>
 #include "kernels.h"
 #include "kernel_utils.h"
+#include "device/device_profile.h"
 #include "env.h"
 #include "log.h"
 
+#ifndef SI_NO_DPAS
 namespace si {
 using namespace si::kd;
 using namespace sycl::ext::intel::esimd;
@@ -213,42 +217,279 @@ struct SiluScatterPad {
     }
 };
 
-struct LayerBufs {
-    void *tiles = nullptr;
-    void *gu = nullptr;
-    void *asa_f = nullptr;
-    void *csr_xq = nullptr;
-    void *csr_asa = nullptr;
-    void *csr_xs = nullptr;
-    void *csr_corr = nullptr;
-    size_t tiles_bytes = 0, gu_bytes = 0, asa_bytes = 0;
-    size_t csr_xq_bytes = 0, csr_asa_bytes = 0, csr_xs_bytes = 0, csr_corr_bytes = 0;
-    void *cb4_exp = nullptr;
-    void *cb4_poff = nullptr;
-    size_t cb4_exp_bytes = 0, cb4_poff_bytes = 0;
-    void *q6_xh = nullptr;
-    size_t q6_xh_bytes = 0;
-    void *dn_xs = nullptr;
-    size_t dn_xs_bytes = 0;
-    void *gu_tmp = nullptr;
-    size_t gu_tmp_bytes = 0;
-    void *cb4_q8 = nullptr;
-    size_t cb4_q8_bytes = 0;
-    void *cb4_asa = nullptr;
-    size_t cb4_asa_bytes = 0;
-};
-std::map<const void *, LayerBufs> g_bufs;
-
-static void *ensure(void *&p, size_t &cap, size_t need, sycl::queue &q) {
-    if (cap < need) {
+struct dpas_buffer {
+    void *p = nullptr;
+    size_t bytes = 0;
+    void *ensure(sycl::queue &q, size_t need) {
+        if (bytes < need) {
+            if (p) {
+                sycl::free(p, q);
+                p = nullptr;
+            }
+            p = sycl::malloc_device(need, q);
+            bytes = p ? need : 0;
+        }
+        return p;
+    }
+    void release(sycl::queue &q) {
         if (p) {
             sycl::free(p, q);
-            p = nullptr;
         }
-        p = sycl::malloc_device(need, q);
-        cap = p ? need : 0;
+        p = nullptr;
+        bytes = 0;
     }
-    return p;
+};
+
+struct LayerBufs {
+    dpas_buffer tiles;
+    dpas_buffer gu;
+    dpas_buffer asa_f;
+    dpas_buffer csr_xq;
+    dpas_buffer csr_asa;
+    dpas_buffer csr_xs;
+    dpas_buffer csr_corr;
+    dpas_buffer q6_xh;
+    dpas_buffer dn_xs;
+    dpas_buffer gu_tmp;
+    dpas_buffer cb4_q8;
+    dpas_buffer cb4_asa;
+
+    void release(sycl::queue &q) {
+        tiles.release(q);
+        gu.release(q);
+        asa_f.release(q);
+        csr_xq.release(q);
+        csr_asa.release(q);
+        csr_xs.release(q);
+        csr_corr.release(q);
+        q6_xh.release(q);
+        dn_xs.release(q);
+        gu_tmp.release(q);
+        cb4_q8.release(q);
+        cb4_asa.release(q);
+    }
+};
+
+// Per-queue scratch is keyed by the queue object's address and protected by a
+// mutex because two engines can hold different queues in one process.  The
+// entry is erased by moe_dpas_release(q) before that queue is destroyed so a
+// later queue reusing the same address cannot alias stale allocations.
+std::mutex &dpas_scratch_mutex() {
+    static std::mutex m;
+    return m;
+}
+
+std::map<const sycl::queue *, LayerBufs> &dpas_scratch_map() {
+    static std::map<const sycl::queue *, LayerBufs> m;
+    return m;
+}
+
+template <typename Prepare>
+static bool dpas_scratch_acquire(sycl::queue &q, LayerBufs &out, Prepare &&prepare) {
+    std::lock_guard<std::mutex> lk(dpas_scratch_mutex());
+    LayerBufs &bufs = dpas_scratch_map()[&q];
+    if (!prepare(bufs, q)) {
+        return false;
+    }
+    out = bufs;
+    return true;
+}
+
+// Shared gate/up tile table: one tile per row_tile CSR rows (8 for the int8
+// u4 layer, 16 for cb4) of an active expert, sorted by CSR row start, plus the
+// padded CSR row map the silu scatter reads back.
+enum class dpas_tile_key { expert, plane_offset };
+
+struct dpas_tile_plan {
+    std::vector<int32_t> tile_e; // expert id, or bank plane offset for cb4
+    std::vector<int32_t> tile_csr;
+    std::vector<int32_t> tile_gu;
+    std::vector<int32_t> pad_csr;
+    int gu_rows = 0;
+    size_t active_experts = 0;
+
+    size_t ntiles() const { return tile_e.size(); }
+    size_t ints() const { return 3 * tile_e.size() + (size_t)gu_rows; }
+};
+
+static bool dpas_build_tile_plan(const int32_t *active_h, const int32_t *off_h, int nact_h,
+                                 int row_tile, dpas_tile_key key, size_t gp, dpas_tile_plan &plan) {
+    plan = dpas_tile_plan{};
+    std::vector<std::pair<int, int>> ex;
+    ex.reserve((size_t)nact_h);
+    for (int ia = 0; ia < nact_h; ia++) {
+        const int e = active_h[ia];
+        const int p0 = off_h[e];
+        const int pe = off_h[e + 1] - p0;
+        if (pe > 0) {
+            ex.emplace_back(p0, e);
+        }
+    }
+    if (ex.empty()) {
+        return false;
+    }
+    std::sort(ex.begin(), ex.end());
+    plan.active_experts = ex.size();
+    for (auto &qe : ex) {
+        const int p0 = qe.first;
+        const int e = qe.second;
+        const int pe = off_h[e + 1] - p0;
+        const int rts = (pe + row_tile - 1) / row_tile;
+        const int32_t key_val =
+            key == dpas_tile_key::expert ? (int32_t)e : (int32_t)((size_t)e * gp);
+        for (int rt = 0; rt < rts; rt++) {
+            plan.tile_e.push_back(key_val);
+            plan.tile_csr.push_back(p0 + rt * row_tile);
+            plan.tile_gu.push_back(plan.gu_rows);
+            for (int j = 0; j < row_tile; j++) {
+                plan.pad_csr.push_back(j < pe - rt * row_tile ? p0 + rt * row_tile + j : -1);
+            }
+            plan.gu_rows += row_tile;
+        }
+    }
+    return true;
+}
+
+static void dpas_upload_tile_plan(sycl::queue &q, const dpas_tile_plan &plan, int32_t *dt) {
+    const size_t nt = plan.ntiles();
+    std::vector<int32_t> host(plan.ints());
+    std::copy(plan.tile_e.begin(), plan.tile_e.end(), host.begin());
+    std::copy(plan.tile_csr.begin(), plan.tile_csr.end(), host.begin() + nt);
+    std::copy(plan.tile_gu.begin(), plan.tile_gu.end(), host.begin() + 2 * nt);
+    std::copy(plan.pad_csr.begin(), plan.pad_csr.end(), host.begin() + 3 * nt);
+    q.memcpy(dt, host.data(), host.size() * sizeof(int32_t));
+}
+
+struct dpas_tile_bufs {
+    int32_t *dt = nullptr;
+    float *dgu = nullptr;
+};
+
+static bool dpas_acquire_tile_plan(sycl::queue &q, const dpas_tile_plan &plan, int N2,
+                                   dpas_tile_bufs &out) {
+    const size_t tbytes = plan.ints() * sizeof(int32_t);
+    const size_t gu_bytes = (size_t)plan.gu_rows * (size_t)N2 * sizeof(float);
+    LayerBufs snap;
+    if (!dpas_scratch_acquire(q, snap, [&](LayerBufs &b, sycl::queue &qq) {
+            if (!b.tiles.ensure(qq, tbytes)) {
+                return false;
+            }
+            if (!b.gu.ensure(qq, gu_bytes)) {
+                return false;
+            }
+            return true;
+        })) {
+        return false;
+    }
+    out.dt = (int32_t *)snap.tiles.p;
+    out.dgu = (float *)snap.gu.p;
+    return out.dt && out.dgu;
+}
+
+struct dpas_u4_csr_bufs {
+    float *dasa = nullptr;
+    int8_t *cq = nullptr;
+    uint16_t *ca = nullptr;
+    float *cx = nullptr;
+    uint16_t *cc = nullptr;
+};
+
+// CSR-order activation buffers owned by the u4 gate/up launcher (the engine's
+// moe_act buffers are not allocated on the full-u4 path).
+static bool dpas_acquire_u4_csr(sycl::queue &q, size_t rows_total, int K, int ng,
+                                dpas_u4_csr_bufs &out) {
+    const size_t asa_elems = rows_total * (size_t)ng;
+    LayerBufs snap;
+    if (!dpas_scratch_acquire(q, snap, [&](LayerBufs &b, sycl::queue &qq) {
+            if (!b.asa_f.ensure(qq, asa_elems * sizeof(float))) {
+                return false;
+            }
+            if (!b.csr_xq.ensure(qq, rows_total * (size_t)K)) {
+                return false;
+            }
+            if (!b.csr_asa.ensure(qq, rows_total * (size_t)ng * 2)) {
+                return false;
+            }
+            if (!b.csr_xs.ensure(qq, rows_total * (size_t)ng * sizeof(float))) {
+                return false;
+            }
+            if (!b.csr_corr.ensure(qq, rows_total * (size_t)ng * 2)) {
+                return false;
+            }
+            return true;
+        })) {
+        return false;
+    }
+    out.dasa = (float *)snap.asa_f.p;
+    out.cq = (int8_t *)snap.csr_xq.p;
+    out.ca = (uint16_t *)snap.csr_asa.p;
+    out.cx = (float *)snap.csr_xs.p;
+    out.cc = (uint16_t *)snap.csr_corr.p;
+    return out.dasa && out.cq && out.ca && out.cx && out.cc;
+}
+
+struct dpas_q6_act_bufs {
+    sycl::half *xh = nullptr;
+    float *xsum = nullptr;
+};
+
+static bool dpas_acquire_q6_act(sycl::queue &q, size_t rows_total, int K, int ng,
+                                dpas_q6_act_bufs &out) {
+    LayerBufs snap;
+    if (!dpas_scratch_acquire(q, snap, [&](LayerBufs &b, sycl::queue &qq) {
+            if (!b.q6_xh.ensure(qq, rows_total * (size_t)K * sizeof(sycl::half))) {
+                return false;
+            }
+            if (!b.dn_xs.ensure(qq, rows_total * (size_t)ng * sizeof(float))) {
+                return false;
+            }
+            return true;
+        })) {
+        return false;
+    }
+    out.xh = (sycl::half *)snap.q6_xh.p;
+    out.xsum = (float *)snap.dn_xs.p;
+    return out.xh && out.xsum;
+}
+
+struct dpas_csr_i8_view {
+    int8_t *cq = nullptr;
+    uint16_t *ca = nullptr;
+    float *cx = nullptr;
+};
+
+static bool dpas_prepare_csr_i8(sycl::queue &q, size_t rows_total, int K, int ng, bool with_xsum,
+                                dpas_csr_i8_view &out) {
+    LayerBufs snap;
+    if (!dpas_scratch_acquire(q, snap, [&](LayerBufs &b, sycl::queue &qq) {
+            if (!b.cb4_q8.ensure(qq, rows_total * (size_t)K)) {
+                return false;
+            }
+            if (!b.cb4_asa.ensure(qq, rows_total * (size_t)ng * sizeof(uint16_t))) {
+                return false;
+            }
+            if (with_xsum && !b.dn_xs.ensure(qq, rows_total * (size_t)ng * sizeof(float))) {
+                return false;
+            }
+            return true;
+        })) {
+        return false;
+    }
+    out.cq = (int8_t *)snap.cb4_q8.p;
+    out.ca = (uint16_t *)snap.cb4_asa.p;
+    out.cx = with_xsum ? (float *)snap.dn_xs.p : nullptr;
+    return out.cq && out.ca && (!with_xsum || out.cx);
+}
+
+static bool dpas_acquire_gu_tmp(sycl::queue &q, size_t bytes, float *&out) {
+    LayerBufs snap;
+    if (!dpas_scratch_acquire(q, snap, [&](LayerBufs &b, sycl::queue &qq) {
+            return b.gu_tmp.ensure(qq, bytes) != nullptr;
+        })) {
+        return false;
+    }
+    out = (float *)snap.gu_tmp.p;
+    return out != nullptr;
 }
 
 inline constexpr int8_t kIq4Lut[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
@@ -657,6 +898,330 @@ struct DpasQ6Down {
     }
 };
 
+// IQ4_XS gate/up (int8 DPAS, Xe2) on the raw 136-byte block.  The codebook is
+// a signed int8 table, so each 16-byte qs group expands through the 16-entry
+// LUT in registers into the int8 DPAS B tile; the low nibbles are values
+// k=0..15 and the high nibbles k=16..31.  The 6-bit sub-block scale
+// (ls-32) and the f16 block d apply in the epilogue: out += asa * d*(ls-32)
+// * dot(lut[idx], xq).  Keeping the raw bank leaves decode on its fast path.
+struct DpasIq4Xs {
+    const uint8_t *bank;
+    const int32_t *slot_map;
+    const int32_t *off;
+    const int32_t *pair;
+    const int32_t *active;
+    const int32_t *n_active;
+    const int8_t *cq;
+    const uint16_t *ca;
+    float *out;
+    size_t slot_stride;
+    int K, N, ng, out_stride, rb, nblk, rows_total;
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        const int gid = (int)it.get_group(0);
+        const int ia = gid / nblk;
+        const int cb = gid - ia * nblk;
+        if (ia >= n_active[0]) {
+            return;
+        }
+        const int e = active[ia];
+        const int slot = slot_map[e];
+        if (slot < 0) {
+            return;
+        }
+        const int p_first = off[e];
+        const int pe = off[e + 1] - p_first;
+        if (pe <= 0) {
+            return;
+        }
+        const int col0 = cb * 16;
+        const uint8_t *wbase = bank + (size_t)slot * slot_stride;
+        simd<uint32_t, 16> woff;
+#pragma unroll
+        for (int n = 0; n < 16; n++) woff[n] = (uint32_t)((size_t)(col0 + n) * (size_t)rb);
+        simd<int8_t, 16> lut;
+#pragma unroll
+        for (int i = 0; i < 16; i++) lut[i] = kIq4Lut[i];
+        const int nb = K / 256;
+        for (int pt = 0; pt * 16 < pe; pt++) {
+            const int mrow = p_first + pt * 16;
+            const bool has_hi = (pe - pt * 16) > 8;
+            simd<float, 16> acc0[8], acc1[8];
+#pragma unroll
+            for (int m = 0; m < 8; m++) {
+                acc0[m] = 0.f;
+                acc1[m] = 0.f;
+            }
+            for (int b = 0; b < nb; b++) {
+                const uint32_t blockoff = (uint32_t)(b * 136);
+                simd<uint32_t, 16> od, osh, osl;
+#pragma unroll
+                for (int n = 0; n < 16; n++) {
+                    od[n] = woff[n] + blockoff;
+                    osh[n] = woff[n] + blockoff + 2u;
+                    osl[n] = woff[n] + blockoff + 4u;
+                }
+                simd<uint16_t, 16> d16 = xesimd::lsc_gather<uint16_t, 1, xesimd::lsc_data_size::u16,
+                    kCached, kCached, 16, uint32_t>((const uint16_t *)wbase, od);
+                simd<uint16_t, 16> sh16 = xesimd::lsc_gather<uint16_t, 1, xesimd::lsc_data_size::u16,
+                    kCached, kCached, 16, uint32_t>((const uint16_t *)wbase, osh);
+                simd<uint32_t, 16> sl32 = xesimd::lsc_gather<uint32_t, 1, xesimd::lsc_data_size::u32,
+                    kCached, kCached, 16, uint32_t>((const uint32_t *)wbase, osl);
+                simd<sycl::half, 16> dh;
+                dh.template bit_cast_view<uint16_t>() = d16;
+                simd<float, 16> df = convert<float>(dh);
+                simd<uint32_t, 16> shv = convert<uint32_t>(sh16);
+                for (int ib = 0; ib < 8; ib++) {
+                    simd<uint32_t, 16> slb = (sl32 >> (uint32_t)(8 * (ib / 2))) & 0xFFu;
+                    simd<uint32_t, 16> low4 = (slb >> (uint32_t)(4 * (ib & 1))) & 0x0Fu;
+                    simd<uint32_t, 16> hi2 = (shv >> (uint32_t)(2 * ib)) & 0x03u;
+                    simd<uint32_t, 16> lsv = low4 | (hi2 << 4);
+                    simd<int32_t, 16> lsi;
+                    lsi.template bit_cast_view<uint32_t>() = lsv;
+                    simd<float, 16> step = df * (convert<float>(lsi) - 32.f);
+                    const uint32_t qs_off = blockoff + 8u + (uint32_t)(ib * 16);
+                    simd<uint32_t, 16> oq;
+#pragma unroll
+                    for (int n = 0; n < 16; n++) oq[n] = woff[n] + qs_off;
+                    simd<uint32_t, 64> qraw = xesimd::lsc_gather<uint32_t, 4, xesimd::lsc_data_size::u32,
+                        kCached, kCached, 16, uint32_t>((const uint32_t *)wbase, oq);
+                    simd<uint32_t, 128> bt32;
+#pragma unroll
+                    for (int js = 0; js < 4; js++) {
+                        simd<uint32_t, 16> sv = qraw.template select<16, 1>(js * 16);
+                        simd<uint8_t, 64> sb;
+                        sb.template bit_cast_view<uint32_t>() = sv;
+                        simd<uint8_t, 64> lo = sb & 0x0Fu;
+                        simd<uint8_t, 64> hi = (sb >> 4u) & 0x0Fu;
+                        simd<uint16_t, 64> loi = convert<uint16_t>(lo);
+                        simd<uint16_t, 64> hii = convert<uint16_t>(hi);
+                        simd<int8_t, 64> lov = lut.template iselect<64>(loi);
+                        simd<int8_t, 64> hiv = lut.template iselect<64>(hii);
+                        simd<uint32_t, 16> wlo, whi;
+                        wlo.template bit_cast_view<int8_t>() = lov;
+                        whi.template bit_cast_view<int8_t>() = hiv;
+                        bt32.template select<16, 1>(js * 16) = wlo;
+                        bt32.template select<16, 1>((js + 4) * 16) = whi;
+                    }
+                    simd<int8_t, 512> bt;
+                    bt.template bit_cast_view<uint32_t>() = bt32;
+                    const int k0 = b * 256 + ib * 32;
+                    xesimd::config_2d_mem_access<int8_t, 32, 8, 1> pay0(
+                        cq, (uint32_t)K - 1u, (uint32_t)rows_total - 1u, (uint32_t)K - 1u, k0, mrow);
+                    simd<int8_t, 8 * 32> a0 = xesimd::lsc_load_2d<int8_t, 32, 8, 1, false, false,
+                        kCached, kCached>(pay0);
+                    simd<int32_t, 8 * 16> dot0 = xmx::dpas<8, 8, int32_t, int32_t, int8_t, int8_t>(
+                        simd<int32_t, 8 * 16>(0), bt, a0);
+                    simd<int32_t, 8 * 16> dot1(0);
+                    if (has_hi) {
+                        xesimd::config_2d_mem_access<int8_t, 32, 8, 1> pay1(
+                            cq, (uint32_t)K - 1u, (uint32_t)rows_total - 1u, (uint32_t)K - 1u, k0, mrow + 8);
+                        simd<int8_t, 8 * 32> a1 = xesimd::lsc_load_2d<int8_t, 32, 8, 1, false, false,
+                            kCached, kCached>(pay1);
+                        dot1 = xmx::dpas<8, 8, int32_t, int32_t, int8_t, int8_t>(
+                            simd<int32_t, 8 * 16>(0), bt, a1);
+                    }
+                    const int gidx = b * 8 + ib;
+#pragma unroll
+                    for (int m = 0; m < 8; m++) {
+                        simd<int32_t, 16> i0 = dot0.template select<16, 1>(m * 16);
+                        const float asa0 = bc_f16_to_f32(ca[(size_t)(mrow + m) * (size_t)ng + (size_t)gidx]);
+                        acc0[m] += asa0 * (step * convert<float>(i0));
+                        if (has_hi) {
+                            simd<int32_t, 16> i1 = dot1.template select<16, 1>(m * 16);
+                            const float asa1 = bc_f16_to_f32(ca[(size_t)(mrow + 8 + m) * (size_t)ng + (size_t)gidx]);
+                            acc1[m] += asa1 * (step * convert<float>(i1));
+                        }
+                    }
+                }
+            }
+#pragma unroll
+            for (int m = 0; m < 8; m++) {
+                const int pos = pt * 16 + m;
+                if (pos < pe) {
+                    const int pid = pair[p_first + pos];
+                    xesimd::lsc_scatter<float, 16, xesimd::lsc_data_size::u32, xesimd::cache_hint::none,
+                        xesimd::cache_hint::none, 1, uint32_t>(
+                        out + (size_t)pid * (size_t)out_stride + (size_t)col0, 0u, acc0[m]);
+                }
+                const int pos1 = pt * 16 + 8 + m;
+                if (pos1 < pe) {
+                    const int pid = pair[p_first + pos1];
+                    xesimd::lsc_scatter<float, 16, xesimd::lsc_data_size::u32, xesimd::cache_hint::none,
+                        xesimd::cache_hint::none, 1, uint32_t>(
+                        out + (size_t)pid * (size_t)out_stride + (size_t)col0, 0u, acc1[m]);
+                }
+            }
+        }
+    }
+};
+
+// Q4_K gate/up (int8 DPAS, Xe2).  Reads the raw 144-byte Q4_K superblock
+// directly, so the fastest raw-bank decode path keeps its bank and no fused-u4
+// repack is needed for the DPAS prefill.  The header (d, dmin, scales[12]) is
+// the same 16-byte layout Q5_K shares; the 32-byte qs chunk holds 64 values
+// (low nibbles = one 32-value group, high nibbles = the next).  Each chunk is
+// loaded once per column and split in registers into the two int8 DPAS B
+// tiles, keeping the weight stream at the raw 0.5625 B/value.  One int8
+// DPAS K=32 per group; the epilogue applies step*dot - offn*xs, matching
+// Q4_K's d*sc*q - dmin*m dequantization.
+struct DpasQ4Down {
+    const uint8_t *bank;
+    const int32_t *slot_map;
+    const int32_t *off;
+    const int32_t *pair;
+    const int32_t *active;
+    const int32_t *n_active;
+    const int8_t *cq;
+    const uint16_t *ca;
+    const float *cx;
+    float *out;
+    size_t slot_stride;
+    int K, N, ng, out_stride, rb, nblk, rows_total;
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        const int gid = (int)it.get_group(0);
+        const int ia = gid / nblk;
+        const int cb = gid - ia * nblk;
+        if (ia >= n_active[0]) {
+            return;
+        }
+        const int e = active[ia];
+        const int slot = slot_map[e];
+        if (slot < 0) {
+            return;
+        }
+        const int p_first = off[e];
+        const int pe = off[e + 1] - p_first;
+        if (pe <= 0) {
+            return;
+        }
+        const int col0 = cb * 16;
+        const uint8_t *wbase = bank + (size_t)slot * slot_stride;
+        simd<uint32_t, 16> woff;
+#pragma unroll
+        for (int n = 0; n < 16; n++) woff[n] = (uint32_t)((size_t)(col0 + n) * (size_t)rb);
+        const int nb = K / 256;
+        for (int pt = 0; pt * 16 < pe; pt++) {
+            const int mrow = p_first + pt * 16;
+            const bool has_hi = (pe - pt * 16) > 8;
+            simd<float, 16> acc0[8], acc1[8];
+#pragma unroll
+            for (int m = 0; m < 8; m++) {
+                acc0[m] = 0.f;
+                acc1[m] = 0.f;
+            }
+            for (int b = 0; b < nb; b++) {
+                const uint32_t blockoff = (uint32_t)(b * 144);
+                simd<uint32_t, 16> od, odm, oh;
+#pragma unroll
+                for (int n = 0; n < 16; n++) {
+                    od[n] = woff[n] + blockoff;
+                    odm[n] = woff[n] + blockoff + 2u;
+                    oh[n] = woff[n] + blockoff;
+                }
+                simd<uint16_t, 16> d16 = xesimd::lsc_gather<uint16_t, 1, xesimd::lsc_data_size::u16,
+                    kCached, kCached, 16, uint32_t>((const uint16_t *)wbase, od);
+                simd<uint16_t, 16> dm16 = xesimd::lsc_gather<uint16_t, 1, xesimd::lsc_data_size::u16,
+                    kCached, kCached, 16, uint32_t>((const uint16_t *)wbase, odm);
+                simd<sycl::half, 16> dh, dmh;
+                dh.template bit_cast_view<uint16_t>() = d16;
+                dmh.template bit_cast_view<uint16_t>() = dm16;
+                simd<float, 16> df = convert<float>(dh);
+                simd<float, 16> dmf = convert<float>(dmh);
+                simd<uint32_t, 64> hraw = xesimd::lsc_gather<uint32_t, 4, xesimd::lsc_data_size::u32,
+                    kCached, kCached, 16, uint32_t>((const uint32_t *)wbase, oh);
+                simd<uint32_t, 16> h1 = hraw.template select<16, 1>(16);
+                simd<uint32_t, 16> h2 = hraw.template select<16, 1>(32);
+                simd<uint32_t, 16> h3 = hraw.template select<16, 1>(48);
+                for (int c = 0; c < 4; c++) {
+                    const uint32_t qs_off = blockoff + 16u + (uint32_t)(c * 32);
+                    simd<uint32_t, 16> os;
+#pragma unroll
+                    for (int n = 0; n < 16; n++) os[n] = woff[n] + qs_off;
+                    simd<uint32_t, 128> qsraw = xesimd::lsc_gather<uint32_t, 8, xesimd::lsc_data_size::u32,
+                        kCached, kCached, 16, uint32_t>((const uint32_t *)wbase, os);
+                    simd<uint8_t, 512> qsb;
+                    qsb.template bit_cast_view<uint32_t>() = qsraw;
+#pragma unroll
+                    for (int half = 0; half < 2; half++) {
+                        const int sb = 2 * c + half;
+                        simd<uint32_t, 16> scv, miv;
+                        if (sb < 4) {
+                            const uint32_t sh = (uint32_t)(8 * sb);
+                            simd<uint32_t, 16> qj = (h1 >> sh) & 0xFFu;
+                            simd<uint32_t, 16> qj4 = (h2 >> sh) & 0xFFu;
+                            scv = qj & 63u;
+                            miv = qj4 & 63u;
+                        } else {
+                            const uint32_t sh = (uint32_t)(8 * (sb - 4));
+                            simd<uint32_t, 16> qj = (h2 >> sh) & 0xFFu;
+                            simd<uint32_t, 16> qj4 = (h3 >> sh) & 0xFFu;
+                            simd<uint32_t, 16> qjm4 = (h1 >> sh) & 0xFFu;
+                            scv = (qj4 & 0x0Fu) | ((qjm4 >> 6) << 4);
+                            miv = (qj4 >> 4) | ((qj >> 6) << 4);
+                        }
+                        simd<int32_t, 16> sci, mii;
+                        sci.template bit_cast_view<uint32_t>() = scv;
+                        mii.template bit_cast_view<uint32_t>() = miv;
+                        simd<float, 16> step = df * convert<float>(sci);
+                        simd<float, 16> offn = dmf * convert<float>(mii);
+                        const uint32_t nsh = half ? 4u : 0u;
+                        simd<uint8_t, 512> v = (qsb >> nsh) & 0x0Fu;
+                        simd<int8_t, 512> bt;
+                        bt.template bit_cast_view<uint8_t>() = v;
+                        const int k0 = b * 256 + sb * 32;
+                        xesimd::config_2d_mem_access<int8_t, 32, 8, 1> pay0(
+                            cq, (uint32_t)K - 1u, (uint32_t)rows_total - 1u, (uint32_t)K - 1u, k0, mrow);
+                        simd<int8_t, 8 * 32> a0 = xesimd::lsc_load_2d<int8_t, 32, 8, 1, false, false,
+                            kCached, kCached>(pay0);
+                        simd<int32_t, 8 * 16> dot0 = xmx::dpas<8, 8, int32_t, int32_t, int8_t, int8_t>(
+                            simd<int32_t, 8 * 16>(0), bt, a0);
+                        simd<int32_t, 8 * 16> dot1(0);
+                        if (has_hi) {
+                            xesimd::config_2d_mem_access<int8_t, 32, 8, 1> pay1(
+                                cq, (uint32_t)K - 1u, (uint32_t)rows_total - 1u, (uint32_t)K - 1u, k0, mrow + 8);
+                            simd<int8_t, 8 * 32> a1 = xesimd::lsc_load_2d<int8_t, 32, 8, 1, false, false,
+                                kCached, kCached>(pay1);
+                            dot1 = xmx::dpas<8, 8, int32_t, int32_t, int8_t, int8_t>(
+                                simd<int32_t, 8 * 16>(0), bt, a1);
+                        }
+                        const int gidx = b * 8 + sb;
+#pragma unroll
+                        for (int m = 0; m < 8; m++) {
+                            simd<int32_t, 16> i0 = dot0.template select<16, 1>(m * 16);
+                            const float asa0 = bc_f16_to_f32(ca[(size_t)(mrow + m) * (size_t)ng + (size_t)gidx]);
+                            const float xs0 = cx[(size_t)(mrow + m) * (size_t)ng + (size_t)gidx];
+                            acc0[m] += asa0 * (step * convert<float>(i0) - offn * xs0);
+                            if (has_hi) {
+                                simd<int32_t, 16> i1 = dot1.template select<16, 1>(m * 16);
+                                const float asa1 = bc_f16_to_f32(ca[(size_t)(mrow + 8 + m) * (size_t)ng + (size_t)gidx]);
+                                const float xs1 = cx[(size_t)(mrow + 8 + m) * (size_t)ng + (size_t)gidx];
+                                acc1[m] += asa1 * (step * convert<float>(i1) - offn * xs1);
+                            }
+                        }
+                    }
+                }
+            }
+#pragma unroll
+            for (int m = 0; m < 8; m++) {
+                const int pos = pt * 16 + m;
+                if (pos < pe) {
+                    const int pid = pair[p_first + pos];
+                    xesimd::lsc_scatter<float, 16, xesimd::lsc_data_size::u32, xesimd::cache_hint::none,
+                        xesimd::cache_hint::none, 1, uint32_t>(
+                        out + (size_t)pid * (size_t)out_stride + (size_t)col0, 0u, acc0[m]);
+                }
+                const int pos1 = pt * 16 + 8 + m;
+                if (pos1 < pe) {
+                    const int pid = pair[p_first + pos1];
+                    xesimd::lsc_scatter<float, 16, xesimd::lsc_data_size::u32, xesimd::cache_hint::none,
+                        xesimd::cache_hint::none, 1, uint32_t>(
+                        out + (size_t)pid * (size_t)out_stride + (size_t)col0, 0u, acc1[m]);
+                }
+            }
+        }
+    }
+};
+
 // Q5_K down (fp16 DPAS, Xe2).  Q5_K's 256-value superblock has the same
 // d/dmin/scales header as Q4_K (d at +0, dmin at +2, 12-byte scales at +4)
 // plus qh[32] at +16 and qs[128] at +48.  One 32-value group is two DPAS K=16
@@ -968,84 +1533,71 @@ struct DnActI8 {
         if (cx) cx[(size_t)p * (size_t)ng + (size_t)g] = (float)isum;
     }
 };
+
+static void dpas_stage_csr_i8(sycl::queue &q, const dpas_csr_i8_view &v, int rows_total, int K,
+                              int ng, const int8_t *xq, const uint16_t *asa, const int32_t *pair,
+                              int n_pairs, int top_k) {
+    q.parallel_for(sycl::range<1>((size_t)rows_total * (size_t)ng),
+                   DnActI8{xq, asa, pair, v.cq, v.ca, v.cx, K, ng, n_pairs, top_k});
+}
 } // namespace
+
+void moe_dpas_release(sycl::queue &q) {
+    std::lock_guard<std::mutex> lk(dpas_scratch_mutex());
+    auto &bufs = dpas_scratch_map();
+    auto it = bufs.find(&q);
+    if (it == bufs.end()) {
+        return;
+    }
+    it->second.release(q);
+    bufs.erase(it);
+}
 
 bool moe_dpas_gate_up_layer_launch(sycl::queue & q, const uint8_t * bank_g, size_t gp,
                                    const int32_t * active_h, const int32_t * off_h, int nact_h,
                                    const int32_t * pair_dev, const int8_t * tok_xq, const uint16_t * tok_asa,
                                    const float * tok_xs, float * h, int h_stride, int rows_total, int K, int N,
                                    int np, int top_k) {
+    if (!si::dev::has_dpas_for_queue(q)) {
+        return false;
+    }
     const int ng = K / 32;
     const int N2 = 2 * N;
     const int nblocks = N2 / 32;
     if (nblocks <= 0 || nact_h <= 0 || np <= 0) {
         return false;
     }
-    std::vector<std::pair<int, int>> ex;
-    ex.reserve((size_t)nact_h);
-    for (int ia = 0; ia < nact_h; ia++) {
-        const int e = active_h[ia];
-        const int p0 = off_h[e];
-        const int pe = off_h[e + 1] - p0;
-        if (pe > 0) ex.emplace_back(p0, e);
+    dpas_tile_plan plan;
+    if (!dpas_build_tile_plan(active_h, off_h, nact_h, 8, dpas_tile_key::expert, 0, plan)) {
+        return false;
     }
-    if (ex.empty()) return false;
-    std::sort(ex.begin(), ex.end());
-    std::vector<int32_t> tile_e, tile_csr, tile_gu, pad_csr;
-    int gu_rows = 0;
-    for (auto & qe : ex) {
-        const int p0 = qe.first, e = qe.second;
-        const int pe = off_h[e + 1] - p0;
-        const int rts = (pe + 7) / 8;
-        for (int rt = 0; rt < rts; rt++) {
-            tile_e.push_back(e);
-            tile_csr.push_back(p0 + rt * 8);
-            tile_gu.push_back(gu_rows);
-            for (int j = 0; j < 8; j++)
-                pad_csr.push_back(j < pe - rt * 8 ? p0 + rt * 8 + j : -1);
-            gu_rows += 8;
-        }
-    }
-    const size_t nt = tile_e.size();
+    const size_t nt = plan.ntiles();
+    const int gu_rows = plan.gu_rows;
     const size_t ngr = (size_t)gu_rows;
     if (si::env::flag("PF_Q4_DPAS_DBG")) {
         si::logf("[dpas] launch np=%d nact=%d ex=%zu ntiles=%zu gu_rows=%d ratio=%.2f nblocks=%d\n", np, nact_h,
-                 ex.size(), nt, gu_rows, np > 0 ? (double)gu_rows / (double)np : 0.0, nblocks);
+                 plan.active_experts, nt, gu_rows, np > 0 ? (double)gu_rows / (double)np : 0.0, nblocks);
     }
-    const size_t tiles_ints = 3 * nt + ngr;
-    const size_t tbytes = tiles_ints * sizeof(int32_t);
-    LayerBufs &b = g_bufs[(const void *)&q];
-    int32_t *dt = (int32_t *)ensure(b.tiles, b.tiles_bytes, tbytes, q);
-    if (!dt) return false;
-    float *dgu = (float *)ensure(b.gu, b.gu_bytes, ngr * (size_t)N2 * sizeof(float), q);
-    if (!dgu) return false;
+    dpas_tile_bufs tiles;
+    if (!dpas_acquire_tile_plan(q, plan, N2, tiles)) {
+        return false;
+    }
+    dpas_u4_csr_bufs csr;
+    if (!dpas_acquire_u4_csr(q, (size_t)rows_total, K, ng, csr)) {
+        return false;
+    }
+    dpas_upload_tile_plan(q, plan, tiles.dt);
+    moe_csr_gather_i8_launch(q, tok_xq, tok_asa, tok_xs, pair_dev, np, top_k, K, csr.cq, csr.ca, csr.cx,
+                             csr.cc);
     const size_t asa_elems = (size_t)rows_total * (size_t)ng;
-    float *dasa = (float *)ensure(b.asa_f, b.asa_bytes, asa_elems * sizeof(float), q);
-    if (!dasa) return false;
-    // CSR-order activation buffers owned by this launcher (the engine's moe_act
-    // buffers are not allocated on the full-u4 path).
-    int8_t *cq = (int8_t *)ensure(b.csr_xq, b.csr_xq_bytes, (size_t)rows_total * (size_t)K, q);
-    uint16_t *ca = (uint16_t *)ensure(b.csr_asa, b.csr_asa_bytes, (size_t)rows_total * (size_t)ng * 2, q);
-    float *cx = (float *)ensure(b.csr_xs, b.csr_xs_bytes, (size_t)rows_total * (size_t)ng * sizeof(float), q);
-    uint16_t *cc = (uint16_t *)ensure(b.csr_corr, b.csr_corr_bytes, (size_t)rows_total * (size_t)ng * 2, q);
-    if (!cq || !ca || !cx || !cc) return false;
-    {
-        std::vector<int32_t> host(tiles_ints);
-        std::copy(tile_e.begin(), tile_e.end(), host.begin());
-        std::copy(tile_csr.begin(), tile_csr.end(), host.begin() + nt);
-        std::copy(tile_gu.begin(), tile_gu.end(), host.begin() + 2 * nt);
-        std::copy(pad_csr.begin(), pad_csr.end(), host.begin() + 3 * nt);
-        q.memcpy(dt, host.data(), tbytes);
-    }
-    moe_csr_gather_i8_launch(q, tok_xq, tok_asa, tok_xs, pair_dev, np, top_k, K, cq, ca, cx, cc);
-    q.parallel_for(sycl::range<1>(asa_elems), AsaToF32{ca, dasa, (int)asa_elems});
+    q.parallel_for(sycl::range<1>(asa_elems), AsaToF32{csr.ca, csr.dasa, (int)asa_elems});
     const size_t vb = (size_t)N2 * (size_t)(K / 2);
     const size_t sb = (size_t)ng * (size_t)N2 * 2;
     q.parallel_for(sycl::nd_range<1>(nt * (size_t)nblocks, 1),
-                   DpasLayer{bank_g, dt, dt + nt, dt + 2 * nt, cq, dasa, cx, dgu, gp, vb, sb, K, N2, ng,
-                             rows_total, gu_rows, nblocks});
+                   DpasLayer{bank_g, tiles.dt, tiles.dt + nt, tiles.dt + 2 * nt, csr.cq, csr.dasa, csr.cx,
+                             tiles.dgu, gp, vb, sb, K, N2, ng, rows_total, gu_rows, nblocks});
     q.parallel_for(sycl::range<1>(ngr * (size_t)N),
-                   SiluScatterPad{dgu, dt + 3 * nt, pair_dev, h, N, h_stride});
+                   SiluScatterPad{tiles.dgu, tiles.dt + 3 * nt, pair_dev, h, N, h_stride});
     return true;
 }
 
@@ -1055,6 +1607,9 @@ bool moe_dpas_gate_up_cb4_layer_launch(sycl::queue & q, const uint8_t * bank_g, 
                                        const uint16_t * tok_asa, const float * tok_xs, float * h, int h_stride,
                                        int rows_total, int K, int N, int np, int top_k) {
     (void)tok_xs;
+    if (!si::dev::has_dpas_for_queue(q)) {
+        return false;
+    }
     const int ng = K / 32;
     const int N2 = 2 * N;
     const int nblocks = N2 / 16;
@@ -1062,60 +1617,29 @@ bool moe_dpas_gate_up_cb4_layer_launch(sycl::queue & q, const uint8_t * bank_g, 
         !pair_dev || !h) {
         return false;
     }
-    std::vector<std::pair<int, int>> ex;
-    ex.reserve((size_t)nact_h);
-    for (int ia = 0; ia < nact_h; ia++) {
-        const int e = active_h[ia];
-        const int p0 = off_h[e];
-        const int pe = off_h[e + 1] - p0;
-        if (pe > 0) ex.emplace_back(p0, e);
+    dpas_tile_plan plan;
+    if (!dpas_build_tile_plan(active_h, off_h, nact_h, 16, dpas_tile_key::plane_offset, gp, plan)) {
+        return false;
     }
-    if (ex.empty()) return false;
-    std::sort(ex.begin(), ex.end());
-    std::vector<int32_t> tile_poff, tile_csr, tile_gu, pad_csr;
-    int gu_rows = 0;
-    for (auto & qe : ex) {
-        const int p0 = qe.first, e = qe.second;
-        const int pe = off_h[e + 1] - p0;
-        const int rts = (pe + 15) / 16;
-        for (int rt = 0; rt < rts; rt++) {
-            tile_poff.push_back((int32_t)((size_t)e * gp));
-            tile_csr.push_back(p0 + rt * 16);
-            tile_gu.push_back(gu_rows);
-            for (int j = 0; j < 16; j++)
-                pad_csr.push_back(j < pe - rt * 16 ? p0 + rt * 16 + j : -1);
-            gu_rows += 16;
-        }
-    }
-    const size_t nt = tile_poff.size();
+    const size_t nt = plan.ntiles();
+    const int gu_rows = plan.gu_rows;
     const size_t ngr = (size_t)gu_rows;
-    const size_t tiles_ints = 3 * nt + ngr;
-    const size_t tbytes = tiles_ints * sizeof(int32_t);
-    LayerBufs & b = g_bufs[(const void *)&q];
-    int32_t * dt = (int32_t *)ensure(b.tiles, b.tiles_bytes, tbytes, q);
-    if (!dt) return false;
-    float * dgu = (float *)ensure(b.gu, b.gu_bytes, ngr * (size_t)N2 * sizeof(float), q);
-    if (!dgu) return false;
-    int8_t * cq = (int8_t *)ensure(b.cb4_q8, b.cb4_q8_bytes, (size_t)rows_total * (size_t)K, q);
-    uint16_t * ca = (uint16_t *)ensure(b.cb4_asa, b.cb4_asa_bytes,
-                                       (size_t)rows_total * (size_t)ng * sizeof(uint16_t), q);
-    if (!cq || !ca) return false;
-    {
-        std::vector<int32_t> host(tiles_ints);
-        std::copy(tile_poff.begin(), tile_poff.end(), host.begin());
-        std::copy(tile_csr.begin(), tile_csr.end(), host.begin() + nt);
-        std::copy(tile_gu.begin(), tile_gu.end(), host.begin() + 2 * nt);
-        std::copy(pad_csr.begin(), pad_csr.end(), host.begin() + 3 * nt);
-        q.memcpy(dt, host.data(), tbytes);
+    dpas_tile_bufs tiles;
+    if (!dpas_acquire_tile_plan(q, plan, N2, tiles)) {
+        return false;
     }
-    q.parallel_for(sycl::range<1>((size_t)rows_total * (size_t)ng),
-                   DnActI8{tok_xq, tok_asa, pair_dev, cq, ca, nullptr, K, ng, np, top_k});
+    dpas_csr_i8_view csr;
+    if (!dpas_prepare_csr_i8(q, (size_t)rows_total, K, ng, false, csr)) {
+        return false;
+    }
+    dpas_upload_tile_plan(q, plan, tiles.dt);
+    dpas_stage_csr_i8(q, csr, rows_total, K, ng, tok_xq, tok_asa, pair_dev, np, top_k);
     const size_t vb = (size_t)N2 * (size_t)(K / 2);
     q.parallel_for(sycl::nd_range<1>(nt * (size_t)nblocks, 1),
-                   DpasGuCb4I8{bank_g, dt, dt + nt, dt + 2 * nt, cq, ca, dgu, vb, K, N2, ng, rows_total,
-                                gu_rows, nblocks});
+                   DpasGuCb4I8{bank_g, tiles.dt, tiles.dt + nt, tiles.dt + 2 * nt, csr.cq, csr.ca,
+                                tiles.dgu, vb, K, N2, ng, rows_total, gu_rows, nblocks});
     q.parallel_for(sycl::range<1>(ngr * (size_t)N),
-                   SiluScatterPad{dgu, dt + 3 * nt, pair_dev, h, N, h_stride});
+                   SiluScatterPad{tiles.dgu, tiles.dt + 3 * nt, pair_dev, h, N, h_stride});
     return true;
 }
 
@@ -1124,6 +1648,9 @@ bool moe_dpas_down_q6_layer_launch(sycl::queue & q, const void * bank_d, size_t 
                                    const int32_t * active, const int32_t * n_active, int n_act_max,
                                    const int8_t * xq, const uint16_t * asa, float * out, int out_stride,
                                    int K, int N, int n_pairs) {
+    if (!si::dev::has_dpas_for_queue(q)) {
+        return false;
+    }
     if (bank_d == nullptr || slot_map == nullptr || off == nullptr || pair == nullptr ||
         active == nullptr || n_active == nullptr || xq == nullptr || asa == nullptr || out == nullptr) {
         return false;
@@ -1136,19 +1663,15 @@ bool moe_dpas_down_q6_layer_launch(sycl::queue & q, const void * bank_d, size_t 
     const int rb = (K / 256) * 210;
     const int nblk = N / 16;
     const int rows_total = n_pairs + 512;
-    LayerBufs & b = g_bufs[(const void *)&q];
-    sycl::half * xh = (sycl::half *)ensure(b.q6_xh, b.q6_xh_bytes,
-                                           (size_t)rows_total * (size_t)K * sizeof(sycl::half), q);
-    float * xsum = (float *)ensure(b.dn_xs, b.dn_xs_bytes,
-                                   (size_t)rows_total * (size_t)ng * sizeof(float), q);
-    if (!xh || !xsum) {
+    dpas_q6_act_bufs act;
+    if (!dpas_acquire_q6_act(q, (size_t)rows_total, K, ng, act)) {
         return false;
     }
     q.parallel_for(sycl::range<1>((size_t)rows_total * (size_t)ng),
-                   DnCqToHalf{xq, asa, pair, xh, xsum, K, ng, n_pairs, 0});
+                   DnCqToHalf{xq, asa, pair, act.xh, act.xsum, K, ng, n_pairs, 0});
     q.parallel_for(sycl::nd_range<1>((size_t)n_act_max * (size_t)nblk, 1),
-                   DpasQ6Down{(const uint8_t *)bank_d, slot_map, off, pair, active, n_active, xh, out,
-                              slot_stride, K, N, out_stride, rb, nblk, rows_total});
+                   DpasQ6Down{(const uint8_t *)bank_d, slot_map, off, pair, active, n_active, act.xh,
+                              out, slot_stride, K, N, out_stride, rb, nblk, rows_total});
     return true;
 }
 
@@ -1157,6 +1680,9 @@ bool moe_dpas_down_q5_layer_launch(sycl::queue & q, const void * bank_d, size_t 
                                    const int32_t * active, const int32_t * n_active, int n_act_max,
                                    const int8_t * xq, const uint16_t * asa, float * out, int out_stride,
                                    int K, int N, int n_pairs) {
+    if (!si::dev::has_dpas_for_queue(q)) {
+        return false;
+    }
     if (bank_d == nullptr || slot_map == nullptr || off == nullptr || pair == nullptr ||
         active == nullptr || n_active == nullptr || xq == nullptr || asa == nullptr || out == nullptr) {
         return false;
@@ -1169,20 +1695,15 @@ bool moe_dpas_down_q5_layer_launch(sycl::queue & q, const void * bank_d, size_t 
     const int rb = (K / 256) * 176;
     const int nblk = N / 16;
     const int rows_total = n_pairs + 512;
-    LayerBufs & b = g_bufs[(const void *)&q];
-    int8_t * cq = (int8_t *)ensure(b.cb4_q8, b.cb4_q8_bytes, (size_t)rows_total * (size_t)K, q);
-    uint16_t * ca = (uint16_t *)ensure(b.cb4_asa, b.cb4_asa_bytes,
-                                       (size_t)rows_total * (size_t)ng * sizeof(uint16_t), q);
-    float * cx = (float *)ensure(b.dn_xs, b.dn_xs_bytes,
-                                 (size_t)rows_total * (size_t)ng * sizeof(float), q);
-    if (!cq || !ca || !cx) {
+    dpas_csr_i8_view csr;
+    if (!dpas_prepare_csr_i8(q, (size_t)rows_total, K, ng, true, csr)) {
         return false;
     }
-    q.parallel_for(sycl::range<1>((size_t)rows_total * (size_t)ng),
-                   DnActI8{xq, asa, pair, cq, ca, cx, K, ng, n_pairs, 0});
+    dpas_stage_csr_i8(q, csr, rows_total, K, ng, xq, asa, pair, n_pairs, 0);
     q.parallel_for(sycl::nd_range<1>((size_t)n_act_max * (size_t)nblk, 1),
-                   DpasQ5Down{(const uint8_t *)bank_d, slot_map, off, pair, active, n_active, cq, ca, cx,
-                              out, slot_stride, K, N, ng, out_stride, rb, nblk, rows_total});
+                   DpasQ5Down{(const uint8_t *)bank_d, slot_map, off, pair, active, n_active, csr.cq,
+                              csr.ca, csr.cx, out, slot_stride, K, N, ng, out_stride, rb, nblk,
+                              rows_total});
     return true;
 }
 
@@ -1205,6 +1726,9 @@ bool moe_dpas_gate_up_q5_layer_launch(sycl::queue & q, const void * bank_g, size
                                       const int32_t * n_active, int n_act_max, const int8_t * xq,
                                       const uint16_t * asa, float * h, int h_stride, int K, int N,
                                       int n_pairs, int top_k) {
+    if (!si::dev::has_dpas_for_queue(q)) {
+        return false;
+    }
     if (!bank_g || !bank_u || !slot_map || !off || !pair || !active || !n_active || !xq || !asa || !h) {
         return false;
     }
@@ -1216,26 +1740,145 @@ bool moe_dpas_gate_up_q5_layer_launch(sycl::queue & q, const void * bank_g, size
     const int rb = (K / 256) * 176;
     const int nblk = N / 16;
     const int rows_total = n_pairs + 512;
-    LayerBufs & b = g_bufs[(const void *)&q];
-    int8_t * cq = (int8_t *)ensure(b.cb4_q8, b.cb4_q8_bytes, (size_t)rows_total * (size_t)K, q);
-    uint16_t * ca = (uint16_t *)ensure(b.cb4_asa, b.cb4_asa_bytes,
-                                       (size_t)rows_total * (size_t)ng * sizeof(uint16_t), q);
-    float * cx = (float *)ensure(b.dn_xs, b.dn_xs_bytes,
-                                 (size_t)rows_total * (size_t)ng * sizeof(float), q);
-    float * gout = (float *)ensure(b.gu_tmp, b.gu_tmp_bytes,
-                                   (size_t)n_pairs * (size_t)N * sizeof(float), q);
-    if (!cq || !ca || !cx || !gout) {
+    dpas_csr_i8_view csr;
+    if (!dpas_prepare_csr_i8(q, (size_t)rows_total, K, ng, true, csr)) {
         return false;
     }
-    q.parallel_for(sycl::range<1>((size_t)rows_total * (size_t)ng),
-                   DnActI8{xq, asa, pair, cq, ca, cx, K, ng, n_pairs, top_k});
+    float * gout = nullptr;
+    if (!dpas_acquire_gu_tmp(q, (size_t)n_pairs * (size_t)N * sizeof(float), gout)) {
+        return false;
+    }
+    dpas_stage_csr_i8(q, csr, rows_total, K, ng, xq, asa, pair, n_pairs, top_k);
     q.parallel_for(sycl::nd_range<1>((size_t)n_act_max * (size_t)nblk, 1),
-                   DpasQ5Down{(const uint8_t *)bank_g, slot_map, off, pair, active, n_active, cq, ca, cx,
-                              gout, stride_g, K, N, ng, N, rb, nblk, rows_total});
+                   DpasQ5Down{(const uint8_t *)bank_g, slot_map, off, pair, active, n_active, csr.cq,
+                              csr.ca, csr.cx, gout, stride_g, K, N, ng, N, rb, nblk, rows_total});
     q.parallel_for(sycl::nd_range<1>((size_t)n_act_max * (size_t)nblk, 1),
-                   DpasQ5Down{(const uint8_t *)bank_u, slot_map, off, pair, active, n_active, cq, ca, cx,
-                              h, stride_u, K, N, ng, h_stride, rb, nblk, rows_total});
+                   DpasQ5Down{(const uint8_t *)bank_u, slot_map, off, pair, active, n_active, csr.cq,
+                              csr.ca, csr.cx, h, stride_u, K, N, ng, h_stride, rb, nblk, rows_total});
+    q.parallel_for(sycl::range<1>((size_t)n_pairs * (size_t)N), SiluMul{gout, h, n_pairs * N});
+    return true;
+}
+bool moe_dpas_gate_up_q4_layer_launch(sycl::queue & q, const void * bank_g, size_t stride_g,
+                                      const void * bank_u, size_t stride_u, const int32_t * slot_map,
+                                      const int32_t * off, const int32_t * pair, const int32_t * active,
+                                      const int32_t * n_active, int n_act_max, const int8_t * xq,
+                                      const uint16_t * asa, float * h, int h_stride, int K, int N,
+                                      int n_pairs, int top_k) {
+    if (!si::dev::has_dpas_for_queue(q)) {
+        return false;
+    }
+    if (!bank_g || !bank_u || !slot_map || !off || !pair || !active || !n_active || !xq || !asa || !h) {
+        return false;
+    }
+    if (n_act_max <= 0 || n_pairs <= 0 || K < 256 || K % 256 != 0 || N <= 0 || N % 16 != 0 ||
+        h_stride < N) {
+        return false;
+    }
+    const int ng = K / 32;
+    const int rb = (K / 256) * 144;
+    const int nblk = N / 16;
+    const int rows_total = n_pairs + 512;
+    dpas_csr_i8_view csr;
+    if (!dpas_prepare_csr_i8(q, (size_t)rows_total, K, ng, true, csr)) {
+        return false;
+    }
+    float * gout = nullptr;
+    if (!dpas_acquire_gu_tmp(q, (size_t)n_pairs * (size_t)N * sizeof(float), gout)) {
+        return false;
+    }
+    dpas_stage_csr_i8(q, csr, rows_total, K, ng, xq, asa, pair, n_pairs, top_k);
+    q.parallel_for(sycl::nd_range<1>((size_t)n_act_max * (size_t)nblk, 1),
+                   DpasQ4Down{(const uint8_t *)bank_g, slot_map, off, pair, active, n_active, csr.cq,
+                              csr.ca, csr.cx, gout, stride_g, K, N, ng, N, rb, nblk, rows_total});
+    q.parallel_for(sycl::nd_range<1>((size_t)n_act_max * (size_t)nblk, 1),
+                   DpasQ4Down{(const uint8_t *)bank_u, slot_map, off, pair, active, n_active, csr.cq,
+                              csr.ca, csr.cx, h, stride_u, K, N, ng, h_stride, rb, nblk, rows_total});
+    q.parallel_for(sycl::range<1>((size_t)n_pairs * (size_t)N), SiluMul{gout, h, n_pairs * N});
+    return true;
+}
+bool moe_dpas_gate_up_iq4xs_layer_launch(sycl::queue & q, const void * bank_g, size_t stride_g,
+                                         const void * bank_u, size_t stride_u, const int32_t * slot_map,
+                                         const int32_t * off, const int32_t * pair, const int32_t * active,
+                                         const int32_t * n_active, int n_act_max, const int8_t * xq,
+                                         const uint16_t * asa, float * h, int h_stride, int K, int N,
+                                         int n_pairs, int top_k) {
+    if (!si::dev::has_dpas_for_queue(q)) {
+        return false;
+    }
+    if (!bank_g || !bank_u || !slot_map || !off || !pair || !active || !n_active || !xq || !asa || !h) {
+        return false;
+    }
+    if (n_act_max <= 0 || n_pairs <= 0 || K < 256 || K % 256 != 0 || N <= 0 || N % 16 != 0 ||
+        h_stride < N) {
+        return false;
+    }
+    const int ng = K / 32;
+    const int rb = (K / 256) * 136;
+    const int nblk = N / 16;
+    const int rows_total = n_pairs + 512;
+    dpas_csr_i8_view csr;
+    if (!dpas_prepare_csr_i8(q, (size_t)rows_total, K, ng, false, csr)) {
+        return false;
+    }
+    float * gout = nullptr;
+    if (!dpas_acquire_gu_tmp(q, (size_t)n_pairs * (size_t)N * sizeof(float), gout)) {
+        return false;
+    }
+    dpas_stage_csr_i8(q, csr, rows_total, K, ng, xq, asa, pair, n_pairs, top_k);
+    q.parallel_for(sycl::nd_range<1>((size_t)n_act_max * (size_t)nblk, 1),
+                   DpasIq4Xs{(const uint8_t *)bank_g, slot_map, off, pair, active, n_active, csr.cq,
+                             csr.ca, gout, stride_g, K, N, ng, N, rb, nblk, rows_total});
+    q.parallel_for(sycl::nd_range<1>((size_t)n_act_max * (size_t)nblk, 1),
+                   DpasIq4Xs{(const uint8_t *)bank_u, slot_map, off, pair, active, n_active, csr.cq,
+                             csr.ca, h, stride_u, K, N, ng, h_stride, rb, nblk, rows_total});
     q.parallel_for(sycl::range<1>((size_t)n_pairs * (size_t)N), SiluMul{gout, h, n_pairs * N});
     return true;
 }
 } // namespace si
+#else // SI_NO_DPAS
+// AOT target without an XMX/DPAS unit (e.g. the default adl-p Xe-LP image):
+// IGC refuses to lower the intrinsic, so the kernels must not be instantiated.
+// The launchers keep their declarations and decline exactly as the runtime
+// guard on a non-DPAS card does.
+namespace si {
+void moe_dpas_release(sycl::queue &) {}
+bool moe_dpas_gate_up_layer_launch(sycl::queue &, const uint8_t *, size_t, const int32_t *, const int32_t *, int,
+                                   const int32_t *, const int8_t *, const uint16_t *, const float *, float *, int,
+                                   int, int, int, int, int) {
+    return false;
+}
+bool moe_dpas_gate_up_cb4_layer_launch(sycl::queue &, const uint8_t *, size_t, const int32_t *, const int32_t *,
+                                       int, const int32_t *, const int8_t *, const uint16_t *, const float *,
+                                       float *, int, int, int, int, int, int) {
+    return false;
+}
+bool moe_dpas_down_q6_layer_launch(sycl::queue &, const void *, size_t, const int32_t *, const int32_t *,
+                                   const int32_t *, const int32_t *, const int32_t *, int, const int8_t *,
+                                   const uint16_t *, float *, int, int, int, int) {
+    return false;
+}
+bool moe_dpas_down_q5_layer_launch(sycl::queue &, const void *, size_t, const int32_t *, const int32_t *,
+                                   const int32_t *, const int32_t *, const int32_t *, int, const int8_t *,
+                                   const uint16_t *, float *, int, int, int, int) {
+    return false;
+}
+bool moe_dpas_gate_up_q5_layer_launch(sycl::queue &, const void *, size_t, const void *, size_t,
+                                      const int32_t *, const int32_t *, const int32_t *, const int32_t *,
+                                      const int32_t *, int, const int8_t *, const uint16_t *, float *, int,
+                                      int, int, int, int) {
+    return false;
+}
+bool moe_dpas_gate_up_q4_layer_launch(sycl::queue &, const void *, size_t, const void *, size_t,
+                                      const int32_t *, const int32_t *, const int32_t *, const int32_t *,
+                                      const int32_t *, int, const int8_t *, const uint16_t *, float *, int,
+                                      int, int, int, int) {
+    return false;
+}
+bool moe_dpas_gate_up_iq4xs_layer_launch(sycl::queue &, const void *, size_t, const void *, size_t,
+                                         const int32_t *, const int32_t *, const int32_t *, const int32_t *,
+                                         const int32_t *, int, const int8_t *, const uint16_t *, float *, int,
+                                         int, int, int, int) {
+    return false;
+}
+} // namespace si
+#endif // SI_NO_DPAS

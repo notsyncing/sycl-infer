@@ -496,8 +496,13 @@ bool moe_tiled_gemm_launch(queue & q, const void * bank, size_t slot_stride,
 #ifdef SI_MOE_TILED_WIDE
     // Gate/up only: down measured better at BN=256, and N must be a whole number
     // of 512-column blocks (n_ff_exp = 512 on the 35B A3B).  The 73.5 KB tile is
-    // also skipped on a card that cannot take it, falling back to BN=256.
-    const bool wide = top_k > 0 && bm == 64 && (N % 512 == 0) && slm >= kTiledWideSlm &&
+    // also skipped on a card that cannot take it, falling back to BN=256.  The
+    // runtime default is the queue card's moe.tiled_wide (Xe2 on, A770 off),
+    // with PF_MOE_TILED_WIDE=0/1 as the A/B override, in addition to the
+    // compile-time SI_MOE_TILED_WIDE guard that keeps the image out of a 64 KB
+    // AOT target.
+    const bool wide = si::dev::profile_flag(q, "PF_MOE_TILED_WIDE", si::dev::for_queue(q).moe.tiled_wide != 0) &&
+                      top_k > 0 && bm == 64 && (N % 512 == 0) && slm >= kTiledWideSlm &&
                       si::dev::wg_clamped_for_queue(q, kTiledWideNT) >= kTiledWideNT;
     if (wide) {
         wg = kTiledWideNT;

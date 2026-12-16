@@ -602,12 +602,16 @@ GTT, SATA SSD).  It runs and answers coherently at prefill **~110-200 tok/s** (w
   layers' expert pages once the bank holds them; together the fill never holds source+device at
   once, so the 18.8 GiB expert set fits without swap.  `PF_Q4_PIN_SRC=0` (an 18.8 GiB pinned
   host mirror would double) and `PF_Q4_KEEPCACHE=0`.
-- **Bank clamp bypass**: the iGPU's Level-Zero free-memory query is unreliable, so
-  `PF_Q4_BANK_CLAMP=0` lets the bank use the real device limit (prefill +44%; `mv=12000`).
-- **Two Xe2 kernel faults worked around**: the device-PLE apply faults -> `PF_Q4_PLE_DEV=0`
-  (host PLE); the persistent GEMV descriptor ring races on multi-step decode (3rd token) ->
-  `PF_Q4_GEMVSEG=0` (blocking copies).  The A770-only SB128 16-byte superblock load faulted on
-  Xe2; fixed with aligned 4x32-bit loads (no decode gain).
+- **Bank clamp bypass**: the iGPU's Level-Zero free-memory query is unreliable.  The Arc 140V
+  device profile now records `caps.trust_free_mem=0`, so the bank uses the real device limit by
+  default (prefill +44%; `mv=12000`); `PF_Q4_BANK_CLAMP=0` is the explicit equivalent, `=1`
+  restores the clamp for an A/B.
+- **Two Xe2 kernel faults worked around in the profile**: the device-PLE apply faults, so
+  `arc_140v` declares `caps.ple_device=0` (host PLE by default; `PF_Q4_PLE_DEV=1` forces the
+  device path for an A/B); the persistent GEMV descriptor ring races on multi-step decode
+  (3rd token), so `caps.desc_ring=0` selects blocking copies by default (`PF_Q4_GEMVSEG=1`
+  forces the ring).  The A770-only SB128 16-byte superblock load faulted on Xe2; fixed with
+  aligned 4x32-bit loads (no decode gain).
 
 **Decode is at the structural ceiling of the current kernel set.**  The silicon streams
 **107.5 GB/s**, but decode reads 3.6 GB/token at only ~**55 GB/s** (warm), and the step is flat ~65-78 ms
@@ -630,16 +634,52 @@ SYCL-graph replay** (queue reset on the 2nd step; `PF_NOGRAPH=1` alone makes it 
 freezes a captured u4 pointer/state), and (2) once stable it is **slower than raw** — warm prefill
 **190.8** tok/s, decode **72 ms**, against raw 224 / 54. The 5x grouped-u4 GEMM is a 512-EU A770
 measurement; at 64 EUs the native grouped-dp4a occupancy path wins, so u4 (full **or** staged
-`u4_slots`, which hits the same graph-replay hang) is a dead end on the 140V. The kernels
+`u4_slots`, which hits the same graph-replay hang) is a dead end on the 140V and is off by
+default there (`arc_140v` `caps.u4_bank=0`, env `PF_Q4_U4BANK=1` for an A/B).  The kernels
 themselves are exact (unit tests + probes at the real K=2048/N=512/multi-pair/slot=-1 geometry);
 it is the graph interaction and the low-EU throughput that kill it.
 
-**XMX is the prefill lever: int8 DPAS expert gate/up (`PF_Q4_DPAS=1`).** Xe2's matrix engine
+**XMX is the prefill lever: int8 DPAS expert gate/up (`moe.dpas_expert=1` on Arc 140V).** Xe2's matrix engine
 (128 int8 ops/cycle/EU, 8x16x32 DPAS per sub-group) beats the vector dp4a path by ~10x at the
 matrix level. `src/backend/gpu/kernels/moe_dpas.cpp` runs the routed gate/up from the fused u4
 bank: nibbles are expanded to s8 in registers, one 8x16x32 DPAS per 32-value group (K=32 = one Q4
 scale group), and the per-group dequant is applied in registers
 (`out += asa * (step * dot + off * xs)`; `off = -dmin*m` is stored signed, so the term is added).
+The path is enabled by default there (the DPAS launch is also gated on `has_dpas_for_queue()`
+and `PF_Q4_DPAS=0/1` overrides either direction).  Two gate/up layouts are covered:
+- **Raw Q4_K bank (`moe_dpas_gate_up_q4_layer_launch`, the default)**: reads the 144-byte Q4_K
+  superblock directly, processes the low/high nibble groups of each 32-byte qs chunk from one
+  load, and runs one int8 DPAS K=32 per group, so the raw bank keeps its fastest decode path
+  without a fused-u4 repack.  Model-free microbenchmark (`test_kernel_units_moe2`, Arc 140V,
+  `PF_BENCH_Q4=1`, K=2048, N=512, E=256, np=4096): **5.05 ms/layer** (uniform 16 pairs/expert)
+  and **5.96 ms/layer** (`PF_BENCH_SKEW=1`, 24/8 pairs per expert) against the raw grouped kernel's
+  **27.31 / 26.89 ms/layer**; correct to 1.5e-3 absolute vs the scalar Q4_K reference (`test_dpas_gate_up_q4`).
+  It covers the 24 Q4_K layers; the 8 IQ4_XS layers (0-7) use the raw-bank codebook variant
+  below and the 8 Q5_K layers (32-39) stay on the tiled path.
+- **Raw IQ4_XS bank (`moe_dpas_gate_up_iq4xs_layer_launch`)**: reads the 136-byte IQ4_XS blocks
+  directly, expands the signed codebook through the 16-entry LUT in registers into int8 DPAS
+  tiles (one K=32 DPAS per 32-value group), and applies `d*(ls-32)` and `asa` in the epilogue.
+  Same model-free bench (`PF_BENCH_IQ4=1`, K=2048, N=512, E=256, np=4096): **13.47 ms/layer**
+  uniform (24/8 skew 18.61) vs the raw grouped kernel's **31.71 / 33.77 ms/layer**; unit test
+  `test_dpas_gate_up_iq4xs` (max|diff| 1.56e-2, max|exp| 103208).  Together with the raw Q4_K
+  path the gate/up kernel microbench totals ~343 ms for 32 DPAS layers + 8 tiled Q5_K layers
+  (`14.2 ms/layer`), versus ~1023 ms for the old raw grouped gate/up, while keeping the raw
+  decode bank.  Q5_K raw DPAS remains opt-in (`PF_Q4_DPAS_GUQ5=1`) and measured no gain over
+  the tiled kernel.
+  **Warm end-to-end cell on Arc 140V (clean boot, default arc_140v raw bank, full residency
+  40/40, `--ctx 1024 --max-slots 1 --moe-vram-mb 26000 --engram-ram-mb 0`, `PF_Q4_PIN_SRC=0
+  PF_Q4_KEEPCACHE=0 PF_Q4_STREAM_SRC=1 PF_Q4_FREE_FILLED=1 PF_Q4_PLE_DONTNEED=1
+  PF_PREFIX_CACHE=0 PF_Q4_TIME=1 PF_GEN_REPEAT=2`, 511-token repeated-sentence prompt, repeat 1 in the same process): `[prefill]
+  511/511 ... 388.8 tok/s` (480+31 chunks), 16 greedy decode tokens ~52 ms/token, repeat wall
+  2.152 s; the cold repeat 0 took 140.7 s (JIT + full-bank upload) and is not a throughput
+  number.**  The earlier raw grouped cell on the same profile cited 224 tok/s at 512 tokens /
+  53.6 ms/token; the raw default now gains ~1.7x prefill while retaining the same fastest
+  decode, without the u4 bank's ~1 GiB overhead and graph-replay cost.  (The repeated-sentence prompt's
+  routing is not natural-text routing; the gate/up microbench above is the shape-matched A/B.)
+- **Fused u4 bank (`moe_dpas_gate_up_layer_launch`/`_cb4_`, `PF_Q4_U4BANK=1`)**: the original
+  tile-table flow below, needed for the measured **329-339 tok/s** prefill cell but keeping
+  the slower u4 decode (~72 ms, `PF_NOGRAPH=1`).  With the raw Q4_K DPAS path present, choosing
+  `PF_Q4_U4BANK=1` is a prefill-vs-decode trade rather than the only way to enable gate/up DPAS.
 One kernel launch per layer over a host-built tile table (padded `gu` buffer, fused silu-scatter
 into `A.h` pair-id rows; CSR activation gather and the f16 asa->f32 conversion run inside the
 launcher). Measured (512-token chunk, warm, clean boot; greedy tokens identical to the vector
@@ -650,10 +690,11 @@ tok/s by halving the 64 B cache-line waste; the padded-row ratio is ~1.17-1.22; 
 Q4_K layers, while the 8 cb4/IQ4_XS layers (0-7) and the 8 Q5_K layers (32-39) still take the
 vector grouped path; the engine's `moe_act` `gu`/`csr_*` buffers are NOT allocated on the full-u4
 path, so the launcher owns its CSR/padded-`gu` buffers.  Kernel unit test: `test_dpas_gate_up` in
-`test_kernel_units_moe2` (max|diff| 7.6e-6 vs the scalar reference).  The Q4_K path uses
-**mixed u4 x s8 DPAS** (`dpas_argument_type::u4` for the raw nibble words, `s8` activations;
-verified exact, 0/100 probe) so the nibble expansion is gone; tokens stay identical to the vector
-baseline.  Per-layer gate/up times with `PF_Q4_GU_TIME=1` (warm, 512-token chunk, each wait
+`test_kernel_units_moe2` (max|diff| 7.6e-6 vs the scalar reference).  The fused-u4 Q4_K path
+uses **mixed u4 x s8 DPAS** (`dpas_argument_type::u4` for the raw nibble words, `s8` activations;
+verified exact, 0/100 probe) so the nibble expansion is gone; the raw-bank Q4_K path uses
+int8 x int8 DPAS and unit test `test_dpas_gate_up_q4` (max|diff| 1.5e-3, max|exp| 6409).
+Tokens stay identical to the vector baseline.  Per-layer gate/up times with `PF_Q4_GU_TIME=1` (warm, 512-token chunk, each wait
 serialized): **u4 DPAS 4.8 ms/layer** (24 layers, 116 ms), cb4 grouped 21.5 ms/layer (8 layers,
 172 ms), Q5_K tiled 14.2 ms/layer (8 layers, 114 ms) = 402 ms of gate/up; the other ~1.1 s of
 the 1.53 s prefill is down-expert/attention/QSA/mixer/dense.  A cb4 DPAS variant

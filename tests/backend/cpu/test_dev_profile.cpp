@@ -71,7 +71,8 @@ static void expect_int(const char * what, int got, int want) {
 // as "the profile decided", and a card that omits one gets the compiler's zero.
 static void profile_values(const char * who, const dev::profile & p, int row_gemv = 0, int tiled = 0,
                            int gu_tile = 0, int dn_tile = 128, int qfuse = 0, int vit_tile = 70,
-                           int grp_bn = 64) {
+                           int grp_bn = 64, int dpas_expert = 0, int tiled_wide = 0, int ple_device = 1,
+                           int desc_ring = 1, int trust_free_mem = 1, int u4_bank = 1) {
     expect_int((std::string(who) + " moe.cfg_gate").c_str(), p.moe.cfg_gate, 43);
     expect_int((std::string(who) + " moe.cfg_down").c_str(), p.moe.cfg_down, 43);
     // 0 is the measured value: "auto" picks one row per expert for a
@@ -89,6 +90,12 @@ static void profile_values(const char * who, const dev::profile & p, int row_gem
     expect_int((std::string(who) + " moe.dn_tile").c_str(), p.moe.dn_tile, dn_tile);
     expect_int((std::string(who) + " moe.w4_qfuse").c_str(), p.moe.w4_qfuse, qfuse);
     expect_int((std::string(who) + " moe.grp_bn").c_str(), p.moe.grp_bn, grp_bn);
+    expect_int((std::string(who) + " moe.dpas_expert").c_str(), p.moe.dpas_expert, dpas_expert);
+    expect_int((std::string(who) + " moe.tiled_wide").c_str(), p.moe.tiled_wide, tiled_wide);
+    expect_int((std::string(who) + " caps.ple_device").c_str(), p.caps.ple_device, ple_device);
+    expect_int((std::string(who) + " caps.desc_ring").c_str(), p.caps.desc_ring, desc_ring);
+    expect_int((std::string(who) + " caps.trust_free_mem").c_str(), p.caps.trust_free_mem, trust_free_mem);
+    expect_int((std::string(who) + " caps.u4_bank").c_str(), p.caps.u4_bank, u4_bank);
     expect_int((std::string(who) + " shape.w4_rows_per_wg").c_str(), p.shape.w4_rows_per_wg, 16);
     expect_int((std::string(who) + " shape.q8_rows").c_str(), p.shape.q8_rows, 512);
     expect_int((std::string(who) + " shape.f32_rows").c_str(), p.shape.f32_rows, 128);
@@ -146,16 +153,20 @@ int main() {
     homogeneous("two unknown cards", {"Future GPU A", "Future GPU B"}, "unknown");
 
     printf("profile values (moe.* and the GEMV shape gates)\n");
-    profile_values("arc_a770", dev::for_name(a770), 0, 1);
+    profile_values("arc_a770", dev::for_name(a770), 0, 1, 0, 128, 0, 70, 64, 0, 0, 1, 1, 1, 1);
     // The Iris profile inherits these from the A770 and SAYS SO in its
     // provenance; the values still have to be present and identical, because a
-    // missing field is a zero tile, not "unmeasured".
-    profile_values("iris_xe", dev::for_name(iris), 0, 0, 0, 128, 0, 0, 128);
-    // Xe2 is the one card that turns the warp-per-row expert GEMV on; every
+    // missing field is a zero tile, not "unmeasured".  Its caps.* are inherited
+    // 1; no DPAS unit and no Xe2 wide tile.
+    profile_values("iris_xe", dev::for_name(iris), 0, 0, 0, 128, 0, 0, 128, 0, 0, 1, 1, 1, 1);
+    // Xe2 is the one card that turns on the warp-per-row expert GEMV, the XMX
+    // DPAS expert path and the wide tiled gate/up tile, and the one card whose
+    // caps.* workarounds are all off (device-PLE fault, descriptor-ring race,
+    // unreliable free-memory query, u4 bank regression/graph hang).  Every
     // other field is inherited, so it must still agree.
-    profile_values("arc_140v", dev::for_name(arc140v), 1, 1, 32, 96, 1, 70, 128);
+    profile_values("arc_140v", dev::for_name(arc140v), 1, 1, 32, 96, 1, 70, 128, 1, 1, 0, 0, 0, 0);
     // The unclaimed card is a copy of the A770 row, new fields included.
-    profile_values("unknown", dev::unknown_profile(), 0, 1);
+    profile_values("unknown", dev::unknown_profile(), 0, 1, 0, 128, 0, 70, 64, 0, 0, 1, 1, 1, 1);
     // ...with its hardware facts zeroed, so a derived quantity cannot look
     // plausibly right on a card nobody profiled.
     if (dev::unknown_profile().hw.compute_units != 0 || dev::unknown_profile().hw.has_dpas != -1) {

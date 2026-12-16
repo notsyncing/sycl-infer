@@ -36,7 +36,12 @@ static const profile arc_140v = {
         "attn.* are 512-EU values and should be treated as a starting point.  "
         "The banked prefill expert GEMM tiles ARE swept here: gu_tile 32 "
         "(5.46 s against the cost model's 5.65 s on a 3.3k-token 35B prefill) "
-        "and dn_tile 96 (5.36 s against 128's 5.46 s; 192/256 lose).",
+        "and dn_tile 96 (5.36 s against 128's 5.46 s; 192/256 lose).  "
+        "moe.dpas_expert, moe.tiled_wide and the caps.* workarounds are "
+        "MEASURED here (docs/PERFORMANCE.md §5.6): XMX int8/fp16 DPAS expert "
+        "kernels, the wide BN=512 gate/up tile, and the device-PLE fault, "
+        "descriptor-ring race, unreliable iGPU free-memory query and the u4 "
+        "bank regression/graph-replay hang.",
 
     .hw = {
         .compute_units = 64,
@@ -159,6 +164,31 @@ static const profile arc_140v = {
         .sb128 = 0,      // PF_MOE_SB128: off until an end-to-end A/B pins it
         .grp_bn = 128,   // INHERITED from the pre-BN-tile default (not re-measured on this card)
         .w4_qfuse = 1,
+        // MEASURED here (docs/PERFORMANCE.md §5.6): Xe2's matrix engine beats
+        // the vector grouped path ~10x at the matrix level.  Int8 DPAS gate/up
+        // + Q6_K/Q5_K DPAS down measured prefill 329-339 tok/s against 224
+        // raw, and the down segment 377 -> 194-210 ms.  The use site still
+        // checks has_dpas_for_queue() (Xe2 advertises XMX).
+        .dpas_expert = 1,
+        // MEASURED Xe2 gate/up tile (moe_tiled.cpp): BM=64 x BN=512 measures
+        // 0.911 T-MAC/s against 0.734 at BN=256.  It needs 73.5 KB SLM and
+        // 1024 threads, so the launcher keeps the compile-time SI_MOE_TILED_WIDE
+        // and shape/SLM/work-group guards.
+        .tiled_wide = 1,
+    },
+
+    // Measured workarounds/facts for this part (docs/PERFORMANCE.md §5.6):
+    // the device-PLE apply faults, the persistent GEMV descriptor ring races
+    // on multi-step decode (3rd token), the iGPU Level-Zero free-memory query
+    // is unreliable, and the full-resident u4 gate/up bank is slower than raw
+    // and hangs under SYCL-graph replay.  Every field stays env-overridable
+    // for an A/B (PF_Q4_PLE_DEV / PF_Q4_GEMVSEG / PF_Q4_BANK_CLAMP /
+    // PF_Q4_U4BANK=1).
+    .caps = {
+        .ple_device = 0,
+        .desc_ring = 0,
+        .trust_free_mem = 0,
+        .u4_bank = 0,
     },
 };
 

@@ -986,6 +986,29 @@ bool moe_dpas_gate_up_q5_layer_launch(sycl::queue & q, const void * bank_g, size
                                       const int32_t * n_active, int n_act_max, const int8_t * xq,
                                       const uint16_t * asa, float * h, int h_stride, int K, int N,
                                       int n_pairs, int top_k);
+// Xe2 int8 DPAS gate/up for raw Q4_K banks: the 144-byte superblocks are read
+// directly (no u4 repack, so a raw bank keeps its fastest decode path), the
+// two 32-value groups of each qs chunk share one load, and each pair goes
+// through one int8 DPAS K=32; gate into a temp, up into h, silu(gate)*up.
+bool moe_dpas_gate_up_q4_layer_launch(sycl::queue & q, const void * bank_g, size_t stride_g,
+                                      const void * bank_u, size_t stride_u, const int32_t * slot_map,
+                                      const int32_t * off, const int32_t * pair, const int32_t * active,
+                                      const int32_t * n_active, int n_act_max, const int8_t * xq,
+                                      const uint16_t * asa, float * h, int h_stride, int K, int N,
+                                      int n_pairs, int top_k);
+// Xe2 int8 DPAS gate/up for raw IQ4_XS banks: 136-byte blocks, signed codebook
+// expanded through the LUT in registers into int8 DPAS B tiles; per-32 scale
+// d*(ls-32) and the activation scale apply in the epilogue.
+bool moe_dpas_gate_up_iq4xs_layer_launch(sycl::queue & q, const void * bank_g, size_t stride_g,
+                                         const void * bank_u, size_t stride_u, const int32_t * slot_map,
+                                         const int32_t * off, const int32_t * pair, const int32_t * active,
+                                         const int32_t * n_active, int n_act_max, const int8_t * xq,
+                                         const uint16_t * asa, float * h, int h_stride, int K, int N,
+                                         int n_pairs, int top_k);
+// Free the DPAS launcher's per-queue scratch (tile tables, CSR activation stage,
+// padded gate/up and expansion buffers) owned by moe_dpas.cpp.  Idempotent and
+// safe when the queue has no scratch; call before the queue is destroyed.
+void moe_dpas_release(sycl::queue & q);
 // The banked prefill's weighted reduction: d_moe_acc is in CSR order, so the
 // pair -> token mapping is the inverse-scatter position map.
 void moe_reduce_csr_launch(sycl::queue & q, const float * acc, const float * wts, const int32_t * pos, int top_k,

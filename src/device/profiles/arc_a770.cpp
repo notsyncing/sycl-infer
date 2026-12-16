@@ -23,7 +23,9 @@ static const profile arc_a770 = {
         "3.05/2.18/1.75/1.70/1.74/2.68 ms. Prefill attention stage breakdown and "
         "the gather reduction: same shape, 37.8 ms/layer at 64k of which 18.1 was "
         "the single-work-group block-max. GEMV/GEMM/GDN tunings: per-shape "
-        "measurements quoted next to each field.",
+        "measurements quoted next to each field.  The caps.* group records "
+        "that the PLE device apply, descriptor ring, free-memory bank clamp "
+        "and fused u4 gate/up bank are safe/usable here.",
 
     // reported by sycl, used as the fallback when the query is unavailable
     .hw = {
@@ -147,6 +149,23 @@ static const profile arc_a770 = {
         .sb128 = 1,      // measured on A770: neutral on the banked config, +3% all-raw (23.15->22.48 ms/tok); test_decode_vs_prefill 8/8, test_moe_grp_sb128 the oracle
         .grp_bn = 64,    // measured on A770: u4 grouped gate/up BN=64 > BN=128 (1024-token prefill 857->878, 2048 848->864 tok/s), test_decode_vs_prefill 8/8
         .w4_qfuse = 0,
+        // The XMX/DPAS routed-expert kernels are the Xe2 (Arc 140V) path; the
+        // A770 runs the measured vector grouped/tiled path, so they stay off.
+        .dpas_expert = 0,
+        // The BN=512 wide tile is a Xe2 shape (and its 73.5 KB SLM image is
+        // not in a 64 KB AOT image), so the A770 keeps BN=256.
+        .tiled_wide = 0,
+    },
+
+    // Capabilities/workarounds: all on/trusted on the measured reference card.
+    // PLE device apply, the persistent descriptor ring (122.5 -> 120.9 ms/token)
+    // and the free-memory bank clamp are safe here, and the fused u4 gate/up
+    // bank is the shipped prefill path (PF_Q4_U4BANK=0 opts out for an A/B).
+    .caps = {
+        .ple_device = 1,
+        .desc_ring = 1,
+        .trust_free_mem = 1,
+        .u4_bank = 1,
     },
 };
 

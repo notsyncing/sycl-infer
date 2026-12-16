@@ -80,13 +80,15 @@ struct profile {
         // target is acm-g10 while its reference model runs on an Iris Xe, a
         // kernel that is unconditionally compiled is a portability landmine.
         //
-        // QUERIED, not stored, wherever the query exists: the driver advertises
-        // `cl_intel_subgroup_matrix_multiply_accumulate` on Xe-HPG and omits it
-        // on Xe-LP, so si::dev::has_dpas_for_queue() reads it from
-        // info::device::extensions and this field is only the fallback for a
-        // driver that does not answer.  Tri-state on purpose: -1 means "not
-        // asked", which is how the query declining is distinguished from the
-        // answer being no.
+        // QUERIED, not stored, wherever the query exists: the SYCL aspect
+        // ext_intel_matrix (Level Zero) or the OpenCL extension
+        // `cl_intel_subgroup_matrix_multiply_accumulate` (Xe-HPG) is present on
+        // DPAS cards and absent on Xe-LP, so si::dev::has_dpas_for_queue()
+        // reads them and this field is also the measured fallback for a driver
+        // that omits both (Level Zero Xe2 reports the aspect but not the
+        // CL-named extension).  Tri-state on purpose: -1 means "not asked",
+        // which is how the query declining is distinguished from the answer
+        // being no.
         int has_dpas;
 
         // Does the card's sub-group lattice include an 8-wide sub-group?
@@ -273,7 +275,42 @@ struct profile {
         int w4_qfuse;    // PF_W4_QFUSE: M=1 quantize+u4-GEMV fusion (narrow dense parts)
         int sb128;       // PF_MOE_SB128: 128-byte superblock fetch on a decode (Q4_K)
         int grp_bn;      // PF_MOE_GRP_BN: u4 grouped gate/up GEMM output-column tile
+        // PF_Q4_DPAS: default for the Xe2 int8/fp16 XMX/DPAS routed-expert
+        // kernels (moe_dpas.cpp) instead of the vector grouped path.  Xe2
+        // measures ~10x at the matrix level; the use site still gates the
+        // launch on si::dev::has_dpas_for_queue() because a card without the
+        // unit cannot even build the kernel (Xe-LP).
+        int dpas_expert;
+        // PF_MOE_TILED_WIDE: default for the BN=512 x BM=64 wide tiled
+        // gate/up expert GEMM.  The kernel is compiled only under
+        // SI_MOE_TILED_WIDE (a 64 KB AOT image cannot contain its 73.5 KB
+        // SLM tile); at run time the launcher also requires BM=64, N%512==0,
+        // enough SLM and a 1024-thread work-group.
+        int tiled_wide;
     } moe;
+
+    // Hardware/driver capabilities and workarounds, as distinct from tunings:
+    // each field says whether a mechanism is SAFE or USABLE on the card at
+    // all.  A card that does not support one states the measured fault or
+    // performance reason; the env A/B still overrides either direction at the
+    // use site (si::dev::profile_flag).
+    struct caps_t {
+        // PF_Q4_PLE_DEV: device PLE gate/apply is safe.  0 on Arc 140V where
+        // the device-PLE apply faults (docs/PERFORMANCE.md §5.6); host PLE.
+        int ple_device;
+        // PF_Q4_GEMVSEG: the persistent GEMV descriptor ring is safe across
+        // multi-step decode.  0 on Arc 140V where it races on the 3rd token
+        // (blocking descriptor copies instead, docs/PERFORMANCE.md §5.6).
+        int desc_ring;
+        // PF_Q4_BANK_CLAMP: the driver/SYCL free-memory query may clamp the
+        // expert bank.  0 on Arc 140V where the iGPU Level-Zero free-memory
+        // query is unreliable, so the engine's own accounting is trusted.
+        int trust_free_mem;
+        // PF_Q4_U4BANK: the full-resident fused-u4 gate/up bank is a usable
+        // device default.  0 on Arc 140V where it is slower than the raw
+        // grouped path and hangs under SYCL-graph replay (PERFORMANCE §5.6).
+        int u4_bank;
+    } caps;
 };
 
 // ---------------------------------------------------------------------------

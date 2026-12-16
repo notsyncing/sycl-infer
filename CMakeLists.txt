@@ -102,9 +102,10 @@ endif()
 # Xe2-only kernels.  The tiled prefill expert GEMM has a 75,264 B-SLM wide tile
 # (BM=64 x BN=512) that only lowers for an Xe2 target; a 64 KB device image
 # (adl-p / acm-g10) must not contain it, or ocloc fails at the final link.  A
-# JIT build keeps it (the launcher declines at run time on a card whose profile
-# has less than 73.5 KB of SLM), and an AOT build gets it only when its target
-# is Xe2 (`lnl` Lunar Lake, `bmg` Battlemage).
+# JIT build keeps it (the runtime default is the queue card's profile
+# moe.tiled_wide, with PF_MOE_TILED_WIDE as the A/B, and the launcher declines
+# on a card whose profile has less than 73.5 KB of SLM), and an AOT build gets
+# it only when its target is Xe2 (`lnl` Lunar Lake, `bmg` Battlemage).
 if(NOT SI_ROUTER_ONLY)
     set(SI_XE2_TARGET OFF)
     if(NOT SYCL_INFER_AOT)
@@ -126,6 +127,17 @@ if(NOT SI_ROUTER_ONLY)
             message(STATUS "sycl-infer: Xe2 AOT - SG=8 kernel images omitted (SI_NO_SG8)")
         endif()
     endif()
+endif()
+
+# The DPAS/XMX kernels (moe_dpas.cpp) cannot be lowered for a card without the
+# matrix unit: IGC refuses the intrinsic on Xe-LP (adl-p), and AOT lowers every
+# instantiated kernel.  Keep declarations/stubs for non-DPAS AOT targets; a JIT
+# build keeps the kernels and the runtime has_dpas_for_queue() guard prevents
+# their first lowering on an unsupported card.  Known DPAS ocloc targets are
+# Xe-HPG DG2 (acm-g10/g11/g12) and Xe2 (lnl Lunar Lake, bmg Battlemage).
+if(SYCL_INFER_AOT AND NOT SYCL_INFER_AOT_DEVICE MATCHES "^(acm-g1[012]|lnl|bmg)")
+    add_compile_definitions(SI_NO_DPAS=1)
+    message(STATUS "sycl-infer: AOT non-DPAS target - DPAS kernels stubbed (SI_NO_DPAS)")
 endif()
 
 # ---------------------------------------------------------------- core library
@@ -241,6 +253,9 @@ add_library(sycl_infer_core STATIC
     src/engine/spec/mtp.cpp
     src/engine/spec/dflash.cpp
     src/engine/arch/qwen4exp/forward.cpp
+    src/engine/arch/qwen4exp/expert.cpp
+    src/engine/arch/qwen4exp/bank.cpp
+    src/engine/arch/qwen4exp/ple.cpp
     src/engine/arch/qwen4exp/qsa.cpp
     src/engine/arch/qwen4exp/runtime.cpp
     src/engine/arch/qwen4exp/mtp.cpp

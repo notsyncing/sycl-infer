@@ -178,6 +178,15 @@ void arch_ops_registry::q4_destroy(engine & e) {
         }
     }
     e.q4x_.qsa.aux.clear();
+    // moe_dpas.cpp keeps per-queue scratch keyed by the queue address; free it
+    // while the queues are still alive (duplicates are safe - release is
+    // idempotent).
+    moe_dpas_release(e.q);
+    for (sycl::queue * pq : e.dev_queues_) {
+        if (pq) {
+            moe_dpas_release(*pq);
+        }
+    }
 }
 
 void arch_ops_registry::q4_reset_extra(engine & e) {

@@ -1299,6 +1299,8 @@ does not exist either: rebalancing the map (`0-21/22-39`, `0-16/17-39`) measured
 | `PF_MOE_CFG` / `_DOWN` / `_DEC` | profile `moe.cfg_*` (43/43/0) | grouped expert GEMM tile case; `_DEC` 0 = auto |
 | `PF_MOE_FLAT` / `_DEC` | profile `moe.flat`/`flat_dec` (1/0) | row tile in the grid |
 | `PF_MOE_DP4A` / `_DEC` | profile `moe.dp4a`/`dp4a_dec` (1/1) | grouped dp4a expert GEMM |
+| `PF_MOE_TILED_WIDE=0/1` | profile `moe.tiled_wide` (1 on Arc 140V, 0 elsewhere) | runtime A/B for the BN=512 x BM=64 wide tiled gate/up expert GEMM; also requires a build with `SI_MOE_TILED_WIDE`, BM=64, `N % 512 == 0`, 73.5 KB SLM and a 1024-thread work-group |
+| `PF_Q4_DPAS=0/1` | profile `moe.dpas_expert` (1 on Arc 140V, 0 elsewhere) | runtime A/B for the XMX/DPAS routed-expert gate/up and down kernels; the launch is always also gated on `has_dpas_for_queue()`.  On a raw bank the 24 Q4_K and 8 IQ4_XS gate/up layers use the direct 144-byte-superblock / 136-byte-codebook DPAS kernels, keeping the raw decode bank; `PF_Q4_U4BANK=1` switches to the fused-u4 DPAS gate/up path for the higher prefill cell |
 | `PF_QSA_TIME=1` | off | QSA host split per forward (`copy/gemv/upd/sel/attn`) |
 | `PF_QSA_ISA=scalar\|avx2\|avx512` | auto | force only the QSA host kernels' ISA |
 | `PF_QSA_DEFER=0` | on | inline update instead of the end-of-forward deferred update |

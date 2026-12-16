@@ -40,6 +40,7 @@
 #include "spec/dflash_state.h"
 #include "spec/spec_quality.h"
 #include "arch/qwen4exp/state.h"
+#include "arch/qwen4exp/expert.h"
 #include "arch/deepseek41/state.h"
 #include "arch/inkling2/state.h"
 
@@ -700,6 +701,9 @@ struct engine {
     // mode 0 = decode (n_rows sequences, one token each), mode 2 = prefill
     // (one sequence, n_tok tokens laid out in kMaxT-wide rows)
     void q4_forward(int mode, int n_tok, bool with_head);
+    // Routed-expert gate/up and down dispatch (arch/qwen4exp/expert.cpp).
+    void q4_moe_gate_up(const q4_expert_ctx & c, const q4_moe_plan & p, const int32_t * smap);
+    void q4_moe_down(const q4_expert_ctx & c, const q4_moe_plan & p, const int32_t * smap);
     // Shared chunker: text-only when `mm == nullptr`, otherwise each chunk
     // carries the prompt's M-RoPE positions and image-row mapping, so an image
     // block can span chunk rows without shifting either.  `start` is the

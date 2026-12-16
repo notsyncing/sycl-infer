@@ -171,38 +171,42 @@ const dev_record & fill(sycl::device d) {
     if (rec.max_wg < 32) {
         rec.max_wg = 32; // a sub-group is the floor for anything below this
     }
-    // DPAS / XMX presence.  Queried, not inferred from the name or from a
-    // generation number: the driver advertises
-    // cl_intel_subgroup_matrix_multiply_accumulate on Xe-HPG (A770) and omits it
-    // on Xe-LP (Iris Xe), and the same split is what IGC's ISA builder enforces
-    // when it refuses llvm.genx.dpas2 outright.  Measured on both cards of this
-    // setup: A770 advertises it AND JITs dpas<8,8,float> and
-    // dpas<8,8,int32_t,...,u4,s8,64,32,64>; the Iris Xe advertises neither and
-    // fails to build both.
+    // DPAS / XMX presence.  A hardware fact, queried where the runtime exposes
+    // it: Xe-HPG/Xe2 advertise the matrix unit, Xe-LP does not, and IGC's ISA
+    // builder enforces the same split when it refuses llvm.genx.dpas2 outright.
+    // The SYCL aspect is what the Level Zero device reports (ext_intel_matrix);
+    // the OpenCL extension string is what the OpenCL device reports (A770
+    // advertises it, Iris Xe does not).  On Level Zero Xe2 the CL-named
+    // extension is absent from the extension list even though the aspect is
+    // present, so querying only the string silently disabled DPAS on the Xe2
+    // profile; a card whose measured profile declares has_dpas is also allowed
+    // to answer for a driver that omits both.  Read once per device behind the
+    // cache.
     try {
-        // `extensions` is deprecated in SYCL 2020 in favour of
-        // info::device::aspects, but aspects describes memory/scalar/vector
-        // capabilities and does NOT carry the XMX matrix-multiply unit - this
-        // string is the only thing the driver reports that says whether DPAS
-        // exists on the card.  It still works on both cards here (A770 advertises
-        // it, Iris Xe does not), and it is read once per device behind the cache.
-        // Suppression is local to the one call for that reason.
+        bool matrix = false;
+        try {
+            matrix = d.has(sycl::aspect::ext_intel_matrix);
+        } catch (...) {
+        }
+        if (!matrix) {
+            // Suppression is local to the one call for that reason.
 #if defined(__SYCL_COMPILER_VERSION) && __SYCL_COMPILER_VERSION >= 202001
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 #endif
-        auto ext = d.get_info<sycl::info::device::extensions>();
+            auto ext = d.get_info<sycl::info::device::extensions>();
 #if defined(__SYCL_COMPILER_VERSION) && __SYCL_COMPILER_VERSION >= 202001
 #pragma clang diagnostic pop
 #endif
-        for (const auto & e : ext) {
-            if (e == "cl_intel_subgroup_matrix_multiply_accumulate" || e == "cl_intel_subgroup_split_matrix_multiply_accumulate") {
-                rec.has_dpas = 1;
+            for (const auto & e : ext) {
+                if (e == "cl_intel_subgroup_matrix_multiply_accumulate" ||
+                    e == "cl_intel_subgroup_split_matrix_multiply_accumulate") {
+                    matrix = true;
+                    break;
+                }
             }
         }
-        if (rec.has_dpas < 0) {
-            rec.has_dpas = 0;
-        }
+        rec.has_dpas = (matrix || rec.prof->hw.has_dpas > 0) ? 1 : 0;
     } catch (...) {
         rec.has_dpas = rec.prof->hw.has_dpas; // driver would not answer
     }
@@ -336,7 +340,8 @@ void report(const profile & p, const char * how, bool warn_unknown) {
                 "      shapes: gemv_rows_per_wg=%d rmsnorm_wg=%d gdn(cols=%d warps=%d vec_max=%d)\n"
                 "      gemv: w4_rows_per_wg=%d q8_split_rows=%d f32_split_rows=%d\n"
                 "      moe: cfg gate=%d down=%d dec=%d flat=%d/%d dp4a=%d/%d "
-                "ring=%d pf_wmin=%d sb128=%d\n"
+                "ring=%d pf_wmin=%d sb128=%d dpas_expert=%d tiled_wide=%d\n"
+                "      caps: ple_device=%d desc_ring=%d trust_free_mem=%d u4_bank=%d\n"
                 "      attn: gather_red=%d (max %d) vec=%d xmx=%d xmx_min_keys=%d "
                 "split_keys=%d dec_group=%d vit_tile=%d gather_q=%d dflash_slices=%d kv_rot=%d\n"
                 "      weights: w4=%d k5=%d cb4=%d dp4a=%d gemm_dnnl=%d dpas=%d\n",
@@ -348,6 +353,8 @@ void report(const profile & p, const char * how, bool warn_unknown) {
                 p.shape.w4_rows_per_wg, p.shape.q8_rows, p.shape.f32_rows,
                 p.moe.cfg_gate, p.moe.cfg_down, p.moe.cfg_dec, p.moe.flat, p.moe.flat_dec,
                 p.moe.dp4a, p.moe.dp4a_dec, p.moe.upload_ring, p.moe.pf_wmin, p.moe.sb128,
+                p.moe.dpas_expert, p.moe.tiled_wide,
+                p.caps.ple_device, p.caps.desc_ring, p.caps.trust_free_mem, p.caps.u4_bank,
                 p.attn.xmx_gather_red,
                 p.attn.xmx_gather_red_max, p.attn.vec, p.attn.xmx, p.attn.xmx_min_keys,
                 p.attn.split_keys, p.attn.dec_group, p.attn.vit_tile, p.attn.xmx_gather_q,

@@ -1733,9 +1733,12 @@ bool engine::setup_moe_u4_bank(int dev, dnnl_gemm & D, sycl::queue & qd, bool fo
             // aspect cannot let the copy run past the card.  On an iGPU the
             // Level-Zero free_memory aspect reports a small fixed figure while
             // the unified pool is nearly empty, which would reject a u4 bank
-            // that fits; PF_Q4_BANK_CLAMP=0 (the same switch the hot bank uses)
-            // makes this gate trust the engine's own accounting instead.
-            static const bool trust_own = si::env::i32("PF_Q4_BANK_CLAMP", 1) == 0;
+            // that fits; the queue's caps.trust_free_mem (0 on Xe2, 1 on the
+            // A770/Xe-LP) and PF_Q4_BANK_CLAMP=0 (the same switch the hot bank
+            // uses) make this gate trust the engine's own accounting instead.
+            const bool clamp_on = si::dev::profile_flag(qd, "PF_Q4_BANK_CLAMP",
+                                                        si::dev::for_queue(qd).caps.trust_free_mem != 0);
+            const bool trust_own = !clamp_on;
             avail = (freeb && !trust_own) ? (size_t)std::min<uint64_t>(freeb, own_avail) : own_avail;
         } catch (...) {
             avail = 0; // query unsupported: preserve the old "try it" behaviour
@@ -1964,19 +1967,25 @@ void engine::moe_u4_setup_all() {
         return;
     }
     // qwen4exp forward mechanism: the default is the model profile's declared
-    // capability, so a generic MoE (which never calls this) is unaffected and
-    // an explicit PF_Q4_U4BANK still wins for an A/B.
-    const bool decl = mp_ && mp_->policy.u4_expert_bank;
-    const char * eu = si::env::str("PF_Q4_U4BANK");
-    if (eu ? atoi(eu) == 0 : !decl) {
-        return;
-    }
+    // capability AND the queue's device capability (caps.u4_bank: 0 on Xe2,
+    // where the bank is slower and hangs under SYCL-graph replay), so a generic
+    // MoE (which never calls this) is unaffected.  PF_Q4_U4BANK still overrides
+    // either way for an A/B (=1 forces it on for a device-profile measurement,
+    // =0 disables it).  Resolved per device because a heterogeneous --layer-map
+    // may mix cards.
+    const bool decl_model = mp_ && mp_->policy.u4_expert_bank;
     const int nd = multi_dev ? (int)backends_.size() : 1;
     for (int dev = 0; dev < nd; dev++) {
         if (!dnnl_for(dev) || dev >= (int)dnnl_dev_.size() || !dnnl_dev_[(size_t)dev]) {
             continue;
         }
-        setup_moe_u4_bank(dev, *dnnl_dev_[(size_t)dev], dev_queue(dev), /*force=*/true);
+        sycl::queue & qd = dev_queue(dev);
+        const bool want = si::dev::profile_flag(qd, "PF_Q4_U4BANK",
+                                                decl_model && si::dev::for_queue(qd).caps.u4_bank != 0);
+        if (!want) {
+            continue;
+        }
+        setup_moe_u4_bank(dev, *dnnl_dev_[(size_t)dev], qd, /*force=*/true);
     }
 }
 
