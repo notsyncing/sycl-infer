@@ -1561,7 +1561,14 @@ static inline uint32_t moe_dp4a_w(const char * sb, int gb, int lane) {
 // the plain dot product.  It also decides the row index: gate/up quantize the
 // token rows, so a pair's row is pair/top_k, while down quantizes the pair rows
 // themselves.
-template <uint32_t QT, int FUSE, int M, int C, int NSG, int HOIST = 1, int KC = 0, int SB128 = 0>
+// COAL: coalesced superblock cache.  The baseline reads each 32-byte qs block
+// TWICE (group 2k and 2k+1 in moe_dp4a_w); SB128 reads it once but keeps the
+// uint4 in REGISTERS (wv[FUSE][C]) which spills at the M>=8 prefill tile, so it
+// is gated to decode.  COAL stages the whole 128-byte qs of each column in SLM
+// with ONE coalesced 32-lane load, then the eight groups (and all M rows) replay
+// from SLM: half the weight traffic, no register hold, M-able.  Q4_K only (the
+// qs layout this cache assumes), KC==0, prefill (non-decode).
+template <uint32_t QT, int FUSE, int M, int C, int NSG, int HOIST = 1, int KC = 0, int SB128 = 0, int COAL = 0>
 static void moe_grp_impl(queue & q, const char * w0, const char * w1, size_t plane0, size_t plane1,
                          const int32_t * slot_map, const int32_t * off, const int32_t * pair,
                          const int32_t * active, const int32_t * n_active, int n_act_max, int n_expert,
@@ -1667,6 +1674,8 @@ static void moe_grp_impl(queue & q, const char * w0, const char * w1, size_t pla
         local_accessor<int8_t, 1> l_act(slm_act, h);
         local_accessor<uint16_t, 1> l_asa((size_t)M * (size_t)((KC > 0) ? KC : 32) / 32 * 2, h);
         local_accessor<int32_t, 1> l_item(1, h);
+        // COAL: one column's 128-byte qs (32 uint32) per (bank, column in RB).
+        local_accessor<uint32_t, 1> l_w((size_t)(COAL ? (FUSE * RB * 32) : 1), h);
         h.parallel_for(nd_range<1>((size_t)(persist ? (npersist > 0 ? npersist : 1024) : (flat ? ngrid : ngrid_loop)) * TX, TX),
                      [=](nd_item<1> it) {
         const int lid = (int)it.get_local_id(0);
@@ -1844,6 +1853,26 @@ static void moe_grp_impl(queue & q, const char * w0, const char * w1, size_t pla
                     }
                     const int koff = kc;
                     for (int sbi = 0; sbi < ((KC > 0) ? (KC / 256) : nsb); sbi++) {
+                    if constexpr (COAL) {
+                        // ONE coalesced 128-byte load of each column's qs into
+                        // SLM.  The even/odd groups then read it here instead of
+                        // re-reading the same 32-byte block from global.
+                        const int wtot = FUSE * RB * 32;
+                        for (int widx = lid; widx < wtot; widx += TX) {
+                            const int wf = widx / (RB * 32);
+                            const int wr = widx - wf * (RB * 32);
+                            const int wcol = wr >> 5, wl = wr & 31;
+                            const int wn = cb * RB + wcol;
+                            uint32_t wval = 0u;
+                            if (wn < N) {
+                                const char * wb = (FUSE == 2 && wf == 1) ? b1 : b0;
+                                const char * wsp = wb + (size_t)wn * row_bytes + (size_t)(koff / 256 + sbi) * (size_t)sb;
+                                wval = *reinterpret_cast<const uint32_t *>(((const block_q4_K *)wsp)->qs + wl * 4);
+                            }
+                            l_w[(size_t)widx] = wval;
+                        }
+                        it.barrier(access::fence_space::local_space);
+                    }
                     // d/dmin and the block base, once per (bank, column,
                     // superblock): scalars only, and `sbp` is loop-invariant in gg.
                     float dv[FUSE][C], dmv[FUSE][C];
@@ -1965,7 +1994,15 @@ static void moe_grp_impl(queue & q, const char * w0, const char * w1, size_t pla
                             for (int c = 0; c < C; c++) {
                                 const int n = n0 + c;
                                 const char * sbp = sbbase[f][c];
-                                wq[f][c] = (n < N) ? moe_dp4a_w<QT>(sbp, gg, lane) : 0u;
+                                if constexpr (COAL && QT == 12) {
+                                    // even/odd groups share one 32-byte block in
+                                    // SLM (loader cached the whole 128 B qs).
+                                    const uint32_t cv4 =
+                                        l_w[(size_t)(f * RB + (lid / SG) * C + c) * 32 + (gg >> 1) * 8 + lane];
+                                    wq[f][c] = (gg & 1) ? ((cv4 >> 4) & 0x0F0F0F0Fu) : (cv4 & 0x0F0F0F0Fu);
+                                } else {
+                                    wq[f][c] = (n < N) ? moe_dp4a_w<QT>(sbp, gg, lane) : 0u;
+                                }
                                 if (n < N) {
                                     moe_grp_sc<QT>(sbp, gg, lane, dv[f][c], dmv[f][c], dsc[f][c], dmn[f][c]);
                                 } else {
@@ -2025,6 +2062,9 @@ static void moe_grp_impl(queue & q, const char * w0, const char * w1, size_t pla
                         }
                     } // gg
                     } // SB128
+                    if constexpr (COAL) {
+                        it.barrier(access::fence_space::local_space); // before the next superblock overwrites l_w
+                    }
                     } // sbi
                     if constexpr (KC > 0) {
                         // every thread must arrive before the next chunk restages
@@ -2526,6 +2566,17 @@ static bool moe_grp_go(queue & q, const char * w0, const char * w1, size_t plane
                                                     out, out_stride, K, N, top_k, persist);                        \
         return true;                                                                                               \
     } while (0)
+#define SI_MOE_TILE_COAL(MV, NSGV, CV)                                                                              \
+    do {                                                                                                            \
+        constexpr int NSG = NSGV, C = CV, RB = NSG * C;                                                             \
+        if ((K % 256) != 0 || (N % RB) != 0 || n_pairs <= 0 || n_expert <= 0) {                                      \
+            return false;                                                                                           \
+        }                                                                                                           \
+        moe_grp_impl<QT, FUSE, MV, C, NSG, 1, 0, 0, 1>(q, w0, w1, plane0, plane1, slot_map, off, pair, active,      \
+                                                       n_active, n_act_max, n_expert, n_pairs, flat, xq, asa, xs,   \
+                                                       out, out_stride, K, N, top_k, persist);                      \
+        return true;                                                                                                \
+    } while (0)
 #define SI_MOE_TILE6(MV, NSGV, CV, HV, KCV)                                                                               \
     do {                                                                                                                 \
         constexpr int NSG = NSGV, C = CV, RB = NSG * C;                                                                  \
@@ -2549,6 +2600,22 @@ static bool moe_grp_go(queue & q, const char * w0, const char * w1, size_t plane
     if (sb128) {
         if (cfg == 58) SI_MOE_TILE_SB(1, 16, 2);
         if (cfg == 59) SI_MOE_TILE_SB(2, 16, 2);
+    }
+    // COAL: coalesced SLM superblock cache for the prefill (non-decode) Q4_K
+    // gate/up.  Opt-in (PF_MOE_GRP_COAL=1), because it must A/B against the
+    // tuned baseline before it becomes a default.  PF_MOE_CFG_COAL picks the
+    // tile (70 = baseline geometry M=8/C=2/NSG=16).
+    static const bool coal_on = si::env::flag("PF_MOE_GRP_COAL");
+    if constexpr (QT == 12) {
+        if (coal_on && !dec) {
+            switch (si::env::i32("PF_MOE_CFG_COAL", 70)) {
+            case 70: SI_MOE_TILE_COAL(8, 16, 2);   // RB=32, M=8
+            case 71: SI_MOE_TILE_COAL(16, 16, 1);  // RB=16, M=16
+            case 72: SI_MOE_TILE_COAL(8, 8, 2);    // RB=16, M=8
+            case 73: SI_MOE_TILE_COAL(16, 32, 1);  // RB=32, M=16
+            default: break;
+            }
+        }
     }
     switch (cfg) {
     case 1: SI_MOE_TILE(32, 2);   // 256 thr, 64 col

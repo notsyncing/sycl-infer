@@ -700,6 +700,548 @@ static void test_gemv_mix_and_kv(queue & q) {
     free(d_wq, q); free(d_w0, q); free(d_x, q); free(d_o8, q); free(d_o0, q);
 }
 
+
+// Xe2 int8 DPAS expert gate/up over the fused u4 bank (moe_dpas.cpp): one
+// expert, 16 pairs, K=64 (2 groups), N=32 per projection (fused 64 cols),
+// compared against the scalar u4 + per-32 dequant reference.
+static void test_dpas_gate_up(queue & q) {
+    const int K = 64, N = 32, N2 = 2 * N, ng = K / 32, np = 16;
+    std::vector<int8_t> hxq((size_t)np * K);
+    std::vector<uint16_t> hasa((size_t)np * ng);
+    std::vector<float> hxs((size_t)np * ng, 0.f);
+    std::mt19937 rng(123);
+    auto f2h = [](float v) -> uint16_t {
+        sycl::half h(v);
+        uint16_t b;
+        std::memcpy(&b, &h, 2);
+        return b;
+    };
+    auto h2f = [](uint16_t b) -> float {
+        sycl::half h;
+        std::memcpy(&h, &b, 2);
+        return (float)h;
+    };
+    for (auto &v : hxq) v = (int8_t)((int)(rng() % 200) - 100);
+    for (int m = 0; m < np; m++)
+        for (int g = 0; g < ng; g++) {
+            hasa[(size_t)m * ng + g] = f2h(0.01f + 0.002f * (float)(rng() % 20));
+            int s = 0;
+            for (int k = 0; k < 32; k++) s += hxq[(size_t)m * K + g * 32 + k];
+            hxs[(size_t)m * ng + g] = (float)s;
+        }
+    const size_t vb = (size_t)N2 * (size_t)(K / 2);
+    const size_t sb = (size_t)ng * (size_t)N2 * 2;
+    std::vector<uint8_t> hplane(vb + 2 * sb, 0);
+    std::vector<uint8_t> vals((size_t)N2 * (size_t)(K / 2));
+    for (auto &v : vals) v = (uint8_t)(rng() & 0xff);
+    std::memcpy(hplane.data(), vals.data(), vals.size());
+    uint16_t *scp = (uint16_t *)(hplane.data() + vb);
+    uint16_t *ofp = (uint16_t *)(hplane.data() + vb + sb);
+    for (int g = 0; g < ng; g++)
+        for (int n = 0; n < N2; n++) {
+            scp[(size_t)g * N2 + n] = f2h(0.01f + 0.001f * (float)(rng() % 30));
+            ofp[(size_t)g * N2 + n] = f2h(-0.004f + 0.0002f * (float)(rng() % 30));
+        }
+    int32_t off_h[2] = {0, np};
+    int32_t act_h[1] = {0};
+    std::vector<int32_t> hpair((size_t)np);
+    for (int i = 0; i < np; i++) hpair[(size_t)i] = i;
+    uint8_t *dplane = dev<uint8_t>(q, hplane.size());
+    up(q, dplane, hplane);
+    int8_t *dxq = dev<int8_t>(q, hxq.size());
+    up(q, dxq, hxq);
+    uint16_t *dasa = dev<uint16_t>(q, hasa.size());
+    up(q, dasa, hasa);
+    float *dxs = dev<float>(q, hxs.size());
+    up(q, dxs, hxs);
+    int32_t *dpair = dev<int32_t>(q, hpair.size());
+    up(q, dpair, hpair);
+    float *dh = dev<float>(q, (size_t)np * N);
+    const bool ok = moe_dpas_gate_up_layer_launch(q, dplane, hplane.size(), act_h, off_h, 1, dpair, dxq,
+                                                  dasa, dxs, dh, N, np + 512, K, N, np, 1);
+    q.wait_and_throw();
+    std::vector<float> got((size_t)np * N);
+    dn(q, got, dh);
+    std::vector<float> gu((size_t)np * N2, 0.f), exp((size_t)np * N, 0.f);
+    for (int m = 0; m < np; m++)
+        for (int n2 = 0; n2 < N2; n2++) {
+            double acc = 0.0;
+            for (int g = 0; g < ng; g++) {
+                long dot = 0;
+                for (int k = 0; k < 32; k++) {
+                    const int idx = g * 32 + k;
+                    const uint8_t byte = vals[(size_t)n2 * (size_t)(K / 2) + (size_t)(idx >> 1)];
+                    const int qv = (idx & 1) ? (byte >> 4) : (byte & 15);
+                    dot += (long)qv * (long)hxq[(size_t)m * K + idx];
+                }
+                const double asa = (double)h2f(hasa[(size_t)m * ng + g]);
+                const double st = (double)h2f(scp[(size_t)g * N2 + n2]);
+                const double of = (double)h2f(ofp[(size_t)g * N2 + n2]);
+                acc += asa * (st * (double)dot + of * (double)hxs[(size_t)m * ng + g]);
+            }
+            gu[(size_t)m * N2 + n2] = (float)acc;
+        }
+    for (int m = 0; m < np; m++)
+        for (int c = 0; c < N; c++)
+            exp[(size_t)m * N + c] = silu_(gu[(size_t)m * N2 + c]) * gu[(size_t)m * N2 + N + c];
+    if (!ok) fail("dpas_gate_up", "launch declined");
+    check_f32("dpas_gate_up", got, exp, 2e-3, 1.0);
+    free(dplane, q); free(dxq, q); free(dasa, q); free(dxs, q); free(dpair, q); free(dh, q);
+}
+
+
+// cb4 (IQ4_XS codebook) DPAS gate/up: same shape, weights expanded from the
+// interleaved index plane through kvalues_iq4nl, scale = f16 step, off = 0.
+static void test_dpas_gate_up_cb4(queue & q) {
+    const int K = 64, N = 32, N2 = 2 * N, ng = K / 32, np = 16;
+    static const int8_t lut[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
+                                   1,    13,   25,  38,  53,  69,  89,  113};
+    std::mt19937 rng(321);
+    auto f2h = [](float v) -> uint16_t {
+        sycl::half h(v);
+        uint16_t b;
+        std::memcpy(&b, &h, 2);
+        return b;
+    };
+    auto h2f = [](uint16_t b) -> float {
+        sycl::half h;
+        std::memcpy(&h, &b, 2);
+        return (float)h;
+    };
+    std::vector<int8_t> hxq((size_t)np * K);
+    std::vector<uint16_t> hasa((size_t)np * ng);
+    std::vector<float> hxs((size_t)np * ng, 0.f);
+    for (auto &v : hxq) v = (int8_t)((int)(rng() % 200) - 100);
+    for (int m = 0; m < np; m++)
+        for (int g = 0; g < ng; g++) {
+            hasa[(size_t)m * ng + g] = f2h(0.01f + 0.002f * (float)(rng() % 20));
+            int sum = 0;
+            for (int k = 0; k < 32; k++) sum += hxq[(size_t)m * K + g * 32 + k];
+            hxs[(size_t)m * ng + g] = (float)sum;
+        }
+    const size_t vb = (size_t)N2 * (size_t)(K / 2);
+    const size_t sb = (size_t)ng * (size_t)N2 * 2;
+    std::vector<uint8_t> hplane(vb + 2 * sb, 0);
+    std::vector<uint8_t> idx_elems((size_t)N2 * (size_t)K);
+    for (auto &v : idx_elems) v = (uint8_t)(rng() & 15);
+    for (int n2 = 0; n2 < N2; n2++)
+        for (int k = 0; k < K; k += 2) {
+            const uint8_t lo = idx_elems[(size_t)n2 * K + k];
+            const uint8_t hi = idx_elems[(size_t)n2 * K + k + 1];
+            hplane[(size_t)n2 * (K / 2) + k / 2] = (uint8_t)((lo & 15) | ((hi & 15) << 4));
+        }
+    uint16_t *scp = (uint16_t *)(hplane.data() + vb);
+    for (int g = 0; g < ng; g++)
+        for (int n = 0; n < N2; n++)
+            scp[(size_t)g * N2 + n] = f2h(0.01f + 0.001f * (float)(rng() % 30));
+    int32_t off_h[2] = {0, np}, act_h[1] = {0};
+    std::vector<int32_t> hpair((size_t)np);
+    for (int i = 0; i < np; i++) hpair[(size_t)i] = i;
+    uint8_t *dplane = dev<uint8_t>(q, hplane.size());
+    up(q, dplane, hplane);
+    int8_t *dxq = dev<int8_t>(q, hxq.size());
+    up(q, dxq, hxq);
+    uint16_t *dasa = dev<uint16_t>(q, hasa.size());
+    up(q, dasa, hasa);
+    float *dxs = dev<float>(q, hxs.size());
+    up(q, dxs, hxs);
+    int32_t *dpair = dev<int32_t>(q, hpair.size());
+    up(q, dpair, hpair);
+    float *dh = dev<float>(q, (size_t)np * N);
+    const bool ok = moe_dpas_gate_up_cb4_layer_launch(q, dplane, hplane.size(), act_h, off_h, 1, dpair, dxq,
+                                                      dasa, dxs, dh, N, np + 512, K, N, np, 1);
+    q.wait_and_throw();
+    std::vector<float> got((size_t)np * N);
+    dn(q, got, dh);
+    std::vector<float> gu((size_t)np * N2, 0.f), exp((size_t)np * N, 0.f);
+    for (int m = 0; m < np; m++)
+        for (int n2 = 0; n2 < N2; n2++) {
+            double acc = 0.0;
+            for (int g = 0; g < ng; g++) {
+                long dot = 0;
+                for (int k = 0; k < 32; k++)
+                    dot += (long)lut[idx_elems[(size_t)n2 * K + g * 32 + k]] *
+                           (long)hxq[(size_t)m * K + g * 32 + k];
+                acc += (double)h2f(hasa[(size_t)m * ng + g]) * (double)h2f(scp[(size_t)g * N2 + n2]) * (double)dot;
+            }
+            gu[(size_t)m * N2 + n2] = (float)acc;
+        }
+    for (int m = 0; m < np; m++)
+        for (int c = 0; c < N; c++)
+            exp[(size_t)m * N + c] = silu_(gu[(size_t)m * N2 + c]) * gu[(size_t)m * N2 + N + c];
+    if (!ok) fail("dpas_gate_up_cb4", "launch declined");
+    check_f32("dpas_gate_up_cb4", got, exp, 2e-3, 1.0);
+    free(dplane, q); free(dxq, q); free(dasa, q); free(dxs, q); free(dpair, q); free(dh, q);
+}
+
+
+// Q6_K down fp16 DPAS: weights are raw 210-byte superblocks (ql[128], qh[64],
+// int8 scales[16], f16 d), activation xq*asa rounded to f16, per-16-group
+// scale applied to the 16-wide DPAS dot.  Two experts with a partial 16-row
+// pair tile (5 and 11 pairs) exercise the padding and slot_map paths.
+static void test_dpas_down_q6(queue & q) {
+    const int K = 512, N = 32, ng = K / 32;
+    const int rb = (K / 256) * 210;
+    const int pairs[2] = {5, 11};
+    const int np = pairs[0] + pairs[1];
+    std::mt19937 rng(77);
+    auto f2h = [](float v) -> uint16_t {
+        sycl::half h(v);
+        uint16_t b;
+        std::memcpy(&b, &h, 2);
+        return b;
+    };
+    auto h2f = [](uint16_t b) -> float {
+        sycl::half h;
+        std::memcpy(&h, &b, 2);
+        return (float)h;
+    };
+    const int nslot = 3, n_exp = 2;
+    std::vector<uint8_t> hbank((size_t)nslot * (size_t)N * (size_t)rb);
+    for (auto &v : hbank) v = (uint8_t)(rng() & 0xff);
+    // which slots: expert 0 -> slot 2, expert 1 -> slot 0 (skip slot 1)
+    const int slot_of[2] = {2, 0};
+    for (int e = 0; e < n_exp; e++) {
+        uint8_t *base = hbank.data() + (size_t)slot_of[e] * (size_t)N * (size_t)rb;
+        for (int n = 0; n < N; n++)
+            for (int b = 0; b < K / 256; b++) {
+                uint8_t *blk = base + (size_t)n * (size_t)rb + (size_t)b * 210;
+                for (int j = 0; j < 16; j++) {
+                    int8_t sc = (int8_t)((int)(rng() % 41) - 20);
+                    std::memcpy(blk + 192 + j, &sc, 1);
+                }
+                uint16_t d = f2h(0.01f + 0.002f * (float)(rng() % 9));
+                std::memcpy(blk + 208, &d, 2);
+            }
+    }
+    std::vector<int8_t> hxq((size_t)np * K);
+    std::vector<uint16_t> hasa((size_t)np * ng);
+    for (auto &v : hxq) v = (int8_t)((int)(rng() % 200) - 100);
+    for (auto &v : hasa) v = f2h(0.003f + 0.0002f * (float)(rng() % 20));
+    std::vector<int32_t> hpair(np), hoff(n_exp + 1, 0), hact{0, 1}, hslot(nslot, -1), hna{1};
+    for (int p = 0; p < np; p++) hpair[p] = p;
+    hoff[0] = 0;
+    hoff[1] = pairs[0];
+    hoff[2] = np;
+    hslot[slot_of[0]] = 0; // slot -> expert (unused)
+    hslot[slot_of[1]] = 1;
+    // slot_map is indexed by expert and holds the slot id.
+    hslot[0] = slot_of[0];
+    hslot[1] = slot_of[1];
+    // active[ia] holds expert ids; n_active[0] = 0 still selects expert 0 via
+    // active[0], so set n_active to 2.
+    hact = {0, 1};
+    hna[0] = 2;
+    uint8_t *dbank = dev<uint8_t>(q, hbank.size());
+    up(q, dbank, hbank);
+    int8_t *dxq = dev<int8_t>(q, hxq.size());
+    up(q, dxq, hxq);
+    uint16_t *dasa = dev<uint16_t>(q, hasa.size());
+    up(q, dasa, hasa);
+    int32_t *dpair = dev<int32_t>(q, hpair.size());
+    up(q, dpair, hpair);
+    int32_t *dact = dev<int32_t>(q, hact.size());
+    up(q, dact, hact);
+    int32_t *doff = dev<int32_t>(q, hoff.size());
+    up(q, doff, hoff);
+    int32_t *dslot = dev<int32_t>(q, hslot.size());
+    up(q, dslot, hslot);
+    int32_t *dna = dev<int32_t>(q, 1);
+    up(q, dna, hna);
+    float *dout = dev<float>(q, (size_t)np * N);
+    const bool ok = moe_dpas_down_q6_layer_launch(q, dbank, (size_t)N * (size_t)rb, dslot, doff, dpair,
+                                                  dact, dna, n_exp, dxq, dasa, dout, N, K, N, np);
+    q.wait_and_throw();
+    std::vector<float> got((size_t)np * N);
+    dn(q, got, dout);
+    std::vector<float> exp((size_t)np * N, 0.f);
+    for (int e = 0; e < n_exp; e++) {
+        const uint8_t *base = hbank.data() + (size_t)slot_of[e] * (size_t)N * (size_t)rb;
+        for (int pp = 0; pp < pairs[e]; pp++) {
+            const int p = hoff[e] + pp;
+            for (int n = 0; n < N; n++) {
+                double acc = 0.0;
+                for (int b = 0; b < K / 256; b++) {
+                    const uint8_t *blk = base + (size_t)n * (size_t)rb + (size_t)b * 210;
+                    const float d = h2f(((const uint16_t *)(blk + 208))[0]);
+                    for (int hf = 0; hf < 2; hf++) {
+                        const uint8_t *ql = blk + hf * 64;
+                        const uint8_t *qh = blk + 128 + hf * 32;
+                        const int8_t *sc = (const int8_t *)(blk + 192 + hf * 8);
+                        for (int l = 0; l < 32; l++) {
+                            const int is = l / 16;
+                            const int q1 = ((ql[l] & 0xF) | (((qh[l] >> 0) & 3) << 4)) - 32;
+                            const int q2 = ((ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4)) - 32;
+                            const int q3 = ((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32;
+                            const int q4 = ((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32;
+                            const int base_k = b * 256 + hf * 128;
+                            auto xv = [&](int kk) {
+                                return (double)((float)hxq[(size_t)p * K + kk] *
+                                    h2f(hasa[(size_t)p * ng + (kk >> 5)]));
+                            };
+                            acc += (double)(d * (float)sc[is + 0] * (float)q1) * xv(base_k + l + 0);
+                            acc += (double)(d * (float)sc[is + 2] * (float)q2) * xv(base_k + l + 32);
+                            acc += (double)(d * (float)sc[is + 4] * (float)q3) * xv(base_k + l + 64);
+                            acc += (double)(d * (float)sc[is + 6] * (float)q4) * xv(base_k + l + 96);
+                        }
+                    }
+                }
+                exp[(size_t)p * N + n] = (float)acc;
+            }
+        }
+    }
+    if (!ok) fail("dpas_down_q6", "launch declined");
+    check_f32("dpas_down_q6", got, exp, 2e-3, 1.0);
+    free(dbank, q); free(dxq, q); free(dasa, q); free(dpair, q); free(dact, q);
+    free(doff, q); free(dslot, q); free(dna, q); free(dout, q);
+}
+
+
+// Q5_K down fp16 DPAS: raw 176-byte superblocks (d, dmin, 12B scales, qh[32],
+// qs[128]); one 32-value group is two K=16 DPAS dots summed, epilogue applies
+// step = d*sc and the offset term -dmin*mi*sum(xq*asa).  Two experts with a
+// partial 16-row pair tile (5 and 11 pairs).
+static void test_dpas_down_q5(queue & q) {
+    const int K = 512, N = 32, ng = K / 32;
+    const int rb = (K / 256) * 176;
+    const int pairs[2] = {5, 11};
+    const int np = pairs[0] + pairs[1];
+    std::mt19937 rng(91);
+    auto f2h = [](float v) -> uint16_t {
+        sycl::half h(v);
+        uint16_t b;
+        std::memcpy(&b, &h, 2);
+        return b;
+    };
+    auto h2f = [](uint16_t b) -> float {
+        sycl::half h;
+        std::memcpy(&h, &b, 2);
+        return (float)h;
+    };
+    const int n_exp = 2;
+    const int slot_of[2] = {2, 0};
+    const int nslot = 3;
+    std::vector<uint8_t> hbank((size_t)nslot * (size_t)N * (size_t)rb);
+    for (auto &v : hbank) v = (uint8_t)(rng() & 0xff);
+    for (int e = 0; e < n_exp; e++) {
+        uint8_t *base = hbank.data() + (size_t)slot_of[e] * (size_t)N * (size_t)rb;
+        for (int n = 0; n < N; n++)
+            for (int b = 0; b < K / 256; b++) {
+                uint8_t *blk = base + (size_t)n * (size_t)rb + (size_t)b * 176;
+                uint16_t d = f2h(0.01f + 0.002f * (float)(rng() % 9));
+                uint16_t dm = f2h(0.002f + 0.0005f * (float)(rng() % 7));
+                std::memcpy(blk + 0, &d, 2);
+                std::memcpy(blk + 2, &dm, 2);
+            }
+    }
+    std::vector<int8_t> hxq((size_t)np * K);
+    std::vector<uint16_t> hasa((size_t)np * ng);
+    for (auto &v : hxq) v = (int8_t)((int)(rng() % 200) - 100);
+    for (auto &v : hasa) v = f2h(0.003f + 0.0002f * (float)(rng() % 20));
+    std::vector<int32_t> hpair(np), hoff(n_exp + 1, 0), hact{0, 1}, hslot(nslot, -1), hna{1};
+    for (int p = 0; p < np; p++) hpair[p] = p;
+    hoff[0] = 0;
+    hoff[1] = pairs[0];
+    hoff[2] = np;
+    // slot_map[expert] = slot id; expert 0 -> slot 2, expert 1 -> slot 0.
+    hslot[0] = slot_of[0];
+    hslot[1] = slot_of[1];
+    hact = {0, 1};
+    hna[0] = 2;
+    uint8_t *dbank = dev<uint8_t>(q, hbank.size());
+    up(q, dbank, hbank);
+    int8_t *dxq = dev<int8_t>(q, hxq.size());
+    up(q, dxq, hxq);
+    uint16_t *dasa = dev<uint16_t>(q, hasa.size());
+    up(q, dasa, hasa);
+    int32_t *dpair = dev<int32_t>(q, hpair.size());
+    up(q, dpair, hpair);
+    int32_t *dact = dev<int32_t>(q, hact.size());
+    up(q, dact, hact);
+    int32_t *doff = dev<int32_t>(q, hoff.size());
+    up(q, doff, hoff);
+    int32_t *dslot = dev<int32_t>(q, hslot.size());
+    up(q, dslot, hslot);
+    int32_t *dna = dev<int32_t>(q, 1);
+    up(q, dna, hna);
+    float *dout = dev<float>(q, (size_t)np * N);
+    const bool ok = moe_dpas_down_q5_layer_launch(q, dbank, (size_t)N * (size_t)rb, dslot, doff, dpair,
+                                                  dact, dna, n_exp, dxq, dasa, dout, N, K, N, np);
+    q.wait_and_throw();
+    std::vector<float> got((size_t)np * N);
+    dn(q, got, dout);
+    std::vector<float> exp((size_t)np * N, 0.f);
+    for (int e = 0; e < n_exp; e++) {
+        const uint8_t *base = hbank.data() + (size_t)slot_of[e] * (size_t)N * (size_t)rb;
+        for (int pp = 0; pp < pairs[e]; pp++) {
+            const int p = hoff[e] + pp;
+            for (int n = 0; n < N; n++) {
+                double acc = 0.0;
+                for (int b = 0; b < K / 256; b++) {
+                    const uint8_t *blk = base + (size_t)n * (size_t)rb + (size_t)b * 176;
+                    const float d = h2f(((const uint16_t *)(blk + 0))[0]);
+                    const float dm = h2f(((const uint16_t *)(blk + 2))[0]);
+                    const uint8_t *scales = blk + 4;
+                    const uint8_t *qh = blk + 16;
+                    const uint8_t *qs = blk + 48;
+                    for (int sb = 0; sb < 8; sb++) {
+                        uint8_t sc8, mi8;
+                        get_scale_min_k4(sb, scales, &sc8, &mi8);
+                        const float step = d * (float)sc8;
+                        const float mf = dm * (float)mi8;
+                        for (int k = 0; k < 32; k++) {
+                            const int kh = k / 16;
+                            const int l = k % 16;
+                            const uint8_t qs_b = qs[(sb / 2) * 32 + kh * 16 + l];
+                            const int nib = (sb & 1) ? (qs_b >> 4) : (qs_b & 0xF);
+                            const int hi = (qh[kh * 16 + l] >> sb) & 1;
+                            const int q5 = nib | (hi << 4);
+                            const int kk = b * 256 + sb * 32 + k;
+                            const float xv = (float)hxq[(size_t)p * K + kk] *
+                                h2f(hasa[(size_t)p * ng + (kk >> 5)]);
+                            acc += (double)(step * (float)q5 - mf) * (double)xv;
+                        }
+                    }
+                }
+                exp[(size_t)p * N + n] = (float)acc;
+            }
+        }
+    }
+    if (!ok) fail("dpas_down_q5", "launch declined");
+    check_f32("dpas_down_q5", got, exp, 2e-3, 1.0);
+    free(dbank, q); free(dxq, q); free(dasa, q); free(dpair, q); free(dact, q);
+    free(doff, q); free(dslot, q); free(dna, q); free(dout, q);
+}
+
+
+// Q5_K gate/up fp16 DPAS on separate raw gate/up planes: CSR activation rows
+// map pair[p]/top_k, gate into temp, up into h, then silu(gate)*up.  Two
+// experts with partial 16-row tiles (5 and 11 pairs).
+static void test_dpas_gate_up_q5(queue & q) {
+    const int K = 512, N = 16, ng = K / 32, top_k = 2;
+    const int rb = (K / 256) * 176;
+    const int pairs[2] = {5, 11};
+    const int np = pairs[0] + pairs[1];
+    const int n_tok = np / top_k;
+    std::mt19937 rng(123);
+    auto f2h = [](float v) -> uint16_t {
+        sycl::half h(v);
+        uint16_t b;
+        std::memcpy(&b, &h, 2);
+        return b;
+    };
+    auto h2f = [](uint16_t b) -> float {
+        sycl::half h;
+        std::memcpy(&h, &b, 2);
+        return (float)h;
+    };
+    const int nslot = 3, n_exp = 2;
+    const int slot_of[2] = {2, 0};
+    std::vector<uint8_t> hg((size_t)nslot * N * rb), hu((size_t)nslot * N * rb);
+    for (auto &v : hg) v = (uint8_t)(rng() & 0xff);
+    for (auto &v : hu) v = (uint8_t)(rng() & 0xff);
+    for (int e = 0; e < n_exp; e++) {
+        for (int wh = 0; wh < 2; wh++) {
+            std::vector<uint8_t> &hb = wh ? hu : hg;
+            uint8_t *base = hb.data() + (size_t)slot_of[e] * N * rb;
+            for (int n = 0; n < N; n++)
+                for (int b = 0; b < K / 256; b++) {
+                    uint8_t *blk = base + (size_t)n * rb + (size_t)b * 176;
+                    uint16_t d = f2h(0.01f + 0.002f * (float)(rng() % 9));
+                    uint16_t dm = f2h(0.002f + 0.0005f * (float)(rng() % 7));
+                    std::memcpy(blk, &d, 2);
+                    std::memcpy(blk + 2, &dm, 2);
+                }
+        }
+    }
+    std::vector<int8_t> hxq((size_t)n_tok * K);
+    std::vector<uint16_t> hasa((size_t)n_tok * ng);
+    for (auto &v : hxq) v = (int8_t)((int)(rng() % 200) - 100);
+    for (auto &v : hasa) v = f2h(0.003f + 0.0002f * (float)(rng() % 20));
+    // CSR pair ids: pair[p] is a pair id, token = pair[p]/top_k.  Use a
+    // permutation so top_k mapping is exercised.
+    std::vector<int32_t> hpair(np), hoff(n_exp + 1, 0), hact{0, 1}, hslot(nslot, -1), hna{1};
+    for (int p = 0; p < np; p++) hpair[p] = (p * 7 + 1) % np;
+    hoff[0] = 0;
+    hoff[1] = pairs[0];
+    hoff[2] = np;
+    hslot[0] = slot_of[0];
+    hslot[1] = slot_of[1];
+    hna[0] = 2;
+    uint8_t *dg = dev<uint8_t>(q, hg.size());
+    up(q, dg, hg);
+    uint8_t *du = dev<uint8_t>(q, hu.size());
+    up(q, du, hu);
+    int8_t *dxq = dev<int8_t>(q, hxq.size());
+    up(q, dxq, hxq);
+    uint16_t *dasa = dev<uint16_t>(q, hasa.size());
+    up(q, dasa, hasa);
+    int32_t *dpair = dev<int32_t>(q, hpair.size());
+    up(q, dpair, hpair);
+    int32_t *dact = dev<int32_t>(q, hact.size());
+    up(q, dact, hact);
+    int32_t *doff = dev<int32_t>(q, hoff.size());
+    up(q, doff, hoff);
+    int32_t *dslot = dev<int32_t>(q, hslot.size());
+    up(q, dslot, hslot);
+    int32_t *dna = dev<int32_t>(q, 1);
+    up(q, dna, hna);
+    float *dh = dev<float>(q, (size_t)np * N);
+    const bool ok = moe_dpas_gate_up_q5_layer_launch(q, dg, (size_t)N * rb, du, (size_t)N * rb, dslot,
+                                                     doff, dpair, dact, dna, n_exp, dxq, dasa, dh, N, K, N, np,
+                                                     top_k);
+    q.wait_and_throw();
+    std::vector<float> got((size_t)np * N);
+    dn(q, got, dh);
+    std::vector<float> exp((size_t)np * N, 0.f);
+    auto q5dot = [&](const std::vector<uint8_t> &hb, int e, int tok, int n) {
+        const uint8_t *base = hb.data() + (size_t)slot_of[e] * N * rb;
+        double acc = 0.0;
+        for (int b = 0; b < K / 256; b++) {
+            const uint8_t *blk = base + (size_t)n * rb + (size_t)b * 176;
+            const float d = h2f(((const uint16_t *)(blk + 0))[0]);
+            const float dm = h2f(((const uint16_t *)(blk + 2))[0]);
+            const uint8_t *scales = blk + 4;
+            const uint8_t *qh = blk + 16;
+            const uint8_t *qs = blk + 48;
+            for (int sb = 0; sb < 8; sb++) {
+                uint8_t sc8, mi8;
+                get_scale_min_k4(sb, scales, &sc8, &mi8);
+                const float step = d * (float)sc8;
+                const float mf = dm * (float)mi8;
+                for (int k = 0; k < 32; k++) {
+                    const int kh = k / 16, l = k % 16;
+                    const uint8_t qs_b = qs[(sb / 2) * 32 + kh * 16 + l];
+                    const int q5 = ((sb & 1) ? (qs_b >> 4) : (qs_b & 0xF)) |
+                                   (((qh[kh * 16 + l] >> sb) & 1) << 4);
+                    const int kk = b * 256 + sb * 32 + k;
+                    const float xv = (float)hxq[(size_t)tok * K + kk] *
+                                     h2f(hasa[(size_t)tok * ng + (kk >> 5)]);
+                    acc += (double)(step * (float)q5 - mf) * (double)xv;
+                }
+            }
+        }
+        return (float)acc;
+    };
+    for (int e = 0; e < n_exp; e++) {
+        for (int pp = 0; pp < pairs[e]; pp++) {
+            const int p = hoff[e] + pp;
+            const int pid = hpair[p];
+            const int tok = pid / top_k;
+            for (int n = 0; n < N; n++) {
+                const float gv = q5dot(hg, e, tok, n);
+                const float uv = q5dot(hu, e, tok, n);
+                const float sg = gv / (1.f + std::exp(-gv));
+                exp[(size_t)pid * N + n] = sg * uv;
+            }
+        }
+    }
+    if (!ok) fail("dpas_gate_up_q5", "launch declined");
+    check_f32("dpas_gate_up_q5", got, exp, 3e-3, 1.0);
+    free(dg, q); free(du, q); free(dxq, q); free(dasa, q); free(dpair, q);
+    free(dact, q); free(doff, q); free(dslot, q); free(dna, q); free(dh, q);
+}
+
 int main() {
     setenv("PF_ATTN_XMX_MIN", "1", 1);
     setenv("PF_KVSTORE_SUM", "1", 1);
@@ -714,6 +1256,11 @@ int main() {
         test_u4_gemv_and_grouped(q);
         test_u4_gemv_fused(q);
         test_cb4_grouped(q);
+        test_dpas_gate_up(q);
+        test_dpas_gate_up_cb4(q);
+        test_dpas_down_q6(q);
+        test_dpas_down_q5(q);
+        test_dpas_gate_up_q5(q);
         test_native_down(q);
         test_grouped_gate_up(q);
         test_grouped_gate_up_iq4xs(q);

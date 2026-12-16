@@ -191,6 +191,7 @@ add_library(sycl_infer_core STATIC
     src/backend/gpu/kernels/dflash.cpp
     src/backend/gpu/kernels/dspark.cpp
     src/backend/gpu/kernels/moe.cpp
+    src/backend/gpu/kernels/moe_dpas.cpp
     src/backend/gpu/kernels/inkling2.cpp
     src/backend/gpu/kernels/inkling2_attn.cpp
     src/backend/gpu/kernels/inkling2_moe.cpp

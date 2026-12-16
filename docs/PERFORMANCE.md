@@ -96,7 +96,7 @@ compare builds with; the server's is the number a user feels.
 | Qwen3.8-27B | `Qwen3.8-27B-UD-Q4_K_M.gguf` | `qwen35` - dense | two cards: `--layer-map 0-31:gpu.0,32-63:gpu.1` |
 | Qwen3.6-35B-A3B | `Qwen3.6-35B-A3B-UD-Q4_K_M.gguf` | `qwen35moe` - routed MoE, 256 experts, 8 active | two cards: `--layer-map 0-19:gpu.0,20-39:gpu.1` |
 | Qwen3.8-Flash-Next | `Qwen3.8-Flash-Next-UD-Q4_K_XL-0000N-of-00004.gguf` | `qwen4exp` - HC + PLE + QSA, 512 routed experts (top-10) | two cards; host-resident expert bank (§4.4) |
-| Qwen4-35B-A3B | `Qwen4-35B-A3B-UD-Q4_K_M-0000N-of-00002.gguf` | `qwen4exp` - HC + PLE + QSA, 40 layers + bundled NextN, 256 experts (top-8), merged tensors | two cards; ~95% resident expert bank (§4.4.3) |
+| Qwen4-35B-A3B | `Qwen4-35B-A3B-UD-Q4_K_M-0000N-of-00002.gguf` | `qwen4exp` - HC + PLE + QSA, 40 layers + bundled NextN, 256 experts (top-8), merged tensors | two cards; 40/40 layers x 256/256 experts resident at 1M i4 KV (§4.4.3.1a) |
 | MinerU2.5-Pro-2605-1.2B | `MinerU2.5-Pro-2605-1.2B-*.gguf` + mmproj | `qwen2vl` - dense Qwen2-VL decoder | one card (§7.4) |
 
 The 27B and the 35B do not fit on one 16 GB card, so the two-card split is not an optimisation
@@ -427,25 +427,38 @@ to 64k) and decays with **i8** (i8 dequantizes KV per key in the ungraphed atten
 f16 up to 64k for exactly this.  A `qwen4exp` forward is `max_decode_rows 1` and serialises rows
 (N=2 measures 261 ms/step), so only the one-stream column is meaningful.
 
-### 4.4.3.1a 2x A770 deployment (measured 2026-12-15)
+### 4.4.3.1a 2x A770 deployment (full residency at 1M, measured 2026-12-16)
 
-The configuration this box runs, all measured here: 1M `--ctx` with the exact
-per-token KV (i4, 6 GB, `kv_cap_mb 6144`), the prefix cache with 128 MB of VRAM,
-the u4 gate/up bank on and only the LM-head u4 and down int8 stores off.
+The configuration this box runs: 1M `--ctx` with the exact per-token KV
+(i4 tier above 256k: 5120 MiB at 1M), `--max-slots 1`, balanced
+`0-19:gpu.0,20-39:gpu.1`, `PF_HEAD_U4=0`, `PF_MOE_DOWN_I8=0`, prefix cache off
+(deployment env), and no MTP (its ~1 GiB draft weights/KV ring do not fit
+beside the full-resident 35B at 1M; MTP stays opt-in at a smaller `--ctx` and
+its model-owned readout now uses the shared int8 head).
 
-| setting | value | why |
-|---|---|---|
-| `--ctx` | 1048576 | the model's window; the KV type is chosen by context tier (i4 here) |
-| main K/V | exact, per token | the sparse attention of this model selects pools of indexer keys and then attends their whole cells with the full per-token K/V, which is what llama.cpp does.  Keeping one main K/V entry per 8 tokens (the old `PF_QSA_POOL` shortcut, now removed) lost the request itself at depth: on an 18k prompt with a long system prompt and tools it kept 0-2 of 7 request facts against 6 of 7 for the exact KV, and the llama.cpp reference keeps 6 of 7 |
-| prefix-cache VRAM | 128 MB | 0 MB disables the cache: the checkpoint state pool lives in VRAM, so a RAM-only tier has nothing to restore into (measured 0 hits, 24 s repeats).  With 128 MB a repeated 12.6k prompt reuses 12576 tokens (28 s -> 0.9 s) |
-| `PF_HEAD_U4` / `PF_MOE_DOWN_I8` | 0 | device stores that compete with the hot bank for the same bytes; the bank falls to ~160 of 256 experts per card |
-| `PF_Q4_U4BANK` | 1 (profile default) | the fused gate/up bank is the faster prefill measured (662-686 vs 590-600 tok/s at 2k; decode equal) |
+The complete trunk except the engram table is resident: **40/40 layers hold all
+256/256 routed experts**.  This became possible by removing duplicated dense
+storage and fixing the bank/QSA memory accounting:
 
-Measured on the final build: prefill **611 tok/s cold / 742 warm at 2k**
-(the 991 documented cell assumes full expert residency, which the exact 6 GB
-KV no longer leaves room for), decode **32.1 ms/token** (documented 34-42).
-A full 1M-token prefill completes (2.6 h), a 301k request takes 222 tok/s,
-a 98k one 381.
+| change | effect on 2x A770 |
+|---|---|
+| qwen4exp profile `rep.dnnl_int8=true`, `raw_gemv_decode=false`; decode reads the oneDNN int8 store (`gemv`, `gemv_many`, HC up, MTP head) and the raw dense upload is skipped (merged views checked per view) | frees ~1.42 GiB on gpu.0 and ~0.94 GiB on gpu.1 (the raw layer copy + raw LM head) |
+| `setup_moe_u4_bank` prices the full hot bank as `n_expert * slot` and includes non-u4 layers; `q4_alloc_banks` no longer double-subtracts the already-allocated KV; reserve is 128 MiB (`PF_Q4_BANK_RESERVE_MB`) | at 1M the u4 gate/up bank is correctly declined on both cards (`needs 6400 / 3840 MiB`) and the raw full-resident bank fits; at <=2k ctx the u4 bank packs and is ~15% faster in prefill |
+| QSA device scratch + slot-0 selector pools preallocated before `q4_alloc_banks` | the bank is sized against the real long-context QSA footprint (320 MiB/card pools + ~80 MiB scratch at 1M) instead of pushing it lazily into an OOM |
+| `partials_dec` rows = `max(state_slots_, 8)` instead of `kMaxB`; qwen4exp caps dense prefill `n_splits` at 4 | saves ~91 MiB + ~193 MiB per card at `--max-slots 1` |
+| QSA device prefill selector / device attention / decode selector accept i4 KV (not only f16/i8); prefill split count is occupancy-matched (`~dec_splits / wave`, rounded to 8) and wave default is 8 | i4 long context no longer falls back to the host selector/attention (~2x QSA attention speedup: 1412 -> 106 ms per 1k chunk at 3k depth) and 18k prefill goes 440 -> 558 tok/s |
+
+Measured on the final build (2x A770, i4 KV, full-resident raw experts, exact
+per-token KV): prefill **601 tok/s** on a
+3 129-token prompt (chunk rates 594/665/637) and **558 tok/s** on an 17 894-token
+prompt (~32 s); short-prompt decode **~32 ms/token** (14.9 + 16.1 + head ms;
+decode graph unchanged).  Driver-visible free memory after load: ~490 MiB on
+gpu.0 (with `PF_HEAD_U4=0`) and ~130 MiB on gpu.1.  Prefix-cache VRAM tier in
+the multi-device path allocates host USM (not device VRAM), so the default
+128 MiB checkpoint pool does not compete with the bank.
+
+The old 2026-12-15 cells (u4 bank on, ~160 experts/card, 1M prefill 2.6 h) are
+superseded by this configuration.
 
 ### 4.4.3.2 Where the time goes vs the hardware roofline
 
@@ -627,6 +640,141 @@ reaching ~40 ms needs a kernel-architecture rewrite (fuse the small decode kerne
 wider, high-occupancy Xe2 dispatches), not a flag.  A 22.6 GiB sibling (qwen35moe) does not fit
 this GTT either (`OUT_OF_DEVICE_MEMORY`), so the 35.2 GiB qwen4exp file is inherently partial-
 resident here.
+
+**Full residency beats `mv=12000`; the grouped-u4 expert bank is a dead end at 64 EU.**
+`MVMB=26000 PF_Q4_BANK_CLAMP=0` holds all 40 layers / 256 experts (18.8 GiB) and beat the earlier
+`mv=12000` partial-residency cell (198 tok/s / 65 ms): warm prefill **224 tok/s at a 512-token
+chunk**, **244 at 2048**, decode **53.6 ms (18.6 tok/s)** — the numbers to quote for this box.
+
+The full-resident u4 bank (`PF_Q4_U4BANK=1 MVMB=0`) **fits** (u4 gate/up 10.24 GiB + raw down
+9.9 GiB + dense; 40/40 layers resident) but is **not a win**: (1) its decode **hangs on the
+SYCL-graph replay** (queue reset on the 2nd step; `PF_NOGRAPH=1` alone makes it stable — the graph
+freezes a captured u4 pointer/state), and (2) once stable it is **slower than raw** — warm prefill
+**190.8** tok/s, decode **72 ms**, against raw 224 / 54. The 5x grouped-u4 GEMM is a 512-EU A770
+measurement; at 64 EUs the native grouped-dp4a occupancy path wins, so u4 (full **or** staged
+`u4_slots`, which hits the same graph-replay hang) is a dead end on the 140V. The kernels
+themselves are exact (unit tests + probes at the real K=2048/N=512/multi-pair/slot=-1 geometry);
+it is the graph interaction and the low-EU throughput that kill it.
+
+**XMX is the prefill lever: int8 DPAS expert gate/up (`PF_Q4_DPAS=1`).** Xe2's matrix engine
+(128 int8 ops/cycle/EU, 8x16x32 DPAS per sub-group) beats the vector dp4a path by ~10x at the
+matrix level. `src/backend/gpu/kernels/moe_dpas.cpp` runs the routed gate/up from the fused u4
+bank: nibbles are expanded to s8 in registers, one 8x16x32 DPAS per 32-value group (K=32 = one Q4
+scale group), and the per-group dequant is applied in registers
+(`out += asa * (step * dot + off * xs)`; `off = -dmin*m` is stored signed, so the term is added).
+One kernel launch per layer over a host-built tile table (padded `gu` buffer, fused silu-scatter
+into `A.h` pair-id rows; CSR activation gather and the f16 asa->f32 conversion run inside the
+launcher). Measured (512-token chunk, warm, clean boot; greedy tokens identical to the vector
+baseline): **prefill 329-339 tok/s** (raw full-resident 224, u4-vector 196; **+51% over raw**),
+decode unchanged (~72 ms, the u4 bank still needs `PF_NOGRAPH`). Implementation facts: the
+`gather<uint32_t,8>` (32 B = 2 groups/row; `NElts=16` is rejected by vISA) was worth 187->267
+tok/s by halving the 64 B cache-line waste; the padded-row ratio is ~1.17-1.22; DPAS covers the 24
+Q4_K layers, while the 8 cb4/IQ4_XS layers (0-7) and the 8 Q5_K layers (32-39) still take the
+vector grouped path; the engine's `moe_act` `gu`/`csr_*` buffers are NOT allocated on the full-u4
+path, so the launcher owns its CSR/padded-`gu` buffers.  Kernel unit test: `test_dpas_gate_up` in
+`test_kernel_units_moe2` (max|diff| 7.6e-6 vs the scalar reference).  The Q4_K path uses
+**mixed u4 x s8 DPAS** (`dpas_argument_type::u4` for the raw nibble words, `s8` activations;
+verified exact, 0/100 probe) so the nibble expansion is gone; tokens stay identical to the vector
+baseline.  Per-layer gate/up times with `PF_Q4_GU_TIME=1` (warm, 512-token chunk, each wait
+serialized): **u4 DPAS 4.8 ms/layer** (24 layers, 116 ms), cb4 grouped 21.5 ms/layer (8 layers,
+172 ms), Q5_K tiled 14.2 ms/layer (8 layers, 114 ms) = 402 ms of gate/up; the other ~1.1 s of
+the 1.53 s prefill is down-expert/attention/QSA/mixer/dense.  A cb4 DPAS variant
+(`PF_Q4_DPAS_CB4=1`: codebook expansion to s8 + s8 DPAS, unit-tested `test_dpas_gate_up_cb4`)
+measured 25 ms/layer (the per-layer expansion traffic outweighs the faster GEMM), so it is opt-in
+and off by default; a large per-work-item expansion chunk regressed to 140 ms/layer (the codebook
+LUT array was not unrolled into registers; capped at 16 bytes/worker), and an in-kernel bit-sliced
+boolean LUT probe was both wrong and 0.47 T-MAC/s (5x below the s8 DPAS baseline) — the
+codebook path is ALU-bound, so cb4 stays on grouped.  Enabling `PF_MOE_DOWN_I8=1` on the full-u4
+bank (down-int8 2.2 GiB fits) is token-identical and measured 337.9 tok/s (vs 323).
+
+**PLE (engram) gather is the other large piece** (`[q4ple]`: on a 512-token prefill, disk-tier
+engram makes every row a random 4 KB SSD access — 8192 lookups).  The gather now resolves the
+PLE tensor's shard `fd`/file offset and reads rows with `pread` across host threads
+(`PF_Q4_PLE_THREADS`, default 16), avoiding the process `mmap_lock` that collapsed 8 faulting
+threads to serial SSD latency, and drops the table's page cache after the join with one
+page-aligned `posix_fadvise(POSIX_FADV_DONTNEED)` over the table range.  A per-row
+`MADV_DONTNEED` (8192 syscalls, ~36 us each: mmap_lock write + TLB shootdown) cost ~180 ms per
+512-token prefill by itself (PLE block 486 ms); the pread+fadvise path measures **PLE 59-62 ms at default 16 threads** (92-98 ms at 8 threads; 32 threads is no better than 16; ~70% is the gather, projections 2.5 ms), and the PLE block was 635 ms with serial
+mmap faults.  Keep `PF_Q4_PLE_DONTNEED=1` — turning it off keeps engram rows in page cache and the
+shared pool thrashes/OOMs over a long run.
+
+**Down-expert fp16 DPAS (Q6_K and Q5_K).**  `moe_dpas_down_q6_layer_launch` and
+`moe_dpas_down_q5_layer_launch` run the routed down projection on the same raw expert bank with
+fp16 DPAS (Xe2 peak ~1.0-1.1 TMAC/s, half of int8 but no int8 expansion store; the int8 expanded
+cb4/Q5_K banks do not fit: device total 28795 MB vs 26540 MB own leaves only ~2.2 GB, and the
+expanded cb4 plane alone is +2.0 GiB).  Q6_K: the 210-byte superblock's per-16-value scale grain
+is exactly DPAS K=16; the 6-bit values are centered in bytes, converted to f16 and the
+per-16 scale is applied to the 16-wide dot (`out += (d*sc)*dot`), with a 16x2 deinterleave of
+the gathered dwords into the `[k-pair][column]` B tile.  Q5_K: one int8 `dpas<int8,int8>` K=32 per 32-value group
+(`DpasQ5Down`, activation CSR-order int8 via `DnActI8` + f16 asa + xs), epilogue applies
+`asa * ((d*sc)*dot - (dmin*mi)*xs)`; unit test max|diff| 3e-5 (was 2e-4 with the fp16 variant,
+and the measured down segment is the same ~195-210 ms — this raw Q5 block path is load/epilogue
+bound, not DPAS bound).  Both take the CSR/slot_map contract, zero-pad unused rows and store to
+pair-id rows; unit tests `test_dpas_down_q6`/`test_dpas_down_q5` in `test_kernel_units_moe2`.  The second M=8 tile of a 16-row pair tile is skipped when the expert's remaining rows are
+`<= 8` (`has_hi`), so partial last tiles do not run an empty DPAS (unit tests cover 5/11-row
+experts).  Measured kernel time (512-token chunk, 4096 pairs, warm): **Q6_K
+3.7-3.8 ms/layer (8 layers), Q5_K ~4.4 ms/layer (32 layers)** — the routed down segment went
+from **377 ms (fp32 tiled) to ~194-210 ms** (`PF_Q4_DPAS=1`, `PF_Q4_DPAS_DN=1`,
+`PF_Q4_DPAS_DNQ5=1`).
+The Q6_K misaligned +210 superblock load composes its shifted dwords through the u16 view
+(`select<64,2>`): the direct `(r0>>16)|(r1<<16)` folds to `llvm.fshl`, which AOT/VLD rejects as
+an extra entry point.  Q5_K down is now int8 DPAS (`DpasQ5Down`: one `dpas<int8,int8>` K=32 per 32-value group with
+`GuCb4ActI8`/`DnActI8` int8 activation + xs; unit test max|diff| 3e-5) and is token-identical,
+but measured ~the same as the fp16 version (down ~195-200 ms): the raw Q5_K block path is
+load/epilogue bound, not DPAS bound. The same int8 DPAS structure for Q5_K gate/up
+(`PF_Q4_DPAS_GUQ5=1`) measured gu 364 vs 357 ms (no gain; 16-row tile reads the 360 MB/layer raw
+gate/up planes under the same memory/ALU ceiling), so it stays default off.  The raw Q5_K block
+gathers qh per 32-group although qh is shared across all 8 groups and qs across each even/odd
+pair; an L1-cached reuse is already likely (per-workgroup weight footprint fits L1), and the
+kernel is not DRAM-bandwidth-limited enough to justify a larger rewrite in this round.  **cb4 (IQ4_XS) gate/up int8 DPAS (`PF_Q4_DPAS_CB4=1`, default on with DPAS)**:
+`moe_dpas_gate_up_cb4_layer_launch` now reads the fused cb4 bank, expands each gathered 16-byte
+group (32 nibble indices) to 8 int32 dwords in the DPAS `[k-group4][channel][4-byte]` layout
+using byte masks plus `iselect<64>` on the 16-entry codebook and strided `select<16,4>` writes,
+loads CSR-order int8 activation via `load_2d<int8_t,32,8>` (a small `GuCb4ActI8` gather; no f16
+conversion), runs `dpas<8,8,int32_t,int32_t,int8_t,int8_t>` (K=32 = one 32-value group) and
+applies the bank's f16 scale plane with the activation scale: `out += asa*scale*dot`; the
+padded gu buffer + `SiluScatterPad` flow is unchanged.  Unit test `test_dpas_gate_up_cb4`
+(max|diff| 2.4e-4 vs reference).  Measured gate/up **402 -> 357 ms** (cb4 layers ~172 -> ~127 ms,
+≈16 ms/layer vs 21.5 grouped), total device span **1222.2 ms**, warm prefill bench **398.7 t/s**;
+the earlier fp16 cb4 kernel (29 ms/layer, half precision peak + half conversion + 16x2 deinterleave)
+was removed/rejected; the grouped SLM 256-entry table variant was reverted.
+
+**Attention prefill split count (`PF_Q4_ATTN_NSP_PF=1`).**  The split floor
+`PF_Q4_ATTN_NSP_MIN=16` is for single-token decode occupancy; applying it to a 512-token prefill
+launched 512x16x16 split workgroups plus a separate `attn_combine` (attention core **74.1 ->
+50.8 ms** over the 10 attention layers) while a prefill already has 512x16 warps.  Prefill modes
+now use `PF_Q4_ATTN_NSP_PF` default 1 (`mode != 0`; decode keeps the 16 floor), fused output with
+`n_splits==1`; greedy tokens at prompt 512 are unchanged.  Switching the whole run to `i8` KV to
+enable `attn_xmx` at 512 keys was slower (attention core 84.5 ms, decode 78.9 -> 94.5 ms) and is
+not a win at this depth.
+
+**GDN row-group kernel (`PF_GDN_ROWK=1`).**  The scalar GDN recurrence mapped 32 lanes across the
+128 state columns of C=8 rows, so each row needed a 32-lane tree reduction (80 shuffle-adds per
+warp-token).  `gdn_row_kernel` keeps the same total threads and 32 state registers/lane, but a
+warp owns 8 rows of one head with 4 lanes per row and 32 contiguous columns/lane: q/k stream as
+float4 and each dot reduces with two `permute_group_by_xor` masks (1,2).  Caching q/k in a
+32-float work array doubled the register footprint and collapsed occupancy (~45 ms/layer);
+streaming k twice (L1 hit) and q once restored it.  Measured **gdn core 170.7 -> 123.9 ms**
+(30 layers, 4.13 ms/layer); decode and MTP keep the float4/scalar kernels, non-128 heads fall
+back; tokens/stream unchanged on the 512-token prompt.
+
+**Prefill phase split, current best (512-token chunk, warm, `PF_Q4_SEGTIME=1
+PF_Q4_SEGTIME_PF=1`, wait-serialized so relative only):** **1222.2 ms** device span (**~410 tok/s** dev; segtime bench r0 **398.7 t/s** after cb4 int8 DPAS; the earlier cell before cb4 DPAS was **1246.3 ms / 392 tok/s**); clean no-phase bench r0 **pp 1.30-1.37 s (375-395 t/s across boots)**, decode burst **71-72 ms**,
+greedy **16/16 tokens match the baseline** (verified on the final binary): handoff/emb 2.4, PLE 62 (default 16 threads; 98 at 8), **mixer 278**
+(GDN g ~57 + core ~124 + gn 7 + o 21; attention g 14 + rope 2 + core 51 + o 7), hc_comb1 15.5,
+hc_ffn 84, **router 45**, select/aq 12, **gu 357** (Q4_K u4 DPAS ~116, cb4 int8 DPAS ~127, Q5_K tiled ~114), **down 210** (Q5_K 32 layers fp16 DPAS ~141 + Q6_K 8 layers ~30), pre-reduce 1.5,
+reduce 16.5, shared 27, hc_comb2 15.8 ms.  `PF_Q4_PHASE=1 PF_Q4_PHASE_PF=1` sub-split matches
+(GDN core 5.1 ms/layer, attn core 5.1 ms/layer, hc gemv ~65 + inject/mix ~64, norm ~27,
+comb ~33).  Machine drift between boots is ±8-10% and the GTT leak is unchanged (one process per
+boot; reboot between cells).  Remaining targets: down's 1.5x padding, mixer/GDN instruction count, HC inject/mix bandwidth, and PLE gather SSD
+random IO (~90 ms).  Rejected in this round: Q5_K gate/up fp16 DPAS, cb4 fp16 DPAS, i8 KV for
+XMX attention at 512 keys, cb4 grouped BN=64/BM=16 env cells (slower than BN=128/BM=32), HC
+4-stream inject fusion (bit-identical but no measured mix-phase change, default off
+`PF_Q4_INJECT4=0`), Q4/Q6/Q5 `PF_NOGRAPH=1` decode and per-page `MADV_DONTNEED`.
+
+**Benchmark protocol on this box**: the Xe driver does not return GTT after a process exits (clean
+or crash; `MemAvailable` stays ~14-16 GiB), so only the **first** full-residency process after a
+reboot runs correctly.  Measure one cell per boot and reboot between cells.
 
 ### 4.5 On the Arc 140V (Lunar Lake), one card
 

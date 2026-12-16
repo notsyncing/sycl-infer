@@ -950,6 +950,42 @@ void moe_u4_silu_pair_launch(sycl::queue & q, const float * g, const float * u, 
 void moe_u4_silu_fused_launch(sycl::queue & q, const float * gu, int n_rows, int N, float * h, int h_stride);
 void moe_u4_silu_fused_scatter_launch(sycl::queue & q, const float * gu, const int32_t * pair, int n_pairs, int N,
                                       float * h, int h_stride);
+// Xe2 int8 DPAS expert gate/up over the fused u4 bank (see moe_dpas.cpp): one
+// kernel launch per layer over the host-built tile table + padded silu scatter.
+bool moe_dpas_gate_up_layer_launch(sycl::queue & q, const uint8_t * bank_g, size_t gp, const int32_t * active_h,
+                                   const int32_t * off_h, int nact_h, const int32_t * pair_dev,
+                                   const int8_t * tok_xq, const uint16_t * tok_asa, const float * tok_xs, float * h,
+                                   int h_stride, int rows_total, int K, int N, int np, int top_k);
+bool moe_dpas_gate_up_cb4_layer_launch(sycl::queue & q, const uint8_t * bank_g, size_t gp,
+                                       const int32_t * active_h, const int32_t * off_h, int nact_h,
+                                       const int32_t * pair_dev, const int8_t * tok_xq,
+                                       const uint16_t * tok_asa, const float * tok_xs, float * h, int h_stride,
+                                       int rows_total, int K, int N, int np, int top_k);
+// Xe2 fp16 DPAS routed down for Q6_K banks: per-16-value scale grain matches
+// the DPAS K=16, so the 210-byte superblocks are dequantized in registers and
+// the scale applies to each 16-wide dot.  Same CSR/slot_map contract as the
+// tiled down; output rows are the pair ids (out[pid][N]).
+bool moe_dpas_down_q6_layer_launch(sycl::queue & q, const void * bank_d, size_t slot_stride,
+                                   const int32_t * slot_map, const int32_t * off, const int32_t * pair,
+                                   const int32_t * active, const int32_t * n_active, int n_act_max,
+                                   const int8_t * xq, const uint16_t * asa, float * out, int out_stride,
+                                   int K, int N, int n_pairs);
+// Xe2 fp16 DPAS routed down for Q5_K banks: one 32-value group is two K=16
+// DPAS calls accumulated into one fp32 dot, with the epilogue applying the
+// group's (d*sc, dmin*mi) and the activation group sum.
+bool moe_dpas_down_q5_layer_launch(sycl::queue & q, const void * bank_d, size_t slot_stride,
+                                   const int32_t * slot_map, const int32_t * off, const int32_t * pair,
+                                   const int32_t * active, const int32_t * n_active, int n_act_max,
+                                   const int8_t * xq, const uint16_t * asa, float * out, int out_stride,
+                                   int K, int N, int n_pairs);
+// Xe2 fp16 DPAS gate/up for Q5_K raw banks (separate gate/up planes, slot-map
+// addressed): gate into a temp, up into h, then silu(gate)*up in place.
+bool moe_dpas_gate_up_q5_layer_launch(sycl::queue & q, const void * bank_g, size_t stride_g,
+                                      const void * bank_u, size_t stride_u, const int32_t * slot_map,
+                                      const int32_t * off, const int32_t * pair, const int32_t * active,
+                                      const int32_t * n_active, int n_act_max, const int8_t * xq,
+                                      const uint16_t * asa, float * h, int h_stride, int K, int N,
+                                      int n_pairs, int top_k);
 // The banked prefill's weighted reduction: d_moe_acc is in CSR order, so the
 // pair -> token mapping is the inverse-scatter position map.
 void moe_reduce_csr_launch(sycl::queue & q, const float * acc, const float * wts, const int32_t * pos, int top_k,

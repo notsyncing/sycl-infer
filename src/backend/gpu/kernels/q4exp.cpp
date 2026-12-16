@@ -417,6 +417,110 @@ static sycl::event hc_inject_mix_impl(queue & q, const float * iw, const float *
     });
 }
 
+// 4-stream inject + mix in one dispatch: one workgroup per token computes all
+// four inject rows together, so the 8192-wide `xn` row is loaded once instead
+// of four times (the four row groups previously each streamed the whole
+// activation).  Per-row accumulation and reduction order are unchanged, so
+// the result is bit-identical to hc_inject_mix_impl.
+template <int WG, bool V4>
+static sycl::event hc_inject_mix4_impl(queue & q, const float * iw, const float * ix, int ixs, float * iout, int ios,
+                                       int iK, int iN, const float * xn, const float * gate, float * mixed,
+                                       int n_tok, int n_embd, int hc) {
+    constexpr int NSG = WG / 32;
+    const int n4 = iK >> 2;
+    const int mix_per_tok = n_embd / WG;
+    const int mix_groups = n_tok * mix_per_tok;
+    return q.submit([&](handler & h) {
+        local_accessor<float, 1> red((size_t)NSG * 4, h);
+        h.parallel_for(nd_range<1>((size_t)(n_tok + mix_groups) * WG, WG),
+                       [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+                           const int g = (int)it.get_group(0);
+                           const int tid = (int)it.get_local_id(0);
+                           if (g < n_tok) {
+                               const int tok = g;
+                               const sub_group sg = it.get_sub_group();
+                               const float * xp = ix + (size_t)tok * (size_t)ixs;
+                               float a[4][4];
+#pragma unroll
+                               for (int r = 0; r < 4; r++)
+#pragma unroll
+                                   for (int j = 0; j < 4; j++) a[r][j] = 0.f;
+                               if constexpr (V4) {
+                                   const float4 * x4 = (const float4 *)xp;
+                                   int i = tid;
+                                   for (; i + 3 * WG < n4; i += 4 * WG) {
+                                       const float4 x0 = x4[i], x1 = x4[i + WG], x2 = x4[i + 2 * WG],
+                                                    x3 = x4[i + 3 * WG];
+#pragma unroll
+                                       for (int r = 0; r < 4; r++) {
+                                           const float4 * w4 = (const float4 *)(iw + (size_t)r * (size_t)iK);
+                                           const float4 w0 = w4[i], w1 = w4[i + WG], w2 = w4[i + 2 * WG],
+                                                        w3 = w4[i + 3 * WG];
+                                           a[r][0] += w0.x() * x0.x();
+                                           a[r][1] += w0.y() * x0.y();
+                                           a[r][2] += w0.z() * x0.z();
+                                           a[r][3] += w0.w() * x0.w();
+                                           a[r][0] += w1.x() * x1.x();
+                                           a[r][1] += w1.y() * x1.y();
+                                           a[r][2] += w1.z() * x1.z();
+                                           a[r][3] += w1.w() * x1.w();
+                                           a[r][0] += w2.x() * x2.x();
+                                           a[r][1] += w2.y() * x2.y();
+                                           a[r][2] += w2.z() * x2.z();
+                                           a[r][3] += w2.w() * x2.w();
+                                           a[r][0] += w3.x() * x3.x();
+                                           a[r][1] += w3.y() * x3.y();
+                                           a[r][2] += w3.z() * x3.z();
+                                           a[r][3] += w3.w() * x3.w();
+                                       }
+                                   }
+                                   for (; i < n4; i += WG) {
+                                       const float4 xv = x4[i];
+#pragma unroll
+                                       for (int r = 0; r < 4; r++) {
+                                           const float4 wv = ((const float4 *)(iw + (size_t)r * (size_t)iK))[i];
+                                           a[r][0] += wv.x() * xv.x();
+                                           a[r][1] += wv.y() * xv.y();
+                                           a[r][2] += wv.z() * xv.z();
+                                           a[r][3] += wv.w() * xv.w();
+                                       }
+                                   }
+                               } else {
+                                   for (int k = tid; k < iK; k += WG) {
+                                       const float xv = xp[k];
+#pragma unroll
+                                       for (int r = 0; r < 4; r++) a[r][0] += iw[(size_t)r * (size_t)iK + k] * xv;
+                                   }
+                               }
+                               const int sgl = (int)sg.get_local_linear_id();
+                               const int sgi = (int)sg.get_group_linear_id();
+#pragma unroll
+                               for (int r = 0; r < 4; r++) {
+                                   float v = (a[r][0] + a[r][1]) + (a[r][2] + a[r][3]);
+                                   v = reduce_over_group(sg, v, plus<float>());
+                                   if (sgl == 0) red[(size_t)sgi * 4 + r] = v;
+                               }
+                               it.barrier();
+                               if (tid < 4) {
+                                   float s = red[tid];
+                                   for (int i = 1; i < NSG; i++) s += red[(size_t)i * 4 + tid];
+                                   iout[(size_t)tok * (size_t)ios + tid] = s;
+                               }
+                           } else {
+                               const int mg = g - n_tok;
+                               const int i = mg / mix_per_tok;
+                               const int c = (mg % mix_per_tok) * WG + tid;
+                               float acc = 0.f;
+                               for (int s = 0; s < hc; s++) {
+                                   const size_t o = ((size_t)i * hc + s) * n_embd + c;
+                                   acc += xn[o] * sigmoid_f(gate[o]);
+                               }
+                               mixed[(size_t)i * n_embd + c] = acc / (float)hc;
+                           }
+                       });
+    });
+}
+
 // The HC scatter projection has N = hc = 4, which the generic GEMV's tiling
 // does not accept; the F32 case (the only user of this launcher) is the
 // parallel workgroup dot above, and the block formats keep the row-dot kernel.
@@ -445,6 +549,14 @@ sycl::event q4_hc_inject_mix_launch(queue & q, const void * iw, uint32_t type, c
     if (f32 && par && n_tok > 0 && iN > 0 && iK > 0 && n_embd > 0 && (n_embd % WG) == 0) {
         const bool v4 =
             ((iK & 3) == 0) && ((ixs & 3) == 0) && (((uintptr_t)iw & 15) == 0) && (((uintptr_t)ix & 15) == 0);
+        if (iN == 4 && si::env::i32("PF_Q4_INJECT4", 0) != 0) {
+            if (v4) {
+                return hc_inject_mix4_impl<WG, true>(q, (const float *)iw, ix, ixs, iout, ios, iK, iN, xn, gate,
+                                                     mixed, n_tok, n_embd, hc);
+            }
+            return hc_inject_mix4_impl<WG, false>(q, (const float *)iw, ix, ixs, iout, ios, iK, iN, xn, gate, mixed,
+                                                  n_tok, n_embd, hc);
+        }
         if (v4) {
             return hc_inject_mix_impl<WG, true>(q, (const float *)iw, ix, ixs, iout, ios, iK, iN, xn, gate, mixed,
                                                 n_tok, n_embd, hc);

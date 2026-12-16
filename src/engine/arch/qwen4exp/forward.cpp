@@ -267,9 +267,33 @@ void engine::q4_alloc() {
     if (!q4x_.q4_host_res_ || !q4x_.q4_moe_logits_ || !q4x_.q4_moe_acc_ || !q4x_.q4_moe_ids_ || !q4x_.q4_miss_acc_) {
         throw std::runtime_error("qwen4exp: host scratch allocation failed");
     }
-    moe_u4_setup_all();
-    q4_alloc_banks();
-    q4_build_down_i8();
+    if (multi_dev) {
+        // qwen4exp's model-owned forward and QSA use as_[d]'s qkv/z/beta/alpha/
+        // conv/attention/partials buffers, but never the generic plan's
+        // x/xnorm/ffn/x8/xmeta/xsumq.  Reclaim those before the expert bank is
+        // sized (28 MiB/card at R=1024).
+        const int R0 = kMaxB * kMaxT;
+        const int maxK = std::max({hp.n_embd, hp.qkv_dim() / 16 * 16, hp.d_inner, hp.n_head * hp.head_dim, hp.n_ff});
+        const size_t bytes_ffn = (size_t)R0 * (size_t)ffn_stride * sizeof(float);
+        const size_t bytes_x8 = (size_t)R0 * (size_t)maxK;
+        const size_t bytes_xmeta = (size_t)R0 * (size_t)(maxK / 32) * sizeof(sycl::float2);
+        const size_t bytes_xsumq = (size_t)R0 * (size_t)(maxK / 16) * sizeof(int32_t);
+        for (size_t d = 0; d < as_.size() && d < dev_used_bytes_.size(); d++) {
+            act_set & a = as_[d];
+            sycl::queue & qd = (d < dev_queues_.size() && dev_queues_[d] && dev_kind_[d] == 0) ? *dev_queues_[d] : q;
+            auto drop = [&](auto *& p, size_t nb) {
+                if (p) {
+                    sycl::free(p, qd);
+                    p = nullptr;
+                    dev_used_bytes_[d] = dev_used_bytes_[d] > nb ? dev_used_bytes_[d] - nb : 0;
+                }
+            };
+            drop(a.ffn, bytes_ffn);
+            drop(a.x8, bytes_x8);
+            drop(a.xmeta, bytes_xmeta);
+            drop(a.xsumq, bytes_xsumq);
+        }
+    }
     q4x_.qsa.on = q4_hp(hp).idx_kpool > 1 && q4_hp(hp).idx_top_k > 0 && max_seq > q4_hp(hp).idx_top_k
                   && q4_hp(hp).idx_n_head > 0 && !si::env::flag("PF_Q4_NOQSA");
     if (q4x_.qsa.on) {
@@ -379,8 +403,11 @@ void engine::q4_alloc() {
         // The staged long-context path uses 4 rows/wave: its per-device QSA
         // budget is ~20 MB, so wave 8's 17 MB compact pool plus the staged
         // selector pool did not fit.  The per-layer path keeps e757018's 8.
-        const int wave_default = q4x_.qsa.pf_staged ? 4 : 8;
-        q4x_.qsa.pf_wave = std::max(1, std::min(kMaxB, si::env::i32("PF_QSA_PF_WAVE", wave_default)));
+        // Wave 8 (occupancy-matched split count 32) halves the per-wave
+        // selector/gather/combine launches vs wave 4 and measured ~3% faster
+        // prefill; the compact pool is only ~10 MiB/card at 1M with i4 KV.
+        const int wave_default = 8;
+        q4x_.qsa.pf_wave = std::max(1, std::min(8, si::env::i32("PF_QSA_PF_WAVE", wave_default)));
         q4x_.qsa.cache.resize((size_t)attn_layers());
         for (auto & v : q4x_.qsa.cache) {
             v.resize((size_t)state_slots_);
@@ -391,6 +418,55 @@ void engine::q4_alloc() {
         si::logf("[q4] QSA: host indexer, top-%d of %d-key pools (ctx %d > %d)\n", q4_hp(hp).idx_top_k, q4_hp(hp).idx_kpool,
                 max_seq, q4_hp(hp).idx_top_k);
    }
+
+    if (q4x_.qsa.on) {
+        // Preallocate the QSA device scratch and the first slot's per-layer
+        // selector pools BEFORE the expert bank is sized.  They are compulsory
+        // for any long-context sparse prefill/decode, but used to be allocated
+        // lazily on the first sparse chunk/token, after q4_alloc_banks had
+        // already handed every free byte to the full-residency bank (OOM at
+        // depth, or a bank that silently lost slots).  With this order the
+        // clamp sees the real footprint.  The remaining slots (max_slots > 1)
+        // stay lazy; the deployment uses --max-slots 1.
+        const int ndev = multi_dev ? (int)backends_.size() : 1;
+        const int kp_cfg = q4_hp(hp).idx_kpool > 1 ? q4_hp(hp).idx_kpool : 4;
+        const int npool_all = (int)std::min<long long>((long long)max_seq / kp_cfg + 2, 0x7fffffff);
+        for (int dv = 0; dv < ndev; dv++) {
+            if (multi_dev && dev_kind_[(size_t)dv] == 1) {
+                continue;
+            }
+            bool has_al = false;
+            for (int al = 0; al < attn_layers(); al++) {
+                if (attn_dev(al) == dv) {
+                    has_al = true;
+                    break;
+                }
+            }
+            if (!has_al) {
+                continue;
+            }
+            if (q4x_.qsa.devattn) {
+                qsa_devattn_ensure(dv);
+            }
+            if (q4x_.qsa.pf_sel_dev) {
+                qsa_pf_sel_ensure(dv, R, std::max(1, npool_all));
+            }
+            if (q4x_.qsa.idx_dev) {
+                qsa_idx_dev_ensure(dv, R);
+            }
+            if (q4x_.qsa.devattn && (!q4x_.qsa.pf_staged || q4x_.qsa.sel_dev)) {
+                for (int al = 0; al < attn_layers(); al++) {
+                    if (attn_dev(al) == dv) {
+                        qsa_idx_slot_ensure(al, 0, dv);
+                    }
+                }
+            }
+        }
+        si::logf("[q4] QSA: preallocated device scratch and slot-0 selector pools\n");
+    }
+    moe_u4_setup_all();
+    q4_alloc_banks();
+    q4_build_down_i8();
     if (q4_hp(hp).ple_layer >= 0 && q4x_.engram_ram_mb_ > 0 && q4_hp(hp).ple_head_dim > 0) {
         const size_t row_bytes = (size_t)q4_hp(hp).ple_head_dim * sizeof(float) + sizeof(int32_t);
         size_t cap = (q4x_.engram_ram_mb_ * 1024ull * 1024ull) / row_bytes;
@@ -1128,25 +1204,13 @@ void engine::q4_alloc_banks() {
             } catch (...) {
                 avail = 0;
             }
-            // The KV pool is allocated AFTER the bank, so free memory here does
-            // not yet reflect it and --ctx / --kv-cap could never trade KV for
-            // expert slots.  Reserve this device's share of the planned KV (it
-            // holds the layers whose share of the attention layers it carries)
-            // before sizing the bank: that is what makes "reduce the context to
-            // get all experts resident" actually true.
-            {
-                const int n_layers = m.hp.n_layer;
-                int nlay_dev = 0;
-                for (int il = 0; il < n_layers; il++) {
-                    if (layer_dev_[(size_t)il] == d) {
-                        nlay_dev++;
-                    }
-                }
-                const size_t kv_share =
-                        n_layers > 0 ? (size_t)((double)kv_bytes_cap() * (double)nlay_dev / (double)n_layers) : 0;
-                avail = avail > kv_share ? avail - kv_share : 0;
-            }
-            const size_t reserve = 1024ull * 1024ull * 1024ull; // scratch + driver margin
+            // alloc_buffers() ran kv_setup() before aops_->setup(), so the KV
+            // pool and the activation scratch are already allocated and already
+            // reflected in both free_memory and dev_used_bytes_.  Subtracting a
+            // planned KV share here double-counted it (the old 1 GiB reserve on
+            // top of that starved the bank as soon as --ctx was large).
+            const size_t reserve =
+                    (size_t)std::max(0, si::env::i32("PF_Q4_BANK_RESERVE_MB", 128)) * 1048576ull;
             if (!avail) {
                 return rd;
             }
@@ -2290,7 +2354,8 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
     };
     // PF_Q4_PHASE lives up here because the GEMV launcher splits its own cost
     // into the segment-descriptor copy and the kernel.  Decode only.
-    const bool q4phase = si::env::flag("PF_Q4_PHASE") && mode == 0;
+    const bool q4phase = si::env::flag("PF_Q4_PHASE") &&
+                         (mode == 0 || (mode == 2 && si::env::flag("PF_Q4_PHASE_PF")));
     auto now_ms = [] {
         return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
     };
@@ -2306,7 +2371,9 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
     // static initialises on the FIRST call, which is the prefill (mode 1/2),
     // so the knob would be permanently false in this process.
     static const bool q4seg_on = si::env::flag("PF_Q4_SEGTIME");
-    const bool q4seg = q4seg_on && (mode == 0 || q4x_.q4_verify_on_);
+    const bool q4seg = q4seg_on &&
+                       (mode == 0 || q4x_.q4_verify_on_ ||
+                        (mode == 2 && si::env::flag("PF_Q4_SEGTIME_PF")));
     struct q4seg_ev {
         int stage;
         int dev;
@@ -2397,8 +2464,10 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
         if (!D || !w.data) {
             return false;
         }
-        return D->has_weight(w.data) || D->has_weight(wptr(d, w.data));
+        return D->has_weight(w.data) || D->has_weight(wkey(d, w.data));
     };
+    const bool dense_dnnl_dec =
+            si::env::i32("PF_Q4_DNNL_DEC", (mp_ && mp_->rep.dnnl_int8) ? 1 : 0) != 0;
 
     auto gemv = [&](int d, const wt & w, const float * x, int xs, float * out, int os, int tb_use, int nb_use) {
         if (!w.data || abl_nogemv) {
@@ -2419,7 +2488,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
         static const bool dec_native = si::env::flag("PF_Q4_DEC_NATIVE");
         if (dec_native && mode == 0 && !is_cpu(d) && (w.K % 32) == 0) {
             dnnl_gemm * DN = dnnl_for(d);
-            const void * keys[2] = {w.data, wptr(d, w.data)};
+            const void * keys[2] = {w.data, wkey(d, w.data)};
             if (DN) {
                 act_view av = DN->quantize(x, nullptr, xs, 0, n_tok, w.K, /*do_split=*/true);
                 static int dbg = 0;
@@ -2442,14 +2511,19 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                 }
             }
         }
-        // PF_Q4_DNNL_DEC=1 is the decode A/B: use the converted int8 store and
-        // oneDNN's M=1 matmul instead of the raw fp32 GEMV.  It is opt-in
-        // because qwen4exp's profile keeps raw decode weights by default.
-        static const bool dnnl_dec = si::env::flag("PF_Q4_DNNL_DEC");
-        if (dnnl_dec && mode == 0 && !is_cpu(d) && (w.K % 32) == 0) {
+        // Decode reads the oneDNN int8 store when the profile declares the
+        // dense weights dnnl-converted (qwen4exp): the raw copy is not uploaded
+        // then, so falling through to the raw GEMV would throw.  PF_Q4_DNNL_DEC
+        // still overrides for the A/B.
+        if (dense_dnnl_dec && mode == 0 && !is_cpu(d) && (w.K % 32) == 0) {
             dnnl_gemm * DD = dnnl_for(d);
-            const void * keys[2] = {w.data, wptr(d, w.data)};
-            for (const void * key : keys) {
+            const void * k1 = wkey(d, w.data);
+            const void * keys[2] = {w.data, k1};
+            for (int kz = 0; kz < 2; kz++) {
+                const void * key = keys[kz];
+                if (!key || (kz == 1 && key == keys[0])) {
+                    continue;
+                }
                 if (DD && DD->has_weight(key)) {
                     act_view v = DD->quantize(x, nullptr, xs, 0, n_tok, w.K, false);
                     if (v.valid() && DD->gemm(v, key, nullptr, 1.0f, n_tok, w.K, out, os)) {
@@ -2543,12 +2617,40 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
         if (abl_nogemv) {
             return;
         }
-        int m = 0;
+        dnnl_gemm * DM = !is_cpu(d) ? dnnl_for(d) : nullptr;
+        const bool dec_dnnl = (mode == 0) && !is_cpu(d) && dense_dnnl_dec && DM;
+        std::vector<int> raw_idx;
+        raw_idx.reserve((size_t)n);
+        act_view mv{};
+        int mv_k = 0;
         for (int i = 0; i < n; i++) {
-            if (it[i].w->data) {
-                m++;
+            const wt & w = *it[i].w;
+            if (!w.data) {
+                continue;
             }
+            if (dec_dnnl && (w.K % 32) == 0) {
+                const void * k1 = wkey(d, w.data);
+                const void * keys[2] = {w.data, k1};
+                const void * kh = nullptr;
+                for (int kz = 0; kz < 2; kz++) {
+                    if (keys[kz] && (kz == 0 || keys[kz] != keys[0]) && DM->has_weight(keys[kz])) {
+                        kh = keys[kz];
+                        break;
+                    }
+                }
+                if (kh) {
+                    if (!mv.valid() || mv_k != w.K) {
+                        mv = DM->quantize(x, nullptr, xs, 0, n_tok, w.K, false);
+                        mv_k = w.K;
+                    }
+                    if (mv.valid() && DM->gemm(mv, kh, nullptr, 1.0f, n_tok, w.K, it[i].out, it[i].os)) {
+                        continue;
+                    }
+                }
+            }
+            raw_idx.push_back(i);
         }
+        const int m = (int)raw_idx.size();
         if (m == 0) {
             return;
         }
@@ -2557,11 +2659,9 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
         gemv_seg * dst = seg_host(b, d, base);
         int total = 0;
         int j = 0;
-        for (int i = 0; i < n; i++) {
+        for (int qi = 0; qi < m; qi++) {
+            const int i = raw_idx[(size_t)qi];
             const wt & w = *it[i].w;
-            if (!w.data) {
-                continue;
-            }
             gemv_seg & s = dst[j];
             s.dev = d;
             s.w = wptr(d, w.data);
@@ -2843,7 +2943,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
         t0 = ph0(d);
         if (is_cpu(d)) {
             cpu_q4_up_gemv(H.up.data, H.up.type, b.lo, q4_hp(hp).hc_low_rank, b.gate, hc_dim, n_tok, q4_hp(hp).hc_low_rank, hc_dim);
-        } else if (n_tok > 1 && q4_hp(hp).hc_low_rank % 256 == 0 && hc_up_in_store(d, H.up)) {
+        } else if (q4_hp(hp).hc_low_rank % 256 == 0 && hc_up_in_store(d, H.up)) {
             // The M>1 oneDNN int8 path (gemv) is only correct when the low-rank
             // K is a 256 multiple AND the weight is in the store.  K=320 (the
             // 104 GiB file) is not: gemv falls through to a raw per-segment
@@ -3540,7 +3640,8 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                 si::logf("[q4] WARNING: context %d exceeds the QSA budget %d; dense attention is used and the "
                          "result will diverge from the reference at this depth.\n", max_nkv, q4_hp(hp).idx_top_k);
             }
-            const int nsp_occ = si::env::i32("PF_Q4_ATTN_NSP_MIN", 16);
+            const int nsp_occ = (mode == 0) ? si::env::i32("PF_Q4_ATTN_NSP_MIN", 16)
+                                              : si::env::i32("PF_Q4_ATTN_NSP_PF", 1);
             int nsp = std::max(nsp_occ, (max_nkv + 511) / 512);
             nsp = std::min(std::max(nsp, 1), std::max(1, n_splits));
             float * part = (mode == 0) ? PARTD : PART;
@@ -4263,6 +4364,12 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             static const bool q5sb_kernel = si::env::i32("PF_Q4_Q5SB", 0) != 0;
             auto gate_up = [&](const int32_t *smap) {
                 bool ok = false;
+                const bool gu_time = si::env::flag("PF_Q4_GU_TIME");
+                auto gu_t0 = std::chrono::steady_clock::now();
+                if (si::env::flag("PF_Q4_DPAS_DBG")) {
+                    si::logf("[dpas] gu il=%d dec=%d u4=%d cb4=%d slots=%d np=%d n_tok=%d\n", il, (int)dec,
+                             (int)bank->u4, (int)bank->cb4, (int)bank->u4_slots, np, n_tok);
+                }
                 // u4-banked layer: gate/up come from the fused u4 bank, read by
                 // the grouped u4 GEMM ~5x faster than the raw grouped dp4a at
                 // this density (1.35 vs 7.0 ms/layer, 2048x512 Q4_K, 256
@@ -4300,7 +4407,182 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                             moe_u4_silu_fused_launch(qd, A.gu, np, hp.n_ff_exp, A.h, hp.n_ff_exp);
                             ok = true;
                         } else {
-                            if (bank->cb4) {
+                            static const bool dpas_on = si::env::flag("PF_Q4_DPAS");
+                            if (si::env::flag("PF_Q4_DPAS_DBG") && bank->u4 && !dec) {
+                                si::logf("[dpas] cond il=%d cb4=%d on=%d xq=%d asa=%d xs=%d h=%d\n", il,
+                                         (int)bank->cb4, (int)dpas_on, A.xq != nullptr, A.asa != nullptr,
+                                         A.xs != nullptr, A.h != nullptr);
+                            }
+                            static const bool dpas_cb4 = si::env::i32("PF_Q4_DPAS_CB4", 1) != 0;
+                            if (dpas_on && !dec && (!bank->cb4 || dpas_cb4) && A.xq && A.asa && A.xs &&
+                                A.h) {
+                                // Xe2 XMX: int8 DPAS expert gate/up with Q4
+                                // per-32-group dequant in the epilogue (moe_dpas.cpp).
+                                // The launcher owns the CSR-order activation buffers
+                                // and the padded gu buffer, and runs the silu scatter
+                                // into A.h (pair-id rows).
+                                int32_t nact_h = 0;
+                                qd.wait();
+                                qd.memcpy(&nact_h, A.nact, sizeof(int32_t));
+                                std::vector<int32_t> actv((size_t)(nact_h > 0 ? nact_h : 0));
+                                std::vector<int32_t> offv((size_t)hp.n_expert + 1, 0);
+                                if (nact_h > 0) {
+                                    qd.memcpy(actv.data(), A.active, (size_t)nact_h * sizeof(int32_t));
+                                    qd.memcpy(offv.data(), A.off, ((size_t)hp.n_expert + 1) * sizeof(int32_t));
+                                }
+                                qd.wait();
+                                bool dp_launched = false;
+                                if (nact_h > 0) {
+                                    if (!bank->cb4) {
+                                        dp_launched = moe_dpas_gate_up_layer_launch(
+                                            qd, ubank, gp, actv.data(), offv.data(), nact_h, A.pair, A.xq,
+                                            A.asa, A.xs, A.h, hp.n_ff_exp, np + 512, n_embd, hp.n_ff_exp, np, k);
+                                    } else {
+                                        dp_launched = moe_dpas_gate_up_cb4_layer_launch(
+                                            qd, ubank, gp, actv.data(), offv.data(), nact_h, A.pair, A.xq,
+                                            A.asa, A.xs, A.h, hp.n_ff_exp, np + 512, n_embd, hp.n_ff_exp, np, k);
+                                    }
+                                }
+                                if (dp_launched) {
+                                    ok = true;
+                                    if (si::env::flag("PF_Q4_DPAS_TIME")) {
+                                        const auto t0 = std::chrono::steady_clock::now();
+                                        qd.wait();
+                                        const double ms =
+                                            std::chrono::duration<double, std::milli>(
+                                                std::chrono::steady_clock::now() - t0)
+                                                .count();
+                                        si::logf("[dpas] time il=%d nact=%d np=%d ms=%.2f\n", il, nact_h, np, ms);
+                                    }
+                                }
+                            }
+                            static const int xmx = si::env::i32("PF_Q4_XMX", 0);
+                            if (si::env::flag("PF_Q4_XMX_DBG")) {
+                                si::logf("[xmx] branch il=%d dec=%d cb4=%d xmx=%d\n", il, (int)dec, (int)bank->cb4,
+                                         xmx);
+                            }
+                            if (xmx == 2 && !dec && !bank->cb4) {
+                                // Reuse the engine's tested oneDNN u4 expert path
+                                // (moe_gate_up_u4), feeding it forward's quantized
+                                // input b.mixed via d_xnorm.
+                                d_xnorm = (float *)b.mixed;
+                                if (moe_gate_up_u4(dev, il, L.moe, n_tok, np, 2)) {
+                                    ok = true;
+                                }
+                            }
+                            dnnl_gemm *DX = (xmx == 1 && !dec && !bank->cb4 && A.gu && A.xq && A.asa && A.xs)
+                                                ? dnnl_for(dev)
+                                                : nullptr;
+                            if (xmx == 3 && !dec && !bank->cb4 && A.gu && A.csr_xq && A.csr_asa && A.csr_xs &&
+                                A.csr_corr) {
+                                // XMX CSR: one gather per layer, each expert's pairs
+                                // bind straight into oneDNN (gemm_w4_csr), no per-tile
+                                // gather/scatter.  Then silu over the CSR rows.
+                                dnnl_gemm *D3 = dnnl_for(dev);
+                                if (D3) {
+                                    const int ng = n_embd / 32;
+                                    moe_csr_gather_i8_launch(qd, A.xq, A.asa, A.xs, A.pair, np, k, n_embd,
+                                                             A.csr_xq, A.csr_asa, A.csr_xs, A.csr_corr);
+                                    int32_t nact_h = 0;
+                                    qd.wait();
+                                    qd.memcpy(&nact_h, A.nact, sizeof(int32_t));
+                                    std::vector<int32_t> actv((size_t)(nact_h > 0 ? nact_h : 0));
+                                    std::vector<int32_t> offv((size_t)hp.n_expert + 1, 0);
+                                    if (nact_h > 0) {
+                                        qd.memcpy(actv.data(), A.active, (size_t)nact_h * sizeof(int32_t));
+                                        qd.memcpy(offv.data(), A.off, ((size_t)hp.n_expert + 1) * sizeof(int32_t));
+                                    }
+                                    qd.wait();
+                                    static const int xmx_tile3 = si::env::i32("PF_Q4_XMX_TILE", 0);
+                                    const int Mt = xmx_tile3 > 0 ? xmx_tile3 : 32;
+                                    bool all_ok = nact_h > 0;
+                                    for (int ia = 0; ia < nact_h && all_ok; ia++) {
+                                        const int e = actv[(size_t)ia];
+                                        const int p0 = offv[(size_t)e];
+                                        const int pe = offv[(size_t)e + 1] - p0;
+                                        for (int c = 0; c < pe; c += Mt) {
+                                            if (!D3->gemm_w4_csr(
+                                                    ubank + (size_t)e * gp,
+                                                    A.csr_xq + (size_t)(p0 + c) * (size_t)n_embd,
+                                                    A.csr_asa + (size_t)(p0 + c) * (size_t)ng,
+                                                    A.csr_xs + (size_t)(p0 + c) * (size_t)ng,
+                                                    A.csr_corr + (size_t)(p0 + c) * (size_t)ng, Mt, n_embd,
+                                                    A.gu + (size_t)(p0 + c) * (size_t)(2 * hp.n_ff_exp),
+                                                    2 * hp.n_ff_exp)) {
+                                                all_ok = false;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if (all_ok) {
+                                        moe_u4_silu_fused_launch(qd, A.gu, np, hp.n_ff_exp, A.h, hp.n_ff_exp);
+                                        ok = true;
+                                    }
+                                }
+                            }
+                            if (DX) {
+                                // XMX: per-expert oneDNN u4 GEMM, non-CSR tile
+                                // gather (mirrors moe_gate_up_u4's !csr path:
+                                // quantize_gathered -> gemm_w4 -> scatter silu).
+                                // A.xq is already the quantized b.mixed.
+                                if (si::env::flag("PF_Q4_XMX_DBG")) {
+                                    si::logf("[xmx] enter il=%d dev=%d np=%d k=%d\n", il, dev, np, k);
+                                }
+                                int32_t nact_h = 0;
+                                qd.wait();
+                                if (si::env::flag("PF_Q4_XMX_DBG")) {
+                                    si::logf("[xmx] waited1 il=%d\n", il);
+                                }
+                                qd.memcpy(&nact_h, A.nact, sizeof(int32_t));
+                                if (si::env::flag("PF_Q4_XMX_DBG")) {
+                                    si::logf("[xmx] nact_h=%d il=%d\n", nact_h, il);
+                                }
+                                std::vector<int32_t> actv((size_t)(nact_h > 0 ? nact_h : 0));
+                                std::vector<int32_t> offv((size_t)hp.n_expert + 1, 0);
+                                if (nact_h > 0) {
+                                    qd.memcpy(actv.data(), A.active, (size_t)nact_h * sizeof(int32_t));
+                                    qd.memcpy(offv.data(), A.off, ((size_t)hp.n_expert + 1) * sizeof(int32_t));
+                                }
+                                qd.wait();
+                                if (si::env::flag("PF_Q4_XMX_DBG")) {
+                                    long sum = 0;
+                                    for (int ia = 0; ia < nact_h; ia++) sum += offv[(size_t)actv[(size_t)ia] + 1] - offv[(size_t)actv[(size_t)ia]];
+                                    si::logf("[xmx] il=%d dev=%d nact=%d np=%d sumpe=%ld\n", il, dev, nact_h, np, sum);
+                                }
+                                static const int xmx_tile = si::env::i32("PF_Q4_XMX_TILE", 0);
+                                const int Mt = xmx_tile > 0 ? xmx_tile : 32;
+                                bool all_ok = nact_h > 0;
+                                for (int ia = 0; ia < nact_h && all_ok; ia++) {
+                                    const int e = actv[(size_t)ia];
+                                    const int p0 = offv[(size_t)e];
+                                    const int pe = offv[(size_t)e + 1] - p0;
+                                    for (int c = 0; c < pe; c += Mt) {
+                                        const int n = (pe - c) < Mt ? (pe - c) : Mt;
+                                        static long xmx_tiles = 0;
+                                        if (si::env::flag("PF_Q4_XMX_DBG") && (xmx_tiles % 200) == 0) {
+                                            si::logf("[xmx] tile %ld il=%d e=%d p0=%d n=%d\n", xmx_tiles, il, e,
+                                                     p0 + c, n);
+                                        }
+                                        act_view v = DX->quantize_gathered(A.xq, A.asa, A.xs, A.pair, p0 + c, n, k,
+                                                                           Mt, n_embd);
+                                        if (!v.valid() ||
+                                            !DX->gemm_w4(v, ubank + (size_t)e * gp, nullptr, 1.0f, Mt, n_embd, A.gu,
+                                                         2 * hp.n_ff_exp)) {
+                                            all_ok = false;
+                                            break;
+                                        }
+                                        moe_u4_silu_fused_scatter_launch(qd, A.gu, A.pair + (p0 + c), n,
+                                                                         hp.n_ff_exp, A.h, hp.n_ff_exp);
+                                        xmx_tiles++;
+                                    }
+                                }
+                                if (all_ok) {
+                                    ok = true;
+                                }
+                            }
+                            if (ok) {
+                                // handled by the oneDNN XMX loop above
+                            } else if (bank->cb4) {
                                 ok = moe_grp_cb4_launch(qd, ubank, gp, A.off, A.pair, A.active, A.nact, n_act, A.xq,
                                                         A.asa, A.xs, A.h, hp.n_ff_exp, n_embd, hp.n_ff_exp, k, nullptr);
                                 if (ok) {
@@ -4364,6 +4646,13 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                 // the raw grouped dp4a.  Prefill only (the tiled kernel is a
                 // mode-2 shape); decode keeps the grouped kernel.
                 if (!ok && !dec && L.moe.gate_exps.type == 13 && L.moe.up_exps.type == 13 &&
+                    si::env::flag("PF_Q4_DPAS") && si::env::i32("PF_Q4_DPAS_GUQ5", 0) != 0 && A.xq &&
+                    A.asa && A.h) {
+                    ok = moe_dpas_gate_up_q5_layer_launch(qd, bank->g, bank->sg, bank->u, bank->su, smap,
+                                                          A.off, A.pair, A.active, A.nact, n_act, A.xq, A.asa,
+                                                          A.h, hp.n_ff_exp, hp.n_embd, hp.n_ff_exp, np, k);
+                }
+                if (!ok && !dec && L.moe.gate_exps.type == 13 && L.moe.up_exps.type == 13 &&
                     moe_tiled_supported(hp.n_embd, hp.n_ff_exp, 13)) {
                     static const bool tiled_gu = si::env::i32("PF_MOE_TILED_GU", 1) != 0;
                     if (tiled_gu && moe_tiled_gemm_launch(qd, bank->g, bank->sg, smap, A.off, A.pair, A.active,
@@ -4384,6 +4673,14 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                     moe_gate_up_launch(qd, bank->g, bank->u, smap, bank->sg, bank->su, A.off, A.pair, A.active,
                                        A.nact, n_act, b.mixed, n_embd, A.h, hp.n_ff_exp, n_embd, hp.n_ff_exp, k,
                                        L.moe.gate_exps.type, L.moe.up_exps.type);
+                }
+                if (gu_time) {
+                    qd.wait();
+                    const double ms = std::chrono::duration<double, std::milli>(
+                                          std::chrono::steady_clock::now() - gu_t0)
+                                          .count();
+                    si::logf("[gu] il=%d dec=%d ms=%.2f u4=%d cb4=%d ok=%d\n", il, (int)dec, ms,
+                             (int)bank->u4, (int)bank->cb4, (int)ok);
                 }
             };
             auto quant_h = [&]() {
@@ -4421,8 +4718,22 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                     // Tiled down for Q5_K/Q4_K (N=n_embd, K=n_ff_exp, top_k=0).
                     // The down is K=512 (2 superblocks) x N=2048 - the wide-N
                     // shape the tiled BM-row GEMM amortizes best.
+                    static const bool dpas_dn = si::env::flag("PF_Q4_DPAS");
+                    static const bool dpas_dn_on = si::env::i32("PF_Q4_DPAS_DN", 1) != 0;
+                    if (dpas_dn && dpas_dn_on && !dec && A.xq && A.asa && A.acc) {
+                        if (L.moe.down_exps.type == 14) {
+                            okd = moe_dpas_down_q6_layer_launch(qd, bank->d, bank->sd, smap, A.off,
+                                                                A.pair, A.active, A.nact, n_act, A.xq, A.asa,
+                                                                A.acc, n_embd, hp.n_ff_exp, n_embd, np);
+                        } else if (L.moe.down_exps.type == 13 &&
+                                   si::env::i32("PF_Q4_DPAS_DNQ5", 1) != 0) {
+                            okd = moe_dpas_down_q5_layer_launch(qd, bank->d, bank->sd, smap, A.off,
+                                                                A.pair, A.active, A.nact, n_act, A.xq, A.asa,
+                                                                A.acc, n_embd, hp.n_ff_exp, n_embd, np);
+                        }
+                    }
                     static const bool tiled_dn = si::env::i32("PF_Q4_TILED_DN", 1) != 0;
-                    if (tiled_dn && !dec && (L.moe.down_exps.type == 12 || L.moe.down_exps.type == 13 ||
+                    if (!okd && tiled_dn && !dec && (L.moe.down_exps.type == 12 || L.moe.down_exps.type == 13 ||
                                               L.moe.down_exps.type == 14) &&
                         moe_tiled_supported(hp.n_ff_exp, n_embd, L.moe.down_exps.type)) {
                         okd = moe_tiled_gemm_launch(qd, bank->d, bank->sd, smap, A.off, A.pair, A.active, A.nact,
@@ -5148,6 +5459,8 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
     }
     if (is_cpu(d0)) {
         cpu_q4_up_gemv(H.up.data, H.up.type, b0.lo, q4_hp(hp).hc_low_rank, b0.gate, hc_dim, n_tok, q4_hp(hp).hc_low_rank, hc_dim);
+    } else if (q4_hp(hp).hc_low_rank % 256 == 0 && hc_up_in_store(d0, H.up)) {
+        gemv(d0, H.up, b0.lo, q4_hp(hp).hc_low_rank, b0.gate, hc_dim, tb, nblocks);
     } else {
         q4_up_gemv_launch(DQ(d0), wptr(d0, H.up.data), H.up.type, b0.lo, q4_hp(hp).hc_low_rank, b0.gate, hc_dim, n_tok,
                           q4_hp(hp).hc_low_rank, hc_dim);
@@ -5177,7 +5490,26 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             // drained the in-order queue in front of the LM head on every token.
             DQ(d0).memcpy(d_last_hidden, b0.mixed + (size_t)(n_tok - 1) * n_embd, (size_t)n_embd * sizeof(float));
         }
-        gemv(d0, m.output, b0.mixed + (size_t)(n_tok - 1) * n_embd, n_embd, d_logits, hp.n_vocab, 1, 0);
+        // The prefill head needs only the last row (M=1).  gemv(..., nb_use=0)
+        // drops to the legacy fp32 gemv_group (65 ms); the oneDNN branch of
+        // gemv() uses the global n_tok as M, which would be 512 here.  Call
+        // the registered int8 store explicitly with M=1 (the same path the
+        // decode head uses), falling back to gemv if unavailable.
+        bool pre_head_done = false;
+        if (!is_cpu(d0)) {
+            dnnl_gemm * DD = dnnl_for(d0);
+            const void * hkey = m.output.data;
+            if (DD && DD->has_weight(hkey)) {
+                act_view av = DD->quantize(b0.mixed + (size_t)(n_tok - 1) * n_embd, nullptr, n_embd, 0, 1,
+                                           n_embd, false);
+                if (av.valid() && DD->gemm(av, hkey, nullptr, 1.0f, 1, n_embd, d_logits, hp.n_vocab)) {
+                    pre_head_done = true;
+                }
+            }
+        }
+        if (!pre_head_done) {
+            gemv(d0, m.output, b0.mixed + (size_t)(n_tok - 1) * n_embd, n_embd, d_logits, hp.n_vocab, 1, 0);
+        }
     } else {
         if (is_cpu(d0)) {
             std::memcpy(d_last_hidden, b0.mixed, (size_t)n_embd * sizeof(float));
@@ -5485,38 +5817,109 @@ void engine::q4_ple_gather(int dev, int n_tok, int mode) {
             }
         }
     }
-    for (int i = 0; i < n_tok; i++) {
-        for (int h = 0; h < q4_hp(hp).ple_n_heads; h++) {
-            const int32_t row = idx[(size_t)i * q4_hp(hp).ple_n_heads + h];
-            const size_t rb = quant_row_bytes(q4_model(m).ple_table.type, q4_hp(hp).ple_head_dim);
-            const char * src = (const char *)q4_model(m).ple_table.data + (size_t)row * rb;
-            float * dst = q4x_.q4_ple_emb_ + (size_t)i * n_embd + (size_t)h * q4_hp(hp).ple_head_dim;
-            const uint32_t slot = q4x_.engram_cap_ ? ((uint32_t)row & (uint32_t)(q4x_.engram_cap_ - 1)) : 0;
-            if (q4x_.engram_cap_ && q4x_.engram_tag_[slot] == row) {
-                std::memcpy(dst, q4x_.engram_row_.data() + (size_t)slot * q4_hp(hp).ple_head_dim,
-                            (size_t)q4_hp(hp).ple_head_dim * sizeof(float));
-                q4x_.engram_hits_++;
+    const int n_heads = q4_hp(hp).ple_n_heads;
+    const int hd = q4_hp(hp).ple_head_dim;
+    const char * base = (const char *)q4_model(m).ple_table.data;
+    if (q4x_.engram_cap_ == 0) {
+        // Disk-tier engram: each row is a random 4 KB page fault from the SSD.
+        // Overlap the faults across host threads instead of faulting one at a
+        // time (serial: 8192 x ~75 us = ~610 ms on the 512-token prefill).
+        int nthr = si::env::i32("PF_Q4_PLE_THREADS", 16);
+        if (nthr < 1) nthr = 1;
+        if (nthr > 16) nthr = 16;
+        const size_t rb = quant_row_bytes(q4_model(m).ple_table.type, hd);
+        const bool dont = si::env::i32("PF_Q4_PLE_DONTNEED", q4x_.engram_ram_mb_ == 0 ? 1 : 0) != 0;
+        const size_t total = (size_t)n_tok * (size_t)n_heads;
+        // The table is an mmap of one shard; resolve its fd and file offset so
+        // the gather can use pread instead of mapping pages in.  A page fault
+        // takes the process mmap_lock, and 8 faulting threads collapse to the
+        // serial SSD latency; pread has no page-table/mmap_lock path and each
+        // thread keeps its own request in flight.
+        int pfd = -1;
+        off_t pbase_file = 0;
+        for (const auto & sh : m.gguf.shards) {
+            const uintptr_t sb = (uintptr_t)sh.base, se = sb + sh.size;
+            const uintptr_t bp = (uintptr_t)base;
+            if (bp >= sb && bp < se) {
+                pfd = sh.fd;
+                pbase_file = (off_t)(bp - sb);
+                break;
+            }
+        }
+        auto work = [&](int tid) {
+            std::vector<uint8_t> rbuf(pfd >= 0 ? rb : 0);
+            for (size_t e = (size_t)tid; e < total; e += (size_t)nthr) {
+                const int i = (int)(e / (size_t)n_heads);
+                const int h = (int)(e - (size_t)i * (size_t)n_heads);
+                const int32_t row = idx[(size_t)i * n_heads + h];
+                const char * src = base + (size_t)row * rb;
+                float * dst = q4x_.q4_ple_emb_ + (size_t)i * n_embd + (size_t)h * (size_t)hd;
+                if (pfd >= 0 &&
+                    pread(pfd, rbuf.data(), rb, pbase_file + (off_t)((size_t)row * rb)) == (ssize_t)rb) {
+                    dequantize_row(q4_model(m).ple_table.type, (const char *)rbuf.data(), dst, hd);
+                } else {
+                    dequantize_row(q4_model(m).ple_table.type, src, dst, hd);
+                }
+            }
+        };
+        if (nthr == 1) {
+            work(0);
+        } else {
+            std::vector<std::thread> th;
+            th.reserve((size_t)nthr);
+            for (int t = 1; t < nthr; t++) th.emplace_back(work, t);
+            work(0);
+            for (auto & x : th) x.join();
+        }
+        // Drop the table's cached pages after all reads so the engram stays on
+        // disk and does not evict the resident weights (shared-memory iGPU).
+        // One page-aligned fadvise over the file offset range replaces 8192
+        // per-row madvise calls (each an mmap_lock write + TLB shootdown) and
+        // never faults the table into this process's page tables.
+        if (dont) {
+            const size_t pg = 4096;
+            const size_t tab_rb = quant_row_bytes(q4_model(m).ple_table.type, q4_model(m).ple_table.K);
+            const size_t tab_bytes = tab_rb * (size_t)q4_model(m).ple_table.N;
+            if (pfd >= 0) {
+                const off_t f0 = (pbase_file + (off_t)pg - 1) & ~(off_t)(pg - 1);
+                const off_t f1 = (pbase_file + (off_t)tab_bytes) & ~(off_t)(pg - 1);
+                if (f1 > f0) {
+                    posix_fadvise(pfd, f0, f1 - f0, POSIX_FADV_DONTNEED);
+                }
             } else {
-                dequantize_row(q4_model(m).ple_table.type, src, dst, q4_hp(hp).ple_head_dim);
-                // Disk-tier engram (engram_ram_mb == 0): the table lives on the
-                // SSD and this read faults the row's page into page cache.  On a
-                // shared-memory iGPU (Arc 140V: ~28 GiB GTT carved from 31.8 GiB
-                // RAM) those pages evict the ~27 GiB of weights, pushing the
-                // experts back to the SSD.  Drop the row's page(s) after use so
-                // the engram stays on disk and the weights stay resident.
-                // PF_Q4_PLE_DONTNEED overrides (default on when engram is disk-tier).
-                if (si::env::i32("PF_Q4_PLE_DONTNEED", q4x_.engram_ram_mb_ == 0 ? 1 : 0) != 0) {
-                    const size_t pg = 4096;
-                    const size_t a0 = (size_t)src & ~(pg - 1);
-                    const size_t a1 = ((size_t)src + rb + pg - 1) & ~(pg - 1);
+                const uintptr_t a0 = (uintptr_t)base & ~(uintptr_t)(pg - 1);
+                const uintptr_t a1 = ((uintptr_t)base + tab_bytes + pg - 1) & ~(uintptr_t)(pg - 1);
+                if (a1 > a0) {
                     madvise((void *)a0, a1 - a0, MADV_DONTNEED);
                 }
-                if (q4x_.engram_cap_) {
-                    std::memcpy(q4x_.engram_row_.data() + (size_t)slot * q4_hp(hp).ple_head_dim, dst,
-                                (size_t)q4_hp(hp).ple_head_dim * sizeof(float));
+            }
+        }
+        q4x_.engram_misses_ += total;
+    } else {
+        for (int i = 0; i < n_tok; i++) {
+            for (int h = 0; h < n_heads; h++) {
+                const int32_t row = idx[(size_t)i * n_heads + h];
+                const size_t rb = quant_row_bytes(q4_model(m).ple_table.type, hd);
+                const char * src = base + (size_t)row * rb;
+                float * dst = q4x_.q4_ple_emb_ + (size_t)i * n_embd + (size_t)h * (size_t)hd;
+                const uint32_t slot = (uint32_t)row & (uint32_t)(q4x_.engram_cap_ - 1);
+                if (q4x_.engram_tag_[slot] == row) {
+                    std::memcpy(dst, q4x_.engram_row_.data() + (size_t)slot * (size_t)hd,
+                                (size_t)hd * sizeof(float));
+                    q4x_.engram_hits_++;
+                } else {
+                    dequantize_row(q4_model(m).ple_table.type, src, dst, hd);
+                    if (si::env::i32("PF_Q4_PLE_DONTNEED", q4x_.engram_ram_mb_ == 0 ? 1 : 0) != 0) {
+                        const size_t pg = 4096;
+                        const size_t a0 = (size_t)src & ~(pg - 1);
+                        const size_t a1 = ((size_t)src + rb + pg - 1) & ~(pg - 1);
+                        madvise((void *)a0, a1 - a0, MADV_DONTNEED);
+                    }
+                    std::memcpy(q4x_.engram_row_.data() + (size_t)slot * (size_t)hd, dst,
+                                (size_t)hd * sizeof(float));
                     q4x_.engram_tag_[slot] = row;
+                    q4x_.engram_misses_++;
                 }
-                q4x_.engram_misses_++;
             }
         }
     }

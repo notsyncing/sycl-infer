@@ -83,6 +83,15 @@ static void gdn_kernel(queue & q, const float * conv_out, const float * alpha, c
                 const float bt = sigmoid_f(ber[t * n_heads + head]);
                 const float sp = sycl::log(1.0f + sycl::exp(alr[t * n_heads + head] + dt_bias[head]));
                 const float g = sycl::exp(A * sp);
+                // Hoist q/k out of the C-row loop: every row of this head uses
+                // the same 128-element q/k, and the loads were inside both the
+                // dot and the update loop.
+                float qreg[4], kreg[4];
+#pragma unroll
+                for (int j = 0; j < 4; j++) {
+                    qreg[j] = qv[lane + 32 * j];
+                    kreg[j] = kv[lane + 32 * j];
+                }
 
                 float vval[C], dots[C];
 #pragma unroll
@@ -91,7 +100,7 @@ static void gdn_kernel(queue & q, const float * conv_out, const float * alpha, c
                     float a = 0.f;
 #pragma unroll
                     for (int j = 0; j < 4; j++) {
-                        a += s[c][j] * kv[lane + 32 * j];
+                        a += s[c][j] * kreg[j];
                     }
                     dots[c] = a;
                 }
@@ -106,8 +115,8 @@ static void gdn_kernel(queue & q, const float * conv_out, const float * alpha, c
                     float a = 0.f;
 #pragma unroll
                     for (int j = 0; j < 4; j++) {
-                        s[c][j] = g * s[c][j] + kv[lane + 32 * j] * del[c];
-                        a += s[c][j] * qv[lane + 32 * j];
+                        s[c][j] = g * s[c][j] + kreg[j] * del[c];
+                        a += s[c][j] * qreg[j];
                     }
                     at[c] = sg_sum(a, sgg) * scale;
                 }
@@ -142,6 +151,124 @@ static void gdn_kernel(queue & q, const float * conv_out, const float * alpha, c
                     for (int j = 0; j < 4; j++) {
                         st[(size_t)c * head_dim + lane + 32 * j] = s[c][j];
                     }
+                }
+            }
+        });
+}
+
+// Row-group GDN: a warp owns 8 state rows of one head, 4 lanes per row, each
+// lane 32 contiguous columns.  Same total threads and 32 state registers per
+// lane as gdn_kernel's scalar C=8 mapping, but the 128-wide dot reduction is
+// two 4-lane xor shuffles instead of a 32-lane tree per row (one shuffle pair
+// covers all 8 rows of the warp), and q/k load as eight float4 per lane.  Only
+// used for head_dim 128 and the long-token prefill (n_real >= 8); the decode
+// keeps the float4 path and short rows the scalar kernel.
+template <int WPW = 8>
+static void gdn_row_kernel(queue & q, const float * conv_out, const float * alpha, const float * dt_bias,
+                           const float * ssm_a, const float * beta, float * state, float * attn_out,
+                           const step_info * info, int head_dim, int n_k_heads, int n_heads, int conv_dim,
+                           float scale, int n_rows, int row0, int tpb_arg, int nreal_arg, pc_snap snap) {
+    constexpr int ROWS_PER_WARP = 8; // 32 lanes / 4 lanes per row
+    const int warps_per_head = head_dim / ROWS_PER_WARP;
+    const int total_warps = n_heads * warps_per_head;
+    const int n_wg = (total_warps * n_rows + WPW - 1) / WPW;
+    const int q_off = 0;
+    const int k_off = n_k_heads * head_dim;
+    const int v_off = 2 * n_k_heads * head_dim;
+    q.parallel_for(
+        nd_range<1>((size_t)n_wg * WPW * 32, WPW * 32), [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+            const int gid = it.get_group(0) * WPW + it.get_local_id(0) / 32;
+            const int r = gid / total_warps;
+            const int rr = row0 + r;
+            const int wid = gid % total_warps;
+            const int lane = it.get_local_id(0) % 32;
+            if (rr >= info->n_rows || !info->active[rr]) {
+                return;
+            }
+            const int head = wid / warps_per_head;
+            const int rg = wid - head * warps_per_head;
+            const int sub = lane >> 2;
+            const int ch = lane & 3;
+            const int row = rg * ROWS_PER_WARP + sub;
+            const int qk_head = head % n_k_heads;
+            const sub_group sgg = it.get_sub_group();
+            const int tpb = tpb_arg > 0 ? tpb_arg : info->tpb;
+            const int n_real = nreal_arg > 0 ? nreal_arg : row_nr(info, rr);
+            const int pc_on = info->pc_active;
+            const int pbase = info->pos[rr];
+            float * st = state + (size_t)info->slot[rr] * n_heads * head_dim * head_dim
+                         + ((size_t)head * head_dim + row) * head_dim + ch * 32;
+            float s[32];
+#pragma unroll
+            for (int j = 0; j < 8; j++) {
+                const float4 v = *(const float4 *)(st + j * 4);
+                s[j * 4 + 0] = v.x();
+                s[j * 4 + 1] = v.y();
+                s[j * 4 + 2] = v.z();
+                s[j * 4 + 3] = v.w();
+            }
+            const float A = ssm_a[head];
+            const float * cor = conv_out + (size_t)rr * tpb * conv_dim;
+            const float * alr = alpha + (size_t)rr * tpb * n_heads;
+            const float * ber = beta + (size_t)rr * tpb * n_heads;
+            for (int t = 0; t < n_real; t++) {
+                const float * qv = cor + (size_t)t * conv_dim + q_off + qk_head * head_dim + ch * 32;
+                const float * kv = cor + (size_t)t * conv_dim + k_off + qk_head * head_dim + ch * 32;
+                // Stream q/k as float4 instead of caching a 32-float work array:
+                // s[32]+w[32] doubled the register footprint and collapsed warp
+                // occupancy; the reloaded k for the update hits L1.
+                float dot = 0.f;
+#pragma unroll
+                for (int j = 0; j < 8; j++) {
+                    const float4 v = *(const float4 *)(kv + j * 4);
+                    dot += s[j * 4 + 0] * v.x() + s[j * 4 + 1] * v.y() + s[j * 4 + 2] * v.z() +
+                           s[j * 4 + 3] * v.w();
+                }
+                dot += sycl::permute_group_by_xor(sgg, dot, 1);
+                dot += sycl::permute_group_by_xor(sgg, dot, 2);
+                const float bt = sigmoid_f(ber[t * n_heads + head]);
+                const float sp = sycl::log(1.0f + sycl::exp(alr[t * n_heads + head] + dt_bias[head]));
+                const float g = sycl::exp(A * sp);
+                const float vval = cor[(size_t)t * conv_dim + v_off + head * head_dim + row];
+                const float del = (vval - g * dot) * bt;
+#pragma unroll
+                for (int j = 0; j < 8; j++) {
+                    const float4 v = *(const float4 *)(kv + j * 4);
+                    s[j * 4 + 0] = g * s[j * 4 + 0] + v.x() * del;
+                    s[j * 4 + 1] = g * s[j * 4 + 1] + v.y() * del;
+                    s[j * 4 + 2] = g * s[j * 4 + 2] + v.z() * del;
+                    s[j * 4 + 3] = g * s[j * 4 + 3] + v.w() * del;
+                }
+                float dq = 0.f;
+#pragma unroll
+                for (int j = 0; j < 8; j++) {
+                    const float4 v = *(const float4 *)(qv + j * 4);
+                    dq += s[j * 4 + 0] * v.x() + s[j * 4 + 1] * v.y() + s[j * 4 + 2] * v.z() +
+                          s[j * 4 + 3] * v.w();
+                }
+                dq += sycl::permute_group_by_xor(sgg, dq, 1);
+                dq += sycl::permute_group_by_xor(sgg, dq, 2);
+                if (ch == 0) {
+                    attn_out[((size_t)rr * tpb + t) * n_heads * head_dim + head * head_dim + row] = dq * scale;
+                }
+                if (pc_on && (info->mtp_dt || (pbase + t + 1) % kBlockSize == 0)) {
+                    const int stt = info->pc_row_slot[
+                        (info->mtp_dt ? t : (pbase + t + 1) / kBlockSize) % kPcMapLen];
+                    if (stt >= 0) {
+                        float * dst = snap.base + (size_t)stt * snap.stride + snap.layer_off
+                                      + ((size_t)head * head_dim + row) * head_dim + ch * 32;
+#pragma unroll
+                        for (int j = 0; j < 8; j++) {
+                            *(float4 *)(dst + j * 4) =
+                                float4(s[j * 4 + 0], s[j * 4 + 1], s[j * 4 + 2], s[j * 4 + 3]);
+                        }
+                    }
+                }
+            }
+            if (!info->mtp_dry) {
+#pragma unroll
+                for (int j = 0; j < 8; j++) {
+                    *(float4 *)(st + j * 4) = float4(s[j * 4 + 0], s[j * 4 + 1], s[j * 4 + 2], s[j * 4 + 3]);
                 }
             }
         });
@@ -686,6 +813,12 @@ void gdn_launch(queue & q, const float * conv_out, const float * alpha, const fl
         return e ? atoi(e) : -1;
     }();
     const bool f4 = (vec_mode < 0) ? (n_real < dp.shape.gdn_vec_max_rows) : (vec_mode != 0);
+    static const bool rowk_env = si::env::i32("PF_GDN_ROWK", 1) != 0;
+    if (rowk_env && !f4 && head_dim == 128 && n_real >= 8 && wpw == 8) {
+        gdn_row_kernel<8>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out, info, head_dim, n_k_heads,
+                          n_heads, conv_dim, scale, n_rows, row0, tpb_arg, nreal_arg, snap);
+        return;
+    }
     if (f4 && head_dim % 4 == 0) {
         // Column batching only has C = 1/2/4 instantiations (a wider request
         // runs the 4-column form: the kernel derives its grid from its own C,

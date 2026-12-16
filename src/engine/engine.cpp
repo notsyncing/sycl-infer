@@ -1414,7 +1414,11 @@ engine::act_set engine::alloc_act_set(int dev) {
     a.attn_out = A((size_t)R * hp.n_head * hp.head_dim);
     a.ffn = A((size_t)R * ffn_stride);
     a.partials = A((size_t)R * hp.n_head * n_splits * (2 + hp.head_dim));
-    a.partials_dec = A((size_t)kMaxB * hp.n_head * dec_splits * (2 + hp.head_dim));
+    // Decode batches never exceed max_slots (state_slots_), and qwen4exp's
+    // QSA sparse-prefill waves use at most 8 rows.  Sizing this for the kMaxB
+    // ceiling wasted up to 91 MiB/card at --max-slots 1.
+    const int pdec_rows = std::max(state_slots_, 8);
+    a.partials_dec = A((size_t)pdec_rows * hp.n_head * dec_splits * (2 + hp.head_dim));
     const int maxK = std::max({hp.n_embd, hp.qkv_dim() / 16 * 16, hp.d_inner, hp.n_head * hp.head_dim, hp.n_ff});
     const size_t xrows = (size_t)kMaxB * kMaxT;
     a.x8 = (int8_t *)dev_alloc_on(dev, xrows * maxK);
@@ -1726,12 +1730,22 @@ bool engine::setup_moe_u4_bank(int dev, dnnl_gemm & D, sycl::queue & qd, bool fo
             const size_t own_avail = total > own ? (size_t)(total - own) : 0;
             // free_memory is the accurate figure when present; own_avail is the
             // engine-accounting fallback.  Take the smaller so a stale free
-            // aspect cannot let the copy run past the card.
-            avail = freeb ? (size_t)std::min<uint64_t>(freeb, own_avail) : own_avail;
+            // aspect cannot let the copy run past the card.  On an iGPU the
+            // Level-Zero free_memory aspect reports a small fixed figure while
+            // the unified pool is nearly empty, which would reject a u4 bank
+            // that fits; PF_Q4_BANK_CLAMP=0 (the same switch the hot bank uses)
+            // makes this gate trust the engine's own accounting instead.
+            static const bool trust_own = si::env::i32("PF_Q4_BANK_CLAMP", 1) == 0;
+            avail = (freeb && !trust_own) ? (size_t)std::min<uint64_t>(freeb, own_avail) : own_avail;
         } catch (...) {
             avail = 0; // query unsupported: preserve the old "try it" behaviour
         }
-        const size_t reserve = 1024ull * 1024ull * 1024ull; // KV headroom + scratch
+        // The KV pool and activation scratch are already allocated when this
+        // runs; this is only the driver/primitive margin.  Keep it modest so a
+        // model can actually use the memory it fits in (the old 1 GiB per card
+        // cost >300k tokens of i4 KV headroom on 2x16GB).
+        const size_t reserve =
+                (size_t)std::max(0, si::env::i32("PF_Q4_BANK_RESERVE_MB", 128)) * 1048576ull;
         // The hot bank is what makes a u4 layer CORRECT: its down plane is
         // the per-layer slot array, and a pair whose expert has no slot
         // contributes zero.  A u4 bank that fits but
@@ -1744,8 +1758,13 @@ bool engine::setup_moe_u4_bank(int dev, dnnl_gemm & D, sycl::queue & qd, bool fo
         // hot bank holds only the down plane for a u4 layer, and the down
         // int8 bank (if the governor keeps it) replaces the down plane, so
         // price the smallest configuration that still reaches full residency.
-        size_t hot_full = 0;
-        const bool dn_i8 = moe_down_i8_wanted();
+        // Price a full-residency hot bank for this device: for the layers the u4
+        // bank takes, the hot slot holds the down plane; the layers the u4 bank
+        // does not take (Q5_K gate/up) keep raw gate+up+down in the hot bank.
+        // Each slot is one expert plane per layer, so the full 256-expert set is
+        // E times the per-slot sum - multiplying by E was missing here and made
+        // the check think a full hot bank cost ~36 MiB instead of several GiB.
+        size_t hot_slot = 0;
         for (int il = 0; il < nL; il++) {
             if (layer_dev_[(size_t)il] != dev) {
                 continue;
@@ -1754,11 +1773,15 @@ bool engine::setup_moe_u4_bank(int dev, dnnl_gemm & D, sycl::queue & qd, bool fo
             if (!M.ok()) {
                 continue;
             }
-            hot_full += M.down_exps.plane_bytes;
-            if (!dn_i8) {
-                hot_full += M.gate_exps.plane_bytes + M.up_exps.plane_bytes;
+            const bool u4l = moe_bank_type(M.gate_exps) && moe_bank_type(M.up_exps)
+                             && M.gate_exps.K == M.up_exps.K && M.gate_exps.N == M.up_exps.N;
+            if (u4l) {
+                hot_slot += M.down_exps.plane_bytes;
+            } else {
+                hot_slot += M.gate_exps.plane_bytes + M.up_exps.plane_bytes + M.down_exps.plane_bytes;
             }
         }
+        const size_t hot_full = hot_slot * (size_t)m.hp.n_expert;
         if (avail && need_bytes + hot_full + reserve > avail) {
             si::logf(
                     "[moe] u4 gate/up bank (dev %d): needs %.0f MiB, only %.0f MiB free after the hot bank's "
@@ -2991,15 +3014,37 @@ void engine::upload_device_weights(int dev) {
         // deepseek41 registers only k5/int8 stores and has no seg_plan, so its
         // gate is its own flag rather than rep.dnnl_int8.
         const bool dnnl_replaces_raw = mp_->rep.dnnl_int8 || arch_dense_store();
-        if (dnnl_replaces_raw && dev < (int)dnnl_dev_.size() && dnnl_dev_[(size_t)dev]
-            && (dnnl_dev_[(size_t)dev]->has_weight(t.data) || dnnl_dev_[(size_t)dev]->has_weight_w4(t.data)
-                || dnnl_dev_[(size_t)dev]->has_weight_k5(t.data) || dnnl_dev_[(size_t)dev]->has_weight_cb4(t.data))) {
-            // the oneDNN int8 (XMX) copy - or the u4 (4-bit) copy - replaces the
-            // raw device copy.  This must cover the 4-bit path too: otherwise the
-            // raw fp32 weight gets uploaded, wkey() starts returning the device
-            // pointer, has_weight_w4(key) no longer matches and the plan silently
-            // drops the call to the fp32 gemv_group path.
-            continue;
+        if (dnnl_replaces_raw && dev < (int)dnnl_dev_.size() && dnnl_dev_[(size_t)dev] && t.dims.size() >= 2
+            && (t.dims[0] % 256) == 0 && t.dims[1] >= 8) {
+            dnnl_gemm * DR = dnnl_dev_[(size_t)dev].get();
+            auto converted_host = [&](const void * h) {
+                return DR->has_weight(h) || DR->has_weight_w4(h) || DR->has_weight_k5(h) || DR->has_weight_cb4(h);
+            };
+            // The whole tensor may be a merge of several bound views (an
+            // interior slice for the second half); only skip the raw copy when
+            // every needed view is converted.  hc_*_down_inject keeps its raw
+            // merge because `inject` (4 rows) has no store and is read by the
+            // raw HC mixer kernel.
+            bool all_needed_converted = converted_host(t.data);
+            if (all_needed_converted) {
+                const char * b = (const char *)t.data;
+                const char * e = b + t.nbytes();
+                for (const void * h : need) {
+                    if (h > b && h < e && !converted_host(h)) {
+                        all_needed_converted = false;
+                        break;
+                    }
+                }
+            }
+            if (all_needed_converted) {
+                // the oneDNN int8 (XMX) copy - or the u4 (4-bit) copy - replaces
+                // the raw device copy.  This must cover the 4-bit path too:
+                // otherwise the raw fp32 weight gets uploaded, wkey() starts
+                // returning the device pointer, has_weight_w4(key) no longer
+                // matches and the plan silently drops the call to the fp32
+                // gemv_group path.
+                continue;
+            }
         }
         // The embedding table is only ever read as a few rows per step (one row
         // per token, 20 KB for this model), so it lives in *host* USM instead of
@@ -3674,7 +3719,10 @@ bool engine::setup_md_dnnl() {
             // *target* decode onto u4.  PF_MTP_HEAD_W4=0 keeps the exact int8
             // head for the draft (the emitted stream is identical either way:
             // the verify always uses the int8 head).
-            if (mtp.mtp_on) {
+            // A model-owned MTP (qwen4exp) runs its draft readout through the
+            // shared int8 head in mtp_head_gemv; the extra draft-only u4 head
+            // copy was 303 MiB on device 0 and is never consulted there.
+            if (mtp.mtp_on && !mp_->spec.mtp_owned) {
                 static const bool head_w4 = [] {
                     const char * e = si::env::str("PF_MTP_HEAD_W4");
                     return !e || atoi(e) != 0;
@@ -4205,7 +4253,8 @@ void engine::alloc_buffers() {
     d_attn_out = alloc_elems<float>((size_t)R * hp.n_head * hp.head_dim);
     d_ffn = alloc_elems<float>((size_t)R * ffn_stride);
     d_partials = alloc_elems<float>((size_t)R * hp.n_head * n_splits * (2 + hp.head_dim));
-    d_partials_dec = alloc_elems<float>((size_t)kMaxB * hp.n_head * dec_splits * (2 + hp.head_dim));
+    const int pdec_rows = std::max(state_slots_, 8);
+    d_partials_dec = alloc_elems<float>((size_t)pdec_rows * hp.n_head * dec_splits * (2 + hp.head_dim));
     }
     d_logits = alloc_elems<float>((size_t)kMaxB * hp.n_vocab);
     d_last_hidden = alloc_elems<float>((size_t)hp.n_embd);
@@ -4307,7 +4356,11 @@ void engine::alloc_buffers() {
     // The DFlash drafter runs on the *target's* speculative machinery (the same
     // dry verify, per-token recurrent-state snapshots and rollback the MTP uses),
     // so it needs the same buffers even though it has no MTP layer of its own.
-    if (mtp.mtp_on || dfl.dflash_on_) {
+    // A model-owned MTP path (qwen4exp's q4_mtp_generate) has its own draft
+    // state and never touches these generic MTP/verify buffers; allocating them
+    // on --mtp cost ~180 MB of device memory for nothing and pushed the 1M
+    // full-residency bank into clamping.
+    if ((mtp.mtp_on && mp_->spec.mtp) || dfl.dflash_on_) {
         // MTP draft-head activations live on the primary device (the MTP layer
         // always runs there); the per-token recurrent-state history is split
         // per partition so the GDN kernels snapshot into their own device USM.
