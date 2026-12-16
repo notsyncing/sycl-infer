@@ -393,6 +393,58 @@ static sycl::event moe_router_logits_tiled(queue & q, const void * gate_inp, int
     });
 }
 
+// MT-token x EB-expert register tile: each lane still owns k=lane+32*r in
+// ascending r, and each output keeps the GEMV butterfly, so logits are
+// bit-identical to moe_router_logits; the weight row is loaded once for MT
+// tokens instead of once per token.
+template <uint32_t RT, int MT, int EB>
+static sycl::event moe_router_logits_tiled_mt(queue & q, const void * gate_inp, int esize, const float * x,
+                                              int x_stride, int n_tok, int n_embd, int n_expert, float * logits) {
+    const int n_et = n_expert / EB;
+    const int n_tt = n_tok / MT;
+    const int n_tiles = n_tt * n_et;
+    constexpr int GW = 4;
+    const size_t n_wg = ((size_t)n_tiles + GW - 1) / GW;
+    const size_t rowb = (size_t)n_embd * (size_t)esize;
+    return q.parallel_for(nd_range<1>(n_wg * (GW * 32), GW * 32),
+                          [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+        const int lane = (int)(it.get_local_id(0) & 31);
+        const int sgi = (int)(it.get_local_id(0) >> 5);
+        const sub_group sgg = it.get_sub_group();
+        const size_t tile = it.get_group(0) * GW + (size_t)sgi;
+        if (tile >= (size_t)n_tiles) return;
+        const int tb = (int)(tile % (size_t)n_tt);
+        const int e0 = (int)(tile / (size_t)n_tt) * EB;
+        const int t0 = tb * MT;
+        const char * wb = (const char *)gate_inp + (size_t)e0 * rowb;
+        float acc[MT][EB];
+#pragma unroll
+        for (int m = 0; m < MT; m++)
+#pragma unroll
+            for (int j = 0; j < EB; j++) acc[m][j] = 0.f;
+        const int nr = n_embd / 32;
+        for (int r = 0; r < nr; r++) {
+            const int k = lane + 32 * r;
+            float xv[MT], wv[EB];
+#pragma unroll
+            for (int m = 0; m < MT; m++) xv[m] = x[(size_t)(t0 + m) * (size_t)x_stride + k];
+#pragma unroll
+            for (int j = 0; j < EB; j++) wv[j] = moe_rd<RT>(wb + rowb * (size_t)j, k);
+#pragma unroll
+            for (int m = 0; m < MT; m++)
+#pragma unroll
+                for (int j = 0; j < EB; j++) acc[m][j] += xv[m] * wv[j];
+        }
+#pragma unroll
+        for (int m = 0; m < MT; m++)
+#pragma unroll
+            for (int j = 0; j < EB; j++) {
+                const float v = sg_sum(acc[m][j], sgg);
+                if (lane == 0) logits[(size_t)(t0 + m) * (size_t)n_expert + (e0 + j)] = v;
+            }
+    });
+}
+
 // Tile-shape dispatch.  Only shapes that were measured are instantiated; the
 // row count picks the one that won at that row count (the crossover between
 // them is flat, so 64 rows is the switch):
@@ -409,6 +461,15 @@ template <uint32_t RT>
 static sycl::event moe_router_logits_tiled_dispatch(queue & q, const void * gate_inp, int esize, const float * x,
                                                     int x_stride, int n_tok, int n_embd, int n_expert, int eb,
                                                     float * logits) {
+    static const int rt_mt = si::env::i32("PF_MOE_ROUTER_MT", 4);
+    if (rt_mt == 4 && eb >= 4 && (n_tok % 4) == 0 && (n_expert % 4) == 0) {
+        return moe_router_logits_tiled_mt<RT, 4, 4>(q, gate_inp, esize, x, x_stride, n_tok, n_embd, n_expert,
+                                                    logits);
+    }
+    if (rt_mt == 2 && eb >= 8 && (n_tok % 2) == 0 && (n_expert % 8) == 0) {
+        return moe_router_logits_tiled_mt<RT, 2, 8>(q, gate_inp, esize, x, x_stride, n_tok, n_embd, n_expert,
+                                                    logits);
+    }
     if (eb >= 16) {
         return moe_router_logits_tiled<RT, 16>(q, gate_inp, esize, x, x_stride, n_tok, n_embd, n_expert, logits);
     }

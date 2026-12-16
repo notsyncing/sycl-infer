@@ -738,11 +738,23 @@ back; tokens/stream unchanged on the 512-token prompt.  A 32-token chunked broad
 `bt`/`g` (one lane per token + `select_from_group`) measured identical (123.4 ms) — the
 transcendentals are hidden, not the bottleneck — and was reverted.
 
+**Router MT×EB tile (`PF_MOE_ROUTER_MT=4`, default 4 -> 4 tokens x 4 experts).**
+The 1x8 tiled logits kernel re-read each token's 2 MB F32 router weight from L2; the 4x4
+register tile keeps the lane k-order (`lane+32*r`, r ascending) and the GEMV butterfly so logits
+are **bit-identical** (`PF_MOE_RT_CHK=1`: bad=0/131072 maxdiff=0, ids/wts bad=0/4096) and loads
+the weight row once for 4 tokens.  Router segment **44.4 -> 30.5 ms** (40 layers).
+MT=2x8 is also instantiated (EB=8 threshold); MT=1 stays the fallback for non-divisible rows.
+The attention online-softmax branch (`dot>m` warp-uniform, skips `exp(0)`) cut attention core
+50.8 -> 45.9 ms.  Remaining rejected in this round: GDN 32-token `bt/g` broadcast (123.4 ms,
+identical; transcendentals hidden) and Q5 int8 gate/up (no gain, see above).
+
 **Prefill phase split, current best (512-token chunk, warm, `PF_Q4_SEGTIME=1
-PF_Q4_SEGTIME_PF=1`, wait-serialized so relative only):** **1222.2 ms** device span (**~410 tok/s** dev; segtime bench r0 **398.7 t/s** after cb4 int8 DPAS; the earlier cell before cb4 DPAS was **1246.3 ms / 392 tok/s**); clean no-phase bench r0 **pp 1.30-1.37 s (375-395 t/s across boots)**, decode burst **71-72 ms**,
-greedy **16/16 tokens match the baseline** (verified on the final binary): handoff/emb 2.4, PLE 62 (default 16 threads; 98 at 8), **mixer 278**
+PF_Q4_SEGTIME_PF=1`, wait-serialized so relative only):** **1211.7 ms** device span
+(segtime bench r0 **402.0 t/s**; clean no-phase **375-399 t/s across boots**, decode burst
+**71-72 ms**, greedy **16/16 tokens match the baseline**): handoff/emb 2.5, PLE 72 (default
+16 threads; 98 at 8), **mixer 271.5**
 (GDN g ~57 + core ~124 + gn 7 + o 21; attention g 14 + rope 2 + core 51 + o 7), hc_comb1 15.5,
-hc_ffn 84, **router 45**, select/aq 12, **gu 357** (Q4_K u4 DPAS ~116, cb4 int8 DPAS ~127, Q5_K tiled ~114), **down 210** (Q5_K 32 layers fp16 DPAS ~141 + Q6_K 8 layers ~30), pre-reduce 1.5,
+hc_ffn 84, **router 45**, select/aq 12, **gu 357** (Q4_K u4 DPAS ~116, cb4 int8 DPAS ~127, Q5_K tiled ~114), **down 190-210** (Q5_K 32 layers fp16 DPAS ~141 + Q6_K 8 layers ~30), pre-reduce 1.5,
 reduce 16.5, shared 27, hc_comb2 15.8 ms.  `PF_Q4_PHASE=1 PF_Q4_PHASE_PF=1` sub-split matches
 (GDN core 5.1 ms/layer, attn core 5.1 ms/layer, hc gemv ~65 + inject/mix ~64, norm ~27,
 comb ~33).  Machine drift between boots is ±8-10% and the GTT leak is unchanged (one process per
