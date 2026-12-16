@@ -537,6 +537,7 @@ void scheduler::loop() {
                         s->wait_ms = dms(s->t_submit, t_pf0);
                     }
                     lk2.unlock();
+                    s->pf.cancel = &s->cancelled;
                     try {
                         if (whole_prompt) {
                             e.prefill_text(s->prompt, s->slot, n, s->prompt_pos, &s->pf);
@@ -559,6 +560,10 @@ void scheduler::loop() {
                         break;
                     }
                     lk2.lock();
+                    if (s->cancelled.load(std::memory_order_relaxed)) {
+                        retire(s, "stop");
+                        break;
+                    }
                     const auto t_pf1 = std::chrono::steady_clock::now();
                     if (tdbg) {
                         s->pf_ms += dms(t_pf0, t_pf1);

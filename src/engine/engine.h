@@ -58,6 +58,10 @@ namespace sx = sycl::ext::oneapi::experimental;
 struct prefill_watch {
     std::atomic<int> done{0};
     std::atomic<int> total{0};
+    // Optional scheduler cancellation flag.  A whole-prompt forward checks it
+    // at chunk boundaries and returns early; the caller retires the sequence
+    // instead of treating the partial prefill as complete.
+    const std::atomic<bool> * cancel = nullptr;
 };
 
 // engine's construction inputs, by name.

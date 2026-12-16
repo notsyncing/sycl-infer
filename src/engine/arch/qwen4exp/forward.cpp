@@ -1970,6 +1970,10 @@ void engine::q4_prefill_common(const std::vector<int> & toks, int slot, int n, i
     }
     si::prefill_progress pfp(n, si::env::i32("PF_PF_PROGRESS", 1) != 0);
     while (done < n) {
+        if (watch && watch->cancel && watch->cancel->load(std::memory_order_relaxed)) {
+            si::logf("[q4] prefill cancelled at %d/%d tokens (chunk boundary)\n", done, n);
+            return;
+        }
         const int c = std::min(R, n - done);
         const int full = (c / kMaxT) * kMaxT;
         if (full > 0) {

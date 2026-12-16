@@ -40,6 +40,11 @@ struct pc_disk_store {
     // create/open `dir`; max_bytes == 0 means unbounded.  Returns true when the
     // directory is usable.  Unknown-format files are counted but never touched.
     bool open(const std::string & dir, size_t max_bytes);
+    // True when `dir` has at least one record and every parseable record has
+    // the expected block blob geometry (and, for records with a state, at
+    // least `min_state_bytes`).  Used to adopt a compatible legacy cache
+    // directory written under an older fingerprint after a key-schema change.
+    static bool layout_compatible(const std::string & dir, size_t blob_bytes, size_t min_state_bytes);
     bool active() const {
         return active_;
     }

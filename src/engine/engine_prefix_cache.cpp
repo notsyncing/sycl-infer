@@ -7,6 +7,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <system_error>
 #include "common/env.h"
 
 namespace si {
@@ -57,10 +59,16 @@ void engine::pc_disk_init() {
     };
     const hparams & hp = m.hp;
     mix_str("sycl-infer-pc");
-    mix_u64(2); // on-disk generation (bump with a format change)
+    mix_u64(3); // stable layout-key generation (bump only with a serialized-layout change)
     mix_u64((uint64_t)kv_k_dtype());
     mix_u64((uint64_t)kv_v_dtype());
     mix_u64((uint64_t)kBlockSize);
+    // The serialized geometry is the actual compatibility contract.  Keep
+    // deployment-only knobs (pc-ram/pc-disk budgets, ctx unless it selects a
+    // different KV dtype, env) out of the key.
+    mix_u64((uint64_t)pc_block_blob_bytes());
+    mix_u64((uint64_t)pc_state_floats);
+    mix_u64((uint64_t)attn_layers());
     for (int v : {hp.n_layer, hp.n_embd, hp.n_ff, hp.n_head, hp.n_head_kv, hp.head_dim, hp.n_rot, hp.n_vocab,
                   hp.d_state, hp.n_group, hp.dt_rank, hp.d_inner, hp.conv_k, hp.full_attn_interval}) {
         mix_u64((uint64_t)(uint32_t)v);
@@ -68,7 +76,12 @@ void engine::pc_disk_init() {
     for (int s : hp.rope_sections) {
         mix_u64((uint64_t)(uint32_t)s);
     }
-    mix_u64((uint64_t)m.gguf.map_size);
+    // Model identity: shard file sizes instead of mmap reservation size (the
+    // loader's virtual layout/padding is not part of the cache format).
+    mix_u64((uint64_t)m.gguf.shards.size());
+    for (const auto & sh : m.gguf.shards) {
+        mix_u64((uint64_t)sh.size);
+    }
     if (const std::string * s = m.gguf.get_str("general.architecture")) {
         mix_str(*s);
     }
@@ -78,11 +91,80 @@ void engine::pc_disk_init() {
     mix_u64(m.gguf.get_u32("general.file_type", 0));
     char fp[24];
     std::snprintf(fp, sizeof(fp), "%016llx", (unsigned long long)h);
-    std::string dir = pc_dir;
-    if (!dir.empty() && dir.back() != '/') {
-        dir += '/';
+    std::string base = pc_dir;
+    while (!base.empty() && base.back() == '/') {
+        base.pop_back();
     }
-    dir += fp;
+    if (base.empty()) {
+        base = "/";
+    }
+    std::string dir = (base == "/" ? std::string("/") : base + "/") + fp;
+    // Adopt a compatible legacy fingerprint directory when the new key
+    // directory has no records yet (e.g. after a key-schema/deployment change
+    // that did not change the serialized layout).  A genuinely incompatible
+    // old layout (different KV dtype/shape) is left untouched and reported.
+    auto count_records = [](const std::string & d) -> size_t {
+        std::error_code ec;
+        size_t n = 0;
+        if (!std::filesystem::is_directory(d, ec)) {
+            return 0;
+        }
+        for (const auto & de : std::filesystem::directory_iterator(d, ec)) {
+            if (ec) {
+                break;
+            }
+            if (!de.is_regular_file(ec)) {
+                continue;
+            }
+            const std::string name = de.path().filename().string();
+            if (name.size() >= 4 && name.compare(name.size() - 4, 4, ".pcn") == 0) {
+                n++;
+            }
+        }
+        return n;
+    };
+    if (count_records(dir) == 0 && base != "/") {
+        std::error_code ec;
+        std::string best_dir;
+        std::filesystem::file_time_type best_tm{};
+        for (const auto & de : std::filesystem::directory_iterator(base, ec)) {
+            if (ec) {
+                break;
+            }
+            if (!de.is_directory(ec)) {
+                continue;
+            }
+            const std::string cand = de.path().string();
+            if (cand == dir) {
+                continue;
+            }
+            const size_t nr = count_records(cand);
+            if (nr == 0) {
+                continue;
+            }
+            if (!pc_disk_store::layout_compatible(cand, pc_block_blob_bytes(),
+                                                  pc_state_floats * sizeof(float))) {
+                si::logf("[pcd] legacy cache %s (%zu records) not reused: serialized layout differs\n",
+                         cand.c_str(), nr);
+                continue;
+            }
+            const auto tm = de.last_write_time(ec);
+            if (best_dir.empty() || (!ec && tm > best_tm)) {
+                best_dir = cand;
+                best_tm = tm;
+            }
+        }
+        if (!best_dir.empty()) {
+            std::filesystem::remove(dir, ec); // empty dir, if any
+            ec.clear();
+            std::filesystem::rename(best_dir, dir, ec);
+            if (!ec) {
+                si::logf("[pcd] adopted compatible cache %s -> %s\n", best_dir.c_str(), dir.c_str());
+            } else {
+                si::logf("[pcd] could not adopt %s: %s\n", best_dir.c_str(), ec.message().c_str());
+            }
+        }
+    }
     pcd = std::make_unique<pc_disk_store>();
     if (!pcd->open(dir, pc_disk_bytes)) {
         pcd.reset();
@@ -811,6 +893,7 @@ int engine::pc_admit(int slot, const std::vector<int> & prompt, std::vector<int>
         pc_slot_[slot] = {};
     }
     if (!pc_enabled) {
+        si::logf("[pc] admit L=%d cached=0 reason=disabled\n", (int)prompt.size());
         return 0;
     }
     // The slot guard above protects the reset; this write needs the same one.
@@ -830,6 +913,7 @@ int engine::pc_admit(int slot, const std::vector<int> & prompt, std::vector<int>
     const int nblk = max_full / kBlockSize;
     if (nblk <= 0) {
         pc_stat_misses++;
+        si::logf("[pc] admit L=%d cached=0 reason=short-prompt\n", L);
         return 0;
     }
     auto tok_at = [&](int i) { return prompt.data() + (size_t)i * kBlockSize; };
@@ -840,7 +924,7 @@ int engine::pc_admit(int slot, const std::vector<int> & prompt, std::vector<int>
     // the request can resume.
     std::vector<uint64_t> hashes((size_t)nblk);
     uint64_t chain = 0;
-    int avail = 0, deep = 0;
+    int avail = 0, deep = 0, miss_blk = -1;
     for (int i = 0; i < nblk; i++) {
         const int32_t * tk = tok_at(i);
         const uint64_t h = pc_hash_block(chain, tk);
@@ -853,6 +937,7 @@ int engine::pc_admit(int slot, const std::vector<int> & prompt, std::vector<int>
                     ni, re ? 1 : 0, de ? 1 : 0);
         }
         if (ni < 0 && !re && !de) {
+            miss_blk = i;
             break;
         }
         avail = i + 1;
@@ -871,8 +956,16 @@ int engine::pc_admit(int slot, const std::vector<int> & prompt, std::vector<int>
     }
     if (avail <= 0 || deep <= 0) {
         pc_stat_misses++;
+        if (avail <= 0) {
+            si::logf("[pc] admit L=%d cached=0 matched=0 reason=prefix-miss@block%d\n", L,
+                    miss_blk < 0 ? 0 : miss_blk);
+        } else {
+            si::logf("[pc] admit L=%d cached=0 matched=%d reason=no-checkpoint-state\n", L,
+                    avail * kBlockSize);
+        }
         return 0;
     }
+    const int matched_deep = deep;
     // Prefer a boundary that is also a prefill split prefix from scratch: the
     // batched GEMM's activation scales depend on M, so a boundary captured
     // inside a mixed block+tail batch (e.g. 544 within a 33-token 512..544
@@ -960,11 +1053,17 @@ int engine::pc_admit(int slot, const std::vector<int> & prompt, std::vector<int>
         // cold split prefixes (see the comment above).  A multi-partition
         // layer map stays on the exact aligned-only rule.
         const bool multi_partition = multi_dev && dev_queues_.size() > 1;
+        const char * reason = "cold-prefix";
         if (aligned > 0) {
             deep = aligned;
         } else if (multi_partition) {
             deep = 0;
+            reason = "multidev-no-cold-prefix";
+        } else {
+            reason = "fallback-deep";
         }
+        si::logf("[pc] admit L=%d cached=%d matched=%d cold_prefixes=%zu reason=%s\n", L,
+                deep > 0 ? deep * kBlockSize : 0, matched_deep * kBlockSize, prefixes.size(), reason);
         if (deep <= 0) {
             pc_stat_misses++;
             return 0;

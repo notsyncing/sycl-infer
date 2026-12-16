@@ -142,6 +142,39 @@ bool pc_disk_store::open(const std::string & dir, size_t max_bytes) {
     return true;
 }
 
+bool pc_disk_store::layout_compatible(const std::string & dir, size_t blob_bytes, size_t min_state_bytes) {
+    std::error_code ec;
+    if (!std::filesystem::is_directory(dir, ec)) {
+        return false;
+    }
+    size_t n = 0;
+    pc_disk_store tmp;
+    for (const auto & de : std::filesystem::directory_iterator(dir, ec)) {
+        if (ec) {
+            return false;
+        }
+        if (!de.is_regular_file(ec)) {
+            continue;
+        }
+        const std::string name = de.path().filename().string();
+        if (name.size() < 4 || name.compare(name.size() - 4, 4, ".pcn") != 0) {
+            continue;
+        }
+        pc_disk_meta m;
+        if (tmp.read_header(de.path().string(), m) != 0) {
+            continue;
+        }
+        if ((size_t)m.blob_bytes != blob_bytes) {
+            return false;
+        }
+        if (m.has_state && (size_t)m.state_bytes < min_state_bytes) {
+            return false;
+        }
+        n++;
+    }
+    return n > 0;
+}
+
 int pc_disk_store::read_header(const std::string & path, pc_disk_meta & m) const {
     std::ifstream f(path, std::ios::binary);
     if (!f) {
