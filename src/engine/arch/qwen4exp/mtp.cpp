@@ -372,6 +372,24 @@ void mtp_gemv(engine & e, q4_mtp_gpu_state & st, int dev, gemv_seg * dsegs, gemv
     mtp_be(e, dev).gemv_group(type, dsegs + si, 1, N, tb, 0, tb > 1 ? 1 : 0);
 }
 
+// Draft/verify readout through the shared LM head.  The trunk's oneDNN int8
+// store replaces the raw head upload when the profile declares dnnl_int8 (the
+// raw device copy no longer exists), so prefer that store and keep the raw
+// GEMV only as the fallback for a model whose head has no converted store.
+static void mtp_head_gemv(engine & e, q4_mtp_gpu_state & st, const float * x, int xs, float * out, int os) {
+    const int n_embd = e.m.hp.n_embd;
+    const int n_vocab = st.n_vocab;
+    if (dnnl_gemm * D = e.dnnl_for(0)) {
+        if (D->has_weight(e.m.output.data)) {
+            act_view v = D->quantize(x, nullptr, xs, 0, 1, n_embd, false);
+            if (v.valid() && D->gemm(v, e.m.output.data, nullptr, 1.0f, 1, n_embd, out, os)) {
+                return;
+            }
+        }
+    }
+    mtp_gemv(e, st, 0, st.segs0, st.hsegs0, st.out_head, e.m.output.type, n_embd, n_vocab, x, xs, out, os);
+}
+
 struct gpu_hc {
     const float * norm = nullptr;
     const void * down = nullptr;
@@ -566,8 +584,7 @@ int mtp_run_block(engine & e, q4_mtp_gpu_state & st, int32_t tok, const float * 
         e.dev_queue(0).memcpy(st.hout0, hstage.data(), (size_t)n_embd * sizeof(float)).wait();
     }
     const float * hx = (dev == 0) ? st.hout : st.hout0;
-    mtp_gemv(e, st, 0, st.segs0, st.hsegs0, st.out_head, e.m.output.type, n_embd, st.n_vocab, hx, n_embd, st.logits,
-             st.n_vocab);
+    mtp_head_gemv(e, st, hx, n_embd, st.logits, st.n_vocab);
     mtp_argmax_launch(e.dev_queue(0), st.logits, st.n_vocab, st.argmax, nullptr, 1);
     int am = 0;
     e.dev_queue(0).memcpy(&am, st.argmax, sizeof(int)).wait();
@@ -783,9 +800,19 @@ bool q4_mtp_gpu_init(engine & e, q4_mtp_gpu_state & st, int cap, int dev) {
     st.expert_g = mtp_up(e, st, devi, L.moe.gate_exps.data, (size_t)L.moe.gate_exps.E * st.pg);
     st.expert_u = mtp_up(e, st, devi, L.moe.up_exps.data, (size_t)L.moe.up_exps.E * st.pu);
     st.expert_d = mtp_up(e, st, devi, L.moe.down_exps.data, (size_t)L.moe.down_exps.E * st.pd);
-    // The shared LM head stays where the trunk uploaded it (device 0).
-    st.out_head = e.wptr(0, e.m.output.data);
-    if (!st.out_head) {
+    // The shared LM head stays where the trunk uploaded it (device 0).  With
+    // the oneDNN dense store replacing the raw upload the raw device pointer is
+    // absent; mtp_head_gemv reads the converted store then.
+    st.out_head = nullptr;
+    try {
+        st.out_head = e.wptr(0, e.m.output.data);
+    } catch (...) {
+    }
+    bool head_in_store = false;
+    if (dnnl_gemm * D = e.dnnl_for(0)) {
+        head_in_store = D->has_weight(e.m.output.data);
+    }
+    if (!st.out_head && !head_in_store) {
         si::logf("[q4mtp] GPU draft: the LM head has no device copy\n");
         q4_mtp_gpu_free(e, st);
         return false;
@@ -1026,8 +1053,7 @@ void q4_mtp_verify(engine & e, q4_mtp_gpu_state & st, const std::vector<int> & t
         q4_silu_scale_launch(q0, st.vlo0, lr, 1.0f / (float)hc);
         q4_up_gemv_launch(q0, hcu, MX.hc_head.up.type, st.vlo0, lr, st.vgate0, hc_dim, 1, lr, hc_dim);
         q4_hc_mix_launch(q0, st.vxn0, st.vgate0, st.hout0, 1, n_embd, hc);
-        mtp_gemv(e, st, 0, st.segs0, st.hsegs0, st.out_head, e.m.output.type, n_embd, st.n_vocab, st.hout0, n_embd,
-                 st.vlogits + (size_t)t * st.n_vocab, st.n_vocab);
+        mtp_head_gemv(e, st, st.hout0, n_embd, st.vlogits + (size_t)t * st.n_vocab, st.n_vocab);
     }
     q0.wait();
     const auto tv3 = std::chrono::steady_clock::now();

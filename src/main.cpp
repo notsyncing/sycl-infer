@@ -270,6 +270,7 @@ int main(int argc, char ** argv) {
     bool ctx_full = false;   // --ctx full: read the maximum from the GGUF
     int blocks = 0;          // KV blocks committed at startup; 0 = auto
     int kv_cap_mb = INT_MIN; // INT_MIN = auto (size the cap from --ctx)
+    bool kv_type_explicit = false; // --kv-type overrides the profile's depth tiers
     if (const char * e = si::env::str("PF_KV_CAP_MB")) {
         kv_cap_mb = atoi(e);
     }
@@ -443,6 +444,7 @@ int main(int argc, char ** argv) {
                 return 1;
             }
             kv_dtype_set_kv(kt, vt);
+            kv_type_explicit = true;
         } else if (a == "--layer-map") {
             layer_map = next();
         } else if (a == "--spec-type") {
@@ -706,6 +708,13 @@ int main(int argc, char ** argv) {
         ec.yarn_attn_factor = yarn_attn_factor;
         // INT_MIN is this file's "flag absent" marker; the config speaks -1
         ec.kv_cap_mb = kv_cap_mb == INT_MIN ? -1 : kv_cap_mb;
+        if (kv_type_explicit) {
+            // Carry the CLI choice into the config: the engine only skips the
+            // profile's kv_tiers when cfg.kv_k >= 0 (the process-wide
+            // kv_dtype_set_kv alone let the depth tier overwrite --kv-type).
+            ec.kv_k = (int)kv_k_dtype();
+            ec.kv_v = (int)kv_v_dtype();
+        }
         ec.pc_dir = pc_dir;
         ec.pc_disk_mb = pc_disk_mb;
         ec.pc_mem_mb = pc_mem_mb;

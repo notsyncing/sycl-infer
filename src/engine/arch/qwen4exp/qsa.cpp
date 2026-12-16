@@ -207,7 +207,9 @@ void engine::qsa_early_mixed(int a, const layer_t & L, int dev, int mode, int n_
         return;
     }
     const hparams & hp = m.hp;
-    if (hp.head_dim != 256 || kv_k_dtype() != kv_dtype_t::f16 || kv_v_dtype() != kv_dtype_t::f16) {
+    const kv_dtype_t dk = kv_k_dtype(), dv = kv_v_dtype();
+    const bool devkv = dk == dv && (dk == kv_dtype_t::f16 || dk == kv_dtype_t::i8 || dk == kv_dtype_t::i4);
+    if (hp.head_dim != 256 || !devkv) {
         return;
     }
     const int slot = inf->slot[0];
@@ -310,8 +312,10 @@ void engine::qsa_early_indexer(int a, const layer_t & L, int dev, int mode, int 
     const hparams & hp = m.hp;
     const int slot = inf->slot[0];
     const int pos = inf->pos[0];
-    if (!usable || is_cpu_dev || hp.head_dim != 256 || kv_k_dtype() != kv_dtype_t::f16
-        || kv_v_dtype() != kv_dtype_t::f16 || slot < 0 || slot >= (int)q4x_.qsa.cache[(size_t)a].size()
+    const kv_dtype_t dk = kv_k_dtype(), dv = kv_v_dtype();
+    const bool devkv = dk == dv && (dk == kv_dtype_t::f16 || dk == kv_dtype_t::i8 || dk == kv_dtype_t::i4);
+    if (!usable || is_cpu_dev || hp.head_dim != 256 || !devkv
+        || slot < 0 || slot >= (int)q4x_.qsa.cache[(size_t)a].size()
         || pos + 1 <= q4_hp(hp).idx_top_k) {
         qsa_early_mixed(a, L, dev, mode, n_tok, inf, mixed);
         return;
@@ -1104,15 +1108,19 @@ void engine::qsa_devattn_prefill_run(int a, int dev, int n_tok, int slot, const 
     }
     const int qstride = nh * 2 * hd;
     float * part = multi_dev ? as_[(size_t)dev].partials_dec : d_partials_dec;
-    // The decode split count is what makes the decode path fill the card; the
-    // same grid over a cap_wave-row wave is the shape this path was measured
-    // with.  PF_QSA_PF_NSP overrides it for the A/B (0 = decode splits).
+    // dec_splits fills the card for one decode row: n_head*dec_splits warps
+    // ~= warps_per_eu*EUs.  A prefill wave already carries W rows, so reusing
+    // the decode grid launches W x the target warps and writes W x the
+    // combine partials: at W=4 on 2x A770 nsp=240 made the sparse prefill
+    // ~3x slower than the occupancy-matched 64 (18k prompt: 440 -> 520 tok/s).
+    // Scale the split count down by W (rounded up to a multiple of 8) unless
+    // PF_QSA_PF_NSP overrides it.
     static const int nsp_env = si::env::i32("PF_QSA_PF_NSP", 0);
     const int nsp_max = std::max(1, dec_splits);
-    // partials_dec is sized for dec_splits splits; an override may only lower it.
-    const int nsp = (nsp_env > 0 && nsp_env < nsp_max) ? nsp_env : nsp_max;
     compute_backend & cbe = multi_dev ? *backends_[(size_t)dev] : *be;
     const int W = std::min(d.cap_wave, n_tok);
+    const int nsp_fit = std::min(nsp_max, std::max(8, ((nsp_max + W - 1) / W + 7) / 8 * 8));
+    const int nsp = (nsp_env > 0 && nsp_env <= nsp_max) ? nsp_env : nsp_fit;
     for (int w = 0; w < n_tok; w += W) {
         const int T = std::min(W, n_tok - w);
         qsa_sinfo_multi_launch(q, x.sinfo, d.dcounts + w, T);
@@ -1173,9 +1181,10 @@ void engine::qsa_devattn_prefill_run_dev(int a, int dev, int n_tok, int slot, co
     float * part = multi_dev ? as_[(size_t)dev].partials_dec : d_partials_dec;
     static const int nsp_env = si::env::i32("PF_QSA_PF_NSP", 0);
     const int nsp_max = std::max(1, dec_splits);
-    const int nsp = (nsp_env > 0 && nsp_env < nsp_max) ? nsp_env : nsp_max;
     compute_backend & cbe = multi_dev ? *backends_[(size_t)dev] : *be;
     const int W = std::min(d.cap_wave, n_tok);
+    const int nsp_fit = std::min(nsp_max, std::max(8, ((nsp_max + W - 1) / W + 7) / 8 * 8));
+    const int nsp = (nsp_env > 0 && nsp_env <= nsp_max) ? nsp_env : nsp_fit;
     for (int w = 0; w < n_tok; w += W) {
         const int T = std::min(W, n_tok - w);
         qsa_sinfo_multi_launch(q, x.sinfo, d.dcounts + w, T);
@@ -1605,13 +1614,13 @@ bool engine::qsa_attention(int a, const layer_t & L, int dev, int n_tok, const s
     // per-row score and top-k are device kernels, and the gather/attention
     // consumes d.dsel directly, so the host never waits between rope and `wo`.
     if (q4x_.qsa.pf_sel_dev && need && n_tok > 1) {
-        const bool f16kv0 = kv_k_dtype() == kv_dtype_t::f16 && kv_v_dtype() == kv_dtype_t::f16;
-        const bool i8kv0 = kv_k_dtype() == kv_dtype_t::i8 && kv_v_dtype() == kv_dtype_t::i8;
+        const kv_dtype_t dk0 = kv_k_dtype(), dv0 = kv_v_dtype();
+        const bool devkv0 = dk0 == dv0 && (dk0 == kv_dtype_t::f16 || dk0 == kv_dtype_t::i8 || dk0 == kv_dtype_t::i4);
         // The selector/indexer kernels are KV-type independent; only the
-        // compact gather/attention cares, and it now carries the i8 scale plane
-        // too (see qsa_gather_rows_launch), so 128k (which needs i8 because f16
-        // OOMs) gets the same device path as f16.
-        bool ok = !is_cpu(dev) && (f16kv0 || i8kv0) && hd == 256 && n_tok <= kMaxB * kMaxT
+        // compact gather/attention cares, and it carries the scale plane for
+        // both i8 and i4 (see qsa_gather_rows_launch), so long-context i4 (the
+        // profile's >256k KV tier, including 1M) gets the device path too.
+        bool ok = !is_cpu(dev) && devkv0 && hd == 256 && n_tok <= kMaxB * kMaxT
                   && !(inf && inf->pc_active) && q4_layer(L).idx.q_proj.type == 30
                   && q4_layer(L).idx.k_proj.type == 30;
         int cslot = -1;
@@ -1771,9 +1780,9 @@ bool engine::qsa_attention(int a, const layer_t & L, int dev, int n_tok, const s
     // Stage 1 host path, including the mirror update.  Decode stays f16-only
     // (`dev_path`); only the prefill wave (`dev_pf`) accepts i8, because 128k
     // cannot run f16 at all and the compact gather now carries the i8 scales.
-    const bool f16kv = kv_k_dtype() == kv_dtype_t::f16 && kv_v_dtype() == kv_dtype_t::f16;
-    const bool i8kv = kv_k_dtype() == kv_dtype_t::i8 && kv_v_dtype() == kv_dtype_t::i8;
-    const bool dev_path = q4x_.qsa.devattn && need && n_tok == 1 && !is_cpu(dev) && f16kv
+    const kv_dtype_t dkd = kv_k_dtype(), dvd = kv_v_dtype();
+    const bool devkv = dkd == dvd && (dkd == kv_dtype_t::f16 || dkd == kv_dtype_t::i8 || dkd == kv_dtype_t::i4);
+    const bool dev_path = q4x_.qsa.devattn && need && n_tok == 1 && !is_cpu(dev) && devkv
                           && hd == 256;
     bool slot_const = need && n_tok > 1;
     int chunk_slot = -1;
@@ -1793,7 +1802,7 @@ bool engine::qsa_attention(int a, const layer_t & L, int dev, int n_tok, const s
         }
     }
     const bool dev_pf = q4x_.qsa.pf_dev && q4x_.qsa.devattn && slot_const && !is_cpu(dev)
-                        && (f16kv || i8kv) && hd == 256 && n_tok <= kMaxB * kMaxT;
+                        && devkv && hd == 256 && n_tok <= kMaxB * kMaxT;
     const bool dev_attn = dev_path || dev_pf;
 
     // The sparse path runs inline and reads the mirror: apply any update a

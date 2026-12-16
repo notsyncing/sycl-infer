@@ -46,6 +46,13 @@ void arch_ops_registry::q4_configure(engine & e, const engine_config & cfg) {
     // wins, else PF_Q4_TAIL_SKIP, else 0 (the exact expert set).  Resolved once
     // here so the forward has no second default at its use site.
     e.q4x_.q4_tail_skip_ = cfg.q4_tail_skip >= 0 ? cfg.q4_tail_skip : si::env::i32("PF_Q4_TAIL_SKIP", 0);
+    // Dense prefill attention only runs up to the QSA top-k depth (2048), where
+    // the split count (max_nkv+511)/512 caps at 4.  The generic 16-split ceiling
+    // sized partials at R*n_head*16*(2+head_dim) = 258 MiB/card, 4x the
+    // 64.5 MiB actually reachable, and that wasted memory was blocking full
+    // expert residency at 1M context.  QSA's sparse paths use dec_splits (and
+    // partials_dec), not this ceiling.
+    e.n_splits = std::min(e.n_splits, 4);
 }
 
 void arch_ops_registry::q4_destroy(engine & e) {

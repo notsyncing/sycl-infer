@@ -47,7 +47,7 @@ const model_profile kQwen4ExpProfile = {
         "top_k 2048 over pools of 4. Policy and weight values measured in docs/design/18-qwen4exp.md "
         "and AGENTS.md on 2x A770 (17500 MB bank, f16 KV): one decode row 0.85x for two, whole-prompt "
         "prefill 2.2x, prefix cache with PLE/QSA checkpoints, the qwen3vl mmproj (projection_dim 2560), "
-        "4096 MB engram default, raw GGUF decode (Q8_0/Q5_1/BF16 are not SIn/oneDNN-convertible).",
+        "4096 MB engram default, oneDNN int8 dense store shared by prefill and decode.",
 
     .fwd = model_profile::fwd_kind::hc_ple_qsa,
     .vision = model_profile::vision_kind::qwen3vl,
@@ -124,8 +124,12 @@ const model_profile kQwen4ExpProfile = {
 
     .rep = {
         .sin_w8 = false,
-        .dnnl_int8 = false,
-        .raw_gemv_decode = true,
+        // The dense trunk is oneDNN-convertible (Q8_0/F32/BF16 -> int8), and
+        // decode reads that conversion instead of a second raw device copy.
+        // Keeping both cost ~2.4 GiB on 2x16GB and is what prevented the whole
+        // 35B (except the engram table) plus KV from being resident.
+        .dnnl_int8 = true,
+        .raw_gemv_decode = false,
         .dense_bf16_int8 = true, // PLE BF16 projections -> int8 store at prefill (+21%)
         .split_per_tensor_upload = true,
     },
