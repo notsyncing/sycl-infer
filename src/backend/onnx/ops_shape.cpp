@@ -800,9 +800,14 @@ bool shape_range(const op_ctx & c, std::vector<std::vector<int64_t>> & out) {
     // it comes from a Shape), so they are read as int64.
     auto val = [&](size_t i, double def) -> double {
         if (i >= c.in.size() || !c.in[i]->on_host || c.in[i]->count == 0) return def;
-        if (c.in[i]->dtype == onnxpb::INT64) {
+        if (c.in[i]->dtype == onnxpb::INT64 || c.in[i]->dtype == onnxpb::INT32) {
             const std::vector<int64_t> v = read_i64(c.in[i]);
             return v.empty() ? def : (double)v[0];
+        }
+        if (c.in[i]->dtype == onnxpb::DOUBLE) {
+            double v = 0;
+            std::memcpy(&v, c.in[i]->host.data(), 8);
+            return v;
         }
         float v = 0;
         std::memcpy(&v, c.in[i]->host.data(), 4);
@@ -813,10 +818,11 @@ bool shape_range(const op_ctx & c, std::vector<std::vector<int64_t>> & out) {
     const double delta = val(2, 1.0);
     const int64_t n = delta != 0 ? (int64_t)std::ceil((limit - start) / delta) : 0;
     out.assign(c.out.size(), {std::max<int64_t>(n, 0)});
-    // The type is int64: a Range's output is always an integer vector,
-    // whatever the type of its bounds (the models give it int64 bounds and
-    // read an int64 range).
-    for (tensor * t : c.out) t->dtype = onnxpb::INT64;
+    const int32_t in_dtype = c.in[0]->dtype;
+    const int32_t out_dtype = in_dtype == onnxpb::DOUBLE ? onnxpb::DOUBLE
+                             : in_dtype == onnxpb::FLOAT ? onnxpb::FLOAT
+                                                         : onnxpb::INT64;
+    for (tensor * t : c.out) t->dtype = out_dtype;
     return true;
 }
 

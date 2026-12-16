@@ -295,6 +295,8 @@ void cast_launch(sycl::queue & q, const void * x, void * y, size_t n, int in_kin
                 dv = ((const float *)x)[i];
             } else if (in_kind == kCastI32) {
                 iv = (int64_t)((const int32_t *)x)[i];
+            } else if (in_kind == kCastU8) {
+                iv = (int64_t)((const uint8_t *)x)[i];
             } else if (in_kind == kCastBool) {
                 // A boolean is a float 0/1 in this runtime, so it is read as
                 // a float (the model's one-byte form is converted at the

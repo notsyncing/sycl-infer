@@ -86,6 +86,16 @@ std::vector<int64_t> host_i64(const tensor * t) {
         }
         return v;
     }
+    if (t->dtype == onnxpb::UINT8 || t->dtype == onnxpb::INT8) {
+        const size_t n = t->host.size();
+        v.resize(n);
+        for (size_t i = 0; i < n; ++i) {
+            v[i] = t->dtype == onnxpb::UINT8
+                       ? (int64_t)t->host[i]
+                       : (int64_t)(int8_t)t->host[i];
+        }
+        return v;
+    }
     if (t->dtype == onnxpb::INT32) {
         const size_t n = t->host.size() / 4;
         v.resize(n);
@@ -105,7 +115,9 @@ std::vector<int64_t> host_i64(const tensor * t) {
 void ensure_host(sycl::queue & q, tensor * t) {
     if (!t || !t->host.empty()) return;
     if (!t->dev || t->count == 0) return;
-    const size_t esz = t->dtype == onnxpb::INT32 ? 4u : t->dtype == onnxpb::INT64 ? 8u : 4u;
+    size_t esz = onnxpb::elem_size(t->dtype);
+    if (t->dtype == onnxpb::BOOL) esz = 4;
+    if (!esz) esz = 4;
     t->host.resize(t->count * esz);
     q_download(q, t->dev, t->host.data(), t->host.size());
     t->on_host = true;
@@ -124,6 +136,18 @@ void ensure_host(sycl::queue & q, tensor * t) {
 std::vector<double> host_values_any(sycl::queue & q, const tensor * t) {
     std::vector<double> v;
     if (!t) return v;
+    if (t->dtype == onnxpb::DOUBLE) {
+        if (t->on_host && !t->host.empty()) {
+            const size_t n = t->host.size() / 8;
+            v.resize(n);
+            std::memcpy(v.data(), t->host.data(), n * 8);
+            return v;
+        }
+        const size_t n = t->count;
+        v.assign(n, 0.0);
+        if (n && t->dev) q_download(q, (const double *)t->dev, v.data(), n * 8);
+        return v;
+    }
     if (t->dtype == onnxpb::FLOAT || t->dtype == onnxpb::BOOL) {
         // A float, and a boolean: a boolean is a float 0/1 in this runtime.
         if (t->on_host && !t->host.empty()) {

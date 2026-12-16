@@ -137,18 +137,25 @@ void executor::fold_constants() {
             if (in_dev[k]) q_upload(q_, host_of(s).data(), in_dev[k], bytes);
         }
         std::vector<void *> out_dev(ctx.out.size(), nullptr);
+        std::vector<size_t> out_bytes(ctx.out.size(), 0);
         for (size_t k = 0; k < ctx.out.size(); ++k) {
+            // The executor may revise an output's count while it runs (a
+            // scalar Shape produces an empty vector, count 0).  The guard
+            // band must stay at the offset it was written to, not at the
+            // revised end of the value, or the guard check reads the value
+            // itself and reports a write past the output.
+            out_bytes[k] = ctx.out[k]->bytes();
             // A folded value is a constant and is kept for the process: a
             // tight allocation, for the same reason as the constant mirrors
             // in prepare_inputs (a pooled buffer would be held for ever and
             // the pool's best-fit picks a big one).
-            out_dev[k] = sycl::malloc_device(ctx.out[k]->bytes() + kGuardFold, q_);
+            out_dev[k] = sycl::malloc_device(out_bytes[k] + kGuardFold, q_);
             if (out_dev[k]) {
-                alloc_size_[out_dev[k]] = ctx.out[k]->bytes() + kGuardFold;
+                alloc_size_[out_dev[k]] = out_bytes[k] + kGuardFold;
                 live_.insert(out_dev[k]);
-                live_now_ += ctx.out[k]->bytes() + kGuardFold;
+                live_now_ += out_bytes[k] + kGuardFold;
                 if (live_now_ > peak_live_) peak_live_ = live_now_;
-                q_.memset((uint8_t *)out_dev[k] + ctx.out[k]->bytes(), 0xAB, kGuardFold).wait();
+                q_.memset((uint8_t *)out_dev[k] + out_bytes[k], 0xAB, kGuardFold).wait();
             }
             ctx.out[k]->dev = out_dev[k];
         }
@@ -163,7 +170,7 @@ void executor::fold_constants() {
             for (size_t k = 0; k < ctx.out.size(); ++k) {
                 if (!ctx.out[k]->dev) continue;
                 std::vector<uint8_t> guard(kGuardFold);
-                q_download(q_, (const uint8_t *)ctx.out[k]->dev + ctx.out[k]->bytes(), guard.data(),
+                q_download(q_, (const uint8_t *)ctx.out[k]->dev + out_bytes[k], guard.data(),
                            guard.size());
                 for (size_t b = 0; b < guard.size(); ++b) {
                     if (guard[b] != 0xAB) {

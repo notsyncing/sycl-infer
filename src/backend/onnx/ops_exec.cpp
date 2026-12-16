@@ -2745,6 +2745,9 @@ void exec_cast(op_ctx & c) {
     // A BOOL is a float 0/1 in this runtime (see shape_cast).
     if (to_bool) to = onnxpb::FLOAT;
     const int32_t from = c.in[0]->dtype;
+    const bool from_double = from == onnxpb::DOUBLE;
+    const bool to_double = to == onnxpb::DOUBLE;
+    if (from_double) ensure_host(c.q, const_cast<tensor *>(c.in[0]));
     const size_t n = c.in[0]->count;
     // The conversion is by *value*, not by copying the bytes: a float32 to
     // int32 cast that copies the bits gives the float's bit pattern as an
@@ -2764,8 +2767,11 @@ void exec_cast(op_ctx & c) {
     const int in_kind = from == onnxpb::INT64  ? kCastI64
                        : from == onnxpb::INT32  ? kCastI32
                        : from == onnxpb::BOOL   ? kCastBool
+                       : from == onnxpb::UINT8  ? kCastU8
                                                 : kCastF32;
-    int out_kind = to == onnxpb::INT64 ? kCastI64 : to == onnxpb::INT32 ? kCastI32 : kCastF32;
+    int out_kind = to == onnxpb::INT64 ? kCastI64
+                   : to == onnxpb::INT32 ? kCastI32
+                   : to == onnxpb::UINT8 ? kCastU8 : kCastF32;
     if (to_bool) out_kind = kCastToBool;
     // An integer target whose input is already on the host is converted
     // *there*.  An integer output has to reach the host whatever produced it
@@ -2777,8 +2783,10 @@ void exec_cast(op_ctx & c) {
     // The conversion is by value and in the target's width, exactly as the
     // kernel's.
     const bool int_target = to == onnxpb::INT64 || to == onnxpb::INT32;
+    const bool force_host = from_double || to_double;
     if (n > 0 && c.in[0]->on_host && !c.in[0]->host.empty() &&
-        (int_target ? n <= (size_t)65536 : n <= (size_t)8192)) {
+        (force_host ? n <= (size_t)65536 :
+         int_target ? n <= (size_t)65536 : n <= (size_t)8192)) {
         const std::vector<double> v = host_values_any(c.q, c.in[0]);
         if (int_target) {
             const size_t esz = to == onnxpb::INT64 ? 8 : 4;
@@ -2791,6 +2799,12 @@ void exec_cast(op_ctx & c) {
                     const int32_t y = (int32_t)x;
                     std::memcpy(c.out[0]->host.data() + i * 4, &y, 4);
                 }
+            }
+        } else if (to_double) {
+            c.out[0]->host.assign(n * 8, 0);
+            for (size_t i = 0; i < n; ++i) {
+                const double d = i < v.size() ? v[i] : 0.0;
+                std::memcpy(c.out[0]->host.data() + i * 8, &d, 8);
             }
         } else {
             // A small float target stays on the host too: the next operator
@@ -2847,6 +2861,229 @@ void exec_constant_of_shape(op_ctx & c) {
     });
 }
 
+bool shape_roi_align(const op_ctx & c, std::vector<std::vector<int64_t>> & out) {
+    if (c.in.size() < 3 || c.in[0]->shape.size() != 4 || c.in[1]->shape.size() != 2) {
+        return false;
+    }
+    const int64_t rois = c.in[2]->shape.empty() ? c.in[1]->shape[0] : c.in[2]->shape[0];
+    const int64_t channels = c.in[0]->shape[1];
+    const int64_t height = c.attr_i("output_height", 1);
+    const int64_t width = c.attr_i("output_width", 1);
+    out.assign(c.out.size(), {rois, channels, height, width});
+    for (tensor * t : c.out) t->dtype = c.in[0]->dtype;
+    return true;
+}
+
+void exec_roi_align(op_ctx & c) {
+    for (size_t i = 0; i < c.in.size() && i < 3; ++i) {
+        ensure_host(c.q, const_cast<tensor *>(c.in[i]));
+    }
+    const tensor * x = c.in[0];
+    const std::vector<double> xv = host_values_any(c.q, x);
+    const std::vector<double> rois = host_values_any(c.q, c.in[1]);
+    const std::vector<double> batches = host_values_any(c.q, c.in[2]);
+    const int64_t height = x->shape[2];
+    const int64_t width = x->shape[3];
+    const int64_t channels = x->shape[1];
+    const int64_t out_h = c.attr_i("output_height", 1);
+    const int64_t out_w = c.attr_i("output_width", 1);
+    const int64_t sampling_ratio = c.attr_i("sampling_ratio", 0);
+    const std::vector<float> scales = c.attr_floats("spatial_scale");
+    const float spatial_scale = scales.empty() ? 1.0f : scales[0];
+    const std::string mode = c.attr_s("mode");
+    const std::string coord = c.attr_s("coordinate_transformation_mode");
+    const bool half_pixel = coord.empty() || coord == "half_pixel";
+    const bool max_mode = mode == "max";
+    const size_t num_rois = batches.size();
+    const size_t out_count = num_rois * (size_t)channels * (size_t)out_h * (size_t)out_w;
+    std::vector<float> out(out_count, 0.0f);
+    for (size_t n = 0; n < num_rois; ++n) {
+        if (n * 4 + 3 >= rois.size()) break;
+        const int64_t batch = (int64_t)batches[n];
+        const double offset = half_pixel ? 0.5 : 0.0;
+        double roi_start_w = rois[n * 4 + 0] * spatial_scale - offset;
+        double roi_start_h = rois[n * 4 + 1] * spatial_scale - offset;
+        double roi_end_w = rois[n * 4 + 2] * spatial_scale - offset;
+        double roi_end_h = rois[n * 4 + 3] * spatial_scale - offset;
+        double roi_width = roi_end_w - roi_start_w;
+        double roi_height = roi_end_h - roi_start_h;
+        if (!half_pixel) {
+            roi_width = std::max(roi_width, 1.0);
+            roi_height = std::max(roi_height, 1.0);
+        }
+        const double bin_size_h = roi_height / (double)out_h;
+        const double bin_size_w = roi_width / (double)out_w;
+        const int grid_h = sampling_ratio > 0
+                               ? (int)sampling_ratio
+                               : (int)std::ceil(roi_height / (double)out_h);
+        const int grid_w = sampling_ratio > 0
+                               ? (int)sampling_ratio
+                               : (int)std::ceil(roi_width / (double)out_w);
+        const double count = std::max(grid_h * grid_w, 1);
+        for (int64_t ch = 0; ch < channels; ++ch) {
+            const size_t base = ((size_t)batch * (size_t)channels + (size_t)ch) *
+                                (size_t)height * (size_t)width;
+            for (int64_t ph = 0; ph < out_h; ++ph) {
+                for (int64_t pw = 0; pw < out_w; ++pw) {
+                    double acc = 0.0;
+                    double best = -std::numeric_limits<double>::infinity();
+                    bool any = false;
+                    for (int iy = 0; iy < grid_h; ++iy) {
+                        const double yy = roi_start_h + ph * bin_size_h +
+                                          (iy + 0.5) * bin_size_h / grid_h;
+                        for (int ix = 0; ix < grid_w; ++ix) {
+                            const double xx = roi_start_w + pw * bin_size_w +
+                                              (ix + 0.5) * bin_size_w / grid_w;
+                            double w1 = 0.0, w2 = 0.0, w3 = 0.0, w4 = 0.0;
+                            size_t p1 = 0, p2 = 0, p3 = 0, p4 = 0;
+                            bool inside = !(yy < -1.0 || yy > height ||
+                                            xx < -1.0 || xx > width);
+                            if (inside) {
+                                double y = std::max(yy, 0.0);
+                                double px = std::max(xx, 0.0);
+                                int64_t y_low = (int64_t)y;
+                                int64_t x_low = (int64_t)px;
+                                int64_t y_high, x_high;
+                                if (y_low >= height - 1) {
+                                    y_high = y_low = height - 1;
+                                    y = (double)y_low;
+                                } else {
+                                    y_high = y_low + 1;
+                                }
+                                if (x_low >= width - 1) {
+                                    x_high = x_low = width - 1;
+                                    px = (double)x_low;
+                                } else {
+                                    x_high = x_low + 1;
+                                }
+                                const double ly = y - y_low;
+                                const double lx = px - x_low;
+                                const double hy = 1.0 - ly;
+                                const double hx = 1.0 - lx;
+                                w1 = hy * hx;
+                                w2 = hy * lx;
+                                w3 = ly * hx;
+                                w4 = ly * lx;
+                                p1 = (size_t)y_low * (size_t)width + (size_t)x_low;
+                                p2 = (size_t)y_low * (size_t)width + (size_t)x_high;
+                                p3 = (size_t)y_high * (size_t)width + (size_t)x_low;
+                                p4 = (size_t)y_high * (size_t)width + (size_t)x_high;
+                            }
+                            const double v1 = w1 * xv[base + p1];
+                            const double v2 = w2 * xv[base + p2];
+                            const double v3 = w3 * xv[base + p3];
+                            const double v4 = w4 * xv[base + p4];
+                            if (max_mode) {
+                                const double value = std::max({v1, v2, v3, v4});
+                                best = any ? std::max(best, value) : value;
+                                any = true;
+                            } else {
+                                acc += v1 + v2 + v3 + v4;
+                            }
+                        }
+                    }
+                    const double value = max_mode ? (any ? best : 0.0) : acc / count;
+                    const size_t index = (((size_t)n * (size_t)channels + (size_t)ch) *
+                                          (size_t)out_h + (size_t)ph) *
+                                         (size_t)out_w + (size_t)pw;
+                    out[index] = (float)value;
+                }
+            }
+        }
+    }
+    if (out_count) {
+        q_upload(c.q, out.data(), (float *)c.out[0]->dev, out_count * 4);
+    }
+}
+
+bool shape_eye_like(const op_ctx & c, std::vector<std::vector<int64_t>> & out) {
+    if (c.in[0]->shape.size() != 2) return false;
+    out.assign(c.out.size(), c.in[0]->shape);
+    int32_t dtype = c.in[0]->dtype;
+    for (const onnxpb::attribute & a : c.node.attribute) {
+        if (a.name == "dtype") dtype = (int32_t)a.i;
+    }
+    for (tensor * t : c.out) t->dtype = dtype;
+    return true;
+}
+
+void exec_eye_like(op_ctx & c) {
+    const int64_t rows = c.in[0]->shape[0];
+    const int64_t cols = c.in[0]->shape[1];
+    const int64_t k = c.attr_i("k", 0);
+    const size_t n = c.out[0]->count;
+    if (is_int(c.out[0])) {
+        const size_t esz = int_elem_size(c.out[0]);
+        std::vector<uint8_t> raw(n * esz, 0);
+        for (int64_t r = 0; r < rows; ++r) {
+            for (int64_t col = 0; col < cols; ++col) {
+                if (col - r != k) continue;
+                const size_t index = (size_t)(r * cols + col);
+                if (esz == 4) {
+                    const int32_t one = 1;
+                    std::memcpy(raw.data() + index * 4, &one, 4);
+                } else {
+                    const int64_t one = 1;
+                    std::memcpy(raw.data() + index * 8, &one, 8);
+                }
+            }
+        }
+        c.out[0]->host = raw;
+        c.out[0]->on_host = true;
+        return;
+    }
+    float * y = (float *)c.out[0]->dev;
+    c.q.submit([&](sycl::handler & h) {
+        h.parallel_for(sycl::range<1>(n), [=](sycl::item<1> it) {
+            const size_t index = it.get_id(0);
+            const int64_t row = (int64_t)(index / (size_t)cols);
+            const int64_t col = (int64_t)(index % (size_t)cols);
+            y[index] = (col - row == k) ? 1.0f : 0.0f;
+        });
+    });
+}
+
+bool shape_nonzero(const op_ctx & c, std::vector<std::vector<int64_t>> & out) {
+    const tensor * x = c.in[0];
+    ensure_host(c.q, const_cast<tensor *>(x));
+    const std::vector<double> values = host_values_any(c.q, x);
+    size_t count = 0;
+    for (double value : values) {
+        if (value != 0.0) ++count;
+    }
+    out.assign(c.out.size(), {(int64_t)x->shape.size(), (int64_t)count});
+    for (tensor * t : c.out) t->dtype = onnxpb::INT64;
+    return true;
+}
+
+void exec_nonzero(op_ctx & c) {
+    const tensor * x = c.in[0];
+    ensure_host(c.q, const_cast<tensor *>(x));
+    const std::vector<double> values = host_values_any(c.q, x);
+    const int64_t rank = (int64_t)x->shape.size();
+    size_t count = 0;
+    for (double value : values) {
+        if (value != 0.0) ++count;
+    }
+    std::vector<uint8_t> raw((size_t)rank * count * 8, 0);
+    size_t position = 0;
+    for (size_t index = 0; index < values.size(); ++index) {
+        if (values[index] == 0.0) continue;
+        int64_t remainder = (int64_t)index;
+        for (int64_t dim = rank - 1; dim >= 0; --dim) {
+            const int64_t extent = x->shape[(size_t)dim];
+            const int64_t coordinate = extent > 0 ? remainder % extent : 0;
+            remainder = extent > 0 ? remainder / extent : 0;
+            std::memcpy(raw.data() + ((size_t)dim * count + position) * 8,
+                        &coordinate, 8);
+        }
+        ++position;
+    }
+    c.out[0]->host = raw;
+    c.out[0]->on_host = true;
+    c.out[0]->count = (size_t)rank * count;
+}
+
 void exec_range(op_ctx & c) {
     // The start, the limit and the delta.  They are int64 in the models
     // that compute them (the Range's limit is the number of the boxes, and
@@ -2872,6 +3109,11 @@ void exec_range(op_ctx & c) {
             const std::vector<int64_t> v = read_i64(c.in[i]);
             return v.empty() ? def : (double)v[0];
         }
+        if (c.in[i]->dtype == onnxpb::DOUBLE) {
+            double v = 0;
+            std::memcpy(&v, c.in[i]->host.data(), 8);
+            return v;
+        }
         float v = 0;
         std::memcpy(&v, c.in[i]->host.data(), 4);
         return v;
@@ -2893,6 +3135,16 @@ void exec_range(op_ctx & c) {
             } else {
                 std::memcpy(raw.data() + i * 8, &v, 8);
             }
+        }
+        c.out[0]->host = raw;
+        c.out[0]->on_host = true;
+        return;
+    }
+    if (c.out[0]->dtype == onnxpb::DOUBLE) {
+        std::vector<uint8_t> raw(n * 8, 0);
+        for (size_t i = 0; i < n; ++i) {
+            const double v = start + delta * (double)i;
+            std::memcpy(raw.data() + i * 8, &v, 8);
         }
         c.out[0]->host = raw;
         c.out[0]->on_host = true;
@@ -3206,6 +3458,9 @@ const op_entry kOps[] = {
     {"Cast", shape_cast, exec_cast},
     {"Clip", shape_same, exec_clip},
     {"ConstantOfShape", shape_constant_of_shape, exec_constant_of_shape},
+    {"EyeLike", shape_eye_like, exec_eye_like},
+    {"NonZero", shape_nonzero, exec_nonzero},
+    {"RoiAlign", shape_roi_align, exec_roi_align},
     {"Constant", shape_constant, exec_constant},
     {"Range", shape_range, exec_range},
     {"Split", shape_split, exec_split},
