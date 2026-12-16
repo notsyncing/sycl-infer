@@ -744,7 +744,11 @@ was removed/rejected; the grouped SLM 256-entry table variant was reverted.
 launched 512x16x16 split workgroups plus a separate `attn_combine` (attention core **74.1 ->
 50.8 ms** over the 10 attention layers) while a prefill already has 512x16 warps.  Prefill modes
 now use `PF_Q4_ATTN_NSP_PF` default 1 (`mode != 0`; decode keeps the 16 floor), fused output with
-`n_splits==1`; greedy tokens at prompt 512 are unchanged.  Switching the whole run to `i8` KV to
+`n_splits==1`; greedy tokens at prompt 512 are unchanged.  The online-softmax loop now branches
+on `dot > m` (warp-uniform): when the running max does not move only `exp(dot-m)` is evaluated
+and the `exp(m-mnew)=exp(0)` second exp is skipped (the max updates O(log n) times per 512 keys);
+the arithmetic is the same expression per branch, measured attention core **50.8 -> 45.9 ms**
+(10 layers) with tokens unchanged.  Switching the whole run to `i8` KV to
 enable `attn_xmx` at 512 keys was slower (attention core 84.5 ms, decode 78.9 -> 94.5 ms) and is
 not a win at this depth.
 
@@ -756,7 +760,9 @@ float4 and each dot reduces with two `permute_group_by_xor` masks (1,2).  Cachin
 32-float work array doubled the register footprint and collapsed occupancy (~45 ms/layer);
 streaming k twice (L1 hit) and q once restored it.  Measured **gdn core 170.7 -> 123.9 ms**
 (30 layers, 4.13 ms/layer); decode and MTP keep the float4/scalar kernels, non-128 heads fall
-back; tokens/stream unchanged on the 512-token prompt.
+back; tokens/stream unchanged on the 512-token prompt.  A 32-token chunked broadcast of
+`bt`/`g` (one lane per token + `select_from_group`) measured identical (123.4 ms) — the
+transcendentals are hidden, not the bottleneck — and was reverted.
 
 **Prefill phase split, current best (512-token chunk, warm, `PF_Q4_SEGTIME=1
 PF_Q4_SEGTIME_PF=1`, wait-serialized so relative only):** **1222.2 ms** device span (**~410 tok/s** dev; segtime bench r0 **398.7 t/s** after cb4 int8 DPAS; the earlier cell before cb4 DPAS was **1246.3 ms / 392 tok/s**); clean no-phase bench r0 **pp 1.30-1.37 s (375-395 t/s across boots)**, decode burst **71-72 ms**,

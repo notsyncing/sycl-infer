@@ -466,19 +466,30 @@ void attn_launch(queue & q, const float * qbuf, const float * gate, const void *
                         dot = dot4(qa, ka) + dot4(qb, kb4);
                     }
                     dot = sg_sum(dot, sgg) * scale;
-                    const float mnew = sycl::max(m, dot);
-                    const float e = sycl::exp(dot - mnew);
-                    const float corr = sycl::exp(m - mnew);
-                    l = l * corr + e;
-                    if constexpr (V8 || V4) {
-                        const auto * vs = kv_row_scales(vsc_base, unit, ko, head_dim);
-                        aa = fma4(va, e * (float)vs[lane / 8], mul4(aa, corr));
-                        ab = fma4(vb, e * (float)vs[4 + lane / 8], mul4(ab, corr));
+                    if (dot > m) {
+                        const float corr = sycl::exp(m - dot);
+                        m = dot;
+                        l = l * corr + 1.0f;
+                        if constexpr (V8 || V4) {
+                            const auto * vs = kv_row_scales(vsc_base, unit, ko, head_dim);
+                            aa = fma4(va, (float)vs[lane / 8], mul4(aa, corr));
+                            ab = fma4(vb, (float)vs[4 + lane / 8], mul4(ab, corr));
+                        } else {
+                            aa = fma4(va, 1.0f, mul4(aa, corr));
+                            ab = fma4(vb, 1.0f, mul4(ab, corr));
+                        }
                     } else {
-                        aa = fma4(va, e, mul4(aa, corr));
-                        ab = fma4(vb, e, mul4(ab, corr));
+                        const float e = sycl::exp(dot - m);
+                        l += e;
+                        if constexpr (V8 || V4) {
+                            const auto * vs = kv_row_scales(vsc_base, unit, ko, head_dim);
+                            aa = fma4(va, e * (float)vs[lane / 8], aa);
+                            ab = fma4(vb, e * (float)vs[4 + lane / 8], ab);
+                        } else {
+                            aa = fma4(va, e, aa);
+                            ab = fma4(vb, e, ab);
+                        }
                     }
-                    m = mnew;
                 }
                 if (fuse) {
                     // n_splits == 1: no partial buffer round-trip and no combine
@@ -537,29 +548,50 @@ void attn_launch(queue & q, const float * qbuf, const float * gate, const void *
                     }
                 }
                 dot = sg_sum(dot, sgg) * scale;
-                const float mnew = sycl::max(m, dot);
-                const float e = sycl::exp(dot - mnew);
-                const float corr = sycl::exp(m - mnew);
-                l = l * corr + e;
-                if constexpr (V8 || V4) {
-                    const auto * vs = kv_row_scales(vsc_base, unit, ko, head_dim);
+                if (dot > m) {
+                    const float corr = sycl::exp(m - dot);
+                    m = dot;
+                    l = l * corr + 1.0f;
+                    if constexpr (V8 || V4) {
+                        const auto * vs = kv_row_scales(vsc_base, unit, ko, head_dim);
 #pragma unroll
-                    for (int i = 0; i < head_dim / 32; i++) {
-                        float vv;
-                        if constexpr (V4) {
-                            vv = i4_ld(vp, lane + 32 * i);
-                        } else {
-                            vv = kv_ld(vp + lane + 32 * i);
+                        for (int i = 0; i < head_dim / 32; i++) {
+                            float vv;
+                            if constexpr (V4) {
+                                vv = i4_ld(vp, lane + 32 * i);
+                            } else {
+                                vv = kv_ld(vp + lane + 32 * i);
+                            }
+                            acc[i] = acc[i] * corr + vv * (float)vs[i];
                         }
-                        acc[i] = acc[i] * corr + e * vv * (float)vs[i];
+                    } else {
+#pragma unroll
+                        for (int i = 0; i < head_dim / 32; i++) {
+                            acc[i] = acc[i] * corr + kv_ld(vp + lane + 32 * i);
+                        }
                     }
                 } else {
+                    const float e = sycl::exp(dot - m);
+                    l += e;
+                    if constexpr (V8 || V4) {
+                        const auto * vs = kv_row_scales(vsc_base, unit, ko, head_dim);
 #pragma unroll
-                    for (int i = 0; i < head_dim / 32; i++) {
-                        acc[i] = acc[i] * corr + e * kv_ld(vp + lane + 32 * i);
+                        for (int i = 0; i < head_dim / 32; i++) {
+                            float vv;
+                            if constexpr (V4) {
+                                vv = i4_ld(vp, lane + 32 * i);
+                            } else {
+                                vv = kv_ld(vp + lane + 32 * i);
+                            }
+                            acc[i] = acc[i] + e * vv * (float)vs[i];
+                        }
+                    } else {
+#pragma unroll
+                        for (int i = 0; i < head_dim / 32; i++) {
+                            acc[i] = acc[i] + e * kv_ld(vp + lane + 32 * i);
+                        }
                     }
                 }
-                m = mnew;
             }
 
             if (fuse) {
