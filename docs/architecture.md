@@ -878,7 +878,7 @@ profile。完整契约见 [design/24-arch-modules.md](design/24-arch-modules.md)
 ## 14. 历史记录
 
 本节保存**已不再成立**的实现与数字；正文只描述当前代码。详细的单点测量档案在
-[PERFORMANCE.md §10](PERFORMANCE.md) 和各设计文档的“历史记录”节。
+[PERFORMANCE.md §11](PERFORMANCE.md) 和各设计文档的“历史记录”节。
 
 * **批量 decode 的 plan 桶**：旧实现只有 `{1,2,4,8,16}` 五个桶并向上取整，9 行会算 16 行、
   >16 行根本不算；现在 `tb ∈ 1..kMaxB` 每个行数一个桶，恰好算 `n_rows` 行（§9 不变量）。

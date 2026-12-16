@@ -140,7 +140,7 @@ docs/PERFORMANCE.md 11.5).
 
 ## Measured
 
-The current numbers are in `docs/PERFORMANCE.md` §11: 2× A770 AOT Release,
+The current numbers are in `docs/PERFORMANCE.md` §12: 2× A770 AOT Release,
 **4500-token prefill 11.0 s (408 tok/s)**, **174 ms/token decode**, and **2.6x**
 aggregate throughput on four concurrent rows.  `PF_INK_TIME=1` prints the phase
 breakdown (it waits the queues at each boundary); `PF_INK_DBG=1` prints
@@ -201,7 +201,7 @@ stream and the decode time are unchanged.
   int8 dense GEMM, the fused controller and the XMX attention path this is the
   default: 4500-token prefill 11.0 s (408 tok/s), decode 174 ms/token,
   2.6x aggregate on 4 concurrent rows.  `0` restores the scalar/CSR experts.
-  The current measured table is in `docs/PERFORMANCE.md` §11.
+  The current measured table is in `docs/PERFORMANCE.md` §12.
 
 ## Where the time goes vs qwen35moe
 

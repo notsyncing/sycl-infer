@@ -7,7 +7,7 @@ Every number here carries the conditions it was taken under, because a throughpu
 its conditions is not a number: a different `PF_*` switch selects a different kernel, and the
 same binary measures ~13 % apart on different days.  The tables are therefore written with the
 harness, the model and the layer split in the caption, and the commands that reproduce them are
-in [§8](#8-reproducing).
+in [§10](#10-reproducing).
 
 **Adding or changing a measurement?**  Update the table it belongs to **and** every sentence
 that quotes it (the README, a design doc, a code comment) in the same change - the rule is in
@@ -96,8 +96,8 @@ compare builds with; the server's is the number a user feels.
 | Qwen3.8-27B | `Qwen3.8-27B-UD-Q4_K_M.gguf` | `qwen35` - dense | two cards: `--layer-map 0-31:gpu.0,32-63:gpu.1` |
 | Qwen3.6-35B-A3B | `Qwen3.6-35B-A3B-UD-Q4_K_M.gguf` | `qwen35moe` - routed MoE, 256 experts, 8 active | two cards: `--layer-map 0-19:gpu.0,20-39:gpu.1` |
 | Qwen3.8-Flash-Next | `Qwen3.8-Flash-Next-UD-Q4_K_XL-0000N-of-00004.gguf` | `qwen4exp` - HC + PLE + QSA, 512 routed experts (top-10) | two cards; host-resident expert bank (§4.4) |
-| Qwen4-35B-A3B | `Qwen4-35B-A3B-UD-Q4_K_M-0000N-of-00002.gguf` | `qwen4exp` - HC + PLE + QSA, 40 layers + bundled NextN, 256 experts (top-8), merged tensors | two cards; 40/40 layers x 256/256 experts resident at 1M i4 KV (§4.4.3.1a) |
-| MinerU2.5-Pro-2605-1.2B | `MinerU2.5-Pro-2605-1.2B-*.gguf` + mmproj | `qwen2vl` - dense Qwen2-VL decoder | one card (§7.4) |
+| Qwen4-35B-A3B | `Qwen4-35B-A3B-UD-Q4_K_M-0000N-of-00002.gguf` | `qwen4exp` - HC + PLE + QSA, 40 layers + bundled NextN, 256 experts (top-8), merged tensors | two cards; 40/40 layers x 256/256 experts resident at 1M i4 KV — see §5 |
+| MinerU2.5-Pro-2605-1.2B | `MinerU2.5-Pro-2605-1.2B-*.gguf` + mmproj | `qwen2vl` - dense Qwen2-VL decoder | one card (§8.4) |
 
 The 27B and the 35B do not fit on one 16 GB card, so the two-card split is not an optimisation
 for them - it is the only way to run them at all.
@@ -119,7 +119,7 @@ here as a scale reference.
 21.1 GiB of weights, `--layer-map 0-19:gpu.0,20-39:gpu.1`. The GGUF bundles the model's own
 NextN head (`blk.40.nextn.*`).  The speculative path runs after the recurrent-state fix (an
 8-token `--mtp 4 --max-slots 4` run is coherent), but no MTP throughput cells have been measured
-for this model; see [§6.1](#61-mtp--the-models-own-nextn-head).
+for this model; see [§7.1](#71-mtp--the-models-own-nextn-head).
 
 ### 4.1 By context depth, one stream
 
@@ -174,7 +174,7 @@ is the current-default measurement.
 2026-11-28 on the current default — both A770 prefill defaults on: tiled expert GEMM
 (`moe.tiled=1`) and grouped-u4 gate/up (`PF_MOE_GRP_U4_PF=1` after the fused-plane fix) — with
 the same Release AOT `acm-g10`, oneDNN 2026.1, i8 KV, `PF_PREFIX_CACHE=0` core as §4.1.  The
-pre-tiled curve is in [§10](#10-history-superseded-cells-and-builds).  Grouped-u4 is
+pre-tiled curve is in [§11](#11-history-superseded-cells-and-builds).  Grouped-u4 is
 confirmed active: at N=1 the default prefills 384 tokens in 0.414 s (928.2 tok/s) against 0.678 s
 (566.3 tok/s) with `PF_MOE_GRP_U4_PF=0`, same first-step argmax 3575; the tiled path prints 37
 `[tiled]` lines under `PF_MOE_TILED_DBG=1` (BM=32).  Grouped-u4 is prefill-only, so decode at
@@ -194,7 +194,7 @@ N=1 matches §4.1's ~44.6 tok/s.
   shape), rows 3-4 cost 4.05 ms each, rows 5-8 2.29 ms, rows 9-16 6.74 ms and rows 17-32
   6.21 ms each.  The 9-to-16 segment is the routed experts' decode path: the weight re-read
   factor is `ceil(pairs/M)` per expert, so the rows landing on the same experts re-read their
-  weights.  The older build's curve is in [§10](#10-history-superseded-cells-and-builds).
+  weights.  The older build's curve is in [§11](#11-history-superseded-cells-and-builds).
 * **The prefill rate rises with N up to 16, then falls** (928 tok/s at N=1 → 1 236 at N=2 →
   1 453 at N=4 → 1 588 at N=8 → 1 674 at N=16, then 1 294 at N=32) — the grouped-u4 path
   removes the old nearly flat 560–568 tok/s ceiling.  N=32 is a single rep, so its rate still
@@ -203,14 +203,14 @@ N=1 matches §4.1's ~44.6 tok/s.
 
 ### 4.3 Batched at depth 16 384
 
-Also from the build before the tiled default; see [§10](#10-history-superseded-cells-and-builds).
+Also from the build before the tiled default; see [§11](#11-history-superseded-cells-and-builds).
 
 | N | prefill | decode (aggregate) | ms/step |
 |---|---:|---:|---:|
 | 8 | 1 429.8 tok/s (8 × 16 256 tok, 90.955 s) | 76.42 tok/s | 104.68 |
 
 This cell predates the tiled default and is not directly comparable to §4.2's current N=8
-(136.11 tok/s, 58.78 ms/step); the older same-depth comparison (§10) showed batched decode
+(136.11 tok/s, 58.78 ms/step); the older same-depth comparison (§11) showed batched decode
 about 24 % slower at 16k than at 512, because eight rows' worth of attention over a 16k KV
 costs extra step time.
 
@@ -276,7 +276,7 @@ own count, `PF_Q4_PERDEV_R`), and a larger budget lands on the same fit rather t
 The **fused u4 gate/up bank is skipped for this file** - the whole set needs 19000/28000 MiB and
 does not fit beside the KV pool on 16 GB cards (`needs X MiB, only Y MiB free - keeping the raw
 routed experts`), so routed gate/up run the raw grouped-dp4a kernels.  The same bank does pack on
-the 35B (4.4.3).  The opt-in on-demand u4 slot bank (`PF_Q4_U4_STAGE`) is experimental and, at
+the 35B (§5).  The opt-in on-demand u4 slot bank (`PF_Q4_U4_STAGE`) is experimental and, at
 ~5-10 GB/s/card, slower; see below and AGENTS.md.
 
 **On-demand u4 on a high-bandwidth link (estimated, not measured).**  Moving the miss experts
@@ -385,7 +385,72 @@ attention ~14, indexer/update ~8, copies ~5).  The i8 sparse 480-token prefill c
 against the device path's 8.5 s.  The default/recommended f16 device path is unchanged by the
 mirror removal.
 
-#### 4.4.3 Qwen4-35B-A3B — the 35B `qwen4exp` variant
+### 4.5 On the Arc 140V (Lunar Lake), one card
+
+`--layer-map 0-39:gpu.0`, i8 KV, `PF_W4_GROUP=32 PF_W4_ALL=1 PF_PREFIX_CACHE=0`, u4 dense + u4
+LM head + the resident u4 gate/up bank and the down int8 bank (the `PF_MOE_BANK_AUTO` governor
+keeps both only when they fit; see [AGENTS.md](../AGENTS.md) *Long context on the Arc 140V*).
+Prefill is the `e2e_ttft` of a prose prompt minus the first token; decode is the SSE
+chunk-to-chunk rate, 32-vs-288 differencing, temperature 0.
+
+| cell | prefill | rate | decode | vs OVMS |
+|---|---:|---:|---:|---:|
+| 3.4k prompt | 5.35 s (best of 3, warm) | **641 tok/s** | ~30 tok/s | 1.17x / 0.76x |
+| 11.5k | 21.3 s | ~540 tok/s | ~23 tok/s | 1.14x / 0.68x |
+| 24k | 51.6 s | ~466 tok/s | ~19 tok/s | 1.17x / 0.70x |
+
+The 11.5k/24k prefill cells predate the `moe.gu_tile=32`/`dn_tile=96` sweep (-4.6% at 3.4k), so
+the shipped build is a little faster than the column.  OVMS (OpenVINO GPU plugin, int4 group-64
+everywhere, FP32 MatMuls) is **~550 tok/s at 3.4k** / 473 @11.5k / 398 @24k: the prefill is
+**1.14-1.23x** the reference engine and the decode is **0.68-0.76x**, because our per-token
+stream is 2.07 GB of mostly 0.625 B/w u4 against its ~0.54 B/w int4 plus a smaller non-stream
+share.  Decode's own split: dense 1.20 GB (13 ms), routed bank 0.87 GB (11 ms), GDN 2.0 ms
+(state floor), router 1.1, attention 0.7, norm 0.6 and ~4-5 ms host/launch/sampling - 70% of the
+step is the weight stream at 87-92 GB/s of the 107.4 GB/s measured peak.
+
+Context capacity on this part is in [AGENTS.md](../AGENTS.md) *Long context on the Arc 140V*
+(the device's 28.12 GiB is not enforced by Level Zero; 448k at i8 / 896k at i4 are the safe
+maxima, 262k the trained window).
+
+#### 4.5.1 The 35B deployed with the vision projector and 8 slots
+
+`Qwen3.6-35B-A3B-UD-Q4_K_M.gguf` + `mmproj-BF16.gguf`, one Arc 140V, inside the project worker
+image (Ubuntu 26.04 runtime, AOT `lnl`): `--layer-map 0-39:gpu.0 --ctx 16384 --kv-type i8
+--max-slots 8 --cpu-threads 8`, `PF_W4_ALL=1 PF_PREFIX_CACHE=0`, OpenAI server on `:8080`. The
+`PF_MOE_BANK_AUTO` governor keeps the u4 gate/up bank and keeps the down plane **raw** here:
+vision (866 MiB), 16k KV and 8 recurrent-state slots do not fit both banks, and the shed is the
+documented +13.7% prefill cost, not a regression.  The deployed image is `lnl-aot-2026.2`, and
+its text and image APIs work.
+
+| cell | measured |
+|---|---:|
+| 3.4k prose prompt, warm | **546.4 tok/s** (first request 434.7 tok/s) |
+| 10.3k prose prompt (10 273 tokens), warm | **522.6-523.9 tok/s** |
+| short-prompt decode | **30.5 tok/s** (3.4k) / **27.1-27.2 tok/s** (10.3k) |
+| 8 concurrent text requests | **44.4 tok/s aggregate** (4: 32.5) |
+| 2 concurrent image requests | both correct (`hello`, `red`), 18.6 s wall |
+
+**The 641 tok/s both-bank figure is not reachable with image input on this part**: keeping both
+banks leaves ~1.5 GiB and the 866 MiB projector plus activations turns the shared-memory
+overcommit into `UR_RESULT_ERROR_DEVICE_LOST`, which is the failure mode AGENTS.md warns about.
+The governor sheds the down plane here, at the documented 13.7% prefill cost.
+
+Image results on the same build: a 768x768 rendered word reads correctly (`WORLD`, `HELLO` ->
+`hello`); a 1024x1024 three-line image reads `Hello World 2025` where the rendered text is
+`HELLO / WORLD 2026 / QWEN TEST`. That is **not an engine bug**: a CPU `llama-mtmd-cli`
+reference on the same GGUF + mmproj also read the first two lines only and invented the third
+(`HELLO`, `WORLD`, `WORLD`), so the remaining error is the Q4_K_M model.  A 384x384 image (144
+merged tokens) is below the model's reliable grounding floor and misreads; llama.cpp prints the
+same warning and recommends >=1024 image tokens.  The Qwen3-VL preprocessing floor is now the
+official `shortest_edge = 65536` (`vision_hparams::min_pixels`), which is not enough to upscale
+a 384x384 image (147k pixels) but is the correct reference value for smaller inputs.
+
+This deployment is the first image test of the Qwen3.5-family text path on this part and it
+found the interleaved/blocked M-RoPE discriminator bug recorded in [AGENTS.md](../AGENTS.md)
+*Invariants and gotchas*: with the old heuristic the same 768x768 `WORLD` image read `VOWEL`,
+and a 384x384 `WORLD` read `BQ`.
+
+## 5. Qwen4-35B-A3B — the 35B `qwen4exp` variant
 
 `Qwen4-35B-A3B-UD-Q4_K_M` (2 shards, 22.6 GiB, `general.architecture = qwen4exp`): the smaller
 sibling of Qwen3.8-Flash-Next with the same HC + PLE + QSA forward but 40 trunk layers + a
@@ -396,221 +461,130 @@ top-8 (expert_ff 512), and (unlike the 104 GiB file) **merged tensors**: `attn_q
 interior-view `wt` slices.  Expert types vary per layer: gate/up IQ4_XS on 0-7, Q4_K on 8-31,
 Q5_K on 32-39; down Q5_K on 0-31 (Q5_1/Q8_0 elsewhere) and Q6_K on the last eight.
 
-**Shipped configuration** (2x A770, AOT Release, `PF_PREFIX_CACHE=0`): the layer map is the
-profile's auto split (`0-16:gpu.0,17-39:gpu.1` from `policy.md_split_tiers`), `--moe-vram-mb 22000`
-(full residency: all 256 experts resident, static identity slot map, zero per-chunk expert
-re-upload), `--engram-ram-mb 20000`, and KV auto by context (f16 <= 64k, i8 > 64k, i4 > 256k; an
-explicit `--kv-type` wins).  Every one of these defaults is declared in the model profile
-(`policy.*`), so it does not leak to another model or size; each remains overridable by its `PF_*`
-A/B.  The full change log - the per-step campaigns, their gates and their dead ends - is in
+**Measured configuration** (2x A770, AOT Release `acm-g10`, oneDNN 2026.1): `--max-slots 1`,
+`--engram-ram-mb 65536`, `PF_PREFIX_CACHE=0`, `PF_HEAD_U4=0`, `PF_MOE_DOWN_I8=0`,
+`PF_Q4_DEC_GRAPH=0`, the deployment's balanced `0-19:gpu.0,20-39:gpu.1` map, and KV auto by
+context (f16 <= 64k, i8 > 64k, i4 > 256k; an explicit `--kv-type` wins).  Without
+`--moe-vram-mb` the profile's `auto_capacity` fills each card: every cell below holds
+**40/40 layers x 256/256 experts** (static identity slot map) and packs the u4 gate/up bank.
+The deployment's 1M-context cell uses i4 KV (5120 MiB total) and declines the u4 bank (its
+~1.0 GiB extra does not fit beside the KV and QSA scratch) while keeping the full raw bank
+resident.  `PF_Q4_DEC_GRAPH=0` is the direct-decode setting: with the shared oneDNN int8 dense
+store the recorded command graph replays at 46-70 ms/step against 39-45 ms/step direct here.
+The full change log - the per-step campaigns, their gates and their dead ends - is in
 [design 18](design/18-qwen4exp.md); this section keeps the measured result.
 
-### 4.4.3.1 By context depth, one stream
+### 5.1 By context depth, one stream
 
-Warm (a repeat in the same process; the first prefill of a process also calibrates the expert bank
-and is ~0.2 s slower).  `dev/bench_conc` shape: engine `prefill_text` then one `decode_batch` per
-step.
+Warm (best of two reps in one process; the first prefill of a process also calibrates the expert
+bank and is ~0.2 s slower).  `dev/bench_conc` shape: engine `prefill_text` then one `decode_batch`
+per step; depth = prompt + 128 generated tokens, prompt = depth - 128; `ctx = depth + 1024`, so
+the 65 536 row takes the profile's i8 tier once `ctx > 65 536` (the 512-16 384 rows are f16).
 
-| depth | KV | prefill | decode | ms/step |
-|---:|:--:|---:|---:|---:|
-| 512 | f16 | 906 tok/s | 29.10 tok/s | 34.37 |
-| 2 048 | f16 | 991 tok/s | 25.37 tok/s | 39.42 |
-| 4 096 | f16 | 799 tok/s | 24.15 tok/s | 41.40 |
-| 16 384 | f16 | 682 tok/s | 23.64 tok/s | 42.30 |
-| 65 536 | f16 | 651 tok/s | 23.37 tok/s | 42.78 |
-| 131 072 | i8 | 479 tok/s | 14.34 tok/s | 69.75 |
+| depth | ctx | KV | prefill | decode | ms/step |
+|---:|---:|:--:|---:|---:|---:|
+| 512 | 1 536 | f16 | 719.8 tok/s | 25.46 tok/s | 39.27 |
+| 2 048 | 3 072 | f16 | 915.5 tok/s | 23.92 tok/s | 41.80 |
+| 4 096 | 5 120 | f16 | 735.0 tok/s | 23.41 tok/s | 42.72 |
+| 16 384 | 17 408 | f16 | 640.1 tok/s | 23.06 tok/s | 43.38 |
+| 65 536 | 66 560 | i8 | 626.4 tok/s | 23.08 tok/s | 43.33 |
+| 131 072 | 132 096 | i8 | 526.9 tok/s | 22.42 tok/s | 44.61 |
 
-The 2k prefill peak is chunk amortisation (the default chunk is 512 tokens, so 512 is one chunk
-and 2k is four that share the warm expert bank).  Decode is **flat with f16** (34 -> 43 ms from 512
-to 64k) and decays with **i8** (i8 dequantizes KV per key in the ungraphed attention; 128k is
-70 ms).  That i8 decay - not the QSA selector - is why 128k is slower than 64k; the profile keeps
-f16 up to 64k for exactly this.  A `qwen4exp` forward is `max_decode_rows 1` and serialises rows
-(N=2 measures 261 ms/step), so only the one-stream column is meaningful.
+Prefill peaks at 2k (915.5 tok/s) on chunk amortisation and falls to 626/527 tok/s at
+64k/128k as the per-token QSA selector/attention work grows with depth.  Decode is flat across
+the range (39.3 -> 44.6 ms from 512 to 128k): the i8 tier no longer decays because the QSA
+device attention/selector path now accepts i8 and i4 as well as f16 (`qsa_attention` device
+prefill/decode + `qsa_pf_sel_ensure` accept the scale plane).
 
-### 4.4.3.1a 2x A770 deployment (full residency at 1M, measured 2026-12-16)
+**By concurrency, at depth 512.**  Same configuration, `dev/bench_conc` N slots, each a fresh
+384-token prompt, 128 decode steps, best of two reps (N=32 also two reps); `ctx` is
+`N*(384+128)+1024` (f16 for all rows) and `max_slots=N`.  Decode is the aggregate across N rows;
+`ms/step` is one N-row forward; marginal row is `(ms/step(N) - ms/step(N/2)) / (N - N/2)`.
+Every row keeps the full 40/40 x 256/256 bank and u4 bank.
 
-The configuration this box runs: 1M `--ctx` with the exact per-token KV
-(i4 tier above 256k: 5120 MiB at 1M), `--max-slots 1`, balanced
-`0-19:gpu.0,20-39:gpu.1`, `PF_HEAD_U4=0`, `PF_MOE_DOWN_I8=0`, prefix cache off
-(deployment env), and no MTP (its ~1 GiB draft weights/KV ring do not fit
-beside the full-resident 35B at 1M; MTP stays opt-in at a smaller `--ctx` and
-its model-owned readout now uses the shared int8 head).
+| N | prefill | decode (aggregate) | ms/step | marginal row |
+|---:|---:|---:|---:|---:|
+| 1 | 720.0 tok/s | 25.52 tok/s | 39.19 | - |
+| 2 | 715.2 | 26.79 | 74.66 | 35.47 ms |
+| 4 | 709.7 | 45.35 | 88.21 | 6.78 ms |
+| 8 | 709.2 | 71.87 | 111.32 | 5.78 ms |
+| 16 | 708.0 | 103.26 | 154.95 | 5.45 ms |
+| 32 | 709.0 | 133.04 | 240.53 | 5.35 ms |
 
-The complete trunk except the engram table is resident: **40/40 layers hold all
-256/256 routed experts**.  This became possible by removing duplicated dense
-storage and fixing the bank/QSA memory accounting:
+Decode aggregate grows 25.5 -> 133.0 tok/s (5.2x at N=32) while the marginal row settles at
+5.4-5.8 ms from N=8 up; the second row pays most of the jump (35.5 ms) before the 4-to-8 row
+shape amortises the weight reads.  Prefill is flat at ~709-720 tok/s across N.  These cells
+drive the engine's N-row `decode_batch` directly; the qwen4exp profile still declares
+`policy.max_decode_rows = 1`, which is what the server scheduler uses unless that policy is
+overridden.
 
-| change | effect on 2x A770 |
-|---|---|
-| qwen4exp profile `rep.dnnl_int8=true`, `raw_gemv_decode=false`; decode reads the oneDNN int8 store (`gemv`, `gemv_many`, HC up, MTP head) and the raw dense upload is skipped (merged views checked per view) | frees ~1.42 GiB on gpu.0 and ~0.94 GiB on gpu.1 (the raw layer copy + raw LM head) |
-| `setup_moe_u4_bank` prices the full hot bank as `n_expert * slot` and includes non-u4 layers; `q4_alloc_banks` no longer double-subtracts the already-allocated KV; reserve is 128 MiB (`PF_Q4_BANK_RESERVE_MB`) | at 1M the u4 gate/up bank is correctly declined on both cards (`needs 6400 / 3840 MiB`) and the raw full-resident bank fits; at <=2k ctx the u4 bank packs and is ~15% faster in prefill |
-| QSA device scratch + slot-0 selector pools preallocated before `q4_alloc_banks` | the bank is sized against the real long-context QSA footprint (320 MiB/card pools + ~80 MiB scratch at 1M) instead of pushing it lazily into an OOM |
-| `partials_dec` rows = `max(state_slots_, 8)` instead of `kMaxB`; qwen4exp caps dense prefill `n_splits` at 4 | saves ~91 MiB + ~193 MiB per card at `--max-slots 1` |
-| QSA device prefill selector / device attention / decode selector accept i4 KV (not only f16/i8); prefill split count is occupancy-matched (`~dec_splits / wave`, rounded to 8) and wave default is 8 | i4 long context no longer falls back to the host selector/attention (~2x QSA attention speedup: 1412 -> 106 ms per 1k chunk at 3k depth) and 18k prefill goes 440 -> 558 tok/s |
-
-Measured on the final build (2x A770, i4 KV, full-resident raw experts, exact
-per-token KV): prefill **601 tok/s** on a
-3 129-token prompt (chunk rates 594/665/637) and **558 tok/s** on an 17 894-token
-prompt (~32 s); short-prompt decode **~32 ms/token** (14.9 + 16.1 + head ms;
-decode graph unchanged).  Driver-visible free memory after load: ~490 MiB on
-gpu.0 (with `PF_HEAD_U4=0`) and ~130 MiB on gpu.1.  Prefix-cache VRAM tier in
-the multi-device path allocates host USM (not device VRAM), so the default
-128 MiB checkpoint pool does not compete with the bank.
-
-The old 2026-12-15 cells (u4 bank on, ~160 experts/card, 1M prefill 2.6 h) are
-superseded by this configuration.
-
-### 4.4.3.2 Where the time goes vs the hardware roofline
+### 5.2 Where the time goes vs the hardware roofline
 
 Model weight bytes (decoded): **20.7 GB experts + 2.05 GB dense + 0.89 GB head = 23.6 GB**.
 `dev/bench_bw` on one A770 sustains **220 GB/s pure-read (310 GB/s vectorized, 393 GB/s D2D)**.
 
 * **Decode reads 3.59 GB/token** (top-8 experts 0.65 + dense+head 2.94), 1.79 GB/card.  The
-  memory roofline is **~6-8 ms/step**; the measured **34-43 ms** is **~5x off** and
-  **launch/queue-bound**, not bandwidth-bound: ~800 small kernels a token, un-graphed.  The
-  recorded decode command graph (`policy.decode_graph`) cuts host CPU 48 -> 28 ms/step; it is
-  wall-neutral on an idle pair (the step is device-bound) but faster under CPU pressure (2-core
-  taskset 36.1 -> 34.1 ms).  qwen35moe replays a 3-phase graph at ~0 CPU/token, which is why it is
-  ~22 ms.
+  memory roofline is **~6-8 ms/step**; the measured **39-45 ms** is **~5x off** and
+  **launch/queue-bound**, not bandwidth-bound.  The qwen4exp profile's decode graph
+  (`policy.decode_graph`) is not used in these measurements: after decode moved to the shared
+  oneDNN int8 dense store, graph replay measured 46-70 ms/step against 39-45 ms/step direct on
+  an idle pair, so the deployment runs `PF_Q4_DEC_GRAPH=0` until the graph path is recosted.
 * **GPU overlap is a no-go for this model; the time is a serial two-card chain.**  Per-card spans
-  run one after the other, and a rebalanced map (`0-21/22-39`, `0-16/17-39`) measures 34.0/34.5 vs
-  34.2 ms - the total is invariant, as a serial sum must be.  A per-phase ablation prices one step
-  at: dense GEMV 9.8 ms, token mixer 3.6, routed experts 4.5, shared expert 2.05, PLE 1.5, HC
-  elementwise 2.7, LM head 1.75, residual ~10-12 ms.  Expert-parallel is a no-go (experts are 13%
-  and the per-layer handoff/reduce eats the ~2 ms it halves); pipelining cannot overlap one
-  dependency chain; tensor-parallel is the only path but caps ~1.4-1.5x and needs K-split GEMV +
-  head-offset mixer + HC channel split + a reduction per sub-layer.  Full analysis in
+  run one after the other, and the total is invariant under map rebalancing at a fixed bank, as a
+  serial sum must be.  Expert-parallel is a no-go; pipelining cannot overlap one dependency
+  chain; tensor-parallel is the only path (K-split GEMV + head-offset mixer + HC channel split +
+  reduction per sub-layer).  Full analysis in
   [design 18 §7.4](design/18-qwen4exp.md#74-decode-gpu-overlap-measured-blocker-2026-12-10).
-* **Prefill is expert-bound.**  The expert GEMM reads all 256 experts per chunk (raw, 20.7 GB) at
-  **~22 GB/s** - 10x below the card - which is the grouped-dp4a kernel's limit on the raw
-  Q4_K/Q5_K/IQ4_XS layout (32 B per 8-lane group).  qwen35moe reads a **u4** bank (half the bytes,
-  128 B loads) through `moe_grp_u4_launch`, which is its prefill edge.  Closing this needs a u4
-  prefill GEMM over the bank (not done here); the decode is separately bound and would need a
-  cellable decode graph.
+* **Prefill is expert-bound.**  The routed-expert GEMM reads the expert set on every chunk; the
+  measured single-stream prefill is 915 tok/s at 2k and 527-626 tok/s at 64k-128k, with the u4
+  gate/up bank packed in every measured cell.  At 1M only the raw bank fits, so closing the
+  remaining prefill gap needs a faster raw/u4 expert GEMM rather than a wider KV pool.
 
-### 4.4.3.3 Long context: QSA prefill selector, decode selector, pooled KV, 1M
+### 5.3 Long context: exact per-token KV, QSA device paths, 1M residency
 
-**Prefill selector on the device** (`policy` default; `PF_QSA_PF_SEL_DEV=0` restores the host).
-The host path drained the queue between every attention layer's rope and `wo` and ran a BF16
-indexer GEMV, a per-row score and a host top-k while the card idled.  The device path runs the
-indexer (SLM activation, sub-group per row), the parallel ring/pool update, a 32-lane per-row
-score and the per-row radix top-k, feeding the gather/attention with no host round-trip.  Same
-map, f16:
+The pooled main K/V experiment (`policy.qsa_pool`) was removed: the profile and this deployment
+keep **exact per-token KV** for every attention layer.  The sparse attention still selects
+`idx_top_k = 2048` pools of `idx_kpool = 4` indexer keys per query; the selected pools' full
+per-token K/V cells are attended.
 
-| depth | host selector | device selector |
-|---:|---:|---:|
-| 16 384 | 531 tok/s | **682 tok/s** |
-| 65 536 | 473 tok/s | **651 tok/s** |
+QSA has three device-side pieces used from ~2k depth upward: the parallel indexer update/top-k
+selector (prefill selector `qsa_pf_sel_ensure`, decode selector `qsa_idx_slot_ensure` above
+`policy.qsa_sel_dev_depth = 16384`), the compact-pool gather, and the attention itself.  All
+three now accept **f16, i8 and i4** KV (the gather carries the per-32 fp16 scale plane for
+i8/i4); before this change i4 spilled to the host path at long contexts.  The prefill wave
+uses 8 rows and an occupancy-matched split count (`dec_splits / wave`, rounded to 8), which
+removed the 3x sparse-prefill penalty of reusing the decode grid.  At 1M the device scratch
+(~64 MiB staged selector pool + compact caches) and slot-0 selector pools (5 attention layers
+per card x 64 MiB at 1M) are preallocated before the expert bank so the bank is sized against
+the real footprint.
 
-At 128k the selector must run on **i8** KV (f16 OOMs on capacity); the gather is dtype-generic
-(i8/i4 per-32 fp16 scale plane, `qsa_half_trunc` reproduces ggml's f16 truncation so the device
-pool is bit-identical), and past ~80k only the current layer's pool is staged to one per-device
-f16 buffer in 16-row tiles (a per-layer f16 pool does not fit beside the i8 KV + full-residency
-bank).  128k prefill is **479 tok/s** (was 63.7 tok/s on the host path, whose cost was the host
-re-scoring the whole pool per row).
+**1M context fits fully resident on 2x16 GB:** with `--ctx 1048576` the profile selects i4 KV
+(5120 MiB total), the bank holds all 256 experts on all 40 layers in the raw store, and the
+device keeps ~490 MiB free on gpu.0 (`PF_HEAD_U4=0`) and ~130 MiB on gpu.1 after the QSA
+preallocation.  `--max-slots 1` is required for 1M (extra slots would need extra per-layer
+selector pools at that depth).
 
-**Decode selector at depth** (`policy.qsa_sel_dev_depth` = 16384; `PF_QSA_SEL_DEV_DEPTH` overrides,
-`PF_QSA_SEL_DEV=1` forces device, `=0` host everywhere).  The host decode selector is O(depth): it
-rescores and top-k's every visible pool per attention layer per token.  The device selector is
-O(1) host-side but its chain competes with the MoE, so it only wins once the host scan dominates.
-Same model, host vs device, ms/step:
+### 5.4 Residency and memory knobs
 
-| depth | host | device |
-|---:|---:|---:|
-| 3 600 | 40.4 | 42.2 |
-| 16 384 | 44.1 | **41.0** |
-| 32 768 | 49.5 | **43.9** |
-| 65 536 (f16) | 58.0 | **41.7** |
-| 131 072 (i8) | 73.0 | **62.2** |
+With `policy.auto_capacity = true` and no `--moe-vram-mb`, the expert bank is filled to each
+card's free memory: on a 1M-context deployment the u4 gate/up bank is declined because its
+fused store adds ~1.0 GiB over the raw Q4_K/IQ4_XS gate/up and does not fit beside the KV/QSA
+footprint; the raw bank still holds 40/40 x 256/256 experts.  At the <=128k contexts measured
+above the u4 bank fits and is packed (log: 20 layers on gpu.0, 12 on gpu.1).  `--moe-vram-mb`
+remains an upper ceiling on the bank, and `PF_Q4_BANK_RESERVE_MB` sets the margin left for the
+driver/primitives (default 128 MiB).  `partials_dec` is sized by `max(state_slots, 8)` and the
+dense prefill split count by the dense-equivalent depth (n_splits capped at 4); together these
+reclaimed ~280 MiB/card at `--max-slots 1`.
 
-16k is the measured crossover (0.8 ms slower at 4k), so the profile switches there.
+### 5.5 MTP / NextN speculative decode
 
-**Pooled main K/V** (`policy.qsa_pool`; `PF_QSA_POOL=0` is the A/B).  Past `idx_top_k` a QSA layer
-stores one main K/V per `idx_kpool` tokens instead of every token (`qsa_pool_store_launch`); the
-dense region (`pos < idx_top_k`) keeps the exact per-token paged path, sized from
-`policy.kv_dense_tokens`.  Same binary (**with the host decode selector** - the pooling A/B
-predates the device-selector default), `MVMB=4000` (1.9 GiB bank), map `0-16/17-39`, pooled vs
-full per-token:
-
-| cell | pooled pp | pooled tg | per-token pp | per-token tg |
-|---|---:|---:|---:|---:|
-| 16k | 342.1 | 19.05 (52.5 ms) | 351.7 | 19.58 (51.1 ms) |
-| 64k | 332.3 | 13.96 (71.6 ms) | 308.5 | 4.74 (210.8 ms) |
-| 128k | 281.9 | 13.92 (71.9 ms) | 254.6 | 4.34 (230.5 ms) |
-| **1M** | **174.2** | **3.24 (309 ms)** | OOM (does not fit with the bank) | - |
-
-Pooled is ~3% slower at 16k (the store cost; no memory pressure), then wins as the per-token KV
-crowds the bank: **+8/+11% prefill and 2.9-3.2x decode** at 64k/128k.  **1M footprint** (i4, kp=4,
-8193 pooled blocks/layer): pooled main K/V 64 MB K + 64 MB V per attention layer = 128 MB/layer,
-**~0.54 GB on gpu0** (4 attention layers) + **~0.82 GB on gpu1** (6), plus ~84 MB of scale planes;
-the per-token dense pool is 10 MB and the staged selector pool ~64 MB/device.  The full per-token
-1M i4 KV would be ~2.6 GB/card, which does not fit beside the bank on a 16 GB card.  The 1M
-prefill completed in **100.3 min** (1,048,560 tokens, full bank, no OOM): the selector scores
-every pooled indexer key per row (O(depth) per token, O(depth^2) over prefill), and at
-`MVMB=4000` the routed experts are streamed over PCIe (4.4.3.4), so the cumulative rate decays
-from ~315 tok/s on the first chunk to **174 tok/s** over the run.
-
-**1M decode, measured** (32 greedy steps): **258.5 ms/step at `MVMB=4000`** (old top-k) and
-**251.3 ms/step = 3.98 tok/s at `MVMB=16000` with the parallel exact top-k** - the best 1M decode.
-At the same bank the parallel top-k takes **291 -> 251 ms (1.16x)**, and it is *exact* (byte-identical
-`sel`), so this is pure de-costing, not approximation; the bank alone did not help decode (291 ms at
-16000 with the old single-work-group top-k).  Decode is still **selector-bound**: the device selector
-is O(depth) on the card (41.7 ms at 64k -> 62.2 at 128k -> ~250 at 1M), and after the exact top-k the
-remaining term is the **score scan** (262k pools x 128 dim x heads).  Expert streaming is not the wall
-(16k decode moves only 41.4 -> 47.0 ms across `MVMB` 22000 -> 4000).  Going below ~250 ms needs an
-*approximate* hierarchical score (the top-k is already exact); the exact path is the safe default.
-
-### 4.4.3.4 Long-context prefill: the PCIe-stream residency knee (and the 1M bank)
-
-An earlier 1M cell ran `MVMB=4000` (44 of 256 experts/layer, 1.9 GiB bank) as a conservative guess;
-there the prefill re-streamed the non-resident experts from pinned host USM over PCIe every chunk
-(174.2 tok/s).  **That guess was too conservative - 1M fits far more bank.**  A 1M-sized footprint
-takes `MVMB=16000` (178 slots/layer, 7.8 GiB, >2 GB free/card) and even `MVMB=22000` (245/256 slots,
-10.8 GiB, but only ~0.4 GB free on gpu1).  Re-running the full 1M at `MVMB=16000` gives **pp 228.5
-tok/s (vs 174.2, 1.31x)**; decode is 291 ms with the old top-k and **251 ms** with the parallel exact
-top-k (4.4.3.3).  Below the knee prefill is PCIe-bound, above it compute-bound.
-
-A warm 16k `MVMB` sweep (same map, f16, KV resident) isolates the knee:
-
-| `MVMB` | bank | prefill | decode ms/step |
-|---:|---|---:|---:|
-| 22000 | full residency | 700 tok/s | 41.4 |
-| 16000 | | 700 tok/s | 41.1 |
-| 12000 | | 675 tok/s | 42.3 |
-| 8000 | | 529 tok/s | 43.7 |
-| 4000 | 44/layer | **341 tok/s** | 47.0 |
-
-Prefill nearly doubles (341 -> 700 tok/s) from `MVMB=4000` to `12000` with identical compute - the
-deficit is entirely the expert stream.  A pinned-USM host->device microbenchmark on this box
-measures only **~5.2 and ~10.0 GB/s** H2D across the two cards (PCIe 3.0 x8 and x16), so streaming
-~7-10 GB of experts per 512-token chunk costs ~1-1.5 s - exactly the ~341 tok/s regime.  The knee is
-~10-12 GiB of bank, and with pooled KV a 1M cell has room to clear it: `MVMB=16000` is a safe
-long-context default (a run flag, not a profile field), not the 4000 that was shipped first.
-
-### 4.4.3.5 MTP / NextN speculative decode (short-context win)
-
-The 35B bundles the NextN draft block; `--mtp N` runs speculative decode on the model-owned direct
-path (device draft 4-5 ms/token, a `q4_forward(mode=2, N+1)` verify with exact GDN/conv/PLE
-rollback, and the decode-shaped expert kernels so the verify is not the M=8 prefill tile).  MTP vs
-plain, unique prose, same config both sides (2x A770, dense, `MVMB=16000`, Q8_0 sidecar):
-
-| depth | best k | acc/cycle | MTP ms/tok | plain ms/tok | ratio |
-|---:|---:|---:|---:|---:|---:|
-| 256 | 4 | 2.90 | 24.1 | 35.3 | **1.47x** |
-| 536 | 3 | 2.00 | 28.6 | 35.4 | 1.24x |
-| 1280 | 3 | 1.79 | 31.9 | 37.7 | 1.18x |
-| 2048 | 4 | 2.00 | 31.5 | 38.5 | 1.22x |
-
-The verify (~70 ms for 3-4 positions) is ~1.9 plain steps, but the cause is not the expert union
-(that is only ~2-3 ms/row): it is a fixed **oneDNN M>=2 int8 GEMM penalty** - M=1 (decode) uses the
-fast gemv-like kernel while any M>=2 takes the general `jit:gemm`, ~28 ms across the 40 layers and
-essentially M-independent (full residency and M-padding are both neutral; raw TB=8 is 3x worse).
-Removing it needs a native small-M int8 GEMM, so **~1.47x is the ceiling with the current kernels**.
-At k=4 the 2.9 accepted tokens/cycle pay for it; k=5 adds draft cost without acceptance.
-Correctness: same-state selftest 20/20, near-tie-only divergence.  Dense-only
-(`PF_QSA_POOL=0`/`PF_Q4_NOQSA=1`; pooled-QSA rollback above 2048 is deferred); `--mtp` off is inert.
-
-### 4.4.4 Qwen4-35B-A3B on the Arc 140V (Lunar Lake handheld)
+The 35B bundles the NextN draft block; `--mtp N` remains opt-in on the model-owned direct path.
+The draft readout uses the shared oneDNN int8 LM head (the separate draft-head u4 copy is not
+built for model-owned MTP), and generic MTP/verify buffers are not allocated for the
+model-owned path.  The ~1 GiB draft weights/KV ring do not fit beside the 1M full-resident
+bank, so the 1M deployment runs without `--mtp`; with a smaller `--ctx` the MTP path is
+available and needs its own re-measurement against this shared-store decode.
+### 5.6 Qwen4-35B-A3B on the Arc 140V (Lunar Lake handheld)
 
 The same 35B `qwen4exp` file on a 31.8 GiB-RAM Lunar Lake iGPU (64 Xe2 EUs, ~28 GiB shared
 GTT, SATA SSD).  It runs and answers coherently at prefill **~110-200 tok/s** (warm ~198) and decode
@@ -782,78 +756,13 @@ XMX attention at 512 keys, cb4 grouped BN=64/BM=16 env cells (slower than BN=128
 or crash; `MemAvailable` stays ~14-16 GiB), so only the **first** full-residency process after a
 reboot runs correctly.  Measure one cell per boot and reboot between cells.
 
-### 4.5 On the Arc 140V (Lunar Lake), one card
-
-`--layer-map 0-39:gpu.0`, i8 KV, `PF_W4_GROUP=32 PF_W4_ALL=1 PF_PREFIX_CACHE=0`, u4 dense + u4
-LM head + the resident u4 gate/up bank and the down int8 bank (the `PF_MOE_BANK_AUTO` governor
-keeps both only when they fit; see [AGENTS.md](../AGENTS.md) *Long context on the Arc 140V*).
-Prefill is the `e2e_ttft` of a prose prompt minus the first token; decode is the SSE
-chunk-to-chunk rate, 32-vs-288 differencing, temperature 0.
-
-| cell | prefill | rate | decode | vs OVMS |
-|---|---:|---:|---:|---:|
-| 3.4k prompt | 5.35 s (best of 3, warm) | **641 tok/s** | ~30 tok/s | 1.17x / 0.76x |
-| 11.5k | 21.3 s | ~540 tok/s | ~23 tok/s | 1.14x / 0.68x |
-| 24k | 51.6 s | ~466 tok/s | ~19 tok/s | 1.17x / 0.70x |
-
-The 11.5k/24k prefill cells predate the `moe.gu_tile=32`/`dn_tile=96` sweep (-4.6% at 3.4k), so
-the shipped build is a little faster than the column.  OVMS (OpenVINO GPU plugin, int4 group-64
-everywhere, FP32 MatMuls) is **~550 tok/s at 3.4k** / 473 @11.5k / 398 @24k: the prefill is
-**1.14-1.23x** the reference engine and the decode is **0.68-0.76x**, because our per-token
-stream is 2.07 GB of mostly 0.625 B/w u4 against its ~0.54 B/w int4 plus a smaller non-stream
-share.  Decode's own split: dense 1.20 GB (13 ms), routed bank 0.87 GB (11 ms), GDN 2.0 ms
-(state floor), router 1.1, attention 0.7, norm 0.6 and ~4-5 ms host/launch/sampling - 70% of the
-step is the weight stream at 87-92 GB/s of the 107.4 GB/s measured peak.
-
-Context capacity on this part is in [AGENTS.md](../AGENTS.md) *Long context on the Arc 140V*
-(the device's 28.12 GiB is not enforced by Level Zero; 448k at i8 / 896k at i4 are the safe
-maxima, 262k the trained window).
-
-#### 4.5.1 The 35B deployed with the vision projector and 8 slots
-
-`Qwen3.6-35B-A3B-UD-Q4_K_M.gguf` + `mmproj-BF16.gguf`, one Arc 140V, inside the project worker
-image (Ubuntu 26.04 runtime, AOT `lnl`): `--layer-map 0-39:gpu.0 --ctx 16384 --kv-type i8
---max-slots 8 --cpu-threads 8`, `PF_W4_ALL=1 PF_PREFIX_CACHE=0`, OpenAI server on `:8080`. The
-`PF_MOE_BANK_AUTO` governor keeps the u4 gate/up bank and keeps the down plane **raw** here:
-vision (866 MiB), 16k KV and 8 recurrent-state slots do not fit both banks, and the shed is the
-documented +13.7% prefill cost, not a regression.  The deployed image is `lnl-aot-2026.2`, and
-its text and image APIs work.
-
-| cell | measured |
-|---|---:|
-| 3.4k prose prompt, warm | **546.4 tok/s** (first request 434.7 tok/s) |
-| 10.3k prose prompt (10 273 tokens), warm | **522.6-523.9 tok/s** |
-| short-prompt decode | **30.5 tok/s** (3.4k) / **27.1-27.2 tok/s** (10.3k) |
-| 8 concurrent text requests | **44.4 tok/s aggregate** (4: 32.5) |
-| 2 concurrent image requests | both correct (`hello`, `red`), 18.6 s wall |
-
-**The 641 tok/s both-bank figure is not reachable with image input on this part**: keeping both
-banks leaves ~1.5 GiB and the 866 MiB projector plus activations turns the shared-memory
-overcommit into `UR_RESULT_ERROR_DEVICE_LOST`, which is the failure mode AGENTS.md warns about.
-The governor sheds the down plane here, at the documented 13.7% prefill cost.
-
-Image results on the same build: a 768x768 rendered word reads correctly (`WORLD`, `HELLO` ->
-`hello`); a 1024x1024 three-line image reads `Hello World 2025` where the rendered text is
-`HELLO / WORLD 2026 / QWEN TEST`. That is **not an engine bug**: a CPU `llama-mtmd-cli`
-reference on the same GGUF + mmproj also read the first two lines only and invented the third
-(`HELLO`, `WORLD`, `WORLD`), so the remaining error is the Q4_K_M model.  A 384x384 image (144
-merged tokens) is below the model's reliable grounding floor and misreads; llama.cpp prints the
-same warning and recommends >=1024 image tokens.  The Qwen3-VL preprocessing floor is now the
-official `shortest_edge = 65536` (`vision_hparams::min_pixels`), which is not enough to upscale
-a 384x384 image (147k pixels) but is the correct reference value for smaller inputs.
-
-This deployment is the first image test of the Qwen3.5-family text path on this part and it
-found the interleaved/blocked M-RoPE discriminator bug recorded in [AGENTS.md](../AGENTS.md)
-*Invariants and gotchas*: with the old heuristic the same 768x768 `WORLD` image read `VOWEL`,
-and a 384x384 `WORLD` read `BQ`.
-
-## 5. Qwen3.8-27B — the dense model
+## 6. Qwen3.8-27B — the dense model
 
 `Qwen3.8-27B-UD-Q4_K_M.gguf`, `qwen35`: 64 layers, 16 full-attention (24 query heads over 4 kv
 heads, head_dim 256) and the rest Gated DeltaNet, 15.4 GiB of weights, `--layer-map
 0-31:gpu.0,32-63:gpu.1`.
 
-### 5.1 By context depth, one stream
+### 6.1 By context depth, one stream
 
 `dev/bench_tg <gguf> <depth> 64 3 0-31:gpu.0,32-63:gpu.1`, one process per cell,
 i8 KV, `PF_PREFIX_CACHE=0`.
@@ -869,14 +778,14 @@ The **isolated 512-token prefill** from an empty KV (`bench_pf`, 5 reps) is **50
 s, the mean 504), argmax 4821.
 
 * **The decode is linear in depth, with a slope 2.2x the 35B's.**
-  `ms/step = 66.0 + 0.313 us * depth` (the same fit as [§8](#8-what-the-curves-mean))
+  `ms/step = 66.0 + 0.313 us * depth` (the same fit as [§9](#9-what-the-curves-mean))
   predicts 67.2 at 4 096 and 71.1 at 16 384, matching the table.  The floor is
   the weight pass (66.0 ms — the 27B reads 15.4 GiB per token) and the slope is
   the attention: the 27B's 16 attention layers have head_dim 256 over 4 kv
   heads, so the decode's kv-head read is re-read 6 times per layer.  The depth
-  sweep with the older prefill columns is in [§10](#10-history-superseded-cells-and-builds).
+  sweep with the older prefill columns is in [§11](#11-history-superseded-cells-and-builds).
 
-### 5.2 By batch size, at depth 512
+### 6.2 By batch size, at depth 512
 
 AOT Release, one process per configuration, fixed ~372-token prompts, 128 forced greedy tokens,
 i8 KV, `--ctx 131072`, `--layer-map 0-31:gpu.0,32-63:gpu.1`, `PF_PREFIX_CACHE=0`,
@@ -891,7 +800,7 @@ streams are byte-identical across all three arms (SHA256 `0f8bb50b...`).
 | current default (both on) | 15.36 | 47.00 | 40.18 |
 
 N=16 is the row where the old k5/cb4 oneDNN fallback used to cut aggregate throughput by 28%
-(the old table is in [§10](#10-history-superseded-cells-and-builds)).
+(the old table is in [§11](#11-history-superseded-cells-and-builds)).
 
 The device greedy argmax is **default on** (`=0` opts out): it reuses `mtp_argmax_launch` with a
 separate `d_greedy_argmax_` scratch and is gated to pure greedy — guided grammar, penalties,
@@ -906,7 +815,7 @@ four fixed greedy prompts (code, technical, story, JSON/KG extraction) are byte-
 N=1, including the extraction fact set, and N=8 output multisets are equal apart from request
 ordering.  Near-tie margins may move without changing argmax.
 
-### 5.3 Batched at depth 16 384
+### 6.3 Batched at depth 16 384
 
 | N | prefill | decode (aggregate) | ms/step |
 |---:|---:|---:|---:|
@@ -918,7 +827,7 @@ tok/s, 81.55 ms/step), i.e. at 16k of context the eight rows have stopped paying
 the attention over the 16k KV dominates and does not amortise over the batch the way the weight
 pass does.
 
-### 5.4 DeepSeek-V4.1-Flash (deepseek41)
+### 6.4 DeepSeek-V4.1-Flash (deepseek41)
 
 The reference file is `DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XS` (40 layers, 64x512 MLA,
 group-shared compressed KV, 384 experts top-6, Engram).  It does **not** fit the 2x16 GB cards:
@@ -979,7 +888,7 @@ projections sum to **28.8 ms/token** (sum of per-call microbench times over 40 l
 against an `attn` phase of 33.8-35.4 ms that also contains the MLA core.  The batched-dense
 alternative, its per-shape oneDNN microbench and the 1.15-1.18x ceiling are in
 `design/23-deepseek41.md` ("Batched prefill + oneDNN dense"); no batched prefill is implemented.
-The pre-dense-store cells are in [§10](#10-history-superseded-cells-and-builds).
+The pre-dense-store cells are in [§11](#11-history-superseded-cells-and-builds).
 
 **GPU path (dense k5 stores).**  ctx 512, `--device gpu --layer-map 0-19:gpu.0,20-39:gpu.1
 --moe-vram-mb 16000 --max-slots 1`, greedy, one process per cell: dense 5.74 GiB is resident
@@ -1025,7 +934,7 @@ natural prompts are identical, while a forced stream flips at a 0.08-logit near-
 after 9 tokens.  `PF_DS41_DENSE_STORE=0` is the exact arm. Hot-set calibration (`PF_DS41_CAL=1`)
 remains opt-in (a net loss for short generations).
 
-### 5.5 i4 K Hadamard rotation (`PF_KV_ROT`)
+### 6.5 i4 K Hadamard rotation (`PF_KV_ROT`)
 
 The i4 K cache has one f16 scale per 32 head dims; a head vector with a few outliers makes one
 scale dominate its group.  The rotation applies a normalized Walsh-Hadamard to Q and K before
@@ -1062,14 +971,14 @@ still 13.5x `i8`; the TQ3 is worse than the existing `i4`.  So the full 3-4 bit 
 not fix this near-tie - it is a capacity tool.  Keep `i8` for KG extraction; the implemented
 Hadamard rotation is the low-cost `i4` improvement.
 
-## 6. Speculative decoding
+## 7. Speculative decoding
 
 Both speculative paths are **single-request** paths: they take the whole engine for the
 generation, and they do not compose with batching — the server keeps them off by default
 (`PF_MTP_SERVER=1` restores the MTP one for a strictly single-request workload).  Both
 speculative paths run after the recurrent-state stride fix.
 
-### 6.1 MTP — the model's own NextN head
+### 7.1 MTP — the model's own NextN head
 
 `dev/bench_mtp <gguf> <layer-map> 128 4 3`: one engine, one load, the plain decode and the
 speculative decode over three prompts (technical / story / code), 128 tokens each.  The plain
@@ -1099,7 +1008,7 @@ between those cells; only how many of the four drafted tokens the NextN head got
 ceiling on the speedup is `1 + acceptance`, so a drafter that accepts 2.08 drafts per cycle
 cannot beat 3.08x no matter how cheap the cycle gets.
 
-### 6.2 DFlash2 — the block drafter
+### 7.2 DFlash2 — the block drafter
 
 A second drafter with a different structure: the draft GGUF's own 5-layer head runs **one
 non-causal forward** over `[anchor, MASK x (n_max)]` in a private K/V ring, and a selector
@@ -1129,7 +1038,7 @@ worse than the 70 ms plain step, and **no `n_max` rescues it** — the whole swe
 in ms/token than 21.8 on the story prompt. Acceptance has to be checked per workload before
 enabling this, and a single speedup figure for the drafter is not a property of the drafter.
 
-### 6.3 The quality criterion: the margin oracle
+### 7.3 The quality criterion: the margin oracle
 
 A speculative path must not change what the model says, but "the same token sequence" is the
 wrong criterion for a path that changes the floating-point summation order: the verify is a
@@ -1170,7 +1079,7 @@ form of the near-tie contract, and the reason both paths can be enabled.
 The Inkling-2 DSpark path is stronger still: over 96 tokens it reproduced the plain greedy
 stream **token for token** (`test_inkling2_spec`).
 
-## 7. The ONNX document pipeline
+## 8. The ONNX document pipeline
 
 A different workload from everything above: the document pipeline's ONNX models (a layout
 detector, a text detector and recogniser, two table structurers, a formula recogniser), run by
@@ -1178,7 +1087,7 @@ detector, a text detector and recogniser, two table structurers, a formula recog
 (`SI_ONNX_TIME=1`), and the conditions are: **one Arc A770 16 GB**, a JIT Release build
 (`-DSI_ONNX=ON`), one 800x800 page, a warm service.
 
-### 7.1 The layout detector, by operator
+### 8.1 The layout detector, by operator
 
 | what | time |
 |---|---:|
@@ -1200,7 +1109,7 @@ now holds 443 MiB at batch 1 instead of 911 MiB, because the mask branch is one 
 reshapes borrow their input buffers.  The full table and the dead ends are in
 [`design/17-onnx-service.md`](design/17-onnx-service.md).
 
-### 7.1.1 The oneDNN convolution policy (`PF_ONNX_CONV_DNNL`)
+### 8.1.1 The oneDNN convolution policy (`PF_ONNX_CONV_DNNL`)
 
 The convolution primitive has its own policy; the default is **1** (build from the second
 sighting of a (weight, N, geometry) key, and only for `N >= 8`).  Conditions: one Arc A770 16
@@ -1238,7 +1147,7 @@ document in three consecutive runs, but the speed result alone keeps it opt-in. 
 per model is a bigger hammer - it disables the matmuls too - and measures 3 141 ms against the
 default's 2 199 ms on the layout batch-16 call.
 
-### 7.1.2 Grouped/depthwise Conv and ConvTranspose: measured, not enabled
+### 8.1.2 Grouped/depthwise Conv and ConvTranspose: measured, not enabled
 
 Two coverage gaps were priced before any code was kept.  Conditions: one Arc A770 16 GB, Release
 JIT; the device time is `SI_ONNX_TIME=1` (a wait after every operator, so **only the shares**
@@ -1299,20 +1208,20 @@ shape, 3.7 ms steady on one detector shape whose standalone kernel is 12.3 ms), 
 | SYCL deconvolution | **63.3 / 63.7 s** | identical |
 | oneDNN deconvolution | 68.3 / 68.1 s (**+7.5%**) | identical |
 
-(The in-process harness here batches differently from §7.1.1's 98.8 s cell and the 63-67 s arms
+(The in-process harness here batches differently from §8.1.1's 98.8 s cell and the 63-67 s arms
 run with `formula_enable=False`; the formula-on arms are 66.4 s (SYCL) and 71.4 s (oneDNN), so
 only the within-session delta is compared.)  OneDNN also refuses a primitive for one
 constructible shape, `N=32 C=24 480x480 -> M24` (`N<=16` works).  The batched-call win is real,
 but the document does not batch its deconvolutions and an 8% end-to-end regression is not a
 default, so `exec_conv_transpose` keeps the SYCL kernel and the code was reverted.
 
-### 7.2 The formula recogniser
+### 8.2 The formula recogniser
 
 The only model here whose loop runs the body (1 742 operators) per iteration: **145 ms per
 iteration**, against ONNXRuntime's 12.4 on the same input.  Its output is integer-equal to
 ONNXRuntime's on five real formula crops.
 
-### 7.3 What the ONNX path taught, in one line each
+### 8.3 What the ONNX path taught, in one line each
 
 * A selection that is quadratic in `k` looks like a hang: the layout model's
   `TopK` was 60 seconds a page before the sorted-insertion rewrite (10.5 ms);
@@ -1325,7 +1234,7 @@ ONNXRuntime's on five real formula crops.
 * A `CumSum` is not a `Reduce`; an `If` branch may declare a constant as its
   output; and an operator inside a branch must not be skipped as "constant".
 
-### 7.4 The MinerU vision tower and two-step page extraction
+### 8.4 The MinerU vision tower and two-step page extraction
 
 The other document workload: MinerU2.5-Pro-2605-1.2B (`qwen2vl`: a Qwen2-VL dense decoder behind
 a 32-layer, 1280-wide vision tower with 80-wide heads), run as the two-step extraction
@@ -1399,7 +1308,7 @@ reordering or batching:
   **1.13 s to ~0.84 s (-26 %)** and the page wall from **12.09 to 11.75 s
   (-2.8 %)**; the four page md5s are byte-identical to the reference. An
   M-bucket padding alternative was measured **42 % slower** and stays off
-  (`PF_VIT_M_BUCKET`, see §10).
+  (`PF_VIT_M_BUCKET`, see §11).
 * **load 1.65 s vs ~1.0 s**: the remaining int8 conversion (~0.85 s total); a
   preconverted cache was rejected (unversioned key surface / wrong-output
   risk).  `PF_I8_SPLITK` (split-K for the narrow int8 decode GEMV) is off: it
@@ -1413,7 +1322,7 @@ New knobs for this path: `PF_VIT_ATTN=70` (ILP default; 0 = the 32/32/512 fallba
 the page reached this point, including the rejected and opt-in paths, is in
 [`design/21-mineru-qwen2vl.md`](design/21-mineru-qwen2vl.md).
 
-### 7.5 Intel NPU: standalone latency and document models
+### 8.5 Intel NPU: standalone latency and document models
 
 Measured on the Lunar Lake box (NPU 4000 / `Intel(R) AI Boost`, driver 1.38, Level Zero graph
 extension 1.18, compiler 8.3, max opset 11).  The runtime is independent: it loads the NPU
@@ -1464,7 +1373,7 @@ bug, not a hardware limit.  The table stage was not included in either run becau
 client needs dynamic canvas shapes.  See `design/17-onnx-service.md` §"The Intel NPU execution
 path".
 
-## 8. What the curves mean
+## 9. What the curves mean
 
 
 **A "prefill tok/s" without the prompt length is not a number.**  Two quantities share the name:
@@ -1507,8 +1416,8 @@ capped at `kMaxB * kMaxT` tokens, so the grouped-u4 path lifts the rate from 928
 3.4× from N=1 to N=32 (44.7 → 150.9 tok/s).
 
 **The dense model's aggregate is not monotone in the batch size.**  With both defaults on, the
-27B goes from 47.00 tok/s at N=8 to 40.18 tok/s at N=16 in the AOT serving table (§5.2); the old
-28 % cliff is in [§10](#10-history-superseded-cells-and-builds).  The same boundary on the 35B
+27B goes from 47.00 tok/s at N=8 to 40.18 tok/s at N=16 in the AOT serving table (§6.2); the old
+28 % cliff is in [§11](#11-history-superseded-cells-and-builds).  The same boundary on the 35B
 A3B costs far less, because only its dense layers are affected — and it is the *prefill* side of
 the boundary that hurt there, not the decode.
 
@@ -1522,7 +1431,7 @@ across prompts; what changes is how many drafted tokens the head gets right, and
 the speedup is `1 + acceptance`.  A single speedup figure for a drafter is not a property of the
 drafter — it is a property of the prompt.
 
-## 9. Reproducing
+## 10. Reproducing
 
 The harnesses live in `dev/`, which is gitignored, so they are not part of the repository; the
 commands below are what produced the tables above.
@@ -1568,7 +1477,7 @@ The build these numbers come from is an AOT Release build (`-DSYCL_INFER_AOT=ON`
 image baked for `acm-g10`); see [`../AGENTS.md`](../AGENTS.md#aot-builds-sycl_infer_aot) for the
 AOT notes and the JIT-cache trap on this driver.
 
-## 10. History: superseded cells and builds
+## 11. History: superseded cells and builds
 
 This section keeps measurements that are **no longer current state** but are still useful to
 read a change against.  The main tables above describe the current code.
@@ -1650,7 +1559,7 @@ both).  A version-dependent near-tie is still visible in OCR: the 2026.2 image r
 | 65 536 | 65 408 | 74.154 s | 882 tok/s | 9.70 tok/s | 103.10 |
 
 The average prefill rate peaks at ~16k of prompt (984 tok/s) and then falls as
-the prompt attends to its own KV.  §5.1 carries the current decode-only sweep.
+the prompt attends to its own KV.  §6.1 carries the current decode-only sweep.
 
 ### Dense batched decode on the 27B (pre-nat_gemm_big)
 
@@ -1677,7 +1586,7 @@ the build before `nat_gemm_big`:
   pass is amortised over 32 rows and the attention over the KV is shared.
 
 The current `nat_gemm_launch` accepts M = 2..32; by default (`PF_NAT_BIG_ALL=1`) M = 14/16/20/24/28/32
-is instantiated for u4, k5, cb4 and grouped int8 (`=0` restores u4/int8 only); §5.2 has the re-measured
+is instantiated for u4, k5, cb4 and grouped int8 (`=0` restores u4/int8 only); §6.2 has the re-measured
 batch curve.
 
 ### Recurrent-state stride fix
@@ -1696,7 +1605,7 @@ batch curve.
 
 > **The DFlash2 path runs again.**  Its verify reuses `engine::mtp_verify`, and
 > the SIGSEGV was the same `kMaxB` vs `state_slots_` recurrent-state stride bug
-> (see §6.1).  `test_spec` (DFlash config) passes: stream-equal to the plain
+> (see §7.1).  `test_spec` (DFlash config) passes: stream-equal to the plain
 > greedy decode on both prompts and deterministic.
 >
 > **The measurement trap remains**: with `--spec-draft-device 1` the drafter is
@@ -1719,7 +1628,7 @@ greedy:
 * startup: 15.4 s JIT / 14.45 s AOT with the pinned staging ring (30.1 s with
   pageable copies).
 
-These are superseded by the cells in §5.4 (decode 124-136 ms/token, prefill 133-172 ms/token).
+These are superseded by the cells in §6.4 (decode 124-136 ms/token, prefill 133-172 ms/token).
 
 The opt-in `PF_DS41_BATCH_PF=8|16|32` implements the layer-major `forward_chunk` predicted at
 1.15-1.18x in the dense projections. On two A770 (AOT Release, IQ2_XS shards, bank 18000 MB, ctx
@@ -1733,7 +1642,7 @@ the divergence is intrinsic to the model's amplification, not a fixable bug.
 
 ### Vision M-bucket ladder (`PF_VIT_M_BUCKET`)
 
-Measured on one A770, AOT Release, the same 1036x1036 bank page as §7.4, one
+Measured on one A770, AOT Release, the same 1036x1036 bank page as §8.4, one
 process per cell, warm page cache, greedy, `--max-tokens 1024`. Padding each
 vision oneDNN linear's M to {64,128,256,512,1024} is bit-exact: all four page
 md5s are `c79d2d222d6d90763f0d25c5ffb5269a`, and the model-free unit test
@@ -1783,7 +1692,7 @@ per cell:
 | 16 | 1 382.9 tok/s | 122.05 tok/s | 131.09 | 6.5 ms |
 | 32 | 1 417.4 tok/s | **168.33 tok/s** | 190.11 | 3.7 ms |
 
-## 11. Inkling-2-Mini (`inkling2_loop`) — the looped-MoE model
+## 12. Inkling-2-Mini (`inkling2_loop`) — the looped-MoE model
 
 `Inkling-2-Mini-UD-Q4_K_M.gguf`, `inkling2_loop`: 24 physical layers, the core
 `[6,18)` visited three times (48 visits), 128 routed experts top-8, `n_embd`
@@ -1792,7 +1701,7 @@ per cell:
 `PF_PREFIX_CACHE=0`, i8 KV.  Dense projections on oneDNN int8, routed experts on
 the grouped native-u4 DP4A GEMM, XMX attention above 256 keys.
 
-### 11.1 Prefill, single stream
+### 12.1 Prefill, single stream
 
 One 1024-token chunk (`kInkT`), prompt repeated to the target length, measured
 as `gen --max-tokens 1`.
@@ -1809,7 +1718,7 @@ over the expert weights per prompt) and 2048 collapses (25 s at 1.2k, 84 s at
 4.8k — the XMX attention scratch and the dense GEMV sub-chunking both assume a
 power-of-two chunk).  `PF_INK_CHUNK` lowers it.
 
-### 11.2 Decode, one stream
+### 12.2 Decode, one stream
 
 | prompt | tokens | wall | decode |
 |---|---:|---:|---:|
@@ -1822,10 +1731,10 @@ Decode is **occupancy/latency bound, not bandwidth bound**: the 48 visits
 alternate gpu0/gpu1 inside every core pass (`phys 6-11` then `12-23`, three
 times), and a pass's gpu1 half reads the residual its gpu0 half just produced, so
 a single sequence is serialised across the two cards — a one-GPU run is the same
-wall time.  The win from two cards is throughput on **concurrent** rows (§11.3),
+wall time.  The win from two cards is throughput on **concurrent** rows (§12.3),
 not per-sequence latency.
 
-### 11.3 Batched decode (scheduler-driven)
+### 12.3 Batched decode (scheduler-driven)
 
 `owns_request_path=false`, `max_decode_rows=4`; the model batches through the
 engine scheduler with per-slot KV/conv rings.  Server, `/v1/completions`, greedy,
@@ -1847,7 +1756,7 @@ A single request through the scheduler is byte-identical to the CLI golden
 near-greedy, not byte-identical (batched vs single GEMM summation order and
 per-row position) — the same contract as qwen4exp.
 
-### 11.4 What is not the wall
+### 12.4 What is not the wall
 
 Measured with per-phase ablations on a 4.8k prompt (the figures move ~13% between
 days; compare cells in one run):
@@ -1871,7 +1780,7 @@ days; compare cells in one run):
   (4.53 s of a 4.8k prefill); one fused kernel (gate norm + rank-64 down +
   gain/forget + apply) took it to 1.11 s.
 
-### 11.5 DSpark drafter
+### 12.5 DSpark drafter
 
 The separate `dspark-Inkling-2-Mini-Q8_0.gguf` (3 layers, block 8, markov-context
 RNN head, target layers `[5,23,41,48]`) speculates end to end behind
@@ -1908,7 +1817,7 @@ file); plain decode is unchanged without it.
 
 The criterion is now measured rather than read: `test_inkling2_spec` records the
 target's own top1-top2 margin at every emitted token and judges the run with the
-margin oracle (§6.3).  Over 96 tokens the DSpark stream **reproduced the plain
+margin oracle (§7.3).  Over 96 tokens the DSpark stream **reproduced the plain
 greedy stream token for token** on the reference prompt, and the arch's own
 prefix-cache resume reproduces it too (the restore used to leave stale ring
 cells behind - see AGENTS.md).
@@ -1920,7 +1829,7 @@ diverges from the first (AGENTS.md, the Inkling-2 defects).  So a 200-token
 cell measures the drafter's JIT as well as its work, and the per-token numbers
 above are from a process whose drafter was cold.
 
-### 11.6 Reproduce
+### 12.6 Reproduce
 
 ```
 cmake -S . -B build-aot -DCMAKE_BUILD_TYPE=Release -DSYCL_INFER_AOT=ON -DSYCL_INFER_AOT_DEVICE=acm-g10

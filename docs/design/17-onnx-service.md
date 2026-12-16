@@ -1517,7 +1517,7 @@ They are not needed for the validated configuration.
 Eight real Paddle document models were run on the Lunar Lake NPU (driver 1.38,
 Level Zero graph extension 1.18, compiler 8.3, max opset 11).  Latencies are
 one request on that box; accuracy is against the OpenVINO CPU reference on
-the same input.  See `docs/PERFORMANCE.md` §7.5 for conditions.
+the same input.  See `docs/PERFORMANCE.md` §8.5 for conditions.
 
 | model | input | NPU ms | CPU ms (OpenVINO) | accuracy |
 |---|---|---:|---:|---|

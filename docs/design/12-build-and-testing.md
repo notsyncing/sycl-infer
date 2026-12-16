@@ -574,7 +574,7 @@ tests/server/, tests/engine/ → docs/design/09-server.md, 07-sampler.md
 | GEMV/native store 的实测带宽、per-format B/weight | `AGENTS.md` 的 Weight representation |
 | 逐 kernel 的布局与 launch geometry | [03-kernels.md](03-kernels.md) |
 | 逐调优常数的出处（哪个数在哪张卡上测的） | `AGENTS.md` 的 Device profiles |
-| **被替换的数字/设计（历史）** | `PERFORMANCE.md` §10，以及每篇设计文档末尾的“历史记录 / History”节 |
+| **被替换的数字/设计（历史）** | `PERFORMANCE.md` §11，以及每篇设计文档末尾的“历史记录 / History”节 |
 
 一条测量只有在"数字 + 硬件 + 环境变量 + 怎么复现的命令"四件齐全时才可以被引用；只写数字不写条件
 的数字在下次复现时会变成噪音。**吞吐率的四件套写在

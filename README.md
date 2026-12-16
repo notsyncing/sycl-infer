@@ -297,7 +297,7 @@ PCIe-stream-bound. Decode uses the device selector at/above 16k and the parallel
 exact top-k (the 1M step is still selector-bound). MTP (`--mtp 4` + Q8_0 sidecar)
 is a short-context win: **1.47× @256**, 1.24× @536, 1.18× @1280, 1.22× @2048; the
 residual verify is a fixed oneDNN small-M (M≥2) int8 GEMM penalty. Tables in
-[`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) §4.4.3.
+[`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) §5.
 
 The 35B also runs single-device on an Arc 140V (Lunar Lake): 641 tok/s prefill
 and ~30 tok/s decode; its shared-memory capacity, expert-bank governor and

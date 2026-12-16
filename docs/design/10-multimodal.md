@@ -234,8 +234,8 @@ primitive，页面里各 crop 的 patch 数都不同）注册每个线性层与 
 `[vision] PF_VISION_DNNL needs a GPU queue; using vit_gemm` 并保持 `vit_gemm`（oneDNN 的 CPU
 int8 路径在合成的 ds41 塔上既慢又超精度门限，不能作为 CPU 前向的替代）。校验：`qwen2vl`
 的页面输出 md5 不变、自检 cos 0.9991（host 参考与 fp32 device 路径本身是 0.9994），见
-`docs/PERFORMANCE.md` §7.4；`deepseek41v` 的 17.6 s -> ~1.7 s、cos 0.9996 是 **GPU 队列上的
-塔级测量**，见 `docs/PERFORMANCE.md` §5.4。CPU 文本 + CPU 塔的整页路径实测视觉 18.3 s、
+`docs/PERFORMANCE.md` §8.4；`deepseek41v` 的 17.6 s -> ~1.7 s、cos 0.9996 是 **GPU 队列上的
+塔级测量**，见 `docs/PERFORMANCE.md` §6.4。CPU 文本 + CPU 塔的整页路径实测视觉 18.3 s、
 全页 728 s、输出仍是 `HELLO 123`（2026-11-15，640x320，`--device cpu --cpu-threads 28`）。
 
 **`qwen3vl` 仍是 opt-in，理由是测量而不是"未测"（2026-11-14，27B / 2x A770，Release JIT
@@ -259,7 +259,7 @@ rel-L2 7.8%），所以这不是 27B 的个例。等 `down` 也能走 int8（需
 ### 3.5.1 视觉塔的演进（设计理由）
 
 这一节记录“为什么塔是现在这个形状”，数字与页面条件见
-[21-mineru-qwen2vl.md](21-mineru-qwen2vl.md) §5 和 `docs/PERFORMANCE.md` §7.4。
+[21-mineru-qwen2vl.md](21-mineru-qwen2vl.md) §5 和 `docs/PERFORMANCE.md` §8.4。
 
 * **线性层从 `vit_gemm` 换成 oneDNN int8。** 最初的 `vit_gemm` 按 32-token
   一组切 M，每个 tile 都把权重块重读一遍；5476 个 patch 就是每个线性层约
