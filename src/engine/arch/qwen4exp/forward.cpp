@@ -1128,6 +1128,24 @@ void engine::q4_alloc_banks() {
             } catch (...) {
                 avail = 0;
             }
+            // The KV pool is allocated AFTER the bank, so free memory here does
+            // not yet reflect it and --ctx / --kv-cap could never trade KV for
+            // expert slots.  Reserve this device's share of the planned KV (it
+            // holds the layers whose share of the attention layers it carries)
+            // before sizing the bank: that is what makes "reduce the context to
+            // get all experts resident" actually true.
+            {
+                const int n_layers = m.hp.n_layer;
+                int nlay_dev = 0;
+                for (int il = 0; il < n_layers; il++) {
+                    if (layer_dev_[(size_t)il] == d) {
+                        nlay_dev++;
+                    }
+                }
+                const size_t kv_share =
+                        n_layers > 0 ? (size_t)((double)kv_bytes_cap() * (double)nlay_dev / (double)n_layers) : 0;
+                avail = avail > kv_share ? avail - kv_share : 0;
+            }
             const size_t reserve = 1024ull * 1024ull * 1024ull; // scratch + driver margin
             if (!avail) {
                 return rd;
