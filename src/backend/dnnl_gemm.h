@@ -279,6 +279,11 @@ struct dnnl_gemm {
     // layout i8_grp_gemv_launch and the MTP candidate head read); null for the
     // u4/k5/cb4 entries, which carry their own scale planes.
     const uint16_t * weight_group_scales(const void * key) const;
+    // The grouped int8 store's two device planes and its geometry.  Returns
+    // false (and writes nothing) when `key` is not a valid grouped-int8 weight.
+    // The fused qwen4exp HC up+mix+inject kernel reads the weight bytes and
+    // per-32-group scales directly instead of going through gemm_i8_quant_group.
+    bool weight_i8_group_planes(const void * key, const int8_t ** w8, const uint16_t ** wsc, int * K, int * N) const;
     // PF_DNNL_EXPAND_CACHE: the per-entry [N][K] int8 expansion (k5/cb4 only),
     // null on the default path or for other store kinds.  Diagnostic only; the
     // plane stays owned by this object.  Lets a model-free test check that the

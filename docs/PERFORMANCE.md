@@ -585,6 +585,24 @@ Model weight bytes (decoded): **20.7 GB experts + 2.05 GB dense + 0.89 GB head =
   `PF_Q4_FUSE_HCN=0`, `PF_Q4_FUSE_SILU=0`, `PF_Q4_FUSE_FFN=0`, `PF_Q4_FUSE_SILUQ=0`,
   `PF_Q4_FUSE_RTQ=0`; the GDN conv+state update port uses the existing
   `PF_GDN_CONV_FAST=0` knob.
+  **2026-12-17 decode fusion round 3 (2x A770, AOT Release `acm-g10`, oneDNN 2026.1,
+  same harness/env/command):** the 35B HC sublayer tail now runs the grouped-int8 `up`
+  GEMV (K=256, N=8192), the Q8_0 inject projection and the stream mix in one decode launch
+  (`q4_hc_up_mix_inject_launch`, A/B `PF_Q4_FUSE_HCM=0`).  The up GEMV's old RB=16 sub-group
+  used only 8 of 32 lanes per output row (ng=8); the fused kernel maps one sub-group to one
+  channel across all four streams (lane `s*8+g`), repacks each stream's 8 accumulators into
+  lanes 0..7 before `reduce_over_group` (byte-identical gate bits), exchanges the gates
+  through SLM and 64 lanes compute one sigmoid per (channel, stream); extra work-groups carry
+  the inject projection with the old 256-thread per-row reduction order (two rows per
+  512-thread group).  Measured `bench_tg` (sync per token): depth 512 tg32 reps=3
+  **31.2 -> 29.6 ms/token** best (mean 31.4 -> 29.8, -1.6 ms ~5%); depth 1024 tg16 reps=2
+  **33.6 -> 32.0 ms** best (mean 34.3 -> 32.7); depth 2048 tg16 reps=1 **35.6 -> 33.7 ms**;
+  the greedy streams are byte-identical in both arms (`d9dad41601e82183` at 512/32 and
+  `5ef5c149d37e1713` at 1024/16 and `ede7ac1be464cadd` at 2048/16), prefill unchanged
+  (`562` vs `561` tok/s at 512); the model-free unit test compares gate/inject/mix bit-exact
+  (Q8_0 and F32 inject, max|diff|=0) and `ci/kernel_test_map.txt` maps the launcher to
+  `test_kernel_units.cpp`.  The old launches remain the fallback for `hc != 4`, low-rank
+  `K != 256`, prefill, CPU and `PF_Q4_HCFUSE=0`/`PF_Q4_ABL_NOGEMV`.
 * **u4 gate/up at 1M is capacity-gated, not a policy switch.**  Repacking Q4_K gate/up into the
   fused u4 store grows it from 0.5625 to 0.625 B/weight (~11%): on 2x16GB with the fixed 1M i4
   KV pool, dense int8 store, staged QSA pools and the full-residency hot bank it asked +640/+384

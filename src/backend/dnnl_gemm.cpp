@@ -3279,6 +3279,26 @@ const uint16_t * dnnl_gemm::weight_group_scales(const void * key) const {
     return it == p->weights.end() ? nullptr : it->second.scales;
 }
 
+bool dnnl_gemm::weight_i8_group_planes(const void * key, const int8_t ** w8, const uint16_t ** wsc, int * K, int * N) const {
+    auto it = p->weights.find(key);
+    if (it == p->weights.end() || !it->second.ok || !it->second.dev || !it->second.scales) {
+        return false;
+    }
+    if (w8) {
+        *w8 = it->second.dev;
+    }
+    if (wsc) {
+        *wsc = it->second.scales;
+    }
+    if (K) {
+        *K = it->second.K;
+    }
+    if (N) {
+        *N = it->second.N;
+    }
+    return true;
+}
+
 const float * dnnl_gemm::weight_scales(const void * key) const {
     // The int8 weights now carry a per-32-group f16 scale plane (consumed by
     // oneDNN and by i8_grp_gemv_launch), not a per-row float array.  Returning

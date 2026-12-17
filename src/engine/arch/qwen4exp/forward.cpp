@@ -1700,10 +1700,12 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
     static const bool fuse_silu_c = si::env::i32("PF_Q4_FUSE_SILU", 1) != 0;
     static const bool fuse_ffn_c = si::env::i32("PF_Q4_FUSE_FFN", 1) != 0;
     static const bool fuse_rtq_c = si::env::i32("PF_Q4_FUSE_RTQ", 1) != 0;
+    static const bool fuse_hcm_c = si::env::i32("PF_Q4_FUSE_HCM", 1) != 0;
     const bool fuse_hcn = fuse_hcn_c;
     const bool fuse_silu = fuse_silu_c;
     const bool fuse_ffn = fuse_ffn_c;
     const bool fuse_rtq = fuse_rtq_c;
+    const bool fuse_hcm = fuse_hcm_c;
     // ---- phase attribution (PF_Q4_PHASE, decode only) ---------------------
     // On an in-order queue a phase boundary without a wait charges its work to
     // whoever blocks next, so every boundary here waits.  Diagnostic only: the
@@ -1839,67 +1841,104 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
         // M=1.  The old direct call ran the decode kernel at prefill M and cost
         // ~0.8 s of a 512-token prefill.
         t0 = ph0(d);
-        if (is_cpu(d)) {
-            cpu_q4_up_gemv(H.up.data, H.up.type, b.lo, q4_hp(hp).hc_low_rank, b.gate, hc_dim, n_tok, q4_hp(hp).hc_low_rank, hc_dim);
-        } else if (q4_hp(hp).hc_low_rank % 256 == 0 && hc_up_in_store(d, H.up)) {
-            // The M>1 oneDNN int8 path (gemv) is only correct when the low-rank
-            // K is a 256 multiple AND the weight is in the store.  K=320 (the
-            // 104 GiB file) is not: gemv falls through to a raw per-segment
-            // GEMV that corrupted the whole forward at M>1 (garbage, greedy and
-            // sampled alike - verified against HEAD, which always ran
-            // q4_up_gemv_launch).  K=256 (Qwen4-35B-A3B) is, and gemv takes the
-            // oneDNN int8 GEMM there.  q4_up_gemv_launch is correct at every M.
-            gemv(d, H.up, b.lo, q4_hp(hp).hc_low_rank, b.gate, hc_dim, tb, nblocks);
-        } else {
-            q4_up_gemv_launch(DQ(d), wptr(d, H.up.data), H.up.type, b.lo, q4_hp(hp).hc_low_rank, b.gate, hc_dim, n_tok,
-                              q4_hp(hp).hc_low_rank, hc_dim);
-        }
-        ph1(d, t0, ph.up, ph.rest);
-        dbg_stats("hc_gate", d, b.gate, (size_t)n_tok * hc_dim, hc);
-        t0 = ph0(d);
         static const bool hcfuse = si::env::i32("PF_Q4_HCFUSE", 1) != 0;
-        if (is_cpu(d)) {
-            cpu_gemv_seg s{};
-            s.w = H.inject.data;
-            s.type = H.inject.type;
-            s.K = H.inject.K;
-            s.n_rows = H.inject.N;
-            s.x = b.xn;
-            s.x_stride = hc_dim;
-            s.out = b.inj;
-            s.out_stride = hc;
-            s.alpha = 1.0f;
-            cpu_gemv_group(H.inject.type, &s, 1, H.inject.N, n_tok, 0, 0, 0);
-            ph1(d, t0, ph.inj, ph.rest);
-            dbg_stats("hc_inject", d, b.inj, (size_t)n_tok * hc, 0);
-            t0 = ph0(d);
-            cpu_q4_hc_mix(b.xn, b.gate, b.mixed, nullptr, n_tok, n_embd, hc);
-            ph1(d, t0, ph.mix, ph.rest);
-        } else if (hcfuse) {
-            // Inject and mix read the same `xn` and neither consumes the other's
-            // output, so one dispatch carries both (inject groups first).  The
-            // inject's arithmetic is unchanged; see q4exp.cpp.  Attribute the
-            // fused kernel's time to `mix` (the inject phase then reads 0 under
-            // PF_Q4_PHASE; the sum is unaffected).
-            sycl::event e = q4_hc_inject_mix_launch(DQ(d), wptr(d, H.inject.data), H.inject.type, b.xn, hc_dim, b.inj,
-                                                    hc, H.inject.K, H.inject.N, b.xn, b.gate, b.mixed, n_tok,
-                                                    n_embd, hc);
-            if (hctime) {
-                hc_evs.emplace_back(2, e);
+        // PF_Q4_FUSE_HCM: one decode launch for the up GEMV + inject + mix
+        // (q4_hc_up_mix_inject_launch), specialized for the 35B geometry
+        // (hc 4, low-rank 256).  =0 restores the old up + inject/mix launches.
+        bool hc_up_fused = false;
+        if (!is_cpu(d) && fuse_hcm && mode == 0 && n_tok == 1 && dense_dnnl_dec && !abl_nogemv && hcfuse
+            && hc == 4 && lowr == 256 && (n_embd % 16) == 0 && H.up.K == lowr && H.up.N == hc_dim
+            && H.inject.K == hc_dim && H.inject.N == hc
+            && si::dev::wg_clamped_for_queue(DQ(d), 512) >= 512) {
+            const bool inj_f32_type = H.inject.type != 8 && H.inject.type != 30 && H.inject.type != 7;
+            static const bool inj_par = si::env::i32("PF_Q4_INJECT", 1) != 0;
+            const bool inj_ok = H.inject.type == 8 || (inj_f32_type && inj_par && (n_embd % 256) == 0);
+            dnnl_gemm * DF = dnnl_for(d);
+            const void * key = dense_weight_key(d, H.up);
+            const void * iw = wptr(d, H.inject.data);
+            const int8_t * w8 = nullptr;
+            const uint16_t * wsc = nullptr;
+            int wk = 0, wn = 0;
+            if (inj_ok && DF && key && iw
+                && DF->weight_i8_group_planes(key, &w8, &wsc, &wk, &wn)
+                && wk == lowr && wn == hc_dim && w8 && wsc && (((uintptr_t)w8 & 15) == 0)) {
+                sycl::event e = q4_hc_up_mix_inject_launch(DQ(d), w8, wsc, b.lo, b.gate, iw, H.inject.type, b.xn,
+                                                           hc_dim, b.inj, hc, H.inject.K, H.inject.N, b.xn,
+                                                           b.mixed, n_embd, hc);
+                if (hctime) {
+                    hc_evs.emplace_back(2, e);
+                }
+                hc_up_fused = true;
             }
-            ph1(d, t0, ph.mix, ph.rest);
-            dbg_stats("hc_inject", d, b.inj, (size_t)n_tok * hc, 0);
+        }
+        if (!hc_up_fused) {
+            if (is_cpu(d)) {
+                cpu_q4_up_gemv(H.up.data, H.up.type, b.lo, q4_hp(hp).hc_low_rank, b.gate, hc_dim, n_tok, q4_hp(hp).hc_low_rank, hc_dim);
+            } else if (q4_hp(hp).hc_low_rank % 256 == 0 && hc_up_in_store(d, H.up)) {
+                // The M>1 oneDNN int8 path (gemv) is only correct when the low-rank
+                // K is a 256 multiple AND the weight is in the store.  K=320 (the
+                // 104 GiB file) is not: gemv falls through to a raw per-segment
+                // GEMV that corrupted the whole forward at M>1 (garbage, greedy and
+                // sampled alike - verified against HEAD, which always ran
+                // q4_up_gemv_launch).  K=256 (Qwen4-35B-A3B) is, and gemv takes the
+                // oneDNN int8 GEMM there.  q4_up_gemv_launch is correct at every M.
+                gemv(d, H.up, b.lo, q4_hp(hp).hc_low_rank, b.gate, hc_dim, tb, nblocks);
+            } else {
+                q4_up_gemv_launch(DQ(d), wptr(d, H.up.data), H.up.type, b.lo, q4_hp(hp).hc_low_rank, b.gate, hc_dim, n_tok,
+                                  q4_hp(hp).hc_low_rank, hc_dim);
+            }
+            ph1(d, t0, ph.up, ph.rest);
+            dbg_stats("hc_gate", d, b.gate, (size_t)n_tok * hc_dim, hc);
+            t0 = ph0(d);
+            if (is_cpu(d)) {
+                cpu_gemv_seg s{};
+                s.w = H.inject.data;
+                s.type = H.inject.type;
+                s.K = H.inject.K;
+                s.n_rows = H.inject.N;
+                s.x = b.xn;
+                s.x_stride = hc_dim;
+                s.out = b.inj;
+                s.out_stride = hc;
+                s.alpha = 1.0f;
+                cpu_gemv_group(H.inject.type, &s, 1, H.inject.N, n_tok, 0, 0, 0);
+                ph1(d, t0, ph.inj, ph.rest);
+                dbg_stats("hc_inject", d, b.inj, (size_t)n_tok * hc, 0);
+                t0 = ph0(d);
+                cpu_q4_hc_mix(b.xn, b.gate, b.mixed, nullptr, n_tok, n_embd, hc);
+                ph1(d, t0, ph.mix, ph.rest);
+            } else if (hcfuse) {
+                // Inject and mix read the same `xn` and neither consumes the other's
+                // output, so one dispatch carries both (inject groups first).  The
+                // inject's arithmetic is unchanged; see q4exp.cpp.  Attribute the
+                // fused kernel's time to `mix` (the inject phase then reads 0 under
+                // PF_Q4_PHASE; the sum is unaffected).
+                sycl::event e = q4_hc_inject_mix_launch(DQ(d), wptr(d, H.inject.data), H.inject.type, b.xn, hc_dim, b.inj,
+                                                        hc, H.inject.K, H.inject.N, b.xn, b.gate, b.mixed, n_tok,
+                                                        n_embd, hc);
+                if (hctime) {
+                    hc_evs.emplace_back(2, e);
+                }
+                ph1(d, t0, ph.mix, ph.rest);
+                dbg_stats("hc_inject", d, b.inj, (size_t)n_tok * hc, 0);
+            } else {
+                q4_inject_launch(DQ(d), wptr(d, H.inject.data), H.inject.type, b.xn, hc_dim, b.inj, hc, n_tok,
+                                 H.inject.K, H.inject.N);
+                ph1(d, t0, ph.inj, ph.rest);
+                dbg_stats("hc_inject", d, b.inj, (size_t)n_tok * hc, 0);
+                t0 = ph0(d);
+                sycl::event e = q4_hc_mix_launch(DQ(d), b.xn, b.gate, b.mixed, n_tok, n_embd, hc);
+                if (hctime) {
+                    hc_evs.emplace_back(2, e);
+                }
+                ph1(d, t0, ph.mix, ph.rest);
+            }
         } else {
-            q4_inject_launch(DQ(d), wptr(d, H.inject.data), H.inject.type, b.xn, hc_dim, b.inj, hc, n_tok,
-                             H.inject.K, H.inject.N);
-            ph1(d, t0, ph.inj, ph.rest);
+            // The fused launch also wrote gate/inject and mixed; attribute its
+            // whole time to `up` (inj/mix stay 0 under PF_Q4_PHASE).
+            ph1(d, t0, ph.up, ph.rest);
+            dbg_stats("hc_gate", d, b.gate, (size_t)n_tok * hc_dim, hc);
             dbg_stats("hc_inject", d, b.inj, (size_t)n_tok * hc, 0);
-            t0 = ph0(d);
-            sycl::event e = q4_hc_mix_launch(DQ(d), b.xn, b.gate, b.mixed, n_tok, n_embd, hc);
-            if (hctime) {
-                hc_evs.emplace_back(2, e);
-            }
-            ph1(d, t0, ph.mix, ph.rest);
         }
         inject = b.inj;
     };

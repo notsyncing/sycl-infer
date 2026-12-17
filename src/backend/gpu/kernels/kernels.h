@@ -525,6 +525,17 @@ sycl::event q4_ple_conv_residual_launch(sycl::queue & q, const float * gated, co
 sycl::event q4_hc_inject_mix_launch(sycl::queue & q, const void * iw, uint32_t type, const float * ix, int ixs,
                                     float * iout, int ios, int iK, int iN, const float * xn, const float * gate,
                                     float * mixed, int n_tok, int n_embd, int hc);
+// One decode launch for the four-stream HC sublayer tail: the dense int8 up
+// GEMV, the Q8_0/F32 inject projection and the stream mix.  Specialized for
+// hc == 4, low-rank K == 256, n_tok == 1 and n_embd % 16 == 0.  `w8`/`wsc` are
+// the grouped-int8 store's [hc*n_embd][256] bytes and [8][hc*n_embd] f16
+// scales.  Bit-identical to gemm_i8_quant_group + q4_hc_inject_mix_launch;
+// `gate_out` may be null, and `lo` must be the post-silu low-rank vector.
+// Returns an event from the single kernel launch.
+sycl::event q4_hc_up_mix_inject_launch(sycl::queue & q, const int8_t * w8, const uint16_t * wsc, const float * lo,
+                                       float * gate_out, const void * iw, uint32_t type, const float * ix, int ixs,
+                                       float * iout, int ios, int iK, int iN, const float * xn, float * mixed,
+                                       int n_embd, int hc);
 void q4_repeat_launch(sycl::queue & q, const float * emb, float * residual, int n_tok, int n_embd, int hc);
 
 // ---------------------------------------------------------------------------

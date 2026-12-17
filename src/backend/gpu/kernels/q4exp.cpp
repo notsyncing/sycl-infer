@@ -678,6 +678,257 @@ static sycl::event hc_inject_mix4_impl(queue & q, const float * iw, const float 
     });
 }
 
+// f16 bits -> f32, the same conversion i8_grp_quant_gemv_impl uses.
+static inline float hc_up_h2f(uint16_t h) {
+    sycl::half x;
+    __builtin_memcpy((void *)&x, &h, sizeof(x));
+    return (float)x;
+}
+
+// Fused decode HC sublayer tail: the grouped-int8 `up` GEMV (K = 256,
+// N = hc*n_embd), the `inject` projection (N = hc, K = hc_dim) and the stream
+// mix in one dispatch.
+//
+// The old path pays three launches per HC sublayer (80 per token on the 35B)
+// and the up GEMV's RB=16 shape maps one sub-group to one output row with only
+// 8 of its 32 lanes carrying a K-group (ng = 8), so three quarters of the
+// weight-dot work is masked off.  Here one sub-group handles one channel of
+// all four streams: lane l = s*8 + g owns stream s, K-group g (all 32 lanes
+// active, 8 contiguous weight rows per sub-group).  The per-lane arithmetic is
+// copied from i8_grp_quant_gemv_impl (same activation quantization, same
+// wsc layout, same qd/asa/wsc expression), and each stream's eight lane
+// accumulators are repacked into lanes 0..7 before reduce_over_group, so the
+// float reduction tree is byte-identical to the old 32-lane reduction with 24
+// zero lanes.  A work-group covers 16 channels; the gate values are exchanged
+// through SLM, 64 lanes compute one sigmoid per (channel, stream) and the
+// sequential `acc += xn * sigmoid(gate)` mix is assembled in lane s = 0 in the
+// same s order as q4_hc_mix_launch.  The extra work-groups carry the inject
+// projection with the old 256-thread per-row reduction order (two rows per
+// 512-thread group): Q8_0 follows q4_up_gemv_launch's warp-per-column split-K
+// path, F32 follows hc_inject_mix_impl's float4/scalar per-row path.
+//
+// INJ_KIND: 0 = Q8_0, 1 = F32 scalar, 2 = F32 float4.
+template <int WG, int INJ_KIND>
+static sycl::event hc_up_mix_inject_impl(queue & q, const int8_t * w8, const uint16_t * wsc, int n_up_rows,
+                                         const float * lo, float * gate_out, const void * iw, const float * ix,
+                                         int ixs, float * iout, int ios, int iK, int iN, const float * xn,
+                                         float * mixed, int n_embd, int hc) {
+    constexpr int K = 256;
+    constexpr int NG = K / 32;
+    constexpr int C_PER_WG = 16;
+    const int mix_groups = n_embd / C_PER_WG;
+    const int inj_groups = (iN + 1) / 2;
+    const int total_groups = mix_groups + inj_groups;
+    (void)ios;
+    (void)ixs;
+    return q.submit([&](handler & h) {
+        local_accessor<int, 1> xq_s((size_t)K / 4, h);
+        local_accessor<uint16_t, 1> asa_s((size_t)NG, h);
+        local_accessor<float, 1> xs_s((size_t)NG, h);
+        local_accessor<uint16_t, 1> sw_s((size_t)NG * 4 * C_PER_WG, h);
+        local_accessor<float, 1> gate_s((size_t)C_PER_WG * 4, h);
+        local_accessor<float, 1> inj_red(2 * 8, h);
+        h.parallel_for(nd_range<1>((size_t)total_groups * WG, WG),
+                       [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+                           const int gid = (int)it.get_group(0);
+                           const int tid = (int)it.get_local_id(0);
+                           const sub_group sg = it.get_sub_group();
+                           const int sgid = (int)sg.get_group_linear_id();
+                           const int lane = (int)sg.get_local_linear_id();
+                           if (gid < mix_groups) {
+                               const int cbase = gid * C_PER_WG;
+                               // ---- activation quantization (same code as i8_grp_quant_gemv_impl) ----
+                               if (sgid < NG) {
+                                   const int g = sgid;
+                                   const int idx = g * 32 + lane;
+                                   const float v = lo[idx];
+                                   const float mx = reduce_over_group(sg, sycl::fabs(v), sycl::maximum<float>());
+                                   const float sc = mx > 0.f ? mx / 127.0f : 1.0f;
+                                   const float inv = 1.0f / sc;
+                                   const int qi = (int)sycl::round(v * inv);
+                                   const int8_t qv = (int8_t)sycl::max(-127, sycl::min(127, qi));
+                                   const int gsum = reduce_over_group(sg, (int)qv, sycl::plus<int>());
+                                   if (lane == 0) {
+                                       sycl::half hsc(sc);
+                                       uint16_t bits;
+                                       __builtin_memcpy((void *)&bits, &hsc, sizeof(bits));
+                                       asa_s[g] = bits;
+                                       xs_s[g] = (float)gsum;
+                                   }
+                                   reinterpret_cast<int8_t *>(xq_s.get_pointer().get())[idx] = qv;
+                               }
+                               // ---- weight-scale staging: g-major, 16 channels / stream contiguous ----
+                               {
+                                   const int cl = tid & (C_PER_WG - 1);
+                                   const int s = (tid >> 4) & 3;
+                                   const int g = tid >> 6;
+                                   const int row = s * n_embd + cbase + cl;
+                                   sw_s[((size_t)g * 4 + (size_t)s) * C_PER_WG + (size_t)cl] =
+                                           wsc[(size_t)g * (size_t)n_up_rows + (size_t)row];
+                               }
+                               it.barrier(sycl::access::fence_space::local_space);
+                               // ---- weight dots: one sub-group = one channel, 4 streams x 8 groups ----
+                               const int cl = sgid;
+                               const int c = cbase + cl;
+                               const int lstr = lane >> 3;
+                               const int lgrp = lane & 7;
+                               const int8_t * wrow = w8 + ((size_t)lstr * (size_t)n_embd + (size_t)c) * K;
+                               const uint4 w0 = *reinterpret_cast<const uint4 *>(wrow + (size_t)lgrp * 32);
+                               const uint4 w1 = *reinterpret_cast<const uint4 *>(wrow + (size_t)lgrp * 32 + 16);
+                               const int * xp = xq_s.get_pointer().get() + (size_t)lgrp * 8;
+                               int32_t qd = 0;
+                               qd = dp4a_s8u8(xp[0], w0.x() ^ 0x80808080u, qd);
+                               qd = dp4a_s8u8(xp[1], w0.y() ^ 0x80808080u, qd);
+                               qd = dp4a_s8u8(xp[2], w0.z() ^ 0x80808080u, qd);
+                               qd = dp4a_s8u8(xp[3], w0.w() ^ 0x80808080u, qd);
+                               qd = dp4a_s8u8(xp[4], w1.x() ^ 0x80808080u, qd);
+                               qd = dp4a_s8u8(xp[5], w1.y() ^ 0x80808080u, qd);
+                               qd = dp4a_s8u8(xp[6], w1.z() ^ 0x80808080u, qd);
+                               qd = dp4a_s8u8(xp[7], w1.w() ^ 0x80808080u, qd);
+                               qd -= 128 * (int32_t)xs_s[lgrp];
+                               const uint16_t wsv = sw_s[((size_t)lgrp * 4 + (size_t)lstr) * C_PER_WG + (size_t)cl];
+                               float acc = 0.f;
+                               acc += hc_up_h2f(asa_s[lgrp]) * hc_up_h2f(wsv) * (float)qd;
+                               // Each stream's 8 accumulators are moved to lanes 0..7 and
+                               // reduced over the old 32-lane shape (24 lanes zero), so the
+                               // reduction tree and result bits match the old kernel exactly.
+#pragma unroll
+                               for (int sd = 0; sd < 4; sd++) {
+                                   float v = sycl::permute_group_by_xor(sg, acc, sd * 8);
+                                   if (lane >= 8) {
+                                       v = 0.f;
+                                   }
+                                   const float r = reduce_over_group(sg, v, sycl::plus<float>());
+                                   if (lane == 0) {
+                                       gate_s[(size_t)cl * 4 + (size_t)sd] = r;
+                                       if (gate_out) {
+                                           gate_out[(size_t)sd * (size_t)n_embd + (size_t)c] = r;
+                                       }
+                                   }
+                               }
+                               it.barrier(sycl::access::fence_space::local_space);
+                               // ---- mix: 64 lanes = 16 channels x 4 streams, one sigmoid each ----
+                               if (tid < C_PER_WG * 4) {
+                                   const int mcl = tid >> 2;
+                                   const int ms = tid & 3;
+                                   const int mc = cbase + mcl;
+                                   const float sgv = sigmoid_f(gate_s[(size_t)mcl * 4 + (size_t)ms]);
+                                   const float s1 = sycl::permute_group_by_xor(sg, sgv, 1);
+                                   const float s2 = sycl::permute_group_by_xor(sg, sgv, 2);
+                                   const float s3 = sycl::permute_group_by_xor(sg, sgv, 3);
+                                   if (ms == 0) {
+                                       float a = 0.f;
+                                       for (int ss = 0; ss < hc; ss++) {
+                                           const float sv = (ss == 0) ? sgv
+                                                             : (ss == 1) ? s1
+                                                             : (ss == 2) ? s2
+                                                                         : s3;
+                                           a += xn[(size_t)ss * (size_t)n_embd + (size_t)mc] * sv;
+                                       }
+                                       mixed[(size_t)mc] = a / (float)hc;
+                                   }
+                               }
+                           } else {
+                               // ---- inject projection: two rows per group, old 256-thread halves ----
+                               const int ig = gid - mix_groups;
+                               const int half = tid >> 8;
+                               const int tidh = tid & 255;
+                               const int row = ig * 2 + half;
+                               const int warph = (tidh >> 5) & 7;
+                               if constexpr (INJ_KIND == 0) {
+                                   float acc = 0.f;
+                                   if (row < iN) {
+                                       const int nb = iK / 32;
+                                       const char * rp = (const char *)iw + (size_t)row * (size_t)nb * 34;
+                                       const float * xr = ix;
+                                       for (int b = warph; b < nb; b += 8) {
+                                           const block_q8_0 * q8 = (const block_q8_0 *)(rp + (size_t)b * 34);
+                                           const float d = fast_h2f(q8->d);
+                                           acc += d * (float)q8->qs[lane] * xr[b * 32 + lane];
+                                       }
+                                       for (int off = 16; off > 0; off >>= 1) {
+                                           acc += sycl::shift_group_left(sg, acc, off);
+                                       }
+                                       if (lane == 0) {
+                                           inj_red[(size_t)half * 8 + (size_t)warph] = acc;
+                                       }
+                                   } else if (lane == 0) {
+                                       inj_red[(size_t)half * 8 + (size_t)warph] = 0.f;
+                                   }
+                                   it.barrier(sycl::access::fence_space::local_space);
+                                   if (tidh == 0 && row < iN) {
+                                       float t = 0.f;
+                                       for (int i = 0; i < 8; i++) {
+                                           t += inj_red[(size_t)half * 8 + (size_t)i];
+                                       }
+                                       iout[(size_t)row] = t;
+                                   }
+                               } else {
+                                   float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+                                   if (row < iN) {
+                                       const float * wp = (const float *)iw + (size_t)row * (size_t)iK;
+                                       const float * xp = ix;
+                                       if constexpr (INJ_KIND == 2) {
+                                           const int n4 = iK >> 2;
+                                           const float4 * w4 = (const float4 *)wp;
+                                           const float4 * x4 = (const float4 *)xp;
+                                           int i = tidh;
+                                           for (; i + 3 * 256 < n4; i += 1024) {
+                                               const float4 w0 = w4[i], x0 = x4[i];
+                                               const float4 w1 = w4[i + 256], x1 = x4[i + 256];
+                                               const float4 w2 = w4[i + 512], x2 = x4[i + 512];
+                                               const float4 w3 = w4[i + 768], x3 = x4[i + 768];
+                                               a0 += w0.x() * x0.x();
+                                               a1 += w0.y() * x0.y();
+                                               a2 += w0.z() * x0.z();
+                                               a3 += w0.w() * x0.w();
+                                               a0 += w1.x() * x1.x();
+                                               a1 += w1.y() * x1.y();
+                                               a2 += w1.z() * x1.z();
+                                               a3 += w1.w() * x1.w();
+                                               a0 += w2.x() * x2.x();
+                                               a1 += w2.y() * x2.y();
+                                               a2 += w2.z() * x2.z();
+                                               a3 += w2.w() * x2.w();
+                                               a0 += w3.x() * x3.x();
+                                               a1 += w3.y() * x3.y();
+                                               a2 += w3.z() * x3.z();
+                                               a3 += w3.w() * x3.w();
+                                           }
+                                           for (; i < n4; i += 256) {
+                                               const float4 wv = w4[i], xv = x4[i];
+                                               a0 += wv.x() * xv.x();
+                                               a1 += wv.y() * xv.y();
+                                               a2 += wv.z() * xv.z();
+                                               a3 += wv.w() * xv.w();
+                                           }
+                                       } else {
+                                           for (int k = tidh; k < iK; k += 256) {
+                                               a0 += wp[k] * xp[k];
+                                           }
+                                       }
+                                       float v = (a0 + a1) + (a2 + a3);
+                                       v = reduce_over_group(sg, v, sycl::plus<float>());
+                                       if (lane == 0) {
+                                           inj_red[(size_t)half * 8 + (size_t)warph] = v;
+                                       }
+                                   } else if (lane == 0) {
+                                       inj_red[(size_t)half * 8 + (size_t)warph] = 0.f;
+                                   }
+                                   it.barrier(sycl::access::fence_space::local_space);
+                                   if (tidh == 0 && row < iN) {
+                                       float s = inj_red[(size_t)half * 8 + 0];
+                                       for (int i = 1; i < 8; i++) {
+                                           s += inj_red[(size_t)half * 8 + (size_t)i];
+                                       }
+                                       iout[(size_t)row] = s;
+                                   }
+                               }
+                           }
+                       });
+    });
+}
+
 // The HC scatter projection has N = hc = 4, which the generic GEMV's tiling
 // does not accept; the F32 case (the only user of this launcher) is the
 // parallel workgroup dot above, and the block formats keep the row-dot kernel.
@@ -723,6 +974,26 @@ sycl::event q4_hc_inject_mix_launch(queue & q, const void * iw, uint32_t type, c
     }
     q4_inject_launch(q, iw, type, ix, ixs, iout, ios, n_tok, iK, iN);
     return q4_hc_mix_launch(q, xn, gate, mixed, n_tok, n_embd, hc);
+}
+
+sycl::event q4_hc_up_mix_inject_launch(queue & q, const int8_t * w8, const uint16_t * wsc, const float * lo,
+                                       float * gate_out, const void * iw, uint32_t type, const float * ix, int ixs,
+                                       float * iout, int ios, int iK, int iN, const float * xn, float * mixed,
+                                       int n_embd, int hc) {
+    // Caller guarantees the specialized geometry (hc == 4, low-rank K == 256,
+    // n_embd % 16 == 0, one token) and a Q8_0 or F32 inject.
+    if (type == 8) {
+        return hc_up_mix_inject_impl<512, 0>(q, w8, wsc, hc * n_embd, lo, gate_out, iw, ix, ixs, iout, ios, iK,
+                                             iN, xn, mixed, n_embd, hc);
+    }
+    const bool v4 =
+            ((iK & 3) == 0) && ((ixs & 3) == 0) && (((uintptr_t)iw & 15) == 0) && (((uintptr_t)ix & 15) == 0);
+    if (v4) {
+        return hc_up_mix_inject_impl<512, 2>(q, w8, wsc, hc * n_embd, lo, gate_out, iw, ix, ixs, iout, ios, iK, iN,
+                                             xn, mixed, n_embd, hc);
+    }
+    return hc_up_mix_inject_impl<512, 1>(q, w8, wsc, hc * n_embd, lo, gate_out, iw, ix, ixs, iout, ios, iK, iN, xn,
+                                         mixed, n_embd, hc);
 }
 
 void q4_repeat_launch(queue & q, const float * emb, float * residual, int n_tok, int n_embd, int hc) {

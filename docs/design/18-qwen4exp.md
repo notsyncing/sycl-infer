@@ -1341,6 +1341,7 @@ does not exist either: rebalancing the map (`0-21/22-39`, `0-16/17-39`) measured
 | `PF_Q4_STAGE=0` | on | pageable expert uploads instead of the pinned ring (ring = profile `moe.upload_ring`, 32) |
 | `PF_Q4_INJECT=0` / `PF_Q4_GEMV8=0` / `PF_Q4_GEMVSEG=0` | on | generic HC inject / Q8_0 GEMV / blocking segment copy |
 | `PF_Q4_HCFUSE=0` | on | one dispatch carries HC inject + `hc_mix` (bit-identical); requires the F32 workgroup inject and `n_embd % 256 == 0` |
+| `PF_Q4_FUSE_HCM=0` | on | one decode launch carries the 35B HC up GEMV + inject + `hc_mix` (`q4_hc_up_mix_inject_launch`, bit-identical); requires decode M=1, GPU dense int8 decode, `hc == 4`, low-rank `256`, `n_embd % 16 == 0`, Q8_0/F32 inject and `PF_Q4_HCFUSE=1`; all other geometry/prefill/CPU/`PF_Q4_ABL_NOGEMV` keep the old launches |
 | `PF_Q4_FUSE_HCN=0` | on | fuse the HC combine with the next HC norm (`q4_hc_combine_norm_launch`, bit-identical) |
 | `PF_Q4_FUSE_SILU=0` | on | fold `q4_silu_scale` into the dense down GEMV epilogue (bit-identical) |
 | `PF_Q4_FUSE_FFN=0` | on | fuse routed reduce + shared gate add (+ the next HC combine/norm) into the FFN tail (bit-identical) |

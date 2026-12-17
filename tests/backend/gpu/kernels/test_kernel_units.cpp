@@ -410,6 +410,110 @@ static void test_q4_hc_fused(queue & q) {
 }
 
 // ---------------------------------------------------------------------------
+static void test_q4_hc_up_mix_inject(queue & q) {
+    // 35B geometry: hc 4, low-rank K 256, n_embd 256 (n_embd % 16 == 0), one token.
+    const int hc = 4, n_embd = 256, lowr = 256, hc_dim = hc * n_embd, iN = hc;
+    const int K = lowr, N = hc_dim, ng = K / 32;
+    std::vector<int8_t> w8((size_t)N * K);
+    std::vector<uint16_t> wsc((size_t)ng * N);
+    for (size_t i = 0; i < w8.size(); i++) {
+        const int v = (int)(rnd((int)i + 1700) * 63.f);
+        w8[i] = (int8_t)std::max(-127, std::min(127, v));
+    }
+    for (size_t i = 0; i < wsc.size(); i++) {
+        wsc[i] = ggml_float_to_half(0.001f + 0.0001f * (float)(i % 13));
+    }
+    std::vector<float> lo((size_t)lowr), xn((size_t)hc_dim);
+    for (size_t i = 0; i < lo.size(); i++) lo[i] = rnd((int)i + 1800);
+    for (size_t i = 0; i < xn.size(); i++) xn[i] = rnd((int)i + 1900);
+
+    int8_t * d_w8 = dev<int8_t>(q, w8.size());
+    uint16_t * d_wsc = dev<uint16_t>(q, wsc.size());
+    float * d_lo = dev<float>(q, lo.size());
+    float * d_xn = dev<float>(q, xn.size());
+    up(q, d_w8, w8);
+    up(q, d_wsc, wsc);
+    up(q, d_lo, lo);
+    up(q, d_xn, xn);
+
+    float * d_gate_old = dev<float>(q, N);
+    float * d_gate_new = dev<float>(q, N);
+    float * d_inj_old = dev<float>(q, iN);
+    float * d_inj_new = dev<float>(q, iN);
+    float * d_mix_old = dev<float>(q, n_embd);
+    float * d_mix_new = dev<float>(q, n_embd);
+
+    i8_grp_seg seg{};
+    seg.w8 = d_w8;
+    seg.wsc = d_wsc;
+    seg.n_rows = N;
+    seg.out = d_gate_old;
+    seg.out_stride = N;
+    seg.alpha = 1.0f;
+    seg.residual = nullptr;
+    i8_grp_quant_gemv_launch(q, &seg, 1, N, d_lo, nullptr, K, 0.f);
+
+    std::vector<float> gate_old(N), gate_new(N), inj_old(iN), inj_new(iN), mix_old(n_embd), mix_new(n_embd);
+
+    // Q8_0 inject (the 35B's merged down|inject tensor type).
+    {
+        const int nb = hc_dim / 32;
+        std::vector<uint8_t> wq((size_t)iN * (size_t)nb * 34);
+        for (int n = 0; n < iN; n++) {
+            for (int b = 0; b < nb; b++) {
+                block_q8_0 * q8 = (block_q8_0 *)&wq[((size_t)n * nb + b) * 34];
+                q8->d = ggml_float_to_half(0.01f + 0.0005f * (float)b);
+                for (int i = 0; i < 32; i++) {
+                    int c = (int)(rnd(n * 3000 + b * 32 + i) * 100.f);
+                    q8->qs[i] = (int8_t)std::max(-127, std::min(127, c));
+                }
+            }
+        }
+        void * d_wq = sycl::malloc_device(wq.size(), q);
+        q.memcpy(d_wq, wq.data(), wq.size()).wait();
+        down(q, gate_old, d_gate_old);
+        q4_hc_inject_mix_launch(q, d_wq, 8, d_xn, hc_dim, d_inj_old, hc, hc_dim, iN, d_xn, d_gate_old,
+                                d_mix_old, 1, n_embd, hc).wait();
+        q4_hc_up_mix_inject_launch(q, d_w8, d_wsc, d_lo, d_gate_new, d_wq, 8, d_xn, hc_dim, d_inj_new, hc,
+                                   hc_dim, iN, d_xn, d_mix_new, n_embd, hc).wait();
+        down(q, gate_new, d_gate_new);
+        down(q, inj_old, d_inj_old);
+        down(q, inj_new, d_inj_new);
+        down(q, mix_old, d_mix_old);
+        down(q, mix_new, d_mix_new);
+        check_f32("q4_hc_fuse_hcm Q8 gate", gate_new, gate_old, 0.0, 0.0);
+        check_f32("q4_hc_fuse_hcm Q8 inject", inj_new, inj_old, 0.0, 0.0);
+        check_f32("q4_hc_fuse_hcm Q8 mix", mix_new, mix_old, 0.0, 0.0);
+        sycl::free(d_wq, q);
+    }
+
+    // F32 inject (the F32 workgroup path, e.g. a split file with f32 inject).
+    {
+        std::vector<float> wi((size_t)iN * hc_dim);
+        for (size_t i = 0; i < wi.size(); i++) wi[i] = rnd((int)i + 3300) * 0.1f;
+        float * d_wi = dev<float>(q, wi.size());
+        up(q, d_wi, wi);
+        q4_hc_inject_mix_launch(q, d_wi, 0, d_xn, hc_dim, d_inj_old, hc, hc_dim, iN, d_xn, d_gate_old,
+                                d_mix_old, 1, n_embd, hc).wait();
+        q4_hc_up_mix_inject_launch(q, d_w8, d_wsc, d_lo, d_gate_new, d_wi, 0, d_xn, hc_dim, d_inj_new, hc,
+                                   hc_dim, iN, d_xn, d_mix_new, n_embd, hc).wait();
+        down(q, gate_new, d_gate_new);
+        down(q, inj_old, d_inj_old);
+        down(q, inj_new, d_inj_new);
+        down(q, mix_old, d_mix_old);
+        down(q, mix_new, d_mix_new);
+        check_f32("q4_hc_fuse_hcm F32 gate", gate_new, gate_old, 0.0, 0.0);
+        check_f32("q4_hc_fuse_hcm F32 inject", inj_new, inj_old, 0.0, 0.0);
+        check_f32("q4_hc_fuse_hcm F32 mix", mix_new, mix_old, 0.0, 0.0);
+        free(d_wi, q);
+    }
+
+    free(d_w8, q); free(d_wsc, q); free(d_lo, q); free(d_xn, q);
+    free(d_gate_old, q); free(d_gate_new, q); free(d_inj_old, q); free(d_inj_new, q);
+    free(d_mix_old, q); free(d_mix_new, q);
+}
+
+// ---------------------------------------------------------------------------
 static void test_mtp_capture_argmax(queue & q) {
     const int n_rows = 3, n = 41;
     std::vector<float> src((size_t)n_rows * n);
@@ -868,6 +972,7 @@ int main() {
         test_q4_hc(q);
         test_q4_gemv(q);
         test_q4_hc_fused(q);
+        test_q4_hc_up_mix_inject(q);
         test_moe_reduce_gate_combine(q);
         test_mtp_capture_argmax(q);
         test_w4_split(q);
