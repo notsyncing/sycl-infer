@@ -606,6 +606,42 @@ static void test_df_simple(queue & q) {
 }
 
 // ---------------------------------------------------------------------------
+static void test_moe_csr_build(queue & q) {
+    const int n_expert = 17, n_pairs = 15;
+    std::vector<int32_t> ids{0, 16, 3, 3, 16, 0, 7, 7, 7, 16, 3, 1, 16, 7, 0};
+    int32_t * d_ids = dev<int32_t>(q, n_pairs), *d_off = dev<int32_t>(q, n_expert + 1),
+            *d_cur = dev<int32_t>(q, n_expert), *d_act = dev<int32_t>(q, n_expert + 1),
+            *d_nact = dev<int32_t>(q, 1), *d_pair = dev<int32_t>(q, n_pairs);
+    up(q, d_ids, ids);
+    moe_csr_build_launch(q, d_ids, n_pairs, n_expert, d_off, d_cur, d_act, d_nact, d_pair);
+    std::vector<int32_t> off(n_expert + 1), cur(n_expert), act(n_expert + 1), nact(1), pair(n_pairs);
+    down(q, off, d_off); down(q, cur, d_cur); down(q, act, d_act); down(q, nact, d_nact); down(q, pair, d_pair);
+    std::vector<int32_t> exp_off(n_expert + 1, 0), exp_act;
+    for (int e = 0; e < n_expert; e++) exp_off[e + 1] = exp_off[e] + (int)std::count(ids.begin(), ids.end(), e);
+    for (int e = 0; e < n_expert; e++) if (exp_off[e + 1] > exp_off[e]) exp_act.push_back(e);
+    check_i32("moe_csr_build_off", off, exp_off);
+    check_i32("moe_csr_build_cur", cur, std::vector<int32_t>(n_expert, 0));
+    const bool na = nact[0] == (int)exp_act.size();
+    std::printf("%-32s %s\n", "moe_csr_build_n_active", na ? "OK" : "FAIL");
+    if (!na) g_fail++;
+    bool act_ok = true;
+    for (size_t i = 0; i < exp_act.size(); i++) act_ok = act_ok && act[i] == exp_act[i];
+    act_ok = act_ok && act[exp_act.size()] == -1;
+    std::printf("%-32s %s\n", "moe_csr_build_active", act_ok ? "OK" : "FAIL");
+    if (!act_ok) g_fail++;
+    bool pair_ok = true;
+    for (int e = 0; e < n_expert; e++) {
+        std::vector<int32_t> got(pair.begin() + exp_off[e], pair.begin() + exp_off[e + 1]), exp;
+        for (int p = 0; p < n_pairs; p++) if (ids[p] == e) exp.push_back(p);
+        std::sort(got.begin(), got.end());
+        pair_ok = pair_ok && got == exp;
+    }
+    std::printf("%-32s %s\n", "moe_csr_build_pair", pair_ok ? "OK" : "FAIL");
+    if (!pair_ok) g_fail++;
+    free(d_ids, q); free(d_off, q); free(d_cur, q); free(d_act, q); free(d_nact, q); free(d_pair, q);
+}
+
+// ---------------------------------------------------------------------------
 static void test_moe_small(queue & q) {
     const int n_expert = 5, n_pairs = 7;
     std::vector<int32_t> ids{0, 3, 1, 0, 4, 3, 2};
@@ -724,6 +760,7 @@ int main() {
         test_at(q);
         test_df_simple(q);
         test_moe_small(q);
+        test_moe_csr_build(q);
         const int t_gate = moe_grp_tile_rows(q, false, false);
         const int t_down = moe_grp_tile_rows(q, true, false);
         const int t_dec = moe_grp_tile_rows(q, false, true);

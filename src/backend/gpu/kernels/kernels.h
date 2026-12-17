@@ -768,6 +768,11 @@ void moe_csr_count_launch(sycl::queue & q, const int32_t * ids, int n_pairs, int
 void moe_csr_prefix_launch(sycl::queue & q, int32_t * off, int32_t * active, int32_t * n_active, int n_expert);
 void moe_csr_scatter_launch(sycl::queue & q, const int32_t * ids, int32_t * off, int32_t * cur, int32_t * pair,
                             int n_pairs);
+// One-launch CSR build for a decode token (clear + count + prefix + active +
+// scatter in a single work-group).  Same off/active/pair contract as the four
+// launches above; used when n_tok == 1 where the top-k ids are distinct.
+void moe_csr_build_launch(sycl::queue & q, const int32_t * ids, int n_pairs, int n_expert, int32_t * off,
+                          int32_t * cur, int32_t * active, int32_t * n_active, int32_t * pair);
 // Inverse of the CSR scatter: pos[pair[i]] = i.  The banked prefill keeps
 // d_moe_acc in CSR order (a contiguous GEMM destination) and the weighted
 // reduction needs the pair id -> position map.

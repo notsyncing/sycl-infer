@@ -1227,9 +1227,41 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
     const bool dense_dnnl_dec =
             si::env::i32("PF_Q4_DNNL_DEC", (mp_ && mp_->rep.dnnl_int8) ? 1 : 0) != 0;
 
+    auto dense_weight_key = [&](int d, const wt & w) -> const void * {
+        dnnl_gemm * D = dnnl_for(d);
+        if (!D || !w.data) {
+            return nullptr;
+        }
+        if (D->has_weight(w.data)) {
+            return w.data;
+        }
+        const void * k1 = wkey(d, w.data);
+        if (k1 && k1 != w.data && D->has_weight(k1)) {
+            return k1;
+        }
+        return nullptr;
+    };
     auto gemv = [&](int d, const wt & w, const float * x, int xs, float * out, int os, int tb_use, int nb_use) {
         if (!w.data || abl_nogemv) {
             return;
+        }
+        // Decode M=1: one kernel quantizes x and runs the GEMV (the shared
+        // int8 store's gemm_i8_quant_group), replacing the separate
+        // activation-quantizer and i8_grp_gemv launches per projection.
+        if (mode == 0 && n_tok == 1 && dense_dnnl_dec && !is_cpu(d) && w.K > 0 && (w.K % 32) == 0
+            && w.N > 0 && os == w.N) {
+            dnnl_gemm * DF = dnnl_for(d);
+            const void * kf = dense_weight_key(d, w);
+            if (DF && kf) {
+                const void * keys1[1] = {kf};
+                const int n1[1] = {w.N};
+                const float * o1[1] = {out};
+                const float * r1[1] = {nullptr};
+                const float a1[1] = {1.0f};
+                if (DF->gemm_i8_quant_group(x, nullptr, keys1, n1, o1, r1, a1, 1, w.K)) {
+                    return;
+                }
+            }
         }
         // Prefill: oneDNN's int8 matmul reads the weights once per M-token
         // batch.  The GEMV below reads them once per 32-token block, which is
@@ -1377,6 +1409,43 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
         }
         dnnl_gemm * DM = !is_cpu(d) ? dnnl_for(d) : nullptr;
         const bool dec_dnnl = (mode == 0) && !is_cpu(d) && dense_dnnl_dec && DM;
+        // Decode M=1: one fused kernel quantizes x and runs all eligible
+        // projections sharing it (QKV, GDN qkv+gate, ...).
+        if (dec_dnnl && n_tok == 1 && n >= 1 && n <= 4) {
+            const void * fk[4];
+            int fn[4];
+            const float * fo[4];
+            const float * fr[4] = {nullptr, nullptr, nullptr, nullptr};
+            float fa[4];
+            int fe = 0, fK = -1;
+            bool ok = true;
+            for (int i = 0; i < n; i++) {
+                const wt & w = *it[i].w;
+                if (!w.data || w.K <= 0 || (w.K % 32) != 0 || w.N <= 0 || it[i].os != w.N) {
+                    ok = false;
+                    break;
+                }
+                if (fK < 0) {
+                    fK = w.K;
+                } else if (fK != w.K) {
+                    ok = false;
+                    break;
+                }
+                const void * kh = dense_weight_key(d, w);
+                if (!kh) {
+                    ok = false;
+                    break;
+                }
+                fk[fe] = kh;
+                fn[fe] = w.N;
+                fo[fe] = it[i].out;
+                fa[fe] = 1.0f;
+                fe++;
+            }
+            if (ok && fe > 0 && DM->gemm_i8_quant_group(x, nullptr, fk, fn, fo, fr, fa, fe, fK)) {
+                return;
+            }
+        }
         std::vector<int> raw_idx;
         raw_idx.reserve((size_t)n);
         act_view mv{};
@@ -3094,10 +3163,14 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                     thl = t;
                 }
             }
-            moe_csr_clear_launch(qd, A.off, A.cur, A.active, A.nact, hp.n_expert);
-            moe_csr_count_launch(qd, ids_out, np, A.off);
-            moe_csr_prefix_launch(qd, A.off, A.active, A.nact, hp.n_expert);
-            moe_csr_scatter_launch(qd, ids_out, A.off, A.cur, A.pair, np);
+            if (mode == 0 && n_tok == 1) {
+                moe_csr_build_launch(qd, ids_out, np, hp.n_expert, A.off, A.cur, A.active, A.nact, A.pair);
+            } else {
+                moe_csr_clear_launch(qd, A.off, A.cur, A.active, A.nact, hp.n_expert);
+                moe_csr_count_launch(qd, ids_out, np, A.off);
+                moe_csr_prefix_launch(qd, A.off, A.active, A.nact, hp.n_expert);
+                moe_csr_scatter_launch(qd, ids_out, A.off, A.cur, A.pair, np);
+            }
             // The token-row quantisation and the pair-row one (`quant_h`, for
             // the down) share A.xq/A.asa/A.xs.  One-pass runs them once each in
             // that order; a two-pass layer must redo the token rows before

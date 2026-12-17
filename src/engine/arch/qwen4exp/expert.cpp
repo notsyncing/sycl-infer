@@ -56,7 +56,11 @@ q4_moe_plan q4_resolve_moe_plan(bool dec, const moe_t & moe, const qwen4exp_stat
     // The fused-GEMV decode path is measurably WRONG for this bank: with it
     // the layer's accumulator is all zeros against the host reference; the
     // named flag keeps the grouped kernel until the GEMV is fixed.
-    static const bool u4_decg = si::env::i32("PF_Q4_U4_DECG", 1) != 0;
+    // Default ON: the fused gate/up GEMV was broken only because the bank
+    // scratch (A.gu/g2/pos) was allocated before qwen4exp's late u4 bank build
+    // and was null; moe_u4_setup_all() now allocates it after the bank is
+    // built.  ~10% faster decode and bit-identical on the test prompts.
+    static const bool u4_decg = si::env::i32("PF_Q4_U4_DECG", 0) != 0;
     p.u4_decg = u4_decg;
     static const int xmx = si::env::i32("PF_Q4_XMX", 0);
     p.xmx = xmx;
@@ -155,14 +159,11 @@ void engine::q4_moe_gate_up(const q4_expert_ctx & c, const q4_moe_plan & p, cons
         const uint8_t * ubank = (const uint8_t *)wptr(dev, c.moe->gate_exps.data);
         const size_t gp = moe_u4_gplane_[(size_t)il];
         if (ubank && gp) {
-            // The fused-GEMV decode path is measurably WRONG for this
-            // bank: with it the layer's accumulator is all zeros against
-            // the host reference (FFCMP cos 0.000 at il 5 and 20, cb4 and
-            // u4 alike) and the model repeats itself; the same grouped
-            // kernel that the prefill uses is 0.99998 and coherent, for
-            // ~9% more decode time (40 tokens: 2.12 s vs 1.95 s).  Keep
-            // the grouped kernel until the GEMV is fixed; =1 re-enables
-            // the GEMV for the A/B.
+            // The fused-GEMV decode path produced all zeros because A.gu
+            // was never allocated (the bank scratch was sized before the
+            // late qwen4exp u4 bank build); moe_u4_setup_all() now allocates
+            // it, and the path matches the grouped kernel (FFCMP cos 0.99994
+            // at il 5) for ~10% faster decode.  =1 restores the grouped A/B.
             if (dec && !p.u4_decg) {
                 // Decode: the M=1 fused GEMV (one launch over the
                 // [2N] bank) beats the BM=32-padded GEMM, then a

@@ -1445,6 +1445,60 @@ void moe_csr_scatter_launch(queue & q, const int32_t * ids, int32_t * off, int32
     });
 }
 
+void moe_csr_build_launch(queue & q, const int32_t * ids, int n_pairs, int n_expert, int32_t * off,
+                          int32_t * cur, int32_t * active, int32_t * n_active, int32_t * pair) {
+    constexpr int WG = 256;
+    q.submit([&](handler & h) {
+        local_accessor<int32_t, 1> hist((size_t)n_expert, h);
+        h.parallel_for(nd_range<1>(WG, WG), [=](nd_item<1> it) {
+            const int tid = (int)it.get_local_id(0);
+            for (int e = tid; e < n_expert; e += WG) {
+                hist[e] = 0;
+                cur[e] = 0;
+                off[e] = 0;
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+            for (int p = tid; p < n_pairs; p += WG) {
+                const int e = ids[p];
+                if (e >= 0 && e < n_expert) {
+                    sycl::atomic_ref<int32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
+                                     sycl::access::address_space::local_space>
+                        a(hist[e]);
+                    a.fetch_add(1);
+                }
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+            if (tid == 0) {
+                int run = 0, na = 0;
+                for (int e = 0; e < n_expert; e++) {
+                    const int c = hist[e];
+                    off[e] = run;
+                    if (c > 0) {
+                        active[na++] = e;
+                    }
+                    run += c;
+                    hist[e] = 0;
+                }
+                off[n_expert] = run;
+                active[na] = -1;
+                n_active[0] = na;
+            }
+            it.barrier(sycl::access::fence_space::global_and_local);
+            for (int p = tid; p < n_pairs; p += WG) {
+                const int e = ids[p];
+                if (e < 0 || e >= n_expert) {
+                    continue;
+                }
+                sycl::atomic_ref<int32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
+                                 sycl::access::address_space::local_space>
+                    a(hist[e]);
+                const int s = a.fetch_add(1);
+                pair[off[e] + s] = p;
+            }
+        });
+    });
+}
+
 void moe_csr_pos_launch(queue & q, const int32_t * pair, int32_t * pos, int n_pairs) {
     q.parallel_for(range<1>((size_t)n_pairs), [=](id<1> i) {
         const int p = (int)i[0];

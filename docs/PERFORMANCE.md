@@ -533,6 +533,13 @@ Model weight bytes (decoded): **20.7 GB experts + 2.05 GB dense + 0.89 GB head =
   (`policy.decode_graph`) is not used in these measurements: after decode moved to the shared
   oneDNN int8 dense store, graph replay measured 46-70 ms/step against 39-45 ms/step direct on
   an idle pair, so the deployment runs `PF_Q4_DEC_GRAPH=0` until the graph path is recosted.
+  **2026-12-17 decode fusions (2×A770, same shape/command):** the fused u4 gate/up decode GEMV
+  was broken only by a null `A.gu` scratch (allocated before qwen4exp's late u4 bank build; fixed
+  in `moe_u4_setup_all()`, FFCMP cos 0.99994 at il 5), and is now the default; decode CSR
+  clear/count/prefix/scatter collapsed into one `moe_csr_build_launch`; dense M=1 `quantize +
+  gemv` uses `gemm_i8_quant_group`. Measured step **37.5 -> 32.0-32.2 ms** (~15%) with the
+  16-token greedy stream byte-identical; prefill is unchanged (warm 640/653 tokens 913 tok/s
+  chunk, 804 tok/s overall with the mode-1 tail).
 * **GPU overlap is a no-go for this model; the time is a serial two-card chain.**  Per-card spans
   run one after the other, and the total is invariant under map rebalancing at a fixed bank, as a
   serial sum must be.  Expert-parallel is a no-go; pipelining cannot overlap one dependency

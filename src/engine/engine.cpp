@@ -1987,6 +1987,28 @@ void engine::moe_u4_setup_all() {
         }
         setup_moe_u4_bank(dev, *dnnl_dev_[(size_t)dev], qd, /*force=*/true);
     }
+    if (moe_u4_any_) {
+        // qwen4exp builds its u4 bank here, after alloc_buffers()/moe_acts_alloc()
+        // already ran, so the pre-bank predicate missed the fused gate/up
+        // scratch and moe_u4_gemv wrote through a null `gu`.  Allocate it now.
+        const hparams & hp = m.hp;
+        const size_t P = (size_t)kMaxB * kMaxT * (size_t)hp.n_expert_used;
+        for (int d = 0; d < nd && (size_t)d < moe_as_.size(); d++) {
+            moe_act & a = moe_as_[(size_t)d];
+            if (!a.gu) {
+                a.gu = (float *)dev_alloc_on(d, (P + 512) * (size_t)hp.n_ff_exp * 2 * sizeof(float));
+            }
+            if (!a.g2) {
+                a.g2 = (float *)dev_alloc_on(d, (P + 512) * (size_t)hp.n_ff_exp * sizeof(float));
+            }
+            if (!a.pos) {
+                a.pos = (int32_t *)dev_alloc_on(d, (P + 512) * sizeof(int32_t));
+            }
+            if (!a.gu || !a.g2 || !a.pos) {
+                throw std::runtime_error("qwen4exp: u4 bank scratch allocation failed");
+            }
+        }
+    }
 }
 
 bool engine::moe_u4_bank_ok(int dev, int moe_il) const {
