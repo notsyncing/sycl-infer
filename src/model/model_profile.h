@@ -111,6 +111,13 @@ struct model_profile {
         // Prefix-cache checkpoints capture and resume only on multiples of this
         // stride so the resumed suffix replays the same batch shapes (M).
         int prefill_chunk = 0;
+        // Max attention K-splits the model-owned dense prefill path uses (0 =
+        // the engine's n_splits).  qwen4exp's generic dense path is only the
+        // <= idx_top_k region, where the split count is at most 4; its sparse
+        // QSA path uses dec_splits and partials_dec instead.  The generic plan
+        // allocated partials for all 16 splits (~258 MiB/card), which kept the
+        // 1M context deployment ~400 MiB/card short of fitting the u4 bank.
+        int prefill_attn_splits = 0;
         // Can the checkpoint/blob represent this model's per-slot state?
         bool prefix_cache = true;
         // Synthesise a layer map when none was given (a split GGUF cannot use

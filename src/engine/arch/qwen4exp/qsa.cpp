@@ -922,7 +922,8 @@ void engine::qsa_devattn_ensure(int dev) {
     d.tpref = (uint64_t *)dev_alloc_on(dev, sizeof(uint64_t));
     d.trem = (int32_t *)dev_alloc_on(dev, sizeof(int32_t));
     d.tcnt = (int32_t *)dev_alloc_on(dev, sizeof(int32_t));
-    if (q4x_.qsa.pf_staged) {
+    const bool need_stage_pool = q4x_.qsa.pf_staged && !q4x_.qsa.sel_dev;
+    if (need_stage_pool) {
         const int stage_pools = q4x_.qsa.max_seq / per + 2;
         d.pool_stage = (sycl::half *)dev_alloc_on(
             dev, (size_t)stage_pools * (size_t)q4_hp(hp).idx_head_dim * sizeof(sycl::half));
@@ -932,7 +933,7 @@ void engine::qsa_devattn_ensure(int dev) {
     d.poolf = (float *)dev_alloc_on(dev, (size_t)npool_scratch * (size_t)q4_hp(hp).idx_head_dim * sizeof(float));
     if (!d.ck || !d.cv || !d.dsel || !d.dcounts || !d.tab || !d.htab || !d.scores || !d.dpools || !d.poolf
         || !d.thist || !d.tpref || !d.trem || !d.tcnt
-        || (q4x_.qsa.pf_staged && !d.pool_stage) || (kscales && !d.cks) || (vscales && !d.cvs)) {
+        || (need_stage_pool && !d.pool_stage) || (kscales && !d.cks) || (vscales && !d.cvs)) {
         throw std::runtime_error("qwen4exp: QSA Stage 2 scratch allocation failed");
     }
     for (size_t i = 0; i < pool_blocks; i++) {
@@ -1686,7 +1687,16 @@ bool engine::qsa_attention(int a, const layer_t & L, int dev, int n_tok, const s
                                          hp.rope_base, pos0, wf32(dev, q4_layer(L).idx.q_norm), b.q, b.k, hp.rms_eps,
                                          n_tok);
             });
-            const sycl::half * pool = d.pool_stage;
+            // With sel_dev the per-layer device pools already exist (and are
+            // used by the decode selector); the staged prefill selector can
+            // copy the host-authoritative pool into the current layer's slot
+            // pool instead of keeping a separate 64 MiB pool_stage per card.
+            sycl::half * stage_dst = d.pool_stage;
+            if (staged && q4x_.qsa.sel_dev) {
+                qsa_idx_slot_ensure(a, cslot, dev);
+                stage_dst = q4x_.qsa.idx_slot[(size_t)a][(size_t)cslot]->pool;
+            }
+            const sycl::half * pool = stage_dst;
             if (staged) {
                 phase(q4x_.qsa.upd_ms, [&] {
                     // D2H the raw indexer keys, update the host pool in the
@@ -1718,7 +1728,7 @@ bool engine::qsa_attention(int a, const layer_t & L, int dev, int n_tok, const s
                             hp[i] = sycl::half(0.f);
                         }
                     }
-                    (void)q.memcpy(d.pool_stage, hp, np * sizeof(sycl::half));
+                    (void)q.memcpy(stage_dst, hp, np * sizeof(sycl::half));
                 });
             } else {
                 qsa_state::idx_slot_dev & sd = *q4x_.qsa.idx_slot[(size_t)a][(size_t)cslot];

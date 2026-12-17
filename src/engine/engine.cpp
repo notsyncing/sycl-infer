@@ -1034,7 +1034,9 @@ engine::~engine() {
             fa(a.attn_out);
             fa(a.ffn);
             fa(a.partials);
-            fa(a.partials_dec);
+            if (a.partials_dec && a.partials_dec != a.partials) {
+                fa(a.partials_dec);
+            }
             sycl::free(a.x8, qd);
             sycl::free(a.xmeta, qd);
             sycl::free(a.xsumq, qd);
@@ -1413,12 +1415,27 @@ engine::act_set engine::alloc_act_set(int dev) {
     a.vbuf = A((size_t)R * hp.n_head_kv * hp.head_dim);
     a.attn_out = A((size_t)R * hp.n_head * hp.head_dim);
     a.ffn = A((size_t)R * ffn_stride);
-    a.partials = A((size_t)R * hp.n_head * n_splits * (2 + hp.head_dim));
+    int pf_splits = n_splits;
+    if (mp_ && mp_->policy.prefill_attn_splits > 0) {
+        pf_splits = std::min(pf_splits, mp_->policy.prefill_attn_splits);
+    }
+    const size_t part_elems = (size_t)R * hp.n_head * (size_t)pf_splits * (2 + hp.head_dim);
     // Decode batches never exceed max_slots (state_slots_), and qwen4exp's
     // QSA sparse-prefill waves use at most 8 rows.  Sizing this for the kMaxB
     // ceiling wasted up to 91 MiB/card at --max-slots 1.
     const int pdec_rows = std::max(state_slots_, 8);
-    a.partials_dec = A((size_t)pdec_rows * hp.n_head * dec_splits * (2 + hp.head_dim));
+    const size_t pdec_elems = (size_t)pdec_rows * hp.n_head * dec_splits * (2 + hp.head_dim);
+    if (mp_ && mp_->policy.prefill_attn_splits > 0) {
+        // Dense prefill (PART) and decode / sparse QSA prefill (PARTD) are
+        // never live at once: a chunk is either in the dense <= top_k region
+        // (generic attn -> PART) or sparse (QSA -> PARTD).  Share one buffer.
+        float * shared = A(std::max(part_elems, pdec_elems));
+        a.partials = shared;
+        a.partials_dec = shared;
+    } else {
+        a.partials = A(part_elems);
+        a.partials_dec = A(pdec_elems);
+    }
     const int maxK = std::max({hp.n_embd, hp.qkv_dim() / 16 * 16, hp.d_inner, hp.n_head * hp.head_dim, hp.n_ff});
     const size_t xrows = (size_t)kMaxB * kMaxT;
     a.x8 = (int8_t *)dev_alloc_on(dev, xrows * maxK);

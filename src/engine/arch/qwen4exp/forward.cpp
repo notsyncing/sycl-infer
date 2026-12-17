@@ -2475,7 +2475,11 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             const int nsp_occ = (mode == 0) ? si::env::i32("PF_Q4_ATTN_NSP_MIN", 16)
                                               : si::env::i32("PF_Q4_ATTN_NSP_PF", 1);
             int nsp = std::max(nsp_occ, (max_nkv + 511) / 512);
-            nsp = std::min(std::max(nsp, 1), std::max(1, n_splits));
+            int ns_cap = std::max(1, n_splits);
+            if (mode != 0 && mp_ && mp_->policy.prefill_attn_splits > 0) {
+                ns_cap = std::min(ns_cap, mp_->policy.prefill_attn_splits);
+            }
+            nsp = std::min(std::max(nsp, 1), ns_cap);
             float * part = (mode == 0) ? PARTD : PART;
             be.attn(QBUF, QBUF, kp, vp, part, d_tables, hp.n_head, hp.n_head_kv, hp.head_dim, nsp, inf, hp.attn_scale,
                     max_blocks, inf->n_rows, nreal_call, nullptr, -1, ksc, vsc);

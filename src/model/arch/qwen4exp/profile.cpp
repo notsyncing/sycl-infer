@@ -67,6 +67,7 @@ const model_profile kQwen4ExpProfile = {
         .prefill = model_profile::prefill_kind::whole_prompt,
         // qwen4_prefill_common chunks internally at kMaxB*kMaxT (32*32).
         .prefill_chunk = 1024,
+        .prefill_attn_splits = 2,
         .prefix_cache = true,
         .auto_layer_map = true,
         .auto_layer_map_one_gpu = false,
