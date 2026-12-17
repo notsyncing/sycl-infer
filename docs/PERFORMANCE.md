@@ -603,6 +603,23 @@ Model weight bytes (decoded): **20.7 GB experts + 2.05 GB dense + 0.89 GB head =
   (Q8_0 and F32 inject, max|diff|=0) and `ci/kernel_test_map.txt` maps the launcher to
   `test_kernel_units.cpp`.  The old launches remain the fallback for `hc != 4`, low-rank
   `K != 256`, prefill, CPU and `PF_Q4_HCFUSE=0`/`PF_Q4_ABL_NOGEMV`.
+  **2026-12-17 decode fusion round 4 — routed gate/up + silu + quantize (2x A770, AOT
+  Release `acm-g10`, oneDNN 2026.1, same config):** the SLM activation-staging experiment
+  on `moe_u4_gemv_launch` was first run and rejected: plain SLM staging measured 38-45 us/layer
+  against 33-40 us/layer unstaged in alternating runs, and a conflict-free transposed
+  layout was neutral/slightly slower (warmed microbench 33.7-34.1 us/layer either way, full
+  decode 32.0-32.2 vs 31.9-32.0 ms/token); it stays opt-in off (`PF_Q4_ACT_SLM=1`).  The
+  all-in-one decode kernel (`moe_u4_gateup_siluq_launch` / `moe_cb4_gateup_siluq_launch`,
+  WG512 per (pair, 32-channel block), one output row per sub-group pass to stay under the
+  128-register cap, activation and 64-row metadata staged in SLM, exact 32-lane reduction and
+  32-channel quantization order) measured **36.7-37.1 us/layer** on the 35B gate/up shape
+  (`bench_rem`: np8, K=2048, N=1024; fused vs 38.5-39.2 us/layer for `moe_u4_gemv_launch` +
+  `moe_silu_quant_fused_launch`, 39.0 us/layer unstaged), i.e. ~2 us/layer (~0.08 ms/token)
+  saved.  Full decode `bench_tg <gguf> 512 16/64 1 0-19:gpu.0,20-39:gpu.1`: tg16 31.9 vs
+  32.0 ms/token and tg64 31.5 vs 31.5 ms/token within noise, with **bit-identical streams**
+  (`hash b4178eeedb8f3448` / `7ee32338937884da`) and the unit test comparing the single launch
+  bit-for-bit against the two-launch path for u4/cb4 and slot-map/non-resident slots.  Default
+  on; `PF_Q4_FUSE_GUQ=0` restores the two-kernel path.
 * **u4 gate/up at 1M is capacity-gated, not a policy switch.**  Repacking Q4_K gate/up into the
   fused u4 store grows it from 0.5625 to 0.625 B/weight (~11%): on 2x16GB with the fixed 1M i4
   KV pool, dense int8 store, staged QSA pools and the full-residency hot bank it asked +640/+384

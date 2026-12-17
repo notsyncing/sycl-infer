@@ -3438,8 +3438,17 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                     kt[0] = qd.ext_oneapi_submit_barrier();
                 }
                 bool gate_up_quantized = false;
+                bool gate_up_in_csr = false;
                 if (!abl_noexp) {
-                    q4_moe_gate_up(ectx, moe_plan, bank->sm, &gate_up_quantized);
+                    q4_moe_gate_up(ectx, moe_plan, bank->sm, &gate_up_quantized, &gate_up_in_csr);
+                }
+                if (gate_up_in_csr) {
+                    // PF_Q4_FUSE_GUQ: the fused gate/up/silu/quant kernel wrote
+                    // the quantized hidden tile into the CSR activation buffer;
+                    // the down projection consumes it there.
+                    ectx.A.xq = A.csr_xq;
+                    ectx.A.asa = A.csr_asa;
+                    ectx.A.xs = A.csr_xs;
                 }
                 if (ktime) {
                     kt[1] = qd.ext_oneapi_submit_barrier();

@@ -1346,6 +1346,8 @@ does not exist either: rebalancing the map (`0-21/22-39`, `0-16/17-39`) measured
 | `PF_Q4_FUSE_SILU=0` | on | fold `q4_silu_scale` into the dense down GEMV epilogue (bit-identical) |
 | `PF_Q4_FUSE_FFN=0` | on | fuse routed reduce + shared gate add (+ the next HC combine/norm) into the FFN tail (bit-identical) |
 | `PF_Q4_FUSE_SILUQ=0` | on | routed decode silu + activation quantize in one per-32-group kernel (`moe_silu_quant_fused_launch`, bit-identical) |
+| `PF_Q4_FUSE_GUQ=0` | on | routed decode gate/up GEMV + silu + activation quantize in one 512-thread WG per (pair, 32-channel block) kernel (`moe_u4_gateup_siluq_launch` / `moe_cb4_gateup_siluq_launch`, bit-identical; writes the quantized hidden tile into the CSR activation buffer and the down consumes it). 2x A770 microbench 36.7-37.1 vs 38.5-39.2 us/layer for the two-kernel sequence; `=0` restores `moe_u4_gemv_launch` + `moe_silu_quant_fused_launch` |
+| `PF_Q4_ACT_SLM=1` | off | stage the routed decode u4 GEMV activation row once per work-group in SLM in the transposed conflict-free layout; measured neutral/slightly slower (33.7-34.1 us/layer either way on 2x A770), A/B only |
 | `PF_Q4_FUSE_RTQ=0` | on | decode router softmax/top-k also builds the CSR, and router logits quantizes the token activation in extra workgroups (bit-identical; quant moved out of the single top-k WG) |
 | `PF_Q4_GEMV_SEGTYPE=0` | on | dispatch a GEMV call group per segment type; `0` skips the fused Q8_0+F32 launch, but either way a mixed group no longer takes segment 0's kernel |
 | `PF_Q4_ARGMAX_DEV=0` | on | greedy q4 decode uses the device argmax (`mtp_argmax_launch`) instead of the 993 KB D2H + host scan; logprobs/penalties/dumps/CPU keep the host path |

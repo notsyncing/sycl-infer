@@ -714,7 +714,7 @@ struct engine {
     void q4_forward(int mode, int n_tok, bool with_head);
     // Routed-expert gate/up and down dispatch (arch/qwen4exp/expert.cpp).
     void q4_moe_gate_up(const q4_expert_ctx & c, const q4_moe_plan & p, const int32_t * smap,
-                        bool * h_quantized = nullptr);
+                        bool * h_quantized = nullptr, bool * h_in_csr = nullptr);
     void q4_moe_down(const q4_expert_ctx & c, const q4_moe_plan & p, const int32_t * smap);
     // Shared chunker: text-only when `mm == nullptr`, otherwise each chunk
     // carries the prompt's M-RoPE positions and image-row mapping, so an image

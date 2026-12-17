@@ -566,6 +566,143 @@ static void test_grouped_gate_up_iq4xs(queue & q) {
 }
 
 // ---------------------------------------------------------------------------
+// Fused routed gate/up + silu + quantization (PF_Q4_FUSE_GUQ): compare the
+// single launch against the two-launch path (moe_u4_gemv_launch /
+// moe_cb4_gemv_launch followed by moe_silu_quant_fused_launch) bit for bit,
+// including the slot-map / non-resident-slot cases and both the nibble and
+// IQ4_XS codebook planes.
+static void test_fused_gateup_siluq(queue & q) {
+    const int K = 256, Nf = 64, ng = K / 32, top_k = 4, nt = 2, np = nt * top_k;
+    const int N = 2 * Nf;
+    const int ng_h = Nf / 32;
+    std::vector<w4t> wg(2), wu(2);
+    for (int e = 0; e < 2; e++) {
+        auto bg = make_q4k(Nf, K), bu = make_q4k(Nf, K);
+        for (auto & b : bg) b.d = ggml_float_to_half(ggml_half_to_float(b.d) * (1.0f + 0.1f * (float)e));
+        for (auto & b : bu) b.d = ggml_float_to_half(ggml_half_to_float(b.d) * (0.8f + 0.2f * (float)e));
+        if (!w4_pack(12, bg.data(), K, Nf, wg[(size_t)e]) || !w4_pack(12, bu.data(), K, Nf, wu[(size_t)e])) {
+            return fail("test_fused_gateup_siluq", "w4_pack");
+        }
+    }
+    const size_t vbh = (size_t)Nf * (size_t)(K / 2);
+    const size_t pl = 2 * vbh + 2 * (size_t)ng * (size_t)N * 2;
+    std::vector<std::vector<uint8_t>> planes(2, std::vector<uint8_t>(pl, 0));
+    for (int e = 0; e < 2; e++) {
+        uint8_t * d = planes[(size_t)e].data();
+        std::memcpy(d, wg[(size_t)e].vals.data(), vbh);
+        std::memcpy(d + vbh, wu[(size_t)e].vals.data(), vbh);
+        uint16_t * sc = reinterpret_cast<uint16_t *>(d + 2 * vbh);
+        uint16_t * of = sc + (size_t)ng * N;
+        for (int g = 0; g < ng; g++) {
+            std::memcpy(sc + (size_t)g * N, wg[(size_t)e].scale.data() + (size_t)g * Nf, (size_t)Nf * 2);
+            std::memcpy(sc + (size_t)g * N + Nf, wu[(size_t)e].scale.data() + (size_t)g * Nf, (size_t)Nf * 2);
+            std::memcpy(of + (size_t)g * N, wg[(size_t)e].off.data() + (size_t)g * Nf, (size_t)Nf * 2);
+            std::memcpy(of + (size_t)g * N + Nf, wu[(size_t)e].off.data() + (size_t)g * Nf, (size_t)Nf * 2);
+        }
+    }
+    std::vector<int32_t> ids((size_t)np);
+    for (int t = 0; t < nt; t++) {
+        for (int r = 0; r < top_k; r++) ids[(size_t)(t * top_k + r)] = (r % 2);
+    }
+    std::vector<float> x((size_t)nt * K);
+    for (size_t i = 0; i < x.size(); i++) x[i] = rnd((int)i + 1700 + (int)(i / K) * 17);
+    std::vector<int8_t> xq((size_t)nt * K);
+    std::vector<uint16_t> asa((size_t)nt * ng);
+    std::vector<float> xs((size_t)nt * ng);
+    for (int t = 0; t < nt; t++) {
+        act a = make_act(std::vector<float>(x.begin() + t * K, x.begin() + (t + 1) * K), K);
+        std::memcpy(xq.data() + (size_t)t * K, a.xq.data(), (size_t)K);
+        std::memcpy(asa.data() + (size_t)t * ng, a.asa.data(), (size_t)ng * 2);
+        std::memcpy(xs.data() + (size_t)t * ng, a.xs.data(), (size_t)ng * sizeof(float));
+    }
+    uint8_t * d_bank = dalloc<uint8_t>(q, 2 * pl);
+    int32_t * d_ids = dalloc<int32_t>(q, np);
+    int8_t * d_xq = dalloc<int8_t>(q, xq.size());
+    uint16_t * d_asa = dalloc<uint16_t>(q, asa.size());
+    float * d_xs = dalloc<float>(q, xs.size());
+    q.memcpy(d_bank, planes[0].data(), pl);
+    q.memcpy(d_bank + pl, planes[1].data(), pl);
+    up(q, d_ids, ids); up(q, d_xq, xq); up(q, d_asa, asa); up(q, d_xs, xs);
+    float * d_gu = dalloc<float>(q, (size_t)np * N);
+    float * d_rh = dalloc<float>(q, (size_t)np * Nf), *d_fh = dalloc<float>(q, (size_t)np * Nf);
+    int8_t * d_rxq = dalloc<int8_t>(q, (size_t)np * Nf), *d_fxq = dalloc<int8_t>(q, (size_t)np * Nf);
+    uint16_t * d_rasa = dalloc<uint16_t>(q, (size_t)np * ng_h), *d_fasa = dalloc<uint16_t>(q, (size_t)np * ng_h);
+    float * d_rxs = dalloc<float>(q, (size_t)np * ng_h), *d_fxs = dalloc<float>(q, (size_t)np * ng_h);
+    auto same_bytes = [](const auto & a, const auto & b) {
+        return a.size() == b.size() &&
+               std::memcmp((const void *)a.data(), (const void *)b.data(), a.size() * sizeof(a[0])) == 0;
+    };
+    for (int use_map = 0; use_map < 2; use_map++) {
+        int32_t * d_sm = nullptr;
+        if (use_map) {
+            // slot 0 -> 1 and expert 1 non-resident: exercises the slot map
+            // and the zero contribution for a skipped expert.
+            d_sm = dalloc<int32_t>(q, 2);
+            up(q, d_sm, std::vector<int32_t>{1, -1});
+        }
+        moe_u4_gemv_launch(q, d_bank, pl, d_sm, d_ids, np, d_xq, d_asa, d_xs, K, N, d_gu, N, nullptr, top_k);
+        moe_silu_quant_fused_launch(q, d_gu, np, Nf, d_rh, Nf, d_rxq, d_rasa, d_rxs);
+        const bool launched = moe_u4_gateup_siluq_launch(q, d_bank, pl, d_sm, d_ids, np, d_xq, d_asa, d_xs, K, Nf,
+                                                         d_fxq, d_fasa, d_fxs, d_fh, Nf, top_k);
+        std::vector<float> rh((size_t)np * Nf), fh((size_t)np * Nf);
+        std::vector<int8_t> rxq((size_t)np * Nf), fxq((size_t)np * Nf);
+        std::vector<uint16_t> rasa((size_t)np * ng_h), fasa((size_t)np * ng_h);
+        std::vector<float> rxs((size_t)np * ng_h), fxs((size_t)np * ng_h);
+        dn(q, rh, d_rh); dn(q, fh, d_fh);
+        dn(q, rxq, d_rxq); dn(q, fxq, d_fxq);
+        dn(q, rasa, d_rasa); dn(q, fasa, d_fasa);
+        dn(q, rxs, d_rxs); dn(q, fxs, d_fxs);
+        const bool ok = launched && same_bytes(rxq, fxq) && same_bytes(rasa, fasa) && same_bytes(rxs, fxs) &&
+                        same_bytes(rh, fh);
+        std::printf("%-34s %s\n", use_map ? "moe_u4_gateup_siluq_launch map" : "moe_u4_gateup_siluq_launch",
+                    ok ? "OK (bit-exact)" : "FAIL");
+        if (!ok) g_fail++;
+        if (d_sm) sycl::free(d_sm, q);
+    }
+
+    // CB4 / IQ4_XS codebook plane (one expert, ids all zero).
+    {
+        auto bg = make_iq4xs(Nf, K), bu = make_iq4xs(Nf, K);
+        cb4t cg, cu;
+        if (!cb4_pack(23, bg.data(), K, Nf, cg) || !cb4_pack(23, bu.data(), K, Nf, cu)) {
+            fail("moe_cb4_gateup_siluq_launch", "cb4_pack");
+        } else {
+            std::vector<uint8_t> plane(pl, 0);
+            std::memcpy(plane.data(), cg.idx.data(), vbh);
+            std::memcpy(plane.data() + vbh, cu.idx.data(), vbh);
+            uint16_t * sc = reinterpret_cast<uint16_t *>(plane.data() + 2 * vbh);
+            for (int g = 0; g < ng; g++) {
+                std::memcpy(sc + (size_t)g * N, cg.scale.data() + (size_t)g * Nf, (size_t)Nf * 2);
+                std::memcpy(sc + (size_t)g * N + Nf, cu.scale.data() + (size_t)g * Nf, (size_t)Nf * 2);
+            }
+            q.memcpy(d_bank, plane.data(), pl);
+            std::vector<int32_t> ids0((size_t)np, 0);
+            up(q, d_ids, ids0);
+            moe_cb4_gemv_launch(q, d_bank, pl, nullptr, d_ids, np, d_xq, d_asa, d_xs, K, N, d_gu, N, nullptr,
+                                top_k);
+            moe_silu_quant_fused_launch(q, d_gu, np, Nf, d_rh, Nf, d_rxq, d_rasa, d_rxs);
+            const bool launched = moe_cb4_gateup_siluq_launch(q, d_bank, pl, nullptr, d_ids, np, d_xq, d_asa, d_xs,
+                                                              K, Nf, d_fxq, d_fasa, d_fxs, d_fh, Nf, top_k);
+            std::vector<float> rh((size_t)np * Nf), fh((size_t)np * Nf);
+            std::vector<int8_t> rxq((size_t)np * Nf), fxq((size_t)np * Nf);
+            std::vector<uint16_t> rasa((size_t)np * ng_h), fasa((size_t)np * ng_h);
+            std::vector<float> rxs((size_t)np * ng_h), fxs((size_t)np * ng_h);
+            dn(q, rh, d_rh); dn(q, fh, d_fh);
+            dn(q, rxq, d_rxq); dn(q, fxq, d_fxq);
+            dn(q, rasa, d_rasa); dn(q, fasa, d_fasa);
+            dn(q, rxs, d_rxs); dn(q, fxs, d_fxs);
+            const bool ok = launched && same_bytes(rxq, fxq) && same_bytes(rasa, fasa) && same_bytes(rxs, fxs) &&
+                            same_bytes(rh, fh);
+            std::printf("%-34s %s\n", "moe_cb4_gateup_siluq_launch", ok ? "OK (bit-exact)" : "FAIL");
+            if (!ok) g_fail++;
+        }
+    }
+    free(d_bank, q); free(d_ids, q); free(d_xq, q); free(d_asa, q); free(d_xs, q);
+    free(d_gu, q); free(d_rh, q); free(d_fh, q); free(d_rxq, q); free(d_fxq, q);
+    free(d_rasa, q); free(d_fasa, q); free(d_rxs, q); free(d_fxs, q);
+}
+
+// ---------------------------------------------------------------------------
 static void test_row_gemv(queue & q) {
     const int K = 256, N = 8;
     const size_t row_bytes = quant_row_bytes(12, K);
@@ -1581,6 +1718,7 @@ int main() {
         test_u4_gemv_and_grouped(q);
         test_u4_gemv_fused(q);
         test_cb4_grouped(q);
+        test_fused_gateup_siluq(q);
         moe_dpas_release(q); // no scratch yet: must be a safe no-op
         if (si::dev::has_dpas_for_queue(q)) {
             if (si::env::flag("PF_BENCH_Q4") || si::env::flag("PF_BENCH_IQ4")) bench_q4_dpas(q);

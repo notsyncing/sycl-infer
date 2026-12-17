@@ -4366,6 +4366,15 @@ inline int32_t cb4_dp(const int8_t * x, uint32_t w, int32_t c) {
     __builtin_memcpy((void *)&a, x, sizeof(a));
     return dp4a_s8s8((int32_t)a, (int32_t)w, c);
 }
+// The same two dots from an activation word already loaded into a register
+// (the SLM-staged transposed form; its layout is [8 words][ng] so lane g reads
+// word j at j*ng + g, conflict-free across the 32-lane sub-group).
+inline int32_t u4_dp_word(uint32_t a, uint32_t w, int32_t c) {
+    return dp4a_s8u8((int32_t)a, w, c);
+}
+inline int32_t cb4_dp_word(uint32_t a, uint32_t w, int32_t c) {
+    return dp4a_s8s8((int32_t)a, (int32_t)w, c);
+}
 
 int moe_u4_rb_for(const queue & q) {
     static const int env_rb = si::env::i32("PF_W4_RB", 0);
@@ -4375,7 +4384,7 @@ int moe_u4_rb_for(const queue & q) {
 
 } // namespace
 
-template <int RB, bool CB>
+template <int RB, bool CB, bool ACT_SLM>
 static void moe_u4_gemv_impl(queue & q, const uint8_t * bank, size_t plane_bytes, const int32_t * slot_map,
                              const int32_t * ids, int n_pairs, const int8_t * xq, const uint16_t * asa,
                              const float * xs, int K, int N, float * out, int out_stride, const float * gate,
@@ -4391,6 +4400,13 @@ static void moe_u4_gemv_impl(queue & q, const uint8_t * bank, size_t plane_bytes
     q.submit([&](handler & h) {
         // step + off for this pair's RB rows, f16 (the dense u4 GEMV's tile)
         local_accessor<uint16_t, 1> meta((size_t)2 * RB * ng, h);
+        // Activation tile (PF_Q4_ACT_SLM): every row of a work-group shares one
+        // pair's xq row, and the old kernel re-read it from global once per row
+        // (RB times a work-group).  Stage it into SLM once before the barrier
+        // and have the row subgroups read it from there.
+        local_accessor<uint32_t, 1> l_xw((size_t)(ACT_SLM ? K / 4 : 1), h);
+        local_accessor<uint16_t, 1> l_asa((size_t)(ACT_SLM ? ng : 1), h);
+        local_accessor<float, 1> l_xs((size_t)(ACT_SLM ? ng : 1), h);
         h.parallel_for(nd_range<1>((size_t)n_pairs * (size_t)nwg * TX, TX), [=](nd_item<1> it)
                            [[sycl::reqd_sub_group_size(32)]] {
             const int lid = (int)it.get_local_id(0);
@@ -4423,44 +4439,99 @@ static void moe_u4_gemv_impl(queue & q, const uint8_t * bank, size_t plane_bytes
                 meta[i] = ok ? scale[src] : (uint16_t)0;
                 meta[(size_t)RB * ng + i] = ok ? off[src] : (uint16_t)0;
             }
+            const int arow = top_k > 0 ? p / top_k : p;
+            const int8_t * xrow = xq + (size_t)arow * (size_t)K;
+            const uint16_t * asr = asa + (size_t)arow * (size_t)ng;
+            const float * xsr = xs + (size_t)arow * (size_t)ng;
+            if constexpr (ACT_SLM) {
+                // [8 words][ng]: lane g loads both 16-byte halves of its group
+                // and stores word j at j*ng + g (each store is conflict-free).
+                uint32_t * xl = l_xw.get_multi_ptr<sycl::access::decorated::no>().get();
+                for (int g = lid; g < ng; g += TX) {
+                    const uint4 v0 = *reinterpret_cast<const uint4 *>(xrow + (size_t)g * 32);
+                    const uint4 v1 = *reinterpret_cast<const uint4 *>(xrow + (size_t)g * 32 + 16);
+                    xl[(size_t)0 * ng + g] = v0.x();
+                    xl[(size_t)1 * ng + g] = v0.y();
+                    xl[(size_t)2 * ng + g] = v0.z();
+                    xl[(size_t)3 * ng + g] = v0.w();
+                    xl[(size_t)4 * ng + g] = v1.x();
+                    xl[(size_t)5 * ng + g] = v1.y();
+                    xl[(size_t)6 * ng + g] = v1.z();
+                    xl[(size_t)7 * ng + g] = v1.w();
+                }
+                for (int i = lid; i < ng; i += TX) {
+                    l_asa[i] = asr[i];
+                    l_xs[i] = xsr[i];
+                }
+            }
             it.barrier(sycl::access::fence_space::local_space);
             const int n = n0 + sg;
             if (n >= N) {
                 return;
             }
             const uint8_t * wrow = plane + (size_t)n * (size_t)(K / 2);
-            const int arow = top_k > 0 ? p / top_k : p;
-            const int8_t * xrow = xq + (size_t)arow * (size_t)K;
-            const uint16_t * asr = asa + (size_t)arow * (size_t)ng;
-            const float * xsr = xs + (size_t)arow * (size_t)ng;
+            const uint32_t * xwl =
+                ACT_SLM ? l_xw.get_multi_ptr<sycl::access::decorated::no>().get() : nullptr;
+            const uint16_t * asloc = ACT_SLM ? l_asa.get_multi_ptr<sycl::access::decorated::no>().get() : asr;
+            const float * xslo = ACT_SLM ? l_xs.get_multi_ptr<sycl::access::decorated::no>().get() : xsr;
             float acc = 0.f;
             for (int g = lane; live && g < ng; g += 32) {
                 // 16 bytes = the group's 32 nibbles, elements 32g..32g+31
                 const uint4 wv = *reinterpret_cast<const uint4 *>(wrow + (size_t)g * 16);
-                const int8_t * xg = xrow + (size_t)g * 32;
                 int32_t qd = 0;
-                if constexpr (CB) {
-                    qd = cb4_dp(xg + 0, cb4_lo_pair(wv.x()), qd);
-                    qd = cb4_dp(xg + 4, cb4_hi_pair(wv.x()), qd);
-                    qd = cb4_dp(xg + 8, cb4_lo_pair(wv.y()), qd);
-                    qd = cb4_dp(xg + 12, cb4_hi_pair(wv.y()), qd);
-                    qd = cb4_dp(xg + 16, cb4_lo_pair(wv.z()), qd);
-                    qd = cb4_dp(xg + 20, cb4_hi_pair(wv.z()), qd);
-                    qd = cb4_dp(xg + 24, cb4_lo_pair(wv.w()), qd);
-                    qd = cb4_dp(xg + 28, cb4_hi_pair(wv.w()), qd);
+                if constexpr (ACT_SLM) {
+                    const uint32_t a0 = xwl[(size_t)0 * ng + g];
+                    const uint32_t a1 = xwl[(size_t)1 * ng + g];
+                    const uint32_t a2 = xwl[(size_t)2 * ng + g];
+                    const uint32_t a3 = xwl[(size_t)3 * ng + g];
+                    const uint32_t a4 = xwl[(size_t)4 * ng + g];
+                    const uint32_t a5 = xwl[(size_t)5 * ng + g];
+                    const uint32_t a6 = xwl[(size_t)6 * ng + g];
+                    const uint32_t a7 = xwl[(size_t)7 * ng + g];
+                    if constexpr (CB) {
+                        qd = cb4_dp_word(a0, cb4_lo_pair(wv.x()), qd);
+                        qd = cb4_dp_word(a1, cb4_hi_pair(wv.x()), qd);
+                        qd = cb4_dp_word(a2, cb4_lo_pair(wv.y()), qd);
+                        qd = cb4_dp_word(a3, cb4_hi_pair(wv.y()), qd);
+                        qd = cb4_dp_word(a4, cb4_lo_pair(wv.z()), qd);
+                        qd = cb4_dp_word(a5, cb4_hi_pair(wv.z()), qd);
+                        qd = cb4_dp_word(a6, cb4_lo_pair(wv.w()), qd);
+                        qd = cb4_dp_word(a7, cb4_hi_pair(wv.w()), qd);
+                    } else {
+                        qd = u4_dp_word(a0, u4_lo_pair(wv.x()), qd);
+                        qd = u4_dp_word(a1, u4_hi_pair(wv.x()), qd);
+                        qd = u4_dp_word(a2, u4_lo_pair(wv.y()), qd);
+                        qd = u4_dp_word(a3, u4_hi_pair(wv.y()), qd);
+                        qd = u4_dp_word(a4, u4_lo_pair(wv.z()), qd);
+                        qd = u4_dp_word(a5, u4_hi_pair(wv.z()), qd);
+                        qd = u4_dp_word(a6, u4_lo_pair(wv.w()), qd);
+                        qd = u4_dp_word(a7, u4_hi_pair(wv.w()), qd);
+                    }
                 } else {
-                    qd = u4_dp(xg + 0, u4_lo_pair(wv.x()), qd);
-                    qd = u4_dp(xg + 4, u4_hi_pair(wv.x()), qd);
-                    qd = u4_dp(xg + 8, u4_lo_pair(wv.y()), qd);
-                    qd = u4_dp(xg + 12, u4_hi_pair(wv.y()), qd);
-                    qd = u4_dp(xg + 16, u4_lo_pair(wv.z()), qd);
-                    qd = u4_dp(xg + 20, u4_hi_pair(wv.z()), qd);
-                    qd = u4_dp(xg + 24, u4_lo_pair(wv.w()), qd);
-                    qd = u4_dp(xg + 28, u4_hi_pair(wv.w()), qd);
+                    const int8_t * xg = xrow + (size_t)g * 32;
+                    if constexpr (CB) {
+                        qd = cb4_dp(xg + 0, cb4_lo_pair(wv.x()), qd);
+                        qd = cb4_dp(xg + 4, cb4_hi_pair(wv.x()), qd);
+                        qd = cb4_dp(xg + 8, cb4_lo_pair(wv.y()), qd);
+                        qd = cb4_dp(xg + 12, cb4_hi_pair(wv.y()), qd);
+                        qd = cb4_dp(xg + 16, cb4_lo_pair(wv.z()), qd);
+                        qd = cb4_dp(xg + 20, cb4_hi_pair(wv.z()), qd);
+                        qd = cb4_dp(xg + 24, cb4_lo_pair(wv.w()), qd);
+                        qd = cb4_dp(xg + 28, cb4_hi_pair(wv.w()), qd);
+                    } else {
+                        qd = u4_dp(xg + 0, u4_lo_pair(wv.x()), qd);
+                        qd = u4_dp(xg + 4, u4_hi_pair(wv.x()), qd);
+                        qd = u4_dp(xg + 8, u4_lo_pair(wv.y()), qd);
+                        qd = u4_dp(xg + 12, u4_hi_pair(wv.y()), qd);
+                        qd = u4_dp(xg + 16, u4_lo_pair(wv.z()), qd);
+                        qd = u4_dp(xg + 20, u4_hi_pair(wv.z()), qd);
+                        qd = u4_dp(xg + 24, u4_lo_pair(wv.w()), qd);
+                        qd = u4_dp(xg + 28, u4_hi_pair(wv.w()), qd);
+                    }
                 }
-                const float sa = moe_h2f(asr[g]);
+                const float sa = moe_h2f(asloc[g]);
                 const size_t mo = (size_t)g * RB + sg;
-                acc += sa * (moe_h2f(meta[mo]) * (float)qd + moe_h2f(meta[(size_t)RB * ng + mo]) * xsr[g]);
+                acc += sa * (moe_h2f(meta[mo]) * (float)qd + moe_h2f(meta[(size_t)RB * ng + mo]) * xslo[g]);
             }
             const sub_group sgg = it.get_sub_group();
             const float tot = reduce_over_group(sgg, acc, plus<float>());
@@ -4472,6 +4543,21 @@ static void moe_u4_gemv_impl(queue & q, const uint8_t * bank, size_t plane_bytes
     });
 }
 
+template <int RB, bool CB>
+static void moe_u4_gemv_impl_dispatch(queue & q, const uint8_t * bank, size_t plane_bytes,
+                                      const int32_t * slot_map, const int32_t * ids, int n_pairs,
+                                      const int8_t * xq, const uint16_t * asa, const float * xs, int K, int N,
+                                      float * out, int out_stride, const float * gate, int top_k) {
+    static const int act_slm = si::env::i32("PF_Q4_ACT_SLM", 0);
+    if (act_slm != 0) {
+        moe_u4_gemv_impl<RB, CB, true>(q, bank, plane_bytes, slot_map, ids, n_pairs, xq, asa, xs, K, N, out,
+                                      out_stride, gate, top_k);
+    } else {
+        moe_u4_gemv_impl<RB, CB, false>(q, bank, plane_bytes, slot_map, ids, n_pairs, xq, asa, xs, K, N, out,
+                                       out_stride, gate, top_k);
+    }
+}
+
 template <bool CB>
 static void moe_u4_gemv_dispatch(queue & q, const uint8_t * bank, size_t plane_bytes, const int32_t * slot_map,
                                  const int32_t * ids, int n_pairs, const int8_t * xq, const uint16_t * asa,
@@ -4479,22 +4565,24 @@ static void moe_u4_gemv_dispatch(queue & q, const uint8_t * bank, size_t plane_b
                                  int top_k) {
     const int ng = K / 32;
     const int rb = moe_u4_rb_for(q);
+    static const int act_slm = si::env::i32("PF_Q4_ACT_SLM", 0);
+    const size_t act_bytes = act_slm != 0 ? (size_t)K + (size_t)ng * 6 : 0;
     const auto fits = [&](int n) {
-        return (size_t)2 * (size_t)n * (size_t)ng * sizeof(uint16_t) <=
+        return (size_t)2 * (size_t)n * (size_t)ng * sizeof(uint16_t) + act_bytes <=
                (size_t)si::dev::for_queue(q).slm.budget_bytes;
     };
     if (rb == 8 && fits(8)) {
-        moe_u4_gemv_impl<8, CB>(q, bank, plane_bytes, slot_map, ids, n_pairs, xq, asa, xs, K, N, out, out_stride, gate,
-                                top_k);
+        moe_u4_gemv_impl_dispatch<8, CB>(q, bank, plane_bytes, slot_map, ids, n_pairs, xq, asa, xs, K, N, out,
+                                         out_stride, gate, top_k);
     } else if (rb == 32 && fits(32)) {
-        moe_u4_gemv_impl<32, CB>(q, bank, plane_bytes, slot_map, ids, n_pairs, xq, asa, xs, K, N, out, out_stride, gate,
-                                 top_k);
+        moe_u4_gemv_impl_dispatch<32, CB>(q, bank, plane_bytes, slot_map, ids, n_pairs, xq, asa, xs, K, N, out,
+                                          out_stride, gate, top_k);
     } else if (fits(16)) {
-        moe_u4_gemv_impl<16, CB>(q, bank, plane_bytes, slot_map, ids, n_pairs, xq, asa, xs, K, N, out, out_stride, gate,
-                                 top_k);
+        moe_u4_gemv_impl_dispatch<16, CB>(q, bank, plane_bytes, slot_map, ids, n_pairs, xq, asa, xs, K, N, out,
+                                          out_stride, gate, top_k);
     } else {
-        moe_u4_gemv_impl<8, CB>(q, bank, plane_bytes, slot_map, ids, n_pairs, xq, asa, xs, K, N, out, out_stride, gate,
-                                top_k);
+        moe_u4_gemv_impl_dispatch<8, CB>(q, bank, plane_bytes, slot_map, ids, n_pairs, xq, asa, xs, K, N, out,
+                                         out_stride, gate, top_k);
     }
 }
 
@@ -4510,6 +4598,223 @@ void moe_cb4_gemv_launch(queue & q, const uint8_t * bank, size_t plane_bytes, co
                          int K, int N, float * out, int out_stride, const float * gate, int top_k) {
     moe_u4_gemv_dispatch<true>(q, bank, plane_bytes, slot_map, ids, n_pairs, xq, asa, xs, K, N, out, out_stride, gate,
                                top_k);
+}
+
+
+// ---------------------------------------------------------------------------
+// Routed decode gate/up + silu + quantization all in one kernel
+// (PF_Q4_FUSE_GUQ).  The old decode sequence launched moe_u4_gemv_launch over
+// the [gate | up] plane (one work-group per (pair, RB-row block), reading the
+// 2 KiB activation row from global once per output row), then
+// moe_silu_quant_fused_launch over A.gu.  This kernel assigns one 512-thread
+// work-group to (pair, 32-channel block): its 16 sub-groups each compute two
+// channels of both projections (four dots), assemble the 32 channels in SLM,
+// and sub-group 0 runs the exact silu/quant epilogue into the quantized hidden
+// tile.  The activation is staged once per work-group in the conflict-free
+// transposed layout and the 64 rows of scale/off metadata in SLM, so the
+// weight stream is the only repeated global traffic.  Both the reduction
+// (32-lane sub-group, same loop order) and the quantization are bit-identical
+// to the two-kernel path.
+// ---------------------------------------------------------------------------
+template <bool CB>
+inline int32_t gu_group_dot_words(const uint4 & wv, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                                  uint32_t a4, uint32_t a5, uint32_t a6, uint32_t a7) {
+    int32_t qd = 0;
+    if constexpr (CB) {
+        qd = cb4_dp_word(a0, cb4_lo_pair(wv.x()), qd);
+        qd = cb4_dp_word(a1, cb4_hi_pair(wv.x()), qd);
+        qd = cb4_dp_word(a2, cb4_lo_pair(wv.y()), qd);
+        qd = cb4_dp_word(a3, cb4_hi_pair(wv.y()), qd);
+        qd = cb4_dp_word(a4, cb4_lo_pair(wv.z()), qd);
+        qd = cb4_dp_word(a5, cb4_hi_pair(wv.z()), qd);
+        qd = cb4_dp_word(a6, cb4_lo_pair(wv.w()), qd);
+        qd = cb4_dp_word(a7, cb4_hi_pair(wv.w()), qd);
+    } else {
+        qd = u4_dp_word(a0, u4_lo_pair(wv.x()), qd);
+        qd = u4_dp_word(a1, u4_hi_pair(wv.x()), qd);
+        qd = u4_dp_word(a2, u4_lo_pair(wv.y()), qd);
+        qd = u4_dp_word(a3, u4_hi_pair(wv.y()), qd);
+        qd = u4_dp_word(a4, u4_lo_pair(wv.z()), qd);
+        qd = u4_dp_word(a5, u4_hi_pair(wv.z()), qd);
+        qd = u4_dp_word(a6, u4_lo_pair(wv.w()), qd);
+        qd = u4_dp_word(a7, u4_hi_pair(wv.w()), qd);
+    }
+    return qd;
+}
+
+template <bool CB>
+static bool moe_u4_gateup_siluq_impl(queue & q, const uint8_t * bank, size_t plane_bytes,
+                                     const int32_t * slot_map, const int32_t * ids, int n_pairs,
+                                     const int8_t * xq, const uint16_t * asa, const float * xs, int K, int n_ff,
+                                     int8_t * out_xq, uint16_t * out_asa, float * out_xs, float * out_h,
+                                     int out_h_stride, int top_k) {
+    if (!bank || !ids || !xq || !asa || !xs || !out_xq || !out_asa || !out_xs || n_pairs <= 0 || n_ff <= 0 ||
+        (n_ff & 31) != 0 || K <= 0 || (K & 31) != 0) {
+        return false;
+    }
+    const int ng = K / 32;
+    const int ng_h = n_ff / 32;
+    const int ncb = ng_h;
+    const int N2 = 2 * n_ff;
+    const int gs = si::w4_group_shift();
+    const int ngw = ng >> gs;
+    // Row-major [row][ngp] metadata with an odd word stride (ngp = ng + 2):
+    // staging writes one fixed group across 32 rows, so the +2 padding makes
+    // those 32 stores land on 32 distinct SLM banks for the even ng we ship.
+    const int ngp = ng + 2;
+    constexpr int TX = 512;
+    const size_t slm_bytes =
+        (size_t)2 * 64 * (size_t)ngp * sizeof(uint16_t) + (size_t)K + (size_t)ng * 6 + 2 * 32 * sizeof(float);
+    if (slm_bytes > (size_t)si::dev::for_queue(q).slm.budget_bytes) {
+        return false;
+    }
+    const size_t vb = (size_t)N2 * (size_t)(K / 2);
+    const size_t row_bytes = (size_t)(K / 2);
+    q.submit([&](handler & h) {
+        local_accessor<uint16_t, 1> l_scale((size_t)64 * (size_t)ngp, h);
+        local_accessor<uint16_t, 1> l_off((size_t)64 * (size_t)ngp, h);
+        local_accessor<uint32_t, 1> l_xw((size_t)(K / 4), h);
+        local_accessor<uint16_t, 1> l_asa((size_t)ng, h);
+        local_accessor<float, 1> l_xs((size_t)ng, h);
+        local_accessor<float, 1> l_gate(32, h);
+        local_accessor<float, 1> l_up(32, h);
+        h.parallel_for(nd_range<1>((size_t)n_pairs * (size_t)ncb * TX, TX),
+                       [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+            const int lid = (int)it.get_local_id(0);
+            const int lane = lid & 31;
+            const int sg = lid >> 5;
+            const int gid = (int)it.get_group(0);
+            const int p = gid / ncb;
+            const int cb = gid - p * ncb;
+            const int n0 = cb * 32;
+            const int e = ids[p];
+            const int slot = slot_map ? slot_map[e] : e;
+            const bool live = slot >= 0;
+            const uint8_t * plane = bank + (size_t)(live ? slot : 0) * plane_bytes;
+            const uint16_t * scale = reinterpret_cast<const uint16_t *>(plane + vb);
+            const uint16_t * off = scale + (size_t)ngw * (size_t)N2;
+            const int arow = top_k > 0 ? p / top_k : p;
+            const int8_t * xrow = xq + (size_t)arow * (size_t)K;
+            const uint16_t * asr = asa + (size_t)arow * (size_t)ng;
+            const float * xsr = xs + (size_t)arow * (size_t)ng;
+#pragma clang loop unroll(disable)
+            for (int g = lid; g < ng; g += TX) {
+                const uint4 v0 = *reinterpret_cast<const uint4 *>(xrow + (size_t)g * 32);
+                const uint4 v1 = *reinterpret_cast<const uint4 *>(xrow + (size_t)g * 32 + 16);
+                l_xw[(size_t)0 * ng + g] = v0.x();
+                l_xw[(size_t)1 * ng + g] = v0.y();
+                l_xw[(size_t)2 * ng + g] = v0.z();
+                l_xw[(size_t)3 * ng + g] = v0.w();
+                l_xw[(size_t)4 * ng + g] = v1.x();
+                l_xw[(size_t)5 * ng + g] = v1.y();
+                l_xw[(size_t)6 * ng + g] = v1.z();
+                l_xw[(size_t)7 * ng + g] = v1.w();
+                l_asa[g] = asr[g];
+                l_xs[g] = xsr[g];
+            }
+            // rows 0..31 are the gate block n0..n0+31, rows 32..63 the matching
+            // up block n_ff+n0..; i = g*64 + r keeps the global reads coalesced
+            // (a warp reads 32 consecutive columns of one block).
+#pragma clang loop unroll(disable)
+            for (int i = lid; i < ng * 64; i += TX) {
+                const int g = i >> 6;
+                const int r = i & 63;
+                const int n = (r < 32) ? (n0 + r) : (n_ff + n0 + r - 32);
+                const size_t src = (size_t)(g >> gs) * (size_t)N2 + (size_t)n;
+                l_scale[(size_t)r * ngp + g] = scale[src];
+                l_off[(size_t)r * ngp + g] = off[src];
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+            const int c0 = sg * 2;
+            const int c1 = c0 + 1;
+            const uint8_t * wg0 = plane + (size_t)(n0 + c0) * row_bytes;
+            const uint8_t * wg1 = plane + (size_t)(n0 + c1) * row_bytes;
+            const uint8_t * wu0 = plane + (size_t)(n_ff + n0 + c0) * row_bytes;
+            const uint8_t * wu1 = plane + (size_t)(n_ff + n0 + c1) * row_bytes;
+            const sub_group sgg = it.get_sub_group();
+            // One output row per pass.  Four rows fused into one loop made
+            // LLVM keep every row's weight/nibble temporaries live (SIMD32
+            // asked for >128 regs and spilled ~230 bytes, collapsing occupancy
+            // to one work-group and costing ~3.4x); four single-row passes are
+            // shaped like the old GEMV loop and keep the register footprint low.
+#define GU_ROW_PASS(WPTR, ROWIDX, RESULT)                                                                     \
+    {                                                                                                        \
+        float acc_ = 0.f;                                                                                    \
+        _Pragma("clang loop unroll(disable)")                                                                \
+        for (int g = lane; live && g < ng; g += 32) {                                                        \
+            const float sa_ = moe_h2f(l_asa[g]);                                                             \
+            const float xsv_ = l_xs[g];                                                                      \
+            const uint32_t a0 = l_xw[(size_t)0 * ng + g];                                                    \
+            const uint32_t a1 = l_xw[(size_t)1 * ng + g];                                                    \
+            const uint32_t a2 = l_xw[(size_t)2 * ng + g];                                                    \
+            const uint32_t a3 = l_xw[(size_t)3 * ng + g];                                                    \
+            const uint32_t a4 = l_xw[(size_t)4 * ng + g];                                                    \
+            const uint32_t a5 = l_xw[(size_t)5 * ng + g];                                                    \
+            const uint32_t a6 = l_xw[(size_t)6 * ng + g];                                                    \
+            const uint32_t a7 = l_xw[(size_t)7 * ng + g];                                                    \
+            const uint4 wv_ = *reinterpret_cast<const uint4 *>(WPTR + (size_t)g * 16);                        \
+            const int32_t qd_ = gu_group_dot_words<CB>(wv_, a0, a1, a2, a3, a4, a5, a6, a7);                  \
+            acc_ += sa_ * (moe_h2f(l_scale[(size_t)(ROWIDX) * ngp + g]) * (float)qd_ +                       \
+                           moe_h2f(l_off[(size_t)(ROWIDX) * ngp + g]) * xsv_);                               \
+        }                                                                                                    \
+        RESULT = reduce_over_group(sgg, acc_, plus<float>());                                                \
+    }
+            float tg0, tg1, tu0, tu1;
+            GU_ROW_PASS(wg0, c0, tg0)
+            GU_ROW_PASS(wg1, c1, tg1)
+            GU_ROW_PASS(wu0, 32 + c0, tu0)
+            GU_ROW_PASS(wu1, 32 + c1, tu1)
+#undef GU_ROW_PASS
+            if (lane == 0) {
+                l_gate[c0] = tg0;
+                l_gate[c1] = tg1;
+                l_up[c0] = tu0;
+                l_up[c1] = tu1;
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+            if (sg != 0) {
+                return;
+            }
+            const int c = lane;
+            const float v = silu_f(l_gate[c]) * l_up[c];
+            if (out_h) {
+                out_h[(size_t)p * (size_t)out_h_stride + (size_t)n0 + c] = v;
+            }
+            const float mx = sycl::reduce_over_group(sgg, sycl::fabs(v), sycl::maximum<float>());
+            const float sc = mx > 0.f ? mx / 127.0f : 0.f;
+            const float inv = (sc > 0.f) ? (127.0f / mx) : 0.f;
+            const int qi = (int)sycl::round(v * inv);
+            const int8_t q8 = (int8_t)sycl::max(-127, sycl::min(127, qi));
+            out_xq[(size_t)p * (size_t)n_ff + (size_t)n0 + c] = q8;
+            if (c == 0) {
+                sycl::half hsc(sc);
+                uint16_t bits;
+                __builtin_memcpy((void *)&bits, &hsc, sizeof(bits));
+                out_asa[(size_t)p * (size_t)ng_h + cb] = bits;
+            }
+            const int s = sycl::reduce_over_group(sgg, (int)q8, sycl::plus<int>());
+            if (c == 0) {
+                out_xs[(size_t)p * (size_t)ng_h + cb] = (float)s;
+            }
+        });
+    });
+    return true;
+}
+
+bool moe_u4_gateup_siluq_launch(queue & q, const uint8_t * bank, size_t plane_bytes, const int32_t * slot_map,
+                                const int32_t * ids, int n_pairs, const int8_t * xq, const uint16_t * asa,
+                                const float * xs, int K, int n_ff, int8_t * out_xq, uint16_t * out_asa,
+                                float * out_xs, float * out_h, int out_h_stride, int top_k) {
+    return moe_u4_gateup_siluq_impl<false>(q, bank, plane_bytes, slot_map, ids, n_pairs, xq, asa, xs, K, n_ff,
+                                           out_xq, out_asa, out_xs, out_h, out_h_stride, top_k);
+}
+
+bool moe_cb4_gateup_siluq_launch(queue & q, const uint8_t * bank, size_t plane_bytes, const int32_t * slot_map,
+                                 const int32_t * ids, int n_pairs, const int8_t * xq, const uint16_t * asa,
+                                 const float * xs, int K, int n_ff, int8_t * out_xq, uint16_t * out_asa,
+                                 float * out_xs, float * out_h, int out_h_stride, int top_k) {
+    return moe_u4_gateup_siluq_impl<true>(q, bank, plane_bytes, slot_map, ids, n_pairs, xq, asa, xs, K, n_ff,
+                                          out_xq, out_asa, out_xs, out_h, out_h_stride, top_k);
 }
 
 // Down int8 bank decode GEMV (see the declaration in kernels.h).

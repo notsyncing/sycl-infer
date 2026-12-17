@@ -937,6 +937,24 @@ void moe_u4_gemv_launch(sycl::queue & q, const uint8_t * bank, size_t plane_byte
 void moe_cb4_gemv_launch(sycl::queue & q, const uint8_t * bank, size_t plane_bytes, const int32_t * slot_map,
                          const int32_t * ids, int n_pairs, const int8_t * xq, const uint16_t * asa, const float * xs,
                          int K, int N, float * out, int out_stride, const float * gate, int top_k);
+// Fused decode routed gate/up + silu*up + activation quantization
+// (PF_Q4_FUSE_GUQ): one launch over the fused [gate | up] u4/cb4 bank writes
+// the quantized hidden tile directly (out_xq/out_asa/out_xs with row length
+// n_ff and n_ff/32 groups) and the optional f32 hidden row (out_h), instead of
+// moe_u4_gemv_launch + moe_silu_quant_fused_launch.  Bit-identical to the two
+// launches; returns false when the shape/SLM budget does not fit (caller
+// keeps the two-kernel path).  `bank` is a full-resident or slot-mapped plane
+// of 2*n_ff rows; ids/slot_map/top_k follow moe_u4_gemv_launch.  The caller
+// must pass a quantized hidden destination disjoint from the input `xq`.
+bool moe_u4_gateup_siluq_launch(sycl::queue & q, const uint8_t * bank, size_t plane_bytes,
+                                const int32_t * slot_map, const int32_t * ids, int n_pairs, const int8_t * xq,
+                                const uint16_t * asa, const float * xs, int K, int n_ff, int8_t * out_xq,
+                                uint16_t * out_asa, float * out_xs, float * out_h, int out_h_stride, int top_k);
+// IQ4_XS codebook sibling for moe_cb4_gemv_launch (same contract, cb4 bank).
+bool moe_cb4_gateup_siluq_launch(sycl::queue & q, const uint8_t * bank, size_t plane_bytes,
+                                 const int32_t * slot_map, const int32_t * ids, int n_pairs, const int8_t * xq,
+                                 const uint16_t * asa, const float * xs, int K, int n_ff, int8_t * out_xq,
+                                 uint16_t * out_asa, float * out_xs, float * out_h, int out_h_stride, int top_k);
 // down: [p_e, n_ff_exp] x [n_ff_exp, n_embd] per active expert.  Same contract.
 bool moe_grp_down_launch(sycl::queue & q, const void * dbank, const int32_t * slot_map, size_t slot_db,
                          const int32_t * off, const int32_t * pair, const int32_t * active, const int32_t * n_active,

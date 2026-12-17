@@ -129,11 +129,19 @@ static bool q4_dpas_gate_up_dispatch(const q4_expert_ctx & c, const uint8_t * ub
 }
 
 void engine::q4_moe_gate_up(const q4_expert_ctx & c, const q4_moe_plan & p, const int32_t * smap,
-                            bool * h_quantized) {
+                            bool * h_quantized, bool * h_in_csr) {
     if (h_quantized) {
         *h_quantized = false;
     }
+    if (h_in_csr) {
+        *h_in_csr = false;
+    }
     static const bool fuse_siluq = si::env::i32("PF_Q4_FUSE_SILUQ", 1) != 0;
+    // All-in-one decode routed gate/up + silu + quantize.  Measured on 2x A770:
+    // the fused kernel is 36.7 us/layer vs 38.7 us/layer for the two-kernel
+    // sequence (and 39.0 us with the old unstaged GEMV) at the 35B decode shape,
+    // bit-identical token stream; PF_Q4_FUSE_GUQ=0 restores the old path.
+    static const bool fuse_guq = si::env::i32("PF_Q4_FUSE_GUQ", 1) != 0;
     sycl::queue & qd = *c.q;
     const int il = c.il;
     const int dev = c.dev;
@@ -174,23 +182,49 @@ void engine::q4_moe_gate_up(const q4_expert_ctx & c, const q4_moe_plan & p, cons
                 // [2N] bank) beats the BM=32-padded GEMM, then a
                 // silu combine.  A.id's per-pair expert id addresses
                 // the bank inside the kernel.
-                if (p.bank_cb4) {
-                    moe_cb4_gemv_launch(qd, ubank, gp, nullptr, c.ids_out, np, A.xq, A.asa, A.xs, n_embd,
-                                        2 * n_ff_exp, A.gu, 2 * n_ff_exp, nullptr, k);
-                } else {
-                    // Identity addressing: the fused u4 gate/up bank is one
-                    // plane PER EXPERT (sized 2*pl*E), unlike the down plane,
-                    // which goes through the hot bank's slot map.
-                    moe_u4_gemv_launch(qd, ubank, gp, nullptr, c.ids_out, np, A.xq, A.asa, A.xs, n_embd,
-                                       2 * n_ff_exp, A.gu, 2 * n_ff_exp, nullptr, k);
+                bool fused_guq = false;
+                if (fuse_guq && fuse_siluq && A.csr_xq && A.csr_asa && A.csr_xs) {
+                    // Fused gate/up + silu + quantize.  The quantized hidden tile
+                    // goes to the disjoint CSR activation buffer so the still-
+                    // reading activation tile in A.xq cannot race it; the down
+                    // dispatch receives those pointers through the forward's
+                    // h_in_csr flag.
+                    if (p.bank_cb4) {
+                        fused_guq = moe_cb4_gateup_siluq_launch(
+                            qd, ubank, gp, nullptr, c.ids_out, np, A.xq, A.asa, A.xs, n_embd, n_ff_exp,
+                            A.csr_xq, A.csr_asa, A.csr_xs, A.h, n_ff_exp, k);
+                    } else {
+                        fused_guq = moe_u4_gateup_siluq_launch(
+                            qd, ubank, gp, nullptr, c.ids_out, np, A.xq, A.asa, A.xs, n_embd, n_ff_exp,
+                            A.csr_xq, A.csr_asa, A.csr_xs, A.h, n_ff_exp, k);
+                    }
                 }
-                if (fuse_siluq) {
-                    moe_silu_quant_fused_launch(qd, A.gu, np, n_ff_exp, A.h, n_ff_exp, A.xq, A.asa, A.xs);
+                if (fused_guq) {
                     if (h_quantized) {
                         *h_quantized = true;
                     }
+                    if (h_in_csr) {
+                        *h_in_csr = true;
+                    }
                 } else {
-                    moe_u4_silu_fused_launch(qd, A.gu, np, n_ff_exp, A.h, n_ff_exp);
+                    if (p.bank_cb4) {
+                        moe_cb4_gemv_launch(qd, ubank, gp, nullptr, c.ids_out, np, A.xq, A.asa, A.xs, n_embd,
+                                            2 * n_ff_exp, A.gu, 2 * n_ff_exp, nullptr, k);
+                    } else {
+                        // Identity addressing: the fused u4 gate/up bank is one
+                        // plane PER EXPERT (sized 2*pl*E), unlike the down plane,
+                        // which goes through the hot bank's slot map.
+                        moe_u4_gemv_launch(qd, ubank, gp, nullptr, c.ids_out, np, A.xq, A.asa, A.xs, n_embd,
+                                           2 * n_ff_exp, A.gu, 2 * n_ff_exp, nullptr, k);
+                    }
+                    if (fuse_siluq) {
+                        moe_silu_quant_fused_launch(qd, A.gu, np, n_ff_exp, A.h, n_ff_exp, A.xq, A.asa, A.xs);
+                        if (h_quantized) {
+                            *h_quantized = true;
+                        }
+                    } else {
+                        moe_u4_silu_fused_launch(qd, A.gu, np, n_ff_exp, A.h, n_ff_exp);
+                    }
                 }
                 ok = true;
             } else {
@@ -355,20 +389,41 @@ void engine::q4_moe_gate_up(const q4_expert_ctx & c, const q4_moe_plan & p, cons
         const size_t gp = bank->sg;
         if (ub && gp) {
             if (dec) {
-                if (p.bank_cb4) {
-                    moe_cb4_gemv_launch(qd, ub, gp, smap, A.ids, np, A.xq, A.asa, A.xs, n_embd,
-                                        2 * n_ff_exp, A.gu, 2 * n_ff_exp, nullptr, k);
-                } else {
-                    moe_u4_gemv_launch(qd, ub, gp, smap, c.ids_out, np, A.xq, A.asa, A.xs, n_embd,
-                                       2 * n_ff_exp, A.gu, 2 * n_ff_exp, nullptr, k);
+                bool fused_guq = false;
+                if (fuse_guq && fuse_siluq && A.csr_xq && A.csr_asa && A.csr_xs) {
+                    if (p.bank_cb4) {
+                        fused_guq = moe_cb4_gateup_siluq_launch(
+                            qd, ub, gp, smap, A.ids, np, A.xq, A.asa, A.xs, n_embd, n_ff_exp, A.csr_xq,
+                            A.csr_asa, A.csr_xs, A.h, n_ff_exp, k);
+                    } else {
+                        fused_guq = moe_u4_gateup_siluq_launch(
+                            qd, ub, gp, smap, c.ids_out, np, A.xq, A.asa, A.xs, n_embd, n_ff_exp, A.csr_xq,
+                            A.csr_asa, A.csr_xs, A.h, n_ff_exp, k);
+                    }
                 }
-                if (fuse_siluq) {
-                    moe_silu_quant_fused_launch(qd, A.gu, np, n_ff_exp, A.h, n_ff_exp, A.xq, A.asa, A.xs);
+                if (fused_guq) {
                     if (h_quantized) {
                         *h_quantized = true;
                     }
+                    if (h_in_csr) {
+                        *h_in_csr = true;
+                    }
                 } else {
-                    moe_u4_silu_fused_launch(qd, A.gu, np, n_ff_exp, A.h, n_ff_exp);
+                    if (p.bank_cb4) {
+                        moe_cb4_gemv_launch(qd, ub, gp, smap, A.ids, np, A.xq, A.asa, A.xs, n_embd,
+                                            2 * n_ff_exp, A.gu, 2 * n_ff_exp, nullptr, k);
+                    } else {
+                        moe_u4_gemv_launch(qd, ub, gp, smap, c.ids_out, np, A.xq, A.asa, A.xs, n_embd,
+                                           2 * n_ff_exp, A.gu, 2 * n_ff_exp, nullptr, k);
+                    }
+                    if (fuse_siluq) {
+                        moe_silu_quant_fused_launch(qd, A.gu, np, n_ff_exp, A.h, n_ff_exp, A.xq, A.asa, A.xs);
+                        if (h_quantized) {
+                            *h_quantized = true;
+                        }
+                    } else {
+                        moe_u4_silu_fused_launch(qd, A.gu, np, n_ff_exp, A.h, n_ff_exp);
+                    }
                 }
                 ok = true;
             } else {
