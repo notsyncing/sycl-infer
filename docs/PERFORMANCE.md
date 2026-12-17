@@ -544,15 +544,26 @@ Model weight bytes (decoded): **20.7 GB experts + 2.05 GB dense + 0.89 GB head =
   fused u4 store grows it from 0.5625 to 0.625 B/weight (~11%): on 2x16GB with the fixed 1M i4
   KV pool, dense int8 store, staged QSA pools and the full-residency hot bank it asked +640/+384
   MiB on gpu0/gpu1 against 403/382 MiB of headroom (128 MiB reserve).  The 2026-12-17 scratch
-  cleanup (qwen4exp `prefill_attn_splits=2` and sharing `partials`/`partials_dec`; the staged
-  QSA prefill selector reuses the per-layer device pool instead of a separate 64 MiB
-  `pool_stage`) reclaimed **~128 MiB/card** (driver free 618/255 vs 492/128 MiB), verified
-  byte-identical on a 2453-token staged-QSA prompt, leaving ~148/126 MiB/card to find before
-  the 1M deployment can pack u4.  The Arc 140V profile additionally sets `caps.u4_bank=0`
-  because its full-resident u4 bank measured slower and hangs under graph replay; the 104 GiB
-  model cannot fit it on 2x16GB.  At 1M with the device selector disabled only as a
-  measurement, raw vs u4 measured 362.5 -> 428.6 tok/s prefill (653 tokens) and 35.7 -> 35.0
-  ms/step decode; the decode-selection path was not used in that A/B.
+  reclaims (~272 MiB/card total) made the **1M deployment pack u4 on both cards (20+12 layers,
+  6400+3840 MiB) and keep the 40/40 full-residency 256-slot bank**:
+  * `prefill_attn_splits=2`, shared `partials`/`partials_dec`, staged QSA prefill reusing the
+    per-layer device pool instead of a separate 64 MiB `pool_stage`: ~128 MiB/card.
+  * mixer scratch overlap: `qbuf` reuses `qkv` (and `b.xn`), `conv_out`/`partials` reuse each
+    other (and `b.gate`), `attn_out`/`attn_merged` share `attn_pre` (gated_norm is in-place-safe),
+    `kbuf`/`vbuf` live in the GDN-only `z` allocation, plus dropping the unused `x`/`xnorm`,
+    `gather`, and sharing `moe g2 == gu`; `kQsaSelRows=8`: another ~144 MiB/card.
+  The 1M boot now reports `full-residency bank: 40/40`, `u4 gate/up bank: 20 + 12 layers`, and
+  driver free 4/25 MiB/card with `PF_Q4_BANK_RESERVE_MB=0` (set in the deployment router config).
+  Measured cold API prefill at 1M: 663 tokens **489.9 tok/s** (640-token chunk 542.5) vs raw
+  362.5 tok/s before u4.  A 2463-token prompt reports **667.2 tok/s overall**; the `[prefill]`
+  lines are cumulative averages, not per-chunk rates: the first two 1024-token dense-equivalent
+  chunks report 697.8/779.6 cumulative (second chunk ~883 tok/s), the final 384-token full-row
+  chunk covering positions 2048..2431 is the first sparse-QSA regime (QSA selector active past
+  `idx_top_k=2048`) and realizes ~451 tok/s, and the 31-token mode-1 tail ~146 tok/s (sparse
+  tail total ~390 tok/s).  The 512-token greedy stream is byte-identical to the pre-overlap
+  baseline.  The Arc 140V
+  profile still sets `caps.u4_bank=0` (full-resident u4 measured slower and hangs under graph
+  replay); the 104 GiB model cannot fit it on 2x16GB.
 * **GPU overlap is a no-go for this model; the time is a serial two-card chain.**  Per-card spans
   run one after the other, and the total is invariant under map rebalancing at a fixed bank, as a
   serial sum must be.  Expert-parallel is a no-go; pipelining cannot overlap one dependency

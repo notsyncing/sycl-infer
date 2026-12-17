@@ -67,8 +67,23 @@ void engine::q4_alloc() {
         qwen4exp_state::q4_bufs & b = q4x_.q4b_[d];
         auto F = [&](size_t n) { return (float *)dev_alloc_on((int)d, n * sizeof(float)); };
         b.res = F((size_t)R * hc_dim);
-        b.xn = F((size_t)R * hc_dim);
-        b.gate = F((size_t)R * hc_dim);
+        // For qwen4exp the GDN and attention mixer scratch sets are disjoint,
+        // and b.xn/b.gate are dead during the mixer: xn is recomputed by the
+        // next HC norm and gate by the next HC up.  Size xn/gate to cover the
+        // shared QKV/QBUF and CONVOUT/PART/PARTD roles so the act_set copies
+        // can be reclaimed below.
+        size_t work_elems = (size_t)R * (size_t)hc_dim;
+        if (mp_ && mp_->policy.prefill_attn_splits > 0) {
+            const int pfs = std::min(n_splits, mp_->policy.prefill_attn_splits);
+            const size_t pdec_rows = (size_t)std::max(state_slots_, 8);
+            work_elems = std::max({work_elems, (size_t)R * (size_t)hp.qkv_dim(),
+                                   (size_t)R * (size_t)hp.n_head * 2 * (size_t)hp.head_dim,
+                                   (size_t)R * (size_t)hp.n_head * (size_t)pfs * (size_t)(2 + hp.head_dim),
+                                   pdec_rows * (size_t)hp.n_head * (size_t)dec_splits *
+                                       (size_t)(2 + hp.head_dim)});
+        }
+        b.xn = F(work_elems);
+        b.gate = F(work_elems);
         b.mixed = F((size_t)R * hp.n_embd);
         b.block = F((size_t)R * hp.n_embd);
         b.lo = F((size_t)R * q4_hp(hp).hc_low_rank);
@@ -113,6 +128,7 @@ void engine::q4_alloc() {
         // sized (28 MiB/card at R=1024).
         const int R0 = kMaxB * kMaxT;
         const int maxK = std::max({hp.n_embd, hp.qkv_dim() / 16 * 16, hp.d_inner, hp.n_head * hp.head_dim, hp.n_ff});
+        const size_t bytes_x = (size_t)R0 * (size_t)hp.n_embd * sizeof(float);
         const size_t bytes_ffn = (size_t)R0 * (size_t)ffn_stride * sizeof(float);
         const size_t bytes_x8 = (size_t)R0 * (size_t)maxK;
         const size_t bytes_xmeta = (size_t)R0 * (size_t)(maxK / 32) * sizeof(sycl::float2);
@@ -127,10 +143,32 @@ void engine::q4_alloc() {
                     dev_used_bytes_[d] = dev_used_bytes_[d] > nb ? dev_used_bytes_[d] - nb : 0;
                 }
             };
+            drop(a.x, bytes_x);
+            drop(a.xnorm, bytes_x);
             drop(a.ffn, bytes_ffn);
             drop(a.x8, bytes_x8);
             drop(a.xmeta, bytes_xmeta);
             drop(a.xsumq, bytes_xsumq);
+            if (d < moe_as_.size() && moe_as_[d].gather) {
+                sycl::free(moe_as_[d].gather, qd);
+                moe_as_[d].gather = nullptr;
+                const size_t nb = 256 * (size_t)hp.n_embd * sizeof(float);
+                dev_used_bytes_[d] = dev_used_bytes_[d] > nb ? dev_used_bytes_[d] - nb : 0;
+            }
+            if (mp_ && mp_->policy.prefill_attn_splits > 0) {
+                qwen4exp_state::q4_bufs & b = q4x_.q4b_[d];
+                const int pfs = std::min(n_splits, mp_->policy.prefill_attn_splits);
+                const size_t qkv_e = (size_t)R0 * (size_t)hp.qkv_dim();
+                const size_t qbuf_e = (size_t)R0 * (size_t)hp.n_head * 2 * (size_t)hp.head_dim;
+                const size_t part_e = (size_t)R0 * (size_t)hp.n_head * (size_t)pfs * (size_t)(2 + hp.head_dim);
+                const size_t pdec_e = (size_t)std::max(state_slots_, 8) * (size_t)hp.n_head *
+                                      (size_t)dec_splits * (size_t)(2 + hp.head_dim);
+                const size_t conv_e = std::max({qkv_e, part_e, pdec_e});
+                drop(a.qkv, std::max(qkv_e, qbuf_e) * sizeof(float));
+                drop(a.conv_out, conv_e * sizeof(float));
+                a.qbuf = a.qkv = b.xn;
+                a.partials = a.partials_dec = a.conv_out = b.gate;
+            }
         }
     }
     q4x_.qsa.on = q4_hp(hp).idx_kpool > 1 && q4_hp(hp).idx_top_k > 0 && max_seq > q4_hp(hp).idx_top_k

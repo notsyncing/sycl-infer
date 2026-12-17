@@ -1019,24 +1019,44 @@ engine::~engine() {
                 }
             };
             const act_set & a = as_[d];
-            fa(a.x);
-            fa(a.xnorm);
-            fa(a.qkv);
-            fa(a.z);
-            fa(a.beta);
-            fa(a.alpha);
-            fa(a.conv_out);
-            fa(a.attn_pre);
-            fa(a.attn_merged);
-            fa(a.qbuf);
-            fa(a.kbuf);
-            fa(a.vbuf);
-            fa(a.attn_out);
-            fa(a.ffn);
-            fa(a.partials);
-            if (a.partials_dec && a.partials_dec != a.partials) {
-                fa(a.partials_dec);
+            std::vector<const void *> seen;
+            auto fu = [&](auto * p) {
+                if (!p) {
+                    return;
+                }
+                const void * v = (const void *)p;
+                for (const void * q : seen) {
+                    if (q == v) {
+                        return;
+                    }
+                }
+                seen.push_back(v);
+                fa(p);
+            };
+            fu(a.x);
+            fu(a.xnorm);
+            fu(a.qkv);
+            fu(a.z);
+            fu(a.beta);
+            fu(a.alpha);
+            fu(a.conv_out);
+            fu(a.attn_pre);
+            fu(a.attn_merged);
+            fu(a.qbuf);
+            // kbuf/vbuf may be interior pointers into z; z owns the allocation.
+            const bool kv_in_z = mp_ && mp_->policy.prefill_attn_splits > 0 && a.z && a.kbuf &&
+                                 a.kbuf >= a.z &&
+                                 a.kbuf < a.z + (size_t)kMaxB * kMaxT *
+                                                     std::max((size_t)m.hp.d_inner,
+                                                              2 * (size_t)m.hp.n_head_kv * (size_t)m.hp.head_dim);
+            if (!kv_in_z) {
+                fu(a.kbuf);
+                fu(a.vbuf);
             }
+            fu(a.attn_out);
+            fu(a.ffn);
+            fu(a.partials);
+            fu(a.partials_dec);
             sycl::free(a.x8, qd);
             sycl::free(a.xmeta, qd);
             sycl::free(a.xsumq, qd);
@@ -1401,22 +1421,18 @@ engine::act_set engine::alloc_act_set(int dev) {
     const int R = kMaxB * kMaxT;
     auto A = [&](size_t n) { return (float *)dev_alloc_on(dev, n * sizeof(float)); };
     act_set a;
+    const bool q4_share = mp_ && mp_->policy.prefill_attn_splits > 0;
     a.x = A((size_t)R * hp.n_embd);
     a.xnorm = A((size_t)R * hp.n_embd);
-    a.qkv = A((size_t)R * hp.qkv_dim());
-    a.z = A((size_t)R * hp.d_inner);
+    const size_t qkv_elems = (size_t)R * hp.qkv_dim();
+    const size_t qbuf_elems = (size_t)R * hp.n_head * 2 * hp.head_dim;
+    const size_t z_elems = (size_t)R * hp.d_inner;
+    const size_t kvb_elems = (size_t)R * hp.n_head_kv * hp.head_dim;
+    a.z = A(q4_share ? std::max(z_elems, 2 * kvb_elems) : z_elems);
     a.beta = A((size_t)R * hp.dt_rank);
     a.alpha = A((size_t)R * hp.dt_rank);
-    a.conv_out = A((size_t)R * hp.qkv_dim());
-    a.attn_pre = A((size_t)R * hp.d_inner);
-    a.attn_merged = A((size_t)R * hp.d_inner);
-    a.qbuf = A((size_t)R * hp.n_head * 2 * hp.head_dim);
-    a.kbuf = A((size_t)R * hp.n_head_kv * hp.head_dim);
-    a.vbuf = A((size_t)R * hp.n_head_kv * hp.head_dim);
-    a.attn_out = A((size_t)R * hp.n_head * hp.head_dim);
-    a.ffn = A((size_t)R * ffn_stride);
     int pf_splits = n_splits;
-    if (mp_ && mp_->policy.prefill_attn_splits > 0) {
+    if (q4_share) {
         pf_splits = std::min(pf_splits, mp_->policy.prefill_attn_splits);
     }
     const size_t part_elems = (size_t)R * hp.n_head * (size_t)pf_splits * (2 + hp.head_dim);
@@ -1425,17 +1441,41 @@ engine::act_set engine::alloc_act_set(int dev) {
     // ceiling wasted up to 91 MiB/card at --max-slots 1.
     const int pdec_rows = std::max(state_slots_, 8);
     const size_t pdec_elems = (size_t)pdec_rows * hp.n_head * dec_splits * (2 + hp.head_dim);
-    if (mp_ && mp_->policy.prefill_attn_splits > 0) {
-        // Dense prefill (PART) and decode / sparse QSA prefill (PARTD) are
-        // never live at once: a chunk is either in the dense <= top_k region
-        // (generic attn -> PART) or sparse (QSA -> PARTD).  Share one buffer.
-        float * shared = A(std::max(part_elems, pdec_elems));
-        a.partials = shared;
-        a.partials_dec = shared;
+    const size_t conv_elems = qkv_elems;
+    const size_t attnpre_elems = z_elems;
+    const size_t attnout_elems = (size_t)R * hp.n_head * hp.head_dim;
+    const size_t merged_elems = z_elems;
+    if (q4_share) {
+        // qwen4exp layers are either a GDN mixer or a full-attention mixer, so
+        // their scratch sets are disjoint; and dense prefill (PART) vs decode /
+        // sparse QSA prefill (PARTD) are never live together.  Overlap them to
+        // reclaim ~84 MiB/card of the 1M footprint without changing any math.
+        a.qkv = A(std::max(qkv_elems, qbuf_elems));
+        a.qbuf = a.qkv;
+        a.conv_out = A(std::max({conv_elems, part_elems, pdec_elems}));
+        a.partials = a.conv_out;
+        a.partials_dec = a.conv_out;
+        a.attn_pre = A(std::max(std::max(attnpre_elems, attnout_elems), merged_elems));
+        a.attn_out = a.attn_pre;
+        // gated_norm reads each (lane,idx) value then writes the same element;
+        // out == attn is in-place-safe, so ATTMERGED shares the same buffer.
+        a.attn_merged = a.attn_pre;
+        // kbuf/vbuf are attention-only; z is GDN-only and sized for both.
+        a.kbuf = a.z;
+        a.vbuf = a.z + kvb_elems;
     } else {
+        a.qkv = A(qkv_elems);
+        a.qbuf = A(qbuf_elems);
+        a.conv_out = A(conv_elems);
         a.partials = A(part_elems);
         a.partials_dec = A(pdec_elems);
+        a.attn_pre = A(attnpre_elems);
+        a.attn_out = A(attnout_elems);
+        a.kbuf = A(kvb_elems);
+        a.vbuf = A(kvb_elems);
+        a.attn_merged = A(merged_elems);
     }
+    a.ffn = A((size_t)R * ffn_stride);
     const int maxK = std::max({hp.n_embd, hp.qkv_dim() / 16 * 16, hp.d_inner, hp.n_head * hp.head_dim, hp.n_ff});
     const size_t xrows = (size_t)kMaxB * kMaxT;
     a.x8 = (int8_t *)dev_alloc_on(dev, xrows * maxK);
@@ -1518,7 +1558,9 @@ void engine::moe_acts_alloc(int dev) {
         // gu holds the fused gate+up GEMM output ([2*n_ff_exp] per pair row);
         // g2 is the old separate-up destination, kept for the non-banked paths.
         a.gu = F((P + 512) * (size_t)hp.n_ff_exp * 2);
-        a.g2 = F((P + 512) * (size_t)hp.n_ff_exp);
+        // g2 is the prefill grouped path's gate scratch; it is disjoint from
+        // the decode/oneDNN use of gu (which is 2x wider), so share gu.
+        a.g2 = a.gu;
         a.pos = I(P + 512);
     }
     if (u4_scratch) {
@@ -2016,7 +2058,7 @@ void engine::moe_u4_setup_all() {
                 a.gu = (float *)dev_alloc_on(d, (P + 512) * (size_t)hp.n_ff_exp * 2 * sizeof(float));
             }
             if (!a.g2) {
-                a.g2 = (float *)dev_alloc_on(d, (P + 512) * (size_t)hp.n_ff_exp * sizeof(float));
+                a.g2 = a.gu;
             }
             if (!a.pos) {
                 a.pos = (int32_t *)dev_alloc_on(d, (P + 512) * sizeof(int32_t));

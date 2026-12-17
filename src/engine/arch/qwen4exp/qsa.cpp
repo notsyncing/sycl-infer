@@ -56,7 +56,9 @@ namespace {
 // 128-row tile is exactly 2^27 work-items, which the Level Zero backend
 // rejects with UR_RESULT_ERROR_OUT_OF_DEVICE_MEMORY at the final chunk.  16
 // rows is 2^24 and 2 MB of scratch at the largest pool.
-constexpr int kQsaSelRows = 16;
+// 8 rows: d.r_scores is rows x n_pool x 4 B; at 1M that is 8 MiB/card less
+// than 16 while keeping the tiled selector within a few extra launches.
+constexpr int kQsaSelRows = 8;
 
 double qsa_now_ms() {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
