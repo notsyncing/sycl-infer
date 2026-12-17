@@ -1692,6 +1692,18 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
         cpu_gemv_group(w.type, &s, 1, w.N, n_tok, 0, 0, 0);
     };
 
+    // Fusion A/B switches (all default on): PF_Q4_FUSE_HCN combines the HC
+    // residual update with the next HC norm; PF_Q4_FUSE_SILU folds the HC
+    // silu_scale into the down GEMV epilogue; PF_Q4_FUSE_FFN folds the routed
+    // reduce + shared gate add into one launch.  =0 restores the old kernel pair.
+    static const bool fuse_hcn_c = si::env::i32("PF_Q4_FUSE_HCN", 1) != 0;
+    static const bool fuse_silu_c = si::env::i32("PF_Q4_FUSE_SILU", 1) != 0;
+    static const bool fuse_ffn_c = si::env::i32("PF_Q4_FUSE_FFN", 1) != 0;
+    static const bool fuse_rtq_c = si::env::i32("PF_Q4_FUSE_RTQ", 1) != 0;
+    const bool fuse_hcn = fuse_hcn_c;
+    const bool fuse_silu = fuse_silu_c;
+    const bool fuse_ffn = fuse_ffn_c;
+    const bool fuse_rtq = fuse_rtq_c;
     // ---- phase attribution (PF_Q4_PHASE, decode only) ---------------------
     // On an in-order queue a phase boundary without a wait charges its work to
     // whoever blocks next, so every boundary here waits.  Diagnostic only: the
@@ -1770,33 +1782,54 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
         }
     };
 
-    auto hc_mix = [&](int d, const hc_wt & H, float *& inject, hc_ph & ph) {
+    auto hc_mix = [&](int d, const hc_wt & H, float *& inject, hc_ph & ph, bool xn_ready = false) {
         qwen4exp_state::q4_bufs & b = buf(d);
+        if (!xn_ready) {
+            double t0 = ph0(d);
+            if (is_cpu(d)) {
+                cpu_q4_hc_norm(b.res, H.norm, b.xn, nullptr, n_tok, n_embd, hc, hp.rms_eps);
+            } else {
+                sycl::event e = q4_hc_norm_launch(DQ(d), b.res, wf32(d, H.norm), b.xn, n_tok, n_embd, hc, hp.rms_eps);
+                if (hctime) {
+                    hc_evs.emplace_back(0, e);
+                }
+            }
+            ph1(d, t0, ph.norm, ph.rest);
+            dbg_stats("hc_norm", d, b.xn, (size_t)n_tok * hc_dim, hc);
+        }
         double t0 = ph0(d);
-        if (is_cpu(d)) {
-            cpu_q4_hc_norm(b.res, H.norm, b.xn, nullptr, n_tok, n_embd, hc, hp.rms_eps);
-        } else {
-            sycl::event e = q4_hc_norm_launch(DQ(d), b.res, wf32(d, H.norm), b.xn, n_tok, n_embd, hc, hp.rms_eps);
-            if (hctime) {
-                hc_evs.emplace_back(0, e);
+        const int lowr = q4_hp(hp).hc_low_rank;
+        bool down_silu_fused = false;
+        if (fuse_silu && mode == 0 && n_tok == 1 && dense_dnnl_dec && !is_cpu(d) && !abl_nogemv && lowr > 0
+            && H.down.K == hc_dim && H.down.N == lowr && (hc_dim % 32) == 0) {
+            dnnl_gemm * DF = dnnl_for(d);
+            const void * kf = dense_weight_key(d, H.down);
+            if (DF && kf) {
+                const void * keys1[1] = {kf};
+                const int n1[1] = {lowr};
+                const float * o1[1] = {b.lo};
+                const float * r1[1] = {nullptr};
+                const float a1[1] = {1.0f};
+                down_silu_fused = DF->gemm_i8_quant_group(b.xn, nullptr, keys1, n1, o1, r1, a1, 1, hc_dim, inv_hc);
             }
         }
-        ph1(d, t0, ph.norm, ph.rest);
-        dbg_stats("hc_norm", d, b.xn, (size_t)n_tok * hc_dim, hc);
-        t0 = ph0(d);
-        gemv(d, H.down, b.xn, hc_dim, b.lo, q4_hp(hp).hc_low_rank, tb, nblocks);
+        if (!down_silu_fused) {
+            gemv(d, H.down, b.xn, hc_dim, b.lo, lowr, tb, nblocks);
+        }
         ph1(d, t0, ph.lo, ph.rest);
-        dbg_stats("hc_lo_pre", d, b.lo, (size_t)n_tok * q4_hp(hp).hc_low_rank, 0);
-        t0 = ph0(d);
-        if (is_cpu(d)) {
-            cpu_q4_silu_scaled(b.lo, n_tok * q4_hp(hp).hc_low_rank, inv_hc);
-        } else {
-            sycl::event e = q4_silu_scale_launch(DQ(d), b.lo, n_tok * q4_hp(hp).hc_low_rank, inv_hc);
-            if (hctime) {
-                hc_evs.emplace_back(1, e);
+        dbg_stats("hc_lo_pre", d, b.lo, (size_t)n_tok * lowr, 0);
+        if (!down_silu_fused) {
+            t0 = ph0(d);
+            if (is_cpu(d)) {
+                cpu_q4_silu_scaled(b.lo, n_tok * lowr, inv_hc);
+            } else {
+                sycl::event e = q4_silu_scale_launch(DQ(d), b.lo, n_tok * lowr, inv_hc);
+                if (hctime) {
+                    hc_evs.emplace_back(1, e);
+                }
             }
+            ph1(d, t0, ph.silu, ph.rest);
         }
-        ph1(d, t0, ph.silu, ph.rest);
         // K = hc_low_rank (256 here, 320 in the 104 GiB file) is not always a
         // 256 multiple, and the HC up is a dense 256->8192 matmul run twice a
         // layer.  A prefill chunk (M = hundreds of tokens) must use the shared
@@ -1870,11 +1903,19 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
         }
         inject = b.inj;
     };
-    auto hc_combine = [&](int d, const float * inject, hc_ph & ph) {
+    auto hc_combine = [&](int d, const float * inject, hc_ph & ph, const float * next_norm_w = nullptr,
+                          bool * xn_ready = nullptr) {
         qwen4exp_state::q4_bufs & b = buf(d);
         const double t0 = ph0(d);
         if (is_cpu(d)) {
             cpu_q4_hc_combine(b.res, b.block, inject, nullptr, n_tok, n_embd, hc);
+        } else if (fuse_hcn && next_norm_w && xn_ready) {
+            sycl::event e = q4_hc_combine_norm_launch(DQ(d), b.res, b.block, inject, wf32(d, next_norm_w), b.xn,
+                                                      n_tok, n_embd, hc, hp.rms_eps);
+            if (hctime) {
+                hc_evs.emplace_back(3, e);
+            }
+            *xn_ready = true;
         } else {
             sycl::event e = q4_hc_combine_launch(DQ(d), b.res, b.block, inject, n_tok, n_embd, hc);
             if (hctime) {
@@ -2033,7 +2074,9 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
     // (the replay path performs it between graphs).
     int cur_dev = (cap && il_begin < hp.n_layer) ? (multi ? layer_dev_[(size_t)il_begin] : 0) : d0;
     int attn_idx = 0;
+    bool carry_xn = false;
     static bool warned_qsa = false;
+    static const int gdn_conv_fast_env = si::env::i32("PF_GDN_CONV_FAST", 1);
     for (int il = il_begin; il < il_end; il++) {
         q4_il = il;
         const layer_t & L = m.layers[(size_t)il];
@@ -2329,7 +2372,8 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
         dbg_stats("res_in", dev, b.res, (size_t)n_tok * hc_dim, hc);
         // ---- token mixer ---------------------------------------------------
         float * inj1 = nullptr;
-        hc_mix(dev, q4_layer(L).hc_attn, inj1, ph_ha);
+        hc_mix(dev, q4_layer(L).hc_attn, inj1, ph_ha, carry_xn);
+        carry_xn = false;
         seg_mark(2, dev); // HC attn norm/down/up/inject/mix
         dbg_stats("hc_mixed_attn", dev, b.mixed, (size_t)n_tok * n_embd, 0);
         compute_backend & be = BE(dev);
@@ -2421,9 +2465,19 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             } else if (!abl_nomix) {
                 const int nrows = inf->n_rows;
                 const int nreal_call = (mode == 1) ? n_tok : 1;
-                be.conv_l2(QKV, cs, wf32(dev, L.ssm_conv1d), CONVOUT, inf, hp.qkv_dim(), hp.conv_k, hp.d_state,
-                           hp.n_group, hp.rms_eps, nrows, nreal_call, 0, -1, false);
-                be.conv_state_update(QKV, cs, inf, hp.qkv_dim(), hp.conv_k, nrows, 0, -1, nreal_call, false, snap);
+                const bool fast_conv = !is_cpu(dev) && gdn_conv_fast_env != 0 && hp.conv_k == 4 && hp.d_state == 128;
+                const bool fused_conv_state = fast_conv && nreal_call == 1;
+                if (fast_conv) {
+                    gdn_conv_launch(DQ(dev), QKV, cs, wf32(dev, L.ssm_conv1d), CONVOUT, inf, hp.qkv_dim(), hp.conv_k,
+                                    hp.d_state, hp.n_group, hp.rms_eps, nrows, nreal_call, 0, -1, false,
+                                    fused_conv_state, snap);
+                } else {
+                    be.conv_l2(QKV, cs, wf32(dev, L.ssm_conv1d), CONVOUT, inf, hp.qkv_dim(), hp.conv_k, hp.d_state,
+                               hp.n_group, hp.rms_eps, nrows, nreal_call, 0, -1, false);
+                }
+                if (!fused_conv_state) {
+                    be.conv_state_update(QKV, cs, inf, hp.qkv_dim(), hp.conv_k, nrows, 0, -1, nreal_call, false, snap);
+                }
                 be.gdn(CONVOUT, ALPHA, wf32(dev, L.ssm_dt), wf32(dev, L.ssm_a), BETA, gs, ATTNPRE, inf, hp.d_state,
                        hp.n_group, hp.dt_rank, hp.qkv_dim(), 1.0f / std::sqrt((float)hp.d_state), state_slots_, nrows,
                        0, -1, nreal_call, snap);
@@ -2547,14 +2601,16 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
         }
         seg_mark(3, dev); // token mixer: GDN (qkv/conv/gdn/out) or attn (qkv/rope/attn/wo)
         dbg_stats("block_attn", dev, b.block, (size_t)n_tok * n_embd, 0);
-        hc_combine(dev, inj1, ph_ha);
+        const hc_wt & Hffn = q4_layer(L).hc_ffn;
+        bool ffn_xn_ready = false;
+        hc_combine(dev, inj1, ph_ha, (!is_cpu(dev) && fuse_hcn) ? Hffn.norm : nullptr, &ffn_xn_ready);
         seg_mark(4, dev); // HC combine (attention residual)
         dbg_stats("hc_combine1", dev, b.res, (size_t)n_tok * hc_dim, hc);
 
         // ---- FFN: routed bank + shared expert on the host ------------------
         const double tm0 = q4time ? now_ms() : 0.0;
         float * inj2 = nullptr;
-        hc_mix(dev, q4_layer(L).hc_ffn, inj2, ph_hf);
+        hc_mix(dev, Hffn, inj2, ph_hf, ffn_xn_ready);
         seg_mark(5, dev); // HC ffn norm/down/up/inject/mix
         dbg_stats("hc_mixed_ffn", dev, b.mixed, (size_t)n_tok * n_embd, 0);
         const double tc0 = q4time ? now_ms() : 0.0;
@@ -2668,6 +2724,8 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                 qd.wait();
                 trt = now_ms();
             }
+            bool router_fused = false;
+            bool sgate_ready = false;
             if (si::env::flag("PF_Q4_HOSTROUTER")) {
                 to_host(dev, q4x_.q4_host_mix_, b.mixed, (size_t)n_tok * n_embd * sizeof(float));
                 cpu_moe_route(q4x_.q4_host_mix_, n_embd, L.moe.gate_inp, L.moe.gate_inp_type, n_tok, n_embd, hp.n_expert, k,
@@ -2675,8 +2733,21 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                 qd.memcpy(A.ids, q4x_.q4_moe_ids_, (size_t)np * sizeof(int32_t));
                 qd.memcpy(A.wts, q4x_.q4_moe_wts_, (size_t)np * sizeof(float)).wait();
             } else {
-                moe_router_launch(qd, wptr(dev, L.moe.gate_inp), L.moe.gate_inp_type, b.mixed, n_embd, n_tok, n_embd,
-                                  hp.n_expert, k, A.logits, ids_out, A.wts);
+                const void * sgw = (fuse_ffn && mode == 0 && n_tok == 1 && !abl_nosh)
+                                           ? wptr(dev, L.moe.gate_inp_shexp)
+                                           : nullptr;
+                if (fuse_rtq) {
+                    router_fused = moe_router_launch(qd, wptr(dev, L.moe.gate_inp), L.moe.gate_inp_type, b.mixed, n_embd,
+                                                     n_tok, n_embd, hp.n_expert, k, A.logits, ids_out, A.wts, b.mixed,
+                                                     n_embd, A.xq, A.asa, A.xs, A.off, A.cur, A.active, A.nact,
+                                                     A.pair, np, sgw, L.moe.gate_inp_shexp_type, b.lo);
+                } else {
+                    moe_router_launch(qd, wptr(dev, L.moe.gate_inp), L.moe.gate_inp_type, b.mixed, n_embd, n_tok,
+                                      n_embd, hp.n_expert, k, A.logits, ids_out, A.wts, nullptr, 0, nullptr, nullptr,
+                                      nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0, sgw,
+                                      L.moe.gate_inp_shexp_type, b.lo);
+                }
+                sgate_ready = sgw != nullptr;
             }
             seg_mark(6, dev); // router (softmax+top-k)
             if (q4rt) {
@@ -3206,7 +3277,9 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                 }
             }
             if (mode == 0 && n_tok == 1) {
-                moe_csr_build_launch(qd, ids_out, np, hp.n_expert, A.off, A.cur, A.active, A.nact, A.pair);
+                if (!router_fused) {
+                    moe_csr_build_launch(qd, ids_out, np, hp.n_expert, A.off, A.cur, A.active, A.nact, A.pair);
+                }
             } else {
                 moe_csr_clear_launch(qd, A.off, A.cur, A.active, A.nact, hp.n_expert);
                 moe_csr_count_launch(qd, ids_out, np, A.off);
@@ -3286,7 +3359,9 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                 static const bool ktime = si::env::flag("PF_Q4_KTIME");
                 sycl::event kt[4];
                 const double tcg0 = cmiss_time ? now_ms() : 0.0;
-                quant_x();
+                if (!router_fused) {
+                    quant_x();
+                }
                 if (htt) {
                     qd.wait();
                     const double t = now_ms();
@@ -3323,8 +3398,9 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                 if (ktime) {
                     kt[0] = qd.ext_oneapi_submit_barrier();
                 }
+                bool gate_up_quantized = false;
                 if (!abl_noexp) {
-                    q4_moe_gate_up(ectx, moe_plan, bank->sm);
+                    q4_moe_gate_up(ectx, moe_plan, bank->sm, &gate_up_quantized);
                 }
                 if (ktime) {
                     kt[1] = qd.ext_oneapi_submit_barrier();
@@ -3336,7 +3412,9 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                     si::logf(" gu=%.1f", t - thl);
                     thl = t;
                 }
-                quant_h();
+                if (!gate_up_quantized) {
+                    quant_h();
+                }
                 if (q4x_.q4_hot_) {
                     // Every pair the layer selects is resident by now (the LRU
                     // uploaded it above); zero so a slot skipped for an inactive
@@ -3530,7 +3608,9 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                     } else {
                         q4_upload(dev, smap, row.data(), (size_t)E * sizeof(int32_t));
                     }
-                    quant_x();
+                    if (!router_fused) {
+                        quant_x();
+                    }
                     if (!abl_noexp) {
                         q4_moe_gate_up(ectx, moe_plan, smap);
                     }
@@ -3563,7 +3643,10 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             // residual stream's routed slot from the previous layer: zero it
             // first or every banked layer adds onto the last one (cos 0.27
             // against the host for one layer, garbage for seven).
-            qd.memset(b.block, 0, (size_t)n_tok * n_embd * sizeof(float));
+            const bool fuse_ffn_tail = fuse_ffn && sh_pre && !abl_noexp && !abl_nosh && mode == 0 && n_tok == 1;
+            if (!fuse_ffn_tail) {
+                qd.memset(b.block, 0, (size_t)n_tok * n_embd * sizeof(float));
+            }
             const char * ffs = si::env::str("PF_Q4_FFCMP");
             if (ffs && atoi(ffs) == il) {
                 if (!ids_host) {
@@ -3679,7 +3762,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                 }
             }
             seg_mark(10, dev); // (between down and reduce: acc memset / cmiss staging)
-            if (!abl_noexp) {
+            if (!abl_noexp && !fuse_ffn_tail) {
                 moe_reduce_launch(qd, A.acc, A.wts, k, n_tok, n_embd, n_embd, b.block, n_embd);
             }
             seg_mark(11, dev); // reduce
@@ -3696,7 +3779,9 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             // Otherwise run the whole block now, as before.  The host fallback
             // needs the routed b.block too and is unchanged.
             bool sh_gpu = false;
-            if (abl_nosh) {
+            if (fuse_ffn_tail) {
+                sh_gpu = true; // reduce+gate in the fused FFN-tail launch below
+            } else if (abl_nosh) {
                 sh_gpu = true;
             } else if (sh_pre) {
                 if (shtime) {
@@ -3740,8 +3825,25 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             if (q4time) {
                 t_moe += now_ms() - tm0;
             }
+            if (fuse_ffn_tail) {
+                q4_moe_reduce_gate_combine_launch(qd, A.acc, A.wts, k, n_tok, n_embd, wptr(dev, L.moe.gate_inp_shexp),
+                                                  L.moe.gate_inp_shexp_type, b.mixed, n_embd, A.shout, n_embd,
+                                                  nullptr, 0, nullptr, b.block, n_embd, sgate_ready ? b.lo : nullptr);
+            }
             seg_mark(12, dev); // shared expert (oneDNN M=1 + gate add)
-            hc_combine(dev, inj2, ph_hf);
+            const hc_wt * next_hc = nullptr;
+            if (fuse_hcn && il + 1 < il_end && il + 1 < hp.n_layer && !is_cpu(dev)) {
+                const layer_t & LN = m.layers[(size_t)(il + 1)];
+                const int ndev = multi ? layer_dev_[(size_t)(il + 1)] : 0;
+                const bool ple_next = (il + 1 == q4_hp(hp).ple_layer) && q4_layer(LN).ple.ok()
+                                      && !si::env::flag("PF_Q4_NOPLE");
+                if (ndev == dev && !ple_next && q4_layer(LN).hc_attn.ok() && q4_layer(LN).hc_attn.norm) {
+                    next_hc = &q4_layer(LN).hc_attn;
+                }
+            }
+            bool next_xn = false;
+            hc_combine(dev, inj2, ph_hf, next_hc ? next_hc->norm : nullptr, &next_xn);
+            carry_xn = next_xn;
             seg_mark(13, dev); // HC combine (ffn residual)
             dbg_stats("l_last", dev, b.res, (size_t)n_tok * hc_dim, hc);
             continue;
@@ -3874,7 +3976,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
         // already performs its own copy, so the only thing this line ever did
         // correctly was duplicate it.
         dbg_stats("ffn_out", dev, b.block, (size_t)n_tok * n_embd, 0);
-        hc_combine(dev, inj2, ph_hf);
+        hc_combine(dev, inj2, ph_hf, nullptr, nullptr);
         dbg_stats("l_last", dev, b.res, (size_t)n_tok * hc_dim, hc);
         if (q4time) {
             t_moe += now_ms() - tm0;

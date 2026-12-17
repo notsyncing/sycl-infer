@@ -51,6 +51,8 @@ static float rnd(int i, float scale = 2.0f) {
     const unsigned h = (unsigned)(i * 2654435761u + 1013904223u);
     return ((float)((h >> 8) & 0xffff) / 32768.0f - 1.0f) * scale;
 }
+
+static float silu_(float v) { return v / (1.0f + std::exp(-v)); }
 template <typename T> static T * dev(queue & q, size_t n) { return malloc_device<T>(n, q); }
 template <typename T> static void up(queue & q, T * d, const std::vector<T> & h) {
     q.memcpy(d, h.data(), h.size() * sizeof(T)).wait();
@@ -439,6 +441,12 @@ static void test_i8grp(queue & q) {
     // the fused quantizer stores the scale as sycl::half (round-to-nearest) while
     // this reference uses ggml_float_to_half (truncating): one f16 ulp per group.
     check_f32("i8_grp_quant_gemv", gotq, exp, 1e-3, 1e-3);
+
+    i8_grp_quant_gemv_launch(q, &qs, 1, N, d_xf, nullptr, K, 0.37f);
+    q.memcpy(gotq.data(), d_out, N * 4).wait();
+    std::vector<float> exp_silu(N);
+    for (int n = 0; n < N; n++) exp_silu[n] = silu_(exp[n] * 0.37f);
+    check_f32("i8_grp_quant_gemv_silu", gotq, exp_silu, 1e-3, 1e-3);
 
     free(d_w, q); free(d_wsc, q); free(d_xq, q); free(d_asa, q); free(d_xs, q); free(d_out, q);
     free(d_xq2, q); free(d_asa2, q); free(d_xs2, q); free(d_out2, q); free(d_xf, q);

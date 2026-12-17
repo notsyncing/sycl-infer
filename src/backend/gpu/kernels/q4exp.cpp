@@ -3,6 +3,7 @@
 // use the existing launchers.
 #include "kernels.h"
 #include "kernel_utils.h"
+#include "gguf.h"
 #include "common/env.h"
 #include "device/device_profile.h"
 
@@ -56,7 +57,163 @@ static sycl::event hc_norm_impl(queue & q, const float * x, const float * w, flo
     });
 }
 
+template <int WG>
+static sycl::event hc_combine_norm_impl(queue & q, float * residual, const float * block_out, const float * inject,
+                                        const float * w, float * out, int n_tok, int n_embd, int hc, float eps) {
+    constexpr int NSG = WG / 32;
+    return q.submit([&](handler & h) {
+        local_accessor<float, 1> red(NSG, h);
+        h.parallel_for(nd_range<1>((size_t)n_tok * hc * WG, WG), [=](nd_item<1> it) {
+            const int j = it.get_group(0);
+            const int i = j / hc;
+            const int s = j % hc;
+            const int tid = it.get_local_id(0);
+            const sub_group sg = it.get_sub_group();
+            float * rr = residual + ((size_t)i * hc + s) * n_embd;
+            const float * br = block_out + (size_t)i * n_embd;
+            const float wgt = 2.0f * sigmoid_f(inject[(size_t)i * hc + s] / (float)hc);
+            const float * g = w + (size_t)s * n_embd;
+            float * orow = out + ((size_t)i * hc + s) * n_embd;
+            float ss = 0.f;
+            for (int k = tid; k < n_embd; k += WG) {
+                const float v = rr[k] + br[k] * wgt;
+                rr[k] = v;
+                ss += v * v;
+            }
+            ss = reduce_over_group(sg, ss, plus<float>());
+            const int sgl = (int)sg.get_local_linear_id();
+            const int sgi = (int)sg.get_group_linear_id();
+            if (sgl == 0) {
+                red[sgi] = ss;
+            }
+            it.barrier();
+            if (sgi == 0) {
+                float v = (sgl < NSG && sgl < 32) ? red[sgl] : 0.f;
+                v = reduce_over_group(sg, v, plus<float>());
+                if (sgl == 0) {
+                    red[0] = v;
+                }
+            }
+            it.barrier();
+            const float scale = 1.0f / sycl::sqrt(red[0] / n_embd + eps);
+            for (int k = tid; k < n_embd; k += WG) {
+                orow[k] = rr[k] * scale * g[k];
+            }
+        });
+    });
+}
+
+template <uint32_t GT>
+static inline float hc_gate_rd(const char * p, int k) {
+    if constexpr (GT == GGML_TYPE_F32) {
+        return ((const float *)p)[k];
+    } else if constexpr (GT == GGML_TYPE_F16) {
+        return fast_h2f(((const uint16_t *)p)[k]);
+    } else {
+        const uint32_t b = (uint32_t)(((const uint16_t *)p)[k]) << 16;
+        float f;
+        __builtin_memcpy(&f, &b, sizeof(f));
+        return f;
+    }
+}
+
+template <uint32_t GT>
+static void moe_reduce_gate_combine_impl(queue & q, const float * acc, const float * wts, int top_k, int n_tok,
+                                         int n_embd, const char * gate, const float * mixed, int x_stride,
+                                         const float * shared, int sh_stride, const float * inject, int hc,
+                                         float * residual, float * block_out, int out_stride, bool prefetch,
+                                         const float * sgate_pre) {
+    const int n_eb = (n_embd + 255) / 256;
+    q.submit([&](handler & h) {
+        local_accessor<float, 1> red(1, h);
+        h.parallel_for(nd_range<1>((size_t)n_tok * n_eb * 256, 256),
+                         [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+            const int tid = (int)it.get_local_id(0);
+            const int g = (int)it.get_group(0);
+            const int t = g / n_eb;
+            const int e = (g - t * n_eb) * 256 + tid;
+            if (sgate_pre) {
+                if (tid == 0) {
+                    red[0] = sigmoid_f(sgate_pre[t]);
+                }
+            } else if (tid < 32) {
+                if (gate) {
+                    const float * xr = mixed + (size_t)t * (size_t)x_stride;
+                    float a = 0.f;
+                    const int lane = tid;
+                    if (prefetch) {
+                        int k = lane;
+                        for (; k + 7 * 32 < n_embd; k += 8 * 32) {
+                            const float g0 = hc_gate_rd<GT>(gate, k);
+                            const float g1 = hc_gate_rd<GT>(gate, k + 32);
+                            const float g2 = hc_gate_rd<GT>(gate, k + 64);
+                            const float g3 = hc_gate_rd<GT>(gate, k + 96);
+                            const float g4 = hc_gate_rd<GT>(gate, k + 128);
+                            const float g5 = hc_gate_rd<GT>(gate, k + 160);
+                            const float g6 = hc_gate_rd<GT>(gate, k + 192);
+                            const float g7 = hc_gate_rd<GT>(gate, k + 224);
+                            const float x0 = xr[k], x1 = xr[k + 32], x2 = xr[k + 64], x3 = xr[k + 96];
+                            const float x4 = xr[k + 128], x5 = xr[k + 160], x6 = xr[k + 192], x7 = xr[k + 224];
+                            a += g0 * x0;
+                            a += g1 * x1;
+                            a += g2 * x2;
+                            a += g3 * x3;
+                            a += g4 * x4;
+                            a += g5 * x5;
+                            a += g6 * x6;
+                            a += g7 * x7;
+                        }
+                        for (; k < n_embd; k += 32) {
+                            a += hc_gate_rd<GT>(gate, k) * xr[k];
+                        }
+                    } else {
+                        for (int k = lane; k < n_embd; k += 32) {
+                            a += hc_gate_rd<GT>(gate, k) * xr[k];
+                        }
+                    }
+                    a = reduce_over_group(it.get_sub_group(), a, plus<float>());
+                    if (lane == 0) {
+                        red[0] = sigmoid_f(a);
+                    }
+                } else if (tid == 0) {
+                    red[0] = 1.f;
+                }
+            }
+            it.barrier();
+            if (e >= n_embd) {
+                return;
+            }
+            float a = 0.f;
+            for (int j = 0; j < top_k; j++) {
+                const size_t pr = (size_t)t * top_k + j;
+                a += wts[pr] * acc[pr * (size_t)n_embd + e];
+            }
+            const float gsc = red[0];
+            const float* srow = shared + (size_t)t * (size_t)sh_stride;
+            const float v = a + gsc * srow[e];
+            if (block_out) {
+                block_out[(size_t)t * out_stride + e] = v;
+            }
+            if (residual) {
+                for (int s = 0; s < hc; s++) {
+                    const float wgt = 2.0f * sigmoid_f(inject[(size_t)t * hc + s] / (float)hc);
+                    residual[((size_t)t * hc + s) * n_embd + e] += v * wgt;
+                }
+            }
+        });
+    });
+}
+
 } // namespace
+
+sycl::event q4_hc_combine_norm_launch(queue & q, float * residual, const float * block_out, const float * inject,
+                                      const float * norm_w, float * out, int n_tok, int n_embd, int hc, float eps) {
+    const int want = si::dev::wg_clamped_for_queue(q, 256);
+    if (want >= 512) {
+        return hc_combine_norm_impl<512>(q, residual, block_out, inject, norm_w, out, n_tok, n_embd, hc, eps);
+    }
+    return hc_combine_norm_impl<256>(q, residual, block_out, inject, norm_w, out, n_tok, n_embd, hc, eps);
+}
 
 sycl::event q4_hc_norm_launch(queue & q, const float * x, const float * w, float * out, int n_tok, int n_embd,
                               int hc, float eps) {
@@ -574,6 +731,33 @@ void q4_repeat_launch(queue & q, const float * emb, float * residual, int n_tok,
         const int c = (int)id[1];
         residual[(size_t)j * n_embd + c] = emb[(size_t)(j / hc) * n_embd + c];
     });
+}
+
+
+
+void q4_moe_reduce_gate_combine_launch(queue & q, const float * acc, const float * wts, int top_k, int n_tok,
+                                       int n_embd, const void * gate, uint32_t gtype, const float * mixed,
+                                       int x_stride, const float * shared, int sh_stride, const float * inject, int hc,
+                                       float * residual, float * block_out, int out_stride,
+                                       const float * sgate_pre) {
+    static const bool prefetch = si::env::i32("PF_Q4_SHPREF", 1) != 0;
+    if (!gate) {
+        moe_reduce_gate_combine_impl<GGML_TYPE_F32>(q, acc, wts, top_k, n_tok, n_embd, nullptr, mixed, x_stride,
+                                                    shared, sh_stride, inject, hc, residual, block_out, out_stride,
+                                                    prefetch, sgate_pre);
+    } else if (gtype == GGML_TYPE_BF16) {
+        moe_reduce_gate_combine_impl<GGML_TYPE_BF16>(q, acc, wts, top_k, n_tok, n_embd, (const char *)gate, mixed,
+                                                     x_stride, shared, sh_stride, inject, hc, residual, block_out,
+                                                     out_stride, prefetch, sgate_pre);
+    } else if (gtype == GGML_TYPE_F16) {
+        moe_reduce_gate_combine_impl<GGML_TYPE_F16>(q, acc, wts, top_k, n_tok, n_embd, (const char *)gate, mixed,
+                                                    x_stride, shared, sh_stride, inject, hc, residual, block_out,
+                                                    out_stride, prefetch, sgate_pre);
+    } else {
+        moe_reduce_gate_combine_impl<GGML_TYPE_F32>(q, acc, wts, top_k, n_tok, n_embd, (const char *)gate, mixed,
+                                                    x_stride, shared, sh_stride, inject, hc, residual, block_out,
+                                                    out_stride, prefetch, sgate_pre);
+    }
 }
 
 } // namespace si

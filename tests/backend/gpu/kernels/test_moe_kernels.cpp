@@ -284,6 +284,113 @@ static int test_router_topk_split(queue & q) {
     return fails;
 }
 
+
+static int test_decode_fusions(queue & q) {
+    int fails = 0;
+    const int rows = 3, N = 96, ng = N / 32;
+    std::vector<float> gu((size_t)rows * 2 * N), h((size_t)rows * N), eh((size_t)rows * N);
+    for (size_t i = 0; i < gu.size(); i++) gu[i] = std::sin((float)i * 0.7f) * 1.5f;
+    std::vector<int8_t> exq((size_t)rows * N), xq((size_t)rows * N);
+    std::vector<uint16_t> easa((size_t)rows * ng), asa((size_t)rows * ng);
+    std::vector<float> exs((size_t)rows * ng), xs((size_t)rows * ng);
+    for (int r = 0; r < rows; r++) {
+        for (int g = 0; g < ng; g++) {
+            float vals[32];
+            float mx = 0.f;
+            for (int l = 0; l < 32; l++) {
+                const int c = g * 32 + l;
+                const float gv = gu[(size_t)r * 2 * N + c];
+                const float v = (gv / (1.f + std::exp(-gv))) * gu[(size_t)r * 2 * N + N + c];
+                vals[l] = v;
+                eh[(size_t)r * N + c] = v;
+                mx = std::max(mx, std::fabs(v));
+            }
+            const float sc = mx > 0.f ? mx / 127.0f : 0.f;
+            const float inv = sc > 0.f ? 127.0f / mx : 0.f;
+            int sum = 0;
+            for (int l = 0; l < 32; l++) {
+                const int qi = (int)std::round(vals[l] * inv);
+                const int8_t q8 = (int8_t)std::max(-127, std::min(127, qi));
+                exq[(size_t)r * N + g * 32 + l] = q8;
+                sum += q8;
+            }
+            sycl::half hsc(sc);
+            uint16_t bits;
+            std::memcpy(&bits, &hsc, 2);
+            easa[(size_t)r * ng + g] = bits;
+            exs[(size_t)r * ng + g] = (float)sum;
+        }
+    }
+    float * d_gu = (float *)malloc_device(gu.size() * 4, q), *d_h = (float *)malloc_device(h.size() * 4, q);
+    int8_t * d_xq = (int8_t *)malloc_device(xq.size(), q);
+    uint16_t * d_asa = (uint16_t *)malloc_device(asa.size() * 2, q);
+    float * d_xs = (float *)malloc_device(xs.size() * 4, q);
+    q.memcpy(d_gu, gu.data(), gu.size() * 4).wait();
+    moe_silu_quant_fused_launch(q, d_gu, rows, N, d_h, N, d_xq, d_asa, d_xs);
+    q.memcpy(h.data(), d_h, h.size() * 4).wait();
+    q.memcpy(xq.data(), d_xq, xq.size()).wait();
+    q.memcpy(asa.data(), d_asa, asa.size() * 2).wait();
+    q.memcpy(xs.data(), d_xs, xs.size() * 4).wait();
+    bool ok = xq == exq && asa == easa && xs == exs;
+    for (size_t i = 0; i < h.size(); i++) ok = ok && std::fabs(h[i] - eh[i]) <= 1e-6f;
+    printf("moe_silu_quant_fused %s\n", ok ? "OK" : "FAIL");
+    if (!ok) fails++;
+    sycl::free(d_gu, q); sycl::free(d_h, q); sycl::free(d_xq, q); sycl::free(d_asa, q); sycl::free(d_xs, q);
+
+    // Decode router: fused top-k + CSR + token quant must equal the separate path.
+    const int ne = 37, k = 5, emb = 256, qng = emb / 32;
+    std::vector<float> rout((size_t)ne * emb), xv((size_t)emb);
+    for (size_t i = 0; i < rout.size(); i++) rout[i] = std::sin((float)i * 0.31f) * 0.1f;
+    for (int i = 0; i < emb; i++) xv[i] = std::cos((float)i * 0.17f);
+    float * d_r = (float *)malloc_device(rout.size() * 4, q), *d_x = (float *)malloc_device(xv.size() * 4, q);
+    q.memcpy(d_r, rout.data(), rout.size() * 4).wait();
+    q.memcpy(d_x, xv.data(), xv.size() * 4).wait();
+    auto I = [&](size_t n) { return (int32_t *)malloc_device(n * 4, q); };
+    auto F = [&](size_t n) { return (float *)malloc_device(n * 4, q); };
+    float * d_log = F(ne), *d_wt = F(k), *d_log2 = F(ne), *d_wt2 = F(k);
+    int32_t * d_id = I(k), *d_id2 = I(k);
+    float * d_sgate = F(1);
+    moe_router_launch(q, d_r, GGML_TYPE_F32, d_x, emb, 1, emb, ne, k, d_log, d_id, d_wt);
+    std::vector<int32_t> h_id_ref(k);
+    q.memcpy(h_id_ref.data(), d_id, k * 4).wait();
+    // separate reference path
+    float * d_xq2 = F(emb); (void)d_xq2;
+    int32_t * off = I(ne + 1), *cur = I(ne), *act = I(ne + 1), *nact = I(1), *pair = I(k);
+    int32_t * off2 = I(ne + 1), *cur2 = I(ne), *act2 = I(ne + 1), *nact2 = I(1), *pair2 = I(k);
+    int8_t * qx1 = (int8_t *)malloc_device(emb, q), *qx2 = (int8_t *)malloc_device(emb, q);
+    uint16_t * asa1 = (uint16_t *)malloc_device(qng * 2, q), *asa2 = (uint16_t *)malloc_device(qng * 2, q);
+    float * xs1 = F(qng), *xs2 = F(qng);
+    const bool fused = moe_router_launch(q, d_r, GGML_TYPE_F32, d_x, emb, 1, emb, ne, k, d_log, d_id, d_wt, d_x,
+                                         emb, qx1, asa1, xs1, off, cur, act, nact, pair, k, nullptr, 0,
+                                         nullptr);
+    moe_csr_build_launch(q, d_id, k, ne, off2, cur2, act2, nact2, pair2);
+    moe_actq_launch(q, d_x, emb, 1, emb, qx2, asa2, xs2);
+    std::vector<int32_t> h_id(k), h_id2(k), h_off(ne + 1), h_off2(ne + 1), h_cur(ne), h_cur2(ne),
+        h_act(ne + 1), h_act2(ne + 1), h_nact(1), h_nact2(1), h_pair(k), h_pair2(k);
+    std::vector<float> h_wt(k), h_wt2(k), h_log(ne), h_log2(ne), h_xs1(qng), h_xs2(qng);
+    std::vector<int8_t> h_qx1(emb), h_qx2(emb);
+    std::vector<uint16_t> h_asa1(qng), h_asa2(qng);
+    q.memcpy(h_id.data(), d_id, k * 4).wait(); q.memcpy(h_id2.data(), d_id2, k * 4).wait();
+    q.memcpy(h_off.data(), off, (ne + 1) * 4).wait(); q.memcpy(h_off2.data(), off2, (ne + 1) * 4).wait();
+    q.memcpy(h_cur.data(), cur, ne * 4).wait(); q.memcpy(h_cur2.data(), cur2, ne * 4).wait();
+    q.memcpy(h_act.data(), act, (ne + 1) * 4).wait(); q.memcpy(h_act2.data(), act2, (ne + 1) * 4).wait();
+    q.memcpy(h_nact.data(), nact, 4).wait(); q.memcpy(h_nact2.data(), nact2, 4).wait();
+    q.memcpy(h_pair.data(), pair, k * 4).wait(); q.memcpy(h_pair2.data(), pair2, k * 4).wait();
+    q.memcpy(h_qx1.data(), qx1, emb).wait(); q.memcpy(h_qx2.data(), qx2, emb).wait();
+    q.memcpy(h_asa1.data(), asa1, qng * 2).wait(); q.memcpy(h_asa2.data(), asa2, qng * 2).wait();
+    q.memcpy(h_xs1.data(), xs1, qng * 4).wait(); q.memcpy(h_xs2.data(), xs2, qng * 4).wait();
+    bool rok = fused && h_id == h_id_ref && h_off == h_off2 && h_cur == h_cur2 && h_act == h_act2 &&
+               h_nact == h_nact2 && h_pair == h_pair2 && h_qx1 == h_qx2 && h_asa1 == h_asa2 && h_xs1 == h_xs2;
+    printf("router decode CSR+quant fused %s (fused=%d)\n", rok ? "OK" : "FAIL", (int)fused);
+    if (!rok) fails++;
+    sycl::free(d_r, q); sycl::free(d_x, q); sycl::free(d_log, q); sycl::free(d_wt, q); sycl::free(d_log2, q);
+    sycl::free(d_wt2, q); sycl::free(d_id, q); sycl::free(d_id2, q); sycl::free(d_sgate, q); sycl::free(d_xq2, q);
+    sycl::free(off, q); sycl::free(cur, q); sycl::free(act, q); sycl::free(nact, q); sycl::free(pair, q);
+    sycl::free(off2, q); sycl::free(cur2, q); sycl::free(act2, q); sycl::free(nact2, q); sycl::free(pair2, q);
+    sycl::free(qx1, q); sycl::free(qx2, q); sycl::free(asa1, q); sycl::free(asa2, q); sycl::free(xs1, q);
+    sycl::free(xs2, q);
+    return fails;
+}
 int main(int argc, char ** argv) {
     // n_expert is deliberately not a multiple of 32 or a power of two, so the
     // router's warp-per-expert chunking, the softmax's tail and the top-k's
@@ -364,6 +471,7 @@ int main(int argc, char ** argv) {
     }
 
     int fails = test_router_topk_split(q);
+    fails += test_decode_fusions(q);
     // Relative to the tensor's own scale: the kernels accumulate a 256-term dot
     // in a different order from the scalar reference, so the criterion has to be
     // the output's magnitude, not an absolute epsilon (AGENTS.md's per-element

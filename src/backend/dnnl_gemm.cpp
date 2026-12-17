@@ -3150,7 +3150,7 @@ void dnnl_gemm::sync() {
 
 bool dnnl_gemm::gemm_i8_quant_group(const float * x, const float * up, const void * const * keys, const int * n_rows,
                                    const float * const * outs, const float * const * residuals, const float * alphas,
-                                   int n_segs, int K) {
+                                   int n_segs, int K, float post_silu_scale) {
     if (!x || n_segs < 1 || n_segs > 4 || K <= 0 || K % 32) {
         return false;
     }
@@ -3183,7 +3183,7 @@ bool dnnl_gemm::gemm_i8_quant_group(const float * x, const float * up, const voi
         segs[i].alpha = alphas[i];
         segs[i].residual = residuals[i];
     }
-    i8_grp_quant_gemv_launch(p->q, segs, n_segs, total, x, up, K);
+    i8_grp_quant_gemv_launch(p->q, segs, n_segs, total, x, up, K, post_silu_scale);
     return true;
 }
 

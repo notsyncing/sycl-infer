@@ -303,7 +303,7 @@ struct dnnl_gemm {
     // does not match, or the kernel's SLM tile does not fit this card.
     bool gemm_i8_quant_group(const float * x, const float * up, const void * const * keys, const int * n_rows,
                              const float * const * outs, const float * const * residuals, const float * alphas,
-                             int n_segs, int K);
+                             int n_segs, int K, float post_silu_scale = 0.0f);
     // The u4 counterpart: fused quantize + every plain-u4 segment of one M == 1
     // call in a single launch.  Bit-identical to quantize(do_split=true)
     // followed by one gemm_w4() per segment.  Returns false without launching

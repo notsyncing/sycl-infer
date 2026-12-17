@@ -607,9 +607,9 @@ void i8_grp_gemv_sk_launch(queue & q, const int8_t * w8, const uint16_t * wsc, c
 // So the output is bit-identical to quantize + one launch per segment; only the
 // launch count changes.  RB rows per work-group matches the per-segment GEMV's
 // shape so the scale staging keeps its coalescing.
-template <int RB, int NS>
+template <int RB, int NS, bool POST_SILU = false>
 static void i8_grp_quant_gemv_impl(queue & q, const i8_grp_seg * segs, int total_rows, const float * x,
-                                   const float * up, int K) {
+                                   const float * up, int K, float post_silu_scale = 0.f) {
     const int ng = K / 32;
     constexpr int TX = RB * 32;
     const int nwg = (total_rows + RB - 1) / RB;
@@ -709,6 +709,9 @@ static void i8_grp_quant_gemv_impl(queue & q, const i8_grp_seg * segs, int total
                 if (S.residual) {
                     v += S.residual[n];
                 }
+                if constexpr (POST_SILU) {
+                    v = silu_f(v * post_silu_scale);
+                }
                 S.out[n] = v;
             }
         });
@@ -716,16 +719,26 @@ static void i8_grp_quant_gemv_impl(queue & q, const i8_grp_seg * segs, int total
 }
 
 void i8_grp_quant_gemv_launch(queue & q, const i8_grp_seg * segs, int n_segs, int total_rows, const float * x,
-                              const float * up, int K) {
+                              const float * up, int K, float post_silu_scale) {
     constexpr int RB = 16;
-    switch (n_segs) {
-    case 1: i8_grp_quant_gemv_impl<RB, 1>(q, segs, total_rows, x, up, K); return;
-    case 2: i8_grp_quant_gemv_impl<RB, 2>(q, segs, total_rows, x, up, K); return;
-    case 3: i8_grp_quant_gemv_impl<RB, 3>(q, segs, total_rows, x, up, K); return;
-    case 4: i8_grp_quant_gemv_impl<RB, 4>(q, segs, total_rows, x, up, K); return;
-    default: break;
+    auto dispatch = [&](auto run) {
+        switch (n_segs) {
+        case 1: run(std::integral_constant<int, 1>{}); return;
+        case 2: run(std::integral_constant<int, 2>{}); return;
+        case 3: run(std::integral_constant<int, 3>{}); return;
+        case 4: run(std::integral_constant<int, 4>{}); return;
+        default: break;
+        }
+    };
+    if (post_silu_scale != 0.f) {
+        dispatch([&](auto ns) {
+            i8_grp_quant_gemv_impl<RB, decltype(ns)::value, true>(q, segs, total_rows, x, up, K, post_silu_scale);
+        });
+        return;
     }
-    throw std::runtime_error("i8_grp_quant_gemv_launch: too many segments");
+    dispatch([&](auto ns) {
+        i8_grp_quant_gemv_impl<RB, decltype(ns)::value, false>(q, segs, total_rows, x, up, K);
+    });
 }
 
 // M == 1 decode, native u4: one launch for the call's activation quantizer and

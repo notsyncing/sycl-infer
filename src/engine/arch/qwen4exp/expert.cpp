@@ -128,7 +128,12 @@ static bool q4_dpas_gate_up_dispatch(const q4_expert_ctx & c, const uint8_t * ub
     return dp_launched;
 }
 
-void engine::q4_moe_gate_up(const q4_expert_ctx & c, const q4_moe_plan & p, const int32_t * smap) {
+void engine::q4_moe_gate_up(const q4_expert_ctx & c, const q4_moe_plan & p, const int32_t * smap,
+                            bool * h_quantized) {
+    if (h_quantized) {
+        *h_quantized = false;
+    }
+    static const bool fuse_siluq = si::env::i32("PF_Q4_FUSE_SILUQ", 1) != 0;
     sycl::queue & qd = *c.q;
     const int il = c.il;
     const int dev = c.dev;
@@ -179,7 +184,14 @@ void engine::q4_moe_gate_up(const q4_expert_ctx & c, const q4_moe_plan & p, cons
                     moe_u4_gemv_launch(qd, ubank, gp, nullptr, c.ids_out, np, A.xq, A.asa, A.xs, n_embd,
                                        2 * n_ff_exp, A.gu, 2 * n_ff_exp, nullptr, k);
                 }
-                moe_u4_silu_fused_launch(qd, A.gu, np, n_ff_exp, A.h, n_ff_exp);
+                if (fuse_siluq) {
+                    moe_silu_quant_fused_launch(qd, A.gu, np, n_ff_exp, A.h, n_ff_exp, A.xq, A.asa, A.xs);
+                    if (h_quantized) {
+                        *h_quantized = true;
+                    }
+                } else {
+                    moe_u4_silu_fused_launch(qd, A.gu, np, n_ff_exp, A.h, n_ff_exp);
+                }
                 ok = true;
             } else {
                 if (si::env::flag("PF_Q4_DPAS_DBG") && (p.bank_kind == q4_moe_bank_kind::u4_full) && !dec) {
@@ -350,7 +362,14 @@ void engine::q4_moe_gate_up(const q4_expert_ctx & c, const q4_moe_plan & p, cons
                     moe_u4_gemv_launch(qd, ub, gp, smap, c.ids_out, np, A.xq, A.asa, A.xs, n_embd,
                                        2 * n_ff_exp, A.gu, 2 * n_ff_exp, nullptr, k);
                 }
-                moe_u4_silu_fused_launch(qd, A.gu, np, n_ff_exp, A.h, n_ff_exp);
+                if (fuse_siluq) {
+                    moe_silu_quant_fused_launch(qd, A.gu, np, n_ff_exp, A.h, n_ff_exp, A.xq, A.asa, A.xs);
+                    if (h_quantized) {
+                        *h_quantized = true;
+                    }
+                } else {
+                    moe_u4_silu_fused_launch(qd, A.gu, np, n_ff_exp, A.h, n_ff_exp);
+                }
                 ok = true;
             } else {
                 if (p.bank_cb4) {

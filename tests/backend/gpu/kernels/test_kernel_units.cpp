@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "kernels.h"
+#include "gguf.h"
 #include "quant.h"
 
 using namespace si;
@@ -209,6 +210,36 @@ static void test_q4_hc(queue & q) {
         }
     }
     check_f32("q4_hc_combine_launch", res, eres, 1e-6, 1e-3);
+
+    // combine + next-layer norm (bit-identical to combine then norm)
+    std::vector<float> res2 = x, eres2 = x, normw((size_t)hc * n_embd), exn(x.size());
+    for (size_t i = 0; i < normw.size(); i++) normw[i] = 0.3f + 0.05f * (float)(i % 7);
+    for (int t = 0; t < n_tok; t++) {
+        for (int s = 0; s < hc; s++) {
+            const float wgt = 2.0f * sigmoid_(inject[(size_t)t * hc + s] / (float)hc);
+            double ssq = 0;
+            for (int c = 0; c < n_embd; c++) {
+                const size_t idx = ((size_t)t * hc + s) * n_embd + c;
+                eres2[idx] += block[(size_t)t * n_embd + c] * wgt;
+                ssq += (double)eres2[idx] * eres2[idx];
+            }
+            const float inv = 1.0f / std::sqrt((float)(ssq / n_embd) + eps);
+            for (int c = 0; c < n_embd; c++) {
+                const size_t idx = ((size_t)t * hc + s) * n_embd + c;
+                exn[idx] = eres2[idx] * inv * normw[(size_t)s * n_embd + c];
+            }
+        }
+    }
+    float * d_nw = dev<float>(q, normw.size()), *d_xn = dev<float>(q, exn.size());
+    up(q, d_nw, normw);
+    up(q, d_r, res2);
+    q4_hc_combine_norm_launch(q, d_r, d_b, d_i, d_nw, d_xn, n_tok, n_embd, hc, eps).wait();
+    down(q, res2, d_r);
+    std::vector<float> xn_got(exn.size());
+    down(q, xn_got, d_xn);
+    check_f32("q4_hc_combine_norm res", res2, eres2, 1e-6, 1e-3);
+    check_f32("q4_hc_combine_norm xn", xn_got, exn, 1e-5, 1e-3);
+    free(d_nw, q); free(d_xn, q);
 
     std::vector<float> ss = x;
     float * d_s = dev<float>(q, ss.size());
@@ -745,6 +776,89 @@ static void test_moe_small(queue & q) {
     free(d_ug, q); free(d_uu, q); free(d_h, q); free(d_xx, q); free(d_gg, q); free(d_sh, q); free(d_oo, q);
 }
 
+
+static void test_moe_reduce_gate_combine(queue & q) {
+    const int n_tok = 2, top_k = 3, n_embd = 300, hc = 2, k = top_k;
+    std::vector<float> acc((size_t)n_tok * k * n_embd), wts((size_t)n_tok * k);
+    std::vector<float> mixed((size_t)n_tok * n_embd), shared((size_t)n_tok * n_embd);
+    std::vector<float> inject((size_t)n_tok * hc);
+    for (size_t i = 0; i < acc.size(); i++) acc[i] = rnd((int)i + 2100);
+    for (size_t i = 0; i < wts.size(); i++) wts[i] = 0.1f + 0.05f * (float)(i % 7);
+    for (size_t i = 0; i < mixed.size(); i++) mixed[i] = rnd((int)i + 2400);
+    for (size_t i = 0; i < shared.size(); i++) shared[i] = rnd((int)i + 2700);
+    for (size_t i = 0; i < inject.size(); i++) inject[i] = rnd((int)i + 3000);
+    std::vector<float> gate_f32((size_t)n_embd), gate_bf16_f((size_t)n_embd);
+    std::vector<uint16_t> gate_bf16((size_t)n_embd);
+    for (int i = 0; i < n_embd; i++) {
+        gate_f32[i] = rnd(i + 3300);
+        const uint32_t b = (uint32_t)((uint32_t)0x3f800000u + (uint32_t)(i * 2654435761u % 4096));
+        (void)b;
+        float v = rnd(i + 3600) * 0.5f;
+        uint32_t fb;
+        std::memcpy(&fb, &v, 4);
+        const uint16_t hb = (uint16_t)(fb >> 16);
+        gate_bf16[i] = hb;
+        const uint32_t rb = (uint32_t)hb << 16;
+        float rf;
+        std::memcpy(&rf, &rb, 4);
+        gate_bf16_f[i] = rf;
+    }
+    float * d_acc = dev<float>(q, acc.size()), *d_wts = dev<float>(q, wts.size());
+    float * d_mix = dev<float>(q, mixed.size()), *d_sh = dev<float>(q, shared.size());
+    float * d_inj = dev<float>(q, inject.size()), *d_gf = dev<float>(q, gate_f32.size());
+    uint16_t * d_gb = dev<uint16_t>(q, gate_bf16.size());
+    float * d_res = dev<float>(q, (size_t)n_tok * hc * n_embd);
+    float * d_blk = dev<float>(q, (size_t)n_tok * n_embd);
+    up(q, d_acc, acc); up(q, d_wts, wts); up(q, d_mix, mixed); up(q, d_sh, shared);
+    up(q, d_inj, inject); up(q, d_gf, gate_f32); up(q, d_gb, gate_bf16);
+
+    auto exp_block = [&](const std::vector<float> & gate_v, std::vector<float> & eb, std::vector<float> & er,
+                         std::vector<float> & res0) {
+        eb.assign((size_t)n_tok * n_embd, 0.f);
+        er = res0;
+        for (int t = 0; t < n_tok; t++) {
+            double dot = 0;
+            for (int kk = 0; kk < n_embd; kk++) dot += (double)gate_v[(size_t)kk] * mixed[(size_t)t * n_embd + kk];
+            const float gsc = 1.0f / (1.0f + std::exp(-(float)dot));
+            for (int e = 0; e < n_embd; e++) {
+                float a = 0.f;
+                for (int j = 0; j < k; j++) a += wts[(size_t)t * k + j] * acc[(size_t)(t * k + j) * n_embd + e];
+                const float v = a + gsc * shared[(size_t)t * n_embd + e];
+                eb[(size_t)t * n_embd + e] = v;
+                for (int s = 0; s < hc; s++) {
+                    const float wgt = 2.0f * (1.0f / (1.0f + std::exp(-inject[(size_t)t * hc + s] / (float)hc)));
+                    er[((size_t)t * hc + s) * n_embd + e] += v * wgt;
+                }
+            }
+        }
+    };
+    std::vector<float> res0((size_t)n_tok * hc * n_embd), block((size_t)n_tok * n_embd);
+    for (size_t i = 0; i < res0.size(); i++) res0[i] = rnd((int)i + 3900);
+    float * d_r = dev<float>(q, res0.size());
+    up(q, d_r, res0);
+    up(q, d_blk, block);
+    q4_moe_reduce_gate_combine_launch(q, d_acc, d_wts, k, n_tok, n_embd, d_gf, GGML_TYPE_F32, d_mix, n_embd,
+                                      d_sh, n_embd, d_inj, hc, d_r, d_blk, n_embd);
+    std::vector<float> eb, er, gotr(res0.size());
+    exp_block(gate_f32, eb, er, res0);
+    down(q, block, d_blk);
+    down(q, gotr, d_r);
+    check_f32("reduce_gate_combine block", block, eb, 1e-4, 1e-3);
+    check_f32("reduce_gate_combine res", gotr, er, 1e-4, 1e-3);
+
+    // BF16 gate, block-only path (no residual update).
+    up(q, d_blk, std::vector<float>((size_t)n_tok * n_embd, -9.f));
+    q4_moe_reduce_gate_combine_launch(q, d_acc, d_wts, k, n_tok, n_embd, d_gb, GGML_TYPE_BF16, d_mix, n_embd,
+                                      d_sh, n_embd, nullptr, 0, nullptr, d_blk, n_embd);
+    std::vector<float> erb;
+    std::vector<float> erdummy;
+    exp_block(gate_bf16_f, eb, erdummy, res0);
+    down(q, block, d_blk);
+    check_f32("reduce_gate_combine bf16", block, eb, 1e-4, 1e-3);
+    free(d_acc, q); free(d_wts, q); free(d_mix, q); free(d_sh, q); free(d_inj, q);
+    free(d_gf, q); free(d_gb, q); free(d_res, q); free(d_blk, q); free(d_r, q);
+}
+
 int main() {
     try {
         queue q{sycl::gpu_selector_v, sycl::property::queue::in_order()};
@@ -754,6 +868,7 @@ int main() {
         test_q4_hc(q);
         test_q4_gemv(q);
         test_q4_hc_fused(q);
+        test_moe_reduce_gate_combine(q);
         test_mtp_capture_argmax(q);
         test_w4_split(q);
         test_vit_elementwise(q);

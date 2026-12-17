@@ -239,7 +239,9 @@ inline float moe_dot(const char * wrow, const float * xr, int n_sb, int sb_bytes
 // nothing next to a barrier the scheduler cannot honour.
 template <uint32_t RT>
 static sycl::event moe_router_logits(queue & q, const void * gate_inp, int esize, const float * x, int x_stride,
-                                     int n_tok, int n_embd, int n_expert, float * logits) {
+                                     int n_tok, int n_embd, int n_expert, float * logits, const void * shexp_gate,
+                                     uint32_t shexp_type, float * sgate, int8_t * qxq = nullptr,
+                                     uint16_t * qasa = nullptr, float * qxs = nullptr) {
     // ONE SUB-GROUP PER (token, expert), lanes tiling K in the same 32-lane x 8
     // split the expert dot and the dense fp32 GEMV use.
     //
@@ -253,12 +255,83 @@ static sycl::event moe_router_logits(queue & q, const void * gate_inp, int esize
     // 1.1 s of the same prefill once this is tiled.
     const int n_sb = n_embd / 256;
     const size_t n_work = (size_t) n_tok * (size_t) n_expert;
-    return q.parallel_for(nd_range<1>((n_work * 32 + 31) & ~(size_t) 31, 32), [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+    const bool have_gate = shexp_gate != nullptr && sgate != nullptr && n_tok == 1;
+    const bool have_quant = qxq != nullptr && qasa != nullptr && qxs != nullptr && n_tok == 1;
+    const int q_ng = have_quant ? n_embd / 32 : 0;
+    const size_t n_groups = n_work + (have_gate ? 1 : 0) + (have_quant ? (size_t)q_ng : 0);
+    return q.parallel_for(nd_range<1>(n_groups * 32, 32), [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
         const int lane = (int) it.get_local_id(0);
         const sub_group sgg = it.get_sub_group();
         const size_t w = (size_t) it.get_group(0);
         if (w >= n_work) {
-            return; // group-uniform, so the collective below still runs in step
+            if (have_gate && w == n_work) {
+                // Shared-expert gate dot: same per-lane k order and butterfly as
+                // moe_gate_add, overlapped with the router's expert dots.
+                const char * gp = (const char *)shexp_gate;
+                const float * xr = x;
+                float a = 0.f;
+                if (shexp_type == GGML_TYPE_F32) {
+                    for (int sb = 0; sb < n_sb; sb++) {
+                        const char * p = gp + (size_t) sb * 256 * 4;
+                        const float * xs = xr + (size_t) sb * 256;
+#pragma unroll
+                        for (int b = 0; b < 8; b++) {
+                            a += ((const float *)p)[32 * b + lane] * xs[32 * b + lane];
+                        }
+                    }
+                } else if (shexp_type == GGML_TYPE_BF16) {
+                    for (int sb = 0; sb < n_sb; sb++) {
+                        const char * p = gp + (size_t) sb * 256 * 2;
+                        const float * xs = xr + (size_t) sb * 256;
+#pragma unroll
+                        for (int b = 0; b < 8; b++) {
+                            const uint32_t bits = (uint32_t)((const uint16_t *)p)[32 * b + lane] << 16;
+                            float f;
+                            __builtin_memcpy(&f, &bits, sizeof(f));
+                            a += f * xs[32 * b + lane];
+                        }
+                    }
+                } else {
+                    for (int sb = 0; sb < n_sb; sb++) {
+                        const char * p = gp + (size_t) sb * 256 * 2;
+                        const float * xs = xr + (size_t) sb * 256;
+#pragma unroll
+                        for (int b = 0; b < 8; b++) {
+                            const float f = moe_h2f(((const uint16_t *)p)[32 * b + lane]);
+                            a += f * xs[32 * b + lane];
+                        }
+                    }
+                }
+                a = sycl::reduce_over_group(sgg, a, sycl::plus<float>());
+                if (lane == 0) {
+                    sgate[0] = a;
+                }
+                return;
+            }
+            if (have_quant) {
+                const size_t n_gate = have_gate ? 1 : 0;
+                const size_t qg = w - n_work - n_gate;
+                if (qg < (size_t)q_ng) {
+                    const float v = x[qg * 32 + lane];
+                    const float mx = sycl::reduce_over_group(sgg, sycl::fabs(v), sycl::maximum<float>());
+                    const float sc = mx > 0.f ? mx / 127.0f : 0.f;
+                    const float inv = (sc > 0.f) ? (127.0f / mx) : 0.f;
+                    const int qi = (int)sycl::round(v * inv);
+                    const int8_t q8 = (int8_t)sycl::max(-127, sycl::min(127, qi));
+                    qxq[qg * 32 + lane] = q8;
+                    if (lane == 0) {
+                        sycl::half hh(sc);
+                        uint16_t bits;
+                        __builtin_memcpy((void *)&bits, &hh, sizeof(bits));
+                        qasa[qg] = bits;
+                    }
+                    const int s = sycl::reduce_over_group(sgg, (int)q8, sycl::plus<int>());
+                    if (lane == 0) {
+                        qxs[qg] = (float)s;
+                    }
+                }
+            }
+            return;
         }
         const int t = (int) (w / (size_t) n_expert);
         const int e = (int) (w % (size_t) n_expert);
@@ -484,9 +557,12 @@ static sycl::event moe_router_logits_tiled_dispatch(queue & q, const void * gate
 template <uint32_t RT>
 static sycl::event moe_router_logits_any(queue & q, bool gemv, int eb, const void * gate_inp, int esize,
                                          const float * x, int x_stride, int n_tok, int n_embd, int n_expert,
-                                         float * logits) {
+                                         float * logits, const void * shexp_gate = nullptr,
+                                         uint32_t shexp_type = 0, float * sgate = nullptr, int8_t * qxq = nullptr,
+                                         uint16_t * qasa = nullptr, float * qxs = nullptr) {
     if (gemv) {
-        return moe_router_logits<RT>(q, gate_inp, esize, x, x_stride, n_tok, n_embd, n_expert, logits);
+        return moe_router_logits<RT>(q, gate_inp, esize, x, x_stride, n_tok, n_embd, n_expert, logits, shexp_gate,
+                                     shexp_type, sgate, qxq, qasa, qxs);
     }
     return moe_router_logits_tiled_dispatch<RT>(q, gate_inp, esize, x, x_stride, n_tok, n_embd, n_expert, eb, logits);
 }
@@ -626,9 +702,13 @@ static sycl::event moe_router_topk(queue & q, const float * probs, int n_tok, in
 // the single work-group (a 32/128/256/512-thread group all measure the same),
 // i.e. the work itself, not its organisation.  PF_MOE_RT_CHK proves the ids,
 // weights and normalized logits are bit-identical to the three-kernel form.
-template <int WG>
+template <int WG, bool FUSE_CSR = false>
 static sycl::event moe_router_softmax_topk(queue & q, float * logits, int n_tok, int n_expert, int top_k,
-                                           int32_t * ids, float * wts) {
+                                           int32_t * ids, float * wts, const float * mixed = nullptr,
+                                           int n_embd_q = 0, int8_t * xq = nullptr, uint16_t * asa = nullptr,
+                                           float * xs = nullptr, int32_t * off = nullptr, int32_t * cur = nullptr,
+                                           int32_t * active = nullptr, int32_t * nactive = nullptr,
+                                           int32_t * pair = nullptr, int n_pairs = 0) {
     constexpr int NSG = WG / 32;
     // PF_MOE_RT_RANK=1 keeps the O(n_expert^2) rank scan (a lane per expert,
     // each counting how many beat it) for the A/B.  Default: k rounds of
@@ -658,10 +738,14 @@ static sycl::event moe_router_softmax_topk(queue & q, float * logits, int n_tok,
     // 0.0627 -> 0.0582 ms/layer, generated text byte-identical.
     static const bool fast_c = si::env::i32("PF_MOE_RT_FAST", 1) != 0;
     const bool fast = fast_c;
+    const bool fuse_csr = FUSE_CSR;
+    const int q_ng = FUSE_CSR ? (n_embd_q / 32) : 0;
     return q.submit([&](handler & h) {
         local_accessor<float, 1> pl((size_t)n_expert, h);
         local_accessor<float, 1> red((size_t)NSG + 1, h);
         local_accessor<float, 1> wl((size_t)top_k, h);
+        local_accessor<int32_t, 1> sel((size_t)(FUSE_CSR ? top_k : 1), h);
+        local_accessor<int32_t, 1> hist((size_t)(FUSE_CSR ? n_expert : 1), h);
         h.parallel_for(nd_range<1>((size_t)n_tok * WG, WG), [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
             const int t = (int)it.get_group(0);
             const int tid = (int)it.get_local_id(0);
@@ -752,6 +836,9 @@ static sycl::event moe_router_softmax_topk(queue & q, float * logits, int n_tok,
                 if (tid < top_k) {
                     ids[(size_t)t * top_k + tid] = tid;
                     wl[tid] = pl[tid];
+                    if constexpr (FUSE_CSR) {
+                        sel[tid] = tid;
+                    }
                 }
             } else if (rank_scan) {
                 // top-k by rank, exactly as moe_router_topk<true>
@@ -766,6 +853,9 @@ static sycl::event moe_router_softmax_topk(queue & q, float * logits, int n_tok,
                     }
                     if (rank < top_k) {
                         ids[(size_t)t * top_k + rank] = e;
+                        if constexpr (FUSE_CSR) {
+                            sel[rank] = e;
+                        }
                     }
                 }
                 it.barrier();
@@ -842,6 +932,9 @@ static sycl::event moe_router_softmax_topk(queue & q, float * logits, int n_tok,
                                 if (lane == 0) {
                                     ids[(size_t)t * top_k + r] = bi;
                                     wl[r] = best;
+                                    if constexpr (FUSE_CSR) {
+                                        sel[r] = bi;
+                                    }
                                     pl[bi] = -3.402823466e38f;
                                 }
                                 sycl::group_barrier(sgg);
@@ -876,6 +969,57 @@ static sycl::event moe_router_softmax_topk(queue & q, float * logits, int n_tok,
             it.barrier();
             if (tid < top_k) {
                 wts[(size_t)t * top_k + tid] = wl[tid] / red[NSG];
+            }
+            if constexpr (FUSE_CSR) {
+                it.barrier();
+                for (int e = tid; e < n_expert; e += WG) {
+                    hist[e] = -1;
+                    cur[e] = 0;
+                }
+                it.barrier();
+                for (int r = tid; r < n_pairs; r += WG) {
+                    hist[sel[r]] = r;
+                }
+                it.barrier();
+                if (tid == 0) {
+                    int run = 0, na = 0;
+                    for (int e = 0; e < n_expert; e++) {
+                        const int rank = hist[e];
+                        off[e] = run;
+                        if (rank >= 0) {
+                            active[na++] = e;
+                            pair[run] = rank;
+                            run++;
+                        }
+                    }
+                    off[n_expert] = run;
+                    active[na] = -1;
+                    nactive[0] = na;
+                }
+                if (q_ng > 0) {
+                    const int lane_q = (int)it.get_local_id(0) & 31;
+                    const int sg_q = (int)it.get_local_id(0) >> 5;
+                    for (int g = sg_q; g < q_ng; g += NSG) {
+                        const float v = mixed[(size_t)g * 32 + lane_q];
+                        const float mx = sycl::reduce_over_group(it.get_sub_group(), sycl::fabs(v),
+                                                                 sycl::maximum<float>());
+                        const float sc = mx > 0.f ? mx / 127.0f : 0.f;
+                        const float inv = (sc > 0.f) ? (127.0f / mx) : 0.f;
+                        const int qi = (int)sycl::round(v * inv);
+                        const int8_t q8 = (int8_t)sycl::max(-127, sycl::min(127, qi));
+                        xq[(size_t)g * 32 + lane_q] = q8;
+                        if (lane_q == 0) {
+                            sycl::half hh(sc);
+                            uint16_t bits;
+                            __builtin_memcpy((void *)&bits, &hh, sizeof(bits));
+                            asa[g] = bits;
+                        }
+                        const int s = sycl::reduce_over_group(it.get_sub_group(), (int)q8, sycl::plus<int>());
+                        if (lane_q == 0) {
+                            xs[g] = (float)s;
+                        }
+                    }
+                }
             }
         });
     });
@@ -1168,8 +1312,11 @@ sycl::event moe_router_softmax_topk_split_launch(queue & q, float * logits, int 
                                            wts);
 }
 
-void moe_router_launch(queue & q, const void * gate_inp, uint32_t gp_type, const float * x, int x_stride, int n_tok,
-                       int n_embd, int n_expert, int top_k, float * logits, int32_t * ids, float * wts) {
+bool moe_router_launch(queue & q, const void * gate_inp, uint32_t gp_type, const float * x, int x_stride, int n_tok,
+                       int n_embd, int n_expert, int top_k, float * logits, int32_t * ids, float * wts,
+                       const float * mixed, int n_embd_q, int8_t * xq, uint16_t * asa, float * xs, int32_t * off,
+                       int32_t * cur, int32_t * active, int32_t * nactive, int32_t * pair, int n_pairs,
+                       const void * shexp_gate, uint32_t shexp_type, float * sgate) {
     // PF_MOE_RT_TIME: the kernels' own device time from event profiling.
     // Diagnostic only (it adds one wait at the end); the per-kernel spacings
     // are what tell a logits-bound router from a softmax/top-k or a
@@ -1211,7 +1358,8 @@ void moe_router_launch(queue & q, const void * gate_inp, uint32_t gp_type, const
     const bool rt_gemv = rt_mode == 0 || n_tok < 16 || eb == 0 || (n_embd % 32) != 0;
     sycl::event e0;
 #define SI_MOE_R(GP, ESZ)                                                                                              \
-    e0 = moe_router_logits_any<GP>(q, rt_gemv, eb, gate_inp, ESZ, x, x_stride, n_tok, n_embd, n_expert, logits)
+    e0 = moe_router_logits_any<GP>(q, rt_gemv, eb, gate_inp, ESZ, x, x_stride, n_tok, n_embd, n_expert, logits, \
+                                   shexp_gate, shexp_type, sgate, xq, asa, xs)
     switch (gp_type) {
     case GGML_TYPE_F32: SI_MOE_R(GGML_TYPE_F32, 4); break;
     case GGML_TYPE_F16: SI_MOE_R(GGML_TYPE_F16, 2); break;
@@ -1257,7 +1405,37 @@ void moe_router_launch(queue & q, const void * gate_inp, uint32_t gp_type, const
                     : (rt_wg == 128) ? 128
                     : (rt_wg == 256 || (rt_wg != 512 && n_expert <= 256)) ? 256
                                                                           : 512;
+    const bool fuse_csr = n_tok == 1 && off && cur && active && nactive && pair && n_pairs == top_k && !rt_old
+                          && !do_chk && rt_split <= 1 && n_embd_q > 0 && n_embd_q == n_embd
+                          && (n_embd_q % 32) == 0 && mixed && xq && asa && xs;
+    const float * fmix = nullptr;
+    int8_t * fxq = nullptr;
+    uint16_t * fasa = nullptr;
+    float * fxs = nullptr;
+    int32_t * foff = fuse_csr ? off : nullptr;
+    int32_t * fcur = fuse_csr ? cur : nullptr;
+    int32_t * fact = fuse_csr ? active : nullptr;
+    int32_t * fnact = fuse_csr ? nactive : nullptr;
+    int32_t * fpair = fuse_csr ? pair : nullptr;
+    const int fqng = 0;
+    const int fnp = fuse_csr ? n_pairs : 0;
     auto fused = [&]() -> sycl::event {
+        if (fuse_csr) {
+            if (fwg == 32) {
+                return moe_router_softmax_topk<32, true>(q, logits, n_tok, n_expert, top_k, ids, wts, fmix, fqng, fxq,
+                                                         fasa, fxs, foff, fcur, fact, fnact, fpair, fnp);
+            }
+            if (fwg == 128) {
+                return moe_router_softmax_topk<128, true>(q, logits, n_tok, n_expert, top_k, ids, wts, fmix, fqng,
+                                                          fxq, fasa, fxs, foff, fcur, fact, fnact, fpair, fnp);
+            }
+            if (fwg == 256) {
+                return moe_router_softmax_topk<256, true>(q, logits, n_tok, n_expert, top_k, ids, wts, fmix, fqng,
+                                                          fxq, fasa, fxs, foff, fcur, fact, fnact, fpair, fnp);
+            }
+            return moe_router_softmax_topk<512, true>(q, logits, n_tok, n_expert, top_k, ids, wts, fmix, fqng, fxq,
+                                                      fasa, fxs, foff, fcur, fact, fnact, fpair, fnp);
+        }
         if (fwg == 32) {
             return moe_router_softmax_topk<32>(q, logits, n_tok, n_expert, top_k, ids, wts);
         }
@@ -1389,7 +1567,8 @@ void moe_router_launch(queue & q, const void * gate_inp, uint32_t gp_type, const
                 n_tok, n_expert, ms(e0), ms(e1), ms(e2), ms(e3), st(e1) - (st(e0) + ms(e0)),
                 st(e2) - (st(e1) + ms(e1)), st(e3) - (st(e2) + ms(e2)));
     }
-}
+
+    return fuse_csr;}
 
 // ---------------------------------------------------------------------------
 // token -> expert CSR: clear, count, prefix+active, scatter.  Four tiny device
@@ -4428,6 +4607,41 @@ void moe_u4_silu_fused_launch(queue & q, const float * gu, int n_rows, int N, fl
         const int r = (int)(x / (size_t)N);
         const int c = (int)(x - (size_t)r * (size_t)N);
         h[(size_t)r * h_stride + c] = silu_f(gu[(size_t)r * n2 + c]) * gu[(size_t)r * n2 + N + c];
+    });
+}
+
+// Decode routed-expert epilogue: silu(gate)*up and the per-32-group
+// activation quantizer in one 32-lane pass.  Bit-identical to
+// moe_u4_silu_fused_launch followed by moe_actq_launch on the result.
+void moe_silu_quant_fused_launch(queue & q, const float * gu, int n_rows, int N, float * h, int h_stride,
+                                 int8_t * xq, uint16_t * asa, float * xs) {
+    const int ng = N / 32;
+    const int n2 = 2 * N;
+    q.parallel_for(nd_range<1>((size_t)n_rows * (size_t)ng * 32, 32), [=](nd_item<1> it) {
+        const int gid = (int)it.get_group(0);
+        const int r = gid / ng, g = gid - r * ng;
+        const int lane = (int)it.get_local_id(0);
+        const float * ggr = gu + (size_t)r * (size_t)n2 + (size_t)g * 32;
+        const float v = silu_f(ggr[lane]) * ggr[N + lane];
+        if (h) {
+            h[(size_t)r * h_stride + (size_t)g * 32 + lane] = v;
+        }
+        const float mx = sycl::reduce_over_group(it.get_sub_group(), sycl::fabs(v), sycl::maximum<float>());
+        const float sc = mx > 0.f ? mx / 127.0f : 0.f;
+        const float inv = (sc > 0.f) ? (127.0f / mx) : 0.f;
+        const int qi = (int)sycl::round(v * inv);
+        const int8_t q8 = (int8_t)sycl::max(-127, sycl::min(127, qi));
+        xq[(size_t)r * (size_t)N + (size_t)g * 32 + lane] = q8;
+        if (lane == 0) {
+            sycl::half hsc(sc);
+            uint16_t bits;
+            __builtin_memcpy((void *)&bits, &hsc, sizeof(bits));
+            asa[(size_t)r * (size_t)ng + g] = bits;
+        }
+        const int s = sycl::reduce_over_group(it.get_sub_group(), (int)q8, sycl::plus<int>());
+        if (lane == 0) {
+            xs[(size_t)r * (size_t)ng + g] = (float)s;
+        }
     });
 }
 

@@ -216,7 +216,7 @@ void i8_grp_gemv_rows_multi_launch(sycl::queue & q, const i8_grp_seg * segs, int
 // M == 1 decode: fuse the call's activation quantizer and all of its plain-int8
 // segments into one launch (bit-identical to quantize() + one GEMV per segment).
 void i8_grp_quant_gemv_launch(sycl::queue & q, const i8_grp_seg * segs, int n_segs, int total_rows,
-                              const float * x, const float * up, int K);
+                              const float * x, const float * up, int K, float post_silu_scale = 0.f);
 // The u4 counterpart of i8_grp_quant_gemv_launch: quantize the call's activation
 // (per-32-group scale, even/odd k split, group sums) and run every one of its
 // plain-u4 segments from the same launch.  Bit-identical to quantize(do_split)
@@ -482,6 +482,12 @@ sycl::event q4_hc_mix_launch(sycl::queue & q, const float * xn, const float * ga
                              int n_embd, int hc);
 sycl::event q4_hc_combine_launch(sycl::queue & q, float * residual, const float * block_out, const float * inject,
                                  int n_tok, int n_embd, int hc);
+// Fuse the HC combine update with the next sublayer's RMSNorm: updates
+// `residual` in place and writes the normalized `out` (same order as
+// q4_hc_combine_launch followed by q4_hc_norm_launch).
+sycl::event q4_hc_combine_norm_launch(sycl::queue & q, float * residual, const float * block_out,
+                                      const float * inject, const float * norm_w, float * out, int n_tok,
+                                      int n_embd, int hc, float eps);
 sycl::event q4_silu_scale_launch(sycl::queue & q, float * x, int n, float scale);
 // K is not a multiple of 256 (the HC up projection's 320): the ordinary GEMV
 // works in 256-value superblocks and would drop the tail.
@@ -489,6 +495,13 @@ void q4_up_gemv_launch(sycl::queue & q, const void * w, uint32_t type, const flo
                        int n_tok, int K, int N);
 void q4_inject_launch(sycl::queue & q, const void * w, uint32_t type, const float * x, int xs, float * out, int os,
                       int n_tok, int K, int N);
+// qwen4exp FFN tail: routed-expert reduce + shared-expert gate add + HC combine
+// in one launch (writes `block_out` and accumulates the 4 stream residual).
+void q4_moe_reduce_gate_combine_launch(sycl::queue & q, const float * acc, const float * wts, int top_k, int n_tok,
+                                       int n_embd, const void * gate, uint32_t gtype, const float * mixed,
+                                       int x_stride, const float * shared, int sh_stride, const float * inject, int hc,
+                                       float * residual, float * block_out, int out_stride,
+                                       const float * sgate_pre = nullptr);
 // qwen4exp: the HC inject and HC mix are independent, so one dispatch can carry
 // both (inject groups first, then the mixer's).  Bit-identical to the two
 // launches; falls back to them when the inject is not the F32 workgroup form.
@@ -751,8 +764,17 @@ void dspark_logit_fold_launch(sycl::queue & q, const float * base_logits, const 
 // `logits` is caller-owned scratch of n_tok*n_expert floats (8 KB for the 35B).
 // It is passed in rather than allocated because the engine records command
 // graphs, and a malloc inside a capture is illegal.
-void moe_router_launch(sycl::queue & q, const void * gate_inp, uint32_t gp_type, const float * x, int x_stride,
-                       int n_tok, int n_embd, int n_expert, int top_k, float * logits, int32_t * ids, float * wts);
+// Returns true when the optional decode CSR/activation-quantisation work was
+// folded into the fused softmax/top-k kernel (caller skips moe_csr_build_launch
+// and moe_actq_launch for the token rows).  All optional pointers default to
+// null, preserving the original contract.
+bool moe_router_launch(sycl::queue & q, const void * gate_inp, uint32_t gp_type, const float * x, int x_stride,
+                       int n_tok, int n_embd, int n_expert, int top_k, float * logits, int32_t * ids, float * wts,
+                       const float * mixed = nullptr, int n_embd_q = 0, int8_t * xq = nullptr,
+                       uint16_t * asa = nullptr, float * xs = nullptr, int32_t * off = nullptr,
+                       int32_t * cur = nullptr, int32_t * active = nullptr, int32_t * nactive = nullptr,
+                       int32_t * pair = nullptr, int n_pairs = 0, const void * shexp_gate = nullptr,
+                       uint32_t shexp_type = 0, float * sgate = nullptr);
 // Opt-in multi-partial softmax + top-k over PRECOMPUTED per-token logits.  The
 // single-work-group fused path in moe_router_launch is the default; this is only
 // called from there when PF_MOE_TOPK_SPLIT selects S in {2,4,8}.  `split <= 1`
@@ -953,6 +975,10 @@ void moe_u4_silu_pair_launch(sycl::queue & q, const float * g, const float * u, 
 // id (the tiled down path indexes by pair id); the linear form keeps the CSR
 // (pair-position) order the int8 down bank consumes.
 void moe_u4_silu_fused_launch(sycl::queue & q, const float * gu, int n_rows, int N, float * h, int h_stride);
+// Fused silu(gate)*up + per-32-group activation quantization for decode: one
+// 32-lane group per (pair, group), writing xq/asa/xs (and h when non-null).
+void moe_silu_quant_fused_launch(sycl::queue & q, const float * gu, int n_rows, int N, float * h, int h_stride,
+                                 int8_t * xq, uint16_t * asa, float * xs);
 void moe_u4_silu_fused_scatter_launch(sycl::queue & q, const float * gu, const int32_t * pair, int n_pairs, int N,
                                       float * h, int h_stride);
 // Xe2 int8 DPAS expert gate/up over the fused u4 bank (see moe_dpas.cpp): one

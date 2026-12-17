@@ -540,6 +540,25 @@ Model weight bytes (decoded): **20.7 GB experts + 2.05 GB dense + 0.89 GB head =
   gemv` uses `gemm_i8_quant_group`. Measured step **37.5 -> 32.0-32.2 ms** (~15%) with the
   16-token greedy stream byte-identical; prefill is unchanged (warm 640/653 tokens 913 tok/s
   chunk, 804 tok/s overall with the mode-1 tail).
+  **2026-12-17 decode fusion round 2 (2x A770, AOT Release `acm-g10`, oneDNN 2026.1, same
+  config; harness `dev/bench_tg <gguf> <depth> 32 1 0-19:gpu.0,20-39:gpu.1`, which syncs per
+  token and reads ~2.8 ms higher than `dev/bench_conc`):** the HC residual combine now also
+  computes the next HC norm (`q4_hc_combine_norm_launch`), the HC silu folds into the dense
+  down GEMV epilogue, the routed reduce + shared gate add fuse into one FFN-tail launch (the
+  shared-expert gate dot is one extra workgroup in the router logits launch, overlapping the
+  256 expert dots), routed decode silu+quantize is one per-32-group kernel, the GDN conv and
+  state update use the existing generic fast path, and the router softmax/top-k also
+  builds the decode CSR while the router logits launch quantizes the token activation in
+  extra workgroups (the separate `moe_actq` launch still runs for prefill; moving that quant
+  into the single top-k workgroup was ~5 ms slower and rejected). Measured `bench_tg` decode:
+  depth 512 tg32 **34.4-35.0 -> 32.4-32.5 ms/token** (-2.4 to -2.6 ms, ~7%); depth 1024
+  **37.8 -> 35.1 ms**; depth 2048 **37.9 -> 35.3 ms**; the 16- and 32-token greedy streams are
+  byte-identical to the all-off baseline (`hash d9dad41601e82183` /
+  `ede7ac1be464cadd`). The direct `bench_conc` step should sit ~29.5-30 ms by the same
+  difference (not separately re-measured). A/B switches (all default on):
+  `PF_Q4_FUSE_HCN=0`, `PF_Q4_FUSE_SILU=0`, `PF_Q4_FUSE_FFN=0`, `PF_Q4_FUSE_SILUQ=0`,
+  `PF_Q4_FUSE_RTQ=0`; the GDN conv+state update port uses the existing
+  `PF_GDN_CONV_FAST=0` knob.
 * **u4 gate/up at 1M is capacity-gated, not a policy switch.**  Repacking Q4_K gate/up into the
   fused u4 store grows it from 0.5625 to 0.625 B/weight (~11%): on 2x16GB with the fixed 1M i4
   KV pool, dense int8 store, staged QSA pools and the full-residency hot bank it asked +640/+384
