@@ -76,6 +76,12 @@ const model_profile kQwen4ExpProfile = {
         // measured ~13.2 GiB / 81 slots/layer instead of falling back to the
         // slow all-host expert path, and a fully-resident model still packs.
         .auto_capacity = true,
+        // The 104 GiB routed bank cannot fit on the cards: measure each card's
+        // pinned H2D bandwidth at startup and skew the auto layer split so the
+        // slower link owns fewer layers (more expert slots per layer) and the
+        // fast card takes more host miss traffic.  Explicit --layer-map and
+        // --no-expert-link-skew still override.
+        .link_aware_bank = true,
         // Recommended two-GPU auto split by model size (n_embd), same shape as
         // kv_tiers.  35B (n_embd 2048): 17 of 40 layers on gpu.0 = the measured
         // `0-16:gpu.0,17-39:gpu.1`; a naive even split places the PLE layer and

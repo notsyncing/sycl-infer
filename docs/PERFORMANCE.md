@@ -301,6 +301,32 @@ already pinned or device-resident.  The cold floor is the drive (~1.0-1.15 GB/s 
 the engine.  The 71.7 GiB routed bank stays host-resident; the routed-down host int8 store is
 built only for the layers that do not bank (0.9 GiB).
 
+**Link-aware expert-slot skew (2026-12-17).**  For the host-resident 104 GiB routed bank,
+startup now measures each card's pinned H2D bandwidth and tilts the auto layer split: the
+slower link gets fewer layers (more expert slots per layer), the faster card takes more miss
+traffic.  The Linux sysfs link width is unreliable while idle (an A770 reports x1/2.5 GT/s even
+after a copy), so the split uses a 64 MiB pinned H2D copy (one warm-up + best of three).  On
+2x A770, gpu.0 measured **5.13 GB/s** and gpu.1 **9.74-9.89 GB/s** (ratio ~1.90-1.92x); the
+auto map changed **24/24 -> 17/31** and `auto_capacity` gave **R = 232/121** slots/layer
+(1.92x, 22.5 GiB total).  `--no-expert-link-skew` turns the probe and tilt off; an explicit
+`--layer-map` wins.  Conditions: AOT Release `acm-g10`, 662-token raw prompt, greedy,
+`--ctx 4096 --max-slots 1 --engram-ram-mb 65536 PF_PREFIX_CACHE=0 PF_HEAD_U4=0
+PF_Q4_DEC_GRAPH=0`, one process per cell (unless noted), box drift ~10%:
+
+| configuration | map | R (dev0/dev1) | 662-tok prefill | decode (last 64) |
+|---|---|---:|---:|---:|
+| `--moe-vram-mb 17500`, off | 24/24 | 121 / 121 | 38.6 tok/s | 94.1 ms/tok |
+| `--moe-vram-mb 17500`, on | 17/31 | 175 / 92 | **47.8 tok/s** | **76.7 ms/tok** |
+| `auto_capacity`, 2nd repeat, off | 24/24 | 156 / 166 | 78.4 tok/s | 70.3 ms/tok |
+| `auto_capacity`, 2nd repeat, on | 17/31 | 232 / 121 | **82.6 tok/s** | **64.7 ms/tok** |
+
+The finite-budget pair used 128 generated tokens and identical greedy streams; the
+`auto_capacity` pair used `PF_GEN_REPEAT=2`, 96 generated tokens, and the second repeat is
+reported because the first also fills the bank.  The explicit-budget gain is the larger one
+(the unskewed 121-slot bank leaves the slow card carrying half the miss traffic); with
+`auto_capacity` both cards are full and the tilt mainly moves decode misses to the fast link.
+The first repeat of the auto cell is noisier and should not be quoted as a binding result.
+
 **Column definitions.**  `pp` is `prompt tokens / the process's first prefill`, from the engine's
 own `[q4] fwd n=<rows>` rows.  One process per cell, so the first prefill also calibrates the
 expert bank (~2-3 s): the 373-token cell reads low and the deeper cells amortize it.  `ms/step`

@@ -795,6 +795,59 @@ kernel 0.1875 -> 0.1674 ms/layer, decode 90.71 -> 89.41 ms/token, identical
 md5).  The old NPB=8 came from a probe whose 12.29 MB working set was replayed
 against a 16 MB L2 - see `docs/design/12-build-and-testing.md` §6.1.
 
+### 6.3 Link-aware expert-slot skew (2026-12-17)
+
+The 104 GiB file cannot fit its 71.7 GiB routed expert bank on two 16 GB cards,
+so misses cross PCIe.  Two A770s in one box need not have the same link: one in
+a x16 slot measures ~9.8 GB/s pinned H2D, one behind a x4-equivalent link
+~5.1 GB/s (the device's 64-byte completion ceiling makes the measured ratio
+~1.9x, not the nominal 4x).  A miss on the slow card therefore costs about
+twice as much, so the slow card should own fewer layers and get more expert
+slots per layer; the fast card takes more of the host-miss traffic.
+
+* **Probe (`src/device/h2d_probe.cpp`).**  At startup, for a model whose profile
+  sets `policy.link_aware_bank` (qwen4exp only) and whose routed-expert bytes
+  exceed the total GPU memory, the engine measures each of `gpu.0`/`gpu.1`
+  with a 64 MiB pinned-host -> device copy: one warm-up copy trains the PCIe
+  link up from idle, then the best of three timed copies is the bandwidth.
+  The Linux sysfs `current_link_width`/`current_link_speed` is **not** a usable
+  input: an idle A770 reports x1 / 2.5 GT/s (and still did after the copy probe on
+  the test box).  A failed allocation/copy leaves the split unchanged; the probe
+  adds only ~0.05 s per device.
+* **Auto split.**  `link_skew_layer_split` picks the `gpu.0` layer count from
+  the measured ratio (clamped to `kMaxSlotSkew = 2.5`), pricing a layer as
+  `dense_per_layer + R * slot_per_layer` from the loaded model so the dense part
+  keeps the target slot ratio R_slow/R_fast = bw_fast/bw_slow.  On the 2xA770
+  box the measured 1.90-1.92x turned the default 24/24 map into **17/31**
+  (`gpu.0` is the 5.1 GB/s card).  The `auto_capacity` bank then fills each
+  card: **R = 232 slots/layer x 17 layers on gpu.0, 121 x 31 on gpu.1**
+  (ratio 1.92, 22.5 GiB total), versus 156/166 on the unskewed 24/24 map.
+  An explicit `--layer-map` wins and skips the probe/skew.
+* **Finite budget.**  With `--moe-vram-mb` the budget shares are weighted by
+  `link_mult = bw_max/bw` (`PF_Q4_PERDEV_R=1`), and a clamped card's leftover
+  budget is redistributed to the other card (water-fill), so the skew does not
+  strand VRAM while respecting the requested ceiling.  On the same box,
+  `--moe-vram-mb 17500` gives **17/31 layers, R=175/92** (1.90x) vs 24/24,
+  R=121/121 unskewed, both using the full 17.0 GiB budget.
+* **Switch and log.**  Enabled by default; `--no-expert-link-skew` disables the
+  probe and tilt for an A/B (`[link] expert-slot skew disabled ...`).  Startup
+  logs `[link] pinned H2D probe: ...`, `[link] expert-slot skew: ...`, and
+  `[q4] link-skewed bank: dev0=... dev1=...`.
+* **Measured (2x A770, AOT Release `acm-g10`, 2026-12-17)**, 662-token raw
+  prompt, greedy, `--ctx 4096 --max-slots 1 --engram-ram-mb 65536
+  PF_PREFIX_CACHE=0 PF_HEAD_U4=0 PF_Q4_DEC_GRAPH=0`, one process per cell:
+  * `--moe-vram-mb 17500`, 128 generated tokens: off 38.6 tok/s prefill,
+    94.1 ms/token decode; on 47.8 tok/s prefill, 76.7 ms/token decode (both
+    streams identical).  The faster link absorbs the shifted misses.
+  * default `auto_capacity`, `PF_GEN_REPEAT=2`, 96 generated tokens, second
+    repeat (bank warm): off 78.4 tok/s prefill, 70.3 ms/token decode; on
+    82.6 tok/s prefill, 64.7 ms/token decode.  The first repeat includes bank
+    fill and is noisier; the box drifts ~10%, so treat single-cell deltas as
+    directional and repeat before quoting a binding number.
+  The skew is an expert-slot tilt, not whole-layer no-LRU placement: whole
+  layers measured 45.5 s prefill vs 39.6 s for the per-expert LRU because intra-
+  layer routing is skewed and whole layers spend slots on cold experts (§9).
+
 
 ## 7. Measured (2x Arc A770, AOT Release)
 

@@ -47,6 +47,7 @@ static bool same_policy(const model_profile & a, const model_profile & b) {
            && a.policy.prefix_cache == b.policy.prefix_cache && a.policy.auto_layer_map == b.policy.auto_layer_map
            && a.policy.auto_layer_map_one_gpu == b.policy.auto_layer_map_one_gpu
            && a.policy.auto_capacity == b.policy.auto_capacity
+           && a.policy.link_aware_bank == b.policy.link_aware_bank
            && a.policy.auto_mtp == b.policy.auto_mtp
            && a.policy.md_splits == b.policy.md_splits
            && a.policy.engram_ram_mb_default == b.policy.engram_ram_mb_default
@@ -233,6 +234,7 @@ int main() {
     CHECK(q4.policy.prefill == model_profile::prefill_kind::whole_prompt, "prefill is whole_prompt");
     CHECK(q4.policy.auto_layer_map, "auto layer map is on (split GGUF needs per-tensor upload)");
     CHECK(q4.policy.auto_capacity, "qwen4exp fills the expert bank per card when --moe-vram-mb is unset");
+    CHECK(q4.policy.link_aware_bank, "qwen4exp tilts the auto split by measured per-card H2D bandwidth");
     CHECK(!q4.policy.auto_mtp, "qwen4exp leaves MTP opt-in (near-greedy, short-context, server disables it)");
     CHECK(q4.policy.md_split_tiers[1].min_embd == 2048 && q4.policy.md_split_tiers[1].first_gpu0_layers == 17,
           "qwen4exp 35B auto-splits 17/40 layers onto gpu.0 (measured 0-16/17-39)");

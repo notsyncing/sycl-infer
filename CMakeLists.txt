@@ -150,6 +150,7 @@ add_library(sycl_infer_core STATIC
     third_party/unicode-data.cpp
     # device: per-GPU tuning profiles + the registry that selects one
     src/device/device_registry.cpp
+    src/device/h2d_probe.cpp
     src/device/profiles/arc_a770.cpp
     src/device/profiles/iris_xe.cpp
     src/device/profiles/arc_140v.cpp

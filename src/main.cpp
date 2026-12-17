@@ -95,6 +95,10 @@ static void usage(const char * prog) {
             "                               is PCIe-stream-bound.\n"
             "  --moe-ram-mb N               host-RAM tier for spilled expert blocks\n"
             "                               (env PF_MOE_RAM_MB)\n"
+            "  --no-expert-link-skew        disable the startup pinned-H2D bandwidth\n"
+            "                               probe and the expert-slot tilt of the\n"
+            "                               auto layer map (default: enabled for a\n"
+            "                               model whose routed expert bank needs it)\n"
             "  --engram-ram-mb N            qwen4exp PLE row cache in host RAM\n"
             "                               (default 4096; 0 disables)\n"
             "  --q4-tail-skip N             qwen4exp routed-expert tail-skip: drop\n"
@@ -320,6 +324,7 @@ int main(int argc, char ** argv) {
     int pc_vram_mb = -1;
     int device = -1; // -1 auto (PF_DEVICE), 0 gpu, 1 cpu
     std::string layer_map; // multi-device: "0-13:gpu,14-27:cpu"
+    bool expert_link_skew = true; // --no-expert-link-skew: A/B off for the H2D slot tilt
     // speculative decoding: --spec-type {none,mtp,dflash2} (llama.cpp spelling).
     // --mtp / --mtp-device are kept as aliases of --spec-type mtp /
     // --spec-draft-device.
@@ -447,6 +452,8 @@ int main(int argc, char ** argv) {
             kv_type_explicit = true;
         } else if (a == "--layer-map") {
             layer_map = next();
+        } else if (a == "--no-expert-link-skew") {
+            expert_link_skew = false;
         } else if (a == "--spec-type") {
             const std::string v = next();
             if (v != "none" && v != "mtp" && v != "dflash2" && v != "dflash") {
@@ -722,6 +729,7 @@ int main(int argc, char ** argv) {
         ec.pc_vram_mb = pc_vram_mb;
         ec.device = device;
         ec.layer_map = layer_map;
+        ec.expert_link_skew = expert_link_skew;
         ec.mtp_k = mtp_len;
         ec.draft_path = stype == "dflash2" ? spec_draft : std::string();
         ec.draft_k = draft_k;

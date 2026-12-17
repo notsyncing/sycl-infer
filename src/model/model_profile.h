@@ -135,6 +135,14 @@ struct model_profile {
         // adapts to whatever GPUs are present instead of defaulting to none.
         // It is a *default* only - an explicit --moe-vram-mb always wins.
         bool auto_capacity = false;
+        // The routed expert bank is larger than device capacity (its misses
+        // cross PCIe), so the auto layer map may skew the per-device layer count
+        // toward the measured H2D bandwidth: the slow card gets fewer layers and
+        // therefore more expert slots per layer, letting the fast card carry
+        // more of the host->device miss traffic.  Declared by the architecture
+        // because it only has meaning for a runtime per-expert LRU bank; an
+        // explicit --layer-map or `--no-expert-link-skew` wins.
+        bool link_aware_bank = false;
         // Turn MTP on by default when the model bundles a NextN head and the
         // architecture's MTP path is a measured win.  Off unless a profile says
         // otherwise: MTP is a near-greedy stream change and a short-context

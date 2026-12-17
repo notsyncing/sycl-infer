@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "device/device_profile.h"
+#include "device/h2d_probe.h"
 
 using namespace si;
 
@@ -172,6 +173,38 @@ int main() {
     if (dev::unknown_profile().hw.compute_units != 0 || dev::unknown_profile().hw.has_dpas != -1) {
         fprintf(stderr, "FAIL unknown profile must zero its hardware facts and leave DPAS unasked\n");
         g_fail++;
+    }
+
+    printf("link-aware expert-slot split\n");
+    {
+        // Approximate 104 GiB qwen4exp geometry: 48 layers, 16 GiB cards,
+        // ~0.110 GiB dense and ~3 MiB per expert slot per layer.  Measured
+        // A770 H2D is ~5.1 GB/s on the slow link and ~9.8 GB/s on the fast one.
+        const double GiB = 1024.0 * 1024.0 * 1024.0;
+        const double dense = 0.1104 * GiB;
+        const double slot = 2.988 * 1024.0 * 1024.0;
+        const double mem = 16.0 * GiB;
+        const int slow0 = dev::link_skew_layer_split(48, 24, 5.13, 9.78, dense, slot, mem, mem);
+        const int slow1 = dev::link_skew_layer_split(48, 24, 9.78, 5.13, dense, slot, mem, mem);
+        // gpu.0 (slow) must own fewer layers, and the result is symmetric.
+        if (slow0 < 14 || slow0 >= 24) {
+            fprintf(stderr, "FAIL slow gpu.0 split %d is not in the expected [14,24) range\n", slow0);
+            g_fail++;
+        } else {
+            printf("  value      slow-link gpu.0 layers             -> %d (gpu.1 %d)\n", slow0, 48 - slow0);
+        }
+        expect_int("slow-link split is symmetric", slow1, 48 - slow0);
+        expect_int("equal bandwidth keeps the base split", dev::link_skew_layer_split(48, 24, 9.78, 9.78, dense, slot, mem, mem), 24);
+        expect_int("missing bandwidth keeps the base split", dev::link_skew_layer_split(48, 17, 0.0, 9.78, dense, slot, mem, mem), 17);
+        expect_int("ratio below noise keeps the base split", dev::link_skew_layer_split(48, 24, 9.78, 9.90, dense, slot, mem, mem), 24);
+        expect_int("slot ratio target is capped",
+                dev::link_skew_layer_split(48, 24, 1.0, 100.0, dense, slot, mem, mem),
+                dev::link_skew_layer_split(48, 24, 1.0, dev::kMaxSlotSkew, dense, slot, mem, mem));
+        const int tiny = dev::link_skew_layer_split(4, 2, 5.0, 10.0, dense, slot, mem, mem);
+        if (tiny < 1 || tiny > 3) {
+            fprintf(stderr, "FAIL tiny layer count produced an out-of-range split %d\n", tiny);
+            g_fail++;
+        }
     }
 
     if (g_fail) {

@@ -164,6 +164,11 @@ struct engine_config {
     // "begin-end:gpu.N[,begin-end:...]" closed layer ranges; empty puts every
     // layer on one device.  See AGENTS.md's --layer-map section.
     std::string layer_map;
+    // For a model whose profile declares link_aware_bank: probe each used
+    // GPU's pinned H2D bandwidth at startup and tilt the auto layer map (fewer
+    // layers on the slower link, hence more expert slots per layer there).
+    // Default on; --no-expert-link-skew turns it off for an A/B.
+    bool expert_link_skew = true;
 
     // Speculative drafting.  mtp_k = 0 turns the MTP drafter off (the model
     // must also bundle blk.N.nextn.* and the run must be a multi-device oneDNN
@@ -303,6 +308,12 @@ struct engine {
     // implement the free-memory aspect, so this is how the control plane
     // answers "how much of the card is left" (docs/design/16-router.md §7.3).
     std::vector<uint64_t> dev_used_bytes_;
+    // Startup pinned-H2D bandwidth probes (GB/s), 0 = not measured.
+    // gpu_h2d_gbps_ is indexed by physical gpu_devices() order; setup_multi_device
+    // maps it to backend index in dev_h2d_gbps_.  The expert bank reads the
+    // per-backend vector to weight its per-device slot allocation.
+    std::vector<double> gpu_h2d_gbps_;
+    std::vector<double> dev_h2d_gbps_;
     compute_backend * cur_be = nullptr; // backend of the layer being recorded
     compute_backend & be_of(int layer) {
         return multi_dev ? *backends_[(size_t)layer_dev_[layer]] : *be;

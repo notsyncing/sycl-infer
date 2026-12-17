@@ -13,11 +13,13 @@
 #include "common/w4.h"
 #include "backend/cpu/cpu_types.h"
 #include "device/device_profile.h"
+#include "device/h2d_probe.h"
 
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -691,6 +693,35 @@ void engine::q4_alloc_banks() {
         // ~30% fewer misses on the SLOW (x8, 5.17 GB/s) card at no cost on the
         // fast one.  PF_Q4_PERDEV_R=0 restores the single-R behaviour.
         static const bool perdev_r = si::env::i32("PF_Q4_PERDEV_R", 1) != 0;
+        // Link-aware expert-slot tilt: the engine measured each card's pinned
+        // H2D bandwidth at startup when the auto layer split ran.  A slower
+        // host->device link makes a miss cost more there, so target more slots
+        // per layer on that card.  The multiplier is bw_max/bw (capped at
+        // kMaxSlotSkew) and 1 when no probe ran (explicit --layer-map or a
+        // single device), which leaves those paths unchanged.
+        std::vector<double> link_mult((size_t)nd, 1.0);
+        bool link_skew_active = false;
+        {
+            double bw_max = 0.0;
+            int nbw = 0;
+            for (int d = 0; d < nd; d++) {
+                const double bw = (size_t)d < dev_h2d_gbps_.size() ? dev_h2d_gbps_[(size_t)d] : 0.0;
+                if (bw > 0.0) {
+                    bw_max = std::max(bw_max, bw);
+                    nbw++;
+                }
+            }
+            if (nbw >= 2 && bw_max > 0.0) {
+                for (int d = 0; d < nd; d++) {
+                    const double bw = (size_t)d < dev_h2d_gbps_.size() ? dev_h2d_gbps_[(size_t)d] : 0.0;
+                    if (bw > 0.0) {
+                        link_mult[(size_t)d] = std::min(bw_max / bw, si::dev::kMaxSlotSkew);
+                    }
+                }
+                link_skew_active = true;
+            }
+        }
+        const bool use_link_shares = perdev_r && link_skew_active;
         // The budget is shared by the cards IN PROPORTION to what a slot costs
         // on each, not evenly.  An even split starves the card that owns more
         // layers: on the profile's own 17/23 map of the 35B it left device 0
@@ -701,12 +732,20 @@ void engine::q4_alloc_banks() {
         // which is what a "slots per layer" budget means.  PF_Q4_PERDEV_R=0
         // keeps the old even split (and its single-R behaviour below).
         size_t sum_e_all = 0;
+        double sum_e_w_all = 0.0;
         for (int d = 0; d < nd; d++) {
             sum_e_all += sum_e[(size_t)d];
+            sum_e_w_all += (double)sum_e[(size_t)d] * (use_link_shares ? link_mult[(size_t)d] : 1.0);
         }
         auto dev_budget = [&](int d) -> size_t {
             if (!perdev_r || sum_e_all == 0) {
                 return budget / (size_t)nd_gpu;
+            }
+            if (use_link_shares) {
+                if (!(sum_e_w_all > 0.0)) {
+                    return 0;
+                }
+                return (size_t)((double)budget * (double)sum_e[(size_t)d] * link_mult[(size_t)d] / sum_e_w_all);
             }
             return (size_t)((double)budget * (double)sum_e[(size_t)d] / (double)sum_e_all);
         };
@@ -718,7 +757,17 @@ void engine::q4_alloc_banks() {
         // shrinks a bank that would not fit; a budget the card can hold is left
         // exactly as given.  On the 35B it trims the slow card's slots (245->190)
         // but the full-residency layers and the measured decode are unchanged.
-        auto clamp_budget = [&](int d, int rd) {
+        // The free-memory query is done once per device and cached: the
+        // weighted link allocator below needs each card's slot cap before it
+        // can redistribute a clamped card's leftover budget to the other.
+        const size_t reserve =
+                (size_t)std::max(0, si::env::i32("PF_Q4_BANK_RESERVE_MB", 128)) * 1048576ull;
+        std::vector<int> fit_cap((size_t)nd, 512);
+        std::vector<double> fit_avail_mb((size_t)nd, 0.0);
+        for (int d = 0; d < nd; d++) {
+            if (sum_act[(size_t)d] == 0) {
+                continue;
+            }
             sycl::queue & qd = dev_queue(d);
             // Per-device default (caps.trust_free_mem, 0 on the Xe2 iGPU whose
             // Level-Zero free-memory query is unreliable), env PF_Q4_BANK_CLAMP
@@ -726,8 +775,8 @@ void engine::q4_alloc_banks() {
             // heterogeneous layer map may mix cards.
             const bool clamp_on = si::dev::profile_flag(qd, "PF_Q4_BANK_CLAMP",
                                                         si::dev::for_queue(qd).caps.trust_free_mem != 0);
-            if (!clamp_on || rd <= 0 || sum_act[(size_t)d] == 0) {
-                return rd;
+            if (!clamp_on) {
+                continue;
             }
             size_t avail = 0;
             try {
@@ -743,59 +792,138 @@ void engine::q4_alloc_banks() {
             } catch (...) {
                 avail = 0;
             }
+            if (!avail) {
+                continue;
+            }
             // alloc_buffers() ran kv_setup() before aops_->setup(), so the KV
             // pool and the activation scratch are already allocated and already
             // reflected in both free_memory and dev_used_bytes_.  Subtracting a
             // planned KV share here double-counted it (the old 1 GiB reserve on
             // top of that starved the bank as soon as --ctx was large).
-            const size_t reserve =
-                    (size_t)std::max(0, si::env::i32("PF_Q4_BANK_RESERVE_MB", 128)) * 1048576ull;
-            if (!avail) {
+            const size_t cap = avail > reserve ? (avail - reserve) / sum_act[(size_t)d] : 0;
+            fit_cap[(size_t)d] = (int)std::min<size_t>(cap, 512);
+            fit_avail_mb[(size_t)d] = (double)avail / 1048576.0;
+        }
+        auto log_clamp = [&](int d, int asked, int cap_rd) {
+            si::logf(
+                    "[q4] hot bank dev %d: --moe-vram-mb asks %d slots/layer, only %d fit in %.0f MiB free "
+                    "- clamping (raise nothing; the budget is already the ceiling)\n",
+                    d, asked, cap_rd, fit_avail_mb[(size_t)d]);
+            // A partial bank is a cache: a pair whose expert has no slot
+            // contributes ZERO (the kernels skip sm[e] = -1), so the layer
+            // computes with fewer experts and no renormalisation.  That is
+            // fine at a high coverage and silently destroys the output at a
+            // low one (measured on 2x A770: 65/256 slots -> `# 1000...`).
+            // Say it out loud instead of leaving it to the reader of this
+            // one line.
+            if (cap_rd * 4 < E * 3) {
+                si::logf(
+                        "[q4] WARNING: dev %d holds %d of %d experts (%.0f%%): the rest are dropped from "
+                        "every routing, which degrades the output.  Lower the bank budgets (u4 gate/up, "
+                        "down int8) or the KV pool, or raise --moe-vram-mb.\n",
+                        d, cap_rd, E, 100.0 * (double)cap_rd / (double)E);
+            }
+        };
+        auto clamp_budget = [&](int d, int rd) {
+            if (rd <= 0 || sum_act[(size_t)d] == 0) {
                 return rd;
             }
-            const size_t cap = avail > reserve ? (avail - reserve) / sum_act[(size_t)d] : 0;
-            const int cap_rd = (int)std::min<size_t>(cap, 512);
+            const int cap_rd = fit_cap[(size_t)d];
             if (cap_rd < rd) {
-                si::logf(
-                        "[q4] hot bank dev %d: --moe-vram-mb asks %d slots/layer, only %d fit in %.0f MiB free "
-                        "- clamping (raise nothing; the budget is already the ceiling)\n",
-                        d, rd, cap_rd, (double)avail / 1048576.0);
-                // A partial bank is a cache: a pair whose expert has no slot
-                // contributes ZERO (the kernels skip sm[e] = -1), so the layer
-                // computes with fewer experts and no renormalisation.  That is
-                // fine at a high coverage and silently destroys the output at a
-                // low one (measured on 2x A770: 65/256 slots -> `# 1000...`).
-                // Say it out loud instead of leaving it to the reader of this
-                // one line.
-                if (cap_rd * 4 < E * 3) {
-                    si::logf(
-                            "[q4] WARNING: dev %d holds %d of %d experts (%.0f%%): the rest are dropped from "
-                            "every routing, which degrades the output.  Lower the bank budgets (u4 gate/up, "
-                            "down int8) or the KV pool, or raise --moe-vram-mb.\n",
-                            d, cap_rd, E, 100.0 * (double)cap_rd / (double)E);
-                }
+                log_clamp(d, rd, cap_rd);
                 return cap_rd;
             }
             return rd;
         };
         q4x_.R_cur_.assign((size_t)nd, 0);
         int R = 512;
-        for (int d = 0; d < nd; d++) {
-            if (sum_e[(size_t)d] > 0) {
-                const size_t slots = dev_budget(d) / sum_e[(size_t)d];
-                int rd = (int)std::min<size_t>(512, slots);
-                if (auto_cap) {
-                    rd = std::min(rd, E); // no point holding more slots than experts
-                }
-                rd = clamp_budget(d, rd);
-                q4x_.R_cur_[(size_t)d] = rd;
-                R = std::min(R, rd);
-            }
-        }
-        if (!perdev_r) {
+        const bool budget_unbounded = budget == (size_t)-1;
+        const int max_rd = auto_cap ? std::min(512, E) : 512;
+        if (budget_unbounded) {
+            // Fill each card's free memory; the layer split (fewer layers on a
+            // slower link) is what turns that into a higher R_slow/R_fast.
             for (int d = 0; d < nd; d++) {
-                if (q4x_.R_cur_[(size_t)d] > 0) {
-                    q4x_.R_cur_[(size_t)d] = R;
+                if (sum_e[(size_t)d] > 0) {
+                    int rd = max_rd;
+                    rd = clamp_budget(d, rd);
+                    q4x_.R_cur_[(size_t)d] = rd;
+                    R = std::min(R, rd);
+                }
+            }
+        } else if (use_link_shares) {
+            // Weighted water-fill of a finite --moe-vram-mb budget: target
+            // R_d ~ link_mult[d] (slow link gets more slots/layer), clamp each
+            // card to the slots its free VRAM can actually hold, and give a
+            // clamped card's leftover budget to the other card so no VRAM is
+            // stranded by the skew.
+            const double k0 = sum_e_w_all > 0.0 ? (double)budget / sum_e_w_all : 0.0;
+            for (int d = 0; d < nd; d++) {
+                if (sum_e[(size_t)d] > 0) {
+                    const int asked = (int)std::min<double>((double)max_rd, std::floor(k0 * link_mult[(size_t)d]));
+                    if (asked > fit_cap[(size_t)d]) {
+                        log_clamp(d, asked, fit_cap[(size_t)d]);
+                    }
+                }
+            }
+            std::vector<char> fixed((size_t)nd, 0);
+            for (int d = 0; d < nd; d++) {
+                fixed[(size_t)d] = sum_e[(size_t)d] == 0 ? 1 : 0;
+            }
+            for (int iter = 0; iter <= nd; iter++) {
+                double fixed_bytes = 0.0;
+                double free_w = 0.0;
+                for (int d = 0; d < nd; d++) {
+                    if (fixed[(size_t)d]) {
+                        if (sum_e[(size_t)d] > 0) {
+                            fixed_bytes += (double)sum_e[(size_t)d] * (double)q4x_.R_cur_[(size_t)d];
+                        }
+                    } else {
+                        free_w += (double)sum_e[(size_t)d] * link_mult[(size_t)d];
+                    }
+                }
+                const double rem = (double)budget > fixed_bytes ? (double)budget - fixed_bytes : 0.0;
+                const double k = free_w > 0.0 ? rem / free_w : 0.0;
+                bool newly_fixed = false;
+                for (int d = 0; d < nd; d++) {
+                    if (fixed[(size_t)d]) {
+                        continue;
+                    }
+                    const int want = (int)std::min<double>((double)max_rd, std::floor(k * link_mult[(size_t)d]));
+                    if (want > fit_cap[(size_t)d]) {
+                        q4x_.R_cur_[(size_t)d] = fit_cap[(size_t)d];
+                        fixed[(size_t)d] = 1;
+                        newly_fixed = true;
+                    } else {
+                        q4x_.R_cur_[(size_t)d] = want;
+                    }
+                }
+                if (!newly_fixed) {
+                    break;
+                }
+            }
+            for (int d = 0; d < nd; d++) {
+                if (sum_e[(size_t)d] > 0) {
+                    R = std::min(R, q4x_.R_cur_[(size_t)d]);
+                }
+            }
+        } else {
+            for (int d = 0; d < nd; d++) {
+                if (sum_e[(size_t)d] > 0) {
+                    const size_t slots = dev_budget(d) / sum_e[(size_t)d];
+                    int rd = (int)std::min<size_t>(512, slots);
+                    if (auto_cap) {
+                        rd = std::min(rd, E); // no point holding more slots than experts
+                    }
+                    rd = clamp_budget(d, rd);
+                    q4x_.R_cur_[(size_t)d] = rd;
+                    R = std::min(R, rd);
+                }
+            }
+            if (!perdev_r) {
+                for (int d = 0; d < nd; d++) {
+                    if (q4x_.R_cur_[(size_t)d] > 0) {
+                        q4x_.R_cur_[(size_t)d] = R;
+                    }
                 }
             }
         }
@@ -1008,6 +1136,29 @@ void engine::q4_alloc_banks() {
         }
         si::logf("[q4] hot expert bank: %d slots/layer, %d layers, %.1f GiB (calibrating on first prefill)\n", R,
                 nbank, (double)total / (1024.0 * 1024.0 * 1024.0));
+        if (link_skew_active && nd > 1) {
+            std::vector<int> bank_layers((size_t)nd, 0);
+            for (int il = 0; il < hp.n_layer; il++) {
+                const int dev = multi_dev ? layer_dev_[(size_t)il] : 0;
+                if (dev >= 0 && dev < nd && q4x_.q4_bank_layer_[(size_t)il].g) {
+                    bank_layers[(size_t)dev]++;
+                }
+            }
+            si::logf("[q4] link-skewed bank:");
+            for (int d = 0; d < nd; d++) {
+                if (sum_e[(size_t)d] > 0) {
+                    si::logf(" dev%d=%d slots/layer (%d layers)", d, q4x_.R_cur_[(size_t)d], bank_layers[(size_t)d]);
+                }
+            }
+            si::logf(" [H2D");
+            for (int d = 0; d < nd; d++) {
+                const double bw = (size_t)d < dev_h2d_gbps_.size() ? dev_h2d_gbps_[(size_t)d] : 0.0;
+                if (bw > 0.0) {
+                    si::logf(" dev%d=%.2f GB/s", d, bw);
+                }
+            }
+            si::logf("]\n");
+        }
         {
             int nstage = 0;
             for (int il = 0; il < hp.n_layer; il++) {

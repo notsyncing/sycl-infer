@@ -3,6 +3,7 @@
 #include "engine.h"
 #include "prefill_progress.h"
 #include "device/device_profile.h"
+#include "device/h2d_probe.h"
 #include "device/device_select.h"
 #include "model_profile.h"
 #include "quant.h"
@@ -34,6 +35,52 @@ static bool dp4a_enabled(const sycl::queue & q) {
         return atoi(e) != 0;
     }
     return si::dev::for_queue(q).wt.dp4a != 0;
+}
+
+// Fixed (non-routed-expert) weight bytes of one layer, used only to price the
+// dense part when the auto layer split is tilted by the measured H2D bandwidth.
+// The model's standard linear weights plus the architecture extras' dense
+// matmuls; norms/tables are small and do not change the layer-vs-slot trade.
+static size_t layer_fixed_weight_bytes(layer_t & L) {
+    size_t b = 0;
+    auto add = [&](const wt & t) {
+        if (t.data) {
+            b += model::tensor_bytes(t);
+        }
+    };
+    layer_t::wl out[7];
+    const int nw = L.lay_wts(out, false);
+    for (int i = 0; i < nw; i++) {
+        if (out[i].w) {
+            add(*out[i].w);
+        }
+    }
+    if (L.recurrent) {
+        add(L.ssm_beta);
+        add(L.ssm_alpha);
+    }
+    if (L.extras) {
+        L.extras->visit_dense_wts([&](const wt & w) { add(w); });
+    }
+    return b;
+}
+
+static double device_mem_bytes(const sycl::device & d) {
+    try {
+        return (double)d.get_info<sycl::info::device::global_mem_size>();
+    } catch (...) {
+        return 0.0;
+    }
+}
+
+static std::string h2d_probe_desc(const si::dev::h2d_probe_result & p) {
+    // The sysfs link width/speed is intentionally not logged as a link fact: an
+    // idle A770 reports x1 / 2.5 GT/s even after the copy probe, while the
+    // measured H2D rate is the quantity the split actually uses.
+    if (p.pci_address.empty()) {
+        return {};
+    }
+    return "pci " + p.pci_address;
 }
 
 // PF_LOAD_TIME: a one-line-per-phase wall-clock breakdown of engine startup.
@@ -413,12 +460,12 @@ engine::engine(const engine_config & cfg)
         // A split GGUF cannot use the single-blob upload, so even one GPU goes
         // through the per-tensor (multi-device) path.  With two cards, split the
         // trunk evenly; --layer-map overrides this and may place layers on cpu.
-        int ngpu = 0;
+        std::vector<sycl::device> auto_gpus;
         try {
-            ngpu = (int)si::dev::gpu_devices().size();
+            auto_gpus = si::dev::gpu_devices();
         } catch (...) {
-            ngpu = 1;
         }
+        int ngpu = auto_gpus.empty() ? 1 : (int)auto_gpus.size();
         if (mp_->policy.auto_layer_map_one_gpu) {
             ngpu = 1;
         }
@@ -439,6 +486,65 @@ engine::engine(const engine_config & cfg)
                     best = tier.min_embd;
                     if (tier.first_gpu0_layers > 0) {
                         first = tier.first_gpu0_layers;
+                    }
+                }
+            }
+            // Link-aware expert-slot tilt: when the routed expert bank cannot
+            // fit on the cards, its misses cross PCIe.  Measure each used GPU's
+            // real pinned H2D rate (the sysfs link width is at x1/2.5 GT/s while
+            // idle and cannot be trusted) and give the slower card fewer layers,
+            // so its per-layer expert bank gets more slots and the faster card
+            // carries more of the host miss traffic.  The arch profile declares
+            // the capability; --no-expert-link-skew wins for an A/B.
+            if (mp_->policy.link_aware_bank && ngpu >= 2 && !cfg.expert_link_skew) {
+                si::logf("[link] expert-slot skew disabled by --no-expert-link-skew\n");
+            } else if (mp_->policy.link_aware_bank && ngpu >= 2 && auto_gpus.size() >= 2) {
+                size_t routed_bytes = 0;
+                double dense_total = 0.0;
+                int moe_layers = 0;
+                for (int il = 0; il < n; il++) {
+                    layer_t & L = m.layers[(size_t)il];
+                    dense_total += (double)layer_fixed_weight_bytes(L);
+                    if (L.moe.ok()) {
+                        routed_bytes += L.moe.bytes();
+                        moe_layers++;
+                    }
+                }
+                const double mem0 = device_mem_bytes(auto_gpus[0]);
+                const double mem1 = device_mem_bytes(auto_gpus[1]);
+                if (routed_bytes > 0 && moe_layers > 0 && m.hp.n_expert > 0 && mem0 > 0.0 && mem1 > 0.0
+                    && (double)routed_bytes > mem0 + mem1) {
+                    const si::dev::h2d_probe_result p0 = si::dev::probe_h2d(auto_gpus[0]);
+                    const si::dev::h2d_probe_result p1 = si::dev::probe_h2d(auto_gpus[1]);
+                    const std::string d0 = h2d_probe_desc(p0);
+                    const std::string d1 = h2d_probe_desc(p1);
+                    const std::string s0 = d0.empty() ? std::string() : " (" + d0 + ")";
+                    const std::string s1 = d1.empty() ? std::string() : " (" + d1 + ")";
+                    si::logf("[link] pinned H2D probe: gpu.0 %.2f GB/s%s; gpu.1 %.2f GB/s%s\n", p0.gbps,
+                            s0.c_str(), p1.gbps, s1.c_str());
+                    if (p0.gbps > 0.0 && p1.gbps > 0.0) {
+                        gpu_h2d_gbps_.assign(auto_gpus.size(), 0.0);
+                        gpu_h2d_gbps_[0] = p0.gbps;
+                        gpu_h2d_gbps_[1] = p1.gbps;
+                        const double dense_pl = dense_total / (double)n;
+                        const double slot_pl = (double)routed_bytes / (double)moe_layers / (double)m.hp.n_expert;
+                        const int before = first;
+                        const int skew = si::dev::link_skew_layer_split(n, first, p0.gbps, p1.gbps, dense_pl,
+                                slot_pl, mem0, mem1);
+                        const double rat = std::max(p0.gbps, p1.gbps) / std::min(p0.gbps, p1.gbps);
+                        if (skew != first) {
+                            si::logf(
+                                    "[link] expert-slot skew: gpu.0=%d layers, gpu.1=%d layers (was %d/%d; "
+                                    "measured H2D %.2fx -> slower link gets more expert slots/layer)\n",
+                                    skew, n - skew, before, n - before, rat);
+                            first = skew;
+                        } else {
+                            si::logf("[link] expert-slot skew: measured H2D %.2fx, split stays %d/%d\n", rat, first,
+                                    n - first);
+                        }
+                    } else {
+                        si::logf("[link] H2D probe unavailable (gpu.0=%.2f, gpu.1=%.2f GB/s); keeping the base split\n",
+                                p0.gbps, p1.gbps);
                     }
                 }
             }
@@ -4069,6 +4175,13 @@ void engine::setup_multi_device(const std::string & layer_map) {
     const int ndev = (int)gpu_indices.size() + (has_cpu ? 1 : 0);
     backends_.resize((size_t)ndev);
     dev_kind_.assign((size_t)ndev, 0);
+    dev_h2d_gbps_.assign((size_t)ndev, 0.0);
+    for (size_t i = 0; i < gpu_indices.size(); i++) {
+        const int phys = gpu_indices[i];
+        if (phys >= 0 && (size_t)phys < gpu_h2d_gbps_.size()) {
+            dev_h2d_gbps_[i] = gpu_h2d_gbps_[(size_t)phys];
+        }
+    }
     weight_maps_.assign((size_t)ndev, {});
     dev_queues_.assign((size_t)ndev, nullptr);
     owned_queues_.clear();
