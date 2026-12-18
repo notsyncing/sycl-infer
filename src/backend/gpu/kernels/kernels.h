@@ -217,6 +217,11 @@ void i8_grp_gemv_rows_multi_launch(sycl::queue & q, const i8_grp_seg * segs, int
 // segments into one launch (bit-identical to quantize() + one GEMV per segment).
 void i8_grp_quant_gemv_launch(sycl::queue & q, const i8_grp_seg * segs, int n_segs, int total_rows,
                               const float * x, const float * up, int K, float post_silu_scale = 0.f);
+// Bit-identical faster form of i8_grp_quant_gemv_launch (signed dp4a, direct
+// g-major weight-scale reads, RB=32 on 1024-thread work-group cards).  Used by
+// the token-mixer decode path (gemv_many / wo) behind PF_MIXER_GEMV_FAST.
+void i8_grp_quant_gemv_fast_launch(sycl::queue & q, const i8_grp_seg * segs, int n_segs, int total_rows,
+                                   const float * x, const float * up, int K, float post_silu_scale = 0.f);
 // The u4 counterpart of i8_grp_quant_gemv_launch: quantize the call's activation
 // (per-32-group scale, even/odd k split, group sums) and run every one of its
 // plain-u4 segments from the same launch.  Bit-identical to quantize(do_split)

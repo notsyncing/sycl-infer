@@ -18,6 +18,7 @@
 
 #include "dnnl_gemm.h"
 #include "kernels.h"
+#include "kv_type.h"
 #include "quant.h"
 #include "w4.h"
 
@@ -56,6 +57,9 @@ static float silu_(float v) { return v / (1.0f + std::exp(-v)); }
 template <typename T> static T * dev(queue & q, size_t n) { return malloc_device<T>(n, q); }
 template <typename T> static void up(queue & q, T * d, const std::vector<T> & h) {
     q.memcpy(d, h.data(), h.size() * sizeof(T)).wait();
+}
+template <typename T> static void dn(queue & q, std::vector<T> & h, const T * d) {
+    q.memcpy(h.data(), d, h.size() * sizeof(T)).wait();
 }
 
 // Per-32-group symmetric int8 activation, in the layouts the kernels consume.
@@ -447,6 +451,56 @@ static void test_i8grp(queue & q) {
     std::vector<float> exp_silu(N);
     for (int n = 0; n < N; n++) exp_silu[n] = silu_(exp[n] * 0.37f);
     check_f32("i8_grp_quant_gemv_silu", gotq, exp_silu, 1e-3, 1e-3);
+    // Fast form (signed dp4a, direct scale-plane reads, RB=32 on 1024-thread
+    // work-groups) must be bit-identical to the original across segment counts,
+    // residual, and each combination of up-silu and post-silu scale.
+    {
+        float * d_up = dev<float>(q, x.size());
+        up(q, d_up, x);
+        std::vector<float> resv(N);
+        for (int n = 0; n < N; n++) resv[n] = rnd(n + 5150);
+        float * d_res = dev<float>(q, N);
+        up(q, d_res, resv);
+        float * d_o0[4] = {}, *d_o1[4] = {};
+        for (int i = 0; i < 4; i++) {
+            d_o0[i] = dev<float>(q, N);
+            d_o1[i] = dev<float>(q, N);
+        }
+        const float al[4] = {1.0f, 0.5f, 1.25f, 0.75f};
+        for (int ns : {1, 2, 3, 4}) {
+            i8_grp_seg a[4] = {}, b[4] = {};
+            for (int i = 0; i < ns; i++) {
+                const float * res = (ns >= 2 && i == 1) ? d_res : nullptr;
+                a[i] = {d_w, d_wsc, N, d_o0[i], N, al[i], res};
+                b[i] = {d_w, d_wsc, N, d_o1[i], N, al[i], res};
+            }
+            const int tot = N * ns;
+            for (int mode = 0; mode < 4; mode++) {
+                const bool use_up = (mode & 1) != 0;
+                const bool use_post = (mode & 2) != 0;
+                const float post = use_post ? 0.37f : 0.f;
+                const float * upp = use_up ? d_up : nullptr;
+                i8_grp_quant_gemv_launch(q, a, ns, tot, d_xf, upp, K, post);
+                i8_grp_quant_gemv_fast_launch(q, b, ns, tot, d_xf, upp, K, post);
+                std::vector<float> ga(tot), gb(tot);
+                for (int i = 0; i < ns; i++) {
+                    q.memcpy(ga.data() + (size_t)i * N, d_o0[i], (size_t)N * 4).wait();
+                    q.memcpy(gb.data() + (size_t)i * N, d_o1[i], (size_t)N * 4).wait();
+                }
+                size_t bad = 0;
+                for (int i = 0; i < tot; i++) {
+                    if (std::memcmp(&ga[(size_t)i], &gb[(size_t)i], 4) != 0) bad++;
+                }
+                char nm[64];
+                std::snprintf(nm, sizeof(nm), "i8_grp_quant_gemv_fast ns%d u%d p%d", ns, (int)use_up,
+                              (int)use_post);
+                if (bad != 0) fail(nm, "not bit-identical");
+                else std::printf("%-32s n=%-4d bit-identical OK\n", nm, tot);
+            }
+        }
+        free(d_up, q); free(d_res, q);
+        for (int i = 0; i < 4; i++) { free(d_o0[i], q); free(d_o1[i], q); }
+    }
 
     free(d_w, q); free(d_wsc, q); free(d_xq, q); free(d_asa, q); free(d_xs, q); free(d_out, q);
     free(d_xq2, q); free(d_asa2, q); free(d_xs2, q); free(d_out2, q); free(d_xf, q);
@@ -1250,6 +1304,182 @@ static void test_i8grp_split(queue & q) {
     unsetenv("PF_Q4_I8Q_DN");
 }
 
+// Split-workgroup qk_norm_rope (PF_QK_NORM_SPLIT) must put every head's
+// norm/RoPE/KV-store on the same head: exercise a compact f16 geometry with
+// qgate=2 (q+gate layout) and compare q/k/V against a scalar reference.
+static void test_qk_norm_split(queue & q) {
+    kv_dtype_set_kv(kv_dtype_t::f16, kv_dtype_t::f16);
+    const int nh = 2, nkv = 1, hd = 64, nrot = 32, maxb = 4, qgate = 2;
+    const float eps = 1e-5f;
+    const size_t qsz = (size_t)nh * qgate * hd, ksz = (size_t)nkv * hd;
+    const size_t pool = (size_t)maxb * nkv * 32 * hd;
+    std::vector<float> qb(qsz), kb(ksz), vb(ksz), qn(hd), kn(hd), rf(nrot / 2);
+    for (size_t i = 0; i < qb.size(); i++) qb[i] = rnd((int)i + 7100);
+    for (size_t i = 0; i < kb.size(); i++) kb[i] = rnd((int)i + 7200);
+    for (size_t i = 0; i < vb.size(); i++) vb[i] = rnd((int)i + 7300);
+    for (int i = 0; i < hd; i++) { qn[i] = 0.6f + 0.01f * (i % 7); kn[i] = 0.7f - 0.01f * (i % 5); }
+    for (int i = 0; i < nrot / 2; i++) rf[i] = 0.5f / (float)(1 + (i % 3));
+    std::vector<sycl::half> kp(pool), vp(pool);
+    for (size_t i = 0; i < pool; i++) { kp[i] = sycl::half(0.f); vp[i] = sycl::half(0.f); }
+    float * dq = dev<float>(q, qsz), *dk = dev<float>(q, ksz), *dv = dev<float>(q, ksz);
+    float * dqn = dev<float>(q, hd), *dkn = dev<float>(q, hd), *drf = dev<float>(q, nrot / 2);
+    sycl::half * dkp = dev<sycl::half>(q, pool), *dvp = dev<sycl::half>(q, pool);
+    int32_t * dtab = dev<int32_t>(q, maxb);
+    step_info hi{};
+    hi.n_rows = 1; hi.n_real = 1; hi.tpb = 1; hi.pos[0] = 3; hi.slot[0] = 0; hi.active[0] = 1; hi.n_real_row[0] = 1;
+    step_info * dinfo = dev<step_info>(q, 1);
+    up(q, dq, qb); up(q, dk, kb); up(q, dv, vb); up(q, dqn, qn); up(q, dkn, kn); up(q, drf, rf);
+    up(q, dkp, kp); up(q, dvp, vp); q.memcpy(dinfo, &hi, sizeof(hi)).wait();
+    std::vector<int32_t> tab(maxb); for (int i = 0; i < maxb; i++) tab[i] = i;
+    up(q, dtab, tab);
+    qk_norm_rope_launch(q, dq, dk, dv, dqn, dkn, dkp, dvp, dtab, dinfo, nh, nkv, hd, nrot, 1e7f, drf, 1.0f, eps,
+                        maxb, 1, 1, nullptr, nullptr, -1, nullptr, nullptr, nullptr, nullptr, qgate, false);
+    std::vector<float> gq(qsz), gk(ksz), gv(ksz);
+    std::vector<sycl::half> gkp(pool);
+    dn(q, gq, dq); dn(q, gk, dk); dn(q, gv, dv); dn(q, gkp, dkp);
+    std::vector<float> eq(qsz), ek(ksz), ev(ksz);
+    std::vector<sycl::half> ekp(pool);
+    for (int i = 0; i < nh; i++) {
+        float * qv = &eq[(size_t)i * qgate * hd];
+        for (int d = 0; d < hd; d++) qv[d] = qb[(size_t)i * qgate * hd + d];
+        for (int d = 0; d < hd; d++) qv[hd + d] = qb[(size_t)i * qgate * hd + hd + d];
+        float ss = 0.f;
+        for (int d = 0; d < hd; d++) ss += qv[d] * qv[d];
+        const float inv = 1.0f / std::sqrt(ss / hd + eps);
+        for (int d = 0; d < hd; d++) qv[d] *= inv * qn[d];
+        for (int d = 0; d < nrot / 2; d++) {
+            const float ang = 3.f * rf[d];
+            const float c = std::cos(ang), s = std::sin(ang);
+            const float x0 = qv[d], x1 = qv[d + nrot / 2];
+            qv[d] = x0 * c - x1 * s;
+            qv[d + nrot / 2] = x0 * s + x1 * c;
+        }
+    }
+    for (int h = 0; h < nkv; h++) {
+        float * kv = &ek[(size_t)h * hd];
+        for (int d = 0; d < hd; d++) kv[d] = kb[(size_t)h * hd + d];
+        float ss = 0.f;
+        for (int d = 0; d < hd; d++) ss += kv[d] * kv[d];
+        const float inv = 1.0f / std::sqrt(ss / hd + eps);
+        for (int d = 0; d < hd; d++) kv[d] *= inv * kn[d];
+        for (int d = 0; d < nrot / 2; d++) {
+            const float ang = 3.f * rf[d];
+            const float c = std::cos(ang), s = std::sin(ang);
+            const float x0 = kv[d], x1 = kv[d + nrot / 2];
+            kv[d] = x0 * c - x1 * s;
+            kv[d + nrot / 2] = x0 * s + x1 * c;
+        }
+        for (int d = 0; d < hd; d++) ekp[(size_t)h * 32 * hd + 3 * hd + d] = sycl::half(kv[d]);
+        for (int d = 0; d < hd; d++) ev[(size_t)h * hd + d] = vb[(size_t)h * hd + d];
+    }
+    check_f32("qk_norm_split q", gq, eq, 1e-4, 1.0);
+    check_f32("qk_norm_split k", gk, ek, 1e-4, 1.0);
+    check_f32("qk_norm_split v", gv, ev, 0.0, 1.0);
+    std::vector<float> hkp(gkp.size()), ekpf(ekp.size());
+    for (size_t i = 0; i < gkp.size(); i++) { hkp[i] = (float)gkp[i]; ekpf[i] = (float)ekp[i]; }
+    check_f32("qk_norm_split kpool", hkp, ekpf, 0.0, 1.0);
+    free(dq, q); free(dk, q); free(dv, q); free(dqn, q); free(dkn, q); free(drf, q);
+    free(dkp, q); free(dvp, q); free(dtab, q); free(dinfo, q);
+}
+
+// The staged and prefetch attn_combine_fast paths (PF_ATTN_COMBINE_FAST)
+// against a scalar reference: nsp=13 covers the 4-way unroll tail and SLM
+// staging, nsp=200 exceeds the SLM tile threshold and takes the direct-read
+// path on the 48 KB A770 budget.
+static void test_attn_combine_fast(queue & q) {
+    const int nh = 2, hd = 64, pstride = 2 + hd, qgate = 2;
+    for (int nsp : {13, 200}) {
+        std::vector<float> part((size_t)nh * nsp * pstride), gate((size_t)nh * qgate * hd);
+        for (int h = 0; h < nh; h++) {
+            for (int s = 0; s < nsp; s++) {
+                part[((size_t)h * nsp + s) * pstride] = rnd(h * 100 + s * 7 + 8100) * 0.5f;
+                part[((size_t)h * nsp + s) * pstride + 1] = 1.f + std::fabs(rnd(h * 50 + s * 3 + 8200));
+                for (int d = 0; d < hd; d++) {
+                    part[((size_t)h * nsp + s) * pstride + 2 + d] = rnd(h * 1000 + s * 100 + d + 8300);
+                }
+            }
+        }
+        for (size_t i = 0; i < gate.size(); i++) gate[i] = rnd((int)i + 8400);
+        float * dpart = dev<float>(q, part.size()), *dgate = dev<float>(q, gate.size());
+        float * dout = dev<float>(q, (size_t)nh * hd);
+        step_info hi{};
+        hi.n_rows = 1; hi.n_real = 1; hi.tpb = 1; hi.pos[0] = 0; hi.slot[0] = 0; hi.active[0] = 1;
+        hi.n_real_row[0] = 1;
+        step_info * dinfo = dev<step_info>(q, 1);
+        up(q, dpart, part); up(q, dgate, gate); q.memcpy(dinfo, &hi, sizeof(hi)).wait();
+        attn_combine_launch(q, dpart, dgate, dout, dinfo, nh, hd, nsp, 1, 1);
+        std::vector<float> got((size_t)nh * hd), exp((size_t)nh * hd);
+        dn(q, got, dout);
+        for (int h = 0; h < nh; h++) {
+            float M = -INFINITY;
+            for (int s = 0; s < nsp; s++) M = std::max(M, part[((size_t)h * nsp + s) * pstride]);
+            for (int d = 0; d < hd; d++) {
+                float sum = 0.f, acc = 0.f;
+                for (int s = 0; s < nsp; s++) {
+                    const float w = std::exp(part[((size_t)h * nsp + s) * pstride] - M);
+                    sum += part[((size_t)h * nsp + s) * pstride + 1] * w;
+                    acc += part[((size_t)h * nsp + s) * pstride + 2 + d] * w;
+                }
+                const float gv = 1.f / (1.f + std::exp(-gate[(size_t)h * qgate * hd + hd + d]));
+                exp[(size_t)h * hd + d] = (sum > 0.f ? acc / sum : 0.f) * gv;
+            }
+        }
+        char nm[64];
+        std::snprintf(nm, sizeof(nm), "attn_combine_fast nsp=%d", nsp);
+        check_f32(nm, got, exp, 2e-4, 1.0);
+        free(dpart, q); free(dgate, q); free(dout, q); free(dinfo, q);
+    }
+}
+
+// Shared-q/k float4 GDN decode path against a scalar reference.
+static void test_gdn_shared_qk(queue & q) {
+    const int hd = 128, n_heads = 2, n_k_heads = 1;
+    const int conv_dim = 2 * n_k_heads * hd + n_heads * hd;
+    const float scale = 1.0f / std::sqrt((float)hd);
+    std::vector<float> cor(conv_dim), alpha(n_heads), beta(n_heads), dt(n_heads), sa(n_heads);
+    std::vector<float> attn((size_t)n_heads * hd), st(n_heads * hd * hd);
+    for (int i = 0; i < conv_dim; i++) cor[i] = rnd(i + 9100);
+    for (int i = 0; i < n_heads; i++) {
+        alpha[i] = rnd(i + 9200) * 0.1f; beta[i] = rnd(i + 9300) * 0.1f;
+        dt[i] = rnd(i + 9400) * 0.1f; sa[i] = -0.1f - 0.02f * i;
+    }
+    for (size_t i = 0; i < st.size(); i++) st[i] = rnd((int)i + 9500) * 0.01f;
+    float * dcor = dev<float>(q, conv_dim), *dala = dev<float>(q, n_heads), *dbe = dev<float>(q, n_heads);
+    float * ddt = dev<float>(q, n_heads), *dsa = dev<float>(q, n_heads), *dst = dev<float>(q, st.size());
+    float * dao = dev<float>(q, attn.size());
+    step_info hi{};
+    hi.n_rows = 1; hi.n_real = 1; hi.tpb = 1; hi.pos[0] = 0; hi.slot[0] = 0; hi.active[0] = 1; hi.n_real_row[0] = 1;
+    step_info * dinfo = dev<step_info>(q, 1);
+    up(q, dcor, cor); up(q, dala, alpha); up(q, dbe, beta); up(q, ddt, dt); up(q, dsa, sa);
+    up(q, dst, st); q.memcpy(dinfo, &hi, sizeof(hi)).wait();
+    gdn_launch(q, dcor, dala, ddt, dsa, dbe, dst, dao, dinfo, hd, n_k_heads, n_heads, conv_dim, scale, 1, 1, 0, 1, 1);
+    std::vector<float> gatt(attn.size()), gst(st.size());
+    dn(q, gatt, dao); dn(q, gst, dst);
+    std::vector<float> eatt(attn.size()), est(st.size());
+    const int koff = n_k_heads * hd, voff = 2 * n_k_heads * hd;
+    for (int h = 0; h < n_heads; h++) {
+        const int qkh = h % n_k_heads;
+        const float bt = 1.f / (1.f + std::exp(-beta[h]));
+        const float g = std::exp(sa[h] * std::log(1.f + std::exp(alpha[h] + dt[h])));
+        for (int c = 0; c < hd; c++) {
+            float kvv = 0.f;
+            for (int j = 0; j < hd; j++) kvv += st[((size_t)h * hd + c) * hd + j] * cor[koff + qkh * hd + j];
+            const float del = (cor[voff + h * hd + c] - g * kvv) * bt;
+            float qd = 0.f;
+            for (int j = 0; j < hd; j++) {
+                const float nv = g * st[((size_t)h * hd + c) * hd + j] + del * cor[koff + qkh * hd + j];
+                est[((size_t)h * hd + c) * hd + j] = nv;
+                qd += nv * cor[qkh * hd + j];
+            }
+            eatt[(size_t)h * hd + c] = qd * scale;
+        }
+    }
+    check_f32("gdn_shared_qk attn", gatt, eatt, 2e-4, 1.0);
+    check_f32("gdn_shared_qk state", gst, est, 2e-4, 1.0);
+    free(dcor, q); free(dala, q); free(dbe, q); free(ddt, q); free(dsa, q); free(dst, q); free(dao, q);
+    free(dinfo, q);
+}
+
 int main() {
     try {
         queue q{sycl::gpu_selector_v, sycl::property::queue::in_order()};
@@ -1265,6 +1495,9 @@ int main() {
         test_i8grp_split(q);
         test_expand_cache(q);
         test_q4_mixer_gdn(q);
+        test_qk_norm_split(q);
+        test_attn_combine_fast(q);
+        test_gdn_shared_qk(q);
     } catch (const sycl::exception & e) {
         std::printf("SYCL exception: %s\n", e.what());
         return 1;

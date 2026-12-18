@@ -3187,6 +3187,41 @@ bool dnnl_gemm::gemm_i8_quant_group(const float * x, const float * up, const voi
     return true;
 }
 
+bool dnnl_gemm::gemm_i8_quant_group_fast(const float * x, const float * up, const void * const * keys, const int * n_rows,
+                                         const float * const * outs, const float * const * residuals,
+                                         const float * alphas, int n_segs, int K, float post_silu_scale) {
+    if (!x || n_segs < 1 || n_segs > 4 || K <= 0 || K % 32) {
+        return false;
+    }
+    const int ng = K / 32;
+    // Fast kernel SLM: quantized activation (K bytes) + f16 scales (ng*2).
+    const size_t slm = (size_t)K + (size_t)ng * 2;
+    if (slm > (size_t)si::dev::for_queue(p->q).slm.budget_bytes / 2) {
+        return false;
+    }
+    i8_grp_seg segs[4];
+    int total = 0;
+    for (int i = 0; i < n_segs; i++) {
+        auto it = p->weights.find(keys[i]);
+        if (it == p->weights.end() || !it->second.ok || !it->second.dev || !it->second.scales) {
+            return false;
+        }
+        if (it->second.K != K || n_rows[i] <= 0) {
+            return false;
+        }
+        total += n_rows[i];
+        segs[i].w8 = it->second.dev;
+        segs[i].wsc = it->second.scales;
+        segs[i].n_rows = n_rows[i];
+        segs[i].out = (float *)outs[i];
+        segs[i].out_stride = n_rows[i];
+        segs[i].alpha = alphas[i];
+        segs[i].residual = residuals[i];
+    }
+    i8_grp_quant_gemv_fast_launch(p->q, segs, n_segs, total, x, up, K, post_silu_scale);
+    return true;
+}
+
 bool dnnl_gemm::gemm_w4_quant_group(const float * x, const float * up, const void * const * keys, const int * n_rows,
                                     const float * const * outs, const float * const * residuals,
                                     const float * alphas, int n_segs, int K) {

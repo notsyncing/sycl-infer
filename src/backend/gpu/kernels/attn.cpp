@@ -638,9 +638,158 @@ void attn_launch(queue & q, const float * qbuf, const float * gate, const void *
 
 void attn_combine_launch(queue & q, const float * partials, const float * gate, float * out, const step_info * info,
                          int n_head, int head_dim, int n_splits, int n_rows, int n_real) {
+    static const bool fast = si::env::i32("PF_ATTN_COMBINE_FAST", 1) != 0;
     const int pstride = 2 + head_dim;
     const int qgate = gate ? 2 : 1;
     const int qstride = n_head * qgate * head_dim;
+    // Bit-identical fast form: one work-group per (row, token, head, dim
+    // chunk).  The per-split softmax weights exp(m_s - M) are computed once
+    // for the head into SLM (instead of by every dimension thread) and the
+    // split loop accumulates in the original order.  When the [n_splits][G]
+    // partials tile fits the card's SLM budget, L loader roles per output
+    // dimension stream the whole tile into SLM with coalesced loads and the G
+    // output threads do the sequential split accumulation entirely from SLM
+    // (measured ~2x the prefetch-only form and ~3x the original combine at
+    // nsp 48/64); otherwise the same kernel reads the partials directly with
+    // 4-way load prefetch.
+    const int G = (head_dim % 64 == 0) ? 64 : ((head_dim % 32 == 0) ? 32 : head_dim);
+    const int max_wg = si::dev::for_queue(q).hw.max_work_group_size;
+    if (fast && max_wg >= G && n_splits > 0 && n_splits <= 256 && G > 0 && head_dim % G == 0) {
+        const int chunks = head_dim / G;
+        const size_t tile_bytes = ((size_t)n_splits * (size_t)G + 256 + 256) * sizeof(float);
+        const bool stage = tile_bytes <= (size_t)si::dev::for_queue(q).slm.budget_bytes / 2;
+        if (stage) {
+            // Loader roles per output dimension: as many as the card's max
+            // work-group allows (1024 threads -> L=16 for G=64 on A770; 512 ->
+            // L=8), capped at 16.  More roles stream the partial tile with
+            // more parallel memory-level loaders; role 0 still owns the exact
+            // sequential accumulation.
+            const int L = std::min(16, std::max(1, max_wg / G));
+            const int nl = n_splits;
+            const size_t total = (size_t)n_rows * n_real * n_head * chunks * G * L;
+            q.submit([&](handler & h) {
+                local_accessor<float, 1> buf((size_t)nl * (size_t)G, h);
+                local_accessor<float, 1> wbuf(256, h);
+                local_accessor<float, 1> lbuf(256, h);
+                h.parallel_for(nd_range<1>(total, (size_t)G * L), [=](nd_item<1> it) {
+                    const int gid0 = (int)it.get_group(0);
+                    const int tid = (int)it.get_local_id(0);
+                    const int role = tid / G;
+                    const int dl = tid % G;
+                    const int chunk = gid0 % chunks;
+                    const int hg = gid0 / chunks;
+                    const int hd = hg % n_head;
+                    const int r = hg / (n_real * n_head);
+                    const int t = (hg / n_head) % n_real;
+                    const int d = chunk * G + dl;
+                    if (r >= info->n_rows || t >= row_nr(info, r) || !info->active[r]) {
+                        return;
+                    }
+                    const int row = r * info->tpb + t;
+                    const float * part = partials + (((size_t)r * info->tpb + t) * n_head + hd) * nl * pstride;
+                    if (tid < nl) {
+                        float M = -INFINITY;
+                        for (int s = 0; s < nl; s++) {
+                            M = sycl::max(M, part[s * pstride]);
+                        }
+                        for (int s = tid; s < nl; s += G * L) {
+                            wbuf[s] = sycl::exp(part[s * pstride] - M);
+                            lbuf[s] = part[s * pstride + 1];
+                        }
+                    }
+                    for (int s = role; s < nl; s += L) {
+                        buf[(size_t)s * G + dl] = part[s * pstride + 2 + d];
+                    }
+                    it.barrier(sycl::access::fence_space::local_space);
+                    if (role != 0) {
+                        return;
+                    }
+                    float sum = 0.f, acc = 0.f;
+                    int s = 0;
+                    for (; s + 3 < nl; s += 4) {
+                        const float w0 = wbuf[s], w1 = wbuf[s + 1], w2 = wbuf[s + 2], w3 = wbuf[s + 3];
+                        const float l0 = lbuf[s], l1 = lbuf[s + 1], l2 = lbuf[s + 2], l3 = lbuf[s + 3];
+                        const float a0 = buf[(size_t)(s + 0) * G + dl], a1 = buf[(size_t)(s + 1) * G + dl];
+                        const float a2 = buf[(size_t)(s + 2) * G + dl], a3 = buf[(size_t)(s + 3) * G + dl];
+                        sum += l0 * w0;
+                        sum += l1 * w1;
+                        sum += l2 * w2;
+                        sum += l3 * w3;
+                        acc += a0 * w0;
+                        acc += a1 * w1;
+                        acc += a2 * w2;
+                        acc += a3 * w3;
+                    }
+                    for (; s < nl; s++) {
+                        const float w = wbuf[s];
+                        sum += lbuf[s] * w;
+                        acc += buf[(size_t)s * G + dl] * w;
+                    }
+                    const float gate_v =
+                        gate ? sigmoid_f(gate[(size_t)row * qstride + hd * 2 * head_dim + head_dim + d]) : 1.f;
+                    out[(size_t)row * n_head * head_dim + hd * head_dim + d] =
+                        (sum > 0.f ? acc / sum : 0.f) * gate_v;
+                });
+            });
+            return;
+        }
+        const size_t total = (size_t)n_rows * n_real * n_head * chunks * G;
+        q.submit([&](handler & h) {
+            local_accessor<float, 1> wbuf(256, h);
+            h.parallel_for(nd_range<1>(total, (size_t)G), [=](nd_item<1> it) {
+                const int gid0 = (int)it.get_group(0);
+                const int chunk = gid0 % chunks;
+                const int hg = gid0 / chunks;
+                const int hd = hg % n_head;
+                const int r = hg / (n_real * n_head);
+                const int t = (hg / n_head) % n_real;
+                const int d = chunk * G + (int)it.get_local_id(0);
+                if (r >= info->n_rows || t >= row_nr(info, r) || !info->active[r]) {
+                    return;
+                }
+                const int row = r * info->tpb + t;
+                const float * part = partials + (((size_t)r * info->tpb + t) * n_head + hd) * n_splits * pstride;
+                const int lid = (int)it.get_local_id(0);
+                if (lid < n_splits) {
+                    float M = -INFINITY;
+                    for (int s = 0; s < n_splits; s++) {
+                        M = sycl::max(M, part[s * pstride]);
+                    }
+                    for (int s = lid; s < n_splits; s += G) {
+                        wbuf[s] = sycl::exp(part[s * pstride] - M);
+                    }
+                }
+                it.barrier(sycl::access::fence_space::local_space);
+                float sum = 0.f, acc = 0.f;
+                int s = 0;
+                for (; s + 3 < n_splits; s += 4) {
+                    const float w0 = wbuf[s], w1 = wbuf[s + 1], w2 = wbuf[s + 2], w3 = wbuf[s + 3];
+                    const float l0 = part[(s + 0) * pstride + 1], l1 = part[(s + 1) * pstride + 1];
+                    const float l2 = part[(s + 2) * pstride + 1], l3 = part[(s + 3) * pstride + 1];
+                    const float a0 = part[(s + 0) * pstride + 2 + d], a1 = part[(s + 1) * pstride + 2 + d];
+                    const float a2 = part[(s + 2) * pstride + 2 + d], a3 = part[(s + 3) * pstride + 2 + d];
+                    sum += l0 * w0;
+                    sum += l1 * w1;
+                    sum += l2 * w2;
+                    sum += l3 * w3;
+                    acc += a0 * w0;
+                    acc += a1 * w1;
+                    acc += a2 * w2;
+                    acc += a3 * w3;
+                }
+                for (; s < n_splits; s++) {
+                    const float w = wbuf[s];
+                    sum += part[s * pstride + 1] * w;
+                    acc += part[s * pstride + 2 + d] * w;
+                }
+                const float gate_v =
+                    gate ? sigmoid_f(gate[(size_t)row * qstride + hd * 2 * head_dim + head_dim + d]) : 1.f;
+                out[(size_t)row * n_head * head_dim + hd * head_dim + d] =
+                    (sum > 0.f ? acc / sum : 0.f) * gate_v;
+            });
+        });
+        return;
+    }
     q.parallel_for(nd_range<1>((size_t)n_rows * n_real * n_head * head_dim, head_dim), [=](nd_item<1> it) {
         const int gid = it.get_group(0);
         const int r = gid / (n_real * n_head);

@@ -1051,6 +1051,145 @@ void i8_grp_quant_gemv_launch(queue & q, const i8_grp_seg * segs, int n_segs, in
     });
 }
 
+// Fast path of i8_grp_quant_gemv_impl (bit-identical integer qd and float
+// accumulation order):
+//   * dp4a_s8s8 on the signed int8 weights and activations - the 0x80 bias
+//     XOR and the 128*sum(act) correction (hence the phase-1 group-sum
+//     reduction and the xs plane) are mathematically redundant;
+//   * the per-(g,n) f16 weight scale is read from the g-major plane directly:
+//     a work-group's RB rows are consecutive n, and all warps walk the same
+//     group index, so the cache lines are shared across warps instead of
+//     staged into SLM (the staging pass + barrier measured ~5% of the call);
+//   * RB=32 on a card that accepts 1024-thread work-groups halves the number
+//     of work-groups, i.e. halves the redundant activation quantization.
+template <int RB, int NS, bool POST_SILU = false>
+static void i8_grp_quant_gemv_fast_impl(queue & q, const i8_grp_seg * segs, int total_rows, const float * x,
+                                        const float * up, int K, float post_silu_scale = 0.f) {
+    const int ng = K / 32;
+    constexpr int TX = RB * 32;
+    const int nwg = (total_rows + RB - 1) / RB;
+    i8_grp_seg sv[NS];
+#pragma unroll
+    for (int i = 0; i < NS; i++) {
+        sv[i] = segs[i];
+    }
+    q.submit([&](handler & h) {
+        local_accessor<int, 1> xq_s((size_t)K / 4, h);
+        local_accessor<uint16_t, 1> asa_s((size_t)ng, h);
+        h.parallel_for(nd_range<1>((size_t)nwg * TX, TX), [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+            const int lid = (int)it.get_local_id(0);
+            const int sg = lid / 32;
+            const int lane = lid % 32;
+            int8_t * xq_b = reinterpret_cast<int8_t *>(xq_s.get_pointer().get());
+            const sub_group sgg = it.get_sub_group();
+            for (int g = sg; g < ng; g += RB) {
+                const int idx = g * 32 + lane;
+                float v = x[idx];
+                if (up) {
+                    v = silu_f(v) * up[idx];
+                }
+                const float mx = reduce_over_group(sgg, sycl::fabs(v), sycl::maximum<float>());
+                const float sc = mx > 0.f ? mx / 127.0f : 1.0f;
+                const float inv = 1.0f / sc;
+                const int qi = (int)sycl::round(v * inv);
+                const int8_t qv = (int8_t)sycl::max(-127, sycl::min(127, qi));
+                if (lane == 0) {
+                    sycl::half hsc(sc);
+                    uint16_t bits;
+                    __builtin_memcpy((void *)&bits, &hsc, sizeof(bits));
+                    asa_s[g] = bits;
+                }
+                xq_b[idx] = qv;
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+            const int row = (int)it.get_group(0) * RB + sg;
+            if (row >= total_rows) {
+                return;
+            }
+            int b = 0, s = 0, nr = sv[0].n_rows;
+            while (row >= b + nr && s + 1 < NS) {
+                b += nr;
+                s++;
+                nr = sv[s].n_rows;
+            }
+            const i8_grp_seg & S = sv[s];
+            const int n = row - b;
+            const int8_t * wrow = S.w8 + (size_t)n * K;
+            float acc = 0.f;
+            for (int g = lane; g < ng; g += 32) {
+                const uint4 w0 = *reinterpret_cast<const uint4 *>(wrow + (size_t)g * 32);
+                const uint4 w1 = *reinterpret_cast<const uint4 *>(wrow + (size_t)g * 32 + 16);
+                const int * xp = xq_s.get_pointer().get() + (size_t)g * 8;
+                int32_t qd = 0;
+                qd = dp4a_s8s8(xp[0], w0.x(), qd);
+                qd = dp4a_s8s8(xp[1], w0.y(), qd);
+                qd = dp4a_s8s8(xp[2], w0.z(), qd);
+                qd = dp4a_s8s8(xp[3], w0.w(), qd);
+                qd = dp4a_s8s8(xp[4], w1.x(), qd);
+                qd = dp4a_s8s8(xp[5], w1.y(), qd);
+                qd = dp4a_s8s8(xp[6], w1.z(), qd);
+                qd = dp4a_s8s8(xp[7], w1.w(), qd);
+                const float ma = w4_h2f(S.wsc[(size_t)g * S.n_rows + n]);
+                acc += w4_h2f(asa_s[g]) * ma * (float)qd;
+            }
+            const float tot = reduce_over_group(sgg, acc, plus<float>());
+            if (lane == 0) {
+                float v = S.alpha * tot;
+                if (S.residual) {
+                    v += S.residual[n];
+                }
+                if constexpr (POST_SILU) {
+                    v = silu_f(v * post_silu_scale);
+                }
+                S.out[n] = v;
+            }
+        });
+    });
+}
+
+void i8_grp_quant_gemv_fast_launch(queue & q, const i8_grp_seg * segs, int n_segs, int total_rows, const float * x,
+                                   const float * up, int K, float post_silu_scale) {
+    if (K <= 0 || (K % 32) != 0) {
+        return;
+    }
+    const int ng = K / 32;
+    if ((size_t)K + (size_t)ng * 2 > (size_t)si::dev::for_queue(q).slm.budget_bytes / 2) {
+        i8_grp_quant_gemv_launch(q, segs, n_segs, total_rows, x, up, K, post_silu_scale);
+        return;
+    }
+    const int rb = si::dev::for_queue(q).hw.max_work_group_size >= 1024 ? 32 : 16;
+    auto dispatch = [&](auto run) {
+        switch (n_segs) {
+        case 1: run(std::integral_constant<int, 1>{}); return;
+        case 2: run(std::integral_constant<int, 2>{}); return;
+        case 3: run(std::integral_constant<int, 3>{}); return;
+        case 4: run(std::integral_constant<int, 4>{}); return;
+        default: break;
+        }
+    };
+    if (post_silu_scale != 0.f) {
+        if (rb == 32) {
+            dispatch([&](auto ns) {
+                i8_grp_quant_gemv_fast_impl<32, decltype(ns)::value, true>(q, segs, total_rows, x, up, K, post_silu_scale);
+            });
+        } else {
+            dispatch([&](auto ns) {
+                i8_grp_quant_gemv_fast_impl<16, decltype(ns)::value, true>(q, segs, total_rows, x, up, K, post_silu_scale);
+            });
+        }
+        return;
+    }
+    if (rb == 32) {
+        dispatch([&](auto ns) {
+            i8_grp_quant_gemv_fast_impl<32, decltype(ns)::value, false>(q, segs, total_rows, x, up, K);
+        });
+    } else {
+        dispatch([&](auto ns) {
+            i8_grp_quant_gemv_fast_impl<16, decltype(ns)::value, false>(q, segs, total_rows, x, up, K);
+        });
+    }
+}
+
 // M == 1 decode, native u4: one launch for the call's activation quantizer and
 // all of its plain-u4 segments.  This is the u4 counterpart of
 // i8_grp_quant_gemv_launch and reproduces, step for step,

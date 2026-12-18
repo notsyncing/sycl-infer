@@ -696,6 +696,81 @@ Model weight bytes (decoded): **20.7 GB experts + 2.05 GB dense + 0.89 GB head =
     attention10 qkv 0.9 / rope 0.4 / core 3.7 / wo 0.5 ms (NOQSA wall 33.2 ms, phase sum
     23.2 ms, attention core 2.7 ms).
   
+  **2026-12-18 decode token-mixer round 6 — dense int8 GEMV / GDN / attention kernel
+  fast paths (2x A770, AOT Release `acm-g10`, oneDNN 2026.1, same `bench_tg` harness/env,
+  `bench_tg <gguf> <512|1024> 32 2 0-19:gpu.0,20-39:gpu.1`; OLD = all seven switches below
+  off, NEW = defaults on; processes alternating OLD/NEW, two processes per side, hash per
+  cell):**
+  * **Dense mixer int8 GEMV (`i8_grp_quant_gemv_fast_launch`, `PF_MIXER_GEMV_FAST`,
+    `PF_Q4_GN_GEMV_FAST`; bit-identical).** The 35B all-dense-int8 store converts every
+    dense Q8_0/F32 tensor, so the 35B mixer takes `gemm_i8_quant_group` /
+    `q4_gdn_norm_quant_gemv_launch`, not the raw `gemv_mix_q8_f32` path: the fast form
+    computes the integer group dot with `dp4a_s8s8` directly (the 0x80 bias XOR and the
+    128*sum(act) correction - and therefore the phase-1 integer group-sum reduction, the
+    xs plane and its SLM read/subtract - are algebraically redundant), reads the f16 weight
+    scale from the g-major plane directly instead of staging it in SLM (the work-group's
+    consecutive rows hit the same cache lines), and uses RB=32 work-groups on a 1024-thread
+    card (halving the redundant per-work-group activation quantization; RB=16 otherwise).
+    q4_gdn_norm_quant_gemv keeps the gated RMSNorm + per-32-group quantizer phase once per
+    work-group. Model-free unit tests: `i8_grp_quant_gemv_fast` is bit-identical to
+    `i8_grp_quant_gemv_launch` for 1/2/3/4 segments with/without `up` silu, residual and
+    post-silu scale (all four up/post combinations); `q4_gdn_mixer` cases `(h=8,d=128,N=33/17)` and `(h=3,d=64,N=5)` have
+    `max|diff|=0`. Standalone A770 microbench (alternating, 6 rounds): GDN qkv+gate+beta+alpha
+    group 115.0 -> 99.6 us/layer; attention qkv group 76.9 -> 70.6 us/layer; ssm_out shape
+    (K=4096,N=2048) 36.95 -> 31.2 us/layer; fused q4 gated_norm+ssm_out 41.9 -> 33.5 us/layer
+    (mean 48.4 -> 35.9). `PF_MIXER_GEMV_FAST=0` / `PF_Q4_GN_GEMV_FAST=0` restore the old
+    kernels (HC/shared callers keep `gemm_i8_quant_group`).
+  * **GDN conv (`PF_GDN_CONV_WG4`) and recurrence (`PF_GDN_SHARED_QK`); bit-identical.**
+    Decode conv (`!cross_row && n_real == 1 && kernel_size == 4 && head_k_dim == 128`) runs
+    a 128-thread work-group per channel group with one channel per thread; warp 0 recomputes
+    the exact `((v0^2+v2^2)+(v1^2+v3^2)) -> sg_sum` norm tree from SLM values, 4x the
+    parallelism of the 64-warp warp-per-group kernel (microbench 16.1 -> 9.3 us/layer;
+    `gdn_conv` unit test `max|diff|=7.45e-9`, state update exact). Decode float4 GDN stages
+    the work-group's q/k head in SLM once (the 8 warps cover one head's column groups) so the
+    redundant global q/k reads collapse from 4 MB/layer to ~0.5 MB; same dot4/fma4/sg_sum
+    order (microbench 34.25 -> 30.85 us/layer; `gdn_shared_qk` unit test tolerance PASS).
+    Other geometry/prefill/CPU paths fall back to the existing kernels.
+  * **Attention compute (`PF_ATTN_COMBINE_FAST`, `PF_Q4_ATTN_NSP_DEPTH`,
+    `PF_QK_NORM_SPLIT`).** `qk_norm_rope` now launches one 32-thread work-group per head
+    group instead of one `n_sg*32`-thread work-group per token (same arithmetic, bit-exact;
+    standalone 28.2 -> 13.5 us/layer). `attn_combine` now uses one work-group per
+    (head, 64/32-dim chunk), computes `exp(m_s-M)` once per split into SLM instead of in
+    every dimension thread, and (when the `[n_splits][G]` partial tile fits half the card's
+    SLM budget) streams the tile into SLM with L=min(16,max_wg/G) loader roles and runs the
+    exact sequential split accumulation from SLM (otherwise 4-way load prefetch). Bit-exact
+    against the old combine (unit test `attn_combine_fast` with nsp=13 covers the staged
+    path and the unroll tail, nsp=200 covers the direct-read path). The decode split count
+    now scales as `16*round(sqrt(max_nkv/64))` (48 at
+    513 keys, 64 at 1025) instead of 16 at both (`PF_Q4_ATTN_NSP_DEPTH=0` restores 16).
+    Microbench A770 f16 513 keys (core+combine): old nsp=16 76.4 us/layer -> nsp48 43.8
+    us/layer; 1025 keys old nsp=16 123.6 -> nsp64 57.5. This is the accepted reduction-split
+    change; greedy streams are identical at all measured cells: depth 512
+    `d9dad41601e82183`, depth 1024 `0d2b24dad5e83d3f` (also tg8 `d9405c7113a8ac6e`, tg16
+    `b4178eeedb8f3448`).
+  * **Full-model A/B (OLD -> NEW; best / mean ms/token):** depth 512 **26.7 / 26.85 ->
+    25.5 / 25.6** (-1.2 best, -1.25 mean, 37.4 -> 39.2 tok/s best), OLD cells `26.7/26.9`
+    and `26.7/26.8`, NEW `25.5/25.6` and `25.5/25.6`; depth 1024 **27.3 / 27.6 -> 25.6 / 25.95**
+    (-1.7 best, -1.65 mean), OLD `27.3/27.6` twice, NEW `25.7/26.0` and `25.6/25.9`; hashes
+    `d9dad41601e82183` (512) and `0d2b24dad5e83d3f` (1024) both sides. Leave-one-out
+    attribution (tg16 reps=1, single run/cell, same hash `b4178eeedb8f3448`, ±0.5 ms run
+    noise): OLD 27.4, all-on 26.1; off `PF_MIXER_GEMV_FAST` 27.0, `PF_Q4_GN_GEMV_FAST`
+    27.1, `PF_GDN_CONV_WG4` 27.4, `PF_GDN_SHARED_QK` 26.7, `PF_ATTN_COMBINE_FAST` 27.2,
+    `PF_QK_NORM_SPLIT` 26.9, `PF_Q4_ATTN_NSP_DEPTH` 27.1 - every switch is directionally a
+    win; the sum is dominated by the dense GEMV / q4-GEMV paths and the attention
+    combine+nsp pair (the latter interact strongly, hence the leave-one-out sum exceeds the
+    all-off delta).
+  * **Rejected / not applicable in this round:** bit-exact split-K for the ssm_out/wo shape
+    (RPW=16, SK=2 warps per row, stored int qd + sequential recompute) measured 34.9 us vs
+    RB=32 direct 31.2 us (extra barrier/terms + 2x phase-1 redundancy); RPW=8 SK=4 40.0 us;
+    per-lane `uint4` xq loads and K-unroll=2 neutral, transposed meta worse; GDN float4
+    C=2 (32.0 us) and C=4 (52 us) remain unshipped (C=1 shared is 30.85; decode stays
+    `c=1` via `cols_min`); attention split count 160/96 loses to 48/64 with the staged
+    combine; combine+wo fusion remains rejected from round 5 (not retried); `PF_Q4_NOQSA=1`
+    short-depth ~0.1 ms unchanged; the raw mixed Q8_0+F32 kernel `gemv_mix_q8_f32_kernel`
+    was inspected but is unreachable on this file (all dense tensors are converted to the
+    oneDNN int8 store; `PF_Q4_DNNL_DEC=0` throws because raw weights are not uploaded), so
+    its load-width/loop-latency opportunities could not be measured or validated here.
+
   **2026-12-18 decode tail/PLE round 5 — bit-exact BF16 PLE projection + decode M=1 down
   geometry (2x A770, AOT Release `acm-g10`, oneDNN 2026.1, same `bench_tg` config/command,
   depth 512 tg32 reps=1, `0-19:gpu.0,20-39:gpu.1`, KV f16):** the PLE projections are BF16

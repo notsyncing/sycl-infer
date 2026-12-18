@@ -1322,7 +1322,13 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
     // cap the separate quantize + i8_grp_gemv store path can be cheaper.  A/B
     // knob, default off.
     static const int gemv_fuse_maxn = si::env::i32("PF_Q4_GEMV_FUSE_MAXN", 0);
-    auto gemv = [&](int d, const wt & w, const float * x, int xs, float * out, int os, int tb_use, int nb_use) {
+    // PF_MIXER_GEMV_FAST: route the token-mixer decode GEMVs (gemv_many group
+    // and the attention wo projection) through the bit-identical fast grouped
+    // int8 kernel (signed dp4a, direct scale planes, RB=32).  0 restores the
+    // original i8_grp_quant_gemv_launch path for A/B.
+    static const bool mixer_gemv_fast = si::env::i32("PF_MIXER_GEMV_FAST", 1) != 0;
+    auto gemv = [&](int d, const wt & w, const float * x, int xs, float * out, int os, int tb_use, int nb_use,
+                    bool fast = false) {
         if (!w.data || abl_nogemv) {
             return;
         }
@@ -1339,7 +1345,9 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                 const float * o1[1] = {out};
                 const float * r1[1] = {nullptr};
                 const float a1[1] = {1.0f};
-                if (DF->gemm_i8_quant_group(x, nullptr, keys1, n1, o1, r1, a1, 1, w.K)) {
+                const bool fast_ok = fast && mixer_gemv_fast
+                                     && DF->gemm_i8_quant_group_fast(x, nullptr, keys1, n1, o1, r1, a1, 1, w.K);
+                if (fast_ok || DF->gemm_i8_quant_group(x, nullptr, keys1, n1, o1, r1, a1, 1, w.K)) {
                     return;
                 }
             }
@@ -1523,8 +1531,12 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                 fa[fe] = 1.0f;
                 fe++;
             }
-            if (ok && fe > 0 && DM->gemm_i8_quant_group(x, nullptr, fk, fn, fo, fr, fa, fe, fK)) {
-                return;
+            if (ok && fe > 0) {
+                const bool fast_ok = mixer_gemv_fast
+                                     && DM->gemm_i8_quant_group_fast(x, nullptr, fk, fn, fo, fr, fa, fe, fK);
+                if (fast_ok || DM->gemm_i8_quant_group(x, nullptr, fk, fn, fo, fr, fa, fe, fK)) {
+                    return;
+                }
             }
         }
         std::vector<int> raw_idx;
@@ -2792,7 +2804,22 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             }
             const int nsp_occ = (mode == 0) ? si::env::i32("PF_Q4_ATTN_NSP_MIN", 16)
                                               : si::env::i32("PF_Q4_ATTN_NSP_PF", 1);
-            int nsp = std::max(nsp_occ, (max_nkv + 511) / 512);
+            // PF_Q4_ATTN_NSP_DEPTH: scale the decode split count with depth
+            // (measured with the staged combine kernel: 48 at 513 keys, 64 at
+            // 1025; the core-time win exceeds the extra partials/combine).
+            // 0 restores the old (max_nkv+511)/512 schedule.
+            static const bool nsp_depth = si::env::i32("PF_Q4_ATTN_NSP_DEPTH", 1) != 0;
+            int nsp;
+            if (nsp_depth && mode == 0 && !is_cpu(dev)) {
+                // Optimum of core (A/nsp + C) + combine (B*nsp) scales as
+                // sqrt(depth): 48 at 513 keys, 64 at 1025 (measured with the
+                // staged combine kernel).
+                int k = (int)std::lround(std::sqrt(std::max(1, max_nkv) / 64.0));
+                if (k < 1) k = 1;
+                nsp = std::max(nsp_occ, 16 * k);
+            } else {
+                nsp = std::max(nsp_occ, (max_nkv + 511) / 512);
+            }
             int ns_cap = std::max(1, n_splits);
             if (mode != 0 && mp_ && mp_->policy.prefill_attn_splits > 0) {
                 ns_cap = std::min(ns_cap, mp_->policy.prefill_attn_splits);
@@ -2815,7 +2842,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             dbg_stats("attn_gated", dev, ATTN_OUT, (size_t)n_tok * hp.n_head * hp.head_dim, 0);
             }
             ph_t = ph0(dev);
-            gemv(dev, L.wo, ATTN_OUT, hp.n_head * hp.head_dim, b.block, n_embd, tb, nblocks);
+            gemv(dev, L.wo, ATTN_OUT, hp.n_head * hp.head_dim, b.block, n_embd, tb, nblocks, true);
             ph1(dev, ph_t, t_ao, true);
             if (const char * dp = si::env::str("PF_QSA_ATTN_DUMP")) {
                 static const int dl = si::env::i32("PF_QSA_ATTN_LAYER", 0);

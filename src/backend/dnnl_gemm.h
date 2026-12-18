@@ -309,6 +309,11 @@ struct dnnl_gemm {
     bool gemm_i8_quant_group(const float * x, const float * up, const void * const * keys, const int * n_rows,
                              const float * const * outs, const float * const * residuals, const float * alphas,
                              int n_segs, int K, float post_silu_scale = 0.0f);
+    // Bit-identical faster kernel for the same call group (i8_grp_quant_gemv_fast_launch);
+    // the token-mixer decode path selects it with PF_MIXER_GEMV_FAST.
+    bool gemm_i8_quant_group_fast(const float * x, const float * up, const void * const * keys, const int * n_rows,
+                                  const float * const * outs, const float * const * residuals, const float * alphas,
+                                  int n_segs, int K, float post_silu_scale = 0.0f);
     // The u4 counterpart: fused quantize + every plain-u4 segment of one M == 1
     // call in a single launch.  Bit-identical to quantize(do_split=true)
     // followed by one gemm_w4() per segment.  Returns false without launching

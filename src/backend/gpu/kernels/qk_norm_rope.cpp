@@ -176,18 +176,32 @@ void qk_norm_rope_launch(queue & q, float * qbuf, float * kbuf, float * vbuf, co
         constexpr bool I4 = std::is_same_v<KVT, uint8_t>;
         constexpr bool V8 = std::is_same_v<VVT, int8_t>;
         constexpr bool V4 = std::is_same_v<VVT, uint8_t>;
+        static const int split_wg_env = si::env::i32("PF_QK_NORM_SPLIT", 1);
+        const bool split_wg = split_wg_env != 0;
+        const size_t total_thr = (size_t)n_rows * n_real * n_sg * 32;
+        const size_t wg_size = split_wg ? 32 : (size_t)n_sg * 32;
         q.parallel_for(
-            nd_range<1>((size_t)n_rows * n_real * n_sg * 32, n_sg * 32),
+            nd_range<1>(total_thr, wg_size),
             [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
-                const int gid = it.get_group(0);
-                const int r = gid / n_real;
-                const int t = gid % n_real;
+                const int grp = (int)it.get_group(0);
+                int r, t, sg, lane;
+                if (split_wg) {
+                    sg = grp % n_sg;
+                    const int rt = grp / n_sg;
+                    r = rt / n_real;
+                    t = rt % n_real;
+                    lane = (int)it.get_local_id(0);
+                } else {
+                    r = grp / n_real;
+                    t = grp % n_real;
+                    const int lid = (int)it.get_local_id(0);
+                    sg = lid / 32;
+                    lane = lid % 32;
+                }
                 if (r >= info->n_rows || t >= row_nr(info, r) || !info->active[r]) {
                     return;
                 }
-                const int tid = it.get_local_id(0);
-                const int sg = tid / 32;
-                const int lane = tid % 32;
+                const int tid = sg * 32 + lane;
                 const int pos = info->pos[r] + t;
                 const int row = r * info->tpb + t;
                 const int32_t * table = tables + (size_t)info->slot[r] * max_blocks;
@@ -207,7 +221,7 @@ void qk_norm_rope_launch(queue & q, float * qbuf, float * kbuf, float * vbuf, co
                 // graph recording).  gid == 0 is row 0 / token 0, whose position is the
                 // chunk's first position, and n_real tells the chunk width, so
                 // `pos / (n_real * 32)` is the chunk index.
-                if (sum_kv && gid == 0 && tid == 0) {
+                if (sum_kv && grp == 0 && tid == 0) {
                     sum_kv[3 * sum_slot + 2] = (int64_t)info->pos[0];
                 }
                 if (sum_kv && sg >= n_head) {

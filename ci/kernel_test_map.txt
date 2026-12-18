@@ -44,6 +44,7 @@ i8_grp_gemv_launch = tests/backend/gpu/kernels/test_kernel_units_native.cpp
 i8_grp_gemv_rows_launch = tests/backend/gpu/kernels/test_kernel_units_native.cpp
 i8_grp_gemv_rows_multi_launch = tests/backend/gpu/kernels/test_kernel_units_native.cpp
 i8_grp_quant_gemv_launch = tests/backend/gpu/kernels/test_kernel_units_native.cpp
+i8_grp_quant_gemv_fast_launch = tests/backend/gpu/kernels/test_kernel_units_native.cpp
 q4_gdn_norm_quant_gemv_launch = tests/backend/gpu/kernels/test_kernel_units_native.cpp
 i8_row_gemv_launch = tests/engine/test_27b_prefill.cpp
 i8_row_gemv_multi_launch = tests/engine/test_27b_prefill.cpp

@@ -373,6 +373,114 @@ static void gdn_f4_kernel(queue & q, const float * conv_out, const float * alpha
         });
 }
 
+// Float4 decode recurrence with the work-group's q/k staged in SLM: a
+// 1024-thread work-group's 8 warps cover 8 consecutive column groups of one
+// head, so every warp was re-reading the same 1 KiB q/k.  The work-group loads
+// it once into SLM (per token) and every warp reads it from there; same
+// dot4 / fma4 / sg_sum order as gdn_f4_kernel, bit-identical.  Decode
+// (n_real == 1) only, with col_groups a multiple of WPW so a work-group never
+// spans two heads.
+template <int C, int WPW>
+static void gdn_f4_shared_kernel(queue & q, const float * conv_out, const float * alpha, const float * dt_bias,
+                                 const float * ssm_a, const float * beta, float * state, float * attn_out,
+                                 const step_info * info, int head_dim, int n_k_heads, int n_heads, int conv_dim,
+                                 float scale, int n_rows, int row0, int tpb_arg, int nreal_arg, pc_snap snap) {
+    const int col_groups = head_dim / C;
+    const int total_warps = n_heads * col_groups;
+    const int n_wg = (total_warps * n_rows + WPW - 1) / WPW;
+    const int k_off = n_k_heads * head_dim;
+    const int v_off = 2 * n_k_heads * head_dim;
+    q.submit([&](handler & h) {
+        local_accessor<float, 1> qk((size_t)2 * head_dim, h);
+        h.parallel_for(nd_range<1>((size_t)n_wg * WPW * 32, WPW * 32),
+                       [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+            const int tid = (int)it.get_local_id(0);
+            const int gid = (int)it.get_group(0) * WPW + tid / 32;
+            const int r = gid / total_warps;
+            const int rr = row0 + r;
+            const int wid = gid % total_warps;
+            const int lane = tid % 32;
+            if (rr >= info->n_rows || !info->active[rr]) {
+                return;
+            }
+            const int head = wid / col_groups;
+            const int col0 = (wid % col_groups) * C;
+            const int qk_head = head % n_k_heads;
+            const sub_group sgg = it.get_sub_group();
+            const int j0 = 4 * lane;
+            const int tpb = tpb_arg > 0 ? tpb_arg : info->tpb;
+            const int n_real = nreal_arg > 0 ? nreal_arg : row_nr(info, rr);
+            const int pc_on = info->pc_active;
+            const int pbase = info->pos[rr];
+            float * st = state + (size_t)info->slot[rr] * n_heads * head_dim * head_dim
+                         + ((size_t)head * head_dim + col0) * head_dim;
+            float4 s[C];
+#pragma unroll
+            for (int c = 0; c < C; c++) {
+                s[c] = *(const float4 *)(st + (size_t)c * head_dim + j0);
+            }
+            const float A = ssm_a[head];
+            const float * cor = conv_out + (size_t)rr * tpb * conv_dim;
+            const float * alr = alpha + (size_t)rr * tpb * n_heads;
+            const float * ber = beta + (size_t)rr * tpb * n_heads;
+            for (int t = 0; t < n_real; t++) {
+                if (t > 0) {
+                    it.barrier(sycl::access::fence_space::local_space);
+                }
+                for (int i = tid; i < 2 * head_dim; i += WPW * 32) {
+                    const size_t src = (size_t)(rr * tpb + t) * conv_dim + qk_head * head_dim
+                                    + (i < head_dim ? i : (k_off + i - head_dim));
+                    qk[i] = conv_out[src];
+                }
+                it.barrier(sycl::access::fence_space::local_space);
+                const float4 q4{qk[j0], qk[j0 + 1], qk[j0 + 2], qk[j0 + 3]};
+                const float4 k4{qk[head_dim + j0], qk[head_dim + j0 + 1], qk[head_dim + j0 + 2],
+                                qk[head_dim + j0 + 3]};
+                const float bt = sigmoid_f(ber[t * n_heads + head]);
+                const float sp = sycl::log(1.0f + sycl::exp(alr[t * n_heads + head] + dt_bias[head]));
+                const float g = sycl::exp(A * sp);
+                float del[C];
+#pragma unroll
+                for (int c = 0; c < C; c++) {
+                    const float vval = cor[(size_t)t * conv_dim + v_off + head * head_dim + col0 + c];
+                    const float kvv = sg_sum(dot4(s[c], k4), sgg);
+                    del[c] = (vval - g * kvv) * bt;
+                }
+                float at[C];
+#pragma unroll
+                for (int c = 0; c < C; c++) {
+                    s[c] = fma4(k4, del[c], mul4(s[c], g));
+                    at[c] = sg_sum(dot4(s[c], q4), sgg) * scale;
+                }
+                if (lane == 0) {
+#pragma unroll
+                    for (int c = 0; c < C; c++) {
+                        attn_out[((size_t)rr * tpb + t) * n_heads * head_dim + head * head_dim + col0 + c] = at[c];
+                    }
+                }
+                if (pc_on && (info->mtp_dt || (pbase + t + 1) % kBlockSize == 0)) {
+                    const int stt =
+                        info->pc_row_slot[(info->mtp_dt ? t : (pbase + t + 1) / kBlockSize) % kPcMapLen];
+                    if (stt >= 0) {
+                        float * dst = snap.base + (size_t)stt * snap.stride + snap.layer_off
+                                      + ((size_t)head * head_dim + col0) * head_dim;
+#pragma unroll
+                        for (int c = 0; c < C; c++) {
+                            *(float4 *)(dst + (size_t)c * head_dim + j0) = s[c];
+                        }
+                    }
+                }
+            }
+            if (!info->mtp_dry) {
+#pragma unroll
+                for (int c = 0; c < C; c++) {
+                    *(float4 *)(st + (size_t)c * head_dim + j0) = s[c];
+                }
+            }
+        });
+    });
+}
+
 // ---------------------------------------------------------------------------
 // Work-group-per-head GDN.  Every work-group owns one (row, head): all
 // head_dim/C column groups of that head are its warps, so the 1 KiB of q/k a
@@ -448,7 +556,7 @@ static void gdn_head_kernel(queue & q, const float * qkv_raw, float * conv_state
                 it.barrier();
 #pragma unroll 1
                 for (int i = lid; i < 2 * head_dim; i += wg) {
-                    const int src = (size_t)(rr * tpb + t) * conv_dim + qk_head * head_dim
+                    const size_t src = (size_t)(rr * tpb + t) * conv_dim + qk_head * head_dim
                                     + (i < head_dim ? i : (k_off + i - head_dim));
                     sh[i] = conv_out[src];
                 }
@@ -608,6 +716,100 @@ static void gdn_head_kernel(queue & q, const float * qkv_raw, float * conv_state
     });
 }
 
+// Decode fast path for the warp-per-group conv: one 128-thread work-group
+// (4 warps) per 128-channel group, one channel per thread (kernel_size == 4).
+// The original warp-per-group kernel has only 64 warps for conv_dim 8192 and
+// each lane serialises four channels + four silu; splitting the four 32-lane
+// slices across warps keeps the exact per-channel arithmetic and the exact
+// ((v0^2+v2^2)+(v1^2+v3^2)) -> sg_sum norm tree (recomputed by warp 0 from the
+// staged values) while giving the card 4x the parallelism (measured 1.7x).
+static void gdn_conv_wg4_kernel(queue & q, const float * qkv_raw, float * conv_state, const float * conv_w,
+                                float * conv_out, const step_info * info, int conv_dim, int head_k_dim,
+                                int n_k_heads, float eps, int n_rows, int n_real, int row0, int tpb_arg,
+                                bool update_state, pc_snap snap) {
+    const int n_groups = conv_dim / head_k_dim;
+    const int n_norm_groups = 2 * n_k_heads;
+    const int tpb = tpb_arg > 0 ? tpb_arg : info->tpb;
+    q.submit([&](handler & h) {
+        local_accessor<float, 1> vals(4 * 32, h);
+        local_accessor<float, 1> invs(1, h);
+        h.parallel_for(nd_range<1>((size_t)n_rows * n_real * n_groups * 128, 128),
+                       [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+            const int g = (int)it.get_group(0);
+            const int r = g / (n_real * n_groups);
+            const int t = (g / n_groups) % n_real;
+            const int grp = g % n_groups;
+            const int lid = (int)it.get_local_id(0);
+            const int k = lid / 32;
+            const int lane = lid % 32;
+            const int rr = row0 + r;
+            if (rr >= info->n_rows || t >= row_nr(info, rr) || !info->active[rr]) {
+                return;
+            }
+            const int row = rr * tpb + t;
+            const sub_group sgg = it.get_sub_group();
+            const int cb = grp * head_k_dim;
+            const int ch = cb + lane + 32 * k;
+            float acc = 0.f;
+#pragma unroll
+            for (int i = 0; i < 4; i++) {
+                const float wv = conv_w[(size_t)i + (size_t)4 * ch];
+                const int p = t + i - 3;
+                if (p >= 0) {
+                    acc += wv * qkv_raw[(size_t)(rr * tpb + p) * conv_dim + ch];
+                } else {
+                    acc += wv * conv_state[(size_t)info->slot[rr] * 3 * conv_dim
+                                           + (size_t)(p + 3) * conv_dim + ch];
+                }
+            }
+            float v = silu_f(acc);
+            if (grp < n_norm_groups) {
+                vals[k * 32 + lane] = v;
+                it.barrier(sycl::access::fence_space::local_space);
+                if (k == 0) {
+                    const float v0 = vals[0 * 32 + lane];
+                    const float v1 = vals[1 * 32 + lane];
+                    const float v2 = vals[2 * 32 + lane];
+                    const float v3 = vals[3 * 32 + lane];
+                    // exact 128-tree association: ((v0^2+v2^2) + (v1^2+v3^2))
+                    const float a = v0 * v0 + v2 * v2;
+                    const float b = v1 * v1 + v3 * v3;
+                    const float ss = sg_sum(a + b, sgg);
+                    if (lane == 0) {
+                        invs[0] = 1.0f / sycl::fmax(sycl::sqrt(ss), eps);
+                    }
+                }
+                it.barrier(sycl::access::fence_space::local_space);
+                v *= invs[0];
+            }
+            conv_out[(size_t)row * conv_dim + ch] = v;
+            if (update_state) {
+                const int end_tok = info->pos[rr] + 1;
+                const int cap = (info->pc_active && end_tok % kBlockSize == 0)
+                                    ? info->pc_row_slot[(end_tok / kBlockSize) % kPcMapLen]
+                                    : -1;
+                float * cstate = conv_state + (size_t)info->slot[rr] * 3 * conv_dim;
+                float * snapdst = cap >= 0
+                                      ? snap.base + (size_t)cap * snap.stride + snap.layer_off + snap.gdn_per
+                                      : nullptr;
+                const float old1 = cstate[(size_t)1 * conv_dim + ch];
+                const float old2 = cstate[(size_t)2 * conv_dim + ch];
+                const float x = qkv_raw[(size_t)row * conv_dim + ch];
+                if (!info->mtp_dry) {
+                    cstate[(size_t)0 * conv_dim + ch] = old1;
+                    cstate[(size_t)1 * conv_dim + ch] = old2;
+                    cstate[(size_t)2 * conv_dim + ch] = x;
+                }
+                if (snapdst) {
+                    snapdst[(size_t)0 * conv_dim + ch] = old1;
+                    snapdst[(size_t)1 * conv_dim + ch] = old2;
+                    snapdst[(size_t)2 * conv_dim + ch] = x;
+                }
+            }
+        });
+    });
+}
+
 // ---------------------------------------------------------------------------
 // Warp-per-group conv.  conv_l2_launch runs one 128-thread work-group per
 // (row, token, channel group) and reduces the q/k L2 norm with a 7-round SLM
@@ -627,6 +829,13 @@ void gdn_conv_launch(queue & q, const float * qkv_raw, float * conv_state, const
                      const step_info * info, int conv_dim, int kernel_size, int head_k_dim, int n_k_heads,
                      float eps, int n_rows, int n_real, int row0, int tpb_arg, bool cross_row,
                      bool update_state, pc_snap snap) {
+    static const bool wg4 = si::env::i32("PF_GDN_CONV_WG4", 1) != 0;
+    if (wg4 && !cross_row && n_real == 1 && kernel_size == 4 && head_k_dim == 128
+        && conv_dim % head_k_dim == 0 && si::dev::for_queue(q).hw.max_work_group_size >= 128) {
+        gdn_conv_wg4_kernel(q, qkv_raw, conv_state, conv_w, conv_out, info, conv_dim, head_k_dim, n_k_heads, eps,
+                            n_rows, n_real, row0, tpb_arg, update_state, snap);
+        return;
+    }
     const int n_groups = conv_dim / head_k_dim;
     const int n_norm_groups = 2 * n_k_heads;
     const int tpb = tpb_arg > 0 ? tpb_arg : info->tpb;
@@ -813,6 +1022,30 @@ void gdn_launch(queue & q, const float * conv_out, const float * alpha, const fl
         return e ? atoi(e) : -1;
     }();
     const bool f4 = (vec_mode < 0) ? (n_real < dp.shape.gdn_vec_max_rows) : (vec_mode != 0);
+    static const bool shared_qk_env = si::env::i32("PF_GDN_SHARED_QK", 1) != 0;
+    if (shared_qk_env && f4 && n_real == 1 && head_dim == 128 && wpw == 8) {
+        const int cc = (c == 1) ? 1 : (c == 2 ? 2 : 4);
+        const int cg = head_dim / cc;
+        if (cg >= wpw && cg % wpw == 0) {
+            switch (cc) {
+            case 1:
+                gdn_f4_shared_kernel<1, 8>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out, info,
+                                           head_dim, n_k_heads, n_heads, conv_dim, scale, n_rows, row0, tpb_arg,
+                                           nreal_arg, snap);
+                return;
+            case 2:
+                gdn_f4_shared_kernel<2, 8>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out, info,
+                                           head_dim, n_k_heads, n_heads, conv_dim, scale, n_rows, row0, tpb_arg,
+                                           nreal_arg, snap);
+                return;
+            default:
+                gdn_f4_shared_kernel<4, 8>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out, info,
+                                           head_dim, n_k_heads, n_heads, conv_dim, scale, n_rows, row0, tpb_arg,
+                                           nreal_arg, snap);
+                return;
+            }
+        }
+    }
     static const bool rowk_env = si::env::i32("PF_GDN_ROWK", 1) != 0;
     if (rowk_env && !f4 && head_dim == 128 && n_real >= 8 && wpw == 8) {
         gdn_row_kernel<8>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out, info, head_dim, n_k_heads,
