@@ -863,6 +863,65 @@ Model weight bytes (decoded): **20.7 GB experts + 2.05 GB dense + 0.89 GB head =
   `ci/kernel_test_map.txt` keeps the existing `i8_grp_quant_gemv_launch` /
   `q4_hc_combine_norm_launch` / `mtp_argmax_launch` rows and their tests cover the new
   geometries (tails, segment crossings, post-silu, tie-breaking).
+  **2026-12-18 decode router/down round 6 — real auto case-61 down, hoisted
+  grouped-down loads, rank-scan top-k, parallel CSR prefix and FFN-tail workgroup
+  sweep (2x A770, AOT Release `acm-g10`, oneDNN 2026.1, standard env
+  `PF_PREFIX_CACHE=0 PF_HEAD_U4=0 PF_MOE_DOWN_I8=0 PF_Q4_DEC_GRAPH=0`, layer map
+  `0-19:gpu.0,20-39:gpu.1`, command `dev/bench_tg <gguf> <depth> 32 1
+  0-19:gpu.0,20-39:gpu.1` (tg16: `512 16 1`), one process per cell, alternating
+  baseline/all-on pairs):** A/B env: baseline `PF_MOE_CFG_DEC=59
+  PF_MOE_DOWN_HOIST=0 PF_MOE_RT_RANK=0 PF_MOE_RT_CSRPAR=0`; all-on explicitly
+  `PF_MOE_CFG_DEC=61 PF_MOE_DOWN_HOIST=1 PF_MOE_RT_RANK=1 PF_MOE_RT_CSRPAR=1`.
+  The measured binary predates the default flip, so the explicit all-on env is
+  what the current auto-61/rank/hoist/CSRPAR defaults select on this geometry.
+  * **Auto M=1 down tile (default, bit-exact).**  The down launcher was passed
+    `top_k = 1` instead of the model's `k`, so the auto gate `n_pairs <= top_k`
+    was false on a one-token decode and the 32 Q5_K/Q6_K down layers silently
+    stayed on case 59 (M=2, 128-thread WG).  Passing `pair_top_k = k` makes
+    them take case 61 (`M=1, NSG=32, C=1`, 256-thread WG, 32 one-column
+    slices), the tile already measured in round 5 (where `PF_MOE_CFG_DEC=61`
+    measured -0.4-0.5 ms/token against the then-auto path whose down was still
+    case 59).  The current default now equals forced 61; in the fresh forced-59
+    vs forced-61 sweep below the move measures **27.7 -> 27.2 ms/token** at
+    depth 512 tg32 (-0.5 ms; forced 59 also holds gate/up at 59), same hash
+    `d9dad41601e82183`.
+  * **`PF_MOE_DOWN_HOIST=1` (default, bit-exact, auto/forced case 61 only).**
+    On that decode path the Q5_K/Q6_K grouped down kernel hoists the superblock
+    `qs/ql/qh` words (5 / 6 word loads per lane instead of 16 / 16) and the
+    12/16 scale bytes (3 / 4 word loads instead of 16 / 8 byte loads) out of the
+    eight-group loop; every per-group operand and the two sequential `fma`s per
+    group are unchanged, so output is bit-identical.  Model-free
+    `test_grouped_down_hoist` checks Q5_K and Q6_K bit-exact against the
+    unhoisted path and against the scalar dequant reference.  On top of auto 61:
+    **26.9** vs 27.2 (-0.3 ms), same hash.
+  * **`PF_MOE_RT_RANK=1` (default for n_expert<=256, top_k<=8; bit-exact).**
+    The rank-scan top-k's inner loop now batches the broadcast SLM loads eight
+    at a time (integer rank count, tie rule unchanged).  **26.5** vs 26.9
+    (-0.4 ms), same hash; `=0` restores the k-round warp selection, and the
+    512-expert/top-10 geometry keeps k rounds by default.
+  * **`PF_MOE_RT_CSRPAR=1` (default, bit-exact).**  The fused decode router's
+    CSR prefix is computed across the whole work-group (sub-group inclusive
+    scan + cross-warp offsets, parallel writes of `off/active/pair`) instead
+    of one thread's serial 256-expert loop and stores.  The CSR arrays are
+    bit-identical (`test_moe_kernels` A/Bs rank, CSR-par and both fused vs the
+    old path).  On top of hoist+rank: **25.3** vs 26.5 (-1.2 ms), same hash.
+  * **Combined alternating A/B:** depth 512 tg32 baseline (forced case 59,
+    other switches off) **27.7, 27.7** vs all-on **25.3, 25.3 ms/token**
+    (-2.4 ms, -8.7%) in two alternating pairs, hash `d9dad41601e82183`; depth
+    512 tg16 **28.1** vs **25.6** (hash `b4178eeedb8f3448`); depth 1024 tg32
+    **28.6, 28.6** vs **26.1-26.2** (hash `0d2b24dad5e83d3f`; -2.4-2.5 ms,
+    -8.5%).  All stream hashes are unchanged.
+  * **Explored and rejected:** temporarily widening the FFN-tail kernel
+    work-group to 64 and 128 threads in an earlier reps=2 alternating sweep on
+    the same box measured 25.2-25.4 vs 25.0-25.1 ms/token (slower; reverted,
+    default stays 256); the existing one-lane-per-group Q5_1 down
+    (`PF_Q4_Q5_LANE=1`) measured 25.8-25.9 vs 25.0-25.1 with the same hash
+    (slower on this 35B decode because the 8-lane split already has the higher
+    occupancy; stays default off); a fused grouped-down+reduce tail was designed
+    (warp per routed pair, 4-column blocks, weighted sum in rank order in SLM)
+    but not shipped in this round — the remaining tail is one 8-workgroup
+    reduce plus the 64 KiB/layer `A.acc` traffic, which is smaller than the
+    router/CSR win already captured, and it would need a full AOT relink to A/B.
 * **u4 gate/up at 1M is capacity-gated, not a policy switch.**  Repacking Q4_K gate/up into the
   fused u4 store grows it from 0.5625 to 0.625 B/weight (~11%): on 2x16GB with the fixed 1M i4
   KV pool, dense int8 store, staged QSA pools and the full-residency hot bank it asked +640/+384

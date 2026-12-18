@@ -396,6 +396,115 @@ static void test_native_down(queue & q) {
 }
 
 // ---------------------------------------------------------------------------
+// PF_MOE_DOWN_HOIST: the decode grouped-down fast path hoists the superblock
+// qs/ql/qh words out of the eight-group loop.  It must be bit-identical to the
+// baseline operands (same per-lane fma order) for both Q5_K and Q6_K down, and
+// match the scalar dequant reference.
+static void test_grouped_down_hoist(queue & q) {
+    const int K = 256, N = 32, n_expert = 1, n_pairs = 1, ng = K / 32;
+    const int nsb = K / 256;
+    std::vector<float> x((size_t)K);
+    for (size_t i = 0; i < x.size(); i++) x[i] = rnd((int)i + 1700);
+    act a = make_act(x, K);
+    int32_t * d_off = dalloc<int32_t>(q, 2), *d_pair = dalloc<int32_t>(q, 1), *d_act = dalloc<int32_t>(q, 1),
+            *d_nact = dalloc<int32_t>(q, 1), *d_smap = dalloc<int32_t>(q, n_expert);
+    up(q, d_off, std::vector<int32_t>{0, 1});
+    up(q, d_pair, std::vector<int32_t>{0});
+    up(q, d_act, std::vector<int32_t>{0});
+    up(q, d_nact, std::vector<int32_t>{1});
+    up(q, d_smap, std::vector<int32_t>{0});
+    int8_t * d_xq = dalloc<int8_t>(q, K);
+    uint16_t * d_asa = dalloc<uint16_t>(q, ng);
+    float * d_xs = dalloc<float>(q, ng);
+    up(q, d_xq, a.xq); up(q, d_asa, a.asa); up(q, d_xs, a.xs);
+    float * d_acc0 = dalloc<float>(q, N), *d_acc1 = dalloc<float>(q, N);
+
+    // Q5_K (type 13)
+    {
+        std::vector<block_q5_K> blk((size_t)N * nsb);
+        for (size_t i = 0; i < blk.size(); i++) {
+            blk[i].d = ggml_float_to_half(0.004f * (float)((i % 5) + 1));
+            blk[i].dmin = ggml_float_to_half(0.001f * (float)((i % 3) + 1));
+            for (int j = 0; j < K_SCALE_SIZE; j++) blk[i].scales[j] = (uint8_t)(0x11 + 7 * j + i);
+            for (int j = 0; j < QK_K / 8; j++) blk[i].qh[j] = (uint8_t)((i * 29 + j * 7) & 0xFF);
+            for (int j = 0; j < QK_K / 2; j++) blk[i].qs[j] = (uint8_t)((i * 37 + j * 11) & 0xFF);
+        }
+        const size_t plane = blk.size() * sizeof(block_q5_K);
+        uint8_t * d_bank = dalloc<uint8_t>(q, plane);
+        up(q, d_bank, std::vector<uint8_t>((const uint8_t *)blk.data(), (const uint8_t *)blk.data() + plane));
+        setenv("PF_MOE_DOWN_HOIST", "0", 1);
+        up(q, d_acc0, std::vector<float>(N, -7.f)); up(q, d_acc1, std::vector<float>(N, -7.f));
+        const bool ok0 = moe_grp_down_launch(q, d_bank, d_smap, plane, d_off, d_pair, d_act, d_nact, 1, n_expert,
+                                             n_pairs, d_xq, d_asa, d_xs, d_acc0, N, N, K, 13, true, 1);
+        setenv("PF_MOE_DOWN_HOIST", "1", 1);
+        const bool ok1 = moe_grp_down_launch(q, d_bank, d_smap, plane, d_off, d_pair, d_act, d_nact, 1, n_expert,
+                                             n_pairs, d_xq, d_asa, d_xs, d_acc1, N, N, K, 13, true, 1);
+        unsetenv("PF_MOE_DOWN_HOIST");
+        std::vector<float> g0(N), g1(N);
+        dn(q, g0, d_acc0); dn(q, g1, d_acc1);
+        const bool eq = g0.size() == g1.size() && std::memcmp(g0.data(), g1.data(), N * 4) == 0;
+        std::vector<float> w((size_t)N * K), exp(N, 0.f);
+        for (int n = 0; n < N; n++) {
+            dequantize_block_q5_K(&blk[(size_t)n * nsb], w.data() + (size_t)n * K);
+            double s = 0;
+            for (int k = 0; k < K; k++) {
+                s += (double)w[(size_t)n * K + k] * (double)a.xq[k] *
+                     (double)ggml_half_to_float(a.asa[(size_t)k / 32]);
+            }
+            exp[n] = (float)s;
+        }
+        bool orok = true;
+        for (int n = 0; n < N; n++) orok = orok && std::fabs(g1[n] - exp[n]) <= 2e-3f * std::max(1.f, std::fabs(exp[n]));
+        printf("grouped Q5_K down hoist %s (launch=%d/%d)\n", ok0 && ok1 && eq && orok ? "OK (bit-exact)" : "FAIL",
+               (int)ok0, (int)ok1);
+        if (!(ok0 && ok1 && eq && orok)) g_fail++;
+        free(d_bank, q);
+    }
+    // Q6_K (type 14)
+    {
+        std::vector<block_q6_K> blk((size_t)N * nsb);
+        for (size_t i = 0; i < blk.size(); i++) {
+            blk[i].d = ggml_float_to_half(0.003f * (float)((i % 4) + 1));
+            for (int j = 0; j < QK_K / 2; j++) blk[i].ql[j] = (uint8_t)((i * 41 + j * 13) & 0xFF);
+            for (int j = 0; j < QK_K / 4; j++) blk[i].qh[j] = (uint8_t)((i * 17 + j * 5) & 0xFF);
+            for (int j = 0; j < QK_K / 16; j++) blk[i].scales[j] = (int8_t)((int)((i + j) % 9) - 4);
+        }
+        const size_t plane = blk.size() * sizeof(block_q6_K);
+        uint8_t * d_bank = dalloc<uint8_t>(q, plane);
+        up(q, d_bank, std::vector<uint8_t>((const uint8_t *)blk.data(), (const uint8_t *)blk.data() + plane));
+        setenv("PF_MOE_DOWN_HOIST", "0", 1);
+        up(q, d_acc0, std::vector<float>(N, -7.f)); up(q, d_acc1, std::vector<float>(N, -7.f));
+        const bool ok0 = moe_grp_down_launch(q, d_bank, d_smap, plane, d_off, d_pair, d_act, d_nact, 1, n_expert,
+                                             n_pairs, d_xq, d_asa, d_xs, d_acc0, N, N, K, 14, true, 1);
+        setenv("PF_MOE_DOWN_HOIST", "1", 1);
+        const bool ok1 = moe_grp_down_launch(q, d_bank, d_smap, plane, d_off, d_pair, d_act, d_nact, 1, n_expert,
+                                             n_pairs, d_xq, d_asa, d_xs, d_acc1, N, N, K, 14, true, 1);
+        unsetenv("PF_MOE_DOWN_HOIST");
+        std::vector<float> g0(N), g1(N);
+        dn(q, g0, d_acc0); dn(q, g1, d_acc1);
+        const bool eq = std::memcmp(g0.data(), g1.data(), N * 4) == 0;
+        std::vector<float> w((size_t)N * K), exp(N, 0.f);
+        for (int n = 0; n < N; n++) {
+            dequantize_block_q6_K(&blk[(size_t)n * nsb], w.data() + (size_t)n * K);
+            double s = 0;
+            for (int k = 0; k < K; k++) {
+                s += (double)w[(size_t)n * K + k] * (double)a.xq[k] *
+                     (double)ggml_half_to_float(a.asa[(size_t)k / 32]);
+            }
+            exp[n] = (float)s;
+        }
+        bool orok = true;
+        for (int n = 0; n < N; n++) orok = orok && std::fabs(g1[n] - exp[n]) <= 2e-3f * std::max(1.f, std::fabs(exp[n]));
+        printf("grouped Q6_K down hoist %s (launch=%d/%d)\n", ok0 && ok1 && eq && orok ? "OK (bit-exact)" : "FAIL",
+               (int)ok0, (int)ok1);
+        if (!(ok0 && ok1 && eq && orok)) g_fail++;
+        free(d_bank, q);
+    }
+    free(d_off, q); free(d_pair, q); free(d_act, q); free(d_nact, q); free(d_smap, q);
+    free(d_xq, q); free(d_asa, q); free(d_xs, q); free(d_acc0, q); free(d_acc1, q);
+}
+
+// ---------------------------------------------------------------------------
 static void test_grouped_gate_up(queue & q) {
     const int K = 256, N = 64; // one superblock per row, N a whole tile
     const size_t row_bytes = quant_row_bytes(12, K);
@@ -1738,6 +1847,7 @@ int main() {
         test_native_down(q);
         test_grouped_gate_up(q);
         test_grouped_gate_up_iq4xs(q);
+        test_grouped_down_hoist(q);
         test_row_gemv(q);
         test_row_gate_up(q);
         test_gemv_mix_and_kv(q);

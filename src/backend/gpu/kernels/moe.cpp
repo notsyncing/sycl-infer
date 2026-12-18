@@ -710,14 +710,17 @@ static sycl::event moe_router_softmax_topk(queue & q, float * logits, int n_tok,
                                            int32_t * active = nullptr, int32_t * nactive = nullptr,
                                            int32_t * pair = nullptr, int n_pairs = 0) {
     constexpr int NSG = WG / 32;
-    // PF_MOE_RT_RANK=1 keeps the O(n_expert^2) rank scan (a lane per expert,
-    // each counting how many beat it) for the A/B.  Default: k rounds of
-    // (max, ties to the lower index) over the whole row - the same ordering by
-    // construction, but O(k * n_expert / WG + k * log) instead of n_expert
-    // sequential steps on one EU.  On this model (n_expert 512, top_k 10) the
-    // rank scan is 512 steps of 16 warps on a single EU and measures 0.079 ms;
-    // it is 3.4 ms/token across the 43 banked layers.
-    const bool rank_scan = si::env::flag("PF_MOE_RT_RANK");
+    // PF_MOE_RT_RANK selects the exact top-k algorithm: the O(n_expert^2) rank
+    // scan (a thread per expert counts how many beat it) vs k rounds of
+    // (max, ties to the lower index) on one warp.  Both produce identical
+    // ids/weights by construction (the rank is an integer count and the tie
+    // rule is the same).  The rank scan's inner loop batches the broadcast SLM
+    // loads in groups of eight; on the 35B (256 experts, top-k 8) that measured
+    // 26.1 vs 26.5 ms/token at depth 512 (same stream hash), so it is the
+    // default for that geometry.  On the larger 104 GiB geometry (512 experts,
+    // top-k 10) the rank scan was slower historically (0.079 vs 0.040 ms), so
+    // the default stays k rounds there; =0/1 overrides either way.
+    const bool rank_scan = si::env::i32("PF_MOE_RT_RANK", (n_expert <= 256 && top_k <= 8) ? 1 : 0) != 0;
     // Phase ablation for the device-time probe (wrong results by design; the
     // outputs stay in range so the engine keeps running).  This is how the
     // fused kernel's ~40 us serial chain is attributed: 1 = skip exp,
@@ -738,11 +741,17 @@ static sycl::event moe_router_softmax_topk(queue & q, float * logits, int n_tok,
     // 0.0627 -> 0.0582 ms/layer, generated text byte-identical.
     static const bool fast_c = si::env::i32("PF_MOE_RT_FAST", 1) != 0;
     const bool fast = fast_c;
+    // PF_MOE_RT_CSRPAR (default on): the fused decode CSR prefix runs across
+    // all WG threads (warp scan + cross-warp offsets) and writes off/active/
+    // pair in parallel instead of one thread's serial n_expert loop and stores.
+    // Bit-identical off/cur/active/pair; constructed-by-hand and A/B-tested.
+    const bool csr_par = si::env::i32("PF_MOE_RT_CSRPAR", 1) != 0;
     const bool fuse_csr = FUSE_CSR;
     const int q_ng = FUSE_CSR ? (n_embd_q / 32) : 0;
     return q.submit([&](handler & h) {
         local_accessor<float, 1> pl((size_t)n_expert, h);
         local_accessor<float, 1> red((size_t)NSG + 1, h);
+        local_accessor<int32_t, 1> ired((size_t)(FUSE_CSR ? NSG + 1 : 1), h);
         local_accessor<float, 1> wl((size_t)top_k, h);
         local_accessor<int32_t, 1> sel((size_t)(FUSE_CSR ? top_k : 1), h);
         local_accessor<int32_t, 1> hist((size_t)(FUSE_CSR ? n_expert : 1), h);
@@ -845,7 +854,23 @@ static sycl::event moe_router_softmax_topk(queue & q, float * logits, int n_tok,
                 for (int e = tid; e < n_expert; e += WG) {
                     const float pe = pl[e];
                     int rank = 0;
-                    for (int f = 0; f < n_expert; f++) {
+                    int f = 0;
+                    // The rank is an integer count, so the comparison order is
+                    // free; batching the broadcast SLM loads overlaps them
+                    // without changing any selected id or weight.
+                    for (; f + 8 <= n_expert; f += 8) {
+                        const float p0 = pl[f + 0], p1 = pl[f + 1], p2 = pl[f + 2], p3 = pl[f + 3];
+                        const float p4 = pl[f + 4], p5 = pl[f + 5], p6 = pl[f + 6], p7 = pl[f + 7];
+                        rank += (p0 > pe || (p0 == pe && f + 0 < e));
+                        rank += (p1 > pe || (p1 == pe && f + 1 < e));
+                        rank += (p2 > pe || (p2 == pe && f + 2 < e));
+                        rank += (p3 > pe || (p3 == pe && f + 3 < e));
+                        rank += (p4 > pe || (p4 == pe && f + 4 < e));
+                        rank += (p5 > pe || (p5 == pe && f + 5 < e));
+                        rank += (p6 > pe || (p6 == pe && f + 6 < e));
+                        rank += (p7 > pe || (p7 == pe && f + 7 < e));
+                    }
+                    for (; f < n_expert; f++) {
                         const float pf = pl[f];
                         if (pf > pe || (pf == pe && f < e)) {
                             rank++;
@@ -981,7 +1006,42 @@ static sycl::event moe_router_softmax_topk(queue & q, float * logits, int n_tok,
                     hist[sel[r]] = r;
                 }
                 it.barrier();
-                if (tid == 0) {
+                if (csr_par && n_expert <= WG) {
+                    const int bit = (tid < n_expert && hist[tid] >= 0) ? 1 : 0;
+                    int inc = bit;
+#pragma unroll
+                    for (int off_s = 1; off_s < 32; off_s <<= 1) {
+                        const int v = sycl::shift_group_right(sgg, inc, (uint32_t)off_s);
+                        if (lane >= off_s) {
+                            inc += v;
+                        }
+                    }
+                    if (lane == 31) {
+                        ired[sg] = inc;
+                    }
+                    it.barrier();
+                    int warp_base = 0, total = 0;
+                    for (int s = 0; s < NSG; s++) {
+                        const int wv = ired[s];
+                        if (s < sg) {
+                            warp_base += wv;
+                        }
+                        total += wv;
+                    }
+                    const int excl = warp_base + (inc - bit);
+                    if (tid < n_expert) {
+                        off[tid] = excl;
+                        if (bit) {
+                            active[excl] = tid;
+                            pair[excl] = hist[tid];
+                        }
+                    }
+                    if (tid == 0) {
+                        off[n_expert] = total;
+                        active[total] = -1;
+                        nactive[0] = total;
+                    }
+                } else if (tid == 0) {
                     int run = 0, na = 0;
                     for (int e = 0; e < n_expert; e++) {
                         const int rank = hist[e];
@@ -1862,7 +1922,8 @@ static inline uint32_t moe_dp4a_w(const char * sb, int gb, int lane) {
 // with ONE coalesced 32-lane load, then the eight groups (and all M rows) replay
 // from SLM: half the weight traffic, no register hold, M-able.  Q4_K only (the
 // qs layout this cache assumes), KC==0, prefill (non-decode).
-template <uint32_t QT, int FUSE, int M, int C, int NSG, int HOIST = 1, int KC = 0, int SB128 = 0, int COAL = 0>
+template <uint32_t QT, int FUSE, int M, int C, int NSG, int HOIST = 1, int KC = 0, int SB128 = 0, int COAL = 0,
+          int HLOAD = 0>
 static void moe_grp_impl(queue & q, const char * w0, const char * w1, size_t plane0, size_t plane1,
                          const int32_t * slot_map, const int32_t * off, const int32_t * pair,
                          const int32_t * active, const int32_t * n_active, int n_act_max, int n_expert,
@@ -2275,6 +2336,92 @@ static void moe_grp_impl(queue & q, const char * w0, const char * w1, size_t pla
                                     acc[m][f][c] = sycl::fma(-Ah * mnh[f][c], (float)sh, acc[m][f][c]);
                                 }
                             }
+                        }
+                    } else if constexpr (HLOAD && FUSE == 1 && M == 1 && C == 1 && (QT == 13 || QT == 14)) {
+                        // Decode grouped-down fast path: the qs/ql/qh words of a
+                        // superblock are lane-invariant across the eight 32-value
+                        // groups (Q5_K: one qh word serves all 8 groups and one qs
+                        // word serves both nibble groups; Q6_K: two ql and one qh
+                        // word per 128-value half), so load them once per
+                        // superblock and decode the same per-group operands in the
+                        // same gg order.  Every operand and every fma is identical
+                        // to moe_dp4a_w/moe_grp_sc below, hence bit-identical.
+                        const char * sbp = sbbase[0][0];
+                        const float d0 = dv[0][0], dm0 = dmv[0][0];
+                        const int trow = trowv[0];
+                        uint32_t wq8[8];
+                        float dsc8[8], dmn8[8];
+                        if constexpr (QT == 13) {
+                            const auto * xb = (const block_q5_K *)sbp;
+                            const uint32_t hw = *reinterpret_cast<const uint32_t *>(xb->qh + (lane << 2));
+                            uint32_t qs4[4];
+#pragma unroll
+                            for (int pk = 0; pk < 4; pk++) {
+                                qs4[pk] = *reinterpret_cast<const uint32_t *>(xb->qs + (pk << 5) + (lane << 2));
+                            }
+                            // 12 scale bytes are shared by all eight groups; load
+                            // them as three words and unpack each group's pair in the
+                            // same get_scale_min_k4 way (2 byte loads per group ->
+                            // 3 word loads per superblock).
+                            uint32_t sw[3];
+#pragma unroll
+                            for (int w = 0; w < 3; w++) {
+                                sw[w] = *reinterpret_cast<const uint32_t *>(xb->scales + w * 4);
+                            }
+                            auto sbyte = [&](int idx) -> uint32_t {
+                                return (sw[idx >> 2] >> (8 * (idx & 3))) & 0xFFu;
+                            };
+#pragma unroll
+                            for (int gg = 0; gg < 8; gg++) {
+                                const uint32_t v = qs4[gg >> 1];
+                                const uint32_t b = (gg & 1) ? ((v >> 4) & 0x0F0F0F0Fu) : (v & 0x0F0F0F0Fu);
+                                wq8[gg] = b | (((hw >> gg) & 0x01010101u) << 4);
+                                uint32_t sc, mn;
+                                if (gg < 4) {
+                                    sc = sbyte(gg) & 63u;
+                                    mn = sbyte(gg + 4) & 63u;
+                                } else {
+                                    sc = (sbyte(gg + 4) & 0xFu) | ((sbyte(gg - 4) >> 6) << 4);
+                                    mn = (sbyte(gg + 4) >> 4) | ((sbyte(gg) >> 6) << 4);
+                                }
+                                dsc8[gg] = d0 * (float)sc;
+                                dmn8[gg] = dm0 * (float)mn;
+                            }
+                        } else {
+                            const auto * xb = (const block_q6_K *)sbp;
+                            const int l = lane << 2;
+                            const uint32_t q0 = *reinterpret_cast<const uint32_t *>(xb->ql + l);
+                            const uint32_t q1 = *reinterpret_cast<const uint32_t *>(xb->ql + 32 + l);
+                            const uint32_t q2 = *reinterpret_cast<const uint32_t *>(xb->ql + 64 + l);
+                            const uint32_t q3 = *reinterpret_cast<const uint32_t *>(xb->ql + 96 + l);
+                            const uint32_t h0 = *reinterpret_cast<const uint32_t *>(xb->qh + l);
+                            const uint32_t h1 = *reinterpret_cast<const uint32_t *>(xb->qh + 32 + l);
+#pragma unroll
+                            for (int gg = 0; gg < 8; gg++) {
+                                const int hh = gg >> 2, g0 = gg & 3;
+                                const uint32_t ql = hh ? ((g0 & 1) ? q3 : q2) : ((g0 & 1) ? q1 : q0);
+                                const uint32_t qh = hh ? h1 : h0;
+                                const uint32_t n =
+                                    (g0 >> 1) ? ((ql >> 4) & 0x0F0F0F0Fu) : (ql & 0x0F0F0F0Fu);
+                                const uint32_t t = (qh >> (2 * g0)) & 0x03030303u;
+                                wq8[gg] = n | ((t << 4) & 0x30303030u);
+                                // block_q6_K is 210 bytes, so a superblock's 16
+                                // scale bytes are 4-byte aligned only for even
+                                // superblocks; keep the byte-wise scale decode
+                                // here rather than an unaligned word load.
+                                moe_grp_sc<QT>(sbp, gg, lane, d0, dm0, dsc8[gg], dmn8[gg]);
+                            }
+                        }
+#pragma unroll
+                        for (int gg = 0; gg < 8; gg++) {
+                            const int g = koff / 32 + sbi * 8 + gg;
+                            const uint32_t xa = *reinterpret_cast<const uint32_t *>(
+                                xq + (size_t)trow * (size_t)K + (size_t)g * 32 + (size_t)lane * 4);
+                            const float A = moe_h2f(asa[(size_t)trow * (size_t)ng + g]);
+                            const float asl = -A * (float)dp4a_s8u8(xa, 0x01010101u, 0);
+                            const int32_t q = dp4a_s8u8(xa, wq8[gg], 0);
+                            acc[0][0][0] = sycl::fma(A * dsc8[gg], (float)q, acc[0][0][0]);
+                            acc[0][0][0] = sycl::fma(asl, dmn8[gg], acc[0][0][0]);
                         }
                     } else {
     #pragma unroll
@@ -3073,16 +3220,44 @@ bool moe_grp_gate_up_launch(queue & q, const void * gbank, const void * ubank, c
 bool moe_grp_down_launch(queue & q, const void * dbank, const int32_t * slot_map, size_t slot_db, const int32_t * off,
                          const int32_t * pair, const int32_t * active, const int32_t * n_active, int n_act_max,
                          int n_expert, int n_pairs, const int8_t * xq, const uint16_t * asa, const float * xs, float * acc,
-                         int acc_stride, int n_embd, int n_ff_exp, uint32_t dtype, bool dec) {
+                         int acc_stride, int n_embd, int n_ff_exp, uint32_t dtype, bool dec, int pair_top_k) {
     const char * d = (const char *)dbank;
     const bool flat = si::env::i32("PF_MOE_FLAT_DOWN", 0) != 0;
     // PF_MOE_PERSIST: work-stealing grid.  Read here, ONCE per process, and passed
     // as a kernel argument - reading an env var inside a kernel body is the trap
     // this file already records ("reading env inside a kernel").
     static const int persist_env = si::env::i32("PF_MOE_PERSIST", 0);
+    // PF_MOE_DOWN_HOIST (A/B): hoist the superblock qs/ql/qh words out of the
+    // eight-group loop on the decode M=1 geometry (see HLOAD in moe_grp_impl).
+    // The operands and fma order are identical to the baseline path; only the
+    // redundant reloads are removed.
+    const bool down_hoist = si::env::i32("PF_MOE_DOWN_HOIST", 1) != 0;
+    if (down_hoist && dec && !flat && persist_env == 0 && n_pairs > 0 && n_expert > 0 &&
+        (n_ff_exp % 256) == 0 && (n_embd % 32) == 0) {
+        const int cfg_resolved = moe_cfg_for(q, true, true);
+        // Only the auto-61 / forced-61 geometry takes this specialization; the
+        // forced 59 (M=2) tile and any other shape keep the generic dispatch.
+        const bool cfg61 = cfg_resolved == 61 ||
+                           (cfg_resolved == 0 && n_pairs <= pair_top_k);
+        if (cfg61) {
+            switch (dtype) {
+            case 13:
+                moe_grp_impl<13, 1, 1, 1, 32, 1, 0, 0, 0, 1>(
+                    q, d, nullptr, slot_db, 0, slot_map, off, pair, active, n_active, n_act_max, n_expert, n_pairs,
+                    false, xq, asa, xs, acc, acc_stride, n_ff_exp, n_embd, pair_top_k, false);
+                return true;
+            case 14:
+                moe_grp_impl<14, 1, 1, 1, 32, 1, 0, 0, 0, 1>(
+                    q, d, nullptr, slot_db, 0, slot_map, off, pair, active, n_active, n_act_max, n_expert, n_pairs,
+                    false, xq, asa, xs, acc, acc_stride, n_ff_exp, n_embd, pair_top_k, false);
+                return true;
+            default: break;
+            }
+        }
+    }
 #define SI_MOE_GRP_D(QT)                                                                                                   \
     moe_grp_go<1, QT>(q, d, nullptr, slot_db, 0, slot_map, off, pair, active, n_active, n_act_max, n_expert, n_pairs, \
-                      flat, xq, asa, xs, acc, acc_stride, n_ff_exp, n_embd, 1, persist_env != 0, dec)
+                      flat, xq, asa, xs, acc, acc_stride, n_ff_exp, n_embd, pair_top_k, persist_env != 0, dec)
     switch (dtype) {
     case 12: return SI_MOE_GRP_D(12);
     case 13: return SI_MOE_GRP_D(13);

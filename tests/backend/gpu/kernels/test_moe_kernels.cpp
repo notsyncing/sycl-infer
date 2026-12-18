@@ -287,6 +287,10 @@ static int test_router_topk_split(queue & q) {
 
 static int test_decode_fusions(queue & q) {
     int fails = 0;
+    // Pin the pre-change router selection/CSR baseline for the bit-exact A/B
+    // below; the default is the faster unrolled rank scan + parallel CSR.
+    setenv("PF_MOE_RT_RANK", "0", 1);
+    setenv("PF_MOE_RT_CSRPAR", "0", 1);
     const int rows = 3, N = 96, ng = N / 32;
     std::vector<float> gu((size_t)rows * 2 * N), h((size_t)rows * N), eh((size_t)rows * N);
     for (size_t i = 0; i < gu.size(); i++) gu[i] = std::sin((float)i * 0.7f) * 1.5f;
@@ -383,6 +387,48 @@ static int test_decode_fusions(queue & q) {
                h_nact == h_nact2 && h_pair == h_pair2 && h_qx1 == h_qx2 && h_asa1 == h_asa2 && h_xs1 == h_xs2;
     printf("router decode CSR+quant fused %s (fused=%d)\n", rok ? "OK" : "FAIL", (int)fused);
     if (!rok) fails++;
+    // A/B the bit-exact router variants on the same input: the unrolled rank
+    // scan (PF_MOE_RT_RANK) and the parallel CSR prefix (PF_MOE_RT_CSRPAR)
+    // must reproduce ids/wts/logits/activation-quant/CSR bit-for-bit.
+    {
+        std::vector<float> base_log(ne), base_wt(k);
+        q.memcpy(base_log.data(), d_log, ne * 4).wait();
+        q.memcpy(base_wt.data(), d_wt, k * 4).wait();
+        for (int variant = 0; variant < 3; variant++) {
+            const char * envn = variant == 0 ? "PF_MOE_RT_RANK"
+                                : variant == 1 ? "PF_MOE_RT_CSRPAR"
+                                               : "PF_MOE_RT_RANK+CSRPAR";
+            unsetenv("PF_MOE_RT_RANK");
+            unsetenv("PF_MOE_RT_CSRPAR");
+            if (variant == 0 || variant == 2) setenv("PF_MOE_RT_RANK", "1", 1);
+            if (variant == 1 || variant == 2) setenv("PF_MOE_RT_CSRPAR", "1", 1);
+            const bool f2 = moe_router_launch(q, d_r, GGML_TYPE_F32, d_x, emb, 1, emb, ne, k, d_log, d_id, d_wt,
+                                              d_x, emb, qx1, asa1, xs1, off, cur, act, nact, pair, k, nullptr, 0,
+                                              nullptr);
+            unsetenv("PF_MOE_RT_RANK");
+            unsetenv("PF_MOE_RT_CSRPAR");
+            std::vector<int32_t> g_id(k), g_off(ne + 1), g_cur(ne), g_act(ne + 1), g_nact(1), g_pair(k);
+            std::vector<float> g_wt(k), g_log(ne), g_xs(qng);
+            std::vector<int8_t> g_qx(emb);
+            std::vector<uint16_t> g_asa(qng);
+            q.memcpy(g_id.data(), d_id, k * 4).wait();
+            q.memcpy(g_wt.data(), d_wt, k * 4).wait();
+            q.memcpy(g_log.data(), d_log, ne * 4).wait();
+            q.memcpy(g_off.data(), off, (ne + 1) * 4).wait();
+            q.memcpy(g_cur.data(), cur, ne * 4).wait();
+            q.memcpy(g_act.data(), act, (ne + 1) * 4).wait();
+            q.memcpy(g_nact.data(), nact, 4).wait();
+            q.memcpy(g_pair.data(), pair, k * 4).wait();
+            q.memcpy(g_qx.data(), qx1, emb).wait();
+            q.memcpy(g_asa.data(), asa1, qng * 2).wait();
+            q.memcpy(g_xs.data(), xs1, qng * 4).wait();
+            const bool ok2 = f2 && g_id == h_id && g_wt == base_wt && g_log == base_log &&
+                             g_off == h_off && g_cur == h_cur && g_act == h_act && g_nact == h_nact &&
+                             g_pair == h_pair && g_qx == h_qx1 && g_asa == h_asa1 && g_xs == h_xs1;
+            printf("router decode %s bit-exact %s (fused=%d)\n", envn, ok2 ? "OK" : "FAIL", (int)f2);
+            if (!ok2) fails++;
+        }
+    }
     sycl::free(d_r, q); sycl::free(d_x, q); sycl::free(d_log, q); sycl::free(d_wt, q); sycl::free(d_log2, q);
     sycl::free(d_wt2, q); sycl::free(d_id, q); sycl::free(d_id2, q); sycl::free(d_sgate, q); sycl::free(d_xq2, q);
     sycl::free(off, q); sycl::free(cur, q); sycl::free(act, q); sycl::free(nact, q); sycl::free(pair, q);
@@ -709,6 +755,7 @@ int main(int argc, char ** argv) {
     }
     // out starts at zero, so the reduce is the whole routed sum
     float * d_out = F((size_t)n_tok * n_embd);
+    q.memset(d_out, 0, (size_t)n_tok * n_embd * sizeof(float)).wait();
     moe_reduce_launch(q, d_acc, d_wts, top_k, n_tok, n_embd, n_embd, d_out, n_embd);
     {
         std::vector<float> got((size_t)n_tok * n_embd);

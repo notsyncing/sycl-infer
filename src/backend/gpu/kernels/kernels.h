@@ -1002,7 +1002,8 @@ bool moe_cb4_gateup_siluq_launch(sycl::queue & q, const uint8_t * bank, size_t p
 bool moe_grp_down_launch(sycl::queue & q, const void * dbank, const int32_t * slot_map, size_t slot_db,
                          const int32_t * off, const int32_t * pair, const int32_t * active, const int32_t * n_active,
                          int n_act_max, int n_expert, int n_pairs, const int8_t * xq, const uint16_t * asa,
-                         const float * xs, float * acc, int acc_stride, int n_embd, int n_ff_exp, uint32_t dtype, bool dec);
+                         const float * xs, float * acc, int acc_stride, int n_embd, int n_ff_exp, uint32_t dtype,
+                         bool dec, int pair_top_k = 1);
 // The row tile (M) the grouped expert GEMM resolves for this queue and mode,
 // from PF_MOE_CFG / PF_MOE_CFG_DOWN / PF_MOE_CFG_DEC and the device profile.
 // Diagnostics only: the kernel dispatch itself owns the choice.  A decode's

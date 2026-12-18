@@ -580,7 +580,7 @@ void engine::q4_moe_down(const q4_expert_ctx & c, const q4_moe_plan & p, const i
         if (!okd) {
         okd = moe_grp_down_launch(qd, bank->d, smap, bank->sd, A.off, A.pair, A.active, A.nact, n_act,
                                   n_expert, np, A.xq, A.asa, A.xs, A.acc, n_embd, n_embd, n_ff_exp,
-                                  p.down_type, dec);
+                                  p.down_type, dec, k);
         }
     }
     if (!okd) {

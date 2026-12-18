@@ -1081,7 +1081,8 @@ auto moe_call = [&](size_t idx) {
                                                           M.down_exps.type))) {
                     grp_ok = moe_grp_down_launch(qq, wptr(dev, M.down_exps.data), sm, moe_slot_db[(size_t)moe_il], d_moe_off,
                                                  d_moe_pair, d_moe_active, d_moe_nact, n_act, hp.n_expert, n_pairs, A.xq, A.asa,
-                                                 A.xs, d_moe_acc, hp.n_embd, hp.n_embd, hp.n_ff_exp, M.down_exps.type, dec_step);
+                                                 A.xs, d_moe_acc, hp.n_embd, hp.n_embd, hp.n_ff_exp, M.down_exps.type,
+                                                 dec_step, k);
                 }
             }
             if (!grp_ok) {
