@@ -1712,6 +1712,9 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
     static const bool fuse_rtq_c = si::env::i32("PF_Q4_FUSE_RTQ", 1) != 0;
     static const bool fuse_hcm_c = si::env::i32("PF_Q4_FUSE_HCM", 1) != 0;
     static const bool fuse_hcd_c = si::env::i32("PF_Q4_FUSE_HCD", 0) != 0;
+    // Token-mixer fusion (q4_mixer.cpp): PF_Q4_FUSE_GN folds gated_norm into
+    // the ssm_out GEMV's quant phase (bit-identical, M==1 decode only).
+    static const bool fuse_gn_c = si::env::i32("PF_Q4_FUSE_GN", 1) != 0;
     const bool fuse_hcn = fuse_hcn_c;
     const bool fuse_silu = fuse_silu_c;
     const bool fuse_ffn = fuse_ffn_c;
@@ -2624,13 +2627,32 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             dbg_stats("conv_out", dev, CONVOUT, (size_t)n_tok * hp.qkv_dim(), 0);
             dbg_stats("attn_pre_gdn", dev, ATTNPRE, (size_t)n_tok * hp.d_inner, 0);
             ph_t = ph0(dev);
-            be.gated_norm(ATTNPRE, Z, wf32(dev, L.ssm_norm), ATTMERGED, inf, hp.dt_rank, hp.d_state, hp.rms_eps,
-                          inf->n_rows, mode == 2 ? kMaxT : ((mode == 1) ? n_tok : 1), 0, true);
+            bool gn_fused = false;
+            if (fuse_gn_c && mode == 0 && n_tok == 1 && !is_cpu(dev) && dense_dnnl_dec && !abl_nogemv
+                && inf->n_rows == 1 && inf->active[0] && hp.d_inner == hp.dt_rank * hp.d_state) {
+                dnnl_gemm * DG = dnnl_for(dev);
+                const void * kg = dense_weight_key(dev, L.ssm_out);
+                const int8_t * w8 = nullptr;
+                const uint16_t * wsc = nullptr;
+                int wk = 0, wn = 0;
+                if (DG && kg && DG->weight_i8_group_planes(kg, &w8, &wsc, &wk, &wn)
+                    && wk == hp.d_inner && wn == hp.n_embd) {
+                    i8_grp_seg sg{w8, wsc, wn, b.block, wn, 1.0f, nullptr};
+                    gn_fused = q4_gdn_norm_quant_gemv_launch(DQ(dev), sg, ATTNPRE, Z, wf32(dev, L.ssm_norm),
+                                                             hp.dt_rank, hp.d_state, hp.rms_eps, true, wk);
+                }
+            }
+            if (!gn_fused) {
+                be.gated_norm(ATTNPRE, Z, wf32(dev, L.ssm_norm), ATTMERGED, inf, hp.dt_rank, hp.d_state, hp.rms_eps,
+                              inf->n_rows, mode == 2 ? kMaxT : ((mode == 1) ? n_tok : 1), 0, true);
+            }
             ph1(dev, ph_t, t_gn, true);
-            dbg_stats("gdn_normed", dev, ATTMERGED, (size_t)n_tok * hp.d_inner, 0);
-            ph_t = ph0(dev);
-            gemv(dev, L.ssm_out, ATTMERGED, hp.d_inner, b.block, n_embd, tb, nblocks);
-            ph1(dev, ph_t, t_go, true);
+            if (!gn_fused) {
+                dbg_stats("gdn_normed", dev, ATTMERGED, (size_t)n_tok * hp.d_inner, 0);
+                ph_t = ph0(dev);
+                gemv(dev, L.ssm_out, ATTMERGED, hp.d_inner, b.block, n_embd, tb, nblocks);
+                ph1(dev, ph_t, t_go, true);
+            }
         } else {
             n_attn_l++;
             // Enqueue this layer's `mixed` D2H before the QKV GEMVs.  `mixed`
@@ -2687,12 +2709,14 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             } else if (abl_nomix) {
                 ph1(dev, ph_t, t_ac, true);
             } else {
-            // One deterministic split count for BOTH decode and prefill, keyed
-            // on the depth: floor 16 so a single-token decode fills the EUs
-            // (n_head*nsp warps; nsp=1 left 16 warps on 512 EUs = 0.53 ms/layer,
-            // the decode's largest non-expert cost), growing with depth and
-            // capped at n_splits.  Decode and prefill agree at every length, so
-            // test_decode_vs_prefill stays consistent.
+            // Split count keyed on depth, floor 16 so a single-token decode
+            // fills the EUs (n_head*nsp warps; nsp=4 measured 0.18-0.23 ms/layer
+            // on A770 at depth 512 against 0.052 at 16 and 0.68 at 1).  Prefill
+            // is capped at n_splits (4, its partials ceiling), while decode's
+            // partials_dec is sized at dec_splits (160 on A770): capping decode
+            // at the prefill ceiling was a 4-split regression (-1.6 ms/token at
+            // depth 512, -3.4 at 1024; greedy streams identical).  PF_Q4_ATTN_DEC_NS
+            // overrides the decode cap (4 restores the old count).
             int max_nkv = 0;
             for (int r = 0; r < inf->n_rows; r++) {
                 max_nkv = std::max(max_nkv, inf->pos[r] + nreal_call);
@@ -2708,6 +2732,15 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             int ns_cap = std::max(1, n_splits);
             if (mode != 0 && mp_ && mp_->policy.prefill_attn_splits > 0) {
                 ns_cap = std::min(ns_cap, mp_->policy.prefill_attn_splits);
+            }
+            if (mode == 0 && !is_cpu(dev)) {
+                if (dec_splits > 0) {
+                    ns_cap = std::max(1, dec_splits);
+                }
+                const int dns = si::env::i32("PF_Q4_ATTN_DEC_NS", 0);
+                if (dns > 0) {
+                    ns_cap = std::min(dns, std::max(1, dec_splits));
+                }
             }
             nsp = std::min(std::max(nsp, 1), ns_cap);
             float * part = (mode == 0) ? PARTD : PART;

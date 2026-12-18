@@ -645,6 +645,57 @@ Model weight bytes (decoded): **20.7 GB experts + 2.05 GB dense + 0.89 GB head =
   was 30.2-30.3 vs 30.1-30.2 — the larger SLM metadata lowers resident work-groups and the
   extra runtime loop costs more than the ~772x redundant quantization it removes.  No tiling
   code or switch is kept in the tree.
+  **2026-12-18 decode token-mixer round 5 (2x A770, AOT Release `acm-g10`, oneDNN 2026.1,
+  `bench_tg <gguf> <depth> 32 3 0-19:gpu.0,20-39:gpu.1`, env `PF_PREFIX_CACHE=0 PF_HEAD_U4=0
+  PF_MOE_DOWN_I8=0 PF_Q4_DEC_GRAPH=0`; full-residency bank 40/40 checked for every cell):**
+  * **GDN `gated_norm` + `ssm_out` fusion (bit-exact).** `q4_gdn_norm_quant_gemv_launch`
+    merges `gated_norm_launch` into the activation-quantization phase of the single-segment
+    dense-int8 `ssm_out` GEMV: phase 1 computes the per-head RMSNorm + `sigmoid(z)` gate with
+    the exact `gated_norm_launch` accumulation/expression order and then the same 32-value
+    quantizer, f16 scale bits and integer group sums; phases 2/3 are
+    `i8_grp_quant_gemv_impl`'s weight-scale staging and dp4a row loop. The model-free unit
+    test compares bit-for-bit against `gated_norm_launch` + `i8_grp_quant_gemv_launch` for
+    `(h=8,d=128,N=33)`, `(h=3,d=64,N=5)` and `(h=8,d=128,N=17)` with `sigmoid` and `silu`
+    gates (`max|diff|=0.000e+00`, out-of-scope geometry declined). Standalone A770 microbench
+    (K=4096, N=2048, 300 launches): two launches **0.0457** -> fused **0.0424 ms/layer**
+    (~0.10 ms/token over 30 GDN layers). Full decode depth 512 tg32 reps=3: **29.5 best /
+    29.7 mean** fused vs **29.5 / 29.7** `PF_Q4_FUSE_GN=0` (below the ~0.2 ms run noise;
+    tg32 reps=1 29.9 vs 30.0), both hash `d9dad41601e82183`. Default on; `PF_Q4_FUSE_GN=0`
+    restores the two launches; prefill, CPU and unsupported geometry fall back anyway.
+  * **Decode attention split cap (large win, reduction-order change with identical streams).**
+    `q4_configure` caps `n_splits` to 4 for the prefill `partials` memory, but `forward.cpp`
+    also capped decode `nsp` at that same `n_splits` although decode's `partials_dec` is sized
+    at `dec_splits` (160 on A770) and the sparse QSA path already uses `dec_splits`. Dense
+    decode now uses `dec_splits` as its ceiling (floor 16; depths 512/1024 select nsp=16);
+    `PF_Q4_ATTN_DEC_NS=4` restores the old count. Standalone kernel probe (A770, 16 heads,
+    2 KV heads, head_dim 256, f16 KV, 513 keys): nsp 1/2/4 = **0.680/0.354/0.181-0.230
+    ms/layer** vs **0.052** at nsp=16, **0.0237** at 64, **0.0265** at 160. Full decode tg32
+    reps=3: depth 512 **27.9 best / 28.0 mean** vs **29.5 / 29.7** (nsp=4; **-1.6 ms/token**,
+    hash `d9dad41601e82183` both); depth 1024 **28.5 / 28.7** vs **31.9 / 32.1** (nsp=4;
+    **-3.4 ms/token**, hash `0d2b24dad5e83d3f` both); depth 512 nsp=64 27.8/28.0 and nsp=160
+    28.7/28.9 (combine grows). Baseline nsp=2 ablation (`PF_Q4_ATTN_NSP_MIN=1`) measured 32.2
+    ms/token (+2.3 ms) with the same hash. The split boundaries change the low bits of the
+    attention partials (not bit-identical) - the accepted reduction-split semantic-quality
+    category - while the emitted streams are identical; QSA sparse attention (pos > 2048)
+    already used `dec_splits` and is unchanged.
+  * Rejected in the same round (bit-exact where noted, measured, not shipped): fusing
+    `attn_combine` into the `wo` GEMV quant phase is bit-identical (0/2048 differing) but
+    **0.0440 -> 0.1074 ms/layer** (2.4x slower, +0.64 ms/token) because `attn_combine` is
+    only ~4 us and the fused kernel re-reads the 66 KB split partials and redoes the exp merge
+    in all 128 `wo` work-groups; removed. Attention-kernel latency tweaks (per-block table
+    hoist, full K/V prefetch, K-only prefetch) are bit-identical but 0.18-0.23 -> 0.22-0.25
+    ms/layer at nsp=4 (nsp=16 0.052 -> 0.075 for prefetch), so the inner loop is unchanged.
+    GDN decode geometry sweeps on the baseline binary (`PF_GDN_COLS_MIN=1 PF_GDN_COLS=2`
+    29.7, `COLS=4` 30.3, `PF_GDN_WG=4` 29.9, `WG=16` 30.0 ms/token, all hash identical) keep
+    the A770 defaults; GDN conv+gdn standalone microbench is 0.0220+0.0221 =
+    **0.0441 ms/layer**. QSA at short decode depth: `PF_Q4_NOQSA=1` plain **29.8 vs
+    29.9-30.0 ms** (same hash) and `PF_QSA_TIME=1` shows **0.75 ms/token** host work (copy
+    0.17, host k_proj 0.56, update 0.01) hidden under the 1.6 ms LM head, so the deferred
+    copy/update path stays. Baseline `PF_Q4_PHASE=1` diagnostic (adds a wait per phase; wall
+    34.2 ms vs 30.0 plain, phase sum 23.9 ms): GDN30 qkv 3.2 / core 2.5 / gn 0.6 / out 1.4 ms,
+    attention10 qkv 0.9 / rope 0.4 / core 3.7 / wo 0.5 ms (NOQSA wall 33.2 ms, phase sum
+    23.2 ms, attention core 2.7 ms).
+  
 * **u4 gate/up at 1M is capacity-gated, not a policy switch.**  Repacking Q4_K gate/up into the
   fused u4 store grows it from 0.5625 to 0.625 B/weight (~11%): on 2x16GB with the fixed 1M i4
   KV pool, dense int8 store, staged QSA pools and the full-residency hot bank it asked +640/+384

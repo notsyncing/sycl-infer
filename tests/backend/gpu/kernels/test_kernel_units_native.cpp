@@ -1052,6 +1052,116 @@ static void test_expand_cache(queue & q) {
     }
 }
 
+
+// qwen4exp token-mixer fusion: q4_gdn_norm_quant_gemv_launch must be
+// bit-identical to the two-launch path it replaces (gated_norm +
+// i8_grp_quant_gemv).  The reference path runs the production two-launch pair
+// on the device, so any arithmetic-order drift fails here.
+static void test_q4_mixer_gdn(queue & q) {
+    struct shape {
+        int n_heads, head_dim, N;
+        bool sigmoid_gate;
+    };
+    const shape cases[3] = {{8, 128, 33, true}, {3, 64, 5, true}, {8, 128, 17, false}};
+    const float eps = 1e-5f;
+    for (const shape & c : cases) {
+        const int K = c.n_heads * c.head_dim;
+        const int ng = K / 32;
+        std::vector<int8_t> w((size_t)c.N * K);
+        for (size_t i = 0; i < w.size(); i++) {
+            w[i] = (int8_t)((int)((i * 37 + (i >> 3) * 11 + 13) % 255) - 127);
+        }
+        std::vector<uint16_t> wsc((size_t)ng * c.N);
+        for (int g = 0; g < ng; g++) {
+            for (int n = 0; n < c.N; n++) {
+                wsc[(size_t)g * c.N + n] = ggml_float_to_half(0.002f * (float)((g + n) % 5 + 1));
+            }
+        }
+        std::vector<float> attn((size_t)K), z((size_t)K), norm((size_t)c.head_dim);
+        for (int i = 0; i < K; i++) {
+            attn[i] = rnd(i + 3100);
+            z[i] = rnd(i + 4200);
+        }
+        // include an all-zero head so the eps-only RMS scale is exercised
+        if (c.n_heads > 0) {
+            for (int d = 0; d < c.head_dim; d++) attn[(size_t)d] = 0.f;
+        }
+        for (int d = 0; d < c.head_dim; d++) norm[d] = 0.5f + 0.1f * (float)(d % 7);
+
+        int8_t * d_w = dev<int8_t>(q, w.size());
+        uint16_t * d_wsc = dev<uint16_t>(q, wsc.size());
+        float * d_attn = dev<float>(q, attn.size());
+        float * d_z = dev<float>(q, z.size());
+        float * d_norm = dev<float>(q, norm.size());
+        float * d_merged = dev<float>(q, (size_t)K);
+        float * d_ref = dev<float>(q, (size_t)c.N);
+        float * d_got = dev<float>(q, (size_t)c.N);
+        step_info * d_info = dev<step_info>(q, 1);
+        step_info info{};
+        info.n_rows = 1;
+        info.n_real = 1;
+        info.tpb = 1;
+        info.active[0] = 1;
+        info.slot[0] = 0;
+        info.pos[0] = 0;
+        up(q, d_w, w);
+        up(q, d_wsc, wsc);
+        up(q, d_attn, attn);
+        up(q, d_z, z);
+        up(q, d_norm, norm);
+        up(q, d_info, {info});
+
+        gated_norm_launch(q, d_attn, d_z, d_norm, d_merged, d_info, c.n_heads, c.head_dim, eps, 1, 1, 0,
+                          c.sigmoid_gate);
+        i8_grp_seg rs{d_w, d_wsc, c.N, d_ref, c.N, 1.0f, nullptr};
+        i8_grp_quant_gemv_launch(q, &rs, 1, c.N, d_merged, nullptr, K);
+        i8_grp_seg gs{d_w, d_wsc, c.N, d_got, c.N, 1.0f, nullptr};
+        const bool launched = q4_gdn_norm_quant_gemv_launch(q, gs, d_attn, d_z, d_norm, c.n_heads, c.head_dim, eps,
+                                                           c.sigmoid_gate, K);
+        std::vector<float> ref((size_t)c.N), got((size_t)c.N);
+        q.memcpy(ref.data(), d_ref, ref.size() * 4).wait();
+        q.memcpy(got.data(), d_got, got.size() * 4).wait();
+        double maxd = 0.0;
+        size_t nbad = 0;
+        for (int n = 0; n < c.N; n++) {
+            if (got[(size_t)n] != ref[(size_t)n]) {
+                nbad++;
+            }
+            maxd = std::max(maxd, (double)std::fabs(got[(size_t)n] - ref[(size_t)n]));
+        }
+        char name[64];
+        std::snprintf(name, sizeof(name), "q4_gdn_mixer h%d d%d N%d", c.n_heads, c.head_dim, c.N);
+        if (!launched || nbad != 0) {
+            std::printf("%-32s FAIL (launched=%d bad=%zu max|diff|=%.3e)\n", name, (int)launched, nbad, maxd);
+            g_fail++;
+        } else {
+            std::printf("%-32s n=%-4d max|diff|=%.3e OK\n", name, c.N, maxd);
+        }
+        free(d_w, q);
+        free(d_wsc, q);
+        free(d_attn, q);
+        free(d_z, q);
+        free(d_norm, q);
+        free(d_merged, q);
+        free(d_ref, q);
+        free(d_got, q);
+        free(d_info, q);
+    }
+    // Out-of-scope geometry declines without launching.
+    {
+        i8_grp_seg s{reinterpret_cast<const int8_t *>(1), reinterpret_cast<const uint16_t *>(1), 1,
+                     reinterpret_cast<float *>(1), 1, 1.f, nullptr};
+        const bool ok = q4_gdn_norm_quant_gemv_launch(
+                q, s, reinterpret_cast<const float *>(1), reinterpret_cast<const float *>(1),
+                reinterpret_cast<const float *>(1), 1, 48, eps, true, 48);
+        if (ok) {
+            fail("q4_gdn_mixer bad head_dim", "accepted");
+        } else {
+            std::printf("%-32s OK (declined)\n", "q4_gdn_mixer bad head_dim");
+        }
+    }
+}
+
 int main() {
     try {
         queue q{sycl::gpu_selector_v, sycl::property::queue::in_order()};
@@ -1065,6 +1175,7 @@ int main() {
         test_cb4(q);
         test_i8grp(q);
         test_expand_cache(q);
+        test_q4_mixer_gdn(q);
     } catch (const sycl::exception & e) {
         std::printf("SYCL exception: %s\n", e.what());
         return 1;

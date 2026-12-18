@@ -546,6 +546,17 @@ sycl::event q4_hc_up_mix_inject_launch(sycl::queue & q, const int8_t * w8, const
                                        float * gate_out, const void * iw, uint32_t type, const float * ix, int ixs,
                                        float * iout, int ios, int iK, int iN, const float * xn, float * mixed,
                                        int n_embd, int hc);
+
+// qwen4exp token-mixer decode fusion (q4_mixer.cpp): merges gated_norm_launch
+// into the activation quantization phase of the single-segment
+// i8_grp_quant_gemv_launch for ssm_out (attn = gdn attn_pre, z = gate).  It is
+// bit-identical to the two-launch path.  M == 1 decode only; K must equal
+// n_heads*head_dim.  Returns false (and launches nothing) when the geometry or
+// the SLM tile is out of scope.
+bool q4_gdn_norm_quant_gemv_launch(sycl::queue & q, const i8_grp_seg & seg, const float * attn, const float * z,
+                                   const float * weight, int n_heads, int head_dim, float eps, bool sigmoid_gate,
+                                   int K);
+
 void q4_repeat_launch(sycl::queue & q, const float * emb, float * residual, int n_tok, int n_embd, int hc);
 
 // ---------------------------------------------------------------------------
