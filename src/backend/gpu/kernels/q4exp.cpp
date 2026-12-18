@@ -685,6 +685,174 @@ static inline float hc_up_h2f(uint16_t h) {
     return (float)x;
 }
 
+// Fused decode HC sublayer prologue: the residual combine
+// (q4_hc_combine_norm_launch's residual update + per-stream RMSNorm) and the
+// grouped-int8 `down` GEMV with the post-silu epilogue, in one launch.
+//
+// The old decode sequence is 80 launches per token of
+// q4_hc_combine_norm_launch (4 work-groups = one per stream) followed by
+// i8_grp_quant_gemv_launch on the down projection (16 work-groups, each
+// redundantly quantizing the whole 8192-element activation into SLM).  Here
+// each down work-group runs two passes, two streams per pass (threads 0..255
+// carry the first stream of the pair and 256..511 the second, each with the
+// exact WG256 / 8-subgroup layout of hc_combine_norm_impl<256>); the per-thread
+// v values stay in registers and are normalized + quantized by the same
+// subgroup, so the residual/block are read once per element.  Work-group 0
+// also writes the updated residual and the normalized `xn` once.  The residual
+// update goes to a separate output buffer (the caller swaps buffers), so the
+// read of the old residual and the write of the new one never race.
+//
+// Specialized for the 35B geometry: hc == 4, n_embd == 2048, N == 256,
+// K == 8192, one token, one segment (alpha 1, no residual, post-silu).
+// Bit-identical to q4_hc_combine_norm_launch + i8_grp_quant_gemv_launch
+// (test_kernel_units q4_hc_combine_down res/xn/lo max|diff| = 0 on A770).
+// Measured neutral-to-slightly-slower than the two launches on 2x A770 (the
+// profiling-queue 24 us/call overstates the real in-order launch cost), so
+// PF_Q4_FUSE_HCD defaults off.
+static sycl::event hc_combine_down_impl(queue & q, const float * residual_in, float * residual_out,
+                                        const float * block_out, const float * inject, const float * norm_w,
+                                        float * xn_out, float * out, const int8_t * w8, const uint16_t * wsc,
+                                        int K, int N, int n_embd, float eps, float post_silu_scale) {
+    // 35B geometry: hc 4, n_embd 2048, K = hc * n_embd = 8192, N = 256.
+    constexpr int HCD = 4;
+    constexpr int NEMB = 2048;
+    constexpr int KK = 8192;
+    constexpr int NG = 256;
+    constexpr int RB = 16;
+    constexpr int TX = RB * 32;
+    constexpr int NN = 256;
+    constexpr int M = NEMB / 256; // values per thread per stream
+    (void)K;
+    (void)n_embd;
+    const int nwg = NN / RB;
+    return q.submit([&](handler & h) {
+        local_accessor<int, 1> xq_s((size_t)KK / 4, h);
+        local_accessor<uint16_t, 1> asa_s((size_t)NG, h);
+        local_accessor<float, 1> xs_s((size_t)NG, h);
+        local_accessor<uint16_t, 1> meta((size_t)RB * NG, h);
+        local_accessor<float, 1> red((size_t)HCD * 8, h);
+        h.parallel_for(nd_range<1>((size_t)nwg * TX, TX), [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+            const int lid = (int)it.get_local_id(0);
+            const int gid = (int)it.get_group(0);
+            const int sgid = lid / 32;
+            const int lane = lid % 32;
+            const int ltid = lid & 255;
+            const int lsg = sgid & 7;
+            const sub_group sg = it.get_sub_group();
+            int8_t * xq_b = reinterpret_cast<int8_t *>(xq_s.get_pointer().get());
+            // Two passes, two streams per pass: threads 0..255 carry the first
+            // stream of the pair and threads 256..511 the second, each with the
+            // exact WG256 / 8-subgroup layout of hc_combine_norm_impl.  The
+            // per-thread v values stay in registers, so the normalized xn and
+            // its 32-value groups are produced by the same subgroup in the
+            // quantize pass without re-reading the residual/block.
+#pragma unroll
+            for (int p = 0; p < 2; p++) {
+                const int s = p * 2 + (lid >> 8);
+                const float wgt = 2.0f * si::kd::sigmoid_f(inject[s] / (float)HCD);
+                float vv[M];
+                float ss = 0.f;
+                const float * rr = residual_in + (size_t)s * NEMB;
+                float * ro = residual_out + (size_t)s * NEMB;
+#pragma unroll
+                for (int i = 0; i < M; i++) {
+                    const int k = ltid + i * 256;
+                    const float v = rr[k] + block_out[k] * wgt;
+                    vv[i] = v;
+                    if (gid == 0) {
+                        ro[k] = v;
+                    }
+                    ss += v * v;
+                }
+                ss = reduce_over_group(sg, ss, plus<float>());
+                if (lane == 0) {
+                    red[(size_t)s * 8 + lsg] = ss;
+                }
+                it.barrier();
+                if (lsg == 0) {
+                    float v = (lane < 8) ? red[(size_t)s * 8 + lane] : 0.f;
+                    v = reduce_over_group(sg, v, plus<float>());
+                    if (lane == 0) {
+                        red[(size_t)s * 8] = v;
+                    }
+                }
+                it.barrier();
+                const float scale = 1.0f / sycl::sqrt(red[(size_t)s * 8] / (float)NEMB + eps);
+                const int gbase = s * (NEMB / 32);
+#pragma unroll
+                for (int i = 0; i < M; i++) {
+                    const int k = ltid + i * 256;
+                    const int idx = s * NEMB + k;
+                    const float val = (vv[i] * scale) * norm_w[idx];
+                    if (gid == 0) {
+                        xn_out[idx] = val;
+                    }
+                    const int g = gbase + lsg + i * 8;
+                    const float mx = reduce_over_group(sg, sycl::fabs(val), sycl::maximum<float>());
+                    const float sc = mx > 0.f ? mx / 127.0f : 1.0f;
+                    const float inv = 1.0f / sc;
+                    const int qi = (int)sycl::round(val * inv);
+                    const int8_t qv = (int8_t)sycl::max(-127, sycl::min(127, qi));
+                    const int gsum = reduce_over_group(sg, (int)qv, sycl::plus<int>());
+                    if (lane == 0) {
+                        sycl::half hsc(sc);
+                        uint16_t bits;
+                        __builtin_memcpy((void *)&bits, &hsc, sizeof(bits));
+                        asa_s[g] = bits;
+                        xs_s[g] = (float)gsum;
+                    }
+                    xq_b[idx] = qv;
+                }
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+            // ---- weight-scale staging ----
+            for (int i = lid; i < RB * NG; i += TX) {
+                const int g = i / RB;
+                const int row = gid * RB + (i % RB);
+                meta[i] = row < NN ? wsc[(size_t)g * (size_t)NN + (size_t)row] : (uint16_t)0;
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+            // ---- row dot: i8_grp_quant_gemv_impl's loop ----
+            const int row = gid * RB + sgid;
+            if (row >= NN) {
+                return;
+            }
+            const int8_t * wrow = w8 + (size_t)row * (size_t)KK;
+            float acc = 0.f;
+            for (int g = lane; g < NG; g += 32) {
+                const uint4 w0 = *reinterpret_cast<const uint4 *>(wrow + (size_t)g * 32);
+                const uint4 w1 = *reinterpret_cast<const uint4 *>(wrow + (size_t)g * 32 + 16);
+                const int * xp = xq_s.get_pointer().get() + (size_t)g * 8;
+                int32_t qd = 0;
+                qd = dp4a_s8u8(xp[0], w0.x() ^ 0x80808080u, qd);
+                qd = dp4a_s8u8(xp[1], w0.y() ^ 0x80808080u, qd);
+                qd = dp4a_s8u8(xp[2], w0.z() ^ 0x80808080u, qd);
+                qd = dp4a_s8u8(xp[3], w0.w() ^ 0x80808080u, qd);
+                qd = dp4a_s8u8(xp[4], w1.x() ^ 0x80808080u, qd);
+                qd = dp4a_s8u8(xp[5], w1.y() ^ 0x80808080u, qd);
+                qd = dp4a_s8u8(xp[6], w1.z() ^ 0x80808080u, qd);
+                qd = dp4a_s8u8(xp[7], w1.w() ^ 0x80808080u, qd);
+                qd -= 128 * (int32_t)xs_s[g];
+                acc += hc_up_h2f(asa_s[g]) * hc_up_h2f(meta[(size_t)g * RB + sgid]) * (float)qd;
+            }
+            const float tot = reduce_over_group(sg, acc, plus<float>());
+            if (lane == 0) {
+                float v = tot;
+                v = si::kd::silu_f(v * post_silu_scale);
+                out[row] = v;
+            }
+        });
+    });
+}
+
+sycl::event q4_hc_combine_down_launch(queue & q, const float * residual_in, float * residual_out,
+                                      const float * block_out, const float * inject, const float * norm_w,
+                                      float * xn_out, float * out, const int8_t * w8, const uint16_t * wsc, int K,
+                                      int N, int n_embd, float eps, float post_silu_scale) {
+    return hc_combine_down_impl(q, residual_in, residual_out, block_out, inject, norm_w, xn_out, out, w8, wsc, K,
+                                N, n_embd, eps, post_silu_scale);
+}
+
 // Fused decode HC sublayer tail: the grouped-int8 `up` GEMV (K = 256,
 // N = hc*n_embd), the `inject` projection (N = hc, K = hc_dim) and the stream
 // mix in one dispatch.

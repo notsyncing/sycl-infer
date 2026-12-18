@@ -620,6 +620,31 @@ Model weight bytes (decoded): **20.7 GB experts + 2.05 GB dense + 0.89 GB head =
   (`hash b4178eeedb8f3448` / `7ee32338937884da`) and the unit test comparing the single launch
   bit-for-bit against the two-launch path for u4/cb4 and slot-map/non-resident slots.  Default
   on; `PF_Q4_FUSE_GUQ=0` restores the two-kernel path.
+  **2026-12-18 decode fusion round 5 — HC combine+norm+down and dense i8 GEMV tiling (2x A770,
+  AOT Release `acm-g10`, oneDNN 2026.1, `PF_PREFIX_CACHE=0 PF_HEAD_U4=0 PF_MOE_DOWN_I8=0 PF_Q4_DEC_GRAPH=0`,
+  `--layer-map 0-19:gpu.0,20-39:gpu.1`):** the HC residual combine + next RMSNorm + down GEMV +
+  post-silu was folded into one decode launch (`q4_hc_combine_down_launch`, `PF_Q4_FUSE_HCD=1`,
+  default **off**).  The first version had every one of the 16 down work-groups recompute the
+  combined activation and measured ~+0.5 ms/token at depth 512; the final version keeps two
+  streams per pass with the exact WG256/8-subgroup combine reduction and the per-thread `v`
+  values in registers for the quantizer (work-group 0 writes the out-of-place residual and `xn`
+  once).  It is **bit-identical** (unit test `q4_hc_combine_down` res/xn/lo `max|diff| = 0` over
+  8192/8192/256; streams match at every depth) and the timing is neutral-to-slightly-slower:
+  `bench_tg <gguf> 512 32 1 <map>` 30.1 vs 30.2 ms/token (`d9dad41601e82183` both);
+  `512 64 2` alternating 29.7/29.8 vs 29.9/30.0 ms/token (`7ee32338937884da` both);
+  `1024 16 1` 33.2 vs 33.2 (`5ef5c149d37e1713` both);
+  `2048 16 1` 34.5 vs 34.0 (`ede7ac1be464cadd` both), and `2048 32 1` alternating 33.1/32.9 vs
+  32.9/33.4 (`396da6359a9ea878` both) — within box drift.  The HCTIME ~24 us/call for
+  `q4_hc_combine_norm_launch` was a profiling-queue figure; on the in-order decode queue the
+  separate launch cost is much smaller and is offset by the redundant combine work in 16
+  work-groups, so the switch stays off and the old two-launch path is the default.
+  The dense i8 grouped GEMV tiling experiment (`i8_grp_quant_gemv_launch` walking several row
+  tiles after one quantization, bit-identical: unit test `i8_grp_quant_gemv tiles3` n=40
+  `max|diff| = 0`) was also measured and reverted: forcing 4 tiles made the GDN call group
+  (total rows 12352, K 2048) 30.5 vs 30.1 ms/token at depth 512 (`512 64 2`), and auto tiling
+  was 30.2-30.3 vs 30.1-30.2 — the larger SLM metadata lowers resident work-groups and the
+  extra runtime loop costs more than the ~772x redundant quantization it removes.  No tiling
+  code or switch is kept in the tree.
 * **u4 gate/up at 1M is capacity-gated, not a policy switch.**  Repacking Q4_K gate/up into the
   fused u4 store grows it from 0.5625 to 0.625 B/weight (~11%): on 2x16GB with the fixed 1M i4
   KV pool, dense int8 store, staged QSA pools and the full-residency hot bank it asked +640/+384

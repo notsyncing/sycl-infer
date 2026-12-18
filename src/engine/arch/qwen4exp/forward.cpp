@@ -67,6 +67,7 @@ void engine::q4_alloc() {
         qwen4exp_state::q4_bufs & b = q4x_.q4b_[d];
         auto F = [&](size_t n) { return (float *)dev_alloc_on((int)d, n * sizeof(float)); };
         b.res = F((size_t)R * hc_dim);
+        b.res_alt = F((size_t)hc_dim);
         // For qwen4exp the GDN and attention mixer scratch sets are disjoint,
         // and b.xn/b.gate are dead during the mixer: xn is recomputed by the
         // next HC norm and gate by the next HC up.  Size xn/gate to cover the
@@ -96,7 +97,7 @@ void engine::q4_alloc() {
         b.router_logits = F((size_t)R * hp.n_expert);
         b.router_ids = (int32_t *)dev_alloc_on((int)d, (size_t)R * hp.n_expert_used * sizeof(int32_t));
         b.router_wts = F((size_t)R * hp.n_expert_used);
-        if (!b.res || !b.xn || !b.gate || !b.segs) {
+        if (!b.res || !b.res_alt || !b.xn || !b.gate || !b.segs) {
             throw std::runtime_error("qwen4exp: q4 activation allocation failed");
         }
     }
@@ -1044,6 +1045,15 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
     auto DQ = [&](int d) -> sycl::queue & { return dev_queue(d); };
     auto BE = [&](int d) -> compute_backend & { return multi ? *backends_[(size_t)d] : *be; };
     auto buf = [&](int d) -> qwen4exp_state::q4_bufs & { return q4x_.q4b_[(size_t)d]; };
+    auto restore_res_ptrs = [&]() {
+        for (auto & bb : q4x_.q4b_) {
+            if (bb.res_swapped) {
+                std::swap(bb.res, bb.res_alt);
+                bb.res_swapped = false;
+            }
+        }
+    };
+    restore_res_ptrs();
     // Per-device default for the persistent GEMV descriptor ring: resolved
     // once per forward from each queue's profile (caps.desc_ring, 0 on Xe2
     // where the ring races on multi-step decode), with PF_Q4_GEMVSEG=0/1 as
@@ -1701,6 +1711,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
     static const bool fuse_ffn_c = si::env::i32("PF_Q4_FUSE_FFN", 1) != 0;
     static const bool fuse_rtq_c = si::env::i32("PF_Q4_FUSE_RTQ", 1) != 0;
     static const bool fuse_hcm_c = si::env::i32("PF_Q4_FUSE_HCM", 1) != 0;
+    static const bool fuse_hcd_c = si::env::i32("PF_Q4_FUSE_HCD", 0) != 0;
     const bool fuse_hcn = fuse_hcn_c;
     const bool fuse_silu = fuse_silu_c;
     const bool fuse_ffn = fuse_ffn_c;
@@ -1784,8 +1795,77 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
         }
     };
 
+    // PF_Q4_FUSE_HCD: the residual combine + next HC norm + the down GEMV +
+    // silu run as one decode launch (q4_hc_combine_down_launch).  The combine
+    // is deferred from hc_combine to the next hc_mix, which validates the down
+    // geometry and falls back to the unfused combine_norm when it cannot fuse.
+    // Off by default: bit-identical, but measured ~0.1-0.2 ms/token slower at
+    // depth 512 (each of the 16 down work-groups repeats the combine work).
+    struct hc_combine_pending {
+        bool pending = false;
+        int dev = 0;
+        const float * block = nullptr;
+        const float * inject = nullptr;
+        const float * norm = nullptr;
+    };
+    hc_combine_pending hc_pend;
     auto hc_mix = [&](int d, const hc_wt & H, float *& inject, hc_ph & ph, bool xn_ready = false) {
         qwen4exp_state::q4_bufs & b = buf(d);
+        const int lowr = q4_hp(hp).hc_low_rank;
+        bool hcd_done = false;
+        if (hc_pend.pending) {
+            const hc_combine_pending p = hc_pend;
+            hc_pend.pending = false;
+            bool fused = false;
+            if (!cap && p.dev == d && fuse_hcd_c && fuse_hcn && fuse_silu && mode == 0 && n_tok == 1
+                && dense_dnnl_dec && !is_cpu(d) && !abl_nogemv && hc == 4 && lowr == 256
+                && n_embd == 2048 && H.down.K == hc_dim && H.down.N == lowr
+                && p.norm == wf32(d, H.norm) && si::dev::wg_clamped_for_queue(DQ(d), 512) >= 512) {
+                dnnl_gemm * DF = dnnl_for(d);
+                const void * kf = dense_weight_key(d, H.down);
+                const int8_t * w8 = nullptr;
+                const uint16_t * wsc = nullptr;
+                int wk = 0, wn = 0;
+                const int ngd = hc_dim / 32;
+                const size_t slm =
+                        (size_t)hc_dim + (size_t)ngd * 6 + (size_t)16 * (size_t)ngd * 2 + (size_t)4 * 8 * 4;
+                if (DF && kf && DF->weight_i8_group_planes(kf, &w8, &wsc, &wk, &wn) && wk == hc_dim && wn == lowr
+                    && w8 && wsc && (((uintptr_t)w8 & 15) == 0)
+                    && slm <= (size_t)si::dev::for_queue(DQ(d)).slm.budget_bytes / 2) {
+                    const double tp = ph0(d);
+                    sycl::event e = q4_hc_combine_down_launch(DQ(d), b.res, b.res_alt, p.block, p.inject, p.norm,
+                                                              b.xn, b.lo, w8, wsc, hc_dim, lowr, n_embd, hp.rms_eps,
+                                                              inv_hc);
+                    if (hctime) {
+                        hc_evs.emplace_back(1, e);
+                    }
+                    std::swap(b.res, b.res_alt);
+                    b.res_swapped = !b.res_swapped;
+                    ph1(d, tp, ph.lo, ph.rest);
+                    dbg_stats("hc_lo_pre", d, b.lo, (size_t)n_tok * lowr, 0);
+                    fused = true;
+                    hcd_done = true;
+                    xn_ready = true;
+                }
+            }
+            if (!fused && p.dev == d) {
+                // Same combine+norm the old path would have run; keeps the
+                // output identical when the down geometry cannot fuse.
+                const double tp = ph0(d);
+                sycl::event e = q4_hc_combine_norm_launch(DQ(d), b.res, p.block, p.inject, p.norm, b.xn, n_tok,
+                                                          n_embd, hc, hp.rms_eps);
+                if (hctime) {
+                    hc_evs.emplace_back(3, e);
+                }
+                ph1(d, tp, ph.comb, ph.rest);
+                xn_ready = true;
+            } else if (!fused) {
+                qwen4exp_state::q4_bufs & pb = buf(p.dev);
+                q4_hc_combine_norm_launch(DQ(p.dev), pb.res, p.block, p.inject, p.norm, pb.xn, n_tok, n_embd, hc,
+                                          hp.rms_eps);
+                xn_ready = false;
+            }
+        }
         if (!xn_ready) {
             double t0 = ph0(d);
             if (is_cpu(d)) {
@@ -1799,38 +1879,40 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             ph1(d, t0, ph.norm, ph.rest);
             dbg_stats("hc_norm", d, b.xn, (size_t)n_tok * hc_dim, hc);
         }
-        double t0 = ph0(d);
-        const int lowr = q4_hp(hp).hc_low_rank;
-        bool down_silu_fused = false;
-        if (fuse_silu && mode == 0 && n_tok == 1 && dense_dnnl_dec && !is_cpu(d) && !abl_nogemv && lowr > 0
-            && H.down.K == hc_dim && H.down.N == lowr && (hc_dim % 32) == 0) {
-            dnnl_gemm * DF = dnnl_for(d);
-            const void * kf = dense_weight_key(d, H.down);
-            if (DF && kf) {
-                const void * keys1[1] = {kf};
-                const int n1[1] = {lowr};
-                const float * o1[1] = {b.lo};
-                const float * r1[1] = {nullptr};
-                const float a1[1] = {1.0f};
-                down_silu_fused = DF->gemm_i8_quant_group(b.xn, nullptr, keys1, n1, o1, r1, a1, 1, hc_dim, inv_hc);
-            }
-        }
-        if (!down_silu_fused) {
-            gemv(d, H.down, b.xn, hc_dim, b.lo, lowr, tb, nblocks);
-        }
-        ph1(d, t0, ph.lo, ph.rest);
-        dbg_stats("hc_lo_pre", d, b.lo, (size_t)n_tok * lowr, 0);
-        if (!down_silu_fused) {
+        double t0 = 0.0;
+        if (!hcd_done) {
             t0 = ph0(d);
-            if (is_cpu(d)) {
-                cpu_q4_silu_scaled(b.lo, n_tok * lowr, inv_hc);
-            } else {
-                sycl::event e = q4_silu_scale_launch(DQ(d), b.lo, n_tok * lowr, inv_hc);
-                if (hctime) {
-                    hc_evs.emplace_back(1, e);
+            bool down_silu_fused = false;
+            if (fuse_silu && mode == 0 && n_tok == 1 && dense_dnnl_dec && !is_cpu(d) && !abl_nogemv && lowr > 0
+                && H.down.K == hc_dim && H.down.N == lowr && (hc_dim % 32) == 0) {
+                dnnl_gemm * DF = dnnl_for(d);
+                const void * kf = dense_weight_key(d, H.down);
+                if (DF && kf) {
+                    const void * keys1[1] = {kf};
+                    const int n1[1] = {lowr};
+                    const float * o1[1] = {b.lo};
+                    const float * r1[1] = {nullptr};
+                    const float a1[1] = {1.0f};
+                    down_silu_fused = DF->gemm_i8_quant_group(b.xn, nullptr, keys1, n1, o1, r1, a1, 1, hc_dim, inv_hc);
                 }
             }
-            ph1(d, t0, ph.silu, ph.rest);
+            if (!down_silu_fused) {
+                gemv(d, H.down, b.xn, hc_dim, b.lo, lowr, tb, nblocks);
+            }
+            ph1(d, t0, ph.lo, ph.rest);
+            dbg_stats("hc_lo_pre", d, b.lo, (size_t)n_tok * lowr, 0);
+            if (!down_silu_fused) {
+                t0 = ph0(d);
+                if (is_cpu(d)) {
+                    cpu_q4_silu_scaled(b.lo, n_tok * lowr, inv_hc);
+                } else {
+                    sycl::event e = q4_silu_scale_launch(DQ(d), b.lo, n_tok * lowr, inv_hc);
+                    if (hctime) {
+                        hc_evs.emplace_back(1, e);
+                    }
+                }
+                ph1(d, t0, ph.silu, ph.rest);
+            }
         }
         // K = hc_low_rank (256 here, 320 in the 104 GiB file) is not always a
         // 256 multiple, and the HC up is a dense 256->8192 matmul run twice a
@@ -1946,6 +2028,23 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                           bool * xn_ready = nullptr) {
         qwen4exp_state::q4_bufs & b = buf(d);
         const double t0 = ph0(d);
+        if (!is_cpu(d) && fuse_hcd_c && fuse_hcn && fuse_silu && next_norm_w && xn_ready && !cap && mode == 0
+            && n_tok == 1 && dense_dnnl_dec && !abl_nogemv && hc == 4 && q4_hp(hp).hc_low_rank == 256
+            && n_embd == 2048 && (hc_dim % 32) == 0
+            && si::dev::wg_clamped_for_queue(DQ(d), 512) >= 512) {
+            // Defer the combine+norm to the next hc_mix so its down GEMV can
+            // run the fused launch (same device and norm; the next hc_mix
+            // falls back to q4_hc_combine_norm_launch if the down store cannot
+            // fuse).  b.res is updated out of place there, hence no swap here.
+            hc_pend.pending = true;
+            hc_pend.dev = d;
+            hc_pend.block = b.block;
+            hc_pend.inject = inject;
+            hc_pend.norm = wf32(d, next_norm_w);
+            *xn_ready = true;
+            ph1(d, t0, ph.comb, ph.rest);
+            return;
+        }
         if (is_cpu(d)) {
             cpu_q4_hc_combine(b.res, b.block, inject, nullptr, n_tok, n_embd, hc);
         } else if (fuse_hcn && next_norm_w && xn_ready) {
@@ -4031,6 +4130,14 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
         }
     }
 
+    if (hc_pend.pending) {
+        // Defensive: a deferred combine that never reached its hc_mix still
+        // updates the residual/norm the old path would have written.
+        qwen4exp_state::q4_bufs & pb = buf(hc_pend.dev);
+        q4_hc_combine_norm_launch(DQ(hc_pend.dev), pb.res, hc_pend.block, hc_pend.inject, hc_pend.norm, pb.xn,
+                                  n_tok, n_embd, hc, hp.rms_eps);
+        hc_pend.pending = false;
+    }
     q4x_.q4_hotchk_done_ = true;
     if (pf_layers && si::env::flag("PF_Q4_PF_STATS")) {
         si::logf(
@@ -4104,6 +4211,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             }
         }
         print_qsa();
+        restore_res_ptrs();
         return;
     }
     // ---- final hyper-connection mixer + LM head ---------------------------
@@ -4434,6 +4542,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                 n_attn_l, t_ag, t_ag / std::max(1, n_attn_l), t_ar, t_ar / std::max(1, n_attn_l), t_ac,
                 t_ac / std::max(1, n_attn_l), t_ao, t_ao / std::max(1, n_attn_l), n_gemv_calls, t_segc, t_gemvk);
     }
+    restore_res_ptrs();
 }
 
 // ---- qwen4exp decode command graph ----------------------------------------

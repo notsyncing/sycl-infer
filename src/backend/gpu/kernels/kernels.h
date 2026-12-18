@@ -488,6 +488,16 @@ sycl::event q4_hc_combine_launch(sycl::queue & q, float * residual, const float 
 sycl::event q4_hc_combine_norm_launch(sycl::queue & q, float * residual, const float * block_out,
                                       const float * inject, const float * norm_w, float * out, int n_tok,
                                       int n_embd, int hc, float eps);
+// Fused decode HC sublayer prologue: residual combine (`residual_in` ->
+// `residual_out`, out-of-place so the update does not race the read), the
+// per-stream RMSNorm (`xn_out`), and the grouped-int8 down GEMV with the
+// post-silu epilogue (`out`), in one launch.  Specialized for hc == 4,
+// n_embd == 2048, N == 256, K == 8192 and one token.  Bit-identical to
+// q4_hc_combine_norm_launch + i8_grp_quant_gemv_launch (alpha 1, post-silu).
+sycl::event q4_hc_combine_down_launch(sycl::queue & q, const float * residual_in, float * residual_out,
+                                      const float * block_out, const float * inject, const float * norm_w,
+                                      float * xn_out, float * out, const int8_t * w8, const uint16_t * wsc, int K,
+                                      int N, int n_embd, float eps, float post_silu_scale);
 sycl::event q4_silu_scale_launch(sycl::queue & q, float * x, int n, float scale);
 // K is not a multiple of 256 (the HC up projection's 320): the ordinary GEMV
 // works in 256-value superblocks and would drop the tail.

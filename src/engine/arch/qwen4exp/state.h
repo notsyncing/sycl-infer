@@ -22,6 +22,12 @@ struct qwen4exp_state {
     // are host-resident), so their buffers are engine-wide, not per device.
     struct q4_bufs {
         float * res = nullptr;
+        // Second (decode-only) residual buffer, hc_dim floats, used by the
+        // fused combine+norm+down GEMV so the update is not in place.  b.res
+        // and b.res_alt are swapped per fused combine and restored when the
+        // forward returns (the residual is recomputed each forward).
+        float * res_alt = nullptr;
+        bool res_swapped = false;
         float * xn = nullptr;
         float * gate = nullptr;
         float * mixed = nullptr;
