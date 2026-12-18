@@ -1162,6 +1162,94 @@ static void test_q4_mixer_gdn(queue & q) {
     }
 }
 
+// Split-geometry quantized GEMV paths (W2 ng=64, W4 ng=256, DN ng=16):
+// bit-exact against the baseline geometry toggled through the launcher's env
+// switches, including segment crossings and partial row tiles.
+static void test_i8grp_split(queue & q) {
+    auto run_case = [&](const char * label, int K, const std::vector<int> & rows, bool post, float psc,
+                        const char * toggle, const char * disp_label, bool with_up) {
+        const int ns = (int)rows.size(), ng = K / 32;
+        int total = 0;
+        for (int r : rows) total += r;
+        std::vector<float> x((size_t)K);
+        for (int i = 0; i < K; i++) x[i] = rnd(i + 4400);
+        float * d_x = dev<float>(q, x.size());
+        up(q, d_x, x);
+        std::vector<float> upv((size_t)K);
+        if (with_up) {
+            for (int i = 0; i < K; i++) upv[(size_t)i] = rnd(i + 9900);
+        }
+        float * d_up = with_up ? dev<float>(q, upv.size()) : nullptr;
+        if (d_up) up(q, d_up, upv);
+        std::vector<std::vector<int8_t>> ws(ns);
+        std::vector<std::vector<uint16_t>> wscs(ns);
+        std::vector<std::vector<float>> bases(ns), gots(ns);
+        std::vector<int8_t *> dw(ns);
+        std::vector<uint16_t *> dwsc(ns);
+        std::vector<float *> dout(ns);
+        i8_grp_seg segs[4];
+        for (int i = 0; i < ns; i++) {
+            const int N = rows[i];
+            ws[i].resize((size_t)N * K);
+            wscs[i].resize((size_t)ng * N);
+            for (size_t j = 0; j < ws[i].size(); j++) ws[i][j] = (int8_t)((int)((j * 37 + i * 11) % 255) - 127);
+            for (int g = 0; g < ng; g++)
+                for (int n = 0; n < N; n++)
+                    wscs[i][(size_t)g * N + n] = ggml_float_to_half(0.0015f + 0.0002f * (float)((g + n + i) % 7));
+            dw[i] = dev<int8_t>(q, ws[i].size());
+            dwsc[i] = dev<uint16_t>(q, wscs[i].size());
+            up(q, dw[i], ws[i]);
+            up(q, dwsc[i], wscs[i]);
+            dout[i] = dev<float>(q, (size_t)N);
+            segs[i] = {dw[i], dwsc[i], N, dout[i], N, 1.0f, nullptr};
+        }
+        setenv(toggle, "0", 1);
+        i8_grp_quant_gemv_launch(q, segs, ns, total, d_x, d_up, K, post ? psc : 0.f);
+        q.wait();
+        for (int i = 0; i < ns; i++) {
+            bases[i].resize((size_t)rows[i]);
+            q.memcpy(bases[i].data(), dout[i], (size_t)rows[i] * 4).wait();
+        }
+        setenv(toggle, "1", 1);
+        i8_grp_quant_gemv_launch(q, segs, ns, total, d_x, d_up, K, post ? psc : 0.f);
+        q.wait();
+        size_t bad = 0;
+        double maxd = 0;
+        for (int i = 0; i < ns; i++) {
+            gots[i].resize((size_t)rows[i]);
+            q.memcpy(gots[i].data(), dout[i], (size_t)rows[i] * 4).wait();
+            for (int n = 0; n < rows[i]; n++) {
+                if (std::memcmp(&gots[i][(size_t)n], &bases[i][(size_t)n], 4) != 0) bad++;
+                maxd = std::max(maxd, (double)std::fabs(gots[i][(size_t)n] - bases[i][(size_t)n]));
+            }
+        }
+        std::printf("%-32s n=%-5d bad=%zu max|diff|=%.3e %s\n", label, total, bad, maxd, bad == 0 ? "OK" : "FAIL");
+        if (bad != 0) g_fail++;
+        for (int i = 0; i < ns; i++) {
+            free(dw[i], q);
+            free(dwsc[i], q);
+            free(dout[i], q);
+        }
+        free(d_x, q);
+        if (d_up) free(d_up, q);
+        setenv(toggle, "1", 1);
+    };
+    run_case("i8_grp_split w2 tail2seg", 2048, {280, 19}, false, 0.f, "PF_Q4_I8Q_W2", "", false);
+    run_case("i8_grp_split w2 post", 2048, {280, 19}, true, 0.25f, "PF_Q4_I8Q_W2", "", false);
+    run_case("i8_grp_split w2 512+512", 2048, {512, 512}, false, 0.f, "PF_Q4_I8Q_W2", "", false);
+    run_case("i8_grp_split w2 512+512 up", 2048, {512, 512}, false, 0.f, "PF_Q4_I8Q_W2", "", true);
+    run_case("i8_grp_split dn tail", 512, {37}, false, 0.f, "PF_Q4_I8Q_DN", "", false);
+    run_case("i8_grp_split dn 2seg", 512, {20, 17}, false, 0.f, "PF_Q4_I8Q_DN", "", false);
+    run_case("i8_grp_split dn 2048", 512, {2048}, false, 0.f, "PF_Q4_I8Q_DN", "", false);
+    run_case("i8_grp_split dn 2048 up", 512, {2048}, false, 0.f, "PF_Q4_I8Q_DN", "", true);
+    run_case("i8_grp_split w4 tail", 8192, {25}, true, 0.25f, "PF_Q4_I8Q_W4", "", false);
+    run_case("i8_grp_split w4 tail no silu", 8192, {25}, false, 0.f, "PF_Q4_I8Q_W4", "", false);
+    run_case("i8_grp_split w4 256", 8192, {256}, true, 0.25f, "PF_Q4_I8Q_W4", "", false);
+    unsetenv("PF_Q4_I8Q_W2");
+    unsetenv("PF_Q4_I8Q_W4");
+    unsetenv("PF_Q4_I8Q_DN");
+}
+
 int main() {
     try {
         queue q{sycl::gpu_selector_v, sycl::property::queue::in_order()};
@@ -1174,6 +1262,7 @@ int main() {
         test_w2(q);
         test_cb4(q);
         test_i8grp(q);
+        test_i8grp_split(q);
         test_expand_cache(q);
         test_q4_mixer_gdn(q);
     } catch (const sycl::exception & e) {

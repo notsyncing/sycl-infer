@@ -1389,6 +1389,11 @@ does not exist either: rebalancing the map (`0-21/22-39`, `0-16/17-39`) measured
 | `PF_Q4_Q5NPB=8` | 1 | rows per warp for `moe_down_q5_1_launch`; 1 and 8 are the only instantiations |
 | `PF_Q4_Q5_LANE=1` | off | one lane per 32-value block in that kernel (+1.15-1.25x, **not bit-identical**) |
 | `PF_Q4_SHFUSE=0` | on | unfused shared expert (quantize + one gemm per segment, 5 launches) instead of the fused 2-launch path |
+| `PF_Q4_I8Q_W2=0` | on | warp-split geometry for the decode `i8_grp_quant_gemv_launch` when `K=2048` and 256-2048 rows (35B shared gate/up): two warps share each row, each computes the integer 32-value group dots, and one warp runs the baseline accumulation loop + reduction; bit-identical, fallback for other shapes/cards |
+| `PF_Q4_I8Q_W4=0` | on | warp-split geometry for `K=8192` and <=256 rows (35B HC down): four warps per row stage the integer dots in SLM, the first warp runs the baseline float loop + reduction; requires a 1024-thread work-group and the 22 KB SLM body under the half-budget reserve; bit-identical |
+| `PF_Q4_I8Q_DN=0` | on | lane-split geometry for `K=512` (35B shared down): lanes 0..15/16..31 compute the two 16-byte halves of each 32-byte group, summed as exact integers by a sub-group shift before the baseline lane's float term and 32-lane reduction; bit-identical, steady-clock neutral at the 2048-row production shape (4096 rows ~0.35 us) |
+| `PF_Q4_HCN_FAST=0` | on | fixed-geometry (`n_embd=2048`, `hc=4`) HC combine+norm kernel: same per-thread element stride, WG256 tree and SLM reduction as `hc_combine_norm_impl<256>`; only the final store loop is unrolled (unrolling the first pass changed the AOT `ss` reduction by 1 ulp, max|d| 4.8e-7 at n_tok=512); bit-identical |
+| `PF_Q4_ARGMAX_UNROLL=0` | on | one-row device argmax with eight loads in flight per lane, same lane-to-index map and strict-`>` / lowest-index rule; bit-identical (A770 L0 117 -> 70 us for 248320 vocab) |
 | `PF_Q4_SHOVER=0` | on | run the shared GEMVs after `moe_reduce` instead of under the routed-expert H2D wait |
 | `PF_Q4_SHPREF=0` | on | plain strided `moe_gate_add` loops instead of the 8-pair register prefetch |
 | `PF_Q4_PLE_SER_MAX` | 65536 | run a `cpu_q4_ple_apply` region on the calling thread when its WORK is below this |

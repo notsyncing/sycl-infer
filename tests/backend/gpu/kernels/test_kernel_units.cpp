@@ -241,6 +241,39 @@ static void test_q4_hc(queue & q) {
     check_f32("q4_hc_combine_norm xn", xn_got, exn, 1e-5, 1e-3);
     free(d_nw, q); free(d_xn, q);
 
+    // Fixed-geometry (n_embd=2048, hc=4) combine+norm is bit-identical to the
+    // generic WG256 template (env switch toggles the two arms in one process),
+    // including a multi-token tail.
+    {
+        const int nt = 64, ne = 2048, nhc = 4, res_sz = nt * nhc * ne;
+        std::vector<float> r0((size_t)res_sz), blk0((size_t)nt * ne), inj0((size_t)nt * nhc),
+                nwt((size_t)ne * nhc), r_got, x_got, r_ref, x_ref;
+        for (int i = 0; i < res_sz; i++) r0[(size_t)i] = rnd(i + 3500);
+        for (int i = 0; i < nt * ne; i++) blk0[(size_t)i] = rnd(i + 5000);
+        for (int i = 0; i < nt * nhc; i++) inj0[(size_t)i] = rnd(i + 6000);
+        for (int i = 0; i < (int)nwt.size(); i++) nwt[(size_t)i] = 0.4f + 0.02f * (float)(i % 11);
+        float * dbl = dev<float>(q, blk0.size()), *din = dev<float>(q, inj0.size());
+        float * dnw0 = dev<float>(q, nwt.size());
+        float * drr = dev<float>(q, r0.size()), *dxr = dev<float>(q, (size_t)res_sz);
+        float * drg = dev<float>(q, r0.size()), *dxg = dev<float>(q, (size_t)res_sz);
+        up(q, dbl, blk0); up(q, din, inj0); up(q, dnw0, nwt);
+        up(q, drr, r0); up(q, drg, r0);
+        setenv("PF_Q4_HCN_FAST", "0", 1);
+        q4_hc_combine_norm_launch(q, drr, dbl, din, dnw0, dxr, nt, ne, nhc, eps);
+        setenv("PF_Q4_HCN_FAST", "1", 1);
+        q4_hc_combine_norm_launch(q, drg, dbl, din, dnw0, dxg, nt, ne, nhc, eps);
+        q.wait();
+        r_ref.resize((size_t)res_sz); x_ref.resize((size_t)res_sz);
+        down(q, r_ref, drr); down(q, x_ref, dxr);
+        r_got.resize((size_t)res_sz); x_got.resize((size_t)res_sz);
+        down(q, r_got, drg); down(q, x_got, dxg);
+        check_f32("q4_hc_norm_fixed res", r_got, r_ref, 0.0);
+        check_f32("q4_hc_norm_fixed xn", x_got, x_ref, 0.0);
+        unsetenv("PF_Q4_HCN_FAST");
+        free(dbl, q); free(din, q); free(dnw0, q);
+        free(drr, q); free(dxr, q); free(drg, q); free(dxg, q);
+    }
+
     std::vector<float> ss = x;
     float * d_s = dev<float>(q, ss.size());
     up(q, d_s, ss);
@@ -617,6 +650,37 @@ static void test_mtp_capture_argmax(queue & q) {
     down(q, ids, d_i);
     down(q, vals, d_v);
     check_i32("mtp_argmax_launch ids", ids, {200, 17});
+    // One-row wide scan: exercises the unrolled M==1 kernel with an exact tie
+    // at the lowest index that must win.
+    {
+        const int nn = 20000;
+        std::vector<float> big((size_t)nn, -3.f);
+        big[0] = 2.5f;
+        big[7000] = 9.0f;
+        big[15000] = 9.0f;
+        float * d_big = dev<float>(q, big.size());
+        int32_t * d_bi = dev<int32_t>(q, 1);
+        float * d_bv = dev<float>(q, 1);
+        up(q, d_big, big);
+        setenv("PF_Q4_ARGMAX_UNROLL", "0", 1);
+        mtp_argmax_launch(q, d_big, nn, d_bi, d_bv, 1);
+        int32_t gi0 = 0;
+        float gv0 = 0;
+        q.memcpy(&gi0, d_bi, 4).wait();
+        q.memcpy(&gv0, d_bv, 4).wait();
+        setenv("PF_Q4_ARGMAX_UNROLL", "1", 1);
+        mtp_argmax_launch(q, d_big, nn, d_bi, d_bv, 1);
+        int32_t gi = 0;
+        float gv = 0;
+        q.memcpy(&gi, d_bi, 4).wait();
+        q.memcpy(&gv, d_bv, 4).wait();
+        const bool ok = gi == 7000 && gv == 9.0f && gi == gi0 && std::memcmp(&gv, &gv0, 4) == 0;
+        std::printf("%-32s idx=%d val=%g old=%d %s\n", "mtp_argmax_launch M1 tie", (int)gi, (double)gv, (int)gi0,
+                    ok ? "OK" : "FAIL");
+        if (!ok) g_fail++;
+        unsetenv("PF_Q4_ARGMAX_UNROLL");
+        free(d_big, q); free(d_bi, q); free(d_bv, q);
+    }
     check_f32("mtp_argmax_launch vals", vals, {4.0f, 3.0f}, 0.0);
     free(d_src, q); free(d_dst, q); free(d_l, q); free(d_i, q); free(d_v, q);
 }

@@ -35,6 +35,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <type_traits>
 #include "common/env.h"
 
 namespace si {
@@ -718,9 +719,318 @@ static void i8_grp_quant_gemv_impl(queue & q, const i8_grp_seg * segs, int total
     });
 }
 
+// Warp-split variant of i8_grp_quant_gemv_impl for shapes whose row grid
+// underfills the card (K = 2048 shared gate/up: 1024 rows, 1 warp/row; K =
+// 8192 HC down: 256 rows, 16 work-groups).  W warps share a row: every group's
+// integer qd is computed by one of the row's W*32 lanes, staged in SLM, and
+// the first warp then executes the baseline's accumulation loop and sub-group
+// reduction unchanged, so the result is bit-identical (integers are exact;
+// the floating accumulation order is the original one).
+template <int RB, int NS, int W, bool POST_SILU>
+static void i8_grp_quant_gemv_vsplit_impl(queue & q, const i8_grp_seg * segs, int total_rows, const float * x,
+                                           const float * up, int K, float post_silu_scale = 0.f) {
+    const int ng = K / 32;
+    constexpr int TX = RB * W * 32;
+    const int nwg = (total_rows + RB - 1) / RB;
+    i8_grp_seg sv[NS];
+#pragma unroll
+    for (int i = 0; i < NS; i++) {
+        sv[i] = segs[i];
+    }
+    q.submit([&](handler & h) {
+        local_accessor<int, 1> xq_s((size_t)K / 4, h);
+        local_accessor<uint16_t, 1> asa_s((size_t)ng, h);
+        local_accessor<float, 1> xs_s((size_t)ng, h);
+        local_accessor<uint16_t, 1> meta((size_t)RB * (size_t)ng, h);
+        local_accessor<int32_t, 1> exch((size_t)RB * (size_t)ng, h);
+        h.parallel_for(nd_range<1>((size_t)nwg * TX, TX), [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+            const int lid = (int)it.get_local_id(0);
+            const int warp = lid / 32;
+            const int lane = lid % 32;
+            const int rloc = warp / W;
+            const int wi = warp % W;
+            int8_t * xq_b = reinterpret_cast<int8_t *>(xq_s.get_pointer().get());
+            for (int g = warp; g < ng; g += RB * W) {
+                const int idx = g * 32 + lane;
+                float v = x[idx];
+                if (up) {
+                    v = silu_f(v) * up[idx];
+                }
+                const float mx = reduce_over_group(it.get_sub_group(), sycl::fabs(v), sycl::maximum<float>());
+                const float sc = mx > 0.f ? mx / 127.0f : 1.0f;
+                const float inv = 1.0f / sc;
+                const int qi = (int)sycl::round(v * inv);
+                const int8_t qv = (int8_t)sycl::max(-127, sycl::min(127, qi));
+                const int gsum = reduce_over_group(it.get_sub_group(), (int)qv, sycl::plus<int>());
+                if (lane == 0) {
+                    sycl::half hsc(sc);
+                    uint16_t bits;
+                    __builtin_memcpy((void *)&bits, &hsc, sizeof(bits));
+                    asa_s[g] = bits;
+                    xs_s[g] = (float)gsum;
+                }
+                xq_b[idx] = qv;
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+            for (int i = lid; i < RB * ng; i += TX) {
+                const int g = i / RB;
+                const int row = (int)it.get_group(0) * RB + (i % RB);
+                uint16_t bits = 0;
+                if (row < total_rows) {
+                    int b = 0, s = 0, nr = sv[0].n_rows;
+                    while (row >= b + nr && s + 1 < NS) {
+                        b += nr;
+                        s++;
+                        nr = sv[s].n_rows;
+                    }
+                    bits = sv[s].wsc[(size_t)g * sv[s].n_rows + (row - b)];
+                }
+                meta[i] = bits;
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+            const int row = (int)it.get_group(0) * RB + rloc;
+            if (row < total_rows) {
+                int b = 0, s = 0, nr = sv[0].n_rows;
+                while (row >= b + nr && s + 1 < NS) {
+                    b += nr;
+                    s++;
+                    nr = sv[s].n_rows;
+                }
+                const i8_grp_seg & S = sv[s];
+                const int n = row - b;
+                const int8_t * wrow = S.w8 + (size_t)n * K;
+                const int * xqg = xq_s.get_pointer().get();
+                for (int g = wi * 32 + lane; g < ng; g += W * 32) {
+                    const uint4 w0 = *reinterpret_cast<const uint4 *>(wrow + (size_t)g * 32);
+                    const uint4 w1 = *reinterpret_cast<const uint4 *>(wrow + (size_t)g * 32 + 16);
+                    const int * xp = xqg + (size_t)g * 8;
+                    int32_t q0 = 0, q1 = 0, q2 = 0, q3 = 0;
+                    q0 = dp4a_s8u8((int32_t)xp[0], w0.x() ^ 0x80808080u, q0);
+                    q1 = dp4a_s8u8((int32_t)xp[1], w0.y() ^ 0x80808080u, q1);
+                    q2 = dp4a_s8u8((int32_t)xp[2], w0.z() ^ 0x80808080u, q2);
+                    q3 = dp4a_s8u8((int32_t)xp[3], w0.w() ^ 0x80808080u, q3);
+                    q0 = dp4a_s8u8((int32_t)xp[4], w1.x() ^ 0x80808080u, q0);
+                    q1 = dp4a_s8u8((int32_t)xp[5], w1.y() ^ 0x80808080u, q1);
+                    q2 = dp4a_s8u8((int32_t)xp[6], w1.z() ^ 0x80808080u, q2);
+                    q3 = dp4a_s8u8((int32_t)xp[7], w1.w() ^ 0x80808080u, q3);
+                    exch[(size_t)rloc * ng + g] = (q0 + q1) + (q2 + q3);
+                }
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+            if (row < total_rows && wi == 0) {
+                int b = 0, s = 0, nr = sv[0].n_rows;
+                while (row >= b + nr && s + 1 < NS) {
+                    b += nr;
+                    s++;
+                    nr = sv[s].n_rows;
+                }
+                const i8_grp_seg & S = sv[s];
+                const int n = row - b;
+                const int32_t * qrow = exch.get_pointer().get() + (size_t)rloc * ng;
+                float acc = 0.f;
+                for (int g = lane; g < ng; g += 32) {
+                    int32_t qd = qrow[g];
+                    qd -= 128 * (int32_t)xs_s[g];
+                    acc += w4_h2f(asa_s[g]) * w4_h2f(meta[(size_t)g * RB + rloc]) * (float)qd;
+                }
+                const sub_group sgg = it.get_sub_group();
+                const float tot = reduce_over_group(sgg, acc, plus<float>());
+                if (lane == 0) {
+                    float v = S.alpha * tot;
+                    if (S.residual) {
+                        v += S.residual[n];
+                    }
+                    if constexpr (POST_SILU) {
+                        v = silu_f(v * post_silu_scale);
+                    }
+                    S.out[n] = v;
+                }
+            }
+        });
+    });
+}
+
+// K == 512 (ng == 16) down projection: one warp per row already, but only 16
+// lanes hold a group.  Lanes 0..15 compute the first 16 bytes of group l and
+// lanes 16..31 the second 16; the two integer partial dots are summed with a
+// sub-group shift, so lane l's floating term and the 32-lane reduction input
+// are the baseline's exact 32-element array.
+template <int RB, int NS, bool POST_SILU>
+static void i8_grp_quant_gemv_dn16_impl(queue & q, const i8_grp_seg * segs, int total_rows, const float * x,
+                                         const float * up, int K, float post_silu_scale = 0.f) {
+    const int ng = K / 32;
+    constexpr int TX = RB * 32;
+    const int nwg = (total_rows + RB - 1) / RB;
+    i8_grp_seg sv[NS];
+#pragma unroll
+    for (int i = 0; i < NS; i++) {
+        sv[i] = segs[i];
+    }
+    q.submit([&](handler & h) {
+        local_accessor<int, 1> xq_s((size_t)K / 4, h);
+        local_accessor<uint16_t, 1> asa_s((size_t)ng, h);
+        local_accessor<float, 1> xs_s((size_t)ng, h);
+        local_accessor<uint16_t, 1> meta((size_t)RB * (size_t)ng, h);
+        h.parallel_for(nd_range<1>((size_t)nwg * TX, TX), [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+            const int lid = (int)it.get_local_id(0);
+            const int sg = lid / 32;
+            const int lane = lid % 32;
+            int8_t * xq_b = reinterpret_cast<int8_t *>(xq_s.get_pointer().get());
+            for (int g = sg; g < ng; g += RB) {
+                const int idx = g * 32 + lane;
+                float v = x[idx];
+                if (up) {
+                    v = silu_f(v) * up[idx];
+                }
+                const float mx = reduce_over_group(it.get_sub_group(), sycl::fabs(v), sycl::maximum<float>());
+                const float sc = mx > 0.f ? mx / 127.0f : 1.0f;
+                const float inv = 1.0f / sc;
+                const int qi = (int)sycl::round(v * inv);
+                const int8_t qv = (int8_t)sycl::max(-127, sycl::min(127, qi));
+                const int gsum = reduce_over_group(it.get_sub_group(), (int)qv, sycl::plus<int>());
+                if (lane == 0) {
+                    sycl::half hsc(sc);
+                    uint16_t bits;
+                    __builtin_memcpy((void *)&bits, &hsc, sizeof(bits));
+                    asa_s[g] = bits;
+                    xs_s[g] = (float)gsum;
+                }
+                xq_b[idx] = qv;
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+            for (int i = lid; i < RB * ng; i += TX) {
+                const int g = i / RB;
+                const int row = (int)it.get_group(0) * RB + (i % RB);
+                uint16_t bits = 0;
+                if (row < total_rows) {
+                    int b = 0, s = 0, nr = sv[0].n_rows;
+                    while (row >= b + nr && s + 1 < NS) {
+                        b += nr;
+                        s++;
+                        nr = sv[s].n_rows;
+                    }
+                    bits = sv[s].wsc[(size_t)g * sv[s].n_rows + (row - b)];
+                }
+                meta[i] = bits;
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+            const int row = (int)it.get_group(0) * RB + sg;
+            if (row >= total_rows) {
+                return;
+            }
+            int b = 0, s = 0, nr = sv[0].n_rows;
+            while (row >= b + nr && s + 1 < NS) {
+                b += nr;
+                s++;
+                nr = sv[s].n_rows;
+            }
+            const i8_grp_seg & S = sv[s];
+            const int n = row - b;
+            const int8_t * wrow = S.w8 + (size_t)n * K;
+            const int grp = lane & 15;
+            const int part = lane >> 4;
+            const uint4 wv = *reinterpret_cast<const uint4 *>(wrow + (size_t)grp * 32 + part * 16);
+            const int * xp = xq_s.get_pointer().get() + (size_t)grp * 8 + part * 4;
+            int32_t q0 = dp4a_s8u8((int32_t)xp[0], wv.x() ^ 0x80808080u, 0);
+            int32_t q1 = dp4a_s8u8((int32_t)xp[1], wv.y() ^ 0x80808080u, 0);
+            int32_t q2 = dp4a_s8u8((int32_t)xp[2], wv.z() ^ 0x80808080u, 0);
+            int32_t q3 = dp4a_s8u8((int32_t)xp[3], wv.w() ^ 0x80808080u, 0);
+            int32_t qdpart = (q0 + q1) + (q2 + q3);
+            const sub_group sgg = it.get_sub_group();
+            int32_t qdhi = sycl::shift_group_left(sgg, qdpart, 16);
+            float acc = 0.f;
+            if (lane < 16) {
+                int32_t qd = qdpart + qdhi;
+                qd -= 128 * (int32_t)xs_s[lane];
+                acc += w4_h2f(asa_s[lane]) * w4_h2f(meta[(size_t)lane * RB + sg]) * (float)qd;
+            }
+            const float tot = reduce_over_group(sgg, acc, plus<float>());
+            if (lane == 0) {
+                float v = S.alpha * tot;
+                if (S.residual) {
+                    v += S.residual[n];
+                }
+                if constexpr (POST_SILU) {
+                    v = silu_f(v * post_silu_scale);
+                }
+                S.out[n] = v;
+            }
+        });
+    });
+}
+
+template <int RB, int W, bool POST_SILU>
+static void i8_grp_quant_gemv_vsplit_ns(queue & q, const i8_grp_seg * segs, int n_segs, int total_rows,
+                                        const float * x, const float * up, int K, float post_silu_scale) {
+    switch (n_segs) {
+    case 1: i8_grp_quant_gemv_vsplit_impl<RB, 1, W, POST_SILU>(q, segs, total_rows, x, up, K, post_silu_scale); return;
+    case 2: i8_grp_quant_gemv_vsplit_impl<RB, 2, W, POST_SILU>(q, segs, total_rows, x, up, K, post_silu_scale); return;
+    case 3: i8_grp_quant_gemv_vsplit_impl<RB, 3, W, POST_SILU>(q, segs, total_rows, x, up, K, post_silu_scale); return;
+    default: i8_grp_quant_gemv_vsplit_impl<RB, 4, W, POST_SILU>(q, segs, total_rows, x, up, K, post_silu_scale); return;
+    }
+}
+
+template <int RB, bool POST_SILU>
+static void i8_grp_quant_gemv_dn16_ns(queue & q, const i8_grp_seg * segs, int n_segs, int total_rows,
+                                       const float * x, const float * up, int K, float post_silu_scale) {
+    switch (n_segs) {
+    case 1: i8_grp_quant_gemv_dn16_impl<RB, 1, POST_SILU>(q, segs, total_rows, x, up, K, post_silu_scale); return;
+    case 2: i8_grp_quant_gemv_dn16_impl<RB, 2, POST_SILU>(q, segs, total_rows, x, up, K, post_silu_scale); return;
+    case 3: i8_grp_quant_gemv_dn16_impl<RB, 3, POST_SILU>(q, segs, total_rows, x, up, K, post_silu_scale); return;
+    default: i8_grp_quant_gemv_dn16_impl<RB, 4, POST_SILU>(q, segs, total_rows, x, up, K, post_silu_scale); return;
+    }
+}
+
 void i8_grp_quant_gemv_launch(queue & q, const i8_grp_seg * segs, int n_segs, int total_rows, const float * x,
                               const float * up, int K, float post_silu_scale) {
     constexpr int RB = 16;
+    if (n_segs >= 1 && n_segs <= 4) {
+        const int ng = K / 32;
+        if (ng == 64 && total_rows >= 256 && total_rows <= 2048 && si::env::i32("PF_Q4_I8Q_W2", 1) != 0) {
+            const size_t budget = (size_t)si::dev::for_queue(q).slm.budget_bytes;
+            const int wgl = si::dev::wg_clamped_for_queue(q, 1024);
+            auto go = [&](auto post_c) {
+                constexpr bool P = decltype(post_c)::value;
+                if (wgl >= 1024 && (size_t)K + (size_t)ng * 102 <= budget / 2) {
+                    i8_grp_quant_gemv_vsplit_ns<16, 2, P>(q, segs, n_segs, total_rows, x, up, K, post_silu_scale);
+                    return true;
+                }
+                if (wgl >= 512 && (size_t)K + (size_t)ng * 54 <= budget / 2) {
+                    i8_grp_quant_gemv_vsplit_ns<8, 2, P>(q, segs, n_segs, total_rows, x, up, K, post_silu_scale);
+                    return true;
+                }
+                return false;
+            };
+            bool done = post_silu_scale != 0.f ? go(std::true_type{}) : go(std::false_type{});
+            if (done) {
+                return;
+            }
+        }
+        if (ng == 256 && total_rows >= 16 && total_rows <= 256 && si::env::i32("PF_Q4_I8Q_W4", 1) != 0) {
+            const int wgl = si::dev::wg_clamped_for_queue(q, 1024);
+            const size_t budget = (size_t)si::dev::for_queue(q).slm.budget_bytes;
+            if (wgl >= 1024 && (size_t)K + (size_t)ng * 54 <= budget / 2) {
+                if (post_silu_scale != 0.f) {
+                    i8_grp_quant_gemv_vsplit_ns<8, 4, true>(q, segs, n_segs, total_rows, x, up, K, post_silu_scale);
+                } else {
+                    i8_grp_quant_gemv_vsplit_ns<8, 4, false>(q, segs, n_segs, total_rows, x, up, K, post_silu_scale);
+                }
+                return;
+            }
+        }
+        if (ng == 16 && total_rows >= 1 && total_rows <= 4096 && si::env::i32("PF_Q4_I8Q_DN", 1) != 0) {
+            const int wgl = si::dev::wg_clamped_for_queue(q, 512);
+            const size_t budget = (size_t)si::dev::for_queue(q).slm.budget_bytes;
+            if (wgl >= 512 && (size_t)K + (size_t)ng * 6 + (size_t)16 * (size_t)ng * 2 <= budget / 2) {
+                if (post_silu_scale != 0.f) {
+                    i8_grp_quant_gemv_dn16_ns<16, true>(q, segs, n_segs, total_rows, x, up, K, post_silu_scale);
+                } else {
+                    i8_grp_quant_gemv_dn16_ns<16, false>(q, segs, n_segs, total_rows, x, up, K, post_silu_scale);
+                }
+                return;
+            }
+        }
+    }
     auto dispatch = [&](auto run) {
         switch (n_segs) {
         case 1: run(std::integral_constant<int, 1>{}); return;

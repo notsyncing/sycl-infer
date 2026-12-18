@@ -736,6 +736,58 @@ Model weight bytes (decoded): **20.7 GB experts + 2.05 GB dense + 0.89 GB head =
   row.  Risk/follow-up: the new AUTO decode geometry was measured on the 35B Q4_K_M file;
   other runtime-banked shapes fall back to 58 when the alignment gate fails and should be
   re-measured (the reduction order is unchanged).
+  **2026-12-18 decode dense / HC / argmax geometry round 6 (2x A770, AOT Release `acm-g10`,
+  oneDNN 2026.1, standard env `PF_PREFIX_CACHE=0 PF_HEAD_U4=0 PF_MOE_DOWN_I8=0
+  PF_Q4_DEC_GRAPH=0`, map `0-19:gpu.0,20-39:gpu.1`, KV f16, 35B Q4_K_M):** four bit-exact
+  geometry changes, all default on with A/B switches.  (1) `PF_Q4_I8Q_W2` adds a warp-split
+  `i8_grp_quant_gemv_launch` geometry for the 35B shared gate/up (K=2048, 512+512 rows): two
+  warps share a row, each computes the integer 32-value group dots (split into exact integer
+  partial sums) and stages them in SLM, and the first warp replays the original float
+  accumulation loop and sub-group reduction; (2) `PF_Q4_I8Q_DN` splits the K=512 shared-down
+  group 32 bytes across lanes 0..15/16..31 and folds the two exact integer half-dots with a
+  group shift before the original lane term and 32-lane reduction.  Steady-clock A770 AOT
+  circle measurements on the production shapes (production-source harness, alternating
+  rounds, best): W2 shared gate/up (K=2048, 512+512 rows, no `up`) 13.96 -> 13.36 us/call
+  (with an `up` pointer 16.22 -> 14.71); DN shared down (K=512, 2048 rows, `up` set) 9.44 ->
+  9.44 us/call (neutral; 4096 rows 13.26 -> 12.92); the earlier 400-iteration microbench
+  over-stated these two because it ran the slower arm first on a cold/boosting clock.
+  (3) `PF_Q4_I8Q_W4` splits the per-layer HC down (K=8192, N=256) across four warps per row
+  (same SLM integer-dot exchange, 1024-thread WG, 48 KB SLM reserve): 28.12 -> 18.44 us/call
+  (2 calls/layer x 40 = ~0.77 ms/token); the W4/RB4 (22.78 us) and W8/RB4 (18.58 us) forms
+  are slower and rejected.  (4) `PF_Q4_HCN_FAST` is a
+  fixed-geometry (`n_embd=2048`, `hc=4`) HC combine+norm kernel with the same per-thread
+  element stride, WG256 tree and SLM reduction; only its final store loop is unrolled (the
+  first-pass loop keeps the runtime order).  A full unroll of the first pass changed the AOT
+  `ss += x*x` reduction by 1 ulp (max|d| 4.8e-7 and 93k/4.19M output bits at n_tok=512), so it
+  was rejected; the bit-exact form measures 11.64 -> 11.54 us/call in a steady-clock A770
+  round-robin microbench (~0.1 us/call, ~0.01 ms/token over 80 calls; end-to-end below noise).
+  WG512/1024 change the reduction tree (max|d| 1.19e-7) and are not used.  `PF_Q4_ARGMAX_UNROLL`
+  gives the one-row device argmax eight loads in flight per lane with the same lane-to-index
+  map and tie rule: 116.99 -> 70.3 us/token for the 248320-vocab row (steady-clock A770 L0;
+  ~0.047 ms/token; a 128-workgroup two-launch partial form measured 11.95 us but needs extra
+  device scratch and is not shipped).
+  All four are bit-identical in model-free unit tests (max|diff|=0, comparing the A/B-off and
+  A/B-on kernels in one process) and the full decode streams are byte-identical to the
+  all-off arm: `hash d9dad41601e82183` at depth 512 / tg32 and `hash 0d2b24dad5e83d3f` at
+  depth 1024 / tg32.  `dev/bench_tg` depth 512 tg32 reps=2, two alternating off/on cycles
+  (`bench_tg <gguf> 512 32 2 0-19:gpu.0,20-39:gpu.1`): off best **27.0 / 27.0**, mean
+  **27.1 / 27.2**; on best **26.5 / 26.5**, mean **26.6 / 26.7** (-0.5 ms).  Depth 1024
+  tg32 reps=2: off best **27.7 / 27.7**, mean **27.9 / 27.9**; on best **27.1 / 27.1**, mean
+  **27.3 / 27.3** (-0.6 ms).  Every prefill/decode trace margin and the token stream are
+  identical between the arms (`d9dad41601e82183` / `0d2b24dad5e83d3f`), so the whole-model
+  decode is bit-exact, not merely stream-identical.  Isolated depth-512 arms: W4-only best
+  **26.5** / mean **26.7** (the gain is the W4 HC-down occupancy), DN-only 27.0 / 27.1, W2-only
+  27.0 / 27.2 (neutral in wall time; their kernel A/Bs are above), all-off 27.0 / 27.1.
+  Investigated and rejected: the
+  LM head at N=248320 is already at the streaming floor (base rb16 1328.8 us = 406.6 GB/s;
+  tiles 16/64 = 1523/1616 us, rb32 = 1408 us, rb8 = 1419 us); pair-unrolled quant-GEMV with
+  tiles for shared was slower (up 19.04 + down 10.76 = 29.80 us/layer at tile 2 vs 20.10
+  split; tile 1 regressed to 77.7 us); a 4-lane-per-group split of the K=256 HC up in the
+  generic GEMV regressed (14.06/14.60 vs 11.58 us).  The new templates are internal to
+  `w4_gemv.cpp`, `q4exp.cpp` and `mtp_argmax.cpp`; no new launcher declaration, so
+  `ci/kernel_test_map.txt` keeps the existing `i8_grp_quant_gemv_launch` /
+  `q4_hc_combine_norm_launch` / `mtp_argmax_launch` rows and their tests cover the new
+  geometries (tails, segment crossings, post-silu, tie-breaking).
 * **u4 gate/up at 1M is capacity-gated, not a policy switch.**  Repacking Q4_K gate/up into the
   fused u4 store grows it from 0.5625 to 0.625 B/weight (~11%): on 2x16GB with the fixed 1M i4
   KV pool, dense int8 store, staged QSA pools and the full-residency hot bank it asked +640/+384

@@ -104,6 +104,62 @@ static sycl::event hc_combine_norm_impl(queue & q, float * residual, const float
     });
 }
 
+// Compile-time geometry copy of hc_combine_norm_impl<256> for the 35B decode
+// (n_embd 2048, hc 4): the same per-thread k stride, sub-group tree and SLM
+// reduction.  The first pass deliberately keeps the runtime-order loop: a
+// #pragma unroll there let AOT acm-g10 contract/reassociate the ss += x*x chain
+// into a 1-ulp different sum (measured max|d| 4.8e-7 at n_tok 512, out_bad 93148),
+// whereas unrolling only the final store loop is bit-identical.  The constant
+// bound still removes the runtime loop comparison and pointer math.
+template <int WG, int NEMBD, int HC_T>
+static sycl::event hc_combine_norm_fixed_impl(queue & q, float * residual, const float * block_out, const float * inject,
+                                              const float * w, float * out, int n_tok, float eps) {
+    constexpr int NSG = WG / 32;
+    constexpr int ITERS = NEMBD / WG;
+    return q.submit([&](handler & h) {
+        local_accessor<float, 1> red(NSG, h);
+        h.parallel_for(nd_range<1>((size_t)n_tok * HC_T * WG, WG), [=](nd_item<1> it) {
+            const int j = it.get_group(0);
+            const int i = j / HC_T;
+            const int s = j % HC_T;
+            const int tid = (int)it.get_local_id(0);
+            const sub_group sg = it.get_sub_group();
+            float * rr = residual + ((size_t)i * HC_T + s) * NEMBD;
+            const float * br = block_out + (size_t)i * NEMBD;
+            const float wgt = 2.0f * sigmoid_f(inject[(size_t)i * HC_T + s] / (float)HC_T);
+            const float * g = w + (size_t)s * NEMBD;
+            float * orow = out + ((size_t)i * HC_T + s) * NEMBD;
+            float ss = 0.f;
+            for (int k = tid; k < NEMBD; k += WG) {
+                const float x = rr[k] + br[k] * wgt;
+                rr[k] = x;
+                ss += x * x;
+            }
+            ss = reduce_over_group(sg, ss, plus<float>());
+            const int sgl = (int)sg.get_local_linear_id();
+            const int sgi = (int)sg.get_group_linear_id();
+            if (sgl == 0) {
+                red[sgi] = ss;
+            }
+            it.barrier();
+            if (sgi == 0) {
+                float x = (sgl < NSG && sgl < 32) ? red[sgl] : 0.f;
+                x = reduce_over_group(sg, x, plus<float>());
+                if (sgl == 0) {
+                    red[0] = x;
+                }
+            }
+            it.barrier();
+            const float scale = 1.0f / sycl::sqrt(red[0] / (float)NEMBD + eps);
+#pragma unroll
+            for (int it = 0; it < ITERS; it++) {
+                const int k = tid + it * WG;
+                orow[k] = rr[k] * scale * g[k];
+            }
+        });
+    });
+}
+
 static inline float q4_h2f(uint16_t h) {
     sycl::half x;
     __builtin_memcpy((void *)&x, &h, sizeof(x));
@@ -424,9 +480,13 @@ static void moe_reduce_gate_combine_shdn_impl(queue & q, const float * acc, cons
 
 sycl::event q4_hc_combine_norm_launch(queue & q, float * residual, const float * block_out, const float * inject,
                                       const float * norm_w, float * out, int n_tok, int n_embd, int hc, float eps) {
+    const bool hcn_fast = si::env::i32("PF_Q4_HCN_FAST", 1) != 0;
     const int want = si::dev::wg_clamped_for_queue(q, 256);
     if (want >= 512) {
         return hc_combine_norm_impl<512>(q, residual, block_out, inject, norm_w, out, n_tok, n_embd, hc, eps);
+    }
+    if (hcn_fast && want == 256 && n_embd == 2048 && hc == 4) {
+        return hc_combine_norm_fixed_impl<256, 2048, 4>(q, residual, block_out, inject, norm_w, out, n_tok, eps);
     }
     return hc_combine_norm_impl<256>(q, residual, block_out, inject, norm_w, out, n_tok, n_embd, hc, eps);
 }
