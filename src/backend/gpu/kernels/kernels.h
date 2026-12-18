@@ -512,6 +512,18 @@ void q4_moe_reduce_gate_combine_launch(sycl::queue & q, const float * acc, const
                                        int x_stride, const float * shared, int sh_stride, const float * inject, int hc,
                                        float * residual, float * block_out, int out_stride,
                                        const float * sgate_pre = nullptr);
+// Fused FFN tail: routed reduce + shared gate add + shared down projection
+// (the bit-identical i8_grp_quant_gemv_impl<16> arithmetic) + combine in one
+// launch.  Bit-identical to q4_moe_reduce_gate_combine_launch after the shared
+// down GEMV on sh_h; sh_w8/sh_wsc are the shared down tensor's grouped-int8
+// store ([sh_N][sh_K] bytes / [sh_K/32][sh_N] f16).
+void q4_moe_reduce_gate_combine_shdn_launch(sycl::queue & q, const float * acc, const float * wts, int top_k,
+                                            int n_tok, int n_embd, const void * gate, uint32_t gtype,
+                                            const float * mixed, int x_stride, const float * sh_h,
+                                            const float * sh_up, int sh_stride, int sh_K, int sh_N,
+                                            const int8_t * sh_w8, const uint16_t * sh_wsc,
+                                            const float * inject, int hc, float * residual, float * block_out,
+                                            int out_stride, const float * sgate_pre = nullptr);
 // qwen4exp: the HC inject and HC mix are independent, so one dispatch can carry
 // both (inject groups first, then the mixer's).  Bit-identical to the two
 // launches; falls back to them when the inject is not the F32 workgroup form.
@@ -532,6 +544,11 @@ sycl::event q4_ple_conv_residual_launch(sycl::queue & q, const float * gated, co
                                         const int32_t * n_hist, const int32_t * rows, const int32_t * slots,
                                         const int32_t * poss, const int32_t * base_pos, int n_tok, int n_embd,
                                         int hc, int ngram, int kern, int hist_rows);
+// Bit-exact BF16 PLE projection on the device (M=1).  Raw GGUF bf16 weight rows
+// for key/value, float activation; output is bit-identical to the host AVX-512
+// dequant_sb(type 30) + dot_f32_avx512 path.  K must be a multiple of 256.
+void q4_ple_bf16_gemv_launch(sycl::queue & q, const void * w_key, const void * w_val, int rows_key, int rows_val,
+                             const float * x, int K, float * out_key, float * out_val);
 sycl::event q4_hc_inject_mix_launch(sycl::queue & q, const void * iw, uint32_t type, const float * ix, int ixs,
                                     float * iout, int ios, int iK, int iN, const float * xn, const float * gate,
                                     float * mixed, int n_tok, int n_embd, int hc);

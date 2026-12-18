@@ -1393,6 +1393,11 @@ does not exist either: rebalancing the map (`0-21/22-39`, `0-16/17-39`) measured
 | `PF_Q4_SHPREF=0` | on | plain strided `moe_gate_add` loops instead of the 8-pair register prefetch |
 | `PF_Q4_PLE_SER_MAX` | 65536 | run a `cpu_q4_ple_apply` region on the calling thread when its WORK is below this |
 | `PF_Q4_PLEGPU=1` | off | device PLE projections (-1.60 ms/token, 183 GB/s; **not byte-identical**) |
+| `PF_Q4_PLE_XACT=0` | on | bit-exact BF16 PLE decode projection from raw BF16 copies on the device (AVX-512 host; `0` = host `hgemv2`; -0.8-0.9 ms/token, stream hash unchanged; requires decode M=1 and falls back to the host on a non-AVX-512 host or if the ~42 MiB copy cannot be allocated) |
+| `PF_MOE_CFG_DEC=58` | auto 61 | decode `moe_grp` M=1 tile; auto picks case 61 (`NSG=32,C=1`, 256-thr WG) when `n_pairs<=top_k` and `K%256==0, N%32==0`, else 58; case 59 stays the M=2 multi-pair tile; bit-identical per-column reduction (-0.4-0.5 ms/token) |
+| `PF_Q4_FUSE_SHDN=1` | off | fuse the shared-expert down projection into the FFN tail launch when `PF_Q4_SHOVER` deferred it (bit-identical; unit-tested; measured ~30.0 vs 30.1 ms/tok at depth 512, inside run noise) |
+| `PF_Q4_TAIL_PREF=1` | off | prefetch the routed top-k accumulators in the FFN tail (bit-identical; 29.9-30.0 vs 30.1 ms/tok, within noise) |
+| `PF_Q4_GEMV_FUSE_MAXN` | 0 | cap `N` for the fused decode quantize+GEMV launch; `8192` routes the LM head through quantize + `i8_grp_gemv` (measured 30.0 vs 30.1 ms/tok, neutral) |
 | `PF_MOE_RT_FAST=0` | on | batched SLM loads in the fused router selection (bit-identical, -0.22 ms/token) |
 | `PF_Q4_KTIME=1` / `PF_Q4_SEGTIME=1` / `PF_Q4_SHTIME=1` | off | device-side kernel/segment timing from barrier pairs |
 | `PF_Q4_PLEFAULT=1` / `PF_Q4_PLEAPPLY_TIME=1` / `PF_Q4_PLEGPU_TIME=1` | off | PLE stage splits |

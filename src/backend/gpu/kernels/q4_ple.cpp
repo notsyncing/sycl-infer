@@ -221,4 +221,85 @@ sycl::event q4_ple_conv_residual_launch(queue & q, const float * gated, const fl
                                   n_tok, n_embd, hc, ngram, kern, hist_rows);
 }
 
+// ---------------------------------------------------------------------------
+// Bit-exact BF16 GEMV for the PLE key/value projections (the 35B's PLE weights
+// are GGUF type 30, bf16).  The reference is the host AVX-512 path
+// (dequant_sb(type 30) + dot_f32_avx512, see backend/cpu/kernels/common.cpp):
+//   * each 256-value superblock is 16 vectors of 16 values; lane j accumulates
+//     `acc = fma(bf16_to_f32(w), x, acc)` sequentially over the 16 rows
+//     r = 0..15 at positions r*16+j;
+//   * the 16 lanes reduce in the emitted _mm512_reduce_add_ps order:
+//     h[k]=l[k]+l[k+8], g[k]=h[k]+h[k+4], s=(g0+g2)+(g1+g3);
+//   * the 8 superblocks are added sequentially into a float accumulator.
+// Reproducing the lane/association order makes the device projection
+// bit-identical to the host path (on an AVX-512 host; the caller guards on
+// cpu_best_isa()==avx512 and falls back to the host otherwise).
+// ---------------------------------------------------------------------------
+namespace {
+inline float ple_bf16_to_f32(uint16_t h) {
+    const uint32_t bits = (uint32_t)h << 16;
+    float f;
+    __builtin_memcpy((void *)&f, &bits, sizeof(f));
+    return f;
+}
+} // namespace
+
+void q4_ple_bf16_gemv_launch(queue & q, const void * w_key, const void * w_val, int rows_key, int rows_val,
+                             const float * x, int K, float * out_key, float * out_val) {
+    if (!w_key || !w_val || K <= 0 || (K % 256) != 0 || rows_key <= 0 || rows_val <= 0) {
+        return;
+    }
+    const int total_rows = rows_key + rows_val;
+    const int n_sb = K / 256;
+    const size_t row_bytes = (size_t)K * 2;
+    // 16 rows per 256-thread workgroup: 8 subgroups x 2 rows (each 32-lane
+    // subgroup has two 16-lane halves, one row each).
+    const int kRowsPerWg = 16;
+    const int nwg = (total_rows + kRowsPerWg - 1) / kRowsPerWg;
+    const uint16_t * wk = (const uint16_t *)w_key;
+    const uint16_t * wv = (const uint16_t *)w_val;
+    q.submit([&](handler & h) {
+        h.parallel_for(nd_range<1>((size_t)nwg * 256, 256), [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+            const sub_group sg = it.get_sub_group();
+            const int lid = (int)it.get_local_id(0);
+            const int warp = lid >> 5;
+            const int lane32 = lid & 31;
+            const int lane = lane32 & 15;
+            const int half = lane32 >> 4;
+            const int row = (int)it.get_group(0) * kRowsPerWg + warp * 2 + half;
+            const bool valid = row < total_rows;
+            const int rr = valid ? row : 0;
+            const bool is_val = rr >= rows_key;
+            const uint16_t * wr = (is_val ? wv : wk) + (size_t)(is_val ? rr - rows_key : rr) * (size_t)K;
+            float * orow = is_val ? (out_val + (rr - rows_key)) : (out_key + rr);
+            float outer = 0.0f;
+            for (int sb = 0; sb < n_sb; ++sb) {
+                float acc = 0.0f;
+                const uint16_t * wsb = wr + (size_t)sb * 256;
+                const float * xsb = x + (size_t)sb * 256;
+                for (int r = 0; r < 16; ++r) {
+                    const int idx = r * 16 + lane;
+                    const float wf = ple_bf16_to_f32(wsb[idx]);
+                    acc = sycl::fma(wf, xsb[idx], acc);
+                }
+                // Exact _mm512_reduce_add_ps association on the 16 lanes.
+                const float a8 = sycl::permute_group_by_xor(sg, acc, 8);
+                const float h = acc + a8;
+                const float a4 = sycl::permute_group_by_xor(sg, h, 4);
+                const float g = h + a4;
+                const float a2 = sycl::permute_group_by_xor(sg, g, 2);
+                const float c02 = g + a2;
+                const float a1 = sycl::permute_group_by_xor(sg, c02, 1);
+                const float s = c02 + a1;
+                if (lane == 0) {
+                    outer = outer + s;
+                }
+            }
+            if (valid && lane == 0) {
+                orow[0] = outer;
+            }
+        });
+    });
+}
+
 } // namespace si

@@ -696,6 +696,46 @@ Model weight bytes (decoded): **20.7 GB experts + 2.05 GB dense + 0.89 GB head =
     attention10 qkv 0.9 / rope 0.4 / core 3.7 / wo 0.5 ms (NOQSA wall 33.2 ms, phase sum
     23.2 ms, attention core 2.7 ms).
   
+  **2026-12-18 decode tail/PLE round 5 — bit-exact BF16 PLE projection + decode M=1 down
+  geometry (2x A770, AOT Release `acm-g10`, oneDNN 2026.1, same `bench_tg` config/command,
+  depth 512 tg32 reps=1, `0-19:gpu.0,20-39:gpu.1`, KV f16):** the PLE projections are BF16
+  (GGUF type 30) and ran on the host (`hgemv2`, 1.1-1.2 ms of host time/token at layer 1).
+  The in-kernel BF16 copy of the host AVX-512 `dequant_sb(30)` + `dot_f32_avx512` order
+  (16-lane FMA chains per 256-value superblock, the emitted `_mm512_reduce_add_ps` tree
+  `((g0+g2)+(g1+g3))`, sequential superblock adds) reads raw BF16 key/value copies kept on
+  the card (41.9 MiB total on the 35B; allocated after the full-resident expert banks out of
+  the 128 MiB reserve) and writes the same host-USM key/value buffers the device PLE gate
+  consumes (`PF_Q4_PLE_XACT`, default on; host AVX-512 guard, decode M=1 only; allocation
+  failure falls back to the host path).  The model-free unit test checks it bit-for-bit
+  against the host scalar reference and the real `cpu_gemv_group` AVX-512 path
+  (`mism=0`, max|diff|=0).  Separately, the decode `moe_grp` auto tile now selects case 61
+  (`M=1, NSG=32, C=1`, 256-thread work-group, 32 one-column slices) instead of case 58
+  (`NSG=16, C=2`, 128 threads): the per-column 8-lane K reduction and its order are
+  unchanged, the 32-token stream is byte-identical, and the shape gate keeps case 58 for
+  `K%256!=0` / `N%32!=0` and case 59 for `n_pairs>top_k` (batched decode).
+  Measured `bench_tg` depth 512 tg32: base **30.0-30.1 ms/token** (`hash
+  d9dad41601e82183`); `PF_Q4_PLE_XACT=1` **29.1-29.2** (-0.8-0.9); `PF_MOE_CFG_DEC=61`
+  **29.5-29.6** (-0.4-0.5); both **28.7** (-1.25-1.4 ms, ~4.5%) in two alternating runs,
+  same hash; the final default-on binary re-measured **28.9** vs 30.0-30.1 (-1.1-1.2 ms),
+  same hash.  Depth 1024 tg32: base **32.3-32.8** vs both **31.1-31.2** (-1.5-1.6 ms) and
+  the final default-on binary **31.2-31.6**, `hash 0d2b24dad5e83d3f` unchanged in both arms.  Investigated and rejected: the KC=512
+  SLM-staged M=1 down tiles (`PF_MOE_CFG_DEC=60/62/63`, cases 60/62/63) measured
+  28.3/27.0/27.1 ms/token but changed the stream hash (`c9d6afa0ed3b5eb7` / `171bb79dc8e18503`)
+  so they are removed, not shipped; `PF_Q4_FUSE_SHDN=1` (shared down fused into the FFN tail,
+  bit-identical, unit test max|diff|=0) measured 30.0 vs 30.1 ms/tok (30.1 combined —
+  inside noise, opt-in off); `PF_Q4_TAIL_PREF=1` 29.9-30.0 vs 30.1 (inside noise, off);
+  routing the LM head through quantize + `i8_grp_gemv` (`PF_Q4_GEMV_FUSE_MAXN=8192`)
+  30.0 vs 30.1 (neutral, off); router-logits 256-thread grouping (`PF_MOE_RT_LWG=8`)
+  30.1 vs 30.0 (neutral, reverted); local-fence barriers (`PF_Q4_PLE_LBAR=1` 30.0 vs 30.1,
+  `PF_MOE_RT_LBAR=1` 30.1 vs 30.0; both neutral, reverted); keeping the PLE key/value host
+  pages (`PF_Q4_PLE_KEEP=1`) 30.0 vs 30.1 (neutral, reverted; the first decode token's
+  minor-fault burst is not visible in the 32-token mean).  `test_q4_ple` runs all bit-exact
+  cases OK on the A770 box; `ci/kernel_test_map.txt` maps `q4_ple_bf16_gemv_launch` and
+  `q4_moe_reduce_gate_combine_shdn_launch` to `test_q4_ple.cpp`; `check_kernel_coverage.py`
+  reports 236/236 unit-tested kernels and only the pre-existing stale `qsa_pool_store_launch`
+  row.  Risk/follow-up: the new AUTO decode geometry was measured on the 35B Q4_K_M file;
+  other runtime-banked shapes fall back to 58 when the alignment gate fails and should be
+  re-measured (the reduction order is unchanged).
 * **u4 gate/up at 1M is capacity-gated, not a policy switch.**  Repacking Q4_K gate/up into the
   fused u4 store grows it from 0.5625 to 0.625 B/weight (~11%): on 2x16GB with the fixed 1M i4
   KV pool, dense int8 store, staged QSA pools and the full-residency hot bank it asked +640/+384

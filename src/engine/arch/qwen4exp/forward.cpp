@@ -33,6 +33,7 @@
 #include "arch/qwen4exp/expert.h"
 #include "device/device_profile.h"
 #include "common/quant.h"
+#include "common/cpu_isa.h"
 #include "backend/cpu/cpu_types.h"
 
 namespace si {
@@ -377,6 +378,32 @@ void engine::q4_alloc() {
         std::memset(q4x_.q4_ple_nhist_, 0, (size_t)state_slots_ * sizeof(int32_t));
         for (int i = 0; i < state_slots_ * 8; i++) {
             q4x_.q4_ple_prev_[i] = q4_hp(hp).ple_eos;
+        }
+        if (si::env::i32("PF_Q4_PLE_XACT", 1) != 0) {
+            const int pl = q4_hp(hp).ple_layer;
+            qwen4exp_layer & PL = q4_layer(m.layers[(size_t)pl]);
+            const int pdev = multi_dev ? (int)layer_dev_[(size_t)pl] : 0;
+            const bool dev_ok = !cpu_mode && pdev >= 0 && (!multi_dev || dev_kind_[(size_t)pdev] == 0);
+            if (dev_ok && si::cpu_best_isa() == si::cpu_isa::avx512 && PL.ple.key.type == 30
+                && PL.ple.value.type == 30 && PL.ple.key.K == hp.n_embd && PL.ple.value.K == hp.n_embd
+                && (hp.n_embd % 256) == 0 && PL.ple.key.N > 0 && PL.ple.value.N > 0) {
+                const size_t kb = (size_t)hp.n_embd * 2 * (size_t)PL.ple.key.N;
+                const size_t vb = (size_t)hp.n_embd * 2 * (size_t)PL.ple.value.N;
+                sycl::queue & pq = dev_queue(pdev);
+                void * raw = sycl::malloc_device(kb + vb, pq);
+                if (raw) {
+                    pq.memcpy(raw, PL.ple.key.data, kb);
+                    pq.memcpy((char *)raw + kb, PL.ple.value.data, vb);
+                    pq.wait();
+                    q4x_.q4_ple_raw_ = raw;
+                    q4x_.q4_ple_raw_dev_ = pdev;
+                    q4x_.q4_ple_key_bytes_ = kb;
+                    if ((size_t)pdev >= dev_used_bytes_.size()) {
+                        dev_used_bytes_.resize((size_t)pdev + 1, 0);
+                    }
+                    dev_used_bytes_[(size_t)pdev] += kb + vb;
+                }
+            }
         }
     }
     // Prefix-cache extras (PLE history + QSA pool/ring) live in host vectors
@@ -1289,6 +1316,12 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
         }
         return nullptr;
     };
+    // PF_Q4_GEMV_FUSE_MAXN: only use the fused quantize+GEMV launch for
+    // matrices with at most this many rows (0 = no cap).  A very wide matrix
+    // (the LM head) re-quantizes the activation once per workgroup; above the
+    // cap the separate quantize + i8_grp_gemv store path can be cheaper.  A/B
+    // knob, default off.
+    static const int gemv_fuse_maxn = si::env::i32("PF_Q4_GEMV_FUSE_MAXN", 0);
     auto gemv = [&](int d, const wt & w, const float * x, int xs, float * out, int os, int tb_use, int nb_use) {
         if (!w.data || abl_nogemv) {
             return;
@@ -1297,7 +1330,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
         // int8 store's gemm_i8_quant_group), replacing the separate
         // activation-quantizer and i8_grp_gemv launches per projection.
         if (mode == 0 && n_tok == 1 && dense_dnnl_dec && !is_cpu(d) && w.K > 0 && (w.K % 32) == 0
-            && w.N > 0 && os == w.N) {
+            && w.N > 0 && os == w.N && (gemv_fuse_maxn <= 0 || w.N <= gemv_fuse_maxn)) {
             dnnl_gemm * DF = dnnl_for(d);
             const void * kf = dense_weight_key(d, w);
             if (DF && kf) {
@@ -2159,8 +2192,15 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
     // active, which is what the old code would have run.  PF_Q4_SHFUSE=0
     // restores quantize + one gemm per segment in the same binary.
     static const bool shfuse = si::env::i32("PF_Q4_SHFUSE", 1) != 0;
+    // PF_Q4_FUSE_SHDN: fuse the shared expert's down projection into the FFN
+    // tail kernel when PF_Q4_SHOVER deferred it (decode M=1).  Bit-identical;
+    // default off until measured.
+    static const bool fuse_shdn_c = si::env::i32("PF_Q4_FUSE_SHDN", 0) != 0;
     auto shared_gemms = [&](int d, const layer_t & L, int ntok, float * mixed, moe_act & A,
-                            std::vector<sh_ev> * evs) -> bool {
+                            std::vector<sh_ev> * evs, bool allow_defer, bool * deferred) -> bool {
+        if (deferred) {
+            *deferred = false;
+        }
         dnnl_gemm * D = dnnl_for(d);
         if (!D || !D->has_weight(L.ffn_gate.data) || !D->has_weight(L.ffn_up.data)
             || !D->has_weight(L.ffn_down.data)) {
@@ -2183,12 +2223,23 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             const float * r2[2] = {nullptr, nullptr};
             const float a2[2] = {1.0f, 1.0f};
             if (D->gemm_i8_quant_group(mixed, nullptr, k2, n2, o2, r2, a2, 2, n_embd)) {
-                const void * k1[1] = {L.ffn_down.data};
-                const int n1[1] = {n_embd};
-                const float * o1[1] = {A.shout};
-                const float * r1[1] = {nullptr};
-                const float a1[1] = {1.0f};
-                ok = D->gemm_i8_quant_group(A.sh, A.sh + hp.n_ff, k1, n1, o1, r1, a1, 1, hp.n_ff);
+                const int8_t * dw8 = nullptr;
+                const uint16_t * dwsc = nullptr;
+                int dK = 0, dN = 0;
+                const bool can_defer = allow_defer && deferred && fuse_shdn_c
+                                       && D->weight_i8_group_planes(L.ffn_down.data, &dw8, &dwsc, &dK, &dN)
+                                       && dK == hp.n_ff && dN == n_embd && dw8 && dwsc;
+                if (can_defer) {
+                    *deferred = true;
+                    ok = true;
+                } else {
+                    const void * k1[1] = {L.ffn_down.data};
+                    const int n1[1] = {n_embd};
+                    const float * o1[1] = {A.shout};
+                    const float * r1[1] = {nullptr};
+                    const float a1[1] = {1.0f};
+                    ok = D->gemm_i8_quant_group(A.sh, A.sh + hp.n_ff, k1, n1, o1, r1, a1, 1, hp.n_ff);
+                }
             }
             // A failed fused call may have written A.sh; the unfused path
             // below rewrites it from scratch, so falling through is safe.
@@ -2291,7 +2342,20 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             const bool ple_dev = !is_cpu(dev) && !abl_nogemv &&
                                  (mode == 0 ? (plegpu && n_tok == 1) : (plegpu_pf && n_tok > 1));
             sycl::event plev[3];
-            if (ple_dev) {
+            // PF_Q4_PLE_XACT: bit-exact device projection from raw BF16 weight
+            // copies (decode M=1 only).  Same arithmetic order as the host
+            // AVX-512 dequant + dot_f32 path, so the stream is bit-identical.
+            static const bool ple_xact_env = si::env::i32("PF_Q4_PLE_XACT", 1) != 0;
+            const bool ple_xact = ple_xact_env && si::cpu_best_isa() == si::cpu_isa::avx512 && !is_cpu(dev)
+                                  && mode == 0 && n_tok == 1 && !abl_nogemv && q4x_.q4_ple_raw_
+                                  && q4x_.q4_ple_raw_dev_ == dev && q4_layer(L).ple.key.type == 30
+                                  && q4_layer(L).ple.value.type == 30;
+            if (ple_xact) {
+                q4_ple_bf16_gemv_launch(DQ(dev), q4x_.q4_ple_raw_,
+                                        (const char *)q4x_.q4_ple_raw_ + q4x_.q4_ple_key_bytes_,
+                                        q4_layer(L).ple.key.N, q4_layer(L).ple.value.N, q4x_.q4_ple_emb_, n_embd,
+                                        q4x_.q4_ple_key_, q4x_.q4_ple_val_);
+            } else if (ple_dev) {
                 if (plegpu_t) {
                     plev[0] = DQ(dev).ext_oneapi_submit_barrier();
                 }
@@ -3517,6 +3581,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             // (PF_Q4_SHOVER).  Declared out here because the gate add that
             // consumes them runs after the routed chain.
             bool sh_pre = false;
+            bool sh_dn_deferred = false;
             if (!two_pass) {
                 // PF_Q4_KTIME: the routed gate/up and down KERNELS alone, in
                 // device time.  The existing PF_Q4_HOT_TIME `gu`/`dn` columns are
@@ -3551,7 +3616,10 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                 // the reduce).  Decode M == 1 only; prefill keeps its order.
                 static const bool shover = si::env::i32("PF_Q4_SHOVER", 1) != 0;
                 if (shover && mode == 0 && n_tok == 1 && !si::env::flag("PF_Q4_NO_SHGPU") && !abl_nosh) {
-                    sh_pre = shared_gemms(dev, L, n_tok, b.mixed, A, shtime ? &sh_evs : nullptr);
+                    const bool allow_defer =
+                            fuse_shdn_c && fuse_ffn && !abl_noexp && mode == 0 && n_tok == 1;
+                    sh_pre = shared_gemms(dev, L, n_tok, b.mixed, A, shtime ? &sh_evs : nullptr, allow_defer,
+                                          &sh_dn_deferred);
                 }
                 // Wait for the gate/up (+ slot map) H2D here, not before
                 // quant_x: the CSR + activation-quantisation kernels were
@@ -3975,7 +4043,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                 }
                 sh_gpu = true;
             } else if (!si::env::flag("PF_Q4_NO_SHGPU")
-                       && shared_gemms(dev, L, n_tok, b.mixed, A, shtime ? &sh_evs : nullptr)) {
+                       && shared_gemms(dev, L, n_tok, b.mixed, A, shtime ? &sh_evs : nullptr, false, nullptr)) {
                 if (shtime) {
                     const sycl::event ga = qd.ext_oneapi_submit_barrier();
                     moe_gate_add_launch(qd, wptr(dev, L.moe.gate_inp_shexp), L.moe.gate_inp_shexp_type, b.mixed,
@@ -4006,9 +4074,42 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                 t_moe += now_ms() - tm0;
             }
             if (fuse_ffn_tail) {
-                q4_moe_reduce_gate_combine_launch(qd, A.acc, A.wts, k, n_tok, n_embd, wptr(dev, L.moe.gate_inp_shexp),
-                                                  L.moe.gate_inp_shexp_type, b.mixed, n_embd, A.shout, n_embd,
-                                                  nullptr, 0, nullptr, b.block, n_embd, sgate_ready ? b.lo : nullptr);
+                bool shdn_fused = false;
+                if (fuse_shdn_c && sh_dn_deferred) {
+                    dnnl_gemm * D = dnnl_for(dev);
+                    const int8_t * dw8 = nullptr;
+                    const uint16_t * dwsc = nullptr;
+                    int dK = 0, dN = 0;
+                    if (D && D->weight_i8_group_planes(L.ffn_down.data, &dw8, &dwsc, &dK, &dN) && dK == hp.n_ff
+                        && dN == n_embd && dw8 && dwsc) {
+                        q4_moe_reduce_gate_combine_shdn_launch(
+                                qd, A.acc, A.wts, k, n_tok, n_embd, wptr(dev, L.moe.gate_inp_shexp),
+                                L.moe.gate_inp_shexp_type, b.mixed, n_embd, A.sh, A.sh + hp.n_ff, 2 * hp.n_ff, hp.n_ff,
+                                n_embd, dw8, dwsc, nullptr, 0, nullptr, b.block, n_embd,
+                                sgate_ready ? b.lo : nullptr);
+                        shdn_fused = true;
+                    }
+                }
+                if (!shdn_fused) {
+                    if (sh_dn_deferred) {
+                        // Should be unreachable (the defer test and this one use
+                        // the same store probe); run the down GEMV here rather
+                        // than leave A.shout stale.
+                        dnnl_gemm * D = dnnl_for(dev);
+                        const void * k1[1] = {L.ffn_down.data};
+                        const int n1[1] = {n_embd};
+                        const float * o1[1] = {A.shout};
+                        const float * r1[1] = {nullptr};
+                        const float a1[1] = {1.0f};
+                        if (D) {
+                            D->gemm_i8_quant_group(A.sh, A.sh + hp.n_ff, k1, n1, o1, r1, a1, 1, hp.n_ff);
+                        }
+                    }
+                    q4_moe_reduce_gate_combine_launch(qd, A.acc, A.wts, k, n_tok, n_embd,
+                                                      wptr(dev, L.moe.gate_inp_shexp), L.moe.gate_inp_shexp_type,
+                                                      b.mixed, n_embd, A.shout, n_embd, nullptr, 0, nullptr, b.block,
+                                                      n_embd, sgate_ready ? b.lo : nullptr);
+                }
             }
             seg_mark(12, dev); // shared expert (oneDNN M=1 + gate add)
             const hc_wt * next_hc = nullptr;
@@ -4118,7 +4219,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
         if (!is_cpu(dev)) {
             moe_act & A = moe_as_[(size_t)dev];
             if (!si::env::flag("PF_Q4_NO_SHGPU")
-                && shared_gemms(dev, L, n_tok, b.mixed, A, shtime ? &sh_evs : nullptr)) {
+                && shared_gemms(dev, L, n_tok, b.mixed, A, shtime ? &sh_evs : nullptr, false, nullptr)) {
                 from_host(dev, b.block, q4x_.q4_host_out_, (size_t)n_tok * n_embd * sizeof(float));
                 if (shtime) {
                     const sycl::event ga = DQ(dev).ext_oneapi_submit_barrier();

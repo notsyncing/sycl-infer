@@ -144,6 +144,12 @@ struct qwen4exp_state {
     // the weight store does not upload them, so the device gate/apply read this.
     float * q4_ple_wdev_ = nullptr;
     bool q4_ple_wdev_ready_ = false;
+    // Raw BF16 copies of the PLE key/value weights when PF_Q4_PLE_XACT is on:
+    // the GGUF tensors are bf16 and the host projection reads them directly, so
+    // the bit-exact device projection keeps the raw blocks on the card.
+    void * q4_ple_raw_ = nullptr;
+    int q4_ple_raw_dev_ = -1;
+    size_t q4_ple_key_bytes_ = 0;
     std::vector<void *> q4_owned_; // host buffers freed in ~engine
     // full-layer VRAM expert banks (all 512 experts of a layer); `--moe-vram-mb`
     // is the per-device byte budget.  A layer with a bank runs its whole MoE on

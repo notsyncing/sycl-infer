@@ -7,11 +7,18 @@
 #include <sycl/sycl.hpp>
 
 #include <cmath>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 #include <cstdio>
 #include <vector>
 
+#include <cstring>
+
 #include "kernels.h"
 #include "cpu_types.h"
+#include "quant.h"
+#include "common/cpu_isa.h"
 
 using namespace sycl;
 
@@ -33,6 +40,245 @@ static void chk(const char * n, const float * got, const float * exp, int cnt, d
     const bool ok = md <= tol * std::max(1.0, mv);
     std::printf("%-32s n=%-5d max|exp|=%.5f max|diff|=%.3e %s\n", n, cnt, mv, md, ok ? "OK" : "FAIL");
     if (!ok) g_fail++;
+}
+
+// Host reference for the bit-exact PLE BF16 GEMV: the AVX-512
+// dequant_sb(type 30) + dot_f32_avx512 association order (16 sequential
+// fma lanes over a 256-value superblock, _mm512_reduce_add_ps's emitted
+// ((l0+l8)... tree), sequential superblock adds).
+static float bf16_to_f32_ref(uint16_t v) {
+    const uint32_t bits = (uint32_t)v << 16;
+    float f;
+    std::memcpy(&f, &bits, 4);
+    return f;
+}
+
+#if defined(__x86_64__) || defined(_M_X64)
+__attribute__((target("avx512f,avx512bw,avx512vl"))) static float dot512_ref(const float * a, const float * b, int n) {
+    __m512 acc = _mm512_setzero_ps();
+    int i = 0;
+    for (; i + 16 <= n; i += 16) {
+        acc = _mm512_fmadd_ps(_mm512_loadu_ps(a + i), _mm512_loadu_ps(b + i), acc);
+    }
+    float s = _mm512_reduce_add_ps(acc);
+    for (; i < n; i++) s += a[i] * b[i];
+    return s;
+}
+static float bf16_gemv_ref512(const uint16_t * wrow, const float * x, int K) {
+    float outer = 0.0f;
+    for (int sb = 0; sb < K / 256; sb++) {
+        float tmp[256];
+        for (int i = 0; i < 256; i++) tmp[i] = bf16_to_f32_ref(wrow[sb * 256 + i]);
+        outer = outer + dot512_ref(tmp, x + sb * 256, 256);
+    }
+    return outer;
+}
+#endif
+
+static float bf16_gemv_ref(const uint16_t * wrow, const float * x, int K) {
+    const int nsb = K / 256;
+    float outer = 0.0f;
+    for (int sb = 0; sb < nsb; sb++) {
+        float l[16] = {};
+        const uint16_t * ws = wrow + sb * 256;
+        const float * xs = x + sb * 256;
+        for (int j = 0; j < 16; j++) {
+            for (int r = 0; r < 16; r++) {
+                const int idx = r * 16 + j;
+                l[j] = std::fma(bf16_to_f32_ref(ws[idx]), xs[idx], l[j]);
+            }
+        }
+        float h[8], g[4];
+        for (int k = 0; k < 8; k++) h[k] = l[k] + l[k + 8];
+        for (int k = 0; k < 4; k++) g[k] = h[k] + h[k + 4];
+        const float s = (g[0] + g[2]) + (g[1] + g[3]);
+        outer = outer + s;
+    }
+    return outer;
+}
+
+static void test_ple_bf16_gemv(queue & q) {
+    const int K = 512;
+    const int nk = 3, nv = 2;
+    auto shf = [&](size_t n) { return malloc_shared<float>(n, q); };
+    auto shu16 = [&](size_t n) { return malloc_shared<uint16_t>(n, q); };
+    uint16_t * wk = shu16((size_t)K * nk);
+    uint16_t * wv = shu16((size_t)K * nv);
+    float * x = shf((size_t)K);
+    float * ok = shf((size_t)nk);
+    float * ov = shf((size_t)nv);
+    // Generate the inputs by exact integer/power-of-two bit patterns so every
+    // compiler builds the same data (no host FP contraction in the fixture).
+    for (int i = 0; i < K; i++) {
+        const int v = (int)((unsigned)(i * 2654435761u + 12345u) & 0xff) - 128;
+        x[i] = (float)v * 0.00390625f;
+    }
+    auto fill = [&](uint16_t * w, int rows) {
+        for (int r = 0; r < rows; r++) {
+            for (int i = 0; i < K; i++) {
+                const unsigned h = (unsigned)(r * 131 + i * 17 + 5) * 2654435761u + 99u;
+                w[(size_t)r * K + i] = (uint16_t)(0x3e00u + (h & 0x7fu)); // positive normal bf16
+            }
+        }
+    };
+    fill(wk, nk);
+    fill(wv, nv);
+    si::q4_ple_bf16_gemv_launch(q, wk, wv, nk, nv, x, K, ok, ov);
+    q.wait();
+    std::vector<float> rk(nk), rv(nv);
+    for (int r = 0; r < nk; r++) rk[r] = bf16_gemv_ref(wk + (size_t)r * K, x, K);
+    for (int r = 0; r < nv; r++) rv[r] = bf16_gemv_ref(wv + (size_t)r * K, x, K);
+    // Also run the actual host path (cpu_gemv_group / dot_f32_avx512) when the
+    // host has AVX-512: this is the true reference the device launch mirrors.
+    std::vector<float> sk(nk), sv(nv);
+#if defined(__x86_64__) || defined(_M_X64)
+    for (int r = 0; r < nk; r++) sk[r] = bf16_gemv_ref512(wk + (size_t)r * K, x, K);
+    for (int r = 0; r < nv; r++) sv[r] = bf16_gemv_ref512(wv + (size_t)r * K, x, K);
+#endif
+    std::vector<float> hk(nk), hv(nv);
+    const bool host_avx512 = si::cpu_best_isa() == si::cpu_isa::avx512;
+    if (host_avx512) {
+        for (int which = 0; which < 2; which++) {
+            si::cpu_gemv_seg seg{};
+            seg.w = which ? (const void *)wv : (const void *)wk;
+            seg.type = 30;
+            seg.K = K;
+            seg.n_rows = which ? nv : nk;
+            seg.x = x;
+            seg.x_stride = K;
+            seg.out = which ? hv.data() : hk.data();
+            seg.out_stride = seg.n_rows;
+            seg.alpha = 1.0f;
+            si::cpu_gemv_group(30, &seg, 1, seg.n_rows, 1, 0, 0, 0, 0);
+        }
+    }
+    double md = 0, mh = 0, ms = 0;
+    int mism = 0, mismh = 0, mismrefh = 0, mismrefs = 0, mismhs = 0;
+    for (int r = 0; r < nk; r++) {
+        if (std::memcmp(&ok[r], &rk[r], 4) != 0) mism++;
+        md = std::max(md, (double)std::fabs(ok[r] - rk[r]));
+#if defined(__x86_64__) || defined(_M_X64)
+        if (std::memcmp(&ok[r], &sk[r], 4) != 0) mismrefs++;
+        if (std::memcmp(&rk[r], &sk[r], 4) != 0) mismhs++;
+        ms = std::max(ms, (double)std::fabs(ok[r] - sk[r]));
+#endif
+        if (host_avx512) {
+            if (std::memcmp(&ok[r], &hk[r], 4) != 0) mismh++;
+            if (std::memcmp(&rk[r], &hk[r], 4) != 0) mismrefh++;
+            mh = std::max(mh, (double)std::fabs(ok[r] - hk[r]));
+        }
+    }
+    for (int r = 0; r < nv; r++) {
+        if (std::memcmp(&ov[r], &rv[r], 4) != 0) mism++;
+        md = std::max(md, (double)std::fabs(ov[r] - rv[r]));
+#if defined(__x86_64__) || defined(_M_X64)
+        if (std::memcmp(&ov[r], &sv[r], 4) != 0) mismrefs++;
+        if (std::memcmp(&rv[r], &sv[r], 4) != 0) mismhs++;
+        ms = std::max(ms, (double)std::fabs(ov[r] - sv[r]));
+#endif
+        if (host_avx512) {
+            if (std::memcmp(&ov[r], &hv[r], 4) != 0) mismh++;
+            if (std::memcmp(&rv[r], &hv[r], 4) != 0) mismrefh++;
+            mh = std::max(mh, (double)std::fabs(ov[r] - hv[r]));
+        }
+    }
+    const bool okb = mism == 0 && (!host_avx512 || mismh == 0);
+    std::printf("%-32s n=%-5d mism=%d r512=%d h512=%d ref_host=%d max|diff|=%.3e d512=%.3e dhost=%.3e %s\n",
+                "q4_ple_bf16_gemv (bit-exact)", nk + nv, mism, mismhs, mismrefs, mismrefh, md, ms, mh,
+                okb ? "OK" : "FAIL");
+    if (mism || mismhs) {
+        for (int which = 0; which < 2; which++) {
+            const int nrows = which ? nv : nk;
+            for (int r = 0; r < nrows; r++) {
+                const float kv = which ? ov[r] : ok[r];
+                const float rfv = which ? rv[r] : rk[r];
+                float svv = 0.f;
+#if defined(__x86_64__) || defined(_M_X64)
+                svv = which ? sv[r] : sk[r];
+#endif
+                if (std::memcmp(&kv, &rfv, 4) != 0 || std::memcmp(&kv, &svv, 4) != 0) {
+                    std::printf("  row %d %s kernel=%.9g ref=%.9g s512=%.9g host=%.9g\n", r, which ? "v" : "k",
+                                kv, rfv, svv, which ? hv[r] : hk[r]);
+                }
+            }
+        }
+    }
+    if (!okb) g_fail++;
+    free(wk, q); free(wv, q); free(x, q); free(ok, q); free(ov, q);
+}
+
+// The fused FFN tail+shared-down kernel must be bit-identical to running the
+// shared down GEMV and the original reduce/gate/combine kernel separately.
+static void test_tail_shdn_bit_exact(queue & q) {
+    const int n_tok = 2, top_k = 8, n_embd = 300, hc = 2, sh_K = 64, sh_stride = 2 * sh_K;
+    auto sh = [&](size_t n) { return malloc_shared<float>(n, q); };
+    auto shu16 = [&](size_t n) { return malloc_shared<uint16_t>(n, q); };
+    auto shi8 = [&](size_t n) { return malloc_shared<int8_t>(n, q); };
+    float * acc = sh((size_t)n_tok * top_k * n_embd);
+    float * wts = sh((size_t)n_tok * top_k);
+    float * mixed = sh((size_t)n_tok * n_embd);
+    float * inject = sh((size_t)n_tok * hc);
+    float * sh_h = sh((size_t)n_tok * sh_stride);
+    float * gate_f32 = sh((size_t)n_embd);
+    for (size_t i = 0; i < (size_t)n_tok * top_k * n_embd; i++) acc[i] = rnd((int)i + 4100);
+    for (size_t i = 0; i < (size_t)n_tok * top_k; i++) wts[i] = 0.05f + 0.03f * (float)(i % 9);
+    for (size_t i = 0; i < (size_t)n_tok * n_embd; i++) mixed[i] = rnd((int)i + 4200);
+    for (size_t i = 0; i < (size_t)n_tok * hc; i++) inject[i] = rnd((int)i + 4300);
+    for (size_t i = 0; i < (size_t)n_tok * sh_stride; i++) sh_h[i] = rnd((int)i + 4400);
+    for (int i = 0; i < n_embd; i++) gate_f32[i] = rnd(i + 4500);
+    int8_t * w8 = shi8((size_t)n_embd * sh_K);
+    uint16_t * wsc = shu16((size_t)(sh_K / 32) * n_embd);
+    for (size_t i = 0; i < (size_t)n_embd * sh_K; i++) {
+        int v = (int)(rnd((int)i + 4600) * 110.0f);
+        if (v < -127) v = -127;
+        if (v > 127) v = 127;
+        w8[i] = (int8_t)v;
+    }
+    for (size_t i = 0; i < (size_t)(sh_K / 32) * n_embd; i++)
+        wsc[i] = ggml_float_to_half(0.01f + 0.004f * (float)(i % 7));
+    float * res0 = sh((size_t)n_tok * hc * n_embd);
+    for (size_t i = 0; i < (size_t)n_tok * hc * n_embd; i++) res0[i] = rnd((int)i + 4700);
+
+    float * shared_ref = sh((size_t)n_tok * n_embd);
+    for (int t = 0; t < n_tok; t++) {
+        si::i8_grp_seg seg{};
+        seg.w8 = w8;
+        seg.wsc = wsc;
+        seg.n_rows = n_embd;
+        seg.out = shared_ref + (size_t)t * n_embd;
+        seg.out_stride = n_embd;
+        seg.alpha = 1.0f;
+        seg.residual = nullptr;
+        si::i8_grp_quant_gemv_launch(q, &seg, 1, n_embd, sh_h + (size_t)t * sh_stride,
+                                     sh_h + (size_t)t * sh_stride + sh_K, sh_K, 0.f);
+    }
+    float * blk_ref = sh((size_t)n_tok * n_embd), *res_ref = sh((size_t)n_tok * hc * n_embd);
+    for (size_t i = 0; i < (size_t)n_tok * hc * n_embd; i++) res_ref[i] = res0[i];
+    si::q4_moe_reduce_gate_combine_launch(q, acc, wts, top_k, n_tok, n_embd, gate_f32, GGML_TYPE_F32, mixed,
+                                          n_embd, shared_ref, n_embd, inject, hc, res_ref, blk_ref, n_embd);
+    float * blk_new = sh((size_t)n_tok * n_embd), *res_new = sh((size_t)n_tok * hc * n_embd);
+    for (size_t i = 0; i < (size_t)n_tok * hc * n_embd; i++) res_new[i] = res0[i];
+    si::q4_moe_reduce_gate_combine_shdn_launch(q, acc, wts, top_k, n_tok, n_embd, gate_f32, GGML_TYPE_F32, mixed,
+                                               n_embd, sh_h, sh_h + sh_K, sh_stride, sh_K, n_embd, w8, wsc, inject, hc,
+                                               res_new, blk_new, n_embd);
+    q.wait();
+    int bm = 0, rm = 0;
+    double md = 0;
+    for (size_t i = 0; i < (size_t)n_tok * n_embd; i++) {
+        if (std::memcmp(&blk_ref[i], &blk_new[i], 4) != 0) bm++;
+        md = std::max(md, (double)std::fabs(blk_ref[i] - blk_new[i]));
+    }
+    for (size_t i = 0; i < (size_t)n_tok * hc * n_embd; i++) {
+        if (std::memcmp(&res_ref[i], &res_new[i], 4) != 0) rm++;
+        md = std::max(md, (double)std::fabs(res_ref[i] - res_new[i]));
+    }
+    const bool okb = bm == 0 && rm == 0;
+    std::printf("%-32s n=%-5d bm=%d rm=%d max|diff|=%.3e %s\n", "reduce_gate_combine_shdn", n_tok * n_embd, bm, rm,
+                md, okb ? "OK" : "FAIL");
+    if (!okb) g_fail++;
+    free(acc, q); free(wts, q); free(mixed, q); free(inject, q); free(sh_h, q); free(gate_f32, q);
+    free(w8, q); free(wsc, q); free(res0, q); free(shared_ref, q); free(blk_ref, q); free(res_ref, q);
+    free(blk_new, q); free(res_new, q);
 }
 
 int main() {
@@ -84,6 +330,9 @@ int main() {
     chk("q4_ple_gated_norm gated", dged, rged, n_tok * hc_dim, 1e-4);
     chk("q4_ple_gated_norm normed", dnorm, rnorm, n_tok * hc_dim, 1e-4);
     chk("q4_ple_conv_residual", dres, rres, n_tok * hc_dim, 1e-4);
+
+    test_tail_shdn_bit_exact(q);
+    test_ple_bf16_gemv(q);
 
     if (g_fail) {
         std::printf("test_q4_ple: %d FAIL\n", g_fail);

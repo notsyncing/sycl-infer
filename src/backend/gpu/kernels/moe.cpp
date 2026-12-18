@@ -2763,6 +2763,7 @@ static int moe_cfg_tile_m(int cfg) {
     case 57: return 8;
     case 58: return 1;
     case 59: return 2;
+    case 61: return 1;
     default: return 16;
     }
 }
@@ -2813,7 +2814,14 @@ static bool moe_grp_go(queue & q, const char * w0, const char * w1, size_t plane
     //
     // (cases 58 and 59 are those two tiles)
     const int cfg_resolved = moe_cfg_for(q, FUSE == 1, dec);
-    const int cfg = dec ? (cfg_resolved ? cfg_resolved : ((n_pairs <= top_k) ? 58 : 59)) : cfg_resolved;
+    // Decode auto: case 61 (M=1, NSG=32, C=1) is the bit-identical geometry that
+    // measured a 0.4-0.5 ms/token win on the 35B (256 threads/work-group and
+    // 32 one-column slices instead of 128 threads / 16 two-column slices; the
+    // per-column 8-lane K reduction and its order are unchanged).  Keep case 58
+    // when the shape is not a multiple of RB=32 or K%256!=0, and case 59 for
+    // multi-pair (batched) decode.
+    const int auto_dec = (n_pairs <= top_k) ? ((((K % 256) == 0) && ((N % 32) == 0)) ? 61 : 58) : 59;
+    const int cfg = dec ? (cfg_resolved ? cfg_resolved : auto_dec) : cfg_resolved;
     // SB128: one 128-byte superblock read per 8-lane slice instead of one
     // 32-byte group (the baseline's even/odd groups re-read the same block).
     // A DECODE-only win (measured 1.25-1.78x for gate/up on the 35B,
@@ -2987,6 +2995,10 @@ static bool moe_grp_go(queue & q, const char * w0, const char * w1, size_t plane
     // these are the tiles for it.)
     case 58: SI_MOE_TILE3(1, 16, 2);  // decode: one row per expert
     case 59: SI_MOE_TILE3(2, 16, 2);  // two rows per expert
+    // Decode M=1 geometry (default auto, see moe_grp_go): 32 one-column
+    // slices (256 threads/work-group) instead of 16 two-column slices; the
+    // per-column 8-lane K reduction and its order are unchanged.
+    case 61: SI_MOE_TILE3(1, 32, 1);
     default: SI_MOE_TILE(16, 2);  // 128 thr, 32 col
     }
 #undef SI_MOE_TILE

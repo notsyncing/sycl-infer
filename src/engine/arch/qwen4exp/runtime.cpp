@@ -66,6 +66,13 @@ void arch_ops_registry::q4_destroy(engine & e) {
                 e.q4x_.engram_misses_,
                 100.0 * (double)e.q4x_.engram_hits_ / (double)(e.q4x_.engram_hits_ + e.q4x_.engram_misses_));
     }
+    if (e.q4x_.q4_ple_raw_) {
+        const int rd = e.q4x_.q4_ple_raw_dev_ < 0 ? 0 : e.q4x_.q4_ple_raw_dev_;
+        sycl::free(e.q4x_.q4_ple_raw_, e.dev_queue(rd));
+        e.q4x_.q4_ple_raw_ = nullptr;
+        e.q4x_.q4_ple_raw_dev_ = -1;
+        e.q4x_.q4_ple_key_bytes_ = 0;
+    }
     for (void * p : e.q4x_.q4_owned_) {
         std::free(p);
     }
