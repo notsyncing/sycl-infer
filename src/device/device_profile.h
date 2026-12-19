@@ -349,6 +349,11 @@ struct profile {
         int rt_rank_max_experts;
         int rt_rank_max_k;
         int rt_csrpar;
+        // Round-7 bit-exact decode fast paths: the trimmed fused router
+        // softmax/top-k/CSR schedule (PF_MOE_RT_FAST2) and the routed grouped
+        // down + weighted reduce + shared-gate tail fusion (PF_MOE_DOWN_TAIL).
+        int rt_fast2;
+        int down_tail;
     } moe;
 
     // Hardware/driver capabilities and workarounds, as distinct from tunings:

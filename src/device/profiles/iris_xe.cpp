@@ -199,6 +199,8 @@ static const profile iris_xe = {
         .rt_rank_max_experts = 256,
         .rt_rank_max_k = 8,
         .rt_csrpar = 1,
+        .rt_fast2 = 1,
+        .down_tail = 1,
     },
 
     // INHERITED from the A770, unmeasured on this part: PLE device apply, the

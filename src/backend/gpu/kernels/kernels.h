@@ -828,7 +828,7 @@ bool moe_router_launch(sycl::queue & q, const void * gate_inp, uint32_t gp_type,
                        uint16_t * asa = nullptr, float * xs = nullptr, int32_t * off = nullptr,
                        int32_t * cur = nullptr, int32_t * active = nullptr, int32_t * nactive = nullptr,
                        int32_t * pair = nullptr, int n_pairs = 0, const void * shexp_gate = nullptr,
-                       uint32_t shexp_type = 0, float * sgate = nullptr);
+                       uint32_t shexp_type = 0, float * sgate = nullptr, int32_t * pos = nullptr);
 // Opt-in multi-partial softmax + top-k over PRECOMPUTED per-token logits.  The
 // single-work-group fused path in moe_router_launch is the default; this is only
 // called from there when PF_MOE_TOPK_SPLIT selects S in {2,4,8}.  `split <= 1`
@@ -1004,6 +1004,20 @@ bool moe_grp_down_launch(sycl::queue & q, const void * dbank, const int32_t * sl
                          int n_act_max, int n_expert, int n_pairs, const int8_t * xq, const uint16_t * asa,
                          const float * xs, float * acc, int acc_stride, int n_embd, int n_ff_exp, uint32_t dtype,
                          bool dec, int pair_top_k = 1);
+// qwen4exp decode FFN-tail fusion: routed down + weighted top-k reduce + shared
+// gate add in one launch.  Bit-identical to moe_grp_down_launch (decode M=1
+// case 61, Q5_K/Q6_K), moe_down_q5_1[_sb]_launch (dtype 7) or
+// moe_down_q8_0_launch (dtype 8) followed by the reduce tail with n_tok == 1
+// and top_k == n_pairs <= 8.  Writes block_out[col] = sum_j wts[j] *
+// down(pair j, col) + sigmoid_f(sgate_pre[0]) * shared[col].  Returns false
+// (launching nothing) when the geometry, env override or down dialect is out of
+// scope, so the caller runs the unfused down + tail.
+bool moe_grp_down_tail_launch(sycl::queue & q, const void * dbank, const int32_t * slot_map, size_t slot_db,
+                              const int32_t * off, const int32_t * pair, const int32_t * active,
+                              const int32_t * n_active, int n_act_max, int n_expert, int n_pairs,
+                              const int8_t * xq, const uint16_t * asa, const float * xs, const float * wts,
+                              const float * shared, const float * sgate_pre, float * block_out, int n_embd,
+                              int n_ff_exp, int top_k, uint32_t dtype, bool q5sb, const int32_t * pos = nullptr);
 // The row tile (M) the grouped expert GEMM resolves for this queue and mode,
 // from PF_MOE_CFG / PF_MOE_CFG_DOWN / PF_MOE_CFG_DEC and the device profile.
 // Diagnostics only: the kernel dispatch itself owns the choice.  A decode's

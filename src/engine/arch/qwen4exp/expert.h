@@ -80,6 +80,20 @@ struct q4_expert_ctx {
         float * csr_xs = nullptr;
         uint16_t * csr_corr = nullptr;
     } A;
+    // Decode FFN-tail fusion inputs (one-pass single-token path only).  When
+    // fuse_tail is set and the down launcher accepts the shape, q4_moe_down()
+    // writes block_out directly and skips A.acc; otherwise it zeros A.acc if
+    // it was not pre-zeroed and returns false so the caller runs the tail.
+    bool fuse_tail = false;
+    bool acc_zeroed = false;
+    const float * wts = nullptr;
+    const float * shared = nullptr;
+    const float * sgate_pre = nullptr;
+    float * block_out = nullptr;
+    // rank -> active-list index written by the fused router CSR (PF_MOE_*_FAST2
+    // and the old fused kernel).  Null means the fused down maps the pair by
+    // scanning the CSR instead.
+    const int32_t * pos = nullptr;
 };
 
 q4_moe_plan q4_resolve_moe_plan(bool dec, const moe_t & moe, const qwen4exp_state::q4_bank_t & bank,

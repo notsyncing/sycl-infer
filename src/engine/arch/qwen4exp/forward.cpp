@@ -2992,6 +2992,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             }
             bool router_fused = false;
             bool sgate_ready = false;
+            bool down_tail_fused = false;
             if (si::env::flag("PF_Q4_HOSTROUTER")) {
                 to_host(dev, q4x_.q4_host_mix_, b.mixed, (size_t)n_tok * n_embd * sizeof(float));
                 cpu_moe_route(q4x_.q4_host_mix_, n_embd, L.moe.gate_inp, L.moe.gate_inp_type, n_tok, n_embd, hp.n_expert, k,
@@ -3006,7 +3007,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                     router_fused = moe_router_launch(qd, wptr(dev, L.moe.gate_inp), L.moe.gate_inp_type, b.mixed, n_embd,
                                                      n_tok, n_embd, hp.n_expert, k, A.logits, ids_out, A.wts, b.mixed,
                                                      n_embd, A.xq, A.asa, A.xs, A.off, A.cur, A.active, A.nact,
-                                                     A.pair, np, sgw, L.moe.gate_inp_shexp_type, b.lo);
+                                                     A.pair, np, sgw, L.moe.gate_inp_shexp_type, b.lo, A.pos);
                 } else {
                     moe_router_launch(qd, wptr(dev, L.moe.gate_inp), L.moe.gate_inp_type, b.mixed, n_embd, n_tok,
                                       n_embd, hp.n_expert, k, A.logits, ids_out, A.wts, nullptr, 0, nullptr, nullptr,
@@ -3694,7 +3695,19 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                 if (!gate_up_quantized) {
                     quant_h();
                 }
-                if (q4x_.q4_hot_) {
+                bool try_fuse_down_tail = false;
+                if (fuse_ffn && sh_pre && !sh_dn_deferred && !abl_noexp && !abl_nosh && mode == 0 && n_tok == 1 &&
+                    sgate_ready && !cmiss && !si::env::str("PF_Q4_FFCMP") && A.acc &&
+                    si::dev::profile_flag(qd, "PF_MOE_DOWN_TAIL", si::dev::for_queue(qd).moe.down_tail != 0)) {
+                    try_fuse_down_tail = true;
+                    ectx.fuse_tail = true;
+                    ectx.wts = A.wts;
+                    ectx.shared = A.shout;
+                    ectx.sgate_pre = b.lo;
+                    ectx.block_out = b.block;
+                    ectx.pos = (router_fused && A.pos) ? A.pos : nullptr;
+                }
+                if (q4x_.q4_hot_ && !try_fuse_down_tail) {
                     // Every pair the layer selects is resident by now (the LRU
                     // uploaded it above); zero so a slot skipped for an inactive
                     // expert cannot carry the previous layer's value.
@@ -3708,7 +3721,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                     kt[2] = qd.ext_oneapi_submit_barrier();
                 }
                 if (!abl_noexp) {
-                    q4_moe_down(ectx, moe_plan, bank->sm);
+                    down_tail_fused = q4_moe_down(ectx, moe_plan, bank->sm);
                 }
                 if (ktime) {
                     kt[3] = qd.ext_oneapi_submit_barrier();
@@ -4104,7 +4117,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             if (q4time) {
                 t_moe += now_ms() - tm0;
             }
-            if (fuse_ffn_tail) {
+            if (fuse_ffn_tail && !down_tail_fused) {
                 bool shdn_fused = false;
                 if (fuse_shdn_c && sh_dn_deferred) {
                     dnnl_gemm * D = dnnl_for(dev);

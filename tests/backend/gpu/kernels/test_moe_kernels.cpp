@@ -291,6 +291,10 @@ static int test_decode_fusions(queue & q) {
     // below; the default is the faster unrolled rank scan + parallel CSR.
     setenv("PF_MOE_RT_RANK", "0", 1);
     setenv("PF_MOE_RT_CSRPAR", "0", 1);
+    // Keep the pre-existing A/B matrix on the old fused kernel (it compares the
+    // normalised logits writeback too); the FAST2 decode path is A/B'd apart
+    // below, where the normalised writeback is intentionally omitted.
+    setenv("PF_MOE_RT_FAST2", "0", 1);
     const int rows = 3, N = 96, ng = N / 32;
     std::vector<float> gu((size_t)rows * 2 * N), h((size_t)rows * N), eh((size_t)rows * N);
     for (size_t i = 0; i < gu.size(); i++) gu[i] = std::sin((float)i * 0.7f) * 1.5f;
@@ -429,6 +433,75 @@ static int test_decode_fusions(queue & q) {
             if (!ok2) fails++;
         }
     }
+    // PF_MOE_RT_FAST2: the trimmed decode fused kernel (rank scan + parallel
+    // CSR, no normalised-logits writeback) must reproduce ids/weights/CSR/
+    // activation-quant bit-for-bit against the old kernel on the same input.
+    {
+        auto run_one = [&](bool fast2, std::vector<int32_t> & g_id, std::vector<float> & g_wt,
+                           std::vector<int32_t> & g_off, std::vector<int32_t> & g_cur,
+                           std::vector<int32_t> & g_act, std::vector<int32_t> & g_nact,
+                           std::vector<int32_t> & g_pair, std::vector<int8_t> & g_qx,
+                           std::vector<uint16_t> & g_asa, std::vector<float> & g_xs,
+                           std::vector<int32_t> & g_pos, int32_t * d_pos_buf) -> bool {
+            unsetenv("PF_MOE_RT_RANK");
+            unsetenv("PF_MOE_RT_CSRPAR");
+            setenv("PF_MOE_RT_FAST2", fast2 ? "1" : "0", 1);
+            const bool f = moe_router_launch(q, d_r, GGML_TYPE_F32, d_x, emb, 1, emb, ne, k, d_log, d_id, d_wt,
+                                             d_x, emb, qx1, asa1, xs1, off, cur, act, nact, pair, k, nullptr, 0,
+                                             nullptr, d_pos_buf);
+            q.memcpy(g_id.data(), d_id, k * 4).wait();
+            q.memcpy(g_wt.data(), d_wt, k * 4).wait();
+            q.memcpy(g_off.data(), off, (ne + 1) * 4).wait();
+            q.memcpy(g_cur.data(), cur, ne * 4).wait();
+            q.memcpy(g_act.data(), act, (ne + 1) * 4).wait();
+            q.memcpy(g_nact.data(), nact, 4).wait();
+            q.memcpy(g_pair.data(), pair, k * 4).wait();
+            q.memcpy(g_qx.data(), qx1, emb).wait();
+            q.memcpy(g_asa.data(), asa1, qng * 2).wait();
+            q.memcpy(g_xs.data(), xs1, qng * 4).wait();
+            if (d_pos_buf) {
+                g_pos.resize((size_t)k);
+                q.memcpy(g_pos.data(), d_pos_buf, k * 4).wait();
+            }
+            unsetenv("PF_MOE_RT_FAST2");
+            return f;
+        };
+        int32_t * d_pos_buf = I(k);
+        std::vector<int32_t> base_id(k), base_off(ne + 1), base_cur(ne), base_act(ne + 1), base_nact(1), base_pair(k);
+        std::vector<int32_t> fast_id(k), fast_off(ne + 1), fast_cur(ne), fast_act(ne + 1), fast_nact(1), fast_pair(k);
+        std::vector<float> base_wt(k), fast_wt(k), base_xs(qng), fast_xs(qng);
+        std::vector<int8_t> base_qx(emb), fast_qx(emb);
+        std::vector<uint16_t> base_asa(qng), fast_asa(qng);
+        std::vector<int32_t> base_pos, fast_pos;
+        const bool f_old = run_one(false, base_id, base_wt, base_off, base_cur, base_act, base_nact, base_pair,
+                                   base_qx, base_asa, base_xs, base_pos, d_pos_buf);
+        const bool f_new = run_one(true, fast_id, fast_wt, fast_off, fast_cur, fast_act, fast_nact, fast_pair,
+                                   fast_qx, fast_asa, fast_xs, fast_pos, d_pos_buf);
+        const bool pos_perm = fast_pos.size() == (size_t)k;
+        bool pos_ok = pos_perm;
+        if (pos_perm) {
+            std::vector<int> seen((size_t)k, 0);
+            for (int j = 0; j < k; j++) {
+                const int p = fast_pos[(size_t)j];
+                if (p < 0 || p >= k || seen[(size_t)p] || fast_act[(size_t)p] < 0) pos_ok = false;
+                else seen[(size_t)p] = 1;
+            }
+            for (int j = 0; j < k; j++) {
+                if (fast_pos[(size_t)j] >= 0 && fast_pos[(size_t)j] < k &&
+                    fast_pair[(size_t)fast_pos[(size_t)j]] != j)
+                    pos_ok = false;
+            }
+        }
+        const bool ok = f_old && f_new && pos_ok && base_id == fast_id && base_wt == fast_wt &&
+                        base_off == fast_off && base_cur == fast_cur && base_act == fast_act &&
+                        base_nact == fast_nact && base_pair == fast_pair && base_qx == fast_qx &&
+                        base_asa == fast_asa && base_xs == fast_xs && base_pos == fast_pos;
+        printf("router decode FAST2 bit-exact %s (old=%d new=%d pos=%d)\n", ok ? "OK" : "FAIL", (int)f_old,
+               (int)f_new, (int)pos_ok);
+        if (!ok) fails++;
+        sycl::free(d_pos_buf, q);
+    }
+    unsetenv("PF_MOE_RT_FAST2");
     sycl::free(d_r, q); sycl::free(d_x, q); sycl::free(d_log, q); sycl::free(d_wt, q); sycl::free(d_log2, q);
     sycl::free(d_wt2, q); sycl::free(d_id, q); sycl::free(d_id2, q); sycl::free(d_sgate, q); sycl::free(d_xq2, q);
     sycl::free(off, q); sycl::free(cur, q); sycl::free(act, q); sycl::free(nact, q); sycl::free(pair, q);

@@ -924,6 +924,63 @@ Model weight bytes (decoded): **20.7 GB experts + 2.05 GB dense + 0.89 GB head =
     router/CSR win already captured, and it would need a full AOT relink to A/B.
   **2026-12-18 merged round-6 combined result — HC/shared GEMV splits, dense mixer GEMV/GDN/attention fast paths, router CSR/rank, down hoist (2x A770, AOT Release `acm-g10`, oneDNN 2026.1, `bench_tg <gguf> <512|1024> 32 1 0-19:gpu.0,20-39:gpu.1`, env `PF_PREFIX_CACHE=0 PF_HEAD_U4=0 PF_MOE_DOWN_I8=0 PF_Q4_DEC_GRAPH=0`):** all new round-6 switches off reproduces the prior default at **27.2-27.3 ms/token** (depth 512, hash `d9dad41601e82183`) and **28.0 ms/token** (depth 1024, hash `0d2b24dad5e83d3f`); with the round-6 defaults on (W2/W4/DN GEMV splits, HCN fast, argmax unroll, mixer/gn GEMV fast, GDN conv WG4/shared-qk, attn combine fast, qk-norm split, depth-scaled decode nsp, down hoist, router rank+CSR-par) the same cells measure **23.2 ms/token (43.0 tok/s best; -4.0 ms, -14.7%)** at depth 512 and **23.7 ms/token (42.1 tok/s; -4.3 ms, -15.4%)** at depth 1024, with both stream hashes unchanged. Subtracting the ~2.8 ms `bench_tg` per-token host sync puts the forward step near ~20.4 ms (~49 tok/s). The GPU is an in-order 2-card A770 split; single-stream target ~13 ms (~77 tok/s) at 3.59GB/token and ~400GB/s practical bandwidth still leaves ~7 ms in dense/expert/router/launch overhead.
   **2026-12-19 round-7 shared/HC norm — profile-backed HC combine+norm width and fast grouped-int8 split kernels (2x A770, AOT Release `acm-g10`, oneDNN 2026.1, Qwen4-35B-A3B-UD-Q4_K_M, f16 KV, layer map `0-19:gpu.0,20-39:gpu.1`, `bench_tg <gguf> <512|1024> 32 3 0-19:gpu.0,20-39:gpu.1`, env `PF_PREFIX_CACHE=0 PF_HEAD_U4=0 PF_MOE_DOWN_I8=0 PF_Q4_DEC_GRAPH=0`, one process per cell, alternating old/new pairs):** old arm `PF_Q4_I8Q_FAST=0 PF_Q4_HCN_WG=256 PF_Q4_I8Q_DN_RB=16` (round-6 splits/HCN-fast, original width and non-fast grouped-int8 split kernel) vs new defaults `PF_Q4_I8Q_FAST=1 PF_Q4_HCN_WG=1024` (tiles 1).  At **depth 512 tg32**: old best **22.9, 22.9** / mean **23.1, 23.1** ms/token vs new best **22.4, 22.3** / mean **22.5, 22.5** (-0.5 to -0.6 ms, -2.5%); hash `d9dad41601e82183` identical in every rep and process.  At **depth 1024 tg32**: old best **23.1, 23.2, 23.3** / mean **23.3, 23.3, 23.5** vs new best **22.6, 23.1, 22.6** / mean **22.8, 23.4, 22.8** (best pair -0.5 to -0.6 ms; one new cell hit the box drift at 23.1/23.4); hash `0d2b24dad5e83d3f` identical throughout (all reps in-process STABLE).  Single-cell attribution at depth 512 tg32: round-6 default **23.2**; `PF_Q4_HCN_WG=512` **23.3** (no win), `PF_Q4_HCN_WG=1024` **22.9** (-0.3); fast with WG256 **23.1**, fast+WG1024 **22.7** (-0.5 total).  Splits still pay: with fast on and HC WG1024, disabling the K=512 DN split (`PF_Q4_I8Q_DN=0`) measured **23.8** vs **22.9** (~0.9 ms), disabling the K=8192 W4 HC-down split (`PF_Q4_I8Q_W4=0`) **24.8** vs **22.9** (~1.9 ms), disabling W2 (`PF_Q4_I8Q_W2=0`) **23.0** vs **22.9** (neutral-to-0.1), and disabling all three **23.7** vs **22.9**.  The new kernels are bit-exact by construction: `test_kernel_units` shows `q4_hc_norm_fixed` vs generic `max|diff|=0` at WG256/512/1024 (`wg1024_vs_256` xn `1.192e-7`, residual 0), `q4_hc_combine_down` res/xn/lo `0`; `test_kernel_units_native` shows old vs fast/split `bad=0 max|diff|=0` for W2/W4/DN tails, post-silu, up-silu, tiles and RB32; `test_dev_profile` passes all profile pins; `check_kernel_coverage.py` reports **239/239 unit-tested** with only the pre-existing stale `qsa_pool_store_launch` row.  **Explored and rejected/neutral (A770 depth 512 tg32):** row tiles per work-group for the split kernels (`PF_Q4_I8Q_{W2,W4,DN}_TILES=2/4/8`) measured **22.8-23.1** vs **22.7** (neutral-to-slower: sharing the activation quantizer is offset by halving warp occupancy); DN rows-per-WG 32 (`PF_Q4_I8Q_DN_RB=32`, halves the redundant swiglu quantizer but same warp count) **22.7** vs **22.7** (neutral; default stays 16); generic fast RB32 in place of W2 **23.0** vs **22.9** (keep W2); no extra PLE/head win found in this scope — PLE XACT is already on and the raw Q8_0 LM head was measured in round 6 at the streaming floor (rb16 1328.8 us = 406.6 GB/s; `PF_Q4_HEAD_W4` stays excluded as lossy).  Profile fields shipped: `shape.hc_combine_wg` (A770/Arc 140V 1024, Iris Xe 512), `shape.i8q_{w2,w4,dn}_tiles` (all 1), `decode.i8q_fast` (all 1); `PF_Q4_I8Q_DN_RB` is profile-backed via existing `shape.i8q_dn_rb` (16).  `PF_TEST_ENV_RELOAD=1` is a test-only bypass of the profile env cache so the off/on kernel tests in one process measure both arms; production/bench leaves it unset.
+  **2026-12-19 decode router fast schedule + routed down/reduce/shared-gate tail fusion (round 7; 2x A770, AOT Release `acm-g10`, oneDNN 2026.1, standard env
+`PF_PREFIX_CACHE=0 PF_HEAD_U4=0 PF_MOE_DOWN_I8=0 PF_Q4_DEC_GRAPH=0`, layer map
+`0-19:gpu.0,20-39:gpu.1`, one process per cell, alternating arms, command
+`dev/bench_tg <gguf> <depth> <tg> 1 0-19:gpu.0,20-39:gpu.1`):** A/B env:
+baseline `PF_MOE_DOWN_TAIL=0 PF_MOE_RT_FAST2=0`; all-on is the new profile
+default (`moe.rt_fast2 = 1`, `moe.down_tail = 1`, all cards; both env
+overridable).  Unit-test gates: `test_moe_kernels` FAST2 old/new/pos bit-exact;
+`test_kernel_units_moe2` `down_tail_fused` Q5_K (pos + scan fallback), Q6_K,
+Q5_1, Q5_1 panel and Q8_0 all `bitdiff=0/128`; `test_dev_profile`,
+`test_model_profile`, `test_arch_ops` all OK; `check_kernel_coverage.py` clean
+except the pre-existing stale `qsa_pool_store_launch` row.
+* **`PF_MOE_RT_FAST2=1` (default, bit-exact).**  The decode-specialised fused
+  router softmax/top-k/CSR kernel keeps the exact rank scan, sequential
+  normaliser sum and weight clamp, but drops the redundant SLM/global
+  round-trips: `hist`/`cur` initialisation rides the max scan; the rank scan
+  writes the selected id, probability and `hist[e]` directly (no `ids` readback
+  and no `sel` scatter); each `tid < top_k` computes the sequential weight sum
+  itself (no tid0 broadcast barrier); the parallel CSR prefix consumes `hist`
+  directly and also writes `pos[rank] = active-index` for the FFN tail; the
+  normalised-logits writeback is omitted (no decode consumer reads it, and
+  `PF_MOE_RT_CHK`/`PF_MOE_RT_OLD` force the old kernel when checking).  Device
+  time with `PF_MOE_RT_TIME=1 PF_QUEUE_PROF=1` (steady `n=1 ne=256` lines):
+  logits ~0.0330-0.0336 ms/layer unchanged, fused kernel **0.0367-0.0374 ->
+  0.0335-0.0339 ms/layer** (-3.2 us/layer, ~0.13 ms/token), ids/weights/CSR/
+  quant bit-identical (`test_moe_kernels` A/B, `pos=1`).  Requires rank scan
+  (`PF_MOE_RT_RANK=1`) + parallel CSR (`PF_MOE_RT_CSRPAR=1`) + `n_expert<=WG`;
+  otherwise the old kernel runs.
+* **`PF_MOE_DOWN_TAIL=1` (default, bit-exact).**  Decode routed down and the
+  weighted reduce + shared-gate tail are one launch: the down computes all
+  `top_k` pair contributions for a 4-column output tile in exact rank order
+  j=0..top_k-1 (8 warps = pairs, 4 x 8-lane slices = columns; 512 work-groups
+  for N=2048, the same full-occupancy grid as decode case 61), reduces the pair
+  results through 32 floats of SLM and writes `block_out[col] = sum_j wts[j] *
+  down(j,col) + sigmoid_f(sgate_pre[0]) * shared[col]` directly; Q5_K/Q6_K use
+  the hoisted decode weight loop, and Q5_1 raw/panel and Q8_0 use one
+  work-group per column (8 warps = pairs) with the same per-lane FMA chain.
+  `A.acc[top_k][n_embd]` traffic and the tail launch disappear.  The rank->
+  expert slot comes from the router CSR `pos` (3 loads) when the fused router
+  ran, else the CSR scan fallback; a `slot_map < 0` pair contributes zero.
+  Out-of-scope shapes (two-pass/prefill/batched, `top_k > 8`, `cmiss`,
+  `PF_Q4_FFCMP`, deferred shared-down, non-case-61/forced overrides) return to
+  the unfused down + tail.  Depth 512 tg64: OFF **23.1, 23.1** vs ON **22.9,
+  22.9 ms/token** (`hash 7ee32338937884da` unchanged); depth 512 tg32
+  alternating pair OFF **23.2** vs ON **23.0** (`hash d9dad41601e82183`
+  unchanged); per-feature at depth 512 tg64: OFF 23.1,
+  `PF_MOE_DOWN_TAIL=1`/FAST2=0 **23.0**, FAST2=1/`PF_MOE_DOWN_TAIL=0` **23.0**,
+  both **22.9**.  Depth 1024 tg32: OFF **23.8, 23.9** vs ON **23.3, 23.5
+  ms/token** (`hash 0d2b24dad5e83d3f` unchanged; -0.4 to -0.6 ms).
+* **Explored and rejected in round 7:** replacing the rank scan with an exact
+  per-warp top-k (8 warp shuffle rounds per 32-expert warp + a warp-0 merge of
+  8*top_k candidates) measured fused router **0.0394-0.0400 ms/layer** against
+  0.0335-0.0339 for the trimmed rank scan (0.0367-0.0374 old), i.e. slower on
+  A770: the `permute_group_by_xor` reducer chain costs more than the batched
+  SLM-broadcast rank scan; reverted.  Packing the router-logits sub-groups into
+  4/8 per work-group (`PF_MOE_RT_LWG`) left logits device time at ~0.0330
+  ms/layer (no gain; reverted).  Non-bit-identical down cases 60/62/63 were not
+  shipped.
 * **u4 gate/up at 1M is capacity-gated, not a policy switch.**  Repacking Q4_K gate/up into the
   fused u4 store grows it from 0.5625 to 0.625 B/weight (~11%): on 2x16GB with the fixed 1M i4
   KV pool, dense int8 store, staged QSA pools and the full-residency hot bank it asked +640/+384

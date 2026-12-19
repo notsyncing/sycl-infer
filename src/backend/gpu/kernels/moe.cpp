@@ -708,7 +708,7 @@ static sycl::event moe_router_softmax_topk(queue & q, float * logits, int n_tok,
                                            int n_embd_q = 0, int8_t * xq = nullptr, uint16_t * asa = nullptr,
                                            float * xs = nullptr, int32_t * off = nullptr, int32_t * cur = nullptr,
                                            int32_t * active = nullptr, int32_t * nactive = nullptr,
-                                           int32_t * pair = nullptr, int n_pairs = 0) {
+                                           int32_t * pair = nullptr, int n_pairs = 0, int32_t * pos_out = nullptr) {
     constexpr int NSG = WG / 32;
     // PF_MOE_RT_RANK selects the exact top-k algorithm: the O(n_expert^2) rank
     // scan (a thread per expert counts how many beat it) vs k rounds of
@@ -1038,6 +1038,9 @@ static sycl::event moe_router_softmax_topk(queue & q, float * logits, int n_tok,
                         if (bit) {
                             active[excl] = tid;
                             pair[excl] = hist[tid];
+                            if (pos_out) {
+                                pos_out[hist[tid]] = excl;
+                            }
                         }
                     }
                     if (tid == 0) {
@@ -1053,6 +1056,9 @@ static sycl::event moe_router_softmax_topk(queue & q, float * logits, int n_tok,
                         if (rank >= 0) {
                             active[na++] = e;
                             pair[run] = rank;
+                            if (pos_out) {
+                                pos_out[rank] = na - 1;
+                            }
                             run++;
                         }
                     }
@@ -1084,6 +1090,205 @@ static sycl::event moe_router_softmax_topk(queue & q, float * logits, int n_tok,
                         }
                     }
                 }
+            }
+        });
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Decode-specialised fused softmax + top-k + router-weight + CSR kernel
+// (PF_MOE_RT_FAST2, n_tok == 1, FUSE_CSR, exact rank scan, parallel CSR).
+//
+// This is the shipped decode path's barrier/SLM round-trip trimmed form.  It
+// preserves every arithmetic step and order of moe_router_softmax_topk with
+// FUSE_CSR=true: the max fold, the exp, the sequential (ascending-index)
+// normaliser sum and 1/sum, the rank scan's comparisons and tie rule, the
+// clamped weight normaliser and the CSR prefix/pair mapping are the same
+// expressions in the same order.  What changes is scheduling:
+//   * hist[cur] initialisation rides the max scan (no separate loop/barrier);
+//   * the rank scan writes the selected id, its probability and hist[e]
+//     directly (no global ids readback for the weight pass and no sel[]
+//     scatter loop);
+//   * every tid < top_k computes the sequential top-k sum from SLM itself,
+//     removing the tid0->barrier broadcast;
+//   * the parallel CSR prefix reuses hist directly (no sel -> hist scatter).
+// The normalised-logits writeback is omitted: no decode consumer reads the
+// logits buffer (the check path, PF_MOE_RT_CHK, sets fuse_csr=false and runs
+// the old kernel when it wants to compare it).
+template <int WG>
+static sycl::event moe_router_softmax_topk_decode(queue & q, float * logits, int n_expert, int top_k,
+                                                  int32_t * ids, float * wts, int32_t * off, int32_t * cur,
+                                                  int32_t * active, int32_t * nactive, int32_t * pair, int n_pairs,
+                                                  bool fast, int32_t * pos_out = nullptr) {
+    constexpr int NSG = WG / 32;
+    return q.submit([&](handler & h) {
+        local_accessor<float, 1> pl((size_t)n_expert, h);
+        local_accessor<float, 1> red((size_t)NSG + 1, h);
+        local_accessor<int32_t, 1> ired((size_t)NSG + 1, h);
+        local_accessor<float, 1> wl((size_t)top_k, h);
+        local_accessor<int32_t, 1> hist((size_t)n_expert, h);
+        h.parallel_for(nd_range<1>(WG, WG), [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+            const int tid = (int)it.get_local_id(0);
+            const int lane = tid & 31;
+            const int sg = tid >> 5;
+            const sub_group sgg = it.get_sub_group();
+            float * __restrict__ p = logits;
+            float mx = -3.402823466e38f;
+            for (int e = tid; e < n_expert; e += WG) {
+                mx = sycl::fmax(mx, p[e]);
+                hist[e] = -1;
+                cur[e] = 0;
+            }
+            mx = sg_max(mx, sgg);
+            if (lane == 0) {
+                red[sg] = mx;
+            }
+            it.barrier();
+            mx = red[0];
+            if (fast) {
+                int s = 1;
+                for (; s + 7 < NSG; s += 8) {
+                    const float a0 = red[s], a1 = red[s + 1], a2 = red[s + 2], a3 = red[s + 3];
+                    const float a4 = red[s + 4], a5 = red[s + 5], a6 = red[s + 6], a7 = red[s + 7];
+                    mx = sycl::fmax(mx, a0);
+                    mx = sycl::fmax(mx, a1);
+                    mx = sycl::fmax(mx, a2);
+                    mx = sycl::fmax(mx, a3);
+                    mx = sycl::fmax(mx, a4);
+                    mx = sycl::fmax(mx, a5);
+                    mx = sycl::fmax(mx, a6);
+                    mx = sycl::fmax(mx, a7);
+                }
+                for (; s < NSG; s++) {
+                    mx = sycl::fmax(mx, red[s]);
+                }
+            } else {
+                for (int s = 1; s < NSG; s++) {
+                    mx = sycl::fmax(mx, red[s]);
+                }
+            }
+            for (int e = tid; e < n_expert; e += WG) {
+                pl[e] = sycl::exp(p[e] - mx);
+            }
+            it.barrier();
+            float inv;
+            {
+                if (tid == 0) {
+                    float sum = 0.f;
+                    int e = 0;
+                    for (; e + 8 <= n_expert; e += 8) {
+                        const float v0 = pl[e + 0], v1 = pl[e + 1], v2 = pl[e + 2], v3 = pl[e + 3];
+                        const float v4 = pl[e + 4], v5 = pl[e + 5], v6 = pl[e + 6], v7 = pl[e + 7];
+                        sum += v0;
+                        sum += v1;
+                        sum += v2;
+                        sum += v3;
+                        sum += v4;
+                        sum += v5;
+                        sum += v6;
+                        sum += v7;
+                    }
+                    for (; e < n_expert; e++) {
+                        sum += pl[e];
+                    }
+                    red[NSG] = sum;
+                }
+                it.barrier();
+                inv = 1.f / red[NSG];
+            }
+            for (int e = tid; e < n_expert; e += WG) {
+                pl[e] *= inv;
+            }
+            it.barrier();
+            for (int e = tid; e < n_expert; e += WG) {
+                const float pe = pl[e];
+                int rank = 0;
+                int f = 0;
+                for (; f + 8 <= n_expert; f += 8) {
+                    const float p0 = pl[f + 0], p1 = pl[f + 1], p2 = pl[f + 2], p3 = pl[f + 3];
+                    const float p4 = pl[f + 4], p5 = pl[f + 5], p6 = pl[f + 6], p7 = pl[f + 7];
+                    rank += (p0 > pe || (p0 == pe && f + 0 < e));
+                    rank += (p1 > pe || (p1 == pe && f + 1 < e));
+                    rank += (p2 > pe || (p2 == pe && f + 2 < e));
+                    rank += (p3 > pe || (p3 == pe && f + 3 < e));
+                    rank += (p4 > pe || (p4 == pe && f + 4 < e));
+                    rank += (p5 > pe || (p5 == pe && f + 5 < e));
+                    rank += (p6 > pe || (p6 == pe && f + 6 < e));
+                    rank += (p7 > pe || (p7 == pe && f + 7 < e));
+                }
+                for (; f < n_expert; f++) {
+                    const float pf = pl[f];
+                    if (pf > pe || (pf == pe && f < e)) {
+                        rank++;
+                    }
+                }
+                if (rank < top_k) {
+                    ids[rank] = e;
+                    wl[rank] = pe;
+                    hist[e] = rank;
+                }
+            }
+            it.barrier();
+            if (tid < top_k) {
+                float sum = 0.f;
+                int j = 0;
+                if (fast) {
+                    for (; j + 7 < top_k; j += 8) {
+                        const float a0 = wl[j], a1 = wl[j + 1], a2 = wl[j + 2], a3 = wl[j + 3];
+                        const float a4 = wl[j + 4], a5 = wl[j + 5], a6 = wl[j + 6], a7 = wl[j + 7];
+                        sum += a0;
+                        sum += a1;
+                        sum += a2;
+                        sum += a3;
+                        sum += a4;
+                        sum += a5;
+                        sum += a6;
+                        sum += a7;
+                    }
+                }
+                for (; j < top_k; j++) {
+                    sum += wl[j];
+                }
+                const float den = sycl::fmax(sum, 6.103515625e-5f);
+                wts[tid] = wl[tid] / den;
+            }
+            (void)n_pairs;
+            const int bit = (tid < n_expert && hist[tid] >= 0) ? 1 : 0;
+            int inc = bit;
+#pragma unroll
+            for (int off_s = 1; off_s < 32; off_s <<= 1) {
+                const int v = sycl::shift_group_right(sgg, inc, (uint32_t)off_s);
+                if (lane >= off_s) {
+                    inc += v;
+                }
+            }
+            if (lane == 31) {
+                ired[sg] = inc;
+            }
+            it.barrier();
+            int warp_base = 0, total = 0;
+            for (int s = 0; s < NSG; s++) {
+                const int wv = ired[s];
+                if (s < sg) {
+                    warp_base += wv;
+                }
+                total += wv;
+            }
+            const int excl = warp_base + (inc - bit);
+            if (tid < n_expert) {
+                off[tid] = excl;
+                if (bit) {
+                    active[excl] = tid;
+                    pair[excl] = hist[tid];
+                    if (pos_out) {
+                        pos_out[hist[tid]] = excl;
+                    }
+                }
+            }
+            if (tid == 0) {
+                off[n_expert] = total;
+                active[total] = -1;
+                nactive[0] = total;
             }
         });
     });
@@ -1380,7 +1585,7 @@ bool moe_router_launch(queue & q, const void * gate_inp, uint32_t gp_type, const
                        int n_embd, int n_expert, int top_k, float * logits, int32_t * ids, float * wts,
                        const float * mixed, int n_embd_q, int8_t * xq, uint16_t * asa, float * xs, int32_t * off,
                        int32_t * cur, int32_t * active, int32_t * nactive, int32_t * pair, int n_pairs,
-                       const void * shexp_gate, uint32_t shexp_type, float * sgate) {
+                       const void * shexp_gate, uint32_t shexp_type, float * sgate, int32_t * pos) {
     // PF_MOE_RT_TIME: the kernels' own device time from event profiling.
     // Diagnostic only (it adds one wait at the end); the per-kernel spacings
     // are what tell a logits-bound router from a softmax/top-k or a
@@ -1472,6 +1677,22 @@ bool moe_router_launch(queue & q, const void * gate_inp, uint32_t gp_type, const
     const bool fuse_csr = n_tok == 1 && off && cur && active && nactive && pair && n_pairs == top_k && !rt_old
                           && !do_chk && rt_split <= 1 && n_embd_q > 0 && n_embd_q == n_embd
                           && (n_embd_q % 32) == 0 && mixed && xq && asa && xs;
+    // PF_MOE_RT_FAST2: decode-specialised fused softmax/top-k/CSR schedule
+    // (same rank scan + parallel CSR arithmetic; no normalised-logits
+    // writeback).  Resolved with the same profile/env helpers the kernel used,
+    // and gated to the geometry its layout/CSR loops assume.
+    const si::dev::profile & rdp_rt = si::dev::for_queue(q);
+    const int rt_rank_def = (n_expert <= rdp_rt.moe.rt_rank_max_experts && top_k <= rdp_rt.moe.rt_rank_max_k)
+                                    ? (rdp_rt.moe.rt_rank != 0 ? 1 : 0)
+                                    : 0;
+    const bool rt_rank_scan = si::dev::profile_flag(q, "PF_MOE_RT_RANK", rt_rank_def != 0);
+    const bool rt_csr_par = si::dev::profile_flag(q, "PF_MOE_RT_CSRPAR", rdp_rt.moe.rt_csrpar != 0);
+    const bool rt_fast2 = si::dev::profile_flag(q, "PF_MOE_RT_FAST2", rdp_rt.moe.rt_fast2 != 0);
+    static const int rt_abl_c = si::env::i32("PF_MOE_RT_ABL", 0);
+    static const bool rt_fast_c = si::env::i32("PF_MOE_RT_FAST", 1) != 0;
+    const bool rt_fast_copy = rt_fast_c;
+    const bool rt_decode_fast = fuse_csr && rt_fast2 && rt_rank_scan && rt_csr_par && fwg == 256 &&
+                                n_expert <= fwg && n_expert >= top_k && rt_abl_c == 0;
     const float * fmix = nullptr;
     int8_t * fxq = nullptr;
     uint16_t * fasa = nullptr;
@@ -1484,21 +1705,25 @@ bool moe_router_launch(queue & q, const void * gate_inp, uint32_t gp_type, const
     const int fqng = 0;
     const int fnp = fuse_csr ? n_pairs : 0;
     auto fused = [&]() -> sycl::event {
+        if (rt_decode_fast) {
+            return moe_router_softmax_topk_decode<256>(q, logits, n_expert, top_k, ids, wts, foff, fcur, fact, fnact,
+                                                       fpair, fnp, rt_fast_copy, pos);
+        }
         if (fuse_csr) {
             if (fwg == 32) {
                 return moe_router_softmax_topk<32, true>(q, logits, n_tok, n_expert, top_k, ids, wts, fmix, fqng, fxq,
-                                                         fasa, fxs, foff, fcur, fact, fnact, fpair, fnp);
+                                                         fasa, fxs, foff, fcur, fact, fnact, fpair, fnp, pos);
             }
             if (fwg == 128) {
                 return moe_router_softmax_topk<128, true>(q, logits, n_tok, n_expert, top_k, ids, wts, fmix, fqng,
-                                                          fxq, fasa, fxs, foff, fcur, fact, fnact, fpair, fnp);
+                                                          fxq, fasa, fxs, foff, fcur, fact, fnact, fpair, fnp, pos);
             }
             if (fwg == 256) {
                 return moe_router_softmax_topk<256, true>(q, logits, n_tok, n_expert, top_k, ids, wts, fmix, fqng,
-                                                          fxq, fasa, fxs, foff, fcur, fact, fnact, fpair, fnp);
+                                                          fxq, fasa, fxs, foff, fcur, fact, fnact, fpair, fnp, pos);
             }
             return moe_router_softmax_topk<512, true>(q, logits, n_tok, n_expert, top_k, ids, wts, fmix, fqng, fxq,
-                                                      fasa, fxs, foff, fcur, fact, fnact, fpair, fnp);
+                                                      fasa, fxs, foff, fcur, fact, fnact, fpair, fnp, pos);
         }
         if (fwg == 32) {
             return moe_router_softmax_topk<32>(q, logits, n_tok, n_expert, top_k, ids, wts);
@@ -3273,6 +3498,458 @@ bool moe_grp_down_launch(queue & q, const void * dbank, const int32_t * slot_map
     default: return false;
     }
 #undef SI_MOE_GRP_D
+}
+
+// ---------------------------------------------------------------------------
+// Decode fused routed down + weighted reduce + shared-gate tail.
+//
+// One launch replaces the per-pair down (which writes A.acc[top_k][n_embd]) and
+// the separate tail kernel that sums the top_k rows in rank order and adds the
+// shared expert's gate*down.  The arithmetic is the same: each (pair, column)
+// dot is computed with the exact same lane split, group order and FMA chain as
+// the down kernel it replaces, the weighted sum runs the top_k terms in rank
+// order and adds the shared term, so the output is bit-identical to
+// down+tail.  The grid keeps the production occupancy by splitting the top_k
+// pairs across warps and reducing the pair results through SLM inside one
+// work-group.
+//
+// Pair rank j belongs to the CSR active expert whose pair list contains j; the
+// activation row for a down pair is the pair index itself (n_tok == 1).  A
+// slot_map entry < 0 (expert not resident) contributes the same zero row the
+// zeroed A.acc carried.
+static inline int moe_tail_slot_for_pair(int j, const int32_t * slot_map, const int32_t * off, const int32_t * pair,
+                                         const int32_t * active, const int32_t * n_active) {
+    const int na = n_active[0];
+    for (int ia = 0; ia < na; ia++) {
+        const int e = active[ia];
+        if (e < 0) {
+            break;
+        }
+        const int k0 = off[e], k1 = off[e + 1];
+        for (int k = k0; k < k1; k++) {
+            if (pair[k] == j) {
+                return slot_map[e];
+            }
+        }
+    }
+    return -1;
+}
+
+// Q5_K / Q6_K grouped down on the decode M=1 geometry (HLOAD case 61): one
+// work-group per 4 output columns, 8 warps = the top_k pair slots.  Each warp
+// is 4 aligned 8-lane slices (the down kernel's column slice) so 32 columns of
+// work sit in 8 warps?  No: 4 columns x 8 pairs x 8 lanes == 256 threads, the
+// same 512-work-group grid and the same per-slice arithmetic as case 61.
+template <uint32_t QT>
+static void moe_grp_down_tail_hoist_impl(queue & q, const char * dbank, size_t slot_db, const int32_t * slot_map,
+                                         const int32_t * off, const int32_t * pair, const int32_t * active,
+                                         const int32_t * n_active, const int32_t * pos, const int8_t * xq,
+                                         const uint16_t * asa, const float * wts, const float * shared,
+                                         const float * sgate_pre, float * block_out, int top_k, int K, int N) {
+    constexpr int NC = 4;
+    constexpr int SG = 8;
+    constexpr int TX = 256;
+    constexpr int MAXK = 8;
+    const int ng = K / 32;
+    const int nsb = K / 256;
+    const int sb = superblock_bytes(QT);
+    const size_t row_bytes = (size_t)nsb * (size_t)sb;
+    const int ncb = N / NC;
+    q.submit([&](handler & h) {
+        local_accessor<float, 1> vs((size_t)MAXK * NC, h);
+        h.parallel_for(nd_range<1>((size_t)ncb * TX, TX),
+                       [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+            const int tid = (int)it.get_local_id(0);
+            const int hlane = tid & 31;
+            const int warp = tid >> 5;
+            const int slice = hlane >> 3;
+            const int lane = hlane & (SG - 1);
+            const int cb = (int)it.get_group(0);
+            const int n = cb * NC + slice;
+            const int j = warp;
+            const sub_group sgg = it.get_sub_group();
+            int slot = -1;
+            if (hlane == 0 && j < top_k) {
+                slot = pos ? slot_map[active[pos[j]]] : moe_tail_slot_for_pair(j, slot_map, off, pair, active, n_active);
+            }
+            slot = sycl::select_from_group(sgg, slot, sycl::id<1>{0});
+            float v = 0.f;
+            if (j < top_k && slot >= 0 && n < N) {
+                const char * base = dbank + (size_t)slot * slot_db + (size_t)n * row_bytes;
+                const int trow = j;
+                float acc = 0.f;
+                for (int sbi = 0; sbi < nsb; sbi++) {
+                    const char * sbp = base + (size_t)sbi * (size_t)sb;
+                    float d0 = 0.f, dm0 = 0.f;
+                    moe_sb_d<QT>(sbp, d0, dm0);
+                    uint32_t wq8[8];
+                    float dsc8[8], dmn8[8];
+                    if constexpr (QT == 13) {
+                        const auto * xb = (const block_q5_K *)sbp;
+                        const uint32_t hw = *reinterpret_cast<const uint32_t *>(xb->qh + (lane << 2));
+                        uint32_t qs4[4];
+#pragma unroll
+                        for (int pk = 0; pk < 4; pk++) {
+                            qs4[pk] = *reinterpret_cast<const uint32_t *>(xb->qs + (pk << 5) + (lane << 2));
+                        }
+                        uint32_t sw[3];
+#pragma unroll
+                        for (int w = 0; w < 3; w++) {
+                            sw[w] = *reinterpret_cast<const uint32_t *>(xb->scales + w * 4);
+                        }
+                        auto sbyte = [&](int idx) -> uint32_t {
+                            return (sw[idx >> 2] >> (8 * (idx & 3))) & 0xFFu;
+                        };
+#pragma unroll
+                        for (int gg = 0; gg < 8; gg++) {
+                            const uint32_t vq = qs4[gg >> 1];
+                            const uint32_t b = (gg & 1) ? ((vq >> 4) & 0x0F0F0F0Fu) : (vq & 0x0F0F0F0Fu);
+                            wq8[gg] = b | (((hw >> gg) & 0x01010101u) << 4);
+                            uint32_t sc, mn;
+                            if (gg < 4) {
+                                sc = sbyte(gg) & 63u;
+                                mn = sbyte(gg + 4) & 63u;
+                            } else {
+                                sc = (sbyte(gg + 4) & 0xFu) | ((sbyte(gg - 4) >> 6) << 4);
+                                mn = (sbyte(gg + 4) >> 4) | ((sbyte(gg) >> 6) << 4);
+                            }
+                            dsc8[gg] = d0 * (float)sc;
+                            dmn8[gg] = dm0 * (float)mn;
+                        }
+                    } else {
+                        const auto * xb = (const block_q6_K *)sbp;
+                        const int l = lane << 2;
+                        const uint32_t q0 = *reinterpret_cast<const uint32_t *>(xb->ql + l);
+                        const uint32_t q1 = *reinterpret_cast<const uint32_t *>(xb->ql + 32 + l);
+                        const uint32_t q2 = *reinterpret_cast<const uint32_t *>(xb->ql + 64 + l);
+                        const uint32_t q3 = *reinterpret_cast<const uint32_t *>(xb->ql + 96 + l);
+                        const uint32_t h0 = *reinterpret_cast<const uint32_t *>(xb->qh + l);
+                        const uint32_t h1 = *reinterpret_cast<const uint32_t *>(xb->qh + 32 + l);
+#pragma unroll
+                        for (int gg = 0; gg < 8; gg++) {
+                            const int hh = gg >> 2, g0 = gg & 3;
+                            const uint32_t ql = hh ? ((g0 & 1) ? q3 : q2) : ((g0 & 1) ? q1 : q0);
+                            const uint32_t qh = hh ? h1 : h0;
+                            const uint32_t nn = (g0 >> 1) ? ((ql >> 4) & 0x0F0F0F0Fu) : (ql & 0x0F0F0F0Fu);
+                            const uint32_t tt = (qh >> (2 * g0)) & 0x03030303u;
+                            wq8[gg] = nn | ((tt << 4) & 0x30303030u);
+                            moe_grp_sc<QT>(sbp, gg, lane, d0, dm0, dsc8[gg], dmn8[gg]);
+                        }
+                    }
+#pragma unroll
+                    for (int gg = 0; gg < 8; gg++) {
+                        const int g = sbi * 8 + gg;
+                        const uint32_t xa = *reinterpret_cast<const uint32_t *>(
+                            xq + (size_t)trow * (size_t)K + (size_t)g * 32 + (size_t)lane * 4);
+                        const float A = moe_h2f(asa[(size_t)trow * (size_t)ng + g]);
+                        const float asl = -A * (float)dp4a_s8u8(xa, 0x01010101u, 0);
+                        const int32_t qq = dp4a_s8u8(xa, wq8[gg], 0);
+                        acc = sycl::fma(A * dsc8[gg], (float)qq, acc);
+                        acc = sycl::fma(asl, dmn8[gg], acc);
+                    }
+                }
+                v = sg_sum<SG>(acc, sgg);
+            }
+            if (lane == 0 && j < top_k && n < N) {
+                vs[(size_t)j * NC + (size_t)slice] = v;
+            }
+            it.barrier();
+            if (tid < NC) {
+                const int col = cb * NC + tid;
+                if (col < N) {
+                    float a = 0.f;
+                    for (int j2 = 0; j2 < top_k; j2++) {
+                        a += wts[(size_t)j2] * vs[(size_t)j2 * NC + (size_t)tid];
+                    }
+                    const float gsc = sigmoid_f(sgate_pre[0]);
+                    block_out[col] = a + gsc * shared[col];
+                }
+            }
+        });
+    });
+}
+
+// Q5_1 (raw or 128-value panel) and Q8_0 down + tail: one work-group per
+// output column, 8 warps = the top_k pair slots (one warp computes the whole
+// column for its pair exactly as the NPB=1 row kernel does).
+template <bool Q5SB>
+static void moe_down_tail_q51_impl(queue & q, const char * dbank, size_t slot_db, const int32_t * slot_map,
+                                   const int32_t * off, const int32_t * pair, const int32_t * active,
+                                   const int32_t * n_active, const int32_t * pos, const int8_t * xq,
+                                   const uint16_t * asa, const float * xs, const float * wts, const float * shared,
+                                   const float * sgate_pre, float * block_out, int top_k, int n_embd,
+                                   int n_ff_exp) {
+    constexpr int SG = 8;
+    constexpr int GSL = 4;
+    constexpr int NGL = 5;
+    constexpr int MAXK = 8;
+    const int ng = n_ff_exp / 32;
+    const size_t row_bytes = Q5SB ? (size_t)(ng / 4) * 96 : (size_t)ng * sizeof(block_q5_1);
+    q.submit([&](handler & h) {
+        local_accessor<float, 1> vs((size_t)MAXK, h);
+        h.parallel_for(nd_range<1>((size_t)n_embd * 256, 256),
+                       [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+            const int tid = (int)it.get_local_id(0);
+            const int warp = tid >> 5;
+            const int lane = tid & 31;
+            const int n = (int)it.get_group(0);
+            const int j = warp;
+            const sub_group sgg = it.get_sub_group();
+            int slot = -1;
+            if (lane == 0 && j < top_k) {
+                slot = pos ? slot_map[active[pos[j]]] : moe_tail_slot_for_pair(j, slot_map, off, pair, active, n_active);
+            }
+            slot = sycl::select_from_group(sgg, slot, sycl::id<1>{0});
+            float v = 0.f;
+            if (j < top_k && slot >= 0) {
+                const char * dr = dbank + (size_t)slot * slot_db + (size_t)n * row_bytes;
+                const int gs = lane / SG;
+                const int ch = lane % SG;
+                const int qs_lane = 32 * (gs >> 1) + 4 * ch;
+                const int qh_lane = 64 + 2 * ch;
+                const int me_lane = 80 + 4 * gs;
+                const uint32_t qh_sh = 4u * (uint32_t)gs;
+                const uint32_t nib_sh = (uint32_t)(gs & 1) * 4u;
+                const int8_t * xr = xq + (size_t)j * (size_t)n_ff_exp;
+                const uint16_t * ar = asa + (size_t)j * (size_t)ng;
+                const float * sr = xs + (size_t)j * (size_t)ng;
+                float res = 0.f;
+                for (int g0 = 0; g0 < ng; g0 += GSL * NGL) {
+                    uint32_t wq[NGL];
+                    float wd[NGL], wm[NGL];
+#pragma unroll
+                    for (int jj = 0; jj < NGL; jj++) {
+                        const int gr = g0 + gs + GSL * jj;
+                        wq[jj] = 0u;
+                        wd[jj] = 0.f;
+                        wm[jj] = 0.f;
+                        if (gr < ng) {
+                            if constexpr (Q5SB) {
+                                const char * dr0 = dr + (size_t)(g0 / GSL) * 96;
+                                const char * pb = dr0 + (size_t)jj * 96;
+                                const uint32_t vv = *reinterpret_cast<const uint32_t *>(pb + qs_lane);
+                                const uint32_t nib = (vv >> nib_sh) & 0x0F0F0F0Fu;
+                                const uint16_t hw = *reinterpret_cast<const uint16_t *>(pb + qh_lane);
+                                const uint32_t hb = (uint32_t)(hw >> qh_sh) & 0xFu;
+                                const uint32_t hi = ((hb & 1u) << 4) | ((hb & 2u) << 11) |
+                                                    ((hb & 4u) << 18) | ((hb & 8u) << 25);
+                                wq[jj] = nib | hi;
+                                const uint32_t meta = *reinterpret_cast<const uint32_t *>(pb + me_lane);
+                                wd[jj] = fast_h2f((uint16_t)(meta & 0xFFFFu));
+                                wm[jj] = fast_h2f((uint16_t)(meta >> 16));
+                            } else {
+                                const char * b = dr + (size_t)gr * sizeof(block_q5_1);
+                                const auto * blk = (const block_q5_1 *)b;
+                                const uint32_t qh = *reinterpret_cast<const uint32_t *>(blk->qh);
+                                const uint32_t vv = *reinterpret_cast<const uint32_t *>(blk->qs + 4 * (ch & 3));
+                                const uint32_t nib = (ch < 4) ? (vv & 0x0F0F0F0Fu) : ((vv >> 4) & 0x0F0F0F0Fu);
+                                const uint32_t hb = (qh >> (4 * ch)) & 0xFu;
+                                const uint32_t hi = ((hb & 1u) << 4) | ((hb & 2u) << 11) |
+                                                    ((hb & 4u) << 18) | ((hb & 8u) << 25);
+                                wq[jj] = nib | hi;
+                                wd[jj] = fast_h2f(blk->d);
+                                wm[jj] = fast_h2f(blk->m);
+                            }
+                        }
+                    }
+                    float a = 0.f;
+#pragma unroll
+                    for (int jj = 0; jj < NGL; jj++) {
+                        const int gr = g0 + gs + GSL * jj;
+                        if (gr < ng) {
+                            const uint32_t xa = *reinterpret_cast<const uint32_t *>(
+                                xr + (size_t)gr * 32 + (size_t)ch * 4);
+                            const int32_t qd = dp4a_s8u8(xa, wq[jj], 0);
+                            const float A = fast_h2f(ar[gr]);
+                            a = sycl::fma(A * wd[jj], (float)qd, a);
+                            if (ch == 0) {
+                                a = sycl::fma(A * wm[jj], sr[gr], a);
+                            }
+                        }
+                    }
+                    const float vv = sg_sum(a, sgg);
+                    if (g0 == 0) {
+                        res = vv;
+                    } else {
+                        res += vv;
+                    }
+                }
+                v = res;
+            }
+            if (lane == 0 && j < top_k) {
+                vs[j] = v;
+            }
+            it.barrier();
+            if (tid == 0) {
+                float a = 0.f;
+                for (int j2 = 0; j2 < top_k; j2++) {
+                    a += wts[(size_t)j2] * vs[j2];
+                }
+                const float gsc = sigmoid_f(sgate_pre[0]);
+                block_out[n] = a + gsc * shared[n];
+            }
+        });
+    });
+}
+
+static void moe_down_tail_q8_impl(queue & q, const char * dbank, size_t slot_db, const int32_t * slot_map,
+                                  const int32_t * off, const int32_t * pair, const int32_t * active,
+                                  const int32_t * n_active, const int32_t * pos, const int8_t * xq,
+                                  const uint16_t * asa, const float * xs, const float * wts, const float * shared,
+                                  const float * sgate_pre, float * block_out, int top_k, int n_embd,
+                                  int n_ff_exp) {
+    constexpr int SG = 8;
+    constexpr int GSL = 4;
+    constexpr int NGL = 5;
+    constexpr int MAXK = 8;
+    const int ng = n_ff_exp / 32;
+    const size_t row_bytes = (size_t)ng * sizeof(block_q8_0);
+    q.submit([&](handler & h) {
+        local_accessor<float, 1> vs((size_t)MAXK, h);
+        h.parallel_for(nd_range<1>((size_t)n_embd * 256, 256),
+                       [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+            const int tid = (int)it.get_local_id(0);
+            const int warp = tid >> 5;
+            const int lane = tid & 31;
+            const int n = (int)it.get_group(0);
+            const int j = warp;
+            const sub_group sgg = it.get_sub_group();
+            int slot = -1;
+            if (lane == 0 && j < top_k) {
+                slot = pos ? slot_map[active[pos[j]]] : moe_tail_slot_for_pair(j, slot_map, off, pair, active, n_active);
+            }
+            slot = sycl::select_from_group(sgg, slot, sycl::id<1>{0});
+            float v = 0.f;
+            if (j < top_k && slot >= 0) {
+                const char * dr = dbank + (size_t)slot * slot_db + (size_t)n * row_bytes;
+                const int gs = lane / SG;
+                const int ch = lane % SG;
+                const int8_t * xr = xq + (size_t)j * (size_t)n_ff_exp;
+                const uint16_t * ar = asa + (size_t)j * (size_t)ng;
+                const float * sr = xs + (size_t)j * (size_t)ng;
+                float res = 0.f;
+                for (int g0 = 0; g0 < ng; g0 += GSL * NGL) {
+                    uint32_t wq[NGL];
+                    float wd[NGL];
+#pragma unroll
+                    for (int jj = 0; jj < NGL; jj++) {
+                        const int gr = g0 + gs + GSL * jj;
+                        wq[jj] = 0u;
+                        wd[jj] = 0.f;
+                        if (gr < ng) {
+                            const auto * blk = (const block_q8_0 *)(dr + (size_t)gr * sizeof(block_q8_0));
+                            const char * qp = (const char *)blk->qs + (size_t)ch * 4;
+                            const uint16_t lo = *reinterpret_cast<const uint16_t *>(qp);
+                            const uint16_t hi = *reinterpret_cast<const uint16_t *>(qp + 2);
+                            wq[jj] = ((uint32_t)lo | ((uint32_t)hi << 16)) ^ 0x80808080u;
+                            wd[jj] = fast_h2f(blk->d);
+                        }
+                    }
+                    float a = 0.f;
+#pragma unroll
+                    for (int jj = 0; jj < NGL; jj++) {
+                        const int gr = g0 + gs + GSL * jj;
+                        if (gr < ng) {
+                            const uint32_t xa = *reinterpret_cast<const uint32_t *>(
+                                xr + (size_t)gr * 32 + (size_t)ch * 4);
+                            const float A = fast_h2f(ar[gr]);
+                            const int32_t qd = dp4a_s8u8(xa, wq[jj], 0);
+                            a = sycl::fma(A * wd[jj], (float)qd, a);
+                            if (ch == 0) {
+                                a = sycl::fma(A * wd[jj], -128.f * sr[gr], a);
+                            }
+                        }
+                    }
+                    const float vv = sg_sum(a, sgg);
+                    if (g0 == 0) {
+                        res = vv;
+                    } else {
+                        res += vv;
+                    }
+                }
+                v = res;
+            }
+            if (lane == 0 && j < top_k) {
+                vs[j] = v;
+            }
+            it.barrier();
+            if (tid == 0) {
+                float a = 0.f;
+                for (int j2 = 0; j2 < top_k; j2++) {
+                    a += wts[(size_t)j2] * vs[j2];
+                }
+                const float gsc = sigmoid_f(sgate_pre[0]);
+                block_out[n] = a + gsc * shared[n];
+            }
+        });
+    });
+}
+
+bool moe_grp_down_tail_launch(queue & q, const void * dbank, const int32_t * slot_map, size_t slot_db,
+                              const int32_t * off, const int32_t * pair, const int32_t * active,
+                              const int32_t * n_active, int n_act_max, int n_expert, int n_pairs,
+                              const int8_t * xq, const uint16_t * asa, const float * xs, const float * wts,
+                              const float * shared, const float * sgate_pre, float * block_out, int n_embd,
+                              int n_ff_exp, int top_k, uint32_t dtype, bool q5sb, const int32_t * pos) {
+    (void)n_act_max;
+    (void)n_expert;
+    if (!dbank || !slot_map || !off || !pair || !active || !n_active || !xq || !asa || !xs || !wts || !shared ||
+        !sgate_pre || !block_out) {
+        return false;
+    }
+    if (n_pairs != top_k || top_k <= 0 || top_k > 8 || n_embd <= 0 || n_ff_exp <= 0 || n_expert <= 0) {
+        return false;
+    }
+    const si::dev::profile & dp = si::dev::for_queue(q);
+    if (!si::dev::profile_flag(q, "PF_MOE_DOWN_TAIL", dp.moe.down_tail != 0)) {
+        return false;
+    }
+    if (dtype == 13 || dtype == 14) {
+        if ((n_ff_exp % 256) != 0 || (n_embd % 4) != 0 || (n_embd % 32) != 0) {
+            return false;
+        }
+        const bool flat = si::env::i32("PF_MOE_FLAT_DOWN", 0) != 0;
+        const bool down_hoist = si::dev::profile_flag(q, "PF_MOE_DOWN_HOIST", dp.moe.down_hoist != 0);
+        const bool persist_env = si::env::i32("PF_MOE_PERSIST", 0) != 0;
+        const int cfg_resolved = moe_cfg_for(q, true, true);
+        const bool cfg61 = cfg_resolved == 61 || (cfg_resolved == 0 && n_pairs <= top_k);
+        if (!down_hoist || flat || persist_env != 0 || !cfg61) {
+            return false;
+        }
+        if (dtype == 13) {
+            moe_grp_down_tail_hoist_impl<13>(q, (const char *)dbank, slot_db, slot_map, off, pair, active, n_active, pos,
+                                             xq, asa, wts, shared, sgate_pre, block_out, top_k, n_ff_exp, n_embd);
+        } else {
+            moe_grp_down_tail_hoist_impl<14>(q, (const char *)dbank, slot_db, slot_map, off, pair, active, n_active, pos,
+                                             xq, asa, wts, shared, sgate_pre, block_out, top_k, n_ff_exp, n_embd);
+        }
+        return true;
+    }
+    if (dtype == 7) {
+        if ((n_ff_exp % 32) != 0 || si::env::i32("PF_Q4_Q5_LANE", 0) != 0) {
+            return false;
+        }
+        if (q5sb) {
+            if ((n_ff_exp % 128) != 0) {
+                return false;
+            }
+            moe_down_tail_q51_impl<true>(q, (const char *)dbank, slot_db, slot_map, off, pair, active, n_active, pos,
+                                         xq, asa, xs, wts, shared, sgate_pre, block_out, top_k, n_embd, n_ff_exp);
+        } else {
+            moe_down_tail_q51_impl<false>(q, (const char *)dbank, slot_db, slot_map, off, pair, active, n_active, pos,
+                                          xq, asa, xs, wts, shared, sgate_pre, block_out, top_k, n_embd, n_ff_exp);
+        }
+        return true;
+    }
+    if (dtype == 8) {
+        if ((n_ff_exp % 32) != 0) {
+            return false;
+        }
+        moe_down_tail_q8_impl(q, (const char *)dbank, slot_db, slot_map, off, pair, active, n_active, pos, xq, asa, xs,
+                              wts, shared, sgate_pre, block_out, top_k, n_embd, n_ff_exp);
+        return true;
+    }
+    return false;
 }
 
 // ---------------------------------------------------------------------------

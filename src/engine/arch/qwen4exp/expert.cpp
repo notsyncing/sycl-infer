@@ -509,7 +509,7 @@ void engine::q4_moe_gate_up(const q4_expert_ctx & c, const q4_moe_plan & p, cons
     }
 }
 
-void engine::q4_moe_down(const q4_expert_ctx & c, const q4_moe_plan & p, const int32_t * smap) {
+bool engine::q4_moe_down(const q4_expert_ctx & c, const q4_moe_plan & p, const int32_t * smap) {
     sycl::queue & qd = *c.q;
     const int il = c.il;
     const int dev = c.dev;
@@ -528,6 +528,30 @@ void engine::q4_moe_down(const q4_expert_ctx & c, const q4_moe_plan & p, const i
     (void)n_tok;
     (void)k;
     (void)n_expert;
+    if (c.fuse_tail && dec && c.wts && c.shared && c.sgate_pre && c.block_out) {
+        bool called = false;
+        if (p.down_type == 7 && !p.grp_off) {
+            const bool q5sb = p.q5sb_kernel && p.bank_q5sb;
+            called = moe_grp_down_tail_launch(qd, bank->d, smap, bank->sd, A.off, A.pair, A.active, A.nact,
+                                              n_act, n_expert, np, A.xq, A.asa, A.xs, c.wts, c.shared,
+                                              c.sgate_pre, c.block_out, n_embd, n_ff_exp, k, 7, q5sb, c.pos);
+        } else if (p.down_type == 8 && !p.grp_off) {
+            called = moe_grp_down_tail_launch(qd, bank->d, smap, bank->sd, A.off, A.pair, A.active, A.nact,
+                                              n_act, n_expert, np, A.xq, A.asa, A.xs, c.wts, c.shared,
+                                              c.sgate_pre, c.block_out, n_embd, n_ff_exp, k, 8, false, c.pos);
+        } else if (!p.grp_off) {
+            called = moe_grp_down_tail_launch(qd, bank->d, smap, bank->sd, A.off, A.pair, A.active, A.nact,
+                                              n_act, n_expert, np, A.xq, A.asa, A.xs, c.wts, c.shared,
+                                              c.sgate_pre, c.block_out, n_embd, n_ff_exp, k, p.down_type, false,
+                                              c.pos);
+        }
+        if (called) {
+            return true;
+        }
+        if (!c.acc_zeroed && A.acc) {
+            qd.memset(A.acc, 0, (size_t)np * (size_t)n_embd * sizeof(float));
+        }
+    }
     bool okd = false;
     if (p.down_type == 7 && !p.grp_off) {
         // Q5_1 is one 32-value group per block, not a 256-value
@@ -587,6 +611,7 @@ void engine::q4_moe_down(const q4_expert_ctx & c, const q4_moe_plan & p, const i
         moe_down_launch(qd, bank->d, smap, bank->sd, A.off, A.pair, A.active, A.nact, n_act, A.h,
                         n_ff_exp, A.acc, n_embd, n_embd, n_ff_exp, p.down_type);
     }
+    return false;
 }
 
 } // namespace si

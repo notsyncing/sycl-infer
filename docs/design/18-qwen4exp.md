@@ -1415,6 +1415,8 @@ does not exist either: rebalancing the map (`0-21/22-39`, `0-16/17-39`) measured
 | `PF_MOE_DOWN_HOIST=0` | on (decode auto/forced case 61, `K%256==0`, `N%32==0`, non-flat, non-persistent) | decode `moe_grp` Q5_K/Q6_K down hoists the superblock `qs/ql/qh` words and the 12/16 packed scale bytes out of the eight-group loop (3 word loads for Q5_K scales, 4 for Q6_K, instead of 2 byte loads per group; 5 qs/qh word loads for Q5_K, 6 for Q6_K); operands and per-lane fma order identical, bit-exact (`test_grouped_down_hoist` Q5_K+Q6_K bit-exact + dequant reference; 26.9 vs 27.2 ms/token at depth 512, hash `d9dad41601e82183` unchanged) |
 | `PF_MOE_RT_RANK=0` | on (n_expert<=256, top_k<=8) | exact top-k by rank scan with 8-wide batched SLM loads instead of k warp rounds of max+retire; identical ids/weights by construction (integer rank, same tie rule); 26.5 vs 26.9 ms/token at depth 512 (hash `d9dad41601e82183` unchanged); off for the 512-expert/top-10 geometry where the k-round path is faster |
 | `PF_MOE_RT_CSRPAR=0` | on | fused decode CSR prefix in parallel across the work-group (sub-group scan + cross-warp offsets, parallel off/active/pair writes) instead of tid 0's serial n_expert loop/store; bit-identical CSR outputs (unit test), 25.3 vs 26.5 ms/token on top of hoist+rank (hash `d9dad41601e82183` unchanged) |
+| `PF_MOE_RT_FAST2=0` | on | decode fused router softmax/top-k/CSR trimmed schedule (hist/cur init on the max scan, direct ids/wl/hist from the rank scan, per-lane top-k weight sum, parallel CSR uses hist directly, no normalised-logits writeback, writes `pos[rank]` for the down tail); bit-identical ids/wts/CSR/quant (`test_moe_kernels` A/B incl. pos), fused router device time 0.0367-0.0374 -> 0.0335-0.0339 ms/layer on 35B decode; requires `PF_MOE_RT_RANK=1` + `PF_MOE_RT_CSRPAR=1` and falls back to the old kernel otherwise; part of the depth512 tg64 23.1 -> 22.9 ms/token pair (hash `7ee32338937884da` unchanged) |
+| `PF_MOE_DOWN_TAIL=0` | on | decode routed down + weighted reduce + shared-gate tail in one launch: 4-column x top_k-pair work-groups (512 WGs at N=2048), exact rank-order weighted sum in SLM, direct shared-gate add; Q5_K/Q6_K decode case 61, Q5_1 raw/panel, Q8_0; rank->slot from router `pos` else CSR scan; eliminates A.acc traffic and the tail launch; bit-exact (`down_tail_fused` all six unit cases `bitdiff=0/128`); requires n_tok=1 decode, top_k==n_pairs<=8, shared-gate `sgate_pre` path, no two-pass/cmiss/FFCMP/deferred-shared-down, else old down+tail runs; depth512 tg64 23.1 -> 22.9 ms/token combined with FAST2 (23.0 alone), depth1024 tg32 23.8/23.9 -> 23.3/23.5 (hash `0d2b24dad5e83d3f` unchanged) |
 | `PF_Q4_FUSE_SHDN=1` | off | fuse the shared-expert down projection into the FFN tail launch when `PF_Q4_SHOVER` deferred it (bit-identical; unit-tested; measured ~30.0 vs 30.1 ms/tok at depth 512, inside run noise) |
 | `PF_Q4_TAIL_PREF=1` | off | prefetch the routed top-k accumulators in the FFN tail (bit-identical; 29.9-30.0 vs 30.1 ms/tok, within noise) |
 | `PF_Q4_GEMV_FUSE_MAXN` | 0 | cap `N` for the fused decode quantize+GEMV launch; `8192` routes the LM head through quantize + `i8_grp_gemv` (measured 30.0 vs 30.1 ms/tok, neutral) |
@@ -1426,8 +1428,9 @@ does not exist either: rebalancing the map (`0-21/22-39`, `0-16/17-39`) measured
 Round-6 的几何与开关默认已经移入 device profile：`shape.i8q_{fast,w2,w4,dn}_rb` 和
 `shape.i8q_{w2,w4}_rows_*` / `i8q_dn_max_rows` 控制 grouped-int8 GEMV 的行切分/阈值，
 `attn.dec_nsp_{min,depth_base,depth_div}` 与 `attn.combine_loaders_max` 控制 decode split
-与 combine loader，`moe.{down_hoist,rt_rank,rt_rank_max_experts,rt_rank_max_k,rt_csrpar}` 控制
-router/down 快路径，`decode.*` 是上述 fast-path 开关的每卡默认（A770 全开；Iris Xe 因
+与 combine loader，`moe.{down_hoist,rt_rank,rt_rank_max_experts,rt_rank_max_k,rt_csrpar,rt_fast2,down_tail}` 控制
+router/down 快路径（round-7 的 `rt_fast2` / `down_tail` 默认在全部三个 profile 为 1，
+对应 `PF_MOE_RT_FAST2` / `PF_MOE_DOWN_TAIL` 可逐项 A/B），`decode.*` 是上述 fast-path 开关的每卡默认（A770 全开；Iris Xe 因
 512-thread WG 把 `i8q_fast_rb/w2_rb` 降到 16/8 并关闭 1024-thread 的 `i8q_w4_rb`）。
 所有同名 `PF_*` 环境变量仍可逐项覆盖，便于 A/B。
 

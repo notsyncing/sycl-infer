@@ -205,6 +205,8 @@ static const profile arc_140v = {
         .rt_rank_max_experts = 256,
         .rt_rank_max_k = 8,
         .rt_csrpar = 1,
+        .rt_fast2 = 1,
+        .down_tail = 1,
     },
 
     // Measured workarounds/facts for this part (docs/PERFORMANCE.md §5.6):

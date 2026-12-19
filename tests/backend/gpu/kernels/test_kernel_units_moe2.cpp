@@ -1813,6 +1813,219 @@ static void test_dpas_gate_up_iq4xs(queue & q) {
     free(dact, q); free(doff, q); free(dslot, q); free(dna, q); free(dh, q);
 }
 
+// ---------------------------------------------------------------------------
+// PF_MOE_DOWN_TAIL: fused grouped/native routed down + weighted top-k reduce +
+// shared-gate tail.  Bit-identical to the existing down kernel followed by
+// q4_moe_reduce_gate_combine_launch for Q5_K/Q6_K (decode case 61), Q5_1,
+// Q5_1 panel repack and Q8_0, including an unassigned (slot -1) expert whose
+// pair contributes the zero row.
+static void test_down_tail_fusion(queue & q) {
+    const int K = 512, N = 128, ng = K / 32, top_k = 8, n_expert = 8;
+    // Active experts are 0..7 in ascending order; pair rank is a permutation
+    // so the pair->expert/SLOT mapping is exercised, not the identity.
+    std::vector<int32_t> h_act(n_expert + 1), h_off(n_expert + 1), h_pair(top_k), h_nact(1);
+    std::vector<int32_t> h_smap(n_expert);
+    const int perm[8] = {3, 0, 7, 2, 5, 1, 6, 4};
+    for (int e = 0; e < n_expert; e++) {
+        h_act[e] = e;
+        h_off[e] = e;
+        h_pair[e] = perm[e];
+        h_smap[e] = (e == 5) ? -1 : ((e * 3) % 8);
+    }
+    h_act[n_expert] = -1;
+    h_off[n_expert] = n_expert;
+    h_nact[0] = n_expert;
+    // Eight activation rows (one per pair rank), quantized exactly as the
+    // grouped kernel consumes them.
+    std::vector<int8_t> h_xq((size_t)K * top_k);
+    std::vector<uint16_t> h_asa((size_t)ng * top_k);
+    std::vector<float> h_xs((size_t)ng * top_k);
+    for (int p = 0; p < top_k; p++) {
+        std::vector<float> xv((size_t)K);
+        for (int i = 0; i < K; i++) xv[(size_t)i] = rnd(p * 5000 + i, 1.5f);
+        act a = make_act(xv, K);
+        std::memcpy(h_xq.data() + (size_t)p * K, a.xq.data(), (size_t)K);
+        std::memcpy(h_asa.data() + (size_t)p * ng, a.asa.data(), (size_t)ng * sizeof(uint16_t));
+        std::memcpy(h_xs.data() + (size_t)p * ng, a.xs.data(), (size_t)ng * sizeof(float));
+    }
+    std::vector<float> h_wts(top_k), h_shared(N), h_sg(1);
+    for (int j = 0; j < top_k; j++) h_wts[(size_t)j] = 0.05f + 0.03f * (float)j;
+    for (int i = 0; i < N; i++) h_shared[(size_t)i] = rnd(i + 9000, 1.0f);
+    h_sg[0] = 0.73f;
+
+    std::vector<int32_t> h_pos(top_k);
+    for (int e = 0; e < n_expert; e++) h_pos[(size_t)perm[e]] = e; // rank -> active index (active[e] = e)
+    auto ptr_i = [&](const std::vector<int32_t> & h) { return dalloc<int32_t>(q, h.size()); };
+    int32_t *d_act = ptr_i(h_act), *d_off = ptr_i(h_off), *d_pair = ptr_i(h_pair), *d_nact = ptr_i(h_nact),
+            *d_smap = ptr_i(h_smap), *d_pos = ptr_i(h_pos);
+    up(q, d_act, h_act); up(q, d_off, h_off); up(q, d_pair, h_pair); up(q, d_nact, h_nact); up(q, d_smap, h_smap);
+    up(q, d_pos, h_pos);
+    int8_t *d_xq = dalloc<int8_t>(q, h_xq.size());
+    uint16_t *d_asa = dalloc<uint16_t>(q, h_asa.size());
+    float *d_xs = dalloc<float>(q, h_xs.size());
+    float *d_wts = dalloc<float>(q, h_wts.size());
+    float *d_shared = dalloc<float>(q, h_shared.size());
+    float *d_sg = dalloc<float>(q, 1);
+    float *d_acc = dalloc<float>(q, (size_t)top_k * N);
+    float *d_ref = dalloc<float>(q, N);
+    float *d_got = dalloc<float>(q, N);
+    up(q, d_xq, h_xq); up(q, d_asa, h_asa); up(q, d_xs, h_xs); up(q, d_wts, h_wts); up(q, d_shared, h_shared);
+    up(q, d_sg, h_sg);
+
+    const int nsb = K / 256;
+    const int q5sb_slots = 8;
+    // Build a per-slot bank of random valid blocks.  One bank layout per type
+    // is enough because the test is repeated per dtype with its own builder.
+    std::vector<uint8_t> raw_bank;
+    auto build_blocks = [&](uint32_t dtype, size_t & slot_bytes) -> std::vector<uint8_t> {
+        if (dtype == 13) {
+            const size_t rb = (size_t)nsb * sizeof(block_q5_K);
+            slot_bytes = (size_t)N * rb;
+            std::vector<uint8_t> b(slot_bytes * q5sb_slots);
+            for (int sl = 0; sl < q5sb_slots; sl++) {
+                for (int n = 0; n < N; n++) {
+                    for (int sbi = 0; sbi < nsb; sbi++) {
+                        const size_t idx = (size_t)sl * N * nsb + (size_t)n * nsb + sbi;
+                        auto * blk = (block_q5_K *)(b.data() + idx * sizeof(block_q5_K));
+                        blk->d = ggml_float_to_half(0.004f * (float)((idx % 5) + 1));
+                        blk->dmin = ggml_float_to_half(0.001f * (float)((idx % 3) + 1));
+                        for (int j = 0; j < K_SCALE_SIZE; j++) blk->scales[j] = (uint8_t)((idx * 29 + j * 7) & 0xFF);
+                        for (int j = 0; j < QK_K / 8; j++) blk->qh[j] = (uint8_t)((idx * 13 + j * 5) & 0xFF);
+                        for (int j = 0; j < QK_K / 2; j++) blk->qs[j] = (uint8_t)((idx * 37 + j * 11) & 0xFF);
+                    }
+                }
+            }
+            return b;
+        }
+        if (dtype == 14) {
+            const size_t rb = (size_t)nsb * sizeof(block_q6_K);
+            slot_bytes = (size_t)N * rb;
+            std::vector<uint8_t> b(slot_bytes * q5sb_slots);
+            for (int sl = 0; sl < q5sb_slots; sl++) {
+                for (int n = 0; n < N; n++) {
+                    for (int sbi = 0; sbi < nsb; sbi++) {
+                        const size_t idx = (size_t)sl * N * nsb + (size_t)n * nsb + sbi;
+                        auto * blk = (block_q6_K *)(b.data() + idx * sizeof(block_q6_K));
+                        blk->d = ggml_float_to_half(0.003f * (float)((idx % 4) + 1));
+                        for (int j = 0; j < QK_K / 2; j++) blk->ql[j] = (uint8_t)((idx * 41 + j * 13) & 0xFF);
+                        for (int j = 0; j < QK_K / 4; j++) blk->qh[j] = (uint8_t)((idx * 17 + j * 5) & 0xFF);
+                        for (int j = 0; j < QK_K / 16; j++)
+                            blk->scales[j] = (int8_t)((int)((idx + j) % 9) - 4);
+                    }
+                }
+            }
+            return b;
+        }
+        if (dtype == 7) {
+            const size_t rb = (size_t)ng * sizeof(block_q5_1);
+            slot_bytes = (size_t)N * rb;
+            std::vector<uint8_t> b(slot_bytes * q5sb_slots);
+            for (int sl = 0; sl < q5sb_slots; sl++) {
+                for (int n = 0; n < N; n++) {
+                    for (int g = 0; g < ng; g++) {
+                        const size_t idx = (size_t)sl * N * ng + (size_t)n * ng + g;
+                        auto * blk = (block_q5_1 *)(b.data() + idx * sizeof(block_q5_1));
+                        blk->d = ggml_float_to_half(0.004f * (float)((idx % 5) + 1));
+                        blk->m = ggml_float_to_half(0.001f * (float)((idx % 3) + 1));
+                        const uint32_t qh = (uint32_t)(idx * 2654435761u);
+                        std::memcpy(blk->qh, &qh, 4);
+                        for (int j = 0; j < 16; j++) blk->qs[j] = (uint8_t)((idx * 37 + j * 11) & 0xFF);
+                    }
+                }
+            }
+            return b;
+        }
+        // Q8_0
+        {
+            const size_t rb = (size_t)ng * sizeof(block_q8_0);
+            slot_bytes = (size_t)N * rb;
+            std::vector<uint8_t> b(slot_bytes * q5sb_slots);
+            for (int sl = 0; sl < q5sb_slots; sl++) {
+                for (int n = 0; n < N; n++) {
+                    for (int g = 0; g < ng; g++) {
+                        const size_t idx = (size_t)sl * N * ng + (size_t)n * ng + g;
+                        auto * blk = (block_q8_0 *)(b.data() + idx * sizeof(block_q8_0));
+                        blk->d = ggml_float_to_half(0.003f * (float)((idx % 4) + 1));
+                        for (int j = 0; j < 32; j++) blk->qs[j] = (int8_t)((int)((idx * 53 + j * 7) % 251) - 125);
+                    }
+                }
+            }
+            return b;
+        }
+    };
+
+    auto run_case = [&](const char * name, uint32_t dtype, bool q5sb, bool use_pos) {
+        size_t slot_bytes = 0;
+        std::vector<uint8_t> bank = build_blocks(dtype, slot_bytes);
+        if (dtype == 7 && q5sb) {
+            // Repack each slot's raw plane into the 128-value panel layout.
+            std::vector<uint8_t> packed(slot_bytes * q5sb_slots);
+            for (int sl = 0; sl < q5sb_slots; sl++) {
+                q5_1_sb_pack(bank.data() + (size_t)sl * slot_bytes, K, N, 1, packed.data() + (size_t)sl * slot_bytes);
+            }
+            bank.swap(packed);
+        }
+        uint8_t *d_bank = dalloc<uint8_t>(q, bank.size());
+        up(q, d_bank, bank);
+        // Reference: zero the acc rows, run the existing down kernel, then the
+        // existing tail kernel.
+        std::vector<float> zero((size_t)top_k * N, 0.f);
+        up(q, d_acc, zero);
+        up(q, d_ref, std::vector<float>(N, -9.f));
+        up(q, d_got, std::vector<float>(N, -9.f));
+        if (dtype == 13 || dtype == 14) {
+            const bool okd = moe_grp_down_launch(q, d_bank, d_smap, slot_bytes, d_off, d_pair, d_act, d_nact, n_expert,
+                                                 n_expert, top_k, d_xq, d_asa, d_xs, d_acc, N, N, K, dtype, true, top_k);
+            if (!okd) {
+                fail(name, "old down declined");
+                free(d_bank, q);
+                return;
+            }
+        } else if (dtype == 7) {
+            if (q5sb) {
+                moe_down_q5_1_sb_launch(q, d_bank, d_smap, slot_bytes, d_off, d_pair, d_act, d_nact, n_expert, n_expert,
+                                        top_k, d_xq, d_asa, d_xs, d_acc, N, N, K);
+            } else {
+                moe_down_q5_1_launch(q, d_bank, d_smap, slot_bytes, d_off, d_pair, d_act, d_nact, n_expert, n_expert,
+                                     top_k, d_xq, d_asa, d_xs, d_acc, N, N, K);
+            }
+        } else {
+            moe_down_q8_0_launch(q, d_bank, d_smap, slot_bytes, d_off, d_pair, d_act, d_nact, n_expert, n_expert,
+                                 top_k, d_xq, d_asa, d_xs, d_acc, N, N, K);
+        }
+        q4_moe_reduce_gate_combine_launch(q, d_acc, d_wts, top_k, 1, N, nullptr, GGML_TYPE_F32, nullptr, N, d_shared,
+                                          N, nullptr, 0, nullptr, d_ref, N, d_sg);
+        const bool ok = moe_grp_down_tail_launch(q, d_bank, d_smap, slot_bytes, d_off, d_pair, d_act, d_nact, n_expert,
+                                                 n_expert, top_k, d_xq, d_asa, d_xs, d_wts, d_shared, d_sg, d_got,
+                                                 N, K, top_k, dtype, q5sb, use_pos ? d_pos : nullptr);
+        std::vector<float> ref(N), got(N);
+        dn(q, ref, d_ref);
+        dn(q, got, d_got);
+        int bad = 0;
+        float maxd = 0.f;
+        for (int i = 0; i < N; i++) {
+            const uint32_t a = [&] { uint32_t u; std::memcpy(&u, &ref[(size_t)i], 4); return u; }();
+            const uint32_t b = [&] { uint32_t u; std::memcpy(&u, &got[(size_t)i], 4); return u; }();
+            if (a != b) bad++;
+            maxd = std::max(maxd, std::fabs(ref[(size_t)i] - got[(size_t)i]));
+        }
+        printf("%-34s %s (launch=%d, bitdiff=%d/%d max|d|=%.3g)\n", name,
+               ok && bad == 0 ? "OK (bit-exact)" : "FAIL", (int)ok, bad, N, (double)maxd);
+        if (!(ok && bad == 0)) g_fail++;
+        free(d_bank, q);
+    };
+    run_case("down_tail_fused Q5_K", 13, false, true);
+    run_case("down_tail_fused Q5_K scan", 13, false, false);
+    run_case("down_tail_fused Q6_K", 14, false, true);
+    run_case("down_tail_fused Q5_1", 7, false, true);
+    run_case("down_tail_fused Q5_1 panel", 7, true, true);
+    run_case("down_tail_fused Q8_0", 8, false, true);
+
+    free(d_act, q); free(d_off, q); free(d_pair, q); free(d_nact, q); free(d_smap, q); free(d_pos, q);
+    free(d_xq, q); free(d_asa, q); free(d_xs, q); free(d_wts, q); free(d_shared, q); free(d_sg, q);
+    free(d_acc, q); free(d_ref, q); free(d_got, q);
+}
+
 int main() {
     setenv("PF_ATTN_XMX_MIN", "1", 1);
     setenv("PF_KVSTORE_SUM", "1", 1);
@@ -1823,13 +2036,19 @@ int main() {
     try {
         queue q{sycl::gpu_selector_v, sycl::property::queue::in_order()};
         std::printf("device: %s\n", q.get_device().get_info<sycl::info::device::name>().c_str());
+        // Run before test_grouped_down_hoist: both read the process-cached
+        // PF_MOE_DOWN_HOIST profile_flag, and that test's mid-process setenv
+        // arm would otherwise pin the cache to 0 for this later case.
+        test_down_tail_fusion(q);
         test_i8_down(q);
         test_u4_gemv_and_grouped(q);
         test_u4_gemv_fused(q);
         test_cb4_grouped(q);
         test_fused_gateup_siluq(q);
         moe_dpas_release(q); // no scratch yet: must be a safe no-op
-        if (si::dev::has_dpas_for_queue(q)) {
+        // PF_SKIP_DPAS lets a host-side unit sweep isolate the non-DPAS
+        // kernels without running the pre-existing DPAS cases on this link.
+        if (!si::env::flag("PF_SKIP_DPAS") && si::dev::has_dpas_for_queue(q)) {
             if (si::env::flag("PF_BENCH_Q4") || si::env::flag("PF_BENCH_IQ4")) bench_q4_dpas(q);
             test_dpas_gate_up(q);
             test_dpas_gate_up_cb4(q);

@@ -185,6 +185,8 @@ static const profile arc_a770 = {
         .rt_rank_max_experts = 256,
         .rt_rank_max_k = 8,
         .rt_csrpar = 1,
+        .rt_fast2 = 1,
+        .down_tail = 1,
     },
 
     // Capabilities/workarounds: all on/trusted on the measured reference card.
