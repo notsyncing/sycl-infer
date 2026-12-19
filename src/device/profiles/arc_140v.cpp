@@ -275,6 +275,10 @@ static const profile arc_140v = {
         // work-group and the distributed HC down table (140v), so off.
         .hc_coop = 0,
         .hc_coop_combine = 0,
+        // Round-12 GDN mega-kernel needs a measured resident grid barrier;
+        // unmeasured cards keep the three-launch path.
+        .gdn_mega = 0,
+        .gdn_mega_wgs = 0,
     },
 };
 

@@ -267,6 +267,14 @@ static const profile arc_a770 = {
         // cuts HC launches 240 -> ~86 per token.
         .hc_coop = 1,
         .hc_coop_combine = 1,
+        // Round-12 GDN decode mega-kernel (bit-exact 35B-geometry launch
+        // fusion, 3 -> 1 with a resident 64 x 1024 grid barrier).  Measured
+        // neutral/slightly slower than the 3-launch stream (barrier + C=2
+        // recurrence cost vs overlapped launch; docs/PERFORMANCE.md §17), so
+        // the default stays off; PF_Q4_GDN_MEGA=1 opts in and the grid default
+        // remains the measured resident 64-WG shape.
+        .gdn_mega = 0,
+        .gdn_mega_wgs = 64,
     },
 };
 

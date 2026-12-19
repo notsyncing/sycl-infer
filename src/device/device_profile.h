@@ -496,6 +496,18 @@ struct profile {
         // and headroom were measured; 0 (unmeasured) on other cards.
         int hc_coop;
         int hc_coop_combine;
+        // Round-12 GDN decode mega-kernel: one persistent launch for
+        // qkv/wgate/beta/alpha+conv -> recurrence -> gated_norm+quant+ssm_out
+        // using a device-wide barrier.  gdn_mega is the per-card enable
+        // (bit-exact, 35B geometry only); gdn_mega_wgs is the resident grid
+        // default for that barrier (0 = unmeasured/off; A770 64 = 2 WGs per Xe
+        // core).  Measured neutral/slightly slower than the three-launch
+        // stream (docs/PERFORMANCE.md §17), so the A770 default is 0 and
+        // PF_Q4_GDN_MEGA=1 opts in.  A grid above the ~128 resident-WG
+        // ceiling would deadlock the barrier, so an unmeasured card keeps both
+        // fields zero and falls back to the three-launch path.
+        int gdn_mega;
+        int gdn_mega_wgs;
     } decode;
 };
 

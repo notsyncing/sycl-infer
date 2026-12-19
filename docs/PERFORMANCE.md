@@ -3332,3 +3332,112 @@ FAIL identical with `PF_Q4_HC_COOP=0` (pre-existing qwen4exp scheduler
 behaviour, same as round-11); `ci/check_arch_boundaries.py` OK;
 `ci/check_kernel_coverage.py` 245/245 declared kernels unit-tested, only the
 pre-existing stale `qsa_pool_store_launch` map row failing.
+
+## 17. qwen4exp round-12 — GDN/attention launch-fusion audit (2026-12-20)
+
+Setup: same box/build/model as §16 (2x Arc A770 16 GB, AOT Release,
+`-DDNNL_ROOT=/opt/intel/oneapi/dnnl/2026.1`, model
+`Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf`, layer map
+`0-19:gpu.0,20-39:gpu.1`, `PF_PREFIX_CACHE=0 PF_HEAD_U4=0 PF_MOE_DOWN_I8=0`,
+one process per cell under `flock /tmp/kilo_gpu.lock`).  Sibling builds made
+the box load vary from 1 to >100 during this round; the isolated off/on cells
+below are same-process/same-binary, and the end-to-end A/B hash is unchanged
+everywhere (`d9dad41601e82183` at depth 512).
+
+### 17.1 GDN mega-kernel (bit-exact, opt-in, default off)
+
+`q4_gdn_mega_launch` / `q4_gdn_recur_gn_launch` (`src/backend/gpu/kernels/
+q4_mixer.cpp`) fuse the per-layer GDN decode chain — stage A
+qkv/wgate/beta/alpha grouped-int8 GEMV + causal-conv epilogue, stage B
+single-token recurrence, stage C gated_norm + per-32 quant + ssm_out GEMV —
+into one persistent kernel with a self-resetting device-wide
+`{count,generation}` barrier (`q4_bufs::gdn_bar`, zeroed once at alloc).
+The recurrence keeps the float4 C-row arithmetic; phase C keeps the runtime
+`ng` weight-loop bound (constexpr `ng` is the known 1-ULP FMA-contraction
+trap).  Stage A uses a flat row space (`qkv|gate|beta|alpha`, 12352 rows)
+and phase B computes beta/g coeffs from the written ALPHA/BETA rows, so all
+three grid shapes are bit-identical to the three-launch path:
+`test_kernel_units_native` `q4_gdn_mega` / `q4_gdn_recur_gn` compare qkv,
+gate, beta, alpha, conv_out, conv_state, pre_bt/pre_g, attn, state,
+out and the prefix-cache snapshot with `max|diff|=0`.
+
+A770 resident-grid probe (standalone, 6 KB SLM/WG, 1000 barrier loops):
+64 WG x 1024 and 128 WG x 1024 complete (all WG resident), 80+ WG x 1024
+hangs, and 192/256 WG x 256 hangs even with 1 KB SLM — the resident
+work-group ceiling is ~128 WGs, not a thread-count limit.  (`probe_seq`:
+three empty 1024-thread kernels 16.4 us vs one 4.3 us; three grid barriers
+in one kernel 6.1 us, i.e. ~0.6 us/barrier at 64 WGs.)  A grid larger than
+the resident count deadlocks the barrier, so the launcher is profile/env
+gated and any out-of-range grid falls back.
+
+Isolated 35B-geometry library probe (weights > L2, 60–100 reps, one process
+per shape; µs/layer; reference = the three separate launches):
+
+| shape | ref 3-launch | mega | recur+gn only |
+|---|---:|---:|---:|
+| conv only / gdn only / gn only (separate) | 77.4 / 19.3 / 32.9 (sum 129.6) | — | — |
+| 64 WG x 1024, RB 32 (C=2) | 129.0 | 130.1 (**+1.1**) | 54.1 vs 52.2 (+1.9) |
+| 128 WG x 512, RB 16 (C=2) | 129.7 | 139.7 (**+10.2**) | 59.4 vs 52.2 (+7.2) |
+| 128 WG x 1024, RB 32 (C=1, `..._WGS=129`) | 129.6 | 130.15 (**+0.65**) | 52.3 vs 52.2 (+0.1) |
+
+The separate-kernel stream sum equals the measured 3-launch sequence within
+noise: back-to-back kernels hide the ~4 us launch floor behind the previous
+kernel's work, so fusion saves no inter-kernel gap.  It only trades the
+barrier cost against the lower occupancy of the fused grid; 64 WG (C=2
+recurrence + 2 barriers) and 128 WG x 1024 (C=1 but full-occupancy grid,
+one compiler register step from a barrier deadlock) both land at
+neutral-to-slightly-slower.
+
+End-to-end depth-512 A/B (`bench_tg 512 32 3`, same binary, hash unchanged):
+
+| cell | off best/mean ms/tok | mega 64 WG best/mean | mega 129 (128 WG) best/mean |
+|---|---:|---:|---:|
+| direct | 17.8 / 17.9 | 17.7 / 17.9 | 17.7 / 17.8 |
+| graph | 17.6 / 17.8 | 17.7 / 17.9 | 17.8 / 17.9 |
+
+(All within the ±0.1 ms rep noise; the later loaded-box reps-5 run measured
+direct 32–38 ms/tok with the same hash and mega 0.1–0.2 ms slower in graph,
+confirming there is no win to enable.)  **Shipped opt-in only**: profile
+fields `decode.gdn_mega = 0` and `decode.gdn_mega_wgs = 64` on the A770 (the
+other two profiles and the unknown-profile copy are 0/0), env
+`PF_Q4_GDN_MEGA=1` enables, `PF_Q4_GDN_MEGA_MODE`
+(1 = full 3-stage, 2 = recurrence + gated_norm/ssm_out only),
+`PF_Q4_GDN_MEGA_WGS` (64 / 128 / 129) selects the grid.  Launch count when
+enabled: GDN 3 -> 1 per layer (60 launches/token saved across 30 layers; two
+device barriers).
+
+Rejected/deadlock-risk in the GDN path: 256 WG x 256 (C=2 at 256x256 is
+20.5 us only 1.2 us slower than C=1, but 256 WGs exceed the ~128 resident WG
+ceiling and deadlock the barrier), 128 WG x 512 (barrier completes, RB=16
+gated-norm doubles the per-warp head loop and costs +7 us/layer), 128 WG x
+1024 with only 64 active stage-A WGs (the 64 idle WGs at the barrier plus
+half-core packing cost +39 us/layer), and persistent conv slots 96/128
+(isolated conv 79.4 -> 80.3 us; end-to-end best 17.6/17.8 vs 17.7/17.9 is
+noise).
+
+### 17.2 Attention: no barrier fusion shipped
+
+The same barrier-overhead result bounds the attention mixer (10 layers):
+`qk_norm_rope` ~15.9 us, `attn core + combine` ~50 us (nsp 48 at d512), `wo`
+~30.7 us — the separate launches already stream back-to-back, so a
+grid-barrier fusion of qk_norm_rope + core + combine (+ wo) can at best
+recover a ~0.6 us barrier per boundary and can only lose on occupancy
+parity: the core's 768 one-warp WGs and the combine's 64x1024 grid do not
+share a WG shape, and the combine staged tile already needs 14.3 KB SLM
+(merging leaves ~18.6 KB/WG, cutting WG residency).  The round-11 rejection
+of simple combine+wo fusion (slower) stands; an SLM-only per-head
+core+combine staging (48 x 258 floats = 49.5 KB) exceeds the A770 48 KB SLM
+budget.  Recomputing Q norm/RoPE inside every attention split (48x) to drop
+the Q part of `qk_norm_rope` would change the norm reduction partition and
+is not bit-exact; it was not shipped.  No attention fusion is enabled; nsp
+stays on the measured round-11 schedule (no nsp change is bit-exact).
+
+### 17.3 Tests / coverage
+
+`test_dev_profile` (profile fields pinned), `test_arch_ops`,
+`test_model_profile`, `test_kernel_units_native` (all units OK including
+`q4_gdn_mega` / `q4_gdn_recur_gn` max|diff|=0 and the out-of-scope decline),
+`check_arch_boundaries.py` clean, `check_kernel_coverage.py` 246/246
+declared kernels unit-tested with only the pre-existing stale
+`qsa_pool_store_launch` row failing.  Default (mega off) streams hash
+unchanged at depth 512 direct and graph.

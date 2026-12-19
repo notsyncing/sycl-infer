@@ -477,6 +477,23 @@ bool q4_gdn_conv_gemv_launch(sycl::queue & q, const i8_grp_seg * segs, int n_seg
                              const step_info * info, float * conv_state, const float * conv_w, float * conv_out,
                              int conv_dim, pc_snap snap, const float * dt_bias, const float * ssm_a, float * pre_bt,
                              float * pre_g);
+// Round-12 GDN decode mega-fusion (35B geometry): one persistent kernel runs
+// the qkv/wgate/beta/alpha GEMV+conv+coeffs, the single-token recurrence and
+// the gated_norm+quant+ssm_out GEMV with device-wide barriers between phases.
+// Bit-identical to the three-launch path; `bar` is a persistent {count, gen}
+// device word zeroed once at setup (self-resetting across launches/graph
+// replays), `grid_wgs` selects the resident 64- or 128-thousand-thread-WG grid.
+// Returns false without launching when geometry/SLM/card limits are out of scope.
+bool q4_gdn_mega_launch(sycl::queue & q, const i8_grp_seg * segs, const float * x, int K, const step_info * info,
+                        float * conv_state, const float * conv_w, float * conv_out, int conv_dim, pc_snap snap,
+                        const float * dt_bias, const float * ssm_a, float * pre_bt, float * pre_g, float * state,
+                        float * attn_out, float scale, const float * z, const float * norm_w, float eps,
+                        bool sigmoid_gate, uint32_t * bar, int grid_wgs);
+// Recurrence + gated_norm+quant+ssm_out only (the conv GEMV already ran).
+bool q4_gdn_recur_gn_launch(sycl::queue & q, const i8_grp_seg & out_seg, const float * conv_out, int conv_dim,
+                            const step_info * info, const float * pre_bt, const float * pre_g, float * state,
+                            float * attn_out, float scale, const float * z, const float * norm_w, float eps,
+                            bool sigmoid_gate, uint32_t * bar, int grid_wgs);
 void gated_norm_launch(sycl::queue & q, const float * attn, const float * z, const float * weight, float * out,
                        const step_info * info, int n_heads, int head_dim, float eps, int n_rows, int n_real,
                        int row0 = 0, bool sigmoid_gate = false);

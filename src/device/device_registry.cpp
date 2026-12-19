@@ -62,6 +62,10 @@ const profile & unknown_profile() {
         u.shape.hc_coop_wgs = 0;
         u.decode.hc_coop = 0;
         u.decode.hc_coop_combine = 0;
+        // A grid-barrier launch needs a measured resident work-group count;
+        // an unmeasured card keeps the three-launch GDN path.
+        u.decode.gdn_mega = 0;
+        u.decode.gdn_mega_wgs = 0;
         return u;
     }();
     return unknown;

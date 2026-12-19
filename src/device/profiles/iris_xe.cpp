@@ -266,6 +266,10 @@ static const profile iris_xe = {
         // work-group and the distributed HC down table (Iris), so off.
         .hc_coop = 0,
         .hc_coop_combine = 0,
+        // Round-12 GDN mega-kernel needs a measured resident grid barrier;
+        // unmeasured cards keep the three-launch path.
+        .gdn_mega = 0,
+        .gdn_mega_wgs = 0,
     },
 };
 

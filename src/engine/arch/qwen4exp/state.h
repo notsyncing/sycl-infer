@@ -47,6 +47,10 @@ struct qwen4exp_state {
         // host-USM pointer costs a PCIe read per work-group.
         step_info * info_dev = nullptr;
         float * gdn_bg = nullptr; // [2][R][n_heads] precomputed GDN beta*sigmoid and gate
+        // Persistent {count, generation} grid-barrier word for the GDN decode
+        // mega-kernel (q4_gdn_mega_launch / q4_gdn_recur_gn_launch).  Self-
+        // resetting across launches and command-graph replays; zeroed at alloc.
+        uint32_t * gdn_bar = nullptr;
         // HC combine+norm -> prequantized down: the normalized activation's
         // int8 values and f16 per-32-group scales for one token's hc*n_embd.
         int8_t * hc_xq = nullptr;
@@ -146,6 +150,8 @@ struct qwen4exp_state {
     // loop used to re-resolve them for every layer, every token.
     std::vector<char> q4_gs_on_, q4_info_on_, q4_gdnpre_on_, q4_hcq_on_, q4_hc_injf32_on_;
     std::vector<char> q4_mixer_fast_, q4_shfast_, q4_gdn_fuse_, q4_nsp_depth_, q4_ple_dev_, q4_down_tail_;
+    std::vector<char> q4_gdn_mega_;
+    std::vector<int> q4_gdn_mega_wgs_;
     std::vector<char> q4_hc_q_ready_; // scratch per forward (prequantized HC down)
     // Per-device cooperative HC sublayer resolution (round-12).
     std::vector<int> q4_hc_coop_wgs_;

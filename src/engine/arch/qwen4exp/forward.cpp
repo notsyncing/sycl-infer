@@ -115,6 +115,15 @@ void engine::q4_alloc() {
         b.hc_asa = (uint16_t *)dev_alloc_on((int)d, (size_t)(hc_dim / 32) * sizeof(uint16_t));
         // One barrier/scratch slot per (layer, sublayer): 64 uint32 each.
         b.hc_coop_bar = (uint32_t *)dev_alloc_on((int)d, (size_t)hp.n_layer * 2 * 64 * sizeof(uint32_t));
+        const bool cpu_part = multi_dev ? (dev_kind_[(size_t)d] == 1) : cpu_mode;
+        if (!cpu_part) {
+            b.gdn_bar = (uint32_t *)dev_alloc_on((int)d, 2 * sizeof(uint32_t));
+            if (b.gdn_bar) {
+                // Zero the barrier counter/generation before any graph capture;
+                // the kernel self-resets afterwards.
+                dev_queue((int)d).memset(b.gdn_bar, 0, 2 * sizeof(uint32_t));
+            }
+        }
         if (!b.res || !b.res_alt || !b.xn || !b.gate || !b.segs || !b.info_dev || !b.gdn_bg || !b.hc_xq
             || !b.hc_asa || !b.hc_coop_bar) {
             throw std::runtime_error("qwen4exp: q4 activation allocation failed");
@@ -130,6 +139,8 @@ void engine::q4_alloc() {
     q4x_.q4_mixer_fast_.assign((size_t)nd0, 0);
     q4x_.q4_shfast_.assign((size_t)nd0, 0);
     q4x_.q4_gdn_fuse_.assign((size_t)nd0, 0);
+    q4x_.q4_gdn_mega_.assign((size_t)nd0, 0);
+    q4x_.q4_gdn_mega_wgs_.assign((size_t)nd0, 0);
     q4x_.q4_nsp_depth_.assign((size_t)nd0, 0);
     q4x_.q4_ple_dev_.assign((size_t)nd0, 0);
     q4x_.q4_down_tail_.assign((size_t)nd0, 0);
@@ -181,6 +192,11 @@ void engine::q4_alloc() {
                 si::dev::profile_flag(qs, "PF_Q4_SHFUSE_FAST", dpr.decode.i8q_fast != 0) ? 1 : 0;
         q4x_.q4_gdn_fuse_[(size_t)d] =
                 si::dev::profile_flag(qs, "PF_Q4_GDN_CONV_FUSE", dpr.decode.gdn_conv_gemv_fuse != 0) ? 1 : 0;
+        q4x_.q4_gdn_mega_[(size_t)d] =
+                (si::dev::profile_flag(qs, "PF_Q4_GDN_MEGA", dpr.decode.gdn_mega != 0)
+                 && q4x_.q4b_[(size_t)d].gdn_bar != nullptr) ? 1 : 0;
+        const int mega_wgs = si::env::i32("PF_Q4_GDN_MEGA_WGS", dpr.decode.gdn_mega_wgs);
+        q4x_.q4_gdn_mega_wgs_[(size_t)d] = (mega_wgs == 128 || mega_wgs == 129) ? mega_wgs : 64;
         q4x_.q4_nsp_depth_[(size_t)d] =
                 si::dev::profile_flag(qs, "PF_Q4_ATTN_NSP_DEPTH", dpr.decode.attn_nsp_depth != 0) ? 1 : 0;
         q4x_.q4_ple_dev_[(size_t)d] =
@@ -2974,6 +2990,11 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
     bool carry_xn = false;
     static bool warned_qsa = false;
     static const int gdn_conv_fast_env = si::env::i32("PF_GDN_CONV_FAST", 1);
+    // PF_Q4_GDN_MEGA_MODE: 1 = full three-stage GDN mega-kernel (default),
+    // 2 = recurrence + gated_norm/ssm_out only (stage A stays its own launch),
+    // 0 = disabled.  The per-card on/off and grid default live in the device
+    // profile (decode.gdn_mega / decode.gdn_mega_wgs) and PF_Q4_GDN_MEGA.
+    static const int gdn_mega_mode = si::env::i32("PF_Q4_GDN_MEGA_MODE", 1);
     static const bool nople_flag = si::env::flag("PF_Q4_NOPLE");
     static const bool no_shgpu_flag = si::env::flag("PF_Q4_NO_SHGPU");
     static const bool host_router_flag = si::env::flag("PF_Q4_HOSTROUTER");
@@ -3336,6 +3357,19 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             float * pre_bt = gdn_pre ? buf(dev).gdn_bg : nullptr;
             float * pre_g = gdn_pre ? pre_bt + gdn_bg_rows : nullptr;
             bool conv_gemv_fused = false;
+            bool gdn_mega_done = false;
+            bool gdn_recur_gn_done = false;
+            const bool mega_dev_ok = !is_cpu(dev) && dev >= 0 && dev < (int)q4x_.q4_gdn_mega_.size()
+                                     && q4x_.q4_gdn_mega_[(size_t)dev] != 0
+                                     && (size_t)dev < q4x_.q4_gdn_mega_wgs_.size() && buf(dev).gdn_bar != nullptr;
+            const bool mega_geom_ok = mega_dev_ok && mode == 0 && n_tok == 1 && inf->n_rows == 1 && inf->active[0]
+                                      && inf->tpb == 1 && !q4x_.q4_verify_on_ && !abl_nomix && !abl_nogemv
+                                      && dense_dnnl_dec && fuse_gn_c && gdn_pre && gdn_mega_mode != 0
+                                      && hp.qkv_dim() == 8192 && hp.d_inner == 4096 && hp.dt_rank == 32
+                                      && hp.n_group == 16 && hp.d_state == 128 && hp.n_embd == 2048 && hp.conv_k == 4
+                                      && hp.d_inner == hp.dt_rank * hp.d_state;
+            const int mega_wgs = (size_t)dev < q4x_.q4_gdn_mega_wgs_.size()
+                                         ? q4x_.q4_gdn_mega_wgs_[(size_t)dev] : 64;
             double ph_t = ph0(dev);
             if (mode == 0) {
                 // Decode: one dispatch per weight type instead of one per
@@ -3374,7 +3408,46 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                             ok4 = false;
                         }
                     }
-                    if (ok4) {
+                    if (ok4 && mega_geom_ok && gdn_mega_mode == 1) {
+                        // Round-12 full GDN mega-kernel: all five int8 group
+                        // planes -> one persistent launch instead of three.
+                        const void * key_out = dense_weight_key(dev, L.ssm_out);
+                        i8_grp_seg ms[5];
+                        bool ok5 = key_out != nullptr;
+                        for (int qi = 0; qi < 4 && ok5; qi++) {
+                            const int8_t * p8 = nullptr;
+                            const uint16_t * psc = nullptr;
+                            int pK = 0, pN = 0;
+                            if (!DM->weight_i8_group_planes(keys4[qi], &p8, &psc, &pK, &pN) || pK != n_embd
+                                || pN != nr4[qi]) {
+                                ok5 = false;
+                                break;
+                            }
+                            ms[qi] = {p8, psc, nr4[qi], const_cast<float *>(outs4[qi]), nr4[qi], 1.0f, nullptr};
+                        }
+                        if (ok5) {
+                            const int8_t * p8 = nullptr;
+                            const uint16_t * psc = nullptr;
+                            int pK = 0, pN = 0;
+                            if (!DM->weight_i8_group_planes(key_out, &p8, &psc, &pK, &pN)
+                                || pK != hp.d_inner || pN != hp.n_embd) {
+                                ok5 = false;
+                            } else {
+                                ms[4] = {p8, psc, pN, b.block, pN, 1.0f, nullptr};
+                            }
+                        }
+                        if (ok5) {
+                            const float gdn_scale = 1.0f / std::sqrt((float)hp.d_state);
+                            gdn_mega_done = q4_gdn_mega_launch(
+                                    DQ(dev), ms, b.mixed, n_embd, ginf(dev), cs, wf32(dev, L.ssm_conv1d),
+                                    CONVOUT, hp.qkv_dim(), snap, wf32(dev, L.ssm_dt), wf32(dev, L.ssm_a), pre_bt,
+                                    pre_g, gs, ATTNPRE, gdn_scale, Z, wf32(dev, L.ssm_norm), hp.rms_eps, true,
+                                    buf(dev).gdn_bar, mega_wgs);
+                        }
+                    }
+                    if (gdn_mega_done) {
+                        conv_gemv_fused = true;
+                    } else if (ok4) {
                         conv_gemv_fused = DM->gemm_i8_conv_group(
                                 b.mixed, keys4, nr4, outs4, alphas4, 4, n_embd, ginf(dev), cs,
                                 wf32(dev, L.ssm_conv1d), CONVOUT, hp.qkv_dim(), snap, wf32(dev, L.ssm_dt),
@@ -3394,7 +3467,11 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                 gemv(dev, L.ssm_beta, b.mixed, n_embd, BETA, hp.dt_rank, tb, nblocks);
                 gemv(dev, L.ssm_alpha, b.mixed, n_embd, ALPHA, hp.dt_rank, tb, nblocks);
             }
-            ph1(dev, ph_t, t_gg, true);
+            if (gdn_mega_done) {
+                ph1(dev, ph_t, t_gc, true);
+            } else {
+                ph1(dev, ph_t, t_gg, true);
+            }
             dbg_stats("qkv", dev, QKV, (size_t)n_tok * hp.qkv_dim(), 0);
             dbg_stats("z", dev, Z, (size_t)n_tok * hp.d_inner, 0);
             // MTP verify: keep this layer's raw conv taps for the k+1 rows so a
@@ -3419,7 +3496,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                 be.gdn(CONVOUT, ALPHA, wf32(dev, L.ssm_dt), wf32(dev, L.ssm_a), BETA, gs, ATTNPRE, ginf(dev), hp.d_state,
                        hp.n_group, hp.dt_rank, hp.qkv_dim(), 1.0f / std::sqrt((float)hp.d_state), state_slots_, 1, 0,
                        n_tok, n_tok, snap);
-            } else if (!abl_nomix) {
+            } else if (!abl_nomix && !gdn_mega_done) {
                 if (!conv_gemv_fused) {
                     if (fast_conv) {
                         gdn_conv_launch(DQ(dev), QKV, cs, wf32(dev, L.ssm_conv1d), CONVOUT, ginf(dev), hp.qkv_dim(),
@@ -3436,23 +3513,47 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                                              nreal_call, false, snap);
                     }
                 }
-                if (!is_cpu(dev)) {
-                    gdn_launch(DQ(dev), CONVOUT, ALPHA, wf32(dev, L.ssm_dt), wf32(dev, L.ssm_a), BETA, gs, ATTNPRE,
+                bool ran_gn = false;
+                if (!is_cpu(dev) && mega_geom_ok && pre_bt && pre_g) {
+                    // Recurrence + gated_norm/ssm_out fused into one barrier
+                    // kernel (the conv GEMV above already ran the stage A).
+                    dnnl_gemm * DGm = dnnl_for(dev);
+                    const void * kgm = dense_weight_key(dev, L.ssm_out);
+                    const int8_t * w8 = nullptr;
+                    const uint16_t * wsc = nullptr;
+                    int wk = 0, wn = 0;
+                    if (DGm && kgm && DGm->weight_i8_group_planes(kgm, &w8, &wsc, &wk, &wn)
+                        && wk == hp.d_inner && wn == hp.n_embd && wk == 4096 && wn == 2048) {
+                        i8_grp_seg sg{w8, wsc, wn, b.block, wn, 1.0f, nullptr};
+                        ran_gn = q4_gdn_recur_gn_launch(
+                                DQ(dev), sg, CONVOUT, hp.qkv_dim(), ginf(dev), pre_bt, pre_g, gs, ATTNPRE,
+                                1.0f / std::sqrt((float)hp.d_state), Z, wf32(dev, L.ssm_norm), hp.rms_eps, true,
+                                buf(dev).gdn_bar, mega_wgs);
+                    }
+                }
+                gdn_recur_gn_done = ran_gn;
+                if (!ran_gn) {
+                    if (!is_cpu(dev)) {
+                        gdn_launch(DQ(dev), CONVOUT, ALPHA, wf32(dev, L.ssm_dt), wf32(dev, L.ssm_a), BETA, gs,
+                                   ATTNPRE, ginf(dev), hp.d_state, hp.n_group, hp.dt_rank, hp.qkv_dim(),
+                                   1.0f / std::sqrt((float)hp.d_state), state_slots_, nrows, 0, inf->tpb, nreal_call,
+                                   snap, pre_bt, pre_g, conv_gemv_fused, hp.rms_eps);
+                    } else {
+                        be.gdn(CONVOUT, ALPHA, wf32(dev, L.ssm_dt), wf32(dev, L.ssm_a), BETA, gs, ATTNPRE,
                                ginf(dev), hp.d_state, hp.n_group, hp.dt_rank, hp.qkv_dim(),
-                               1.0f / std::sqrt((float)hp.d_state), state_slots_, nrows, 0, inf->tpb, nreal_call, snap,
-                               pre_bt, pre_g, conv_gemv_fused, hp.rms_eps);
-                } else {
-                    be.gdn(CONVOUT, ALPHA, wf32(dev, L.ssm_dt), wf32(dev, L.ssm_a), BETA, gs, ATTNPRE, ginf(dev),
-                           hp.d_state, hp.n_group, hp.dt_rank, hp.qkv_dim(), 1.0f / std::sqrt((float)hp.d_state),
-                           state_slots_, nrows, 0, inf->tpb, nreal_call, snap);
+                               1.0f / std::sqrt((float)hp.d_state), state_slots_, nrows, 0, inf->tpb, nreal_call,
+                               snap);
+                    }
                 }
             }
-            ph1(dev, ph_t, t_gc, true);
+            if (!gdn_mega_done) {
+                ph1(dev, ph_t, t_gc, true);
+            }
             dbg_stats("conv_out", dev, CONVOUT, (size_t)n_tok * hp.qkv_dim(), 0);
             dbg_stats("attn_pre_gdn", dev, ATTNPRE, (size_t)n_tok * hp.d_inner, 0);
             ph_t = ph0(dev);
-            bool gn_fused = false;
-            if (fuse_gn_c && mode == 0 && n_tok == 1 && !is_cpu(dev) && dense_dnnl_dec && !abl_nogemv
+            bool gn_fused = gdn_mega_done || gdn_recur_gn_done;
+            if (!gn_fused && fuse_gn_c && mode == 0 && n_tok == 1 && !is_cpu(dev) && dense_dnnl_dec && !abl_nogemv
                 && inf->n_rows == 1 && inf->active[0] && hp.d_inner == hp.dt_rank * hp.d_state) {
                 dnnl_gemm * DG = dnnl_for(dev);
                 const void * kg = dense_weight_key(dev, L.ssm_out);
