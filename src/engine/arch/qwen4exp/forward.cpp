@@ -135,6 +135,7 @@ void engine::q4_alloc() {
     q4x_.q4_nsp_pf_.assign((size_t)nd0, 0);
     q4x_.q4_attn_dec_ns_.assign((size_t)nd0, 0);
     q4x_.q4_hc_q_ready_.assign((size_t)nd0, 0);
+    q4x_.q4_hc_injf32_on_.assign((size_t)nd0, 0);
     for (int d = 0; d < nd0; d++) {
         sycl::queue & qs = dev_queue(d);
         const si::dev::profile & dpr = si::dev::for_queue(qs);
@@ -147,6 +148,8 @@ void engine::q4_alloc() {
         q4x_.q4_hcq_on_[(size_t)d] =
                 (si::dev::profile_flag(qs, "PF_Q4_HC_PREQ", dpr.decode.hc_combine_quant != 0)
                  && si::dev::wg_clamped_for_queue(qs, 1024) >= 1024) ? 1 : 0;
+        q4x_.q4_hc_injf32_on_[(size_t)d] =
+                si::dev::profile_flag(qs, "PF_Q4_HC_INJ_F32", dpr.decode.hc_inj_f32 != 0) ? 1 : 0;
         q4x_.q4_mixer_fast_[(size_t)d] =
                 si::dev::profile_flag(qs, "PF_MIXER_GEMV_FAST", dpr.decode.mixer_gemv_fast != 0) ? 1 : 0;
         q4x_.q4_shfast_[(size_t)d] =
@@ -163,6 +166,59 @@ void engine::q4_alloc() {
         q4x_.q4_nsp_min_[(size_t)d] = si::env::i32("PF_Q4_ATTN_NSP_MIN", dpr.attn.dec_nsp_min);
         q4x_.q4_nsp_pf_[(size_t)d] = si::env::i32("PF_Q4_ATTN_NSP_PF", 1);
         q4x_.q4_attn_dec_ns_[(size_t)d] = si::env::i32("PF_Q4_ATTN_DEC_NS", 0);
+    }
+    // Preconvert each Q8_0 HC inject weight ([hc][hc_dim], 4x8192 on the 35B)
+    // to an F32 device store once.  The decode fused HC tail then runs the
+    // exact Q8_0 lane/warp/reduction order without the per-block f16 decode
+    // and byte loads that made the two inject work-groups the kernel's
+    // latency tail (~28 us vs ~13 us for the mix work-groups on A770).  The
+    // multiply fl(cl(d)*qs) is formed on the host exactly as the kernel did,
+    // so the result is bit-identical.
+    for (int d = 0; d < nd0; d++) {
+        qwen4exp_state::q4_bufs & b = q4x_.q4b_[(size_t)d];
+        b.hc_inject_f32.assign((size_t)hp.n_layer * 2, nullptr);
+        if (!q4x_.q4_hc_injf32_on_[(size_t)d]) {
+            continue;
+        }
+        if ((multi_dev ? dev_kind_[(size_t)d] == 1 : cpu_mode) || q4_hp(hp).hc_mult != 4
+            || q4_hp(hp).hc_low_rank != 256) {
+            continue;
+        }
+        sycl::queue & qd = dev_queue(d);
+        for (int il = 0; il < hp.n_layer; il++) {
+            const int ldev = multi_dev ? layer_dev_[(size_t)il] : 0;
+            if (ldev != d) {
+                continue;
+            }
+            const layer_t & L = m.layers[(size_t)il];
+            const hc_wt * mods[2] = {&q4_layer(L).hc_attn, &q4_layer(L).hc_ffn};
+            for (int wh = 0; wh < 2; wh++) {
+                const wt & w = mods[wh]->inject;
+                const int K = (int)w.K, N = (int)w.N;
+                if (w.type != 8 || !w.data || K != hc_dim || N != q4_hp(hp).hc_mult || (K % 32) != 0
+                    || K <= 0) {
+                    continue;
+                }
+                float * dst = (float *)dev_alloc_on(d, (size_t)N * (size_t)K * sizeof(float));
+                if (!dst) {
+                    continue;
+                }
+                std::vector<float> hf((size_t)N * (size_t)K);
+                const int nblk = K / 32;
+                for (int n = 0; n < N; n++) {
+                    const char * rp = (const char *)w.data + (size_t)n * (size_t)nblk * 34;
+                    for (int blk = 0; blk < nblk; blk++) {
+                        const block_q8_0 * q8 = (const block_q8_0 *)(rp + (size_t)blk * 34);
+                        const float sc = ggml_half_to_float(q8->d);
+                        for (int i = 0; i < 32; i++) {
+                            hf[(size_t)n * (size_t)K + (size_t)blk * 32 + i] = sc * (float)q8->qs[i];
+                        }
+                    }
+                }
+                qd.memcpy(dst, hf.data(), hf.size() * sizeof(float)).wait();
+                b.hc_inject_f32[(size_t)il * 2 + (size_t)wh] = dst;
+            }
+        }
     }
     q4x_.q4_dense_dnnl_dec_ = si::env::i32("PF_Q4_DNNL_DEC", (mp_ && mp_->rep.dnnl_int8) ? 1 : 0) != 0;
     q4x_.q4_host_res_ = (float *)sycl::malloc_host((size_t)R * hc_dim * sizeof(float), q);
@@ -1977,7 +2033,8 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
     // Per-device flag: the last hc_combine produced the prequantized activation
     // in b.hc_xq/b.hc_asa for the immediately following hc_mix down GEMV.
     std::vector<char> & hc_q_ready = q4x_.q4_hc_q_ready_;
-    auto hc_mix = [&](int d, const hc_wt & H, float *& inject, hc_ph & ph, bool xn_ready = false) {
+    auto hc_mix = [&](int d, const hc_wt & H, float *& inject, hc_ph & ph, bool xn_ready = false,
+                      const float * inj_f32 = nullptr) {
         qwen4exp_state::q4_bufs & b = buf(d);
         const int lowr = q4_hp(hp).hc_low_rank;
         bool hcd_done = false;
@@ -2134,9 +2191,10 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             if (inj_ok && DF && key && iw
                 && DF->weight_i8_group_planes(key, &w8, &wsc, &wk, &wn)
                 && wk == lowr && wn == hc_dim && w8 && wsc && (((uintptr_t)w8 & 15) == 0)) {
+                const float * inj_f32_use = (H.inject.type == 8 && inj_f32) ? inj_f32 : nullptr;
                 sycl::event e = q4_hc_up_mix_inject_launch(DQ(d), w8, wsc, b.lo, b.gate, iw, H.inject.type, b.xn,
                                                            hc_dim, b.inj, hc, H.inject.K, H.inject.N, b.xn,
-                                                           b.mixed, n_embd, hc);
+                                                           b.mixed, n_embd, hc, inj_f32_use);
                 if (hctime) {
                     hc_evs.emplace_back(2, e);
                 }
@@ -2507,6 +2565,10 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             ph1(dev, tx0, t_xc, true);
         }
         qwen4exp_state::q4_bufs & b = buf(dev);
+        const float * hc_inj_f32_a =
+                b.hc_inject_f32.size() > (size_t)il * 2 ? b.hc_inject_f32[(size_t)il * 2] : nullptr;
+        const float * hc_inj_f32_f =
+                b.hc_inject_f32.size() > (size_t)il * 2 + 1 ? b.hc_inject_f32[(size_t)il * 2 + 1] : nullptr;
         seg_mark(0, dev); // handoff/embedding since the previous layer's end
 
         // ---- PLE: host gather + projections + gate + conv -----------------
@@ -2787,7 +2849,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
         dbg_stats("res_in", dev, b.res, (size_t)n_tok * hc_dim, hc);
         // ---- token mixer ---------------------------------------------------
         float * inj1 = nullptr;
-        hc_mix(dev, q4_layer(L).hc_attn, inj1, ph_ha, carry_xn);
+        hc_mix(dev, q4_layer(L).hc_attn, inj1, ph_ha, carry_xn, hc_inj_f32_a);
         carry_xn = false;
         seg_mark(2, dev); // HC attn norm/down/up/inject/mix
         dbg_stats("hc_mixed_attn", dev, b.mixed, (size_t)n_tok * n_embd, 0);
@@ -3133,7 +3195,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
         // ---- FFN: routed bank + shared expert on the host ------------------
         const double tm0 = q4time ? now_ms() : 0.0;
         float * inj2 = nullptr;
-        hc_mix(dev, Hffn, inj2, ph_hf, ffn_xn_ready);
+        hc_mix(dev, Hffn, inj2, ph_hf, ffn_xn_ready, hc_inj_f32_f);
         seg_mark(5, dev); // HC ffn norm/down/up/inject/mix
         dbg_stats("hc_mixed_ffn", dev, b.mixed, (size_t)n_tok * n_embd, 0);
         const double tc0 = q4time ? now_ms() : 0.0;

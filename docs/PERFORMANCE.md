@@ -2824,3 +2824,80 @@ attention nsp schedule (d1024 nsp80 73.9 vs nsp64 82.0 us but depth-div
 change shifts other depths, ~0.06 ms ceiling); `qk_norm_rope` constexpr
 head_dim (12.05 -> 8.91 us micro, ~0.03 ms ceiling, not worth doubling kernel
 instantiations).
+### Round-10 HC Q8_0 inject preconversion (2026-12-19, qwen4exp 35B decode)
+
+Setup identical to Round-9: 2x Arc A770 16 GB, AOT Release
+(`-DSYCL_INFER_AOT=ON -DSYCL_INFER_AOT_DEVICE=acm-g10
+-DDNNL_ROOT=/opt/intel/oneapi/dnnl/2026.1`), model
+`Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf`, layer map
+`0-19:gpu.0,20-39:gpu.1`, env
+`PF_PREFIX_CACHE=0 PF_HEAD_U4=0 PF_MOE_DOWN_I8=0`, harness
+`dev/bench_tg.cpp` linked against `build-aot/libsycl_infer_core.a`, one
+process per cell under `flock /tmp/kilo_gpu.lock`, reps 5, tg32.  The box was
+shared with a sibling's AOT build near the end of the run (two cells' mean
+has one slow rep); best is the comparable column.  The change is bit-exact
+and stream hashes are unchanged.
+
+| cell | direct graph=0 best / mean ms/tok | graph=1 best / mean | hash |
+|---|---:|---:|---|
+| depth 512 default (`PF_Q4_HC_INJ_F32=1`) | 19.3 / 19.4 | 19.1 / 19.3 | `d9dad41601e82183` |
+| depth 512 `PF_Q4_HC_INJ_F32=0` | 20.7 / 22.0* | - | `d9dad41601e82183` |
+| depth 1024 default | 19.7 / 24.8* | 19.3 / 19.5 | `0d2b24dad5e83d3f` |
+| depth 1024 `PF_Q4_HC_INJ_F32=0` | 20.6 / 20.7 | - | `0d2b24dad5e83d3f` |
+
+\* one rep overlapped a sibling AOT build; an earlier reps-3 quiet-window A/B
+at depth 512 measured 20.3 / 20.5 (`=0`) vs 19.4 / 19.5 (`=1`), and at
+depth 1024 the `=0` best was 20.6 vs `=1` 19.7.  Depth-512 graph was 19.1 /
+19.3 against the round-9 20.0 / 20.2; depth-1024 graph 19.3 / 19.5 against
+20.1 / 20.4.  Hashes are identical with the flag on and off at both depths.
+
+What shipped:
+
+* **Preconverted exact-order F32 HC inject store** (`decode.hc_inj_f32`,
+  `PF_Q4_HC_INJ_F32`, default 1 in all three device profiles; pinned in
+  `test_dev_profile`).  The 35B's HC inject is a raw Q8_0 `[4 x 8192]` matrix
+  on the merged `hc_*_down_inject` tensor.  In the fused decode tail
+  (`q4_hc_up_mix_inject_launch`, 80 calls/token) the two inject work-groups
+  (two rows each, 8 warps per row) looped 32 sequential Q8_0 blocks per lane
+  with a per-block f16 scale decode, byte weight load and float activation
+  load; a warm library probe measured 31.83 us/call for inject-only, 27.97
+  us/call for the full kernel and 12.70 us/call for the mix-only work-groups.
+  `q4_alloc` now expands each Q8_0 inject weight once on the host to
+  `float[hc][hc_dim]` with `fl(cl(ggml_half_to_float(d)) * (float)qs[i])`
+  (the exact product the kernel formed before multiplying by the
+  activation) into a per-card device buffer (40 sublayers x 128 KiB = 5 MiB
+  per card, 10 MiB total, freed in `q4_destroy`), and `INJ_KIND=3` in
+  `hc_up_mix_inject_impl` runs the identical lane/block order, warp
+  `shift_group_left` tree, 8-warp sequential fold and 8-block preload over
+  the F32 weights.  Warm library probe: full kernel 27.97 -> 16.10 us/call
+  (F32 standard-order path 13.88, not bit-identical and not used for Q8_0;
+  mix-only 12.70).  Unit test `q4_hc_fuse_hcm preconv` gate/inject/mix
+  `max|diff|=0` against the old two-launch reference; `test_q4_graph` (35B,
+  layer map, depth 128) `max|diff|=0 mismatches=0 top1=8/8`.
+* Geometry gate: `hc == 4`, low-rank `256`, `K == hc_dim`, `K % 32 == 0`,
+  inject type Q8_0, GPU partition.  The 104 GiB model's low-rank-320 inject,
+  the existing F32-inject path, prefill, CPU, `PF_Q4_HC_INJ_F32=0` and
+  `PF_Q4_FUSE_HCM=0` keep their previous paths.  No arithmetic reassociation
+  and no lossy change; stream hashes unchanged.
+
+Fresh target attribution (warm AOT library probe, 300 reps, one process;
+submit/clock floor ~4-10 us): HC up+mix+inject 27.97 -> 16.10 us/call x80; HC down
+prequant ~14.1-15.4 us/call x80 (RB8/W4/META1 unchanged); combine+norm+quant
+~7-11 us/call x80 (submit-floor-dominated); null kernel 4-10 us depending on
+box state.  Graph step spans after the change: phase 0 8.42 ms, phase 1
+8.37 ms, head phase drain 1.55 ms (single-step graph timer total
+18.4-18.5 ms, vs 19.3 / 19.5 ms/tok bench wall).  GDN/attention and
+routed/shared/head/PLE remain sibling-owned; the HC and dense residual in
+this scope is the ~16 us x80 up+mix+inject, ~14 us x80 down, and ~7-11 us
+x80 combine+norm+quant above.
+
+Rejected/neutral in this scope (A770 warm probes): standard-order F32
+inject (13.88 us but not bit-exact to Q8_0); U16/U32 exact-order preload
+(spills, slower than U8); HC up WG1024 / 32 channels per WG (full 19.16 vs
+18.55 us, mix-only 16.92 vs 16.46); HC down RB16/W2, RB32/W1, RB4/W8,
+RB4/W4, RB8/W2, RB16/W1, RB2/W4, RB1/W8, META0, vector `int4` xq loads and
+manual two-group prefetch (all equal or slower than RB8/W4/META1);
+combine+norm+quant register caching (neutral 10.65 vs 10.75 us and NOT
+bit-exact: `xn` 1-ulp on 1746/8192 values from AOT reassociation);
+`PF_Q4_FUSE_HCD` combine+down remains off (duplicates combine per WG);
+head HC tail / embed+repeat fusions are ~0.01-0.04 ms/token ceilings.

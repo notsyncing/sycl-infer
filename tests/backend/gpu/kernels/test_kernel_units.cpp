@@ -551,6 +551,29 @@ static void test_q4_hc_up_mix_inject(queue & q) {
         check_f32("q4_hc_fuse_hcm Q8 gate", gate_new, gate_old, 0.0, 0.0);
         check_f32("q4_hc_fuse_hcm Q8 inject", inj_new, inj_old, 0.0, 0.0);
         check_f32("q4_hc_fuse_hcm Q8 mix", mix_new, mix_old, 0.0, 0.0);
+        // The preconverted exact-order F32 inject path must reproduce the raw
+        // Q8_0 path bit for bit (same fl(d*qs)*x sequence and reduction tree).
+        std::vector<float> wf((size_t)iN * hc_dim);
+        for (int n = 0; n < iN; n++) {
+            for (int b = 0; b < nb; b++) {
+                const block_q8_0 * q8 = (const block_q8_0 *)&wq[((size_t)n * nb + b) * 34];
+                const float sc = ggml_half_to_float(q8->d);
+                for (int i = 0; i < 32; i++) {
+                    wf[(size_t)n * hc_dim + b * 32 + i] = sc * (float)q8->qs[i];
+                }
+            }
+        }
+        float * d_wf = dev<float>(q, wf.size());
+        up(q, d_wf, wf);
+        q4_hc_up_mix_inject_launch(q, d_w8, d_wsc, d_lo, d_gate_new, d_wq, 8, d_xn, hc_dim, d_inj_new, hc,
+                                   hc_dim, iN, d_xn, d_mix_new, n_embd, hc, d_wf).wait();
+        down(q, gate_new, d_gate_new);
+        down(q, inj_new, d_inj_new);
+        down(q, mix_new, d_mix_new);
+        check_f32("q4_hc_fuse_hcm preconv gate", gate_new, gate_old, 0.0, 0.0);
+        check_f32("q4_hc_fuse_hcm preconv inject", inj_new, inj_old, 0.0, 0.0);
+        check_f32("q4_hc_fuse_hcm preconv mix", mix_new, mix_old, 0.0, 0.0);
+        free(d_wf, q);
         sycl::free(d_wq, q);
     }
 

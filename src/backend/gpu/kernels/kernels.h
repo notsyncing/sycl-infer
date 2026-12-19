@@ -599,11 +599,15 @@ sycl::event q4_hc_inject_mix_launch(sycl::queue & q, const void * iw, uint32_t t
 // the grouped-int8 store's [hc*n_embd][256] bytes and [8][hc*n_embd] f16
 // scales.  Bit-identical to gemm_i8_quant_group + q4_hc_inject_mix_launch;
 // `gate_out` may be null, and `lo` must be the post-silu low-rank vector.
+// When `iw_f32` is given for a Q8_0 inject (`type == 8`), the inject uses the
+// preconverted exact-order F32 store (`hc_inject_f32` in the qwen4exp state)
+// and the same lane/warp reduction tree as the Q8_0 reference: bit-identical
+// to the raw Q8_0 path, without the per-block f16 decode and byte loads.
 // Returns an event from the single kernel launch.
 sycl::event q4_hc_up_mix_inject_launch(sycl::queue & q, const int8_t * w8, const uint16_t * wsc, const float * lo,
                                        float * gate_out, const void * iw, uint32_t type, const float * ix, int ixs,
                                        float * iout, int ios, int iK, int iN, const float * xn, float * mixed,
-                                       int n_embd, int hc);
+                                       int n_embd, int hc, const float * iw_f32 = nullptr);
 
 // qwen4exp token-mixer decode fusion (q4_mixer.cpp): merges gated_norm_launch
 // into the activation quantization phase of the single-segment

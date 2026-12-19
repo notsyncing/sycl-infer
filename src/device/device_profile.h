@@ -432,6 +432,11 @@ struct profile {
         // the runtime-trip loop keeps the state live across the loop back-edge
         // and measures 2x.  Bit-identical.
         int gdn_single;
+        // Preconvert the Q8_0 HC inject weights to an exact-order F32 store at
+        // setup and use it in the fused HC tail (bit-identical to the raw Q8_0
+        // inject path; removes the per-block f16 decode/byte loads that made
+        // the inject WGs the kernel's latency tail).
+        int hc_inj_f32;
     } decode;
 };
 

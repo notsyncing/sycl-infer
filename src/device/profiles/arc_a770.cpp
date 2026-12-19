@@ -228,6 +228,7 @@ static const profile arc_a770 = {
         .hc_combine_quant = 1,
         .hcdn_meta = 1,
         .gdn_single = 1,
+        .hc_inj_f32 = 1,
     },
 };
 

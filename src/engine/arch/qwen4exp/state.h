@@ -51,6 +51,11 @@ struct qwen4exp_state {
         // int8 values and f16 per-32-group scales for one token's hc*n_embd.
         int8_t * hc_xq = nullptr;
         uint16_t * hc_asa = nullptr;
+        // Per-(layer, sublayer) F32 copy of the Q8_0 HC inject weights
+        // ([hc][hc_dim], row-major), indexed il*2 + 0 (attn) / 1 (ffn).
+        // Preconverted at setup so the decode fused HC tail can run the exact
+        // Q8_0 lane/warp reduction order without the per-block decode.
+        std::vector<float *> hc_inject_f32;
     };
     std::vector<q4_bufs> q4b_;
     float * q4_host_res_ = nullptr; // host staging for a partition handoff
@@ -129,7 +134,7 @@ struct qwen4exp_state {
     // Per-device forward defaults resolved once in q4_alloc: profile_flag /
     // profile_int take the env cache mutex and walk its table, and the layer
     // loop used to re-resolve them for every layer, every token.
-    std::vector<char> q4_gs_on_, q4_info_on_, q4_gdnpre_on_, q4_hcq_on_;
+    std::vector<char> q4_gs_on_, q4_info_on_, q4_gdnpre_on_, q4_hcq_on_, q4_hc_injf32_on_;
     std::vector<char> q4_mixer_fast_, q4_shfast_, q4_gdn_fuse_, q4_nsp_depth_, q4_ple_dev_, q4_down_tail_;
     std::vector<char> q4_hc_q_ready_; // scratch per forward (prequantized HC down)
     std::vector<int> q4_nsp_min_, q4_nsp_pf_, q4_attn_dec_ns_;

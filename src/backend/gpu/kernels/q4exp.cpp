@@ -1356,7 +1356,8 @@ sycl::event q4_hc_combine_down_launch(queue & q, const float * residual_in, floa
 // 512-thread group): Q8_0 follows q4_up_gemv_launch's warp-per-column split-K
 // path, F32 follows hc_inject_mix_impl's float4/scalar per-row path.
 //
-// INJ_KIND: 0 = Q8_0, 1 = F32 scalar, 2 = F32 float4.
+// INJ_KIND: 0 = Q8_0, 1 = F32 scalar, 2 = F32 float4, 3 = F32 preconverted
+// Q8_0 weights with the exact Q8_0 reference lane/warp/reduction order.
 template <int WG, int INJ_KIND>
 static sycl::event hc_up_mix_inject_impl(queue & q, const int8_t * w8, const uint16_t * wsc, int n_up_rows,
                                          const float * lo, float * gate_out, const void * iw, const float * ix,
@@ -1466,16 +1467,42 @@ static sycl::event hc_up_mix_inject_impl(queue & q, const int8_t * w8, const uin
                                const int tidh = tid & 255;
                                const int row = ig * 2 + half;
                                const int warph = (tidh >> 5) & 7;
-                               if constexpr (INJ_KIND == 0) {
+                               if constexpr (INJ_KIND == 0 || INJ_KIND == 3) {
                                    float acc = 0.f;
                                    if (row < iN) {
                                        const int nb = iK / 32;
-                                       const char * rp = (const char *)iw + (size_t)row * (size_t)nb * 34;
                                        const float * xr = ix;
-                                       for (int b = warph; b < nb; b += 8) {
-                                           const block_q8_0 * q8 = (const block_q8_0 *)(rp + (size_t)b * 34);
-                                           const float d = fast_h2f(q8->d);
-                                           acc += d * (float)q8->qs[lane] * xr[b * 32 + lane];
+                                       if constexpr (INJ_KIND == 0) {
+                                           const char * rp = (const char *)iw + (size_t)row * (size_t)nb * 34;
+                                           for (int b = warph; b < nb; b += 8) {
+                                               const block_q8_0 * q8 = (const block_q8_0 *)(rp + (size_t)b * 34);
+                                               const float d = fast_h2f(q8->d);
+                                               acc += d * (float)q8->qs[lane] * xr[b * 32 + lane];
+                                           }
+                                       } else {
+                                           // Preconverted wf[row*K + b*32 + lane] = fl(cl(d * qs)):
+                                           // the same float product the Q8_0 path forms before
+                                           // multiplying by x, accumulated in the same b order.
+                                           // The 8-block preload only overlaps the loads; the add
+                                           // sequence below stays left-to-right.
+                                           const float * wr = (const float *)iw + (size_t)row * (size_t)iK;
+                                           int b = warph;
+                                           for (; b + 56 < nb; b += 64) {
+                                               float wv[8], xv[8];
+#pragma unroll
+                                               for (int u = 0; u < 8; u++) {
+                                                   const int bb = b + u * 8;
+                                                   wv[u] = wr[bb * 32 + lane];
+                                                   xv[u] = xr[bb * 32 + lane];
+                                               }
+#pragma unroll
+                                               for (int u = 0; u < 8; u++) {
+                                                   acc += wv[u] * xv[u];
+                                               }
+                                           }
+                                           for (; b < nb; b += 8) {
+                                               acc += wr[b * 32 + lane] * xr[b * 32 + lane];
+                                           }
                                        }
                                        for (int off = 16; off > 0; off >>= 1) {
                                            acc += sycl::shift_group_left(sg, acc, off);
@@ -1610,10 +1637,14 @@ sycl::event q4_hc_inject_mix_launch(queue & q, const void * iw, uint32_t type, c
 sycl::event q4_hc_up_mix_inject_launch(queue & q, const int8_t * w8, const uint16_t * wsc, const float * lo,
                                        float * gate_out, const void * iw, uint32_t type, const float * ix, int ixs,
                                        float * iout, int ios, int iK, int iN, const float * xn, float * mixed,
-                                       int n_embd, int hc) {
+                                       int n_embd, int hc, const float * iw_f32) {
     // Caller guarantees the specialized geometry (hc == 4, low-rank K == 256,
     // n_embd % 16 == 0, one token) and a Q8_0 or F32 inject.
     if (type == 8) {
+        if (iw_f32) {
+            return hc_up_mix_inject_impl<512, 3>(q, w8, wsc, hc * n_embd, lo, gate_out, iw_f32, ix, ixs, iout,
+                                                 ios, iK, iN, xn, mixed, n_embd, hc);
+        }
         return hc_up_mix_inject_impl<512, 0>(q, w8, wsc, hc * n_embd, lo, gate_out, iw, ix, ixs, iout, ios, iK,
                                              iN, xn, mixed, n_embd, hc);
     }

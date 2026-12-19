@@ -1342,7 +1342,8 @@ does not exist either: rebalancing the map (`0-21/22-39`, `0-16/17-39`) measured
 | `PF_Q4_STAGE=0` | on | pageable expert uploads instead of the pinned ring (ring = profile `moe.upload_ring`, 32) |
 | `PF_Q4_INJECT=0` / `PF_Q4_GEMV8=0` / `PF_Q4_GEMVSEG=0` | on | generic HC inject / Q8_0 GEMV / blocking segment copy |
 | `PF_Q4_HCFUSE=0` | on | one dispatch carries HC inject + `hc_mix` (bit-identical); requires the F32 workgroup inject and `n_embd % 256 == 0` |
-| `PF_Q4_FUSE_HCM=0` | on | one decode launch carries the 35B HC up GEMV + inject + `hc_mix` (`q4_hc_up_mix_inject_launch`, bit-identical); requires decode M=1, GPU dense int8 decode, `hc == 4`, low-rank `256`, `n_embd % 16 == 0`, Q8_0/F32 inject and `PF_Q4_HCFUSE=1`; all other geometry/prefill/CPU/`PF_Q4_ABL_NOGEMV` keep the old launches |
+| `PF_Q4_FUSE_HCM=0` | on | one decode launch carries the 35B HC up GEMV + inject + `hc_mix` (`q4_hc_up_mix_inject_launch`, bit-identical); requires decode M=1, GPU dense int8 decode, `hc == 4`, low-rank `256`, `n_embd % 16 == 0`, Q8_0/F32 inject and `PF_Q4_HCFUSE=1`; a Q8_0 inject uses the preconverted `INJ_KIND=3` store when `PF_Q4_HC_INJ_F32` is on and the inject buffer exists, else the raw Q8_0 path; all other geometry/prefill/CPU/`PF_Q4_ABL_NOGEMV` keep the old launches |
+| `PF_Q4_HC_INJ_F32=0` | on (profile `decode.hc_inj_f32`) | preconverted exact-order F32 store for a Q8_0 HC inject: setup copies each `4 x 8192` Q8_0 inject weight to `float[row*K + k] = fl(cl(d) * qs)` per card (40 sublayers x 128 KiB = 5 MiB/card) and the fused HC tail runs `INJ_KIND=3` (same 2-row/8-warp/256-thread layout, lane block order, warp shift-left tree and 8-warp sequential fold as the Q8_0 path, 8-block preload). Bit-identical (unit test `q4_hc_fuse_hcm preconv` gate/inject/mix `max|diff|=0`; graph test `max|diff|=0`); warm library probe full HC up+mix+inject 27.97 -> 16.10 us/call; full decode -0.9 ms/token at depth 512/1024, hashes unchanged. `=0` restores the raw Q8_0 `INJ_KIND=0` path. Geometry: `hc == 4`, low-rank `256`, `K == hc_dim`, `K % 32 == 0`, inject type Q8_0 |
 | `PF_Q4_FUSE_HCD=1` | off | one decode launch carries the 35B HC residual combine + next HC norm + down GEMV + silu (`q4_hc_combine_down_launch`, bit-identical to `q4_hc_combine_norm_launch` + `i8_grp_quant_gemv_launch`); the combine is deferred from `hc_combine` to the next `hc_mix` and updates the residual out of place in a decode-only `res_alt` buffer (swapped back when the forward returns).  Requires decode M=1, `!cap`, GPU dense int8 decode, `hc == 4`, low-rank `256`, `n_embd == 2048`, down `K == hc_dim`/`N == 256`, `PF_Q4_FUSE_HCN=1`, `PF_Q4_FUSE_SILU=1`; any other geometry/prefill/CPU/graph capture/`PF_Q4_ABL_NOGEMV`/default-off runs the old launches (the register-held version measured ~+0.2 ms/token at depth 512 vs the old two launches; kept off) |
 | `PF_Q4_FUSE_HCN=0` | on | fuse the HC combine with the next HC norm (`q4_hc_combine_norm_launch`, bit-identical) |
 | `PF_Q4_FUSE_GN=0` | on | fold `gated_norm` into the `ssm_out` dense-int8 GEMV activation-quant phase (`q4_gdn_norm_quant_gemv_launch`, bit-identical; M=1 GPU dense-int8 decode only, prefill/CPU/other geometry/`PF_Q4_ABL_NOGEMV` keep the two launches) |
@@ -2168,3 +2169,94 @@ LM head, PLE and embed are the remainder of the ~20.2 ms direct cell.
   WG 26.62 us, much worse), a ~3.1 us/layer / ~0.03 ms/token ceiling.  Not
   shipped: doubling the dtype/layout instantiations of the full kernel is not
   worth 0.03 ms.
+
+## 16. Round-10 HC dense inject preconversion (2026-12-19)
+
+The 35B's HC inject tensor is a raw Q8_0 `[4 x 8192]` matrix (the merged
+`hc_*_down_inject` tensor type), while the down/up HC weights are oneDNN int8
+grouped stores.  In the round-8 fused decode tail
+(`q4_hc_up_mix_inject_launch`, 80 calls/token) the mix work-groups took
+~12.6 us/call and the two Q8_0 inject work-groups (one per two rows, 8 warps
+per row) took ~31.8 us on their own: every lane looped 32 sequential blocks
+with a per-block f16 scale decode, a byte weight load and a float activation
+load, the latency tail dominating the launch.  The F32 work-group inject path
+was already ~9.4 us but uses a different float4 accumulation tree and is not
+bit-identical to the Q8_0 inject it would replace.
+
+**Preconverted exact-order F32 inject store (`decode.hc_inj_f32`, default 1
+on all three device profiles; env `PF_Q4_HC_INJ_F32=0` A/B).**  At
+`q4_alloc` setup (once per engine, before graph capture), each Q8_0 HC inject
+weight is expanded on the host to a device `float[hc][hc_dim]` row-major
+buffer:
+
+    hf[row*K + b*32 + i] = fl(cl(ggml_half_to_float(d)) * (float)qs[i])
+
+This is exactly the `d * (float)qs` float product the Q8_0 kernel formed
+before multiplying by the activation, so precomputing it changes no
+rounding.  The new `INJ_KIND=3` branch in `hc_up_mix_inject_impl` keeps the
+raw Q8_0 path's geometry and reduction tree bit for bit: two rows per
+512-thread work-group (256 threads = 8 warps per row), lane `l` accumulates
+blocks `b = warph, warph+8, ...` in that order, the 8-block preload only
+overlaps the global loads (the add sequence stays left-to-right), the warp
+reduction is the same `shift_group_left` 16..1 tree, and the eight warp
+results fold sequentially in warp order.  The F32 buffer costs 128 KiB per
+sublayer (40 sublayers/card on the 2xA770 split = 5 MiB/card, 10 MiB total)
+and is freed in `q4_destroy`; geometry gating is `hc == 4`, low-rank `256`,
+`K == hc_dim`, `K % 32 == 0`, inject type Q8_0, GPU partition only.  Other
+geometry (the 104 GiB model's low-rank 320), the F32-inject path, prefill,
+CPU, and `PF_Q4_HC_INJ_F32=0` or `PF_Q4_FUSE_HCM=0` keep their previous
+paths.  The non-fused `q4_hc_inject_mix_launch` is untouched.
+
+Warm AOT library probe (300 reps, one process, same-kernel cache state; the
+probe includes a ~4-5 us submit floor that is also present in the graph):
+`q4_hc_up_mix_inject_launch` raw Q8_0 **27.97 us/call** -> preconverted F32
+**16.10 us/call** (mix-only 12.70, F32 standard-order 13.88, Q8_0
+inject-only 31.83, F32 inject-only 9.41); the 80 calls/token therefore cut
+~0.9-1.0 ms of decode wall.  Bit-exact: `test_kernel_units` `q4_hc_fuse_hcm preconv
+gate/inject/mix` compare against the old two-launch reference with
+`max|diff| = 0` (all 1024/4/256 outputs), and `test_q4_graph` (35B, layer map,
+depth 128) reports `max|diff|=0 mismatches=0 top1=8/8`.  Full decode A/B and
+the final table are in `docs/PERFORMANCE.md`; stream hashes are unchanged.
+
+**Explored and rejected in the HC/dense scope (A770 warm probes unless
+noted):**
+
+* **Standard-order F32 inject via a float4 kernel** (13.88 us/call full) is
+  ~2.2 us/call faster than the exact-order preconverted path but its
+  accumulation grouping (float4 per thread with 4 partial accumulators) is
+  not bit-identical to the Q8_0 reference; kept only for the existing F32
+  inject type, not used to replace Q8_0.
+* **Exact-order preconverted F32 inject unroll/prefetch sweep**: 8-block
+  preload (U8) was the best; U16/U32 spill registers (AOT reporting ~318
+  spilled registers for U32); software-pipelined double buffering did not
+  beat U8.
+* **HC up+mix+inject WG=1024 / 32 channels per work-group** (64 mix WGs +
+  one 4-row inject WG, same 66560 threads, half the redundant `lo`
+  quantizer copies): self-contained probe full 19.16 vs 18.55 us and
+  mix-only 16.92 vs 16.46 us vs the current WG=512/C=16 form; rejected.
+* **HC down geometry sweep** (all bit-exact to RB8/W4/META): RB16/W2, RB32/W1,
+  RB4/W8, RB4/W4, RB8/W2, RB16/W1, RB2/W4, RB1/W8 and META=0 were all equal
+  or slower in the warmed interleaved probe (RB8/W4/META1 14.1-14.4 us vs
+  15.0+ for the alternatives; the first variant in a fresh process pays the
+  GPU clock ramp); the current 32-WG x 1024-thread form with scale staging
+  stays.
+* **HC down vectorized `int4` activation loads** and **manual two-group
+  prefetch/unroll (`UNR2`)**: bit-exact but 14.7 / 15.0 us vs 14.1-14.4 us
+  current; the compiler's existing schedule is better; rejected.
+* **HC combine+norm+quant register caching** (keep the normalized values
+  across the RMS barrier instead of re-reading the residual): timing neutral
+  (10.65 vs 10.75 us) and NOT bit-exact (`xn` differed by 1 ulp on 1746/8192
+  elements in the probe from AOT reassociation/contraction of the first-pass
+  `ss += x*x`); rejected.
+* **Fusing combine+down (`PF_Q4_FUSE_HCD`)** remains off: the old 16-WG
+  register form duplicates combine+norm 16 times (measured +0.2 ms/token at
+  depth 512), and a 32-WG form would duplicate it 32 times while the
+  down geometry sweep shows RB8/W4/32-WG is needed for the down kernel;
+  no warp-group-safe cross-WG barrier exists to share the quantized
+  activation.  Keeping the two launches is cheaper.
+* **Head HC tail / embed+repeat fusions**: the head HC tail is ~4-5 short
+  launches once per token (~0.04 ms total, the 1.55 ms head phase is the
+  LM-head weight read), and embed+repeat is two tiny launches; a fused
+  embed-write-to-4-streams or head up+mix via the existing iN=0 mixed
+  launcher would save at most ~0.01 ms/token and adds new kernel surface;
+  left for a measured need.
