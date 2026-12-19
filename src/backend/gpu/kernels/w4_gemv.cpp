@@ -984,18 +984,26 @@ static void i8_grp_quant_gemv_dn16_ns(queue & q, const i8_grp_seg * segs, int n_
 void i8_grp_quant_gemv_launch(queue & q, const i8_grp_seg * segs, int n_segs, int total_rows, const float * x,
                               const float * up, int K, float post_silu_scale) {
     constexpr int RB = 16;
+    const si::dev::profile & dp = si::dev::for_queue(q);
+    const bool w2_on = si::dev::profile_flag(q, "PF_Q4_I8Q_W2", dp.decode.i8q_w2 != 0) && dp.shape.i8q_w2_rb > 0;
+    const bool w4_on = si::dev::profile_flag(q, "PF_Q4_I8Q_W4", dp.decode.i8q_w4 != 0) && dp.shape.i8q_w4_rb == 8;
+    const bool dn_on = si::dev::profile_flag(q, "PF_Q4_I8Q_DN", dp.decode.i8q_dn != 0) && dp.shape.i8q_dn_rb == 16;
     if (n_segs >= 1 && n_segs <= 4) {
         const int ng = K / 32;
-        if (ng == 64 && total_rows >= 256 && total_rows <= 2048 && si::env::i32("PF_Q4_I8Q_W2", 1) != 0) {
-            const size_t budget = (size_t)si::dev::for_queue(q).slm.budget_bytes;
-            const int wgl = si::dev::wg_clamped_for_queue(q, 1024);
+        const size_t budget = (size_t)dp.slm.budget_bytes;
+        const auto vsplit_slm = [&](int rb) -> size_t {
+            return (size_t)K + (size_t)ng * 6 + (size_t)rb * ng * 6;
+        };
+        if (ng == 64 && total_rows >= dp.shape.i8q_w2_min_rows && total_rows <= dp.shape.i8q_w2_max_rows && w2_on) {
+            const int w2_rb = dp.shape.i8q_w2_rb;
+            const int wgl = si::dev::wg_clamped_for_queue(q, w2_rb * 2 * 32);
             auto go = [&](auto post_c) {
                 constexpr bool P = decltype(post_c)::value;
-                if (wgl >= 1024 && (size_t)K + (size_t)ng * 102 <= budget / 2) {
+                if (w2_rb >= 16 && wgl >= 1024 && vsplit_slm(16) <= budget / 2) {
                     i8_grp_quant_gemv_vsplit_ns<16, 2, P>(q, segs, n_segs, total_rows, x, up, K, post_silu_scale);
                     return true;
                 }
-                if (wgl >= 512 && (size_t)K + (size_t)ng * 54 <= budget / 2) {
+                if (w2_rb >= 8 && wgl >= 512 && vsplit_slm(8) <= budget / 2) {
                     i8_grp_quant_gemv_vsplit_ns<8, 2, P>(q, segs, n_segs, total_rows, x, up, K, post_silu_scale);
                     return true;
                 }
@@ -1006,10 +1014,9 @@ void i8_grp_quant_gemv_launch(queue & q, const i8_grp_seg * segs, int n_segs, in
                 return;
             }
         }
-        if (ng == 256 && total_rows >= 16 && total_rows <= 256 && si::env::i32("PF_Q4_I8Q_W4", 1) != 0) {
+        if (ng == 256 && total_rows >= dp.shape.i8q_w4_min_rows && total_rows <= dp.shape.i8q_w4_max_rows && w4_on) {
             const int wgl = si::dev::wg_clamped_for_queue(q, 1024);
-            const size_t budget = (size_t)si::dev::for_queue(q).slm.budget_bytes;
-            if (wgl >= 1024 && (size_t)K + (size_t)ng * 54 <= budget / 2) {
+            if (wgl >= 1024 && vsplit_slm(8) <= budget / 2) {
                 if (post_silu_scale != 0.f) {
                     i8_grp_quant_gemv_vsplit_ns<8, 4, true>(q, segs, n_segs, total_rows, x, up, K, post_silu_scale);
                 } else {
@@ -1018,9 +1025,8 @@ void i8_grp_quant_gemv_launch(queue & q, const i8_grp_seg * segs, int n_segs, in
                 return;
             }
         }
-        if (ng == 16 && total_rows >= 1 && total_rows <= 4096 && si::env::i32("PF_Q4_I8Q_DN", 1) != 0) {
+        if (ng == 16 && total_rows >= 1 && total_rows <= dp.shape.i8q_dn_max_rows && dn_on) {
             const int wgl = si::dev::wg_clamped_for_queue(q, 512);
-            const size_t budget = (size_t)si::dev::for_queue(q).slm.budget_bytes;
             if (wgl >= 512 && (size_t)K + (size_t)ng * 6 + (size_t)16 * (size_t)ng * 2 <= budget / 2) {
                 if (post_silu_scale != 0.f) {
                     i8_grp_quant_gemv_dn16_ns<16, true>(q, segs, n_segs, total_rows, x, up, K, post_silu_scale);
@@ -1157,7 +1163,8 @@ void i8_grp_quant_gemv_fast_launch(queue & q, const i8_grp_seg * segs, int n_seg
         i8_grp_quant_gemv_launch(q, segs, n_segs, total_rows, x, up, K, post_silu_scale);
         return;
     }
-    const int rb = si::dev::for_queue(q).hw.max_work_group_size >= 1024 ? 32 : 16;
+    const int rb_pref = si::dev::for_queue(q).shape.i8q_fast_rb;
+    const int rb = (rb_pref == 32 && si::dev::wg_clamped_for_queue(q, 1024) >= 1024) ? 32 : 16;
     auto dispatch = [&](auto run) {
         switch (n_segs) {
         case 1: run(std::integral_constant<int, 1>{}); return;

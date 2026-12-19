@@ -177,6 +177,27 @@ struct profile {
         // Both are per-card hardware thresholds, not model shapes.
         int q8_rows;  // Q8_0 decode GEMV (PF_Q4_GEMV8_SPLIT_ROWS)
         int f32_rows; // F32 decode GEMV (PF_Q4_F32_SPLIT's row gate)
+
+        // qwen4exp grouped-int8 decode GEMV geometry (round-6).  The fast
+        // signed-dp4a/direct-scale kernel packs this many rows per work-group;
+        // only 16 and 32 are instantiated (32 requires a 1024-thread
+        // work-group).  32 is the measured A770 value, 16 the 512-thread
+        // fallback.  The warp-split shapes carry their own rows-per-WG:
+        // W=2 for K=2048 narrow rows, W=4 for K=8192 HC down (needs a
+        // 1024-thread work-group), and the 16-lane K=512 down split.  0
+        // disables that specialization (fallback to the generic kernel).
+        int i8q_fast_rb;
+        int i8q_w2_rb;
+        int i8q_w4_rb;
+        int i8q_dn_rb;
+        // Output-row ranges where those narrow shapes still underfill the card
+        // (the same role as q8_rows/f32_rows above); tuned on A770, inherited
+        // elsewhere.
+        int i8q_w2_min_rows;
+        int i8q_w2_max_rows;
+        int i8q_w4_min_rows;
+        int i8q_w4_max_rows;
+        int i8q_dn_max_rows;
     } shape;
 
     // The gather's stage-1 max reduction is a latency fix for running ONE
@@ -210,6 +231,15 @@ struct profile {
         // the decode cost is below the noise; 1 on the A770, inherited on Iris
         // Xe and the Arc 140V until each has its own measurement.
         int kv_rot;
+        // Decode attention split schedule (round-6): floor, and the depth
+        // scaling nsp = max(dec_nsp_min, dec_nsp_depth_base *
+        // max(1, round(sqrt(depth / dec_nsp_depth_div)))).  combine_loaders_max
+        // caps the staged-combine loader roles (also bounded by max_wg/head_dim).
+        // All measured on A770 (16, 16, 64, 16).
+        int dec_nsp_min;
+        int dec_nsp_depth_base;
+        int dec_nsp_depth_div;
+        int combine_loaders_max;
     } attn;
 
     // Feature defaults.  The native 4/5-bit stores cut bytes per weight, so
@@ -287,6 +317,17 @@ struct profile {
         // SLM tile); at run time the launcher also requires BM=64, N%512==0,
         // enough SLM and a 1024-thread work-group.
         int tiled_wide;
+        // Round-6 decode expert/router kernel defaults (bit-exact fast paths):
+        // superblock-word hoist in grouped down (PF_MOE_DOWN_HOIST), and the
+        // exact-rank top-k algorithm (PF_MOE_RT_RANK) gated on model geometry
+        // (n_expert <= rt_rank_max_experts, top_k <= rt_rank_max_k), plus
+        // parallel CSR prefix/write (PF_MOE_RT_CSRPAR).  Measured on A770:
+        // rank-scan 1 for <=256 experts/top-k<=8 (k-rounds for 512/10).
+        int down_hoist;
+        int rt_rank;
+        int rt_rank_max_experts;
+        int rt_rank_max_k;
+        int rt_csrpar;
     } moe;
 
     // Hardware/driver capabilities and workarounds, as distinct from tunings:
@@ -311,6 +352,27 @@ struct profile {
         // grouped path and hangs under SYCL-graph replay (PERFORMANCE §5.6).
         int u4_bank;
     } caps;
+
+    // Recent qwen4exp single-token decode fast paths, as per-card defaults
+    // (env vars still override each one for A/B via profile_flag).  These are
+    // measured on the A770; i8q_w2/w4/dn select the warp-split kernels whose
+    // rows/WG live in shape.i8q_*_rb, while argmax_unroll_n is the number of
+    // look-ahead loads per lane in the one-row argmax scan.
+    struct decode_t {
+        int i8q_w2;
+        int i8q_w4;
+        int i8q_dn;
+        int mixer_gemv_fast;
+        int gn_gemv_fast;
+        int hcn_fast;
+        int argmax_unroll;
+        int argmax_unroll_n;
+        int gdn_conv_wg4;
+        int gdn_shared_qk;
+        int attn_combine_fast;
+        int qk_norm_split;
+        int attn_nsp_depth;
+    } decode;
 };
 
 // ---------------------------------------------------------------------------

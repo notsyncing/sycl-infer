@@ -282,17 +282,28 @@ void mtp_argmax_launch(queue & q, const float * logits, int n, int32_t * out_idx
     // work-group the card accepts.  The tie rule and the strided walk are
     // unchanged, so the argmax is bit-identical for any WG; multi-row verifies
     // keep the 256-lane form they were tuned with.
-    const bool unroll = si::env::i32("PF_Q4_ARGMAX_UNROLL", 1) != 0;
-    if (M == 1 && si::dev::wg_clamped_for_queue(q, 1024) >= 1024) {
-        if (unroll) {
-            mtp_argmax_one_impl<1024, 8>(q, logits, n, out_idx, out_val);
+    const si::dev::profile & dp = si::dev::for_queue(q);
+    const bool unroll = si::dev::profile_flag(q, "PF_Q4_ARGMAX_UNROLL", dp.decode.argmax_unroll != 0);
+    const int un = dp.decode.argmax_unroll_n;
+    const bool big_wg = si::dev::wg_clamped_for_queue(q, 1024) >= 1024;
+    if (M == 1 && unroll) {
+        if (big_wg) {
+            if (un == 4) {
+                mtp_argmax_one_impl<1024, 4>(q, logits, n, out_idx, out_val);
+            } else {
+                mtp_argmax_one_impl<1024, 8>(q, logits, n, out_idx, out_val);
+            }
         } else {
-            mtp_argmax_impl<1024>(q, logits, n, out_idx, out_val, M);
+            if (un == 4) {
+                mtp_argmax_one_impl<256, 4>(q, logits, n, out_idx, out_val);
+            } else {
+                mtp_argmax_one_impl<256, 8>(q, logits, n, out_idx, out_val);
+            }
         }
         return;
     }
-    if (M == 1 && unroll) {
-        mtp_argmax_one_impl<256, 8>(q, logits, n, out_idx, out_val);
+    if (M == 1 && big_wg) {
+        mtp_argmax_impl<1024>(q, logits, n, out_idx, out_val, M);
         return;
     }
     mtp_argmax_impl<256>(q, logits, n, out_idx, out_val, M);

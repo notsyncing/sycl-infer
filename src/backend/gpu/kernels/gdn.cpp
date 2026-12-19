@@ -829,9 +829,10 @@ void gdn_conv_launch(queue & q, const float * qkv_raw, float * conv_state, const
                      const step_info * info, int conv_dim, int kernel_size, int head_k_dim, int n_k_heads,
                      float eps, int n_rows, int n_real, int row0, int tpb_arg, bool cross_row,
                      bool update_state, pc_snap snap) {
-    static const bool wg4 = si::env::i32("PF_GDN_CONV_WG4", 1) != 0;
+    const si::dev::profile & cdp = si::dev::for_queue(q);
+    const bool wg4 = si::dev::profile_flag(q, "PF_GDN_CONV_WG4", cdp.decode.gdn_conv_wg4 != 0);
     if (wg4 && !cross_row && n_real == 1 && kernel_size == 4 && head_k_dim == 128
-        && conv_dim % head_k_dim == 0 && si::dev::for_queue(q).hw.max_work_group_size >= 128) {
+        && conv_dim % head_k_dim == 0 && cdp.hw.max_work_group_size >= 128) {
         gdn_conv_wg4_kernel(q, qkv_raw, conv_state, conv_w, conv_out, info, conv_dim, head_k_dim, n_k_heads, eps,
                             n_rows, n_real, row0, tpb_arg, update_state, snap);
         return;
@@ -1022,7 +1023,7 @@ void gdn_launch(queue & q, const float * conv_out, const float * alpha, const fl
         return e ? atoi(e) : -1;
     }();
     const bool f4 = (vec_mode < 0) ? (n_real < dp.shape.gdn_vec_max_rows) : (vec_mode != 0);
-    static const bool shared_qk_env = si::env::i32("PF_GDN_SHARED_QK", 1) != 0;
+    const bool shared_qk_env = si::dev::profile_flag(q, "PF_GDN_SHARED_QK", dp.decode.gdn_shared_qk != 0);
     if (shared_qk_env && f4 && n_real == 1 && head_dim == 128 && wpw == 8) {
         const int cc = (c == 1) ? 1 : (c == 2 ? 2 : 4);
         const int cg = head_dim / cc;

@@ -88,6 +88,15 @@ static const profile arc_a770 = {
         // 128 (ssm_alpha/beta's 48 rows is the shape it exists for).
         .q8_rows = 512,
         .f32_rows = 128,
+        .i8q_fast_rb = 32,
+        .i8q_w2_rb = 16,
+        .i8q_w4_rb = 8,
+        .i8q_dn_rb = 16,
+        .i8q_w2_min_rows = 256,
+        .i8q_w2_max_rows = 2048,
+        .i8q_w4_min_rows = 16,
+        .i8q_w4_max_rows = 256,
+        .i8q_dn_max_rows = 4096,
     },
 
     // MEASURED: a single work-group over the whole key block cost 18.1 ms of the
@@ -106,6 +115,10 @@ static const profile arc_a770 = {
         .xmx_gather_q = 8,    // 0.902 -> 0.771 ms/call; 4.5x the one-row shape
         .dflash_slices = 8,   // measured: 1/8/32/64/128/256 -> 2.09/1.39/1.52/1.69/1.70/1.67 ms
         .kv_rot = 1,           // i4 K Hadamard rotation; measured, see AGENTS.md
+        .dec_nsp_min = 16,
+        .dec_nsp_depth_base = 16,
+        .dec_nsp_depth_div = 64,
+        .combine_loaders_max = 16,
     },
 
     // the native 4/5-bit stores save real decode bandwidth here (0.625/0.75 vs
@@ -155,6 +168,11 @@ static const profile arc_a770 = {
         // The BN=512 wide tile is a Xe2 shape (and its 73.5 KB SLM image is
         // not in a 64 KB AOT image), so the A770 keeps BN=256.
         .tiled_wide = 0,
+        .down_hoist = 1,
+        .rt_rank = 1,
+        .rt_rank_max_experts = 256,
+        .rt_rank_max_k = 8,
+        .rt_csrpar = 1,
     },
 
     // Capabilities/workarounds: all on/trusted on the measured reference card.
@@ -166,6 +184,22 @@ static const profile arc_a770 = {
         .desc_ring = 1,
         .trust_free_mem = 1,
         .u4_bank = 1,
+    },
+
+    .decode = {
+        .i8q_w2 = 1,
+        .i8q_w4 = 1,
+        .i8q_dn = 1,
+        .mixer_gemv_fast = 1,
+        .gn_gemv_fast = 1,
+        .hcn_fast = 1,
+        .argmax_unroll = 1,
+        .argmax_unroll_n = 8,
+        .gdn_conv_wg4 = 1,
+        .gdn_shared_qk = 1,
+        .attn_combine_fast = 1,
+        .qk_norm_split = 1,
+        .attn_nsp_depth = 1,
     },
 };
 

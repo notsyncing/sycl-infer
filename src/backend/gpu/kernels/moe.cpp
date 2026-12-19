@@ -720,7 +720,11 @@ static sycl::event moe_router_softmax_topk(queue & q, float * logits, int n_tok,
     // default for that geometry.  On the larger 104 GiB geometry (512 experts,
     // top-k 10) the rank scan was slower historically (0.079 vs 0.040 ms), so
     // the default stays k rounds there; =0/1 overrides either way.
-    const bool rank_scan = si::env::i32("PF_MOE_RT_RANK", (n_expert <= 256 && top_k <= 8) ? 1 : 0) != 0;
+    const si::dev::profile & rdp = si::dev::for_queue(q);
+    const int rank_def = (n_expert <= rdp.moe.rt_rank_max_experts && top_k <= rdp.moe.rt_rank_max_k)
+                                 ? (rdp.moe.rt_rank != 0 ? 1 : 0)
+                                 : 0;
+    const bool rank_scan = si::dev::profile_flag(q, "PF_MOE_RT_RANK", rank_def != 0);
     // Phase ablation for the device-time probe (wrong results by design; the
     // outputs stay in range so the engine keeps running).  This is how the
     // fused kernel's ~40 us serial chain is attributed: 1 = skip exp,
@@ -745,7 +749,7 @@ static sycl::event moe_router_softmax_topk(queue & q, float * logits, int n_tok,
     // all WG threads (warp scan + cross-warp offsets) and writes off/active/
     // pair in parallel instead of one thread's serial n_expert loop and stores.
     // Bit-identical off/cur/active/pair; constructed-by-hand and A/B-tested.
-    const bool csr_par = si::env::i32("PF_MOE_RT_CSRPAR", 1) != 0;
+    const bool csr_par = si::dev::profile_flag(q, "PF_MOE_RT_CSRPAR", rdp.moe.rt_csrpar != 0);
     const bool fuse_csr = FUSE_CSR;
     const int q_ng = FUSE_CSR ? (n_embd_q / 32) : 0;
     return q.submit([&](handler & h) {
@@ -3231,7 +3235,8 @@ bool moe_grp_down_launch(queue & q, const void * dbank, const int32_t * slot_map
     // eight-group loop on the decode M=1 geometry (see HLOAD in moe_grp_impl).
     // The operands and fma order are identical to the baseline path; only the
     // redundant reloads are removed.
-    const bool down_hoist = si::env::i32("PF_MOE_DOWN_HOIST", 1) != 0;
+    const si::dev::profile & ddp = si::dev::for_queue(q);
+    const bool down_hoist = si::dev::profile_flag(q, "PF_MOE_DOWN_HOIST", ddp.moe.down_hoist != 0);
     if (down_hoist && dec && !flat && persist_env == 0 && n_pairs > 0 && n_expert > 0 &&
         (n_ff_exp % 256) == 0 && (n_embd % 32) == 0) {
         const int cfg_resolved = moe_cfg_for(q, true, true);

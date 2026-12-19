@@ -1324,9 +1324,8 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
     static const int gemv_fuse_maxn = si::env::i32("PF_Q4_GEMV_FUSE_MAXN", 0);
     // PF_MIXER_GEMV_FAST: route the token-mixer decode GEMVs (gemv_many group
     // and the attention wo projection) through the bit-identical fast grouped
-    // int8 kernel (signed dp4a, direct scale planes, RB=32).  0 restores the
-    // original i8_grp_quant_gemv_launch path for A/B.
-    static const bool mixer_gemv_fast = si::env::i32("PF_MIXER_GEMV_FAST", 1) != 0;
+    // int8 kernel (signed dp4a, direct scale planes, rows/WG from the device
+    // profile).  Default is profile.decode.mixer_gemv_fast; =0/1 overrides.
     auto gemv = [&](int d, const wt & w, const float * x, int xs, float * out, int os, int tb_use, int nb_use,
                     bool fast = false) {
         if (!w.data || abl_nogemv) {
@@ -1345,7 +1344,9 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                 const float * o1[1] = {out};
                 const float * r1[1] = {nullptr};
                 const float a1[1] = {1.0f};
-                const bool fast_ok = fast && mixer_gemv_fast
+                const bool fast_ok = fast
+                                     && si::dev::profile_flag(DQ(d), "PF_MIXER_GEMV_FAST",
+                                                              si::dev::for_queue(DQ(d)).decode.mixer_gemv_fast != 0)
                                      && DF->gemm_i8_quant_group_fast(x, nullptr, keys1, n1, o1, r1, a1, 1, w.K);
                 if (fast_ok || DF->gemm_i8_quant_group(x, nullptr, keys1, n1, o1, r1, a1, 1, w.K)) {
                     return;
@@ -1532,7 +1533,8 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                 fe++;
             }
             if (ok && fe > 0) {
-                const bool fast_ok = mixer_gemv_fast
+                const bool fast_ok = si::dev::profile_flag(DQ(d), "PF_MIXER_GEMV_FAST",
+                                                           si::dev::for_queue(DQ(d)).decode.mixer_gemv_fast != 0)
                                      && DM->gemm_i8_quant_group_fast(x, nullptr, fk, fn, fo, fr, fa, fe, fK);
                 if (fast_ok || DM->gemm_i8_quant_group(x, nullptr, fk, fn, fo, fr, fa, fe, fK)) {
                     return;
@@ -2802,21 +2804,23 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                 si::logf("[q4] WARNING: context %d exceeds the QSA budget %d; dense attention is used and the "
                          "result will diverge from the reference at this depth.\n", max_nkv, q4_hp(hp).idx_top_k);
             }
-            const int nsp_occ = (mode == 0) ? si::env::i32("PF_Q4_ATTN_NSP_MIN", 16)
+            const si::dev::profile & adp = si::dev::for_queue(DQ(dev));
+            const int nsp_occ = (mode == 0) ? si::env::i32("PF_Q4_ATTN_NSP_MIN", adp.attn.dec_nsp_min)
                                               : si::env::i32("PF_Q4_ATTN_NSP_PF", 1);
             // PF_Q4_ATTN_NSP_DEPTH: scale the decode split count with depth
-            // (measured with the staged combine kernel: 48 at 513 keys, 64 at
-            // 1025; the core-time win exceeds the extra partials/combine).
+            // (profile geometry: base=16, div=64 on A770 -> 48 at 513 keys, 64
+            // at 1025; the core-time win exceeds the extra partials/combine).
             // 0 restores the old (max_nkv+511)/512 schedule.
-            static const bool nsp_depth = si::env::i32("PF_Q4_ATTN_NSP_DEPTH", 1) != 0;
+            const bool nsp_depth = si::dev::profile_flag(DQ(dev), "PF_Q4_ATTN_NSP_DEPTH",
+                                                         adp.decode.attn_nsp_depth != 0);
             int nsp;
             if (nsp_depth && mode == 0 && !is_cpu(dev)) {
                 // Optimum of core (A/nsp + C) + combine (B*nsp) scales as
-                // sqrt(depth): 48 at 513 keys, 64 at 1025 (measured with the
-                // staged combine kernel).
-                int k = (int)std::lround(std::sqrt(std::max(1, max_nkv) / 64.0));
+                // sqrt(depth): base 16, divisor 64 measured on A770.
+                const int ddiv = std::max(1, adp.attn.dec_nsp_depth_div);
+                int k = (int)std::lround(std::sqrt(std::max(1, max_nkv) / (double)ddiv));
                 if (k < 1) k = 1;
-                nsp = std::max(nsp_occ, 16 * k);
+                nsp = std::max(nsp_occ, adp.attn.dec_nsp_depth_base * k);
             } else {
                 nsp = std::max(nsp_occ, (max_nkv + 511) / 512);
             }

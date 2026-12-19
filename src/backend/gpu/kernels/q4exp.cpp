@@ -480,7 +480,8 @@ static void moe_reduce_gate_combine_shdn_impl(queue & q, const float * acc, cons
 
 sycl::event q4_hc_combine_norm_launch(queue & q, float * residual, const float * block_out, const float * inject,
                                       const float * norm_w, float * out, int n_tok, int n_embd, int hc, float eps) {
-    const bool hcn_fast = si::env::i32("PF_Q4_HCN_FAST", 1) != 0;
+    const si::dev::profile & hdp = si::dev::for_queue(q);
+    const bool hcn_fast = si::dev::profile_flag(q, "PF_Q4_HCN_FAST", hdp.decode.hcn_fast != 0);
     const int want = si::dev::wg_clamped_for_queue(q, 256);
     if (want >= 512) {
         return hc_combine_norm_impl<512>(q, residual, block_out, inject, norm_w, out, n_tok, n_embd, hc, eps);

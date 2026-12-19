@@ -95,6 +95,16 @@ static const profile arc_140v = {
         .nat_gemm_apad = 32,
         .q8_rows = 512,       // INHERITED: scales with EU count
         .f32_rows = 128,      // INHERITED
+        // INHERITED from the A770, unmeasured on Xe2.
+        .i8q_fast_rb = 32,
+        .i8q_w2_rb = 16,
+        .i8q_w4_rb = 8,
+        .i8q_dn_rb = 16,
+        .i8q_w2_min_rows = 256,
+        .i8q_w2_max_rows = 2048,
+        .i8q_w4_min_rows = 16,
+        .i8q_w4_max_rows = 256,
+        .i8q_dn_max_rows = 4096,
     },
 
     // INHERITED.  attn.xmx is oneDNN's int8 prefill attention and needs
@@ -115,6 +125,11 @@ static const profile arc_140v = {
         .xmx_gather_q = 8,    // INHERITED (unmeasured here)
         .dflash_slices = 8,   // INHERITED (unmeasured here)
         .kv_rot = 1,          // INHERITED (unmeasured here)
+        // INHERITED from the A770, unmeasured on Xe2.
+        .dec_nsp_min = 16,
+        .dec_nsp_depth_base = 16,
+        .dec_nsp_depth_div = 64,
+        .combine_loaders_max = 16,
     },
 
     // INHERITED: the native stores save bytes, which matters MORE on a
@@ -175,6 +190,12 @@ static const profile arc_140v = {
         // 1024 threads, so the launcher keeps the compile-time SI_MOE_TILED_WIDE
         // and shape/SLM/work-group guards.
         .tiled_wide = 1,
+        // INHERITED from the A770, unmeasured on Xe2.
+        .down_hoist = 1,
+        .rt_rank = 1,
+        .rt_rank_max_experts = 256,
+        .rt_rank_max_k = 8,
+        .rt_csrpar = 1,
     },
 
     // Measured workarounds/facts for this part (docs/PERFORMANCE.md §5.6):
@@ -189,6 +210,24 @@ static const profile arc_140v = {
         .desc_ring = 0,
         .trust_free_mem = 0,
         .u4_bank = 0,
+    },
+
+    // INHERITED from the A770, unmeasured on Xe2; the launchers' work-group
+    // and SLM guards still decide whether each fast path can run here.
+    .decode = {
+        .i8q_w2 = 1,
+        .i8q_w4 = 1,
+        .i8q_dn = 1,
+        .mixer_gemv_fast = 1,
+        .gn_gemv_fast = 1,
+        .hcn_fast = 1,
+        .argmax_unroll = 1,
+        .argmax_unroll_n = 8,
+        .gdn_conv_wg4 = 1,
+        .gdn_shared_qk = 1,
+        .attn_combine_fast = 1,
+        .qk_norm_split = 1,
+        .attn_nsp_depth = 1,
     },
 };
 

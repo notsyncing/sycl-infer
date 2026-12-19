@@ -122,6 +122,59 @@ static void profile_values(const char * who, const dev::profile & p, int row_gem
     }
 }
 
+
+// Round-6 decode profile fields: geometry is per-card (Iris has 512-thread WGs)
+// while the measured feature defaults are pinned for every card.
+static void decode_profile_values(const char * who, const dev::profile & p, int fast_rb, int w2_rb, int w4_rb,
+                                  int dn_rb) {
+    expect_int((std::string(who) + " shape.i8q_fast_rb").c_str(), p.shape.i8q_fast_rb, fast_rb);
+    expect_int((std::string(who) + " shape.i8q_w2_rb").c_str(), p.shape.i8q_w2_rb, w2_rb);
+    expect_int((std::string(who) + " shape.i8q_w4_rb").c_str(), p.shape.i8q_w4_rb, w4_rb);
+    expect_int((std::string(who) + " shape.i8q_dn_rb").c_str(), p.shape.i8q_dn_rb, dn_rb);
+    expect_int((std::string(who) + " shape.i8q_w2_min_rows").c_str(), p.shape.i8q_w2_min_rows, 256);
+    expect_int((std::string(who) + " shape.i8q_w2_max_rows").c_str(), p.shape.i8q_w2_max_rows, 2048);
+    expect_int((std::string(who) + " shape.i8q_w4_min_rows").c_str(), p.shape.i8q_w4_min_rows, 16);
+    expect_int((std::string(who) + " shape.i8q_w4_max_rows").c_str(), p.shape.i8q_w4_max_rows, 256);
+    expect_int((std::string(who) + " shape.i8q_dn_max_rows").c_str(), p.shape.i8q_dn_max_rows, 4096);
+    expect_int((std::string(who) + " attn.dec_nsp_min").c_str(), p.attn.dec_nsp_min, 16);
+    expect_int((std::string(who) + " attn.dec_nsp_depth_base").c_str(), p.attn.dec_nsp_depth_base, 16);
+    expect_int((std::string(who) + " attn.dec_nsp_depth_div").c_str(), p.attn.dec_nsp_depth_div, 64);
+    expect_int((std::string(who) + " attn.combine_loaders_max").c_str(), p.attn.combine_loaders_max, 16);
+    expect_int((std::string(who) + " moe.down_hoist").c_str(), p.moe.down_hoist, 1);
+    expect_int((std::string(who) + " moe.rt_rank").c_str(), p.moe.rt_rank, 1);
+    expect_int((std::string(who) + " moe.rt_rank_max_experts").c_str(), p.moe.rt_rank_max_experts, 256);
+    expect_int((std::string(who) + " moe.rt_rank_max_k").c_str(), p.moe.rt_rank_max_k, 8);
+    expect_int((std::string(who) + " moe.rt_csrpar").c_str(), p.moe.rt_csrpar, 1);
+    expect_int((std::string(who) + " decode.i8q_w2").c_str(), p.decode.i8q_w2, 1);
+    expect_int((std::string(who) + " decode.i8q_w4").c_str(), p.decode.i8q_w4, 1);
+    expect_int((std::string(who) + " decode.i8q_dn").c_str(), p.decode.i8q_dn, 1);
+    expect_int((std::string(who) + " decode.mixer_gemv_fast").c_str(), p.decode.mixer_gemv_fast, 1);
+    expect_int((std::string(who) + " decode.gn_gemv_fast").c_str(), p.decode.gn_gemv_fast, 1);
+    expect_int((std::string(who) + " decode.hcn_fast").c_str(), p.decode.hcn_fast, 1);
+    expect_int((std::string(who) + " decode.argmax_unroll").c_str(), p.decode.argmax_unroll, 1);
+    expect_int((std::string(who) + " decode.argmax_unroll_n").c_str(), p.decode.argmax_unroll_n, 8);
+    expect_int((std::string(who) + " decode.gdn_conv_wg4").c_str(), p.decode.gdn_conv_wg4, 1);
+    expect_int((std::string(who) + " decode.gdn_shared_qk").c_str(), p.decode.gdn_shared_qk, 1);
+    expect_int((std::string(who) + " decode.attn_combine_fast").c_str(), p.decode.attn_combine_fast, 1);
+    expect_int((std::string(who) + " decode.qk_norm_split").c_str(), p.decode.qk_norm_split, 1);
+    expect_int((std::string(who) + " decode.attn_nsp_depth").c_str(), p.decode.attn_nsp_depth, 1);
+    if (p.shape.i8q_fast_rb != 16 && p.shape.i8q_fast_rb != 32) {
+        fprintf(stderr, "FAIL %s shape.i8q_fast_rb=%d is not an instantiated tile\n", who, p.shape.i8q_fast_rb);
+        g_fail++;
+    }
+    if (p.shape.i8q_w2_rb != 0 && p.shape.i8q_w2_rb != 8 && p.shape.i8q_w2_rb != 16) {
+        fprintf(stderr, "FAIL %s shape.i8q_w2_rb=%d is not supported\n", who, p.shape.i8q_w2_rb);
+        g_fail++;
+    }
+    if (p.shape.i8q_w4_rb != 0 && p.shape.i8q_w4_rb != 8) {
+        fprintf(stderr, "FAIL %s shape.i8q_w4_rb=%d is not supported\n", who, p.shape.i8q_w4_rb);
+        g_fail++;
+    }
+    if (p.shape.i8q_dn_rb != 0 && p.shape.i8q_dn_rb != 16) {
+        fprintf(stderr, "FAIL %s shape.i8q_dn_rb=%d is not supported\n", who, p.shape.i8q_dn_rb);
+        g_fail++;
+    }
+}
 int main() {
     printf("check_profiles_homogeneous\n");
     // The names the two shipped profiles match.
@@ -168,6 +221,11 @@ int main() {
     profile_values("arc_140v", dev::for_name(arc140v), 1, 1, 32, 96, 1, 70, 128, 1, 1, 0, 0, 0, 0);
     // The unclaimed card is a copy of the A770 row, new fields included.
     profile_values("unknown", dev::unknown_profile(), 0, 1, 0, 128, 0, 70, 64, 0, 0, 1, 1, 1, 1);
+    printf("round-6 decode profile fields\n");
+    decode_profile_values("arc_a770", dev::for_name(a770), 32, 16, 8, 16);
+    decode_profile_values("iris_xe", dev::for_name(iris), 16, 8, 0, 16);
+    decode_profile_values("arc_140v", dev::for_name(arc140v), 32, 16, 8, 16);
+    decode_profile_values("unknown", dev::unknown_profile(), 32, 16, 8, 16);
     // ...with its hardware facts zeroed, so a derived quantity cannot look
     // plausibly right on a card nobody profiled.
     if (dev::unknown_profile().hw.compute_units != 0 || dev::unknown_profile().hw.has_dpas != -1) {

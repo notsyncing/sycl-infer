@@ -172,18 +172,21 @@ bool q4_gdn_norm_quant_gemv_launch(queue & q, const i8_grp_seg & seg, const floa
         || (head_dim % 32) != 0 || head_dim > 256 || K != n_heads * head_dim || seg.n_rows <= 0 || K % 32) {
         return false;
     }
-    static const bool fast = si::env::i32("PF_Q4_GN_GEMV_FAST", 1) != 0;
+    const si::dev::profile & dp = si::dev::for_queue(q);
+    const bool fast = si::dev::profile_flag(q, "PF_Q4_GN_GEMV_FAST", dp.decode.gn_gemv_fast != 0);
     const int ng = K / 32;
-    const int max_wg = si::dev::for_queue(q).hw.max_work_group_size;
+    const int max_wg = si::dev::wg_clamped_for_queue(q, 1024);
     if (fast) {
         const size_t slm = (size_t)K + (size_t)ng * 2;
-        if (slm > (size_t)si::dev::for_queue(q).slm.budget_bytes / 2) {
+        if (slm > (size_t)dp.slm.budget_bytes / 2) {
             return false;
         }
-        if (max_wg >= 1024) {
+        if (dp.shape.i8q_fast_rb == 32 && max_wg >= 1024) {
             gdn_norm_quant_gemv_impl<32, true>(q, seg, attn, z, weight, n_heads, head_dim, eps, sigmoid_gate);
-        } else {
+        } else if (max_wg >= 512) {
             gdn_norm_quant_gemv_impl<16, true>(q, seg, attn, z, weight, n_heads, head_dim, eps, sigmoid_gate);
+        } else {
+            return false;
         }
         return true;
     }

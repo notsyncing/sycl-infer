@@ -4,6 +4,7 @@
 #include "env.h"
 #include "common/rope.h"
 #include "kernel_utils.h"
+#include "device/device_profile.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -176,8 +177,8 @@ void qk_norm_rope_launch(queue & q, float * qbuf, float * kbuf, float * vbuf, co
         constexpr bool I4 = std::is_same_v<KVT, uint8_t>;
         constexpr bool V8 = std::is_same_v<VVT, int8_t>;
         constexpr bool V4 = std::is_same_v<VVT, uint8_t>;
-        static const int split_wg_env = si::env::i32("PF_QK_NORM_SPLIT", 1);
-        const bool split_wg = split_wg_env != 0;
+        const bool split_wg = si::dev::profile_flag(q, "PF_QK_NORM_SPLIT",
+                                                    si::dev::for_queue(q).decode.qk_norm_split != 0);
         const size_t total_thr = (size_t)n_rows * n_real * n_sg * 32;
         const size_t wg_size = split_wg ? 32 : (size_t)n_sg * 32;
         q.parallel_for(

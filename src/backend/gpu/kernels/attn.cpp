@@ -638,7 +638,8 @@ void attn_launch(queue & q, const float * qbuf, const float * gate, const void *
 
 void attn_combine_launch(queue & q, const float * partials, const float * gate, float * out, const step_info * info,
                          int n_head, int head_dim, int n_splits, int n_rows, int n_real) {
-    static const bool fast = si::env::i32("PF_ATTN_COMBINE_FAST", 1) != 0;
+    const si::dev::profile & dp = si::dev::for_queue(q);
+    const bool fast = si::dev::profile_flag(q, "PF_ATTN_COMBINE_FAST", dp.decode.attn_combine_fast != 0);
     const int pstride = 2 + head_dim;
     const int qgate = gate ? 2 : 1;
     const int qstride = n_head * qgate * head_dim;
@@ -653,18 +654,18 @@ void attn_combine_launch(queue & q, const float * partials, const float * gate, 
     // nsp 48/64); otherwise the same kernel reads the partials directly with
     // 4-way load prefetch.
     const int G = (head_dim % 64 == 0) ? 64 : ((head_dim % 32 == 0) ? 32 : head_dim);
-    const int max_wg = si::dev::for_queue(q).hw.max_work_group_size;
+    const int max_wg = dp.hw.max_work_group_size;
     if (fast && max_wg >= G && n_splits > 0 && n_splits <= 256 && G > 0 && head_dim % G == 0) {
         const int chunks = head_dim / G;
         const size_t tile_bytes = ((size_t)n_splits * (size_t)G + 256 + 256) * sizeof(float);
-        const bool stage = tile_bytes <= (size_t)si::dev::for_queue(q).slm.budget_bytes / 2;
+        const bool stage = tile_bytes <= (size_t)dp.slm.budget_bytes / 2;
         if (stage) {
             // Loader roles per output dimension: as many as the card's max
             // work-group allows (1024 threads -> L=16 for G=64 on A770; 512 ->
             // L=8), capped at 16.  More roles stream the partial tile with
             // more parallel memory-level loaders; role 0 still owns the exact
             // sequential accumulation.
-            const int L = std::min(16, std::max(1, max_wg / G));
+            const int L = std::min(std::max(1, dp.attn.combine_loaders_max), std::max(1, max_wg / G));
             const int nl = n_splits;
             const size_t total = (size_t)n_rows * n_real * n_head * chunks * G * L;
             q.submit([&](handler & h) {

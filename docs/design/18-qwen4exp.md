@@ -1419,6 +1419,14 @@ does not exist either: rebalancing the map (`0-21/22-39`, `0-16/17-39`) measured
 | `PF_Q4_PLEFAULT=1` / `PF_Q4_PLEAPPLY_TIME=1` / `PF_Q4_PLEGPU_TIME=1` | off | PLE stage splits |
 | `PF_MOE_RT_ABL` / `PF_Q4_ABL_NOGEMV` / `PF_Q4_ABL_NOMIX` / `PF_Q4_ABL_NOEXP` / `PF_Q4_ABL_NOSH` | 0 | phase ablations for attribution (dense GEMV / mixer / routed experts / shared expert); **wrong output by design** |
 
+Round-6 的几何与开关默认已经移入 device profile：`shape.i8q_{fast,w2,w4,dn}_rb` 和
+`shape.i8q_{w2,w4}_rows_*` / `i8q_dn_max_rows` 控制 grouped-int8 GEMV 的行切分/阈值，
+`attn.dec_nsp_{min,depth_base,depth_div}` 与 `attn.combine_loaders_max` 控制 decode split
+与 combine loader，`moe.{down_hoist,rt_rank,rt_rank_max_experts,rt_rank_max_k,rt_csrpar}` 控制
+router/down 快路径，`decode.*` 是上述 fast-path 开关的每卡默认（A770 全开；Iris Xe 因
+512-thread WG 把 `i8q_fast_rb/w2_rb` 降到 16/8 并关闭 1024-thread 的 `i8q_w4_rb`）。
+所有同名 `PF_*` 环境变量仍可逐项覆盖，便于 A/B。
+
 内部诊断（默认关，只用于定位；不在上面的主线表里）：`PF_Q4_CAL_SAVE` /
 `PF_Q4_SM_SAVE`（保存校准/静态 slot map）、`PF_Q4_HOT_ONLY` / `PF_Q4_HOT_LAYERS` /
 `PF_Q4_HOTCHK`（hot-set 标定）、`PF_Q4_FFCMP_H` / `_MAP` / `_NATIVE`（routed-FFN oracle
