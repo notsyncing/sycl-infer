@@ -2541,3 +2541,89 @@ head-owned grid collapses 288 work-groups to ~20 and is expected to regress
 the 0.8 ms GEMV for a 0.4 ms rope launch); `attn_combine`+wo remains rejected
 (2.4x slower in `q4_mixer.cpp`).  Deferred-L2-norm was chosen over a
 128-channel-group GEMV grid for the same occupancy/bit-exactness reason.
+### Round-8 launch-fusion / prequantization residual (2026-12-19, qwen4exp 35B decode)
+
+Setup identical to Round-7 above: 2x Arc A770 16 GB, AOT Release
+(`-DSYCL_INFER_AOT=ON -DSYCL_INFER_AOT_DEVICE=acm-g10 -DDNNL_ROOT=/opt/intel/oneapi/dnnl/2026.1`),
+model `Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf`, layer map
+`0-19:gpu.0,20-39:gpu.1`, env
+`PF_PREFIX_CACHE=0 PF_HEAD_U4=0 PF_MOE_DOWN_I8=0 PF_Q4_DEC_GRAPH=0`,
+harness `dev/bench_tg.cpp` against `build-aot/libsycl_infer_core.a`, one process
+per cell under `flock /tmp/kilo_gpu.lock`, quiet windows (load < 4; the
+`%.2f` print was added to the gitignored harness for attribution).
+
+| cell (depth 512, tg32, reps1) | ms/tok | hash |
+|---|---:|---|
+| baseline (all three round-8 switches off) | 22.21 | `d9dad41601e82183` |
+| new default (all on) | 21.34 / 21.42 | `d9dad41601e82183` |
+| `PF_Q4_HC_PREQ=0` | 21.62 | `d9dad41601e82183` |
+| `PF_Q4_SHROUTER=0` | 21.69 | `d9dad41601e82183` |
+| `PF_Q4_SHFUSE_FAST=0` | 21.44 | `d9dad41601e82183` |
+
+| depth / tokens | baseline ms/tok | new ms/tok | hash (both) |
+|---|---:|---:|---|
+| 512 / tg32 | 22.21 | 21.34-21.42 | `d9dad41601e82183` |
+| 1024 / tg32 | 22.57 | 22.00 | `0d2b24dad5e83d3f` |
+
+Every cell is stream-identical to the baseline (bit-exact outputs; the
+built-in harness hash matches Round-7).  The default change is three bit-exact
+launch/prequantization paths plus the signed-dp4a/register-mix HC-up kernel
+(no lossy change, no arithmetic reassociation):
+
+* **HC combine+norm prequantizes the down activation** (`decode.hc_combine_quant`
+  profile field, `PF_Q4_HC_PREQ` override; A770 default on, Iris Xe/Arc 140V
+  default off until measured; gated to the fixed `n_embd=2048, hc=4` geometry
+  with a 1024-thread work-group).  `q4_hc_combine_norm_quant_launch` adds the
+  grouped-int8 quantization to the existing combine+norm final store pass
+  (sub-groups already own one 32-value group, max is exact) and
+  `q4_hc_down_quant_launch` runs the signed-dp4a vsplit `<8,4>` HC down from the
+  8.5 KB `xq/asa` in L2 with no SLM activation copy, no quantizer phase and no
+  first barrier (SLM only the 8 KB exchange plane).  A770 probe: down
+  26.3 -> 14.3 us/call, combine 10.9 -> 10.9 us, pair 26.5 -> 22.6 us/call,
+  80 calls/token; unit test `q4_hc_prequant` bit-exact (res/xn/lo 0 diff);
+  full decode -0.28 ms/token.
+* **Routed-router softmax launch carries the shared gate+up GEMV**
+  (`PF_Q4_SHROUTER`, default on).  The decode fused softmax/top-k/CSR kernel is
+  one 256-thread work-group (~14 us serial selection on a mostly idle card);
+  the launch now adds `ceil(2*n_ff/8)` = 128 extra 256-thread work-groups that
+  compute the shared gate+up with the same signed-dp4a grouped-int8 math
+  (bit-identical output).  Probe: a busy WG (18.8 us) + 128 shared WGs (16.0 us)
+  in one launch measures 18.6 us (fully hidden); bit-identical in
+  `test_moe_kernels` `router_shared` (ids/wts/logits/CSR/quant/gate+up); full
+  decode -0.35 ms/token.
+* **Shared expert uses the fast grouped-int8 launch**
+  (`PF_Q4_SHFUSE_FAST`, default from `decode.i8q_fast`).  `shared_gemms` calls
+  `gemm_i8_quant_group_fast` for gate+up and down with fallback to the W2/DN16
+  launch; bit-identical (`test_kernel_units_native` `i8_grp_shared_gu_fast` /
+  `i8_grp_shared_down_fast`); probe pair 23.2 -> 21.2 us/layer, full decode
+  -0.10 ms/token.
+* **HC up+mix+inject**: signed dp4a (no 0x80 XOR / xs plane) and register-only
+  gate-to-mix handoff (no `gate_s` SLM or second barrier), bit-identical;
+  probe 15.5 -> 15.0 us/call.  (Not separately switchable; it is the same
+  kernel's internal simplification.)
+
+**Explored and rejected in this scope (A770 probe unless noted).**
+
+* *Old `PF_Q4_FUSE_HCD` (combine+norm+down in one launch with 16 down WGs)*:
+  every down WG redundantly runs the full combine+norm+quant (32x/16x
+  activation traffic as the combine kernel); probe 57.1 us/call against 26.5-31.1 us for the separate combine+down pair
+  at the time (now 22.6 us with prequant), so it stays off.  A global-barrier single-launch combine+down would need all down WGs
+  co-resident and reset state for graph replay; not used.
+* *Shared expert custom/fused kernels*: W=1 gate/up (WG512, 64 WGs) 13.5-14.0
+  us vs 12.3-12.5 us fast launch; WG=256 RB16/RB32 variants 18.1/20.3 us
+  (RB8 16.0 us, hidden under the router selection); paired gate/up+swiglu+
+  quant (16 WGs of 1024, 15.6 us) + prequant down (8.0 us) is 23.5 us vs
+  21.2 us for the fast pair (neutral without removing the down launch); a
+  single-launch gate+up+down would need a 16-WG grid barrier (not used).
+  Shared-down-into-FFN-tail (`PF_Q4_FUSE_SHDN`) remains opt-in/no-win
+  (~30.0 vs 30.1 on the older baseline).
+* *Fusing HC combine/norm into the FFN tail or next down*: the tail's 512
+  work-groups cover only 4 columns each, so a per-stream norm reduction needs
+  cross-WG reduction; the old fused down already showed the combine-on-every-WG
+  cost.  Updating the residual inside the tail would only save the 40 KB
+  combine pass and complicate all three tail dtypes (measured projection
+  <0.05 ms/token); left as a separate launch with the prequantized pair above.
+* *HC up bank-conflict-free `sw_s` layout + float `asa_s`*: 15.35 vs 15.01 us
+  (no win; bank conflicts were not the limiter).
+* *Shared W1 gate/up* 13.5-14.0 us vs fast 12.3-12.5 us; *C32 WG1024 HC up*
+  15.4 vs V2 15.0 us.

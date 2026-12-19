@@ -519,6 +519,26 @@ sycl::event q4_hc_combine_down_launch(sycl::queue & q, const float * residual_in
                                       const float * block_out, const float * inject, const float * norm_w,
                                       float * xn_out, float * out, const int8_t * w8, const uint16_t * wsc, int K,
                                       int N, int n_embd, float eps, float post_silu_scale);
+// Fused decode HC sublayer prologue (second form): the residual combine, the
+// per-stream RMSNorm and the grouped-int8 activation quantization of the
+// normalized `xn` in one launch.  Writes the residual update, `out` (xn) and
+// the quantized activation (`xq` int8 [n_tok][hc][n_embd] and its per-32-group
+// f16 scales `asa`), bit-identical to q4_hc_combine_norm_launch followed by
+// the activation quantizer inside i8_grp_quant_gemv_launch.  The specialized
+// fixed geometry is the 35B decode (n_embd 2048, hc 4) at the profile-backed
+// work-group width; the caller falls back to the plain combine+norm when it
+// cannot use the prequantized down kernel.
+sycl::event q4_hc_combine_norm_quant_launch(sycl::queue & q, float * residual, const float * block_out,
+                                            const float * inject, const float * norm_w, float * out, int8_t * xq,
+                                            uint16_t * asa, int n_tok, int n_embd, int hc, float eps);
+// Fused HC down from the prequantized activation `xq`/`asa` produced by
+// q4_hc_combine_norm_quant_launch: K = 8192 (hc 4 x n_embd 2048), N = 256,
+// one token, post-silu epilogue.  Bit-identical to the signed-dp4a warp-split
+// HC down GEMV (`i8_grp_quant_gemv_launch` with post_silu_scale != 0) because
+// the activation quantization bits are produced by the combine kernel.  Returns
+// false (launching nothing) outside that geometry.
+bool q4_hc_down_quant_launch(sycl::queue & q, const int8_t * xq, const uint16_t * asa, const int8_t * w8,
+                             const uint16_t * wsc, float * out, int K, int N, float post_silu_scale);
 sycl::event q4_silu_scale_launch(sycl::queue & q, float * x, int n, float scale);
 // K is not a multiple of 256 (the HC up projection's 320): the ordinary GEMV
 // works in 256-value superblocks and would drop the tail.
@@ -844,7 +864,11 @@ bool moe_router_launch(sycl::queue & q, const void * gate_inp, uint32_t gp_type,
                        uint16_t * asa = nullptr, float * xs = nullptr, int32_t * off = nullptr,
                        int32_t * cur = nullptr, int32_t * active = nullptr, int32_t * nactive = nullptr,
                        int32_t * pair = nullptr, int n_pairs = 0, const void * shexp_gate = nullptr,
-                       uint32_t shexp_type = 0, float * sgate = nullptr, int32_t * pos = nullptr);
+                       uint32_t shexp_type = 0, float * sgate = nullptr, int32_t * pos = nullptr,
+                       const int8_t * sh_wg = nullptr, const uint16_t * sh_wgsc = nullptr,
+                       const int8_t * sh_wu = nullptr, const uint16_t * sh_wusc = nullptr,
+                       float * sh_out = nullptr, int sh_nseg = 0, int sh_K = 0,
+                       bool * shared_done = nullptr);
 // Opt-in multi-partial softmax + top-k over PRECOMPUTED per-token logits.  The
 // single-work-group fused path in moe_router_launch is the default; this is only
 // called from there when PF_MOE_TOPK_SPLIT selects S in {2,4,8}.  `split <= 1`

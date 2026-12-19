@@ -126,7 +126,7 @@ static void profile_values(const char * who, const dev::profile & p, int row_gem
 // Round-6 decode profile fields: geometry is per-card (Iris has 512-thread WGs)
 // while the measured feature defaults are pinned for every card.
 static void decode_profile_values(const char * who, const dev::profile & p, int fast_rb, int w2_rb, int w4_rb,
-                                  int dn_rb, int hc_wg) {
+                                  int dn_rb, int hc_wg, int hc_cq) {
     expect_int((std::string(who) + " shape.i8q_fast_rb").c_str(), p.shape.i8q_fast_rb, fast_rb);
     expect_int((std::string(who) + " shape.i8q_w2_rb").c_str(), p.shape.i8q_w2_rb, w2_rb);
     expect_int((std::string(who) + " shape.i8q_w4_rb").c_str(), p.shape.i8q_w4_rb, w4_rb);
@@ -169,6 +169,7 @@ static void decode_profile_values(const char * who, const dev::profile & p, int 
     expect_int((std::string(who) + " decode.gdn_precomp").c_str(), p.decode.gdn_precomp, 1);
     expect_int((std::string(who) + " decode.device_info").c_str(), p.decode.device_info, 1);
     expect_int((std::string(who) + " decode.gdn_conv_gemv_fuse").c_str(), p.decode.gdn_conv_gemv_fuse, 1);
+    expect_int((std::string(who) + " decode.hc_combine_quant").c_str(), p.decode.hc_combine_quant, hc_cq);
     if (p.shape.i8q_fast_rb != 16 && p.shape.i8q_fast_rb != 32) {
         fprintf(stderr, "FAIL %s shape.i8q_fast_rb=%d is not an instantiated tile\n", who, p.shape.i8q_fast_rb);
         g_fail++;
@@ -233,10 +234,10 @@ int main() {
     // The unclaimed card is a copy of the A770 row, new fields included.
     profile_values("unknown", dev::unknown_profile(), 0, 1, 0, 128, 0, 70, 64, 0, 0, 1, 1, 1, 1);
     printf("round-6 decode profile fields\n");
-    decode_profile_values("arc_a770", dev::for_name(a770), 32, 16, 8, 16, 1024);
-    decode_profile_values("iris_xe", dev::for_name(iris), 16, 8, 0, 16, 512);
-    decode_profile_values("arc_140v", dev::for_name(arc140v), 32, 16, 8, 16, 1024);
-    decode_profile_values("unknown", dev::unknown_profile(), 32, 16, 8, 16, 1024);
+    decode_profile_values("arc_a770", dev::for_name(a770), 32, 16, 8, 16, 1024, 1);
+    decode_profile_values("iris_xe", dev::for_name(iris), 16, 8, 0, 16, 512, 0);
+    decode_profile_values("arc_140v", dev::for_name(arc140v), 32, 16, 8, 16, 1024, 0);
+    decode_profile_values("unknown", dev::unknown_profile(), 32, 16, 8, 16, 1024, 1);
     // ...with its hardware facts zeroed, so a derived quantity cannot look
     // plausibly right on a card nobody profiled.
     if (dev::unknown_profile().hw.compute_units != 0 || dev::unknown_profile().hw.has_dpas != -1) {

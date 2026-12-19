@@ -661,6 +661,76 @@ static void test_q4_hc_combine_down(queue & q) {
 }
 
 // ---------------------------------------------------------------------------
+static void test_q4_hc_prequant(queue & q) {
+    // Fused combine+norm+quant produces the activation for the prequantized
+    // HC down: bit-identical to combine_norm + the grouped-int8 down GEMV.
+    if ((int)q.get_device().get_info<sycl::info::device::max_work_group_size>() < 1024) {
+        std::printf("%-32s SKIP (needs a 1024-thread work-group)\n", "q4_hc_combine_norm_quant");
+        return;
+    }
+    const int hc = 4, n_embd = 2048, hc_dim = hc * n_embd, N = 256, K = hc_dim, ng = K / 32;
+    std::vector<float> res_in((size_t)hc_dim), block((size_t)n_embd), inject((size_t)hc);
+    std::vector<float> normw((size_t)hc_dim), xn_ref((size_t)hc_dim), xn_new((size_t)hc_dim);
+    for (size_t i = 0; i < res_in.size(); i++) res_in[i] = rnd((int)i + 400) * 0.5f;
+    for (size_t i = 0; i < block.size(); i++) block[i] = rnd((int)i + 500) * 0.5f;
+    for (int i = 0; i < 32; i++) block[(size_t)i] = 0.f; // exercises the mx == 0 group scale
+    for (size_t i = 0; i < inject.size(); i++) inject[i] = rnd((int)i + 600);
+    for (size_t i = 0; i < normw.size(); i++) normw[i] = 0.3f + 0.05f * (float)(i % 7);
+    std::vector<int8_t> w8((size_t)N * K);
+    std::vector<uint16_t> wsc((size_t)ng * N);
+    for (size_t i = 0; i < w8.size(); i++) {
+        const int v = (int)(rnd((int)i + 2700) * 63.f);
+        w8[i] = (int8_t)std::max(-127, std::min(127, v));
+    }
+    for (size_t i = 0; i < wsc.size(); i++) wsc[i] = ggml_float_to_half(0.001f + 0.0001f * (float)(i % 13));
+    const float eps = 1e-6f, post_silu_scale = 0.25f;
+
+    float * d_rold = dev<float>(q, res_in.size()), *d_rnew = dev<float>(q, res_in.size());
+    float * d_blk = dev<float>(q, block.size()), *d_inj = dev<float>(q, inject.size());
+    float * d_nw = dev<float>(q, normw.size());
+    float * d_xn_old = dev<float>(q, xn_ref.size()), *d_xn_new = dev<float>(q, xn_ref.size());
+    float * d_lo_old = dev<float>(q, N), *d_lo_new = dev<float>(q, N);
+    int8_t * d_xq = dev<int8_t>(q, (size_t)hc_dim);
+    uint16_t * d_asa = dev<uint16_t>(q, (size_t)hc_dim / 32);
+    int8_t * d_w8 = dev<int8_t>(q, w8.size());
+    uint16_t * d_wsc = dev<uint16_t>(q, wsc.size());
+    up(q, d_rold, res_in); up(q, d_rnew, res_in);
+    up(q, d_blk, block); up(q, d_inj, inject); up(q, d_nw, normw);
+    up(q, d_w8, w8); up(q, d_wsc, wsc);
+
+    // Reference: combine+norm followed by the profile's signed-dp4a down GEMV
+    // (post-silu), the path the fused launcher replaces.
+    q4_hc_combine_norm_launch(q, d_rold, d_blk, d_inj, d_nw, d_xn_old, 1, n_embd, hc, eps).wait();
+    i8_grp_seg seg{};
+    seg.w8 = d_w8; seg.wsc = d_wsc; seg.n_rows = N; seg.out = d_lo_old; seg.out_stride = N;
+    seg.alpha = 1.0f; seg.residual = nullptr;
+    i8_grp_quant_gemv_launch(q, &seg, 1, N, d_xn_old, nullptr, K, post_silu_scale);
+    q.wait();
+
+    // New: combine+norm+quant, then down from the prequantized activation.
+    q4_hc_combine_norm_quant_launch(q, d_rnew, d_blk, d_inj, d_nw, d_xn_new, d_xq, d_asa, 1, n_embd, hc, eps).wait();
+    const bool launched = q4_hc_down_quant_launch(q, d_xq, d_asa, d_w8, d_wsc, d_lo_new, K, N, post_silu_scale);
+    q.wait();
+    if (!launched) {
+        std::printf("%-32s FAIL (down launcher declined geometry)\n", "q4_hc_combine_norm_quant");
+        g_fail++;
+        return;
+    }
+    std::vector<float> rold(res_in.size()), rnew(res_in.size()), xnold(xn_ref.size()), xnnew(xn_ref.size());
+    std::vector<float> loold(N), lonew(N);
+    down(q, rold, d_rold); down(q, rnew, d_rnew);
+    down(q, xnold, d_xn_old); down(q, xnnew, d_xn_new);
+    down(q, loold, d_lo_old); down(q, lonew, d_lo_new);
+    check_f32("q4_hc_prequant res", rnew, rold, 0.0, 0.0);
+    check_f32("q4_hc_prequant xn", xnnew, xnold, 0.0, 0.0);
+    check_f32("q4_hc_prequant lo", lonew, loold, 0.0, 0.0);
+
+    free(d_rold, q); free(d_rnew, q); free(d_blk, q); free(d_inj, q); free(d_nw, q);
+    free(d_xn_old, q); free(d_xn_new, q); free(d_lo_old, q); free(d_lo_new, q);
+    free(d_xq, q); free(d_asa, q); free(d_w8, q); free(d_wsc, q);
+}
+
+// ---------------------------------------------------------------------------
 static void test_mtp_capture_argmax(queue & q) {
     const int n_rows = 3, n = 41;
     std::vector<float> src((size_t)n_rows * n);
@@ -1152,6 +1222,7 @@ int main() {
         test_q4_hc_fused(q);
         test_q4_hc_up_mix_inject(q);
         test_q4_hc_combine_down(q);
+        test_q4_hc_prequant(q);
         test_moe_reduce_gate_combine(q);
         test_mtp_capture_argmax(q);
         test_w4_split(q);

@@ -1759,6 +1759,73 @@ static void test_q4_gdn_conv_gemv(queue & q) {
     free(pbt_got, q); free(pg_got, q);
     free(st_ref, q); free(st_got, q); free(att_ref, q); free(att_got, q); free(dinfo, q);
 }
+// Shared-expert 35B decode shapes: the fast grouped-int8 launch must be
+// bit-identical to the W2/DN16 production launch it replaces.
+static void test_i8_shared_fast(queue & q) {
+    {
+        const int K = 2048, N = 512;
+        std::vector<int8_t> w0((size_t)N * K), w1((size_t)N * K);
+        std::vector<uint16_t> sc0((size_t)(K / 32) * N), sc1((size_t)(K / 32) * N);
+        std::vector<float> x(K);
+        for (size_t i = 0; i < w0.size(); i++) {
+            w0[i] = (int8_t)((int)((i * 29 + 7) % 251) - 125);
+            w1[i] = (int8_t)((int)((i * 13 + 3) % 251) - 125);
+        }
+        for (size_t i = 0; i < sc0.size(); i++) {
+            sc0[i] = ggml_float_to_half(0.002f + 0.0001f * (float)(i % 17));
+            sc1[i] = ggml_float_to_half(0.0015f + 0.0002f * (float)(i % 13));
+        }
+        for (int i = 0; i < K; i++) x[i] = rnd(i + 8200) * 1.5f;
+        int8_t * dw0 = dev<int8_t>(q, w0.size()), *dw1 = dev<int8_t>(q, w1.size());
+        uint16_t * dsc0 = dev<uint16_t>(q, sc0.size()), *dsc1 = dev<uint16_t>(q, sc1.size());
+        float * dx = dev<float>(q, x.size());
+        float * a0 = dev<float>(q, N), *a1 = dev<float>(q, N), *b0 = dev<float>(q, N), *b1 = dev<float>(q, N);
+        up(q, dw0, w0); up(q, dw1, w1); up(q, dsc0, sc0); up(q, dsc1, sc1); up(q, dx, x);
+        i8_grp_seg sa[2] = {{dw0, dsc0, N, a0, N, 1.f, nullptr}, {dw1, dsc1, N, a1, N, 1.f, nullptr}};
+        i8_grp_seg sb[2] = {{dw0, dsc0, N, b0, N, 1.f, nullptr}, {dw1, dsc1, N, b1, N, 1.f, nullptr}};
+        setenv("PF_Q4_I8Q_FAST", "1", 1);
+        i8_grp_quant_gemv_launch(q, sa, 2, 2 * N, dx, nullptr, K);
+        i8_grp_quant_gemv_fast_launch(q, sb, 2, 2 * N, dx, nullptr, K);
+        q.wait();
+        std::vector<float> ga((size_t)2 * N), gb((size_t)2 * N);
+        q.memcpy(ga.data(), a0, (size_t)N * 4).wait();
+        q.memcpy(ga.data() + N, a1, (size_t)N * 4).wait();
+        q.memcpy(gb.data(), b0, (size_t)N * 4).wait();
+        q.memcpy(gb.data() + N, b1, (size_t)N * 4).wait();
+        size_t bad = 0;
+        for (int i = 0; i < 2 * N; i++) bad += std::memcmp(&ga[(size_t)i], &gb[(size_t)i], 4) != 0;
+        if (bad != 0) fail("i8_grp_shared_gu_fast", "not bit-identical");
+        else std::printf("%-32s n=%-4d bit-identical OK\n", "i8_grp_shared_gu_fast", 2 * N);
+        free(dw0, q); free(dw1, q); free(dsc0, q); free(dsc1, q); free(dx, q);
+        free(a0, q); free(a1, q); free(b0, q); free(b1, q);
+    }
+    {
+        const int K = 512, N = 2048;
+        std::vector<int8_t> w((size_t)N * K);
+        std::vector<uint16_t> sc((size_t)(K / 32) * N);
+        std::vector<float> x(K), upv(K);
+        for (size_t i = 0; i < w.size(); i++) w[i] = (int8_t)((int)((i * 31 + 5) % 251) - 125);
+        for (size_t i = 0; i < sc.size(); i++) sc[i] = ggml_float_to_half(0.002f + 0.00013f * (float)(i % 19));
+        for (int i = 0; i < K; i++) { x[i] = rnd(i + 8600) * 1.2f; upv[i] = rnd(i + 8700) * 0.8f; }
+        int8_t * dw = dev<int8_t>(q, w.size());
+        uint16_t * dsc = dev<uint16_t>(q, sc.size());
+        float * dx = dev<float>(q, K), *du = dev<float>(q, K);
+        float * a = dev<float>(q, N), *b = dev<float>(q, N);
+        up(q, dw, w); up(q, dsc, sc); up(q, dx, x); up(q, du, upv);
+        i8_grp_seg sa{dw, dsc, N, a, N, 1.f, nullptr}, sb{dw, dsc, N, b, N, 1.f, nullptr};
+        i8_grp_quant_gemv_launch(q, &sa, 1, N, dx, du, K);
+        i8_grp_quant_gemv_fast_launch(q, &sb, 1, N, dx, du, K);
+        q.wait();
+        std::vector<float> ga(N), gb(N);
+        q.memcpy(ga.data(), a, (size_t)N * 4).wait();
+        q.memcpy(gb.data(), b, (size_t)N * 4).wait();
+        size_t bad = 0;
+        for (int i = 0; i < N; i++) bad += std::memcmp(&ga[(size_t)i], &gb[(size_t)i], 4) != 0;
+        if (bad != 0) fail("i8_grp_shared_down_fast", "not bit-identical");
+        else std::printf("%-32s n=%-4d bit-identical OK\n", "i8_grp_shared_down_fast", N);
+        free(dw, q); free(dsc, q); free(dx, q); free(du, q); free(a, q); free(b, q);
+    }
+}
 
 int main() {
     try {
@@ -1773,6 +1840,7 @@ int main() {
         test_cb4(q);
         test_i8grp(q);
         test_i8grp_split(q);
+        test_i8_shared_fast(q);
         test_expand_cache(q);
         test_q4_mixer_gdn(q);
         test_q4_gdn_conv_gemv(q);

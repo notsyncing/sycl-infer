@@ -47,6 +47,10 @@ struct qwen4exp_state {
         // host-USM pointer costs a PCIe read per work-group.
         step_info * info_dev = nullptr;
         float * gdn_bg = nullptr; // [2][R][n_heads] precomputed GDN beta*sigmoid and gate
+        // HC combine+norm -> prequantized down: the normalized activation's
+        // int8 values and f16 per-32-group scales for one token's hc*n_embd.
+        int8_t * hc_xq = nullptr;
+        uint16_t * hc_asa = nullptr;
     };
     std::vector<q4_bufs> q4b_;
     float * q4_host_res_ = nullptr; // host staging for a partition handoff

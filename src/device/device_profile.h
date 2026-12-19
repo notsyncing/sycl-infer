@@ -420,6 +420,11 @@ struct profile {
         // grouped-int8 GEMV row epilogue, deferring the q/k L2 norm to the
         // decode recurrence kernel.  Bit-exact; plain single-row decode only.
         int gdn_conv_gemv_fuse;
+        // Fused decode HC combine+norm produces the quantized activation for
+        // a following prequantized HC-down kernel (removes the per-WG
+        // activation quantizer from the signed-dp4a down GEMV; bit-identical).
+        // MEASURED on A770 35B decode; 1024-thread work-groups only.
+        int hc_combine_quant;
     } decode;
 };
 

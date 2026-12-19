@@ -16,6 +16,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 #include <random>
 #include <vector>
@@ -510,6 +511,120 @@ static int test_decode_fusions(queue & q) {
     sycl::free(xs2, q);
     return fails;
 }
+// Router softmax/top-k+CSR launch with the shared-expert gate+up GEMV riding
+// as extra work-groups (PF_Q4_SHROUTER): ids/wts/logits/CSR and the shared
+// gate/up output must be bit-identical to the separate decode router launch
+// followed by i8_grp_quant_gemv_fast_launch.
+static int test_q4_router_shared(queue & q) {
+    unsetenv("PF_MOE_RT_WG");
+    unsetenv("PF_MOE_TOPK_SPLIT");
+    unsetenv("PF_MOE_RT_OLD");
+    unsetenv("PF_MOE_RT_CHK");
+    const int ne = 8, k = 2, emb = 64, nseg = 16;
+    std::mt19937 rng(998877);
+    std::uniform_real_distribution<float> uni(-1.f, 1.f);
+    std::vector<float> wr((size_t)ne * emb), x(emb);
+    for (auto & v : wr) v = uni(rng) * 0.2f;
+    for (auto & v : x) v = uni(rng);
+    std::vector<int8_t> wg((size_t)nseg * emb), wu((size_t)nseg * emb);
+    std::vector<uint16_t> wsgc((size_t)(emb / 32) * nseg), wusc((size_t)(emb / 32) * nseg);
+    for (auto & v : wg) v = (int8_t)((int)(rng() % 251) - 125);
+    for (auto & v : wu) v = (int8_t)((int)(rng() % 251) - 125);
+    for (auto & v : wsgc) v = ggml_float_to_half(0.001f + 0.0005f * (float)(rng() % 7));
+    for (auto & v : wusc) v = ggml_float_to_half(0.001f + 0.0005f * (float)(rng() % 7));
+
+    float * d_wr = (float *)malloc_device(wr.size() * 4, q);
+    float * d_x = (float *)malloc_device(x.size() * 4, q);
+    float * d_log = (float *)malloc_device(ne * 4, q);
+    float * d_log2 = (float *)malloc_device(ne * 4, q);
+    float * d_wt = (float *)malloc_device(k * 4, q);
+    float * d_wt2 = (float *)malloc_device(k * 4, q);
+    int32_t * d_id = (int32_t *)malloc_device(k * 4, q);
+    int32_t * d_id2 = (int32_t *)malloc_device(k * 4, q);
+    int32_t * d_off = (int32_t *)malloc_device((ne + 1) * 4, q);
+    int32_t * d_off2 = (int32_t *)malloc_device((ne + 1) * 4, q);
+    int32_t * d_cur = (int32_t *)malloc_device(ne * 4, q);
+    int32_t * d_cur2 = (int32_t *)malloc_device(ne * 4, q);
+    int32_t * d_act = (int32_t *)malloc_device((ne + 1) * 4, q);
+    int32_t * d_act2 = (int32_t *)malloc_device((ne + 1) * 4, q);
+    int32_t * d_na = (int32_t *)malloc_device(4, q);
+    int32_t * d_na2 = (int32_t *)malloc_device(4, q);
+    int32_t * d_pair = (int32_t *)malloc_device(k * 4, q);
+    int32_t * d_pair2 = (int32_t *)malloc_device(k * 4, q);
+    int32_t * d_pos = (int32_t *)malloc_device(k * 4, q);
+    int32_t * d_pos2 = (int32_t *)malloc_device(k * 4, q);
+    int8_t * d_xq = (int8_t *)malloc_device(emb, q);
+    int8_t * d_xq2 = (int8_t *)malloc_device(emb, q);
+    uint16_t * d_asa = (uint16_t *)malloc_device((emb / 32) * 2, q);
+    uint16_t * d_asa2 = (uint16_t *)malloc_device((emb / 32) * 2, q);
+    float * d_xs = (float *)malloc_device((emb / 32) * 4, q);
+    float * d_xs2 = (float *)malloc_device((emb / 32) * 4, q);
+    int8_t * d_wg = (int8_t *)malloc_device(wg.size(), q);
+    int8_t * d_wu = (int8_t *)malloc_device(wu.size(), q);
+    uint16_t * d_wsgc = (uint16_t *)malloc_device(wsgc.size() * 2, q);
+    uint16_t * d_wusc = (uint16_t *)malloc_device(wusc.size() * 2, q);
+    float * d_sh = (float *)malloc_device(2 * nseg * 4, q);
+    float * d_sh_ref = (float *)malloc_device(2 * nseg * 4, q);
+    q.memcpy(d_wr, wr.data(), wr.size() * 4);
+    q.memcpy(d_x, x.data(), x.size() * 4);
+    q.memcpy(d_wg, wg.data(), wg.size());
+    q.memcpy(d_wu, wu.data(), wu.size());
+    q.memcpy(d_wsgc, wsgc.data(), wsgc.size() * 2);
+    q.memcpy(d_wusc, wusc.data(), wusc.size() * 2);
+    q.wait();
+
+    // Reference: separate router + shared gate/up.
+    moe_router_launch(q, d_wr, GGML_TYPE_F32, d_x, emb, 1, emb, ne, k, d_log, d_id, d_wt, d_x, emb, d_xq, d_asa,
+                      d_xs, d_off, d_cur, d_act, d_na, d_pair, k, nullptr, 0, nullptr, d_pos);
+    i8_grp_seg segs[2] = {{d_wg, d_wsgc, nseg, d_sh_ref, nseg, 1.f, nullptr},
+                          {d_wu, d_wusc, nseg, d_sh_ref + nseg, nseg, 1.f, nullptr}};
+    i8_grp_quant_gemv_fast_launch(q, segs, 2, 2 * nseg, d_x, nullptr, emb, 0.f);
+    q.wait();
+
+    // Fused: router decode launch carries the shared gate+up work-groups.
+    bool shared_done = false;
+    moe_router_launch(q, d_wr, GGML_TYPE_F32, d_x, emb, 1, emb, ne, k, d_log2, d_id2, d_wt2, d_x, emb, d_xq2,
+                      d_asa2, d_xs2, d_off2, d_cur2, d_act2, d_na2, d_pair2, k, nullptr, 0, nullptr, d_pos2, d_wg,
+                      d_wsgc, d_wu, d_wusc, d_sh, nseg, emb, &shared_done);
+    q.wait();
+    int fails = 0;
+    if (!shared_done) {
+        printf("router_shared: FAIL fused branch not taken\n");
+        return 1;
+    }
+    std::vector<float> l1(ne), l2(ne), w1(k), w2(k), sh1(2 * nseg), sh2(2 * nseg), xs1(emb / 32), xs2(emb / 32);
+    std::vector<int32_t> i1(k), i2(k), p1(k), p2(k), o1(ne + 1), o2(ne + 1), c1(ne), c2(ne), a1(ne + 1), a2(ne + 1),
+            pos1(k), pos2(k);
+    int32_t n1 = 0, n2 = 0;
+    q.memcpy(l1.data(), d_log, ne * 4).wait(); q.memcpy(l2.data(), d_log2, ne * 4).wait();
+    q.memcpy(w1.data(), d_wt, k * 4).wait(); q.memcpy(w2.data(), d_wt2, k * 4).wait();
+    q.memcpy(i1.data(), d_id, k * 4).wait(); q.memcpy(i2.data(), d_id2, k * 4).wait();
+    q.memcpy(o1.data(), d_off, (ne + 1) * 4).wait(); q.memcpy(o2.data(), d_off2, (ne + 1) * 4).wait();
+    q.memcpy(c1.data(), d_cur, ne * 4).wait(); q.memcpy(c2.data(), d_cur2, ne * 4).wait();
+    q.memcpy(a1.data(), d_act, (ne + 1) * 4).wait(); q.memcpy(a2.data(), d_act2, (ne + 1) * 4).wait();
+    q.memcpy(&n1, d_na, 4).wait(); q.memcpy(&n2, d_na2, 4).wait();
+    q.memcpy(p1.data(), d_pair, k * 4).wait(); q.memcpy(p2.data(), d_pair2, k * 4).wait();
+    q.memcpy(pos1.data(), d_pos, k * 4).wait(); q.memcpy(pos2.data(), d_pos2, k * 4).wait();
+    q.memcpy(sh1.data(), d_sh_ref, 2 * nseg * 4).wait(); q.memcpy(sh2.data(), d_sh, 2 * nseg * 4).wait();
+    q.memcpy(xs1.data(), d_xs, (emb / 32) * 4).wait(); q.memcpy(xs2.data(), d_xs2, (emb / 32) * 4).wait();
+    if (l1 != l2) { printf("router_shared: FAIL logits\n"); fails++; }
+    if (w1 != w2) { printf("router_shared: FAIL wts\n"); fails++; }
+    if (i1 != i2) { printf("router_shared: FAIL ids\n"); fails++; }
+    bool csr_ok = (o1 == o2) && (c1 == c2) && (p1 == p2) && (pos1 == pos2) && (n1 == n2)
+                  && (n1 >= 0 && n1 <= ne && a1[n1] == -1 && a2[n2] == -1);
+    for (int j = 0; csr_ok && j < n1; j++) {
+        csr_ok = a1[j] == a2[j];
+    }
+    if (!csr_ok) {
+        printf("router_shared: FAIL CSR n=%d/%d\n", n1, n2);
+        fails++;
+    }
+    if (memcmp(sh1.data(), sh2.data(), 2 * nseg * 4) != 0) { printf("router_shared: FAIL shared gate/up\n"); fails++; }
+    if (xs1 != xs2) { printf("router_shared: FAIL xs\n"); fails++; }
+    if (!fails) printf("router_shared                   n=%d bit-identical OK\n", 2 * nseg);
+    return fails;
+}
+
 int main(int argc, char ** argv) {
     // n_expert is deliberately not a multiple of 32 or a power of two, so the
     // router's warp-per-expert chunking, the softmax's tail and the top-k's
@@ -988,6 +1103,7 @@ int main(int argc, char ** argv) {
         free(dq, q);
     }
 
+    fails += test_q4_router_shared(q);
     printf(fails ? "MOE KERNELS: %d FAILURES\n" : "all MoE kernel stages OK\n", fails);
     return fails ? 1 : 0;
 }

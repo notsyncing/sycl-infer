@@ -239,6 +239,10 @@ static const profile iris_xe = {
         .gdn_precomp = 1,
         .device_info = 1,
         .gdn_conv_gemv_fuse = 1,
+        // Unmeasured here: the prequantized HC down kernel needs a 1024-thread
+        // work-group (Iris Xe has 512; Xe2 is unmeasured), so off until an A/B
+        // on this card; env PF_Q4_HC_PREQ=1 forces it where WG1024 exists.
+        .hc_combine_quant = 0,
     },
 };
 

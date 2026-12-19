@@ -100,7 +100,10 @@ void engine::q4_alloc() {
         b.router_wts = F((size_t)R * hp.n_expert_used);
         b.info_dev = (step_info *)dev_alloc_on((int)d, sizeof(step_info));
         b.gdn_bg = F((size_t)2 * (size_t)R * (size_t)std::max(1, hp.dt_rank));
-        if (!b.res || !b.res_alt || !b.xn || !b.gate || !b.segs || !b.info_dev || !b.gdn_bg) {
+        b.hc_xq = (int8_t *)dev_alloc_on((int)d, (size_t)hc_dim);
+        b.hc_asa = (uint16_t *)dev_alloc_on((int)d, (size_t)(hc_dim / 32) * sizeof(uint16_t));
+        if (!b.res || !b.res_alt || !b.xn || !b.gate || !b.segs || !b.info_dev || !b.gdn_bg || !b.hc_xq
+            || !b.hc_asa) {
             throw std::runtime_error("qwen4exp: q4 activation allocation failed");
         }
     }
@@ -1105,12 +1108,19 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
     // not recording and must not be touched here.
     std::vector<char> q4_info_on((size_t)q4_gs_nd, 0);
     std::vector<char> q4_gdnpre_on((size_t)q4_gs_nd, 0);
+    std::vector<char> q4_hcq_on((size_t)q4_gs_nd, 0);
     for (int d = 0; d < q4_gs_nd; d++) {
         sycl::queue & qs = dev_queue(d);
         const si::dev::profile & dpr = si::dev::for_queue(qs);
         q4_info_on[(size_t)d] = si::dev::profile_flag(qs, "PF_Q4_DINFO", dpr.decode.device_info != 0) ? 1 : 0;
         q4_gdnpre_on[(size_t)d] =
                 si::dev::profile_flag(qs, "PF_Q4_GDN_PRE", dpr.decode.gdn_precomp != 0) ? 1 : 0;
+        // The prequantized HC down kernel is a 1024-thread-work-group shape;
+        // clamp the profile default (and the env override) to the device's
+        // actual maximum so a 512-thread part falls back to the normal path.
+        q4_hcq_on[(size_t)d] = si::dev::profile_flag(qs, "PF_Q4_HC_PREQ", dpr.decode.hc_combine_quant != 0)
+                                       && si::dev::wg_clamped_for_queue(qs, 1024) >= 1024
+                               ? 1 : 0;
         if (q4_info_on[(size_t)d] && !is_cpu(d) && (!cap || (cap_ph && cap_ph->dev == d))
             && (size_t)d < q4x_.q4b_.size() && q4x_.q4b_[(size_t)d].info_dev) {
             qs.memcpy(q4x_.q4b_[(size_t)d].info_dev, inf, sizeof(step_info));
@@ -1891,6 +1901,9 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
         const float * norm = nullptr;
     };
     hc_combine_pending hc_pend;
+    // Per-device flag: the last hc_combine produced the prequantized activation
+    // in b.hc_xq/b.hc_asa for the immediately following hc_mix down GEMV.
+    std::vector<char> hc_q_ready((size_t)q4_gs_nd, 0);
     auto hc_mix = [&](int d, const hc_wt & H, float *& inject, hc_ph & ph, bool xn_ready = false) {
         qwen4exp_state::q4_bufs & b = buf(d);
         const int lowr = q4_hp(hp).hc_low_rank;
@@ -1965,18 +1978,40 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
         if (!hcd_done) {
             t0 = ph0(d);
             bool down_silu_fused = false;
+            const int dqc = (d >= 0 && d < (int)hc_q_ready.size()) ? d : 0;
+            const bool hcq_armed = (d >= 0 && d < (int)hc_q_ready.size()) ? (hc_q_ready[(size_t)d] != 0) : false;
             if (fuse_silu && mode == 0 && n_tok == 1 && dense_dnnl_dec && !is_cpu(d) && !abl_nogemv && lowr > 0
                 && H.down.K == hc_dim && H.down.N == lowr && (hc_dim % 32) == 0) {
                 dnnl_gemm * DF = dnnl_for(d);
                 const void * kf = dense_weight_key(d, H.down);
                 if (DF && kf) {
-                    const void * keys1[1] = {kf};
-                    const int n1[1] = {lowr};
-                    const float * o1[1] = {b.lo};
-                    const float * r1[1] = {nullptr};
-                    const float a1[1] = {1.0f};
-                    down_silu_fused = DF->gemm_i8_quant_group(b.xn, nullptr, keys1, n1, o1, r1, a1, 1, hc_dim, inv_hc);
+                    if (hcq_armed && q4_hcq_on.size() > (size_t)dqc && q4_hcq_on[(size_t)dqc] != 0) {
+                        const int8_t * w8 = nullptr;
+                        const uint16_t * wsc = nullptr;
+                        int wk = 0, wn = 0;
+                        if (DF->weight_i8_group_planes(kf, &w8, &wsc, &wk, &wn) && wk == hc_dim && wn == lowr
+                            && b.hc_xq && b.hc_asa
+                            && q4_hc_down_quant_launch(DQ(d), b.hc_xq, b.hc_asa, w8, wsc, b.lo, hc_dim, lowr, inv_hc)) {
+                            down_silu_fused = true;
+                        }
+                    }
+                    if (hcq_armed && d >= 0 && d < (int)hc_q_ready.size()) {
+                        hc_q_ready[(size_t)d] = 0;
+                    }
+                    if (!down_silu_fused) {
+                        const void * keys1[1] = {kf};
+                        const int n1[1] = {lowr};
+                        const float * o1[1] = {b.lo};
+                        const float * r1[1] = {nullptr};
+                        const float a1[1] = {1.0f};
+                        down_silu_fused =
+                                DF->gemm_i8_quant_group(b.xn, nullptr, keys1, n1, o1, r1, a1, 1, hc_dim, inv_hc);
+                    }
+                } else if (hcq_armed && d >= 0 && d < (int)hc_q_ready.size()) {
+                    hc_q_ready[(size_t)d] = 0;
                 }
+            } else if (hcq_armed && d >= 0 && d < (int)hc_q_ready.size()) {
+                hc_q_ready[(size_t)d] = 0;
             }
             if (!down_silu_fused) {
                 gemv(d, H.down, b.xn, hc_dim, b.lo, lowr, tb, nblocks);
@@ -2107,7 +2142,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
         inject = b.inj;
     };
     auto hc_combine = [&](int d, const float * inject, hc_ph & ph, const float * next_norm_w = nullptr,
-                          bool * xn_ready = nullptr) {
+                          bool * xn_ready = nullptr, const wt * next_down = nullptr) {
         qwen4exp_state::q4_bufs & b = buf(d);
         const double t0 = ph0(d);
         if (!is_cpu(d) && fuse_hcd_c && fuse_hcn && fuse_silu && next_norm_w && xn_ready && !cap && mode == 0
@@ -2130,10 +2165,36 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
         if (is_cpu(d)) {
             cpu_q4_hc_combine(b.res, b.block, inject, nullptr, n_tok, n_embd, hc);
         } else if (fuse_hcn && next_norm_w && xn_ready) {
-            sycl::event e = q4_hc_combine_norm_launch(DQ(d), b.res, b.block, inject, wf32(d, next_norm_w), b.xn,
-                                                      n_tok, n_embd, hc, hp.rms_eps);
-            if (hctime) {
-                hc_evs.emplace_back(3, e);
+            bool hcq_done = false;
+            if (q4_hcq_on.size() > (size_t)d && q4_hcq_on[(size_t)d] && next_down && mode == 0 && n_tok == 1
+                && dense_dnnl_dec && !abl_nogemv && hc == 4 && n_embd == 2048 && (hc_dim % 32) == 0 && b.hc_xq
+                && b.hc_asa) {
+                dnnl_gemm * DF = dnnl_for(d);
+                const void * kf = dense_weight_key(d, *next_down);
+                const int8_t * w8 = nullptr;
+                const uint16_t * wsc = nullptr;
+                int wk = 0, wn = 0;
+                if (DF && kf && DF->weight_i8_group_planes(kf, &w8, &wsc, &wk, &wn) && wk == hc_dim
+                    && wn == q4_hp(hp).hc_low_rank && w8 && wsc) {
+                    sycl::event e = q4_hc_combine_norm_quant_launch(DQ(d), b.res, b.block, inject,
+                                                                    wf32(d, next_norm_w), b.xn, b.hc_xq, b.hc_asa,
+                                                                    n_tok, n_embd, hc, hp.rms_eps);
+                    if (hctime) {
+                        hc_evs.emplace_back(3, e);
+                    }
+                    hc_q_ready[(size_t)d] = 1;
+                    hcq_done = true;
+                }
+            }
+            if (!hcq_done) {
+                sycl::event e = q4_hc_combine_norm_launch(DQ(d), b.res, b.block, inject, wf32(d, next_norm_w), b.xn,
+                                                          n_tok, n_embd, hc, hp.rms_eps);
+                if (hctime) {
+                    hc_evs.emplace_back(3, e);
+                }
+                if (hc_q_ready.size() > (size_t)d) {
+                    hc_q_ready[(size_t)d] = 0;
+                }
             }
             *xn_ready = true;
         } else {
@@ -2238,12 +2299,18 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
     // active, which is what the old code would have run.  PF_Q4_SHFUSE=0
     // restores quantize + one gemm per segment in the same binary.
     static const bool shfuse = si::env::i32("PF_Q4_SHFUSE", 1) != 0;
+    // PF_Q4_SHROUTER: fold the shared expert's gate+up GEMV into the router's
+    // decode softmax/top-k+CSR launch as extra work-groups, hiding it under
+    // the single-work-group serial selection (bit-identical fast grouped-int8
+    // math).  =0 restores the separate shared gate+up launch.
+    static const bool shrou_c = si::env::i32("PF_Q4_SHROUTER", 1) != 0;
     // PF_Q4_FUSE_SHDN: fuse the shared expert's down projection into the FFN
     // tail kernel when PF_Q4_SHOVER deferred it (decode M=1).  Bit-identical;
     // default off until measured.
     static const bool fuse_shdn_c = si::env::i32("PF_Q4_FUSE_SHDN", 0) != 0;
     auto shared_gemms = [&](int d, const layer_t & L, int ntok, float * mixed, moe_act & A,
-                            std::vector<sh_ev> * evs, bool allow_defer, bool * deferred) -> bool {
+                            std::vector<sh_ev> * evs, bool allow_defer, bool * deferred,
+                            bool gateup_done = false) -> bool {
         if (deferred) {
             *deferred = false;
         }
@@ -2257,18 +2324,34 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             ev_a = DQ(d).ext_oneapi_submit_barrier();
         }
         bool ok = false;
+        // PF_Q4_SHFUSE_FAST: route the shared expert's gate+up and down through
+        // the bit-identical fast grouped-int8 launch (signed dp4a, direct scale
+        // reads, RB=32 on 1024-thread cards: 35B A770 probe gate+up 14.2 -> 12.5
+        // us, down 9.3 -> 9.0 us, pair 23.2 -> 21.2 us/layer, outputs bit-identical).
+        // Default from decode.i8q_fast; =0 restores the W2/DN16 launch forms.
+        const bool shfast = si::dev::profile_flag(DQ(d), "PF_Q4_SHFUSE_FAST",
+                                                  si::dev::for_queue(DQ(d)).decode.i8q_fast != 0) != 0;
         const bool plain = !D->has_weight_w4(L.ffn_gate.data) && !D->has_weight_k5(L.ffn_gate.data)
                            && !D->has_weight_cb4(L.ffn_gate.data) && !D->has_weight_w4(L.ffn_up.data)
                            && !D->has_weight_k5(L.ffn_up.data) && !D->has_weight_cb4(L.ffn_up.data)
                            && !D->has_weight_w4(L.ffn_down.data) && !D->has_weight_k5(L.ffn_down.data)
                            && !D->has_weight_cb4(L.ffn_down.data);
         if (shfuse && ntok == 1 && plain && !si::env::flag("PF_I8_NOGEMV")) {
-            const void * k2[2] = {L.ffn_gate.data, L.ffn_up.data};
-            const int n2[2] = {hp.n_ff, hp.n_ff};
-            const float * o2[2] = {A.sh, A.sh + hp.n_ff};
-            const float * r2[2] = {nullptr, nullptr};
-            const float a2[2] = {1.0f, 1.0f};
-            if (D->gemm_i8_quant_group(mixed, nullptr, k2, n2, o2, r2, a2, 2, n_embd)) {
+            bool gu_ok = gateup_done;
+            if (!gu_ok) {
+                const void * k2[2] = {L.ffn_gate.data, L.ffn_up.data};
+                const int n2[2] = {hp.n_ff, hp.n_ff};
+                const float * o2[2] = {A.sh, A.sh + hp.n_ff};
+                const float * r2[2] = {nullptr, nullptr};
+                const float a2[2] = {1.0f, 1.0f};
+                if (shfast) {
+                    gu_ok = D->gemm_i8_quant_group_fast(mixed, nullptr, k2, n2, o2, r2, a2, 2, n_embd);
+                }
+                if (!gu_ok) {
+                    gu_ok = D->gemm_i8_quant_group(mixed, nullptr, k2, n2, o2, r2, a2, 2, n_embd);
+                }
+            }
+            if (gu_ok) {
                 const int8_t * dw8 = nullptr;
                 const uint16_t * dwsc = nullptr;
                 int dK = 0, dN = 0;
@@ -2284,7 +2367,14 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                     const float * o1[1] = {A.shout};
                     const float * r1[1] = {nullptr};
                     const float a1[1] = {1.0f};
-                    ok = D->gemm_i8_quant_group(A.sh, A.sh + hp.n_ff, k1, n1, o1, r1, a1, 1, hp.n_ff);
+                    bool dn_ok = false;
+                    if (shfast) {
+                        dn_ok = D->gemm_i8_quant_group_fast(A.sh, A.sh + hp.n_ff, k1, n1, o1, r1, a1, 1, hp.n_ff);
+                    }
+                    if (!dn_ok) {
+                        dn_ok = D->gemm_i8_quant_group(A.sh, A.sh + hp.n_ff, k1, n1, o1, r1, a1, 1, hp.n_ff);
+                    }
+                    ok = dn_ok;
                 }
             }
             // A failed fused call may have written A.sh; the unfused path
@@ -2969,7 +3059,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
         dbg_stats("block_attn", dev, b.block, (size_t)n_tok * n_embd, 0);
         const hc_wt & Hffn = q4_layer(L).hc_ffn;
         bool ffn_xn_ready = false;
-        hc_combine(dev, inj1, ph_ha, (!is_cpu(dev) && fuse_hcn) ? Hffn.norm : nullptr, &ffn_xn_ready);
+        hc_combine(dev, inj1, ph_ha, (!is_cpu(dev) && fuse_hcn) ? Hffn.norm : nullptr, &ffn_xn_ready, &Hffn.down);
         seg_mark(4, dev); // HC combine (attention residual)
         dbg_stats("hc_combine1", dev, b.res, (size_t)n_tok * hc_dim, hc);
 
@@ -3093,6 +3183,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             bool router_fused = false;
             bool sgate_ready = false;
             bool down_tail_fused = false;
+            bool sh_gateup_done = false;
             if (si::env::flag("PF_Q4_HOSTROUTER")) {
                 to_host(dev, q4x_.q4_host_mix_, b.mixed, (size_t)n_tok * n_embd * sizeof(float));
                 cpu_moe_route(q4x_.q4_host_mix_, n_embd, L.moe.gate_inp, L.moe.gate_inp_type, n_tok, n_embd, hp.n_expert, k,
@@ -3103,11 +3194,47 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                 const void * sgw = (fuse_ffn && mode == 0 && n_tok == 1 && !abl_nosh)
                                            ? wptr(dev, L.moe.gate_inp_shexp)
                                            : nullptr;
+                // Shared expert gate+up can ride as extra work-groups in the
+                // router's decode softmax/top-k+CSR launch (PF_Q4_SHROUTER).
+                // Only arm it under exactly the same conditions the separate
+                // shared_gemms path would accept; shared_done reports whether
+                // the decode-fused branch actually consumed it.
+                bool want_rsh = false;
+                const int8_t * rsh_wg = nullptr, * rsh_wu = nullptr;
+                const uint16_t * rsh_wgsc = nullptr, * rsh_wusc = nullptr;
+                if (shrou_c && shfuse && mode == 0 && n_tok == 1 && !abl_nosh
+                    && !si::env::flag("PF_Q4_NO_SHGPU") && si::env::i32("PF_Q4_SHOVER", 1) != 0
+                    && !si::env::flag("PF_I8_NOGEMV") && !is_cpu(dev) && fuse_rtq
+                    && !si::env::flag("PF_Q4_HOSTROUTER") && hp.n_ff > 0 && (n_embd % 32) == 0) {
+                    dnnl_gemm * RD = dnnl_for(dev);
+                    const bool rplain =
+                            RD && !RD->has_weight_w4(L.ffn_gate.data) && !RD->has_weight_k5(L.ffn_gate.data)
+                            && !RD->has_weight_cb4(L.ffn_gate.data) && !RD->has_weight_w4(L.ffn_up.data)
+                            && !RD->has_weight_k5(L.ffn_up.data) && !RD->has_weight_cb4(L.ffn_up.data)
+                            && !RD->has_weight_w4(L.ffn_down.data) && !RD->has_weight_k5(L.ffn_down.data)
+                            && !RD->has_weight_cb4(L.ffn_down.data);
+                    if (rplain && RD->has_weight(L.ffn_gate.data) && RD->has_weight(L.ffn_up.data)
+                        && RD->has_weight(L.ffn_down.data)) {
+                        int gK = 0, gN = 0, uK = 0, uN = 0;
+                        if (RD->weight_i8_group_planes(dense_weight_key(dev, L.ffn_gate), &rsh_wg, &rsh_wgsc,
+                                                       &gK, &gN)
+                            && RD->weight_i8_group_planes(dense_weight_key(dev, L.ffn_up), &rsh_wu, &rsh_wusc,
+                                                          &uK, &uN)
+                            && gK == n_embd && uK == n_embd && gN == hp.n_ff && uN == hp.n_ff && rsh_wg
+                            && rsh_wu && rsh_wgsc && rsh_wusc) {
+                            want_rsh = true;
+                        }
+                    }
+                }
                 if (fuse_rtq) {
-                    router_fused = moe_router_launch(qd, wptr(dev, L.moe.gate_inp), L.moe.gate_inp_type, b.mixed, n_embd,
-                                                     n_tok, n_embd, hp.n_expert, k, A.logits, ids_out, A.wts, b.mixed,
-                                                     n_embd, A.xq, A.asa, A.xs, A.off, A.cur, A.active, A.nact,
-                                                     A.pair, np, sgw, L.moe.gate_inp_shexp_type, b.lo, A.pos);
+                    router_fused = moe_router_launch(
+                            qd, wptr(dev, L.moe.gate_inp), L.moe.gate_inp_type, b.mixed, n_embd, n_tok, n_embd,
+                            hp.n_expert, k, A.logits, ids_out, A.wts, b.mixed, n_embd, A.xq, A.asa, A.xs, A.off,
+                            A.cur, A.active, A.nact, A.pair, np, sgw, L.moe.gate_inp_shexp_type, b.lo, A.pos,
+                            want_rsh ? rsh_wg : nullptr, want_rsh ? rsh_wgsc : nullptr,
+                            want_rsh ? rsh_wu : nullptr, want_rsh ? rsh_wusc : nullptr,
+                            want_rsh ? A.sh : nullptr, want_rsh ? hp.n_ff : 0, want_rsh ? n_embd : 0,
+                            &sh_gateup_done);
                 } else {
                     moe_router_launch(qd, wptr(dev, L.moe.gate_inp), L.moe.gate_inp_type, b.mixed, n_embd, n_tok,
                                       n_embd, hp.n_expert, k, A.logits, ids_out, A.wts, nullptr, 0, nullptr, nullptr,
@@ -3751,7 +3878,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                     const bool allow_defer =
                             fuse_shdn_c && fuse_ffn && !abl_noexp && mode == 0 && n_tok == 1;
                     sh_pre = shared_gemms(dev, L, n_tok, b.mixed, A, shtime ? &sh_evs : nullptr, allow_defer,
-                                          &sh_dn_deferred);
+                                          &sh_dn_deferred, sh_gateup_done);
                 }
                 // Wait for the gate/up (+ slot map) H2D here, not before
                 // quant_x: the CSR + activation-quantisation kernels were
@@ -4267,7 +4394,8 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                 }
             }
             bool next_xn = false;
-            hc_combine(dev, inj2, ph_hf, next_hc ? next_hc->norm : nullptr, &next_xn);
+            hc_combine(dev, inj2, ph_hf, next_hc ? next_hc->norm : nullptr, &next_xn,
+                       next_hc ? &next_hc->down : nullptr);
             carry_xn = next_xn;
             seg_mark(13, dev); // HC combine (ffn residual)
             dbg_stats("l_last", dev, b.res, (size_t)n_tok * hc_dim, hc);

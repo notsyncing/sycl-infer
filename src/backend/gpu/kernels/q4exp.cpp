@@ -160,6 +160,78 @@ static sycl::event hc_combine_norm_fixed_impl(queue & q, float * residual, const
     });
 }
 
+// Fixed-geometry combine + norm + grouped-int8 activation quantizer: the same
+// math and reduction order as hc_combine_norm_fixed_impl above, and in the
+// same final store pass each sub-group (which already holds one 32-value
+// group of one stream) computes the group max, f16 scale and int8 values that
+// i8_grp_quant_gemv_fast_impl's phase 1 would compute from the normalized xn.
+// The max is exact (order independent) and round/clamp/f16 conversion are
+// elementwise, so xq/asa are bit-identical to combine_norm + quantizer.
+template <int WG, int NEMBD, int HC_T>
+static sycl::event hc_combine_norm_quant_fixed_impl(queue & q, float * residual, const float * block_out,
+                                                    const float * inject, const float * w, float * out, int8_t * xq,
+                                                    uint16_t * asa, int n_tok, float eps) {
+    constexpr int NSG = WG / 32;
+    constexpr int ITERS = NEMBD / WG;
+    return q.submit([&](handler & h) {
+        local_accessor<float, 1> red(NSG, h);
+        h.parallel_for(nd_range<1>((size_t)n_tok * HC_T * WG, WG), [=](nd_item<1> it) {
+            const int g0 = (int)it.get_group(0);
+            const int i = g0 / HC_T;
+            const int s = g0 % HC_T;
+            const int tid = (int)it.get_local_id(0);
+            const sub_group sg = it.get_sub_group();
+            const int lane = (int)sg.get_local_linear_id();
+            const int sgi = (int)sg.get_group_linear_id();
+            float * rr = residual + ((size_t)i * HC_T + s) * NEMBD;
+            const float * br = block_out + (size_t)i * NEMBD;
+            const float wgt = 2.0f * si::kd::sigmoid_f(inject[(size_t)i * HC_T + s] / (float)HC_T);
+            const float * g = w + (size_t)s * NEMBD;
+            float * orow = out + ((size_t)i * HC_T + s) * NEMBD;
+            float ss = 0.f;
+            for (int k = tid; k < NEMBD; k += WG) {
+                const float x = rr[k] + br[k] * wgt;
+                rr[k] = x;
+                ss += x * x;
+            }
+            ss = reduce_over_group(sg, ss, plus<float>());
+            if (lane == 0) {
+                red[sgi] = ss;
+            }
+            it.barrier();
+            if (sgi == 0) {
+                float x = (lane < NSG && lane < 32) ? red[lane] : 0.f;
+                x = reduce_over_group(sg, x, plus<float>());
+                if (lane == 0) {
+                    red[0] = x;
+                }
+            }
+            it.barrier();
+            const float scale = 1.0f / sycl::sqrt(red[0] / (float)NEMBD + eps);
+            int8_t * xqr = xq + ((size_t)i * HC_T + s) * NEMBD;
+            uint16_t * asar = asa + ((size_t)i * HC_T + s) * (NEMBD / 32);
+#pragma unroll
+            for (int iter = 0; iter < ITERS; iter++) {
+                const int k = tid + iter * WG;
+                const float val = rr[k] * scale * g[k];
+                orow[k] = val;
+                const float mx = reduce_over_group(sg, sycl::fabs(val), sycl::maximum<float>());
+                const float sc = mx > 0.f ? mx / 127.0f : 1.0f;
+                const float inv = 1.0f / sc;
+                const int qi = (int)sycl::round(val * inv);
+                const int8_t qv = (int8_t)sycl::max(-127, sycl::min(127, qi));
+                xqr[k] = qv;
+                if (lane == 0) {
+                    sycl::half hsc(sc);
+                    uint16_t bits;
+                    __builtin_memcpy((void *)&bits, &hsc, sizeof(bits));
+                    asar[sgi + iter * NSG] = bits;
+                }
+            }
+        });
+    });
+}
+
 static inline float q4_h2f(uint16_t h) {
     sycl::half x;
     __builtin_memcpy((void *)&x, &h, sizeof(x));
@@ -504,6 +576,105 @@ sycl::event q4_hc_combine_norm_launch(queue & q, float * residual, const float *
         return hc_combine_norm_impl<512>(q, residual, block_out, inject, norm_w, out, n_tok, n_embd, hc, eps);
     }
     return hc_combine_norm_impl<256>(q, residual, block_out, inject, norm_w, out, n_tok, n_embd, hc, eps);
+}
+
+static inline float hc_up_h2f(uint16_t h);
+
+sycl::event q4_hc_combine_norm_quant_launch(queue & q, float * residual, const float * block_out, const float * inject,
+                                            const float * norm_w, float * out, int8_t * xq, uint16_t * asa, int n_tok,
+                                            int n_embd, int hc, float eps) {
+    const si::dev::profile & hdp = si::dev::for_queue(q);
+    const int want = si::dev::wg_clamped_for_queue(
+            q, si::dev::profile_int(q, "PF_Q4_HCN_WG", hdp.shape.hc_combine_wg));
+    if (n_embd == 2048 && hc == 4) {
+        if (want >= 1024) {
+            return hc_combine_norm_quant_fixed_impl<1024, 2048, 4>(q, residual, block_out, inject, norm_w, out, xq, asa,
+                                                                   n_tok, eps);
+        }
+        if (want >= 512) {
+            return hc_combine_norm_quant_fixed_impl<512, 2048, 4>(q, residual, block_out, inject, norm_w, out, xq, asa,
+                                                                  n_tok, eps);
+        }
+        return hc_combine_norm_quant_fixed_impl<256, 2048, 4>(q, residual, block_out, inject, norm_w, out, xq, asa,
+                                                              n_tok, eps);
+    }
+    // Other geometry: no quantized form; the caller gates on the fixed shape.
+    return q4_hc_combine_norm_launch(q, residual, block_out, inject, norm_w, out, n_tok, n_embd, hc, eps);
+}
+
+// HC down from the prequantized activation: the signed-dp4a warp-split kernel
+// (RB=8 rows/WG, W=4 warps/row, 1024-thread work-group, signed dp4a, direct
+// wsc reads) with the activation quantizer replaced by a copy of the caller's
+// xq/asa into SLM.  Same integer qd, same per-lane float accumulation order
+// and same sub-group reduction as i8_grp_quant_gemv_vsplit_signed_impl<8,4>,
+// so the output is bit-identical.
+static bool hc_down_quant_impl(queue & q, const int8_t * xq, const uint16_t * asa, const int8_t * w8,
+                               const uint16_t * wsc, float * out, int N, float post_silu_scale) {
+    constexpr int RB = 8;
+    constexpr int W = 4;
+    constexpr int K = 8192;
+    constexpr int NG = 256;
+    constexpr int TX = RB * W * 32;
+    if (!xq || !asa || !w8 || !wsc || !out || N != 256) {
+        return false;
+    }
+    const int nwg = N / RB;
+    q.submit([&](handler & h) {
+        local_accessor<int32_t, 1> exch((size_t)RB * NG, h);
+        h.parallel_for(nd_range<1>((size_t)nwg * TX, TX), [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+            const int lid = (int)it.get_local_id(0);
+            const int warp = lid / 32;
+            const int lane = lid % 32;
+            const int rloc = warp / W;
+            const int wi = warp % W;
+            const sub_group sg = it.get_sub_group();
+            const int row = (int)it.get_group(0) * RB + rloc;
+            // xq/asa are 8.5 KB and stay hot in L2 for all 32 work-groups;
+            // reading them directly (no per-WG SLM copy or staging barrier)
+            // measured 13.8 vs 18.1 us/call and frees the SLM budget so more
+            // work-groups are resident.
+            const int * xqg = reinterpret_cast<const int *>(xq);
+            if (row < N) {
+                const int8_t * wrow = w8 + (size_t)row * K;
+                for (int g = wi * 32 + lane; g < NG; g += W * 32) {
+                    const uint4 w0 = *reinterpret_cast<const uint4 *>(wrow + (size_t)g * 32);
+                    const uint4 w1 = *reinterpret_cast<const uint4 *>(wrow + (size_t)g * 32 + 16);
+                    const int * xp = xqg + (size_t)g * 8;
+                    int32_t q0 = 0, q1 = 0, q2 = 0, q3 = 0;
+                    q0 = dp4a_s8s8((int32_t)xp[0], w0.x(), q0);
+                    q1 = dp4a_s8s8((int32_t)xp[1], w0.y(), q1);
+                    q2 = dp4a_s8s8((int32_t)xp[2], w0.z(), q2);
+                    q3 = dp4a_s8s8((int32_t)xp[3], w0.w(), q3);
+                    q0 = dp4a_s8s8((int32_t)xp[4], w1.x(), q0);
+                    q1 = dp4a_s8s8((int32_t)xp[5], w1.y(), q1);
+                    q2 = dp4a_s8s8((int32_t)xp[6], w1.z(), q2);
+                    q3 = dp4a_s8s8((int32_t)xp[7], w1.w(), q3);
+                    exch[(size_t)rloc * NG + g] = (q0 + q1) + (q2 + q3);
+                }
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+            if (row < N && wi == 0) {
+                const int32_t * qrow = exch.get_pointer().get() + (size_t)rloc * NG;
+                float acc = 0.f;
+                for (int g = lane; g < NG; g += 32) {
+                    acc += hc_up_h2f(asa[g]) * hc_up_h2f(wsc[(size_t)g * N + row]) * (float)qrow[g];
+                }
+                const float tot = reduce_over_group(sg, acc, plus<float>());
+                if (lane == 0) {
+                    out[row] = silu_f(tot * post_silu_scale);
+                }
+            }
+        });
+    });
+    return true;
+}
+
+bool q4_hc_down_quant_launch(queue & q, const int8_t * xq, const uint16_t * asa, const int8_t * w8,
+                             const uint16_t * wsc, float * out, int K, int N, float post_silu_scale) {
+    if (K != 8192) {
+        return false;
+    }
+    return hc_down_quant_impl(q, xq, asa, w8, wsc, out, N, post_silu_scale);
 }
 
 sycl::event q4_hc_norm_launch(queue & q, const float * x, const float * w, float * out, int n_tok, int n_embd,
@@ -1158,10 +1329,11 @@ sycl::event q4_hc_combine_down_launch(queue & q, const float * residual_in, floa
 // wsc layout, same qd/asa/wsc expression), and each stream's eight lane
 // accumulators are repacked into lanes 0..7 before reduce_over_group, so the
 // float reduction tree is byte-identical to the old 32-lane reduction with 24
-// zero lanes.  A work-group covers 16 channels; the gate values are exchanged
-// through SLM, 64 lanes compute one sigmoid per (channel, stream) and the
-// sequential `acc += xn * sigmoid(gate)` mix is assembled in lane s = 0 in the
-// same s order as q4_hc_mix_launch.  The extra work-groups carry the inject
+// zero lanes.  A work-group covers 16 channels; the four per-stream gate
+// reduction results stay in registers in the channel's sub-group and lane 0
+// assembles the sequential `acc += xn * sigmoid(gate)` mix in the same s order
+// as q4_hc_mix_launch (no SLM exchange or second barrier).  The extra
+// work-groups carry the inject
 // projection with the old 256-thread per-row reduction order (two rows per
 // 512-thread group): Q8_0 follows q4_up_gemv_launch's warp-per-column split-K
 // path, F32 follows hc_inject_mix_impl's float4/scalar per-row path.
@@ -1183,9 +1355,7 @@ static sycl::event hc_up_mix_inject_impl(queue & q, const int8_t * w8, const uin
     return q.submit([&](handler & h) {
         local_accessor<int, 1> xq_s((size_t)K / 4, h);
         local_accessor<uint16_t, 1> asa_s((size_t)NG, h);
-        local_accessor<float, 1> xs_s((size_t)NG, h);
         local_accessor<uint16_t, 1> sw_s((size_t)NG * 4 * C_PER_WG, h);
-        local_accessor<float, 1> gate_s((size_t)C_PER_WG * 4, h);
         local_accessor<float, 1> inj_red(2 * 8, h);
         h.parallel_for(nd_range<1>((size_t)total_groups * WG, WG),
                        [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
@@ -1206,13 +1376,11 @@ static sycl::event hc_up_mix_inject_impl(queue & q, const int8_t * w8, const uin
                                    const float inv = 1.0f / sc;
                                    const int qi = (int)sycl::round(v * inv);
                                    const int8_t qv = (int8_t)sycl::max(-127, sycl::min(127, qi));
-                                   const int gsum = reduce_over_group(sg, (int)qv, sycl::plus<int>());
                                    if (lane == 0) {
                                        sycl::half hsc(sc);
                                        uint16_t bits;
                                        __builtin_memcpy((void *)&bits, &hsc, sizeof(bits));
                                        asa_s[g] = bits;
-                                       xs_s[g] = (float)gsum;
                                    }
                                    reinterpret_cast<int8_t *>(xq_s.get_pointer().get())[idx] = qv;
                                }
@@ -1236,21 +1404,24 @@ static sycl::event hc_up_mix_inject_impl(queue & q, const int8_t * w8, const uin
                                const uint4 w1 = *reinterpret_cast<const uint4 *>(wrow + (size_t)lgrp * 32 + 16);
                                const int * xp = xq_s.get_pointer().get() + (size_t)lgrp * 8;
                                int32_t qd = 0;
-                               qd = dp4a_s8u8(xp[0], w0.x() ^ 0x80808080u, qd);
-                               qd = dp4a_s8u8(xp[1], w0.y() ^ 0x80808080u, qd);
-                               qd = dp4a_s8u8(xp[2], w0.z() ^ 0x80808080u, qd);
-                               qd = dp4a_s8u8(xp[3], w0.w() ^ 0x80808080u, qd);
-                               qd = dp4a_s8u8(xp[4], w1.x() ^ 0x80808080u, qd);
-                               qd = dp4a_s8u8(xp[5], w1.y() ^ 0x80808080u, qd);
-                               qd = dp4a_s8u8(xp[6], w1.z() ^ 0x80808080u, qd);
-                               qd = dp4a_s8u8(xp[7], w1.w() ^ 0x80808080u, qd);
-                               qd -= 128 * (int32_t)xs_s[lgrp];
+                               qd = dp4a_s8s8((int32_t)xp[0], w0.x(), qd);
+                               qd = dp4a_s8s8((int32_t)xp[1], w0.y(), qd);
+                               qd = dp4a_s8s8((int32_t)xp[2], w0.z(), qd);
+                               qd = dp4a_s8s8((int32_t)xp[3], w0.w(), qd);
+                               qd = dp4a_s8s8((int32_t)xp[4], w1.x(), qd);
+                               qd = dp4a_s8s8((int32_t)xp[5], w1.y(), qd);
+                               qd = dp4a_s8s8((int32_t)xp[6], w1.z(), qd);
+                               qd = dp4a_s8s8((int32_t)xp[7], w1.w(), qd);
                                const uint16_t wsv = sw_s[((size_t)lgrp * 4 + (size_t)lstr) * C_PER_WG + (size_t)cl];
                                float acc = 0.f;
                                acc += hc_up_h2f(asa_s[lgrp]) * hc_up_h2f(wsv) * (float)qd;
                                // Each stream's 8 accumulators are moved to lanes 0..7 and
                                // reduced over the old 32-lane shape (24 lanes zero), so the
                                // reduction tree and result bits match the old kernel exactly.
+                               // The mix runs in lane 0 of the channel's sub-group from the
+                               // four reduction results held in registers: no SLM gate round
+                               // trip and no second work-group barrier (bit-identical).
+                               float rs[4];
 #pragma unroll
                                for (int sd = 0; sd < 4; sd++) {
                                    float v = sycl::permute_group_by_xor(sg, acc, sd * 8);
@@ -1258,34 +1429,17 @@ static sycl::event hc_up_mix_inject_impl(queue & q, const int8_t * w8, const uin
                                        v = 0.f;
                                    }
                                    const float r = reduce_over_group(sg, v, sycl::plus<float>());
-                                   if (lane == 0) {
-                                       gate_s[(size_t)cl * 4 + (size_t)sd] = r;
-                                       if (gate_out) {
-                                           gate_out[(size_t)sd * (size_t)n_embd + (size_t)c] = r;
-                                       }
+                                   rs[sd] = r;
+                                   if (lane == 0 && gate_out) {
+                                       gate_out[(size_t)sd * (size_t)n_embd + (size_t)c] = r;
                                    }
                                }
-                               it.barrier(sycl::access::fence_space::local_space);
-                               // ---- mix: 64 lanes = 16 channels x 4 streams, one sigmoid each ----
-                               if (tid < C_PER_WG * 4) {
-                                   const int mcl = tid >> 2;
-                                   const int ms = tid & 3;
-                                   const int mc = cbase + mcl;
-                                   const float sgv = sigmoid_f(gate_s[(size_t)mcl * 4 + (size_t)ms]);
-                                   const float s1 = sycl::permute_group_by_xor(sg, sgv, 1);
-                                   const float s2 = sycl::permute_group_by_xor(sg, sgv, 2);
-                                   const float s3 = sycl::permute_group_by_xor(sg, sgv, 3);
-                                   if (ms == 0) {
-                                       float a = 0.f;
-                                       for (int ss = 0; ss < hc; ss++) {
-                                           const float sv = (ss == 0) ? sgv
-                                                             : (ss == 1) ? s1
-                                                             : (ss == 2) ? s2
-                                                                         : s3;
-                                           a += xn[(size_t)ss * (size_t)n_embd + (size_t)mc] * sv;
-                                       }
-                                       mixed[(size_t)mc] = a / (float)hc;
+                               if (lane == 0) {
+                                   float a = 0.f;
+                                   for (int ss = 0; ss < hc; ss++) {
+                                       a += xn[(size_t)ss * (size_t)n_embd + (size_t)c] * sigmoid_f(rs[ss]);
                                    }
+                                   mixed[(size_t)c] = a / (float)hc;
                                }
                            } else {
                                // ---- inject projection: two rows per group, old 256-thread halves ----

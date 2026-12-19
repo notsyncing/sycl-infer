@@ -1119,19 +1119,90 @@ template <int WG>
 static sycl::event moe_router_softmax_topk_decode(queue & q, float * logits, int n_expert, int top_k,
                                                   int32_t * ids, float * wts, int32_t * off, int32_t * cur,
                                                   int32_t * active, int32_t * nactive, int32_t * pair, int n_pairs,
-                                                  bool fast, int32_t * pos_out = nullptr) {
+                                                  bool fast, int32_t * pos_out = nullptr,
+                                                  const int8_t * sh_wg = nullptr, const uint16_t * sh_wgsc = nullptr,
+                                                  const int8_t * sh_wu = nullptr, const uint16_t * sh_wusc = nullptr,
+                                                  const float * sh_x = nullptr, float * sh_out = nullptr,
+                                                  int sh_nseg = 0, int sh_K = 0) {
     constexpr int NSG = WG / 32;
+    // PF_Q4_SHROUTER: extra work-groups in the same launch compute the shared
+    // expert's gate+up GEMV while work-group 0 runs the serial 256-expert
+    // softmax/top-k/CSR selection (one core busy, the rest idle otherwise).
+    // Arithmetically the bit-identical fast grouped-int8 path (same activation
+    // quantizer, signed dp4a, per-lane g order and reduction).
+    const bool have_sh = sh_wg && sh_wgsc && sh_wu && sh_wusc && sh_x && sh_out && sh_nseg > 0 && sh_K > 0
+                         && (sh_K % 32) == 0;
+    const int sh_ng = have_sh ? sh_K / 32 : 0;
+    const int sh_rb = WG / 32;
+    const int sh_rows = have_sh ? 2 * sh_nseg : 0;
+    const int sh_nwg = have_sh ? (sh_rows + sh_rb - 1) / sh_rb : 0;
     return q.submit([&](handler & h) {
         local_accessor<float, 1> pl((size_t)n_expert, h);
         local_accessor<float, 1> red((size_t)NSG + 1, h);
         local_accessor<int32_t, 1> ired((size_t)NSG + 1, h);
         local_accessor<float, 1> wl((size_t)top_k, h);
         local_accessor<int32_t, 1> hist((size_t)n_expert, h);
-        h.parallel_for(nd_range<1>(WG, WG), [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+        local_accessor<int, 1> sh_xq_s((size_t)(have_sh ? sh_K / 4 : 1), h);
+        local_accessor<uint16_t, 1> sh_asa_s((size_t)(have_sh ? sh_ng : 1), h);
+        h.parallel_for(nd_range<1>((size_t)WG * (size_t)(1 + sh_nwg), WG),
+                       [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+            const int gid = (int)it.get_group(0);
             const int tid = (int)it.get_local_id(0);
             const int lane = tid & 31;
             const int sg = tid >> 5;
             const sub_group sgg = it.get_sub_group();
+            if (gid > 0) {
+                const int warp = sg;
+                int8_t * xq_b = reinterpret_cast<int8_t *>(sh_xq_s.get_pointer().get());
+                for (int g = warp; g < sh_ng; g += sh_rb) {
+                    const int idx = g * 32 + lane;
+                    const float v = sh_x[idx];
+                    const float mx = reduce_over_group(sgg, sycl::fabs(v), sycl::maximum<float>());
+                    const float sc = mx > 0.f ? mx / 127.0f : 1.0f;
+                    const float inv = 1.0f / sc;
+                    const int qi = (int)sycl::round(v * inv);
+                    const int8_t qv = (int8_t)sycl::max(-127, sycl::min(127, qi));
+                    if (lane == 0) {
+                        sycl::half hsc(sc);
+                        uint16_t bits;
+                        __builtin_memcpy((void *)&bits, &hsc, sizeof(bits));
+                        sh_asa_s[g] = bits;
+                    }
+                    xq_b[idx] = qv;
+                }
+                it.barrier(sycl::access::fence_space::local_space);
+                const int row = (gid - 1) * sh_rb + warp;
+                if (row >= sh_rows) {
+                    return;
+                }
+                const bool upseg = row >= sh_nseg;
+                const int n = upseg ? row - sh_nseg : row;
+                const int8_t * wrow = (upseg ? sh_wu : sh_wg) + (size_t)n * (size_t)sh_K;
+                const uint16_t * wsc = upseg ? sh_wusc : sh_wgsc;
+                const int * xp0 = sh_xq_s.get_pointer().get();
+                float acc = 0.f;
+                for (int g = lane; g < sh_ng; g += 32) {
+                    const uint4 w0 = *reinterpret_cast<const uint4 *>(wrow + (size_t)g * 32);
+                    const uint4 w1 = *reinterpret_cast<const uint4 *>(wrow + (size_t)g * 32 + 16);
+                    const int * xp = xp0 + (size_t)g * 8;
+                    int32_t qd = 0;
+                    qd = dp4a_s8s8(xp[0], w0.x(), qd);
+                    qd = dp4a_s8s8(xp[1], w0.y(), qd);
+                    qd = dp4a_s8s8(xp[2], w0.z(), qd);
+                    qd = dp4a_s8s8(xp[3], w0.w(), qd);
+                    qd = dp4a_s8s8(xp[4], w1.x(), qd);
+                    qd = dp4a_s8s8(xp[5], w1.y(), qd);
+                    qd = dp4a_s8s8(xp[6], w1.z(), qd);
+                    qd = dp4a_s8s8(xp[7], w1.w(), qd);
+                    const float ma = moe_h2f(wsc[(size_t)g * (size_t)sh_nseg + n]);
+                    acc += moe_h2f(sh_asa_s[g]) * ma * (float)qd;
+                }
+                const float tot = reduce_over_group(sgg, acc, plus<float>());
+                if (lane == 0) {
+                    sh_out[upseg ? (n + sh_nseg) : n] = tot;
+                }
+                return;
+            }
             float * __restrict__ p = logits;
             float mx = -3.402823466e38f;
             for (int e = tid; e < n_expert; e += WG) {
@@ -1585,7 +1656,12 @@ bool moe_router_launch(queue & q, const void * gate_inp, uint32_t gp_type, const
                        int n_embd, int n_expert, int top_k, float * logits, int32_t * ids, float * wts,
                        const float * mixed, int n_embd_q, int8_t * xq, uint16_t * asa, float * xs, int32_t * off,
                        int32_t * cur, int32_t * active, int32_t * nactive, int32_t * pair, int n_pairs,
-                       const void * shexp_gate, uint32_t shexp_type, float * sgate, int32_t * pos) {
+                       const void * shexp_gate, uint32_t shexp_type, float * sgate, int32_t * pos,
+                       const int8_t * sh_wg, const uint16_t * sh_wgsc, const int8_t * sh_wu,
+                       const uint16_t * sh_wusc, float * sh_out, int sh_nseg, int sh_K, bool * shared_done) {
+    if (shared_done) {
+        *shared_done = false;
+    }
     // PF_MOE_RT_TIME: the kernels' own device time from event profiling.
     // Diagnostic only (it adds one wait at the end); the per-kernel spacings
     // are what tell a logits-bound router from a softmax/top-k or a
@@ -1706,8 +1782,16 @@ bool moe_router_launch(queue & q, const void * gate_inp, uint32_t gp_type, const
     const int fnp = fuse_csr ? n_pairs : 0;
     auto fused = [&]() -> sycl::event {
         if (rt_decode_fast) {
-            return moe_router_softmax_topk_decode<256>(q, logits, n_expert, top_k, ids, wts, foff, fcur, fact, fnact,
-                                                       fpair, fnp, rt_fast_copy, pos);
+            const bool do_sh = sh_wg && sh_wgsc && sh_wu && sh_wusc && sh_out && sh_nseg > 0 && sh_K > 0
+                               && (sh_K % 32) == 0 && sh_K == n_embd && x != nullptr;
+            if (shared_done) {
+                *shared_done = do_sh;
+            }
+            return moe_router_softmax_topk_decode<256>(
+                    q, logits, n_expert, top_k, ids, wts, foff, fcur, fact, fnact, fpair, fnp, rt_fast_copy, pos,
+                    do_sh ? sh_wg : nullptr, do_sh ? sh_wgsc : nullptr, do_sh ? sh_wu : nullptr,
+                    do_sh ? sh_wusc : nullptr, do_sh ? x : nullptr, do_sh ? sh_out : nullptr,
+                    do_sh ? sh_nseg : 0, do_sh ? sh_K : 0);
         }
         if (fuse_csr) {
             if (fwg == 32) {
