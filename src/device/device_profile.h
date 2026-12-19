@@ -415,6 +415,11 @@ struct profile {
         // per forward so mixer/GDN/attention work-groups do not read it over
         // PCIe from host USM.
         int device_info;
+        // Fuse the GDN decode causal conv + window shift (and the per-head
+        // beta/alpha coefficient precompute) into the QKV/wgate/beta/alpha
+        // grouped-int8 GEMV row epilogue, deferring the q/k L2 norm to the
+        // decode recurrence kernel.  Bit-exact; plain single-row decode only.
+        int gdn_conv_gemv_fuse;
     } decode;
 };
 

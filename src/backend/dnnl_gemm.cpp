@@ -3222,6 +3222,35 @@ bool dnnl_gemm::gemm_i8_quant_group_fast(const float * x, const float * up, cons
     return true;
 }
 
+bool dnnl_gemm::gemm_i8_conv_group(const float * x, const void * const * keys, const int * n_rows,
+                                   const float * const * outs, const float * alphas, int n_segs, int K,
+                                   const step_info * info, float * conv_state, const float * conv_w, float * conv_out,
+                                   int conv_dim, pc_snap snap, const float * dt_bias, const float * ssm_a, float * pre_bt,
+                                   float * pre_g) {
+    if (!x || n_segs != 4 || K <= 0 || (K % 32) != 0) {
+        return false;
+    }
+    i8_grp_seg segs[4];
+    for (int i = 0; i < n_segs; i++) {
+        auto it = p->weights.find(keys[i]);
+        if (it == p->weights.end() || !it->second.ok || !it->second.dev || !it->second.scales) {
+            return false;
+        }
+        if (it->second.K != K || n_rows[i] <= 0) {
+            return false;
+        }
+        segs[i].w8 = it->second.dev;
+        segs[i].wsc = it->second.scales;
+        segs[i].n_rows = n_rows[i];
+        segs[i].out = (float *)outs[i];
+        segs[i].out_stride = n_rows[i];
+        segs[i].alpha = alphas[i];
+        segs[i].residual = nullptr;
+    }
+    return q4_gdn_conv_gemv_launch(p->q, segs, n_segs, x, K, info, conv_state, conv_w, conv_out, conv_dim, snap,
+                                   dt_bias, ssm_a, pre_bt, pre_g);
+}
+
 bool dnnl_gemm::gemm_w4_quant_group(const float * x, const float * up, const void * const * keys, const int * n_rows,
                                     const float * const * outs, const float * const * residuals,
                                     const float * alphas, int n_segs, int K) {

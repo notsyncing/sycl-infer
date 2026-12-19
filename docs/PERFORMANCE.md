@@ -2486,3 +2486,52 @@ PF_TIME=1 ./build-aot/sycl-infer --model Inkling-2-Mini-UD-Q4_K_M.gguf --device 
 ./build-aot/sycl-infer ... --ctx 2048 gen --raw --temp 0 --prompt "Hello there" --max-tokens 140
 # batch: serve, then N concurrent /v1/completions at temperature 0
 ```
+
+## 13. qwen4exp round-8 — GDN conv/window folded into the QKV grouped-int8 GEMV (2026-12-19)
+
+Setup: 2x Arc A770 16 GB, AOT Release (`-DSYCL_INFER_AOT=ON
+-DSYCL_INFER_AOT_DEVICE=acm-g10 -DDNNL_ROOT=/opt/intel/oneapi/dnnl/2026.1`),
+model `Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf`, layer map
+`0-19:gpu.0,20-39:gpu.1`, env
+`PF_PREFIX_CACHE=0 PF_HEAD_U4=0 PF_MOE_DOWN_I8=0 PF_Q4_DEC_GRAPH=0`,
+`dev/bench_tg <gguf> <depth> 32 1 0-19:gpu.0,20-39:gpu.1`, one process per
+cell under `flock /tmp/kilo_gpu.lock`.  The box was shared with sibling
+round-8 work, so absolute cells are ~0.5 ms above the round-7 table; the
+paired OFF/ON difference is the result.
+
+| cell (tg32, reps1) | OFF (`PF_Q4_GDN_CONV_FUSE=0`) | ON (default) | delta | stream hash (both) |
+|---|---:|---:|---:|---|
+| depth 512 | 22.6 ms/tok (44.23 t/s) | 22.1 ms/tok (45.15 t/s) | **-0.5 ms** | `d9dad41601e82183` |
+| depth 1024 | 23.0 ms/tok (43.51 t/s) | 22.5 ms/tok (44.48 t/s) | **-0.5 ms** | `0d2b24dad5e83d3f` |
+
+Earlier ON cell at depth 512 measured 22.3 ms/tok (`d9dad41601e82183`), and
+the pre-change baseline cell 23.0 ms/tok (`d9dad41601e82183`); all reps were
+in-process STABLE.  Both hashes are unchanged.
+
+What shipped: `decode.gdn_conv_gemv_fuse` (all three profiles 1; unknown card
+copies the A770 row), `PF_Q4_GDN_CONV_FUSE` override via `profile_flag`,
+`q4_gdn_conv_gemv_launch` in `src/backend/gpu/kernels/q4_mixer.cpp`,
+`dnnl_gemm::gemm_i8_conv_group` (builds the four grouped-int8 segments and
+calls it), `gdn_launch(..., qk_norm_pre, norm_eps)` applying the deferred q/k
+L2 norm in the recurrence with the WG4 association tree, and the forward call
+in `src/engine/arch/qwen4exp/forward.cpp` (plain mode-0 single-row decode with
+the device `step_info` mirror; prefill/batched/CPU/verify/graph-capture/
+geometry-off all keep the two-launch path).  The fused GEMV uses explicit
+`sycl::fma` in the conv epilogue so the accumulator matches
+`gdn_conv_wg4_kernel` bit-for-bit.
+
+Tests/gates: `test_kernel_units_native` adds `test_q4_gdn_conv_gemv`:
+QKV/gate/beta/alpha, pre-norm conv_out, conv_state, prefix-cache conv window
+snapshot, `pre_bt`/`pre_g`, and the `qk_norm_pre` recurrence attn/state all
+bit-exact (`max|diff|=0`); `test_kernel_units_attn2`, `test_dev_profile`,
+`test_model_profile`, `test_arch_ops`, `test_cpu_gdn` all OK;
+`check_kernel_coverage.py` reports 241/241 unit-tested with only the
+pre-existing stale `qsa_pool_store_launch` row.
+
+Explored/rejected: attention QKV GEMV + `qk_norm_rope` fusion (structurally
+infeasible bit-exactly without one-work-group-per-head geometry: 16 heads x
+512 q+gate rows / 256-row q/k norm groups span 8-16 RB=32 work-groups; a
+head-owned grid collapses 288 work-groups to ~20 and is expected to regress
+the 0.8 ms GEMV for a 0.4 ms rope launch); `attn_combine`+wo remains rejected
+(2.4x slower in `q4_mixer.cpp`).  Deferred-L2-norm was chosen over a
+128-channel-group GEMV grid for the same occupancy/bit-exactness reason.

@@ -457,7 +457,20 @@ void gdn_launch(sycl::queue & q, const float * conv_out, const float * alpha, co
                 const float * ssm_a, const float * beta, float * state, float * attn_out, const step_info * info,
                 int head_dim, int n_k_heads, int n_heads, int conv_dim, float scale, int n_slots, int n_rows,
                 int row0 = 0, int tpb_arg = -1, int nreal_arg = -1, pc_snap snap = {},
-                const float * pre_bt = nullptr, const float * pre_g = nullptr);
+                const float * pre_bt = nullptr, const float * pre_g = nullptr, bool qk_norm_pre = false,
+                float norm_eps = 0.f);
+// qwen4exp GDN decode fusion: one launch for the four-segment grouped-int8
+// GEMV (qkv, gate, beta, alpha) with the causal-conv epilogue on the qkv rows
+// (pre-norm silu output + conv-window shift/snapshot) and the per-head beta/g
+// coefficient precompute in the beta/alpha work-group.  The q/k L2 norm is
+// applied by gdn_launch(..., qk_norm_pre=true) from the pre-norm conv_out.
+// Bit-identical to the fast grouped-int8 GEMV followed by gdn_conv_launch.
+// Plain single-row decode only; returns false without launching when the
+// geometry/SLM tile is out of scope.
+bool q4_gdn_conv_gemv_launch(sycl::queue & q, const i8_grp_seg * segs, int n_segs, const float * x, int K,
+                             const step_info * info, float * conv_state, const float * conv_w, float * conv_out,
+                             int conv_dim, pc_snap snap, const float * dt_bias, const float * ssm_a, float * pre_bt,
+                             float * pre_g);
 void gated_norm_launch(sycl::queue & q, const float * attn, const float * z, const float * weight, float * out,
                        const step_info * info, int n_heads, int head_dim, float eps, int n_rows, int n_real,
                        int row0 = 0, bool sigmoid_gate = false);

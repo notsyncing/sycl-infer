@@ -21,7 +21,7 @@ template <int C, int WPW = 8>
 static void gdn_kernel(queue & q, const float * conv_out, const float * alpha, const float * dt_bias,
                        const float * ssm_a, const float * beta, float * state, float * attn_out, const step_info * info,
                        int head_dim, int n_k_heads, int n_heads, int conv_dim, float scale, int n_rows, int row0,
-                       int tpb_arg, int nreal_arg, pc_snap snap) {
+                       int tpb_arg, int nreal_arg, pc_snap snap, bool norm_pre, float norm_eps) {
     const int col_groups = head_dim / C;
     const int total_warps = n_heads * col_groups;
     const int n_wg = (total_warps * n_rows + WPW - 1) / WPW;
@@ -91,6 +91,21 @@ static void gdn_kernel(queue & q, const float * conv_out, const float * alpha, c
                 for (int j = 0; j < 4; j++) {
                     qreg[j] = qv[lane + 32 * j];
                     kreg[j] = kv[lane + 32 * j];
+                }
+                if (norm_pre) {
+                    // deferred q/k L2 norm: same association tree as the WG4
+                    // conv kernel's warp-0 reduction (v[lane], l+32, l+64, l+96)
+                    const float aq = qreg[0] * qreg[0] + qreg[2] * qreg[2];
+                    const float bq = qreg[1] * qreg[1] + qreg[3] * qreg[3];
+                    const float invq = 1.0f / sycl::fmax(sycl::sqrt(sg_sum(aq + bq, sgg)), norm_eps);
+                    const float ak = kreg[0] * kreg[0] + kreg[2] * kreg[2];
+                    const float bk = kreg[1] * kreg[1] + kreg[3] * kreg[3];
+                    const float invk = 1.0f / sycl::fmax(sycl::sqrt(sg_sum(ak + bk, sgg)), norm_eps);
+#pragma unroll
+                    for (int j = 0; j < 4; j++) {
+                        qreg[j] *= invq;
+                        kreg[j] *= invk;
+                    }
                 }
 
                 float vval[C], dots[C];
@@ -167,7 +182,10 @@ template <int WPW = 8>
 static void gdn_row_kernel(queue & q, const float * conv_out, const float * alpha, const float * dt_bias,
                            const float * ssm_a, const float * beta, float * state, float * attn_out,
                            const step_info * info, int head_dim, int n_k_heads, int n_heads, int conv_dim,
-                           float scale, int n_rows, int row0, int tpb_arg, int nreal_arg, pc_snap snap) {
+                           float scale, int n_rows, int row0, int tpb_arg, int nreal_arg, pc_snap snap,
+                           bool norm_pre, float norm_eps) {
+    (void)norm_pre;
+    (void)norm_eps;
     constexpr int ROWS_PER_WARP = 8; // 32 lanes / 4 lanes per row
     const int warps_per_head = head_dim / ROWS_PER_WARP;
     const int total_warps = n_heads * warps_per_head;
@@ -281,7 +299,8 @@ template <int C, int WPW = 8>
 static void gdn_f4_kernel(queue & q, const float * conv_out, const float * alpha, const float * dt_bias,
                           const float * ssm_a, const float * beta, float * state, float * attn_out,
                           const step_info * info, int head_dim, int n_k_heads, int n_heads, int conv_dim, float scale,
-                          int n_rows, int row0, int tpb_arg, int nreal_arg, pc_snap snap) {
+                          int n_rows, int row0, int tpb_arg, int nreal_arg, pc_snap snap, bool norm_pre,
+                          float norm_eps) {
     const int col_groups = head_dim / C;
     const int total_warps = n_heads * col_groups;
     const int n_wg = (total_warps * n_rows + WPW - 1) / WPW;
@@ -326,8 +345,21 @@ static void gdn_f4_kernel(queue & q, const float * conv_out, const float * alpha
             for (int t = 0; t < n_real; t++) {
                 const float * qv = cor + (size_t)t * conv_dim + q_off + qk_head * head_dim;
                 const float * kv = cor + (size_t)t * conv_dim + k_off + qk_head * head_dim;
-                const float4 k4 = *(const float4 *)(kv + j0);
-                const float4 q4 = *(const float4 *)(qv + j0);
+                float4 k4 = *(const float4 *)(kv + j0);
+                float4 q4 = *(const float4 *)(qv + j0);
+                if (norm_pre) {
+                    // deferred q/k L2 norm with the conv kernel's association
+                    const float q0 = qv[lane], q1 = qv[lane + 32], q2 = qv[lane + 64], q3 = qv[lane + 96];
+                    const float aq = q0 * q0 + q2 * q2;
+                    const float bq = q1 * q1 + q3 * q3;
+                    const float invq = 1.0f / sycl::fmax(sycl::sqrt(sg_sum(aq + bq, sgg)), norm_eps);
+                    const float k0 = kv[lane], k1 = kv[lane + 32], k2 = kv[lane + 64], k3 = kv[lane + 96];
+                    const float ak = k0 * k0 + k2 * k2;
+                    const float bk = k1 * k1 + k3 * k3;
+                    const float invk = 1.0f / sycl::fmax(sycl::sqrt(sg_sum(ak + bk, sgg)), norm_eps);
+                    q4 = mul4(q4, invq);
+                    k4 = mul4(k4, invk);
+                }
                 const float bt = sigmoid_f(ber[t * n_heads + head]);
                 const float sp = sycl::log(1.0f + sycl::exp(alr[t * n_heads + head] + dt_bias[head]));
                 const float g = sycl::exp(A * sp);
@@ -394,7 +426,7 @@ static void gdn_f4_shared_kernel(queue & q, const float * conv_out, const float 
                                  const float * ssm_a, const float * beta, float * state, float * attn_out,
                                  const step_info * info, int head_dim, int n_k_heads, int n_heads, int conv_dim,
                                  float scale, int n_rows, int row0, int tpb_arg, int nreal_arg, pc_snap snap,
-                                 const float * pre_bt = nullptr, const float * pre_g = nullptr) {
+                                 const float * pre_bt, const float * pre_g, bool norm_pre, float norm_eps) {
     const int col_groups = head_dim / C;
     const int total_warps = n_heads * col_groups;
     const int n_wg = (total_warps * n_rows + WPW - 1) / WPW;
@@ -443,9 +475,26 @@ static void gdn_f4_shared_kernel(queue & q, const float * conv_out, const float 
                     qk[i] = conv_out[src];
                 }
                 it.barrier(sycl::access::fence_space::local_space);
-                const float4 q4{qk[j0], qk[j0 + 1], qk[j0 + 2], qk[j0 + 3]};
-                const float4 k4{qk[head_dim + j0], qk[head_dim + j0 + 1], qk[head_dim + j0 + 2],
-                                qk[head_dim + j0 + 3]};
+                float4 q4{qk[j0], qk[j0 + 1], qk[j0 + 2], qk[j0 + 3]};
+                float4 k4{qk[head_dim + j0], qk[head_dim + j0 + 1], qk[head_dim + j0 + 2],
+                          qk[head_dim + j0 + 3]};
+                if (norm_pre) {
+                    // deferred q/k L2 norm: conv_out carries pre-norm silu; the
+                    // exact 128-tree association ((v0^2+v2^2)+(v1^2+v3^2)) ->
+                    // sg_sum is computed from the staged SLM values (read-only
+                    // after the staging barrier, so no extra barrier is needed).
+                    const float q0 = qk[lane], q1 = qk[lane + 32], q2 = qk[lane + 64], q3 = qk[lane + 96];
+                    const float aq = q0 * q0 + q2 * q2;
+                    const float bq = q1 * q1 + q3 * q3;
+                    const float invq = 1.0f / sycl::fmax(sycl::sqrt(sg_sum(aq + bq, sgg)), norm_eps);
+                    const float k0 = qk[head_dim + lane], k1 = qk[head_dim + lane + 32];
+                    const float k2 = qk[head_dim + lane + 64], k3 = qk[head_dim + lane + 96];
+                    const float ak = k0 * k0 + k2 * k2;
+                    const float bk = k1 * k1 + k3 * k3;
+                    const float invk = 1.0f / sycl::fmax(sycl::sqrt(sg_sum(ak + bk, sgg)), norm_eps);
+                    q4 = mul4(q4, invq);
+                    k4 = mul4(k4, invk);
+                }
                 float bt, g;
                 if constexpr (PRECOMP) {
                     const size_t bg_i = (size_t)(rr * tpb + t) * (size_t)n_heads + (size_t)head;
@@ -996,7 +1045,8 @@ void gdn_head_launch(queue & q, const float * qkv_raw, float * conv_state, int c
 void gdn_launch(queue & q, const float * conv_out, const float * alpha, const float * dt_bias, const float * ssm_a,
                 const float * beta, float * state, float * attn_out, const step_info * info, int head_dim,
                 int n_k_heads, int n_heads, int conv_dim, float scale, int n_slots, int n_rows, int row0,
-                int tpb_arg, int nreal_arg, pc_snap snap, const float * pre_bt, const float * pre_g) {
+                int tpb_arg, int nreal_arg, pc_snap snap, const float * pre_bt, const float * pre_g,
+                bool qk_norm_pre, float norm_eps) {
     (void)n_slots;
     const si::dev::profile & dp = si::dev::for_queue(q);
     // PF_GDN_COLS=1/2/4/8: state rows per warp (1 = the original mapping), and
@@ -1063,17 +1113,17 @@ void gdn_launch(queue & q, const float * conv_out, const float * alpha, const fl
                 case 1:
                     gdn_f4_shared_kernel<1, 8, true>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out, info,
                                                      head_dim, n_k_heads, n_heads, conv_dim, scale, n_rows, row0,
-                                                     tpb_arg, nreal_arg, snap, pre_bt, pre_g);
+                                                     tpb_arg, nreal_arg, snap, pre_bt, pre_g, qk_norm_pre, norm_eps);
                     return;
                 case 2:
                     gdn_f4_shared_kernel<2, 8, true>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out, info,
                                                      head_dim, n_k_heads, n_heads, conv_dim, scale, n_rows, row0,
-                                                     tpb_arg, nreal_arg, snap, pre_bt, pre_g);
+                                                     tpb_arg, nreal_arg, snap, pre_bt, pre_g, qk_norm_pre, norm_eps);
                     return;
                 default:
                     gdn_f4_shared_kernel<4, 8, true>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out, info,
                                                      head_dim, n_k_heads, n_heads, conv_dim, scale, n_rows, row0,
-                                                     tpb_arg, nreal_arg, snap, pre_bt, pre_g);
+                                                     tpb_arg, nreal_arg, snap, pre_bt, pre_g, qk_norm_pre, norm_eps);
                     return;
                 }
             }
@@ -1081,17 +1131,17 @@ void gdn_launch(queue & q, const float * conv_out, const float * alpha, const fl
             case 1:
                 gdn_f4_shared_kernel<1, 8, false>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out, info,
                                                   head_dim, n_k_heads, n_heads, conv_dim, scale, n_rows, row0, tpb_arg,
-                                                  nreal_arg, snap);
+                                                  nreal_arg, snap, nullptr, nullptr, qk_norm_pre, norm_eps);
                 return;
             case 2:
                 gdn_f4_shared_kernel<2, 8, false>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out, info,
                                                   head_dim, n_k_heads, n_heads, conv_dim, scale, n_rows, row0, tpb_arg,
-                                                  nreal_arg, snap);
+                                                  nreal_arg, snap, nullptr, nullptr, qk_norm_pre, norm_eps);
                 return;
             default:
                 gdn_f4_shared_kernel<4, 8, false>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out, info,
                                                   head_dim, n_k_heads, n_heads, conv_dim, scale, n_rows, row0, tpb_arg,
-                                                  nreal_arg, snap);
+                                                  nreal_arg, snap, nullptr, nullptr, qk_norm_pre, norm_eps);
                 return;
             }
         }
@@ -1099,7 +1149,7 @@ void gdn_launch(queue & q, const float * conv_out, const float * alpha, const fl
     static const bool rowk_env = si::env::i32("PF_GDN_ROWK", 1) != 0;
     if (rowk_env && !f4 && head_dim == 128 && n_real >= 8 && wpw == 8) {
         gdn_row_kernel<8>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out, info, head_dim, n_k_heads,
-                          n_heads, conv_dim, scale, n_rows, row0, tpb_arg, nreal_arg, snap);
+                          n_heads, conv_dim, scale, n_rows, row0, tpb_arg, nreal_arg, snap, qk_norm_pre, norm_eps);
         return;
     }
     if (f4 && head_dim % 4 == 0) {
@@ -1114,55 +1164,55 @@ void gdn_launch(queue & q, const float * conv_out, const float * alpha, const fl
         switch (wpw * 10 + cc) {
         case 21:
             gdn_f4_kernel<1, 2>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out, info, head_dim, n_k_heads, n_heads,
-                                conv_dim, scale, n_rows, row0, tpb_arg, nreal_arg, snap);
+                                conv_dim, scale, n_rows, row0, tpb_arg, nreal_arg, snap, qk_norm_pre, norm_eps);
             return;
         case 22:
             gdn_f4_kernel<2, 2>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out, info, head_dim, n_k_heads, n_heads,
-                                conv_dim, scale, n_rows, row0, tpb_arg, nreal_arg, snap);
+                                conv_dim, scale, n_rows, row0, tpb_arg, nreal_arg, snap, qk_norm_pre, norm_eps);
             return;
         case 24:
             gdn_f4_kernel<4, 2>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out, info, head_dim, n_k_heads, n_heads,
-                                conv_dim, scale, n_rows, row0, tpb_arg, nreal_arg, snap);
+                                conv_dim, scale, n_rows, row0, tpb_arg, nreal_arg, snap, qk_norm_pre, norm_eps);
             return;
         case 41:
             gdn_f4_kernel<1, 4>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out, info, head_dim, n_k_heads, n_heads,
-                                conv_dim, scale, n_rows, row0, tpb_arg, nreal_arg, snap);
+                                conv_dim, scale, n_rows, row0, tpb_arg, nreal_arg, snap, qk_norm_pre, norm_eps);
             return;
         case 42:
             gdn_f4_kernel<2, 4>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out, info, head_dim, n_k_heads, n_heads,
-                                conv_dim, scale, n_rows, row0, tpb_arg, nreal_arg, snap);
+                                conv_dim, scale, n_rows, row0, tpb_arg, nreal_arg, snap, qk_norm_pre, norm_eps);
             return;
         case 44:
             gdn_f4_kernel<4, 4>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out, info, head_dim, n_k_heads, n_heads,
-                                conv_dim, scale, n_rows, row0, tpb_arg, nreal_arg, snap);
+                                conv_dim, scale, n_rows, row0, tpb_arg, nreal_arg, snap, qk_norm_pre, norm_eps);
             return;
         case 81:
             gdn_f4_kernel<1, 8>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out, info, head_dim, n_k_heads, n_heads,
-                                conv_dim, scale, n_rows, row0, tpb_arg, nreal_arg, snap);
+                                conv_dim, scale, n_rows, row0, tpb_arg, nreal_arg, snap, qk_norm_pre, norm_eps);
             return;
         case 82:
             gdn_f4_kernel<2, 8>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out, info, head_dim, n_k_heads, n_heads,
-                                conv_dim, scale, n_rows, row0, tpb_arg, nreal_arg, snap);
+                                conv_dim, scale, n_rows, row0, tpb_arg, nreal_arg, snap, qk_norm_pre, norm_eps);
             return;
         case 84:
             gdn_f4_kernel<4, 8>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out, info, head_dim, n_k_heads, n_heads,
-                                conv_dim, scale, n_rows, row0, tpb_arg, nreal_arg, snap);
+                                conv_dim, scale, n_rows, row0, tpb_arg, nreal_arg, snap, qk_norm_pre, norm_eps);
             return;
         case 161:
             gdn_f4_kernel<1, 16>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out, info, head_dim, n_k_heads, n_heads,
-                                 conv_dim, scale, n_rows, row0, tpb_arg, nreal_arg, snap);
+                                 conv_dim, scale, n_rows, row0, tpb_arg, nreal_arg, snap, qk_norm_pre, norm_eps);
             return;
         case 162:
             gdn_f4_kernel<2, 16>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out, info, head_dim, n_k_heads, n_heads,
-                                 conv_dim, scale, n_rows, row0, tpb_arg, nreal_arg, snap);
+                                 conv_dim, scale, n_rows, row0, tpb_arg, nreal_arg, snap, qk_norm_pre, norm_eps);
             return;
         case 164:
             gdn_f4_kernel<4, 16>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out, info, head_dim, n_k_heads, n_heads,
-                                 conv_dim, scale, n_rows, row0, tpb_arg, nreal_arg, snap);
+                                 conv_dim, scale, n_rows, row0, tpb_arg, nreal_arg, snap, qk_norm_pre, norm_eps);
             return;
         default:
             gdn_f4_kernel<1, 8>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out, info, head_dim, n_k_heads, n_heads,
-                                conv_dim, scale, n_rows, row0, tpb_arg, nreal_arg, snap);
+                                conv_dim, scale, n_rows, row0, tpb_arg, nreal_arg, snap, qk_norm_pre, norm_eps);
             return;
         }
     }
@@ -1170,11 +1220,11 @@ void gdn_launch(queue & q, const float * conv_out, const float * alpha, const fl
         switch (c) {
         case 1:
             gdn_kernel<1, 1>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out, info, head_dim, n_k_heads, n_heads,
-                             conv_dim, scale, n_rows, row0, tpb_arg, nreal_arg, snap);
+                             conv_dim, scale, n_rows, row0, tpb_arg, nreal_arg, snap, qk_norm_pre, norm_eps);
             break;
         default:
             gdn_kernel<2, 1>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out, info, head_dim, n_k_heads, n_heads,
-                             conv_dim, scale, n_rows, row0, tpb_arg, nreal_arg, snap);
+                             conv_dim, scale, n_rows, row0, tpb_arg, nreal_arg, snap, qk_norm_pre, norm_eps);
             break;
         }
         return;
@@ -1183,11 +1233,11 @@ void gdn_launch(queue & q, const float * conv_out, const float * alpha, const fl
         switch (c) {
         case 1:
             gdn_kernel<1, 2>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out, info, head_dim, n_k_heads, n_heads,
-                             conv_dim, scale, n_rows, row0, tpb_arg, nreal_arg, snap);
+                             conv_dim, scale, n_rows, row0, tpb_arg, nreal_arg, snap, qk_norm_pre, norm_eps);
             break;
         default:
             gdn_kernel<2, 2>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out, info, head_dim, n_k_heads, n_heads,
-                             conv_dim, scale, n_rows, row0, tpb_arg, nreal_arg, snap);
+                             conv_dim, scale, n_rows, row0, tpb_arg, nreal_arg, snap, qk_norm_pre, norm_eps);
             break;
         }
         return;
@@ -1196,15 +1246,15 @@ void gdn_launch(queue & q, const float * conv_out, const float * alpha, const fl
         switch (c) {
         case 2:
             gdn_kernel<2, 4>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out, info, head_dim, n_k_heads, n_heads,
-                             conv_dim, scale, n_rows, row0, tpb_arg, nreal_arg, snap);
+                             conv_dim, scale, n_rows, row0, tpb_arg, nreal_arg, snap, qk_norm_pre, norm_eps);
             break;
         case 4:
             gdn_kernel<4, 4>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out, info, head_dim, n_k_heads, n_heads,
-                             conv_dim, scale, n_rows, row0, tpb_arg, nreal_arg, snap);
+                             conv_dim, scale, n_rows, row0, tpb_arg, nreal_arg, snap, qk_norm_pre, norm_eps);
             break;
         default:
             gdn_kernel<1, 4>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out, info, head_dim, n_k_heads, n_heads,
-                             conv_dim, scale, n_rows, row0, tpb_arg, nreal_arg, snap);
+                             conv_dim, scale, n_rows, row0, tpb_arg, nreal_arg, snap, qk_norm_pre, norm_eps);
             break;
         }
         return;
@@ -1213,19 +1263,19 @@ void gdn_launch(queue & q, const float * conv_out, const float * alpha, const fl
         switch (c) {
         case 1:
             gdn_kernel<1, 16>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out, info, head_dim, n_k_heads, n_heads,
-                              conv_dim, scale, n_rows, row0, tpb_arg, nreal_arg, snap);
+                              conv_dim, scale, n_rows, row0, tpb_arg, nreal_arg, snap, qk_norm_pre, norm_eps);
             break;
         case 4:
             gdn_kernel<4, 16>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out, info, head_dim, n_k_heads, n_heads,
-                              conv_dim, scale, n_rows, row0, tpb_arg, nreal_arg, snap);
+                              conv_dim, scale, n_rows, row0, tpb_arg, nreal_arg, snap, qk_norm_pre, norm_eps);
             break;
         case 8:
             gdn_kernel<8, 16>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out, info, head_dim, n_k_heads, n_heads,
-                              conv_dim, scale, n_rows, row0, tpb_arg, nreal_arg, snap);
+                              conv_dim, scale, n_rows, row0, tpb_arg, nreal_arg, snap, qk_norm_pre, norm_eps);
             break;
         default:
             gdn_kernel<2, 16>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out, info, head_dim, n_k_heads, n_heads,
-                              conv_dim, scale, n_rows, row0, tpb_arg, nreal_arg, snap);
+                              conv_dim, scale, n_rows, row0, tpb_arg, nreal_arg, snap, qk_norm_pre, norm_eps);
             break;
         }
         return;
@@ -1233,19 +1283,19 @@ void gdn_launch(queue & q, const float * conv_out, const float * alpha, const fl
     switch (c) {
     case 1:
         gdn_kernel<1>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out, info, head_dim, n_k_heads, n_heads, conv_dim,
-                      scale, n_rows, row0, tpb_arg, nreal_arg, snap);
+                      scale, n_rows, row0, tpb_arg, nreal_arg, snap, qk_norm_pre, norm_eps);
         break;
     case 4:
         gdn_kernel<4>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out, info, head_dim, n_k_heads, n_heads, conv_dim,
-                      scale, n_rows, row0, tpb_arg, nreal_arg, snap);
+                      scale, n_rows, row0, tpb_arg, nreal_arg, snap, qk_norm_pre, norm_eps);
         break;
     case 8:
         gdn_kernel<8>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out, info, head_dim, n_k_heads, n_heads, conv_dim,
-                      scale, n_rows, row0, tpb_arg, nreal_arg, snap);
+                      scale, n_rows, row0, tpb_arg, nreal_arg, snap, qk_norm_pre, norm_eps);
         break;
     default:
         gdn_kernel<2>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out, info, head_dim, n_k_heads, n_heads, conv_dim,
-                      scale, n_rows, row0, tpb_arg, nreal_arg, snap);
+                      scale, n_rows, row0, tpb_arg, nreal_arg, snap, qk_norm_pre, norm_eps);
         break;
     }
 }

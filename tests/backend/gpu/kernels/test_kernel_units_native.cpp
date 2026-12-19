@@ -1562,6 +1562,204 @@ static void test_gdn_shared_qk(queue & q) {
     free(dinfo, q);
 }
 
+
+// qwen4exp GDN decode fusion: q4_gdn_conv_gemv_launch + gdn_launch with
+// qk_norm_pre must be bit-identical to the fast grouped-int8 GEMV followed by
+// the WG4 conv + state update and the normal recurrence.
+static void test_q4_gdn_conv_gemv(queue & q) {
+    const int hd = 128, n_kv = 1, n_heads = 1, conv_dim = 2 * n_kv * hd + n_heads * hd;
+    const int gate_rows = 128, dt_rank = 1, K = 256, ng = K / 32, tpb = 32, slot = 1, n_slots = 2;
+    const float eps = 1e-6f, scale = 1.0f / std::sqrt((float)hd);
+    auto make_w = [&](int N, int tag, std::vector<int8_t> & w, std::vector<uint16_t> & wsc) {
+        w.resize((size_t)N * K);
+        for (size_t i = 0; i < w.size(); i++) {
+            w[i] = (int8_t)((int)((i * 37 + (i >> 3) * 11 + 13 + tag * 7) % 255) - 127);
+        }
+        wsc.resize((size_t)ng * N);
+        for (int g = 0; g < ng; g++) {
+            for (int n = 0; n < N; n++) {
+                wsc[(size_t)g * N + n] = ggml_float_to_half(0.002f * (float)((g + n + tag) % 5 + 1));
+            }
+        }
+    };
+    std::vector<int8_t> w0, w1, w2, w3;
+    std::vector<uint16_t> sc0, sc1, sc2, sc3;
+    make_w(conv_dim, 0, w0, sc0);
+    make_w(gate_rows, 1, w1, sc1);
+    make_w(dt_rank, 2, w2, sc2);
+    make_w(dt_rank, 3, w3, sc3);
+    std::vector<float> x((size_t)K), cw((size_t)4 * conv_dim), cst((size_t)n_slots * 3 * conv_dim);
+    for (int i = 0; i < K; i++) x[i] = rnd(i + 5100);
+    for (size_t i = 0; i < cw.size(); i++) cw[i] = rnd((int)i + 5200) * 0.1f;
+    for (size_t i = 0; i < cst.size(); i++) cst[i] = rnd((int)i + 5300) * 0.1f;
+    std::vector<float> dt(n_heads), sa(n_heads);
+    dt[0] = rnd(5400) * 0.1f;
+    sa[0] = -0.1f;
+    std::vector<float> st0((size_t)n_heads * hd * hd);
+    for (size_t i = 0; i < st0.size(); i++) st0[i] = rnd((int)i + 5500) * 0.01f;
+    step_info info{};
+    info.n_rows = 1;
+    info.n_real = 1;
+    info.tpb = tpb;
+    info.pos[0] = 5;
+    info.slot[0] = slot;
+    info.active[0] = 1;
+    info.n_real_row[0] = 1;
+
+    int8_t * dw0 = dev<int8_t>(q, w0.size()), *dw1 = dev<int8_t>(q, w1.size());
+    int8_t * dw2 = dev<int8_t>(q, w2.size()), *dw3 = dev<int8_t>(q, w3.size());
+    uint16_t * dsc0 = dev<uint16_t>(q, sc0.size()), *dsc1 = dev<uint16_t>(q, sc1.size());
+    uint16_t * dsc2 = dev<uint16_t>(q, sc2.size()), *dsc3 = dev<uint16_t>(q, sc3.size());
+    float * dx = dev<float>(q, x.size());
+    float * dcw = dev<float>(q, cw.size()), *dcst = dev<float>(q, cst.size());
+    float * ddt = dev<float>(q, dt.size()), *dsa = dev<float>(q, sa.size());
+    // reference outputs
+    float * rq = dev<float>(q, conv_dim), *rz = dev<float>(q, gate_rows);
+    float * rb = dev<float>(q, dt_rank), *ra = dev<float>(q, dt_rank);
+    float * rcor = dev<float>(q, conv_dim), * rcor_pre = dev<float>(q, conv_dim);
+    float * rcst = dev<float>(q, cst.size());
+    float * pbt_ref = dev<float>(q, dt_rank), *pg_ref = dev<float>(q, dt_rank);
+    // fused outputs
+    float * fq = dev<float>(q, conv_dim), *fz = dev<float>(q, gate_rows);
+    float * fb = dev<float>(q, dt_rank), *fa = dev<float>(q, dt_rank);
+    float * fcor = dev<float>(q, conv_dim), *fcst = dev<float>(q, cst.size());
+    float * pbt_got = dev<float>(q, dt_rank), *pg_got = dev<float>(q, dt_rank);
+    float * st_ref = dev<float>(q, st0.size()), *st_got = dev<float>(q, st0.size());
+    float * att_ref = dev<float>(q, (size_t)hd), *att_got = dev<float>(q, (size_t)hd);
+    step_info * dinfo = dev<step_info>(q, 1);
+    up(q, dw0, w0); up(q, dw1, w1); up(q, dw2, w2); up(q, dw3, w3);
+    up(q, dsc0, sc0); up(q, dsc1, sc1); up(q, dsc2, sc2); up(q, dsc3, sc3);
+    up(q, dx, x); up(q, dcw, cw); up(q, dcst, cst); up(q, rcst, cst); up(q, fcst, cst);
+    up(q, ddt, dt); up(q, dsa, sa);
+    up(q, st_ref, st0); up(q, st_got, st0); up(q, dinfo, {info});
+
+    // reference: fast GEMV + WG4 conv/state (pre-norm reference, n_k_heads=0)
+    i8_grp_seg rs[4] = {{dw0, dsc0, conv_dim, rq, conv_dim, 1.f, nullptr},
+                        {dw1, dsc1, gate_rows, rz, gate_rows, 1.f, nullptr},
+                        {dw2, dsc2, dt_rank, rb, dt_rank, 1.f, nullptr},
+                        {dw3, dsc3, dt_rank, ra, dt_rank, 1.f, nullptr}};
+    i8_grp_quant_gemv_fast_launch(q, rs, 4, conv_dim + gate_rows + 2 * dt_rank, dx, nullptr, K);
+    gdn_conv_launch(q, rq, rcst, dcw, rcor_pre, dinfo, conv_dim, 4, hd, 0, eps, 1, 1, 0, tpb, false, true, {});
+
+    // reference recurrence path: normed conv + precomputed coeffs + recurrence
+    {
+        float * rcst2 = dev<float>(q, cst.size());
+        up(q, rcst2, cst);
+        gdn_conv_launch(q, rq, rcst2, dcw, rcor, dinfo, conv_dim, 4, hd, n_kv, eps, 1, 1, 0, tpb, false, true, {},
+                        ra, rb, ddt, dsa, pbt_ref, pg_ref);
+        gdn_launch(q, rcor, ra, ddt, dsa, rb, st_ref, att_ref, dinfo, hd, n_kv, n_heads, conv_dim, scale, n_slots, 1,
+                   0, tpb, 1, {}, pbt_ref, pg_ref);
+        free(rcst2, q);
+    }
+
+    // fused GEMV + conv epilogue + coefficient precompute
+    i8_grp_seg fs[4] = {{dw0, dsc0, conv_dim, fq, conv_dim, 1.f, nullptr},
+                        {dw1, dsc1, gate_rows, fz, gate_rows, 1.f, nullptr},
+                        {dw2, dsc2, dt_rank, fb, dt_rank, 1.f, nullptr},
+                        {dw3, dsc3, dt_rank, fa, dt_rank, 1.f, nullptr}};
+    const bool launched = q4_gdn_conv_gemv_launch(q, fs, 4, dx, K, dinfo, fcst, dcw, fcor, conv_dim, {}, ddt, dsa,
+                                                  pbt_got, pg_got);
+    gdn_launch(q, fcor, fa, ddt, dsa, fb, st_got, att_got, dinfo, hd, n_kv, n_heads, conv_dim, scale, n_slots, 1, 0,
+               tpb, 1, {}, pbt_got, pg_got, true, eps);
+
+    auto fetch = [&](std::vector<float> & h, const float * d, size_t n) {
+        h.resize(n);
+        q.memcpy(h.data(), d, n * sizeof(float)).wait();
+    };
+    std::vector<float> h_rq, h_fq, h_rz, h_fz, h_rb, h_fb, h_ra, h_fa, h_rcor, h_fcor, h_rcst, h_fcst;
+    std::vector<float> h_pbtr, h_pbtg, h_pgr, h_pgg, h_aref, h_agot, h_sref, h_sgot;
+    fetch(h_rq, rq, conv_dim); fetch(h_fq, fq, conv_dim);
+    fetch(h_rz, rz, gate_rows); fetch(h_fz, fz, gate_rows);
+    fetch(h_rb, rb, dt_rank); fetch(h_fb, fb, dt_rank);
+    fetch(h_ra, ra, dt_rank); fetch(h_fa, fa, dt_rank);
+    fetch(h_rcor, rcor_pre, conv_dim); fetch(h_fcor, fcor, conv_dim);
+    fetch(h_rcst, rcst, cst.size()); fetch(h_fcst, fcst, cst.size());
+    fetch(h_pbtr, pbt_ref, dt_rank); fetch(h_pbtg, pbt_got, dt_rank);
+    fetch(h_pgr, pg_ref, dt_rank); fetch(h_pgg, pg_got, dt_rank);
+    fetch(h_aref, att_ref, (size_t)hd); fetch(h_agot, att_got, (size_t)hd);
+    fetch(h_sref, st_ref, st0.size()); fetch(h_sgot, st_got, st0.size());
+    auto exact = [&](const char * name, const std::vector<float> & a, const std::vector<float> & b) {
+        size_t bad = 0;
+        double maxd = 0.0;
+        for (size_t i = 0; i < a.size(); i++) {
+            if (a[i] != b[i]) bad++;
+            maxd = std::max(maxd, (double)std::fabs(a[i] - b[i]));
+        }
+        if (!launched || bad != 0) {
+            char nm[96];
+            std::snprintf(nm, sizeof(nm), "q4_gdn_conv_gemv %s", name);
+            std::printf("%-40s FAIL (launch=%d bad=%zu max|diff|=%.3e)\n", nm, (int)launched, bad, maxd);
+            g_fail++;
+        } else {
+            std::printf("%-40s n=%-5zu max|diff|=0 OK\n", name, a.size());
+        }
+    };
+    exact("qkv", h_rq, h_fq);
+    exact("gate", h_rz, h_fz);
+    exact("beta", h_rb, h_fb);
+    exact("alpha", h_ra, h_fa);
+    exact("conv_out pre-norm", h_rcor, h_fcor);
+    exact("conv_state", h_rcst, h_fcst);
+    exact("pre_bt", h_pbtr, h_pbtg);
+    exact("pre_g", h_pgr, h_pgg);
+    exact("recurrence attn", h_aref, h_agot);
+    exact("recurrence state", h_sref, h_sgot);
+
+    // Prefix-cache conv-window snapshot: pos 31 completes a 32-token block, so
+    // both the fused epilogue and the reference conv kernel snapshot the old
+    // window plus the new tap into snap.base[cap].
+    {
+        step_info si{};
+        si.n_rows = 1;
+        si.n_real = 1;
+        si.tpb = tpb;
+        si.pos[0] = 31;
+        si.slot[0] = slot;
+        si.active[0] = 1;
+        si.n_real_row[0] = 1;
+        si.pc_active = 1;
+        si.pc_row_slot[1] = 1;
+        up(q, dinfo, {si});
+        up(q, rcst, cst);
+        up(q, fcst, cst);
+        const int64_t stride = 3 * conv_dim;
+        pc_snap sp{};
+        sp.base = nullptr;
+        sp.stride = stride;
+        sp.layer_off = 0;
+        sp.gdn_per = 0;
+        sp.conv_per = (int32_t)(3 * conv_dim);
+        std::vector<float> s_init((size_t)(2 * stride), -99.f);
+        float * sn_ref = dev<float>(q, s_init.size()), *sn_got = dev<float>(q, s_init.size());
+        up(q, sn_ref, s_init);
+        up(q, sn_got, s_init);
+        pc_snap spr = sp, spg = sp;
+        spr.base = sn_ref;
+        spg.base = sn_got;
+        gdn_conv_launch(q, rq, rcst, dcw, rcor_pre, dinfo, conv_dim, 4, hd, 0, eps, 1, 1, 0, tpb, false, true, spr);
+        q4_gdn_conv_gemv_launch(q, fs, 4, dx, K, dinfo, fcst, dcw, fcor, conv_dim, spg, ddt, dsa, pbt_got, pg_got);
+        std::vector<float> h_snref, h_sngot;
+        fetch(h_snref, sn_ref, s_init.size());
+        fetch(h_sngot, sn_got, s_init.size());
+        exact("conv snapshot", h_snref, h_sngot);
+        // restore the non-boundary info for any later use
+        si.pc_active = 0;
+        si.pos[0] = 5;
+        up(q, dinfo, {si});
+        free(sn_ref, q);
+        free(sn_got, q);
+    }
+
+    free(dw0, q); free(dw1, q); free(dw2, q); free(dw3, q);
+    free(dsc0, q); free(dsc1, q); free(dsc2, q); free(dsc3, q);
+    free(dx, q); free(dcw, q); free(dcst, q); free(ddt, q); free(dsa, q);
+    free(rq, q); free(rz, q); free(rb, q); free(ra, q); free(rcor, q); free(rcor_pre, q); free(rcst, q);
+    free(pbt_ref, q); free(pg_ref, q);
+    free(fq, q); free(fz, q); free(fb, q); free(fa, q); free(fcor, q); free(fcst, q);
+    free(pbt_got, q); free(pg_got, q);
+    free(st_ref, q); free(st_got, q); free(att_ref, q); free(att_got, q); free(dinfo, q);
+}
+
 int main() {
     try {
         queue q{sycl::gpu_selector_v, sycl::property::queue::in_order()};
@@ -1577,6 +1775,7 @@ int main() {
         test_i8grp_split(q);
         test_expand_cache(q);
         test_q4_mixer_gdn(q);
+        test_q4_gdn_conv_gemv(q);
         test_qk_norm_split(q);
         test_attn_combine_fast(q);
         test_gdn_shared_qk(q);

@@ -238,6 +238,7 @@ static const profile iris_xe = {
         .i8q_hcdn_vs = 1,
         .gdn_precomp = 1,
         .device_info = 1,
+        .gdn_conv_gemv_fuse = 1,
     },
 };
 

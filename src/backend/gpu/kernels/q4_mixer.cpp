@@ -163,6 +163,185 @@ static void gdn_norm_quant_gemv_impl(queue & q, const i8_grp_seg & seg, const fl
     });
 }
 
+
+// ---------------------------------------------------------------------------
+// GDN decode: conv + window shift folded into the four-segment grouped-int8
+// GEMV (qkv, gate, beta, alpha), with the q/k L2 norm deferred to gdn_launch.
+//
+// The QKV GEMV rows map one-to-one to conv channels, and the single-token
+// causal conv + window shift are per-channel, so the row epilogue (lane 0 of
+// the row's warp) can compute the conv output, update the 3-tap window and
+// write the prefix-cache snapshot with no cross-work-group sync.  The L2 norm
+// over a 128-channel q/k group needs the whole group, which the GEMV's
+// row-per-warp grid does not own; it is applied in the recurrence kernel from
+// the pre-norm conv_out with the same association tree the WG4 conv kernel
+// used (bit-identical).
+//
+// Arithmetic is copied from i8_grp_quant_gemv_fast_impl (same activation
+// quantization, same dp4a loop/order, same reduce_over_group and scalar
+// multiply) and from gdn_conv_wg4_kernel / gdn_head_coeffs (same conv loop,
+// silu, state shift and bt/g expressions).  The beta and alpha segments share
+// one work-group (warp h computes beta row h then alpha row h) so the
+// coefficient precompute sees both values, as the conv kernel did.
+static inline void q4_gdn_head_coeffs(float alpha_v, float beta_v, float dt_bias_v, float A, float & bt, float & g) {
+    bt = sigmoid_f(beta_v);
+    const float sp = sycl::log(1.0f + sycl::exp(alpha_v + dt_bias_v));
+    g = sycl::exp(A * sp);
+}
+
+static inline float q4_i8_row_tot(const int * xq_i, const uint16_t * asa_s, const i8_grp_seg & S, int n, int K,
+                                  int ng, const sub_group & sgg, int lane) {
+    const int8_t * wrow = S.w8 + (size_t)n * (size_t)K;
+    float acc = 0.f;
+    for (int g = lane; g < ng; g += 32) {
+        const uint4 w0 = *reinterpret_cast<const uint4 *>(wrow + (size_t)g * 32);
+        const uint4 w1 = *reinterpret_cast<const uint4 *>(wrow + (size_t)g * 32 + 16);
+        const int * xp = xq_i + (size_t)g * 8;
+        int32_t qd = 0;
+        qd = dp4a_s8s8(xp[0], w0.x(), qd);
+        qd = dp4a_s8s8(xp[1], w0.y(), qd);
+        qd = dp4a_s8s8(xp[2], w0.z(), qd);
+        qd = dp4a_s8s8(xp[3], w0.w(), qd);
+        qd = dp4a_s8s8(xp[4], w1.x(), qd);
+        qd = dp4a_s8s8(xp[5], w1.y(), qd);
+        qd = dp4a_s8s8(xp[6], w1.z(), qd);
+        qd = dp4a_s8s8(xp[7], w1.w(), qd);
+        const float ma = q4_h2f(S.wsc[(size_t)g * S.n_rows + n]);
+        acc += q4_h2f(asa_s[g]) * ma * (float)qd;
+    }
+    return reduce_over_group(sgg, acc, plus<float>());
+}
+
+template <int RB>
+static void q4_gdn_conv_gemv_impl(queue & q, const i8_grp_seg & s0, const i8_grp_seg & s1, const i8_grp_seg & s2,
+                                  const i8_grp_seg & s3, const float * x, int K, int ng, const step_info * info,
+                                  float * conv_state, const float * conv_w, float * conv_out, int conv_dim,
+                                  pc_snap snap, const float * dt_bias, const float * ssm_a, float * pre_bt,
+                                  float * pre_g) {
+    constexpr int TX = RB * 32;
+    const int qkv_wgs = (s0.n_rows + RB - 1) / RB;
+    const int gate_wgs = (s1.n_rows + RB - 1) / RB;
+    const int nwg = qkv_wgs + gate_wgs + 1;
+    const int n_heads = s2.n_rows;
+    q.submit([&](handler & h) {
+        local_accessor<int, 1> xq_s((size_t)K / 4, h);
+        local_accessor<uint16_t, 1> asa_s((size_t)ng, h);
+        h.parallel_for(nd_range<1>((size_t)nwg * TX, TX), [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+            const int lid = (int)it.get_local_id(0);
+            const int sg = lid / 32;
+            const int lane = lid % 32;
+            int8_t * xq_b = reinterpret_cast<int8_t *>(xq_s.get_pointer().get());
+            const int * xq_i = xq_s.get_pointer().get();
+            const sub_group sgg = it.get_sub_group();
+            // phase 1: the same 32-value group activation quantizer
+            for (int g = sg; g < ng; g += RB) {
+                const int idx = g * 32 + lane;
+                float v = x[idx];
+                const float mx = reduce_over_group(sgg, sycl::fabs(v), sycl::maximum<float>());
+                const float sc = mx > 0.f ? mx / 127.0f : 1.0f;
+                const float inv = 1.0f / sc;
+                const int qi = (int)sycl::round(v * inv);
+                const int8_t qv = (int8_t)sycl::max(-127, sycl::min(127, qi));
+                if (lane == 0) {
+                    sycl::half hsc(sc);
+                    uint16_t bits;
+                    __builtin_memcpy((void *)&bits, &hsc, sizeof(bits));
+                    asa_s[g] = bits;
+                }
+                xq_b[idx] = qv;
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+            const uint16_t * asa = asa_s.get_pointer().get();
+            const int grp = (int)it.get_group(0);
+            if (grp < qkv_wgs) {
+                const int n = grp * RB + sg;
+                if (n >= s0.n_rows) {
+                    return;
+                }
+                const float tot = q4_i8_row_tot(xq_i, asa, s0, n, K, ng, sgg, lane);
+                if (lane != 0) {
+                    return;
+                }
+                float v = s0.alpha * tot;
+                if (s0.residual) {
+                    v += s0.residual[n];
+                }
+                s0.out[n] = v;
+                // single-token (t == 0) causal conv: taps [t-3, t-2, t-1, t]
+                const int ch = n;
+                const int slot = info->slot[0];
+                float * cstate = conv_state + (size_t)slot * 3 * conv_dim;
+                float acc = 0.f;
+#pragma unroll
+                for (int i = 0; i < 4; i++) {
+                    const float wv = conv_w[(size_t)i + (size_t)4 * ch];
+                    const float xv = (i < 3) ? cstate[(size_t)i * conv_dim + ch] : v;
+                    acc = sycl::fma(wv, xv, acc);
+                }
+                const float cv = silu_f(acc);
+                conv_out[ch] = cv;
+                const int end_tok = info->pos[0] + 1;
+                const int cap = (info->pc_active && end_tok % kBlockSize == 0)
+                                    ? info->pc_row_slot[(end_tok / kBlockSize) % kPcMapLen]
+                                    : -1;
+                float * snapdst = cap >= 0
+                                          ? snap.base + (size_t)cap * snap.stride + snap.layer_off + snap.gdn_per
+                                          : nullptr;
+                const float old1 = cstate[(size_t)1 * conv_dim + ch];
+                const float old2 = cstate[(size_t)2 * conv_dim + ch];
+                if (!info->mtp_dry) {
+                    cstate[(size_t)0 * conv_dim + ch] = old1;
+                    cstate[(size_t)1 * conv_dim + ch] = old2;
+                    cstate[(size_t)2 * conv_dim + ch] = v;
+                }
+                if (snapdst) {
+                    snapdst[(size_t)0 * conv_dim + ch] = old1;
+                    snapdst[(size_t)1 * conv_dim + ch] = old2;
+                    snapdst[(size_t)2 * conv_dim + ch] = v;
+                }
+            } else if (grp < qkv_wgs + gate_wgs) {
+                const int n = (grp - qkv_wgs) * RB + sg;
+                if (n >= s1.n_rows) {
+                    return;
+                }
+                const float tot = q4_i8_row_tot(xq_i, asa, s1, n, K, ng, sgg, lane);
+                if (lane != 0) {
+                    return;
+                }
+                float v = s1.alpha * tot;
+                if (s1.residual) {
+                    v += s1.residual[n];
+                }
+                s1.out[n] = v;
+            } else {
+                for (int h = sg; h < n_heads; h += RB) {
+                    const float tb = q4_i8_row_tot(xq_i, asa, s2, h, K, ng, sgg, lane);
+                    float bv = 0.f;
+                    if (lane == 0) {
+                        bv = s2.alpha * tb;
+                        if (s2.residual) {
+                            bv += s2.residual[h];
+                        }
+                        s2.out[h] = bv;
+                    }
+                    const float ta = q4_i8_row_tot(xq_i, asa, s3, h, K, ng, sgg, lane);
+                    if (lane == 0) {
+                        float av = s3.alpha * ta;
+                        if (s3.residual) {
+                            av += s3.residual[h];
+                        }
+                        s3.out[h] = av;
+                        float bt, gg;
+                        q4_gdn_head_coeffs(av, bv, dt_bias[h], ssm_a[h], bt, gg);
+                        pre_bt[h] = bt;
+                        pre_g[h] = gg;
+                    }
+                }
+            }
+        });
+    });
+}
+
 } // namespace
 
 bool q4_gdn_norm_quant_gemv_launch(queue & q, const i8_grp_seg & seg, const float * attn, const float * z,
@@ -195,6 +374,43 @@ bool q4_gdn_norm_quant_gemv_launch(queue & q, const i8_grp_seg & seg, const floa
         return false;
     }
     gdn_norm_quant_gemv_impl<16, false>(q, seg, attn, z, weight, n_heads, head_dim, eps, sigmoid_gate);
+    return true;
+}
+
+
+
+bool q4_gdn_conv_gemv_launch(queue & q, const i8_grp_seg * segs, int n_segs, const float * x, int K,
+                             const step_info * info, float * conv_state, const float * conv_w, float * conv_out,
+                             int conv_dim, pc_snap snap, const float * dt_bias, const float * ssm_a, float * pre_bt,
+                             float * pre_g) {
+    if (!segs || n_segs != 4 || !x || !info || !conv_state || !conv_w || !conv_out || !dt_bias || !ssm_a || !pre_bt
+        || !pre_g || K <= 0 || (K % 32) != 0 || conv_dim <= 0) {
+        return false;
+    }
+    for (int i = 0; i < 4; i++) {
+        if (!segs[i].w8 || !segs[i].wsc || !segs[i].out || segs[i].n_rows <= 0) {
+            return false;
+        }
+    }
+    if (segs[0].n_rows != conv_dim || segs[0].out_stride != segs[0].n_rows
+        || segs[1].out_stride != segs[1].n_rows || segs[2].n_rows != segs[3].n_rows
+        || segs[2].out_stride != segs[2].n_rows || segs[3].out_stride != segs[3].n_rows) {
+        return false;
+    }
+    const int ng = K / 32;
+    const si::dev::profile & dp = si::dev::for_queue(q);
+    if ((size_t)K + (size_t)ng * 2 > (size_t)dp.slm.budget_bytes / 2) {
+        return false;
+    }
+    if (dp.shape.i8q_fast_rb == 32 && si::dev::wg_clamped_for_queue(q, 1024) >= 1024) {
+        q4_gdn_conv_gemv_impl<32>(q, segs[0], segs[1], segs[2], segs[3], x, K, ng, info, conv_state, conv_w, conv_out,
+                                  conv_dim, snap, dt_bias, ssm_a, pre_bt, pre_g);
+    } else if (si::dev::wg_clamped_for_queue(q, 512) >= 512) {
+        q4_gdn_conv_gemv_impl<16>(q, segs[0], segs[1], segs[2], segs[3], x, K, ng, info, conv_state, conv_w, conv_out,
+                                  conv_dim, snap, dt_bias, ssm_a, pre_bt, pre_g);
+    } else {
+        return false;
+    }
     return true;
 }
 

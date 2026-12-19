@@ -1712,3 +1712,60 @@ hashes are unchanged on the 35B (`depth512 tg8/tg32`, `depth1024 tg8/tg32`).
   23.7 -> 23.2 tg32 @1024).  Rejected: HC up xor reduction (no speedup,
   changed bit hash), one-warp-per-row HC down (29-67 us), W8/RB4 and W2/RB8
   signed vsplit (22.2/26.0 us vs 21.5 us).
+
+## 14. Round-8 decode optimization (2026-12-19)
+
+**GDN conv + window shift folded into the QKV grouped-int8 GEMV**
+(`decode.gdn_conv_gemv_fuse`, `PF_Q4_GDN_CONV_FUSE`, default 1 on all three
+profiles).  On the 35B the decode GDN token-mixer group is four grouped-int8
+segments sharing K=2048: `wqkv` (8192 rows), `wgate` (4096), `ssm_beta` (32)
+and `ssm_alpha` (32).  The QKV rows map one-to-one to conv channels
+(`qkv_dim = 8192`, 64 channel groups of `d_state = 128`), and the single-token
+causal conv + 3-tap window shift are per-channel, so the row epilogue can do
+them with no cross-work-group sync.
+
+`q4_gdn_conv_gemv_launch` (`src/backend/gpu/kernels/q4_mixer.cpp`) is one
+launch for the whole four-segment group.  It copies the fast grouped-int8
+GEMV's activation quantizer and per-row dp4a/reduction order verbatim, so the
+QKV/gate/beta/alpha outputs are bit-identical.  In the QKV rows lane 0 of the
+row's warp computes, after writing the raw QKV value:
+
+* `acc = fma(w_i, tap_i, ...)` in the exact `i = 0..3` order of
+  `gdn_conv_wg4_kernel` (`sycl::fma` is explicit: plain `acc += w*x` compiled to
+  a different contraction and moved 16/384 test values by 1 ulp);
+* `conv_out[ch] = silu_f(acc)` (pre-norm for the q/k groups);
+* the conv window shift `cstate = [c1, c2, x]` and the prefix-cache snapshot
+  (same `pos+1` 32-token-boundary cap lookup as the conv kernel).
+
+The beta and alpha segments share one work-group: warp `h` evaluates beta row
+`h` then alpha row `h`, writes both outputs and computes `bt`/`g` with the same
+`gdn_head_coeffs` expression the conv kernel's v-head precompute used, into
+`q4_bufs::gdn_bg`.  The grid is `ceil(qkv/RB) + ceil(gate/RB) + 1` work-groups
+(385 at RB=32 vs 386 for the unfused four-segment launch).
+
+**Why the q/k L2 norm moved to the recurrence.**  With RB=32 rows per
+work-group (one row per warp) a 128-channel q/k group spans four work-groups,
+so the L2 reduction cannot be closed in the row epilogue without a grid sync.
+`gdn_launch` therefore takes `qk_norm_pre`/`norm_eps`; when the fused GEMV ran,
+`gdn_f4_shared_kernel` (and the scalar/f4 fallbacks) applies the exact WG4
+association `((v0^2+v2^2) + (v1^2+v3^2)) -> sg_sum` to the staged pre-norm q/k
+and multiplies by `1/max(sqrt(ss), eps)` before the recurrence, which is
+bit-identical to reading the normed `conv_out` the conv kernel used to write.
+The conv launch (and its state shift + coefficient precompute) disappears; the
+raw QKV output is still written for the MTP qsave/debug paths.
+
+Fallback (the old `gdn_conv_launch` + `gdn_launch` pair) covers prefill, mode
+1/2, batched/CPU rows, MTP verify, graph capture (no device `step_info` mirror),
+non-4 conv kernels, other head geometry, a segment missing from the oneDNN
+grouped-int8 store, and `PF_Q4_GDN_CONV_FUSE=0` / `PF_MIXER_GEMV_FAST=0`.
+
+**Attention QKV GEMV + `qk_norm_rope` fusion — rejected structurally.**  On the
+35B the attention GEMV group is wq 8192 rows (`16 heads x [q 256 | gate 256]`),
+wk 512 and wv 512.  `qk_norm_rope` reduces the 256-channel per-head Q/K L2 norm
+and rots per head, then writes the KV pool.  Under the row-per-warp GEMV grid
+one head spans 8 work-groups (16 for q+gate), so a row epilogue cannot see a
+complete head; making one work-group own a head (32 warps x 8-16 rows each)
+would cut the 288-work-group grid to roughly 20 and serialize the 0.8 ms GEMV
+to remove a 0.4 ms rope launch.  No bit-exact row-epilogue form exists without
+that geometry change, so it is not shipped.  The attention combine+wo fusion
+was already rejected in `q4_mixer.cpp` (2.4x slower).

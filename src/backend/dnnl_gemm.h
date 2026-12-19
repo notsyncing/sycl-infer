@@ -20,6 +20,8 @@
 #include <memory>
 #include <sycl/sycl.hpp> // IWYU pragma: keep
 
+#include "gpu/kernels/kernels.h"
+
 namespace si {
 
 // true unless PF_GEMM_DNNL=0 (read once per process)
@@ -314,6 +316,15 @@ struct dnnl_gemm {
     bool gemm_i8_quant_group_fast(const float * x, const float * up, const void * const * keys, const int * n_rows,
                                   const float * const * outs, const float * const * residuals, const float * alphas,
                                   int n_segs, int K, float post_silu_scale = 0.0f);
+    // qwen4exp GDN decode: the four-segment grouped-int8 QKV/gate/beta/alpha
+    // GEMV with the causal-conv epilogue and coefficient precompute fused
+    // (q4_gdn_conv_gemv_launch).  Returns false without launching when a
+    // segment is not a grouped-int8 weight or the geometry is out of scope.
+    bool gemm_i8_conv_group(const float * x, const void * const * keys, const int * n_rows,
+                            const float * const * outs, const float * alphas, int n_segs, int K,
+                            const step_info * info, float * conv_state, const float * conv_w, float * conv_out,
+                            int conv_dim, pc_snap snap, const float * dt_bias, const float * ssm_a, float * pre_bt,
+                            float * pre_g);
     // The u4 counterpart: fused quantize + every plain-u4 segment of one M == 1
     // call in a single launch.  Bit-identical to quantize(do_split=true)
     // followed by one gemm_w4() per segment.  Returns false without launching
