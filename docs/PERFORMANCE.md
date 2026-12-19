@@ -1287,6 +1287,119 @@ XMX attention at 512 keys, cb4 grouped BN=64/BM=16 env cells (slower than BN=128
 or crash; `MemAvailable` stays ~14-16 GiB), so only the **first** full-residency process after a
 reboot runs correctly.  Measure one cell per boot and reboot between cells.
 
+### Round-7 decode residual: step_info device mirror, GDN coefficient precompute, signed HC-down vsplit (2026-12-19)
+
+Setup: 2x Arc A770 16 GB, AOT Release (`-DSYCL_INFER_AOT=ON
+-DSYCL_INFER_AOT_DEVICE=acm-g10 -DDNNL_ROOT=/opt/intel/oneapi/dnnl/2026.1`),
+model `Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf`, layer map
+`0-19:gpu.0,20-39:gpu.1`, env
+`PF_PREFIX_CACHE=0 PF_HEAD_U4=0 PF_MOE_DOWN_I8=0 PF_Q4_DEC_GRAPH=0`.
+Harness `dev/bench_tg.cpp` linked against `build-aot/libsycl_infer_core.a`
+(one process per cell, `flock /tmp/kilo_gpu.lock` around every GPU run).  The
+shared box was also running sibling AOT links; the cells below were taken with
+the link/compiler processes reniced to 19 and only during stable windows
+(obviously contended cells were discarded).  Reproduce a cell with:
+
+```bash
+flock /tmp/kilo_gpu.lock env PF_PREFIX_CACHE=0 PF_HEAD_U4=0 \
+  PF_MOE_DOWN_I8=0 PF_Q4_DEC_GRAPH=0 dev/bench_tg \
+  /path/to/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf 512 32 1 \
+  0-19:gpu.0,20-39:gpu.1
+```
+
+| cell (depth 512, tg8, reps1) | ms/tok | hash |
+|---|---:|---|
+| baseline (`bench_tg_base`, commit before this round) | 24.1 | `d9405c7113a8ac6e` |
+| new default (all three on) | 23.5 / 23.4 | `d9405c7113a8ac6e` |
+| `PF_Q4_HCDN_VS=0` | 23.7 | `d9405c7113a8ac6e` |
+| `PF_Q4_DINFO=0` | 23.7 | `d9405c7113a8ac6e` |
+| `PF_Q4_GDN_PRE=0` | 23.7 | `d9405c7113a8ac6e` |
+
+| depth / tokens | baseline ms/tok | new ms/tok | hash (both) |
+|---|---:|---:|---|
+| 512 / tg32 | 23.3 (42.93 t/s) | 22.7 (44.06 t/s) | `d9dad41601e82183` |
+| 1024 / tg32 | 23.7 (42.20 t/s) | 23.2 (43.04 t/s) | `0d2b24dad5e83d3f` |
+
+`tg8` at depth 1024 is also stream-identical (`047504ee8d498d61`, 24.2 ms/tok
+new default).  Every cell is stream-identical to baseline (bit-exact outputs).
+
+**Residual attribution (before the change).** The round-6 ablations left
+~10.3 ms/tok outside dense (6.2), experts (2.9), mixer core (3.1) and shared
+(1.5).  Direct measurements on the same build:
+
+* `PF_Q4_PHASE=1` (wait-serialised, so it inflates absolute wall to 26.1 ms vs
+  23.9 clean; relative shares only): the non-MoE phase sum was ~18.7 ms with
+  GDN 30 layers **6.6 ms** (qkv GEMV 3.0, core 2.2, gn+ssm_out 1.4), attention
+  10 layers **3.1 ms** (qkv 0.8, rope 0.4, core 1.5, wo 0.4), HC attn **3.6 ms**
+  (norm 0.2, down 1.1, up 1.6, combine 0.7), HC ffn **3.3 ms** (down 1.0, up
+  1.6, combine 0.7), head **1.6 ms**, PLE **0.4 ms**; MoE (router + routed +
+  shared + tail) ~7.4 ms.  `PF_Q4_STEP_TIME=1` gives forward total 22.5 ms
+  (submit 20.9 incl. the layer-handoff wait, drain 1.6), i.e. the tg8 harness
+  adds ~1.4 ms of fetch/argmax on top of the forward.
+* Isolated AOT probes (`dev/hc_probe.cpp`, `dev/gdn_probe.cpp`, same model
+  geometry, weight buffers larger than L2 so DRAM-resident): dense group
+  calibration `qkv group4 K=2048` 90.6 us (297 GB/s) and `ssm_out K=4096
+  N=2048` 30.8 us (289 GB/s) are at the device ceiling; the small-grid entry
+  points are not: HC down (K=8192 N=256) 26-31 us/call (~100 GB/s), HC
+  up+mix+inject 15.4 us/call (mix-only 14.9, inject adds 0.5), GDN conv+gdn
+  pair 56.2 us/layer (~1.69 ms over 30 layers).  A trivial launch costs ~5 us
+  in this async loop, so the ~10.3 ms gap is dominated by **per-kernel device
+  time of small/low-occupancy kernels plus ~5 us launch-to-launch gaps**, not
+  host submission (host enqueue is 4-6 us/launch and mostly overlaps device
+  execution; it only shows when the queue/device is starved).
+
+**What changed (all bit-exact, stream hash unchanged):**
+
+1. **`step_info` device mirror (`decode.device_info`, `PF_Q4_DINFO`, default 1).**
+   The mixer/GDN/attention kernels read `pos/slot/tpb/active` from the
+   host-USM `step_info` once per work-group; each such read is a PCIe access.
+   qwen4exp now allocates a `step_info` per device (`q4_bufs::info_dev`) and
+   enqueues one `sizeof(step_info)` H2D copy per device at the start of
+   `q4_forward` (the decode graph capture keeps the host pointer because its
+   replay cannot enqueue a copy).  All qwen4exp kernel calls pass the device
+   mirror (`ginf(dev)`); host-side code keeps `inf`.  Launchers that read
+   `info->tpb`/`info->n_real` on the host before submitting now receive the
+   host-known values explicitly (qwen4exp passes `inf->tpb`, `nreal_arg=1`).
+   Probe: GDN conv 19.7 -> 10.9 us, GDN recurrence 49.5 -> 38.6 us, pair
+   56.2 -> 48.2 us/layer.
+2. **GDN coefficient precompute (`decode.gdn_precomp`, `PF_Q4_GDN_PRE`,
+   default 1).**  The decode conv WG4 launch already visits one v-head group
+   per head; its lane 0 now computes the per-head `bt = sigmoid(beta)` and
+   `g = exp(A*log1p(exp(alpha+dt)))` once into `q4_bufs::gdn_bg` (tiny,
+   2*R*dt_rank floats) and the shared recurrence kernel reads them
+   (`gdn_f4_shared_kernel<C,8,true>`).  Same inline helper
+   (`gdn_head_coeffs`) gives the identical float bits; probe: recurrence
+   38.6 -> 29.8 us, pair 48.2 -> 41.0 us/layer (56.2 -> 41.0 combined with
+   the device mirror; ~0.46 ms/token over 30 layers).
+3. **Signed-dp4a warp-split HC down (`decode.i8q_hcdn_vs`, `PF_Q4_HCDN_VS`,
+   default 1).**  The `ng == 256, N == 256, one-segment, no-up` shape (HC
+   down with post-silu) now runs
+   `i8_grp_quant_gemv_vsplit_signed_impl<RB=8, W=4>`: same work-group geometry,
+   SLM staging, warp-split and lane-order float accumulation, but signed
+   `dp4a_s8s8` directly on the stored int8 weights (no 0x80 XOR), no
+   per-group activation-sum plane and no xs staging.  Probe: 26-31 -> 21.5
+   us/call; bit-identical output hash to the old vsplit and to the fast
+   kernel.  (W8/RB4 = 22.2 us and W2/RB8 = 26.0 us are slower; left behind the
+   env values 2/3 for A/B only.)
+
+Full-model A/B: 24.1 -> 23.5 ms/tok at depth 512 tg8; 23.3 -> 22.7 at depth
+512 tg32; 23.7 -> 23.2 at depth 1024 tg32; ~0.15-0.2 ms per component.
+
+**Rejected in this round:** HC up `reduce_over_group` 4x20 shuffles -> 3-step
+xor tree (15.5 -> 15.7 us, within noise; and the float reduction tree order
+changed the bit hash, so reverted); one-warp-per-row signed HC down with
+RB=4/8/16 (29/42/67 us, slower than the signed warp-split 21.5 us — low
+occupancy plus serialized per-warp quant); W8/RB4 and W2/RB8 signed vsplit
+(above); device-info enabled with host-dereferencing launchers (crashed until
+explicit `tpb_arg`/`nreal_arg` were passed; documented in the code).
+
+Tests: `test_dev_profile: all checks OK` (3 new profile fields),
+`test_kernel_units_native: all units OK` (signed HC-down bit-identity vs fast
+across post=0/0.25), `test_kernel_units_attn2: all units OK` (GDN precompute
+exact vs fallback, max|diff|=0).  `ci/check_kernel_coverage.py` unchanged
+(239 declared/unit-tested; only the pre-existing stale `qsa_pool_store_launch`
+row fails).
+
 ## 6. Qwen3.8-27B — the dense model
 
 `Qwen3.8-27B-UD-Q4_K_M.gguf`, `qwen35`: 64 layers, 16 full-attention (24 query heads over 4 kv

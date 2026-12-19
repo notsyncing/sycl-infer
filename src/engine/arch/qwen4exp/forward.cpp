@@ -98,7 +98,9 @@ void engine::q4_alloc() {
         b.router_logits = F((size_t)R * hp.n_expert);
         b.router_ids = (int32_t *)dev_alloc_on((int)d, (size_t)R * hp.n_expert_used * sizeof(int32_t));
         b.router_wts = F((size_t)R * hp.n_expert_used);
-        if (!b.res || !b.res_alt || !b.xn || !b.gate || !b.segs) {
+        b.info_dev = (step_info *)dev_alloc_on((int)d, sizeof(step_info));
+        b.gdn_bg = F((size_t)2 * (size_t)R * (size_t)std::max(1, hp.dt_rank));
+        if (!b.res || !b.res_alt || !b.xn || !b.gate || !b.segs || !b.info_dev || !b.gdn_bg) {
             throw std::runtime_error("qwen4exp: q4 activation allocation failed");
         }
     }
@@ -1094,6 +1096,35 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                                                     si::dev::for_queue(qs).caps.desc_ring != 0) ? 1 : 0;
     }
     auto gs_on_for = [&](int d) { return d >= 0 && d < q4_gs_nd && q4_gs_on[(size_t)d] != 0; };
+    // Device mirror of the step_info: the mixer/GDN/attention kernels read
+    // their per-token metadata (pos/slot/tpb/active) once per work-group;
+    // reading it from host USM puts a PCIe read on every work-group, while a
+    // single small H2D copy per device per forward removes that cost.  The
+    // decode graph capture keeps the host pointer (its replay cannot enqueue a
+    // copy), so this is gated on !cap.
+    std::vector<char> q4_info_on((size_t)q4_gs_nd, 0);
+    std::vector<char> q4_gdnpre_on((size_t)q4_gs_nd, 0);
+    for (int d = 0; d < q4_gs_nd; d++) {
+        sycl::queue & qs = dev_queue(d);
+        const si::dev::profile & dpr = si::dev::for_queue(qs);
+        q4_info_on[(size_t)d] = (!cap && si::dev::profile_flag(qs, "PF_Q4_DINFO", dpr.decode.device_info != 0)) ? 1 : 0;
+        q4_gdnpre_on[(size_t)d] =
+                si::dev::profile_flag(qs, "PF_Q4_GDN_PRE", dpr.decode.gdn_precomp != 0) ? 1 : 0;
+        if (q4_info_on[(size_t)d] && !is_cpu(d) && (size_t)d < q4x_.q4b_.size()
+            && q4x_.q4b_[(size_t)d].info_dev) {
+            qs.memcpy(q4x_.q4b_[(size_t)d].info_dev, inf, sizeof(step_info));
+        }
+    }
+    auto ginf = [&](int d) -> const step_info * {
+        if (d >= 0 && d < q4_gs_nd && q4_info_on[(size_t)d] && !is_cpu(d)
+            && (size_t)d < q4x_.q4b_.size() && q4x_.q4b_[(size_t)d].info_dev) {
+            return q4x_.q4b_[(size_t)d].info_dev;
+        }
+        return inf;
+    };
+    auto gdnpre_on_for = [&](int d) {
+        return d >= 0 && d < q4_gs_nd && q4_gdnpre_on[(size_t)d] != 0;
+    };
     static const bool q4trace = std::getenv("PF_Q4_QSADBG") != nullptr;
     auto to_host = [&](int d, void * dst, const void * src, size_t bytes) {
         if (q4trace) {
@@ -2117,7 +2148,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
     if (cap_embed) {
         qwen4exp_state::q4_bufs & b = buf(d0);
         const double t0 = ph0(d0);
-        BE(d0).embed(wptr(d0, m.tok_embd.data), m.tok_embd.type, inf, b.mixed, n_embd, m.tok_embd_row_bytes);
+        BE(d0).embed(wptr(d0, m.tok_embd.data), m.tok_embd.type, ginf(d0), b.mixed, n_embd, m.tok_embd_row_bytes);
         if (is_cpu(d0)) {
             for (int i = 0; i < n_tok; i++) {
                 for (int s = 0; s < hc; s++) {
@@ -2675,10 +2706,10 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             ph_t = ph0(dev);
             if (mode == 2) {
                 const int NCH = (n_tok + kMaxT - 1) / kMaxT;
-                be.conv_l2(QKV, cs, wf32(dev, L.ssm_conv1d), CONVOUT, inf, hp.qkv_dim(), hp.conv_k, hp.d_state,
+                be.conv_l2(QKV, cs, wf32(dev, L.ssm_conv1d), CONVOUT, ginf(dev), hp.qkv_dim(), hp.conv_k, hp.d_state,
                            hp.n_group, hp.rms_eps, NCH, kMaxT, 0, kMaxT, true);
-                be.conv_state_update(QKV, cs, inf, hp.qkv_dim(), hp.conv_k, NCH, 0, kMaxT, kMaxT, true, snap);
-                be.gdn(CONVOUT, ALPHA, wf32(dev, L.ssm_dt), wf32(dev, L.ssm_a), BETA, gs, ATTNPRE, inf, hp.d_state,
+                be.conv_state_update(QKV, cs, ginf(dev), hp.qkv_dim(), hp.conv_k, NCH, 0, kMaxT, kMaxT, true, snap);
+                be.gdn(CONVOUT, ALPHA, wf32(dev, L.ssm_dt), wf32(dev, L.ssm_a), BETA, gs, ATTNPRE, ginf(dev), hp.d_state,
                        hp.n_group, hp.dt_rank, hp.qkv_dim(), 1.0f / std::sqrt((float)hp.d_state), state_slots_, 1, 0,
                        n_tok, n_tok, snap);
             } else if (!abl_nomix) {
@@ -2686,20 +2717,38 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                 const int nreal_call = (mode == 1) ? n_tok : 1;
                 const bool fast_conv = !is_cpu(dev) && gdn_conv_fast_env != 0 && hp.conv_k == 4 && hp.d_state == 128;
                 const bool fused_conv_state = fast_conv && nreal_call == 1;
+                const bool gdn_pre = fast_conv && fused_conv_state && mode == 0 && n_tok == 1 && inf->n_rows == 1
+                                     && hp.dt_rank > 0 && buf(dev).gdn_bg != nullptr && gdnpre_on_for(dev);
+                float * pre_bt = nullptr;
+                float * pre_g = nullptr;
+                if (gdn_pre) {
+                    const size_t bg_rows = (size_t)kMaxB * (size_t)kMaxT;
+                    pre_bt = buf(dev).gdn_bg;
+                    pre_g = pre_bt + bg_rows * (size_t)hp.dt_rank;
+                }
                 if (fast_conv) {
-                    gdn_conv_launch(DQ(dev), QKV, cs, wf32(dev, L.ssm_conv1d), CONVOUT, inf, hp.qkv_dim(), hp.conv_k,
-                                    hp.d_state, hp.n_group, hp.rms_eps, nrows, nreal_call, 0, -1, false,
-                                    fused_conv_state, snap);
+                    gdn_conv_launch(DQ(dev), QKV, cs, wf32(dev, L.ssm_conv1d), CONVOUT, ginf(dev), hp.qkv_dim(), hp.conv_k,
+                                    hp.d_state, hp.n_group, hp.rms_eps, nrows, nreal_call, 0, inf->tpb, false,
+                                    fused_conv_state, snap, gdn_pre ? ALPHA : nullptr,
+                                    gdn_pre ? BETA : nullptr, wf32(dev, L.ssm_dt), wf32(dev, L.ssm_a),
+                                    pre_bt, pre_g);
                 } else {
-                    be.conv_l2(QKV, cs, wf32(dev, L.ssm_conv1d), CONVOUT, inf, hp.qkv_dim(), hp.conv_k, hp.d_state,
-                               hp.n_group, hp.rms_eps, nrows, nreal_call, 0, -1, false);
+                    be.conv_l2(QKV, cs, wf32(dev, L.ssm_conv1d), CONVOUT, ginf(dev), hp.qkv_dim(), hp.conv_k, hp.d_state,
+                               hp.n_group, hp.rms_eps, nrows, nreal_call, 0, inf->tpb, false);
                 }
                 if (!fused_conv_state) {
-                    be.conv_state_update(QKV, cs, inf, hp.qkv_dim(), hp.conv_k, nrows, 0, -1, nreal_call, false, snap);
+                    be.conv_state_update(QKV, cs, ginf(dev), hp.qkv_dim(), hp.conv_k, nrows, 0, inf->tpb, nreal_call, false, snap);
                 }
-                be.gdn(CONVOUT, ALPHA, wf32(dev, L.ssm_dt), wf32(dev, L.ssm_a), BETA, gs, ATTNPRE, inf, hp.d_state,
-                       hp.n_group, hp.dt_rank, hp.qkv_dim(), 1.0f / std::sqrt((float)hp.d_state), state_slots_, nrows,
-                       0, -1, nreal_call, snap);
+                if (!is_cpu(dev)) {
+                    gdn_launch(DQ(dev), CONVOUT, ALPHA, wf32(dev, L.ssm_dt), wf32(dev, L.ssm_a), BETA, gs, ATTNPRE,
+                               ginf(dev), hp.d_state, hp.n_group, hp.dt_rank, hp.qkv_dim(),
+                               1.0f / std::sqrt((float)hp.d_state), state_slots_, nrows, 0, inf->tpb, nreal_call, snap,
+                               pre_bt, pre_g);
+                } else {
+                    be.gdn(CONVOUT, ALPHA, wf32(dev, L.ssm_dt), wf32(dev, L.ssm_a), BETA, gs, ATTNPRE, ginf(dev),
+                           hp.d_state, hp.n_group, hp.dt_rank, hp.qkv_dim(), 1.0f / std::sqrt((float)hp.d_state),
+                           state_slots_, nrows, 0, inf->tpb, nreal_call, snap);
+                }
             }
             ph1(dev, ph_t, t_gc, true);
             dbg_stats("conv_out", dev, CONVOUT, (size_t)n_tok * hp.qkv_dim(), 0);
@@ -2721,7 +2770,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                 }
             }
             if (!gn_fused) {
-                be.gated_norm(ATTNPRE, Z, wf32(dev, L.ssm_norm), ATTMERGED, inf, hp.dt_rank, hp.d_state, hp.rms_eps,
+                be.gated_norm(ATTNPRE, Z, wf32(dev, L.ssm_norm), ATTMERGED, ginf(dev), hp.dt_rank, hp.d_state, hp.rms_eps,
                               inf->n_rows, mode == 2 ? kMaxT : ((mode == 1) ? n_tok : 1), 0, true);
             }
             ph1(dev, ph_t, t_gn, true);
@@ -2769,7 +2818,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             kv_layer_ptrs(attn_idx, (const char *&)kp, (const char *&)vp, (const char *&)ksc, (const char *&)vsc);
             const int nreal_call = (mode == 2) ? (q4x_.q4_verify_on_ ? n_tok : kMaxT) : ((mode == 1) ? n_tok : 1);
             ph_t = ph0(dev);
-            be.qk_norm_rope(QBUF, KBUF, VBUF, wf32(dev, L.q_norm), wf32(dev, L.k_norm), kp, vp, d_tables, inf,
+            be.qk_norm_rope(QBUF, KBUF, VBUF, wf32(dev, L.q_norm), wf32(dev, L.k_norm), kp, vp, d_tables, ginf(dev),
                             hp.n_head, hp.n_head_kv, hp.head_dim, hp.n_rot, hp.rope_base, rope_freqs_for(dev),
                             d_rope_mscale_, hp.rms_eps, max_blocks, inf->n_rows, nreal_call, ksc, vsc);
             ph1(dev, ph_t, t_ar, true);
@@ -2839,9 +2888,9 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             }
             nsp = std::min(std::max(nsp, 1), ns_cap);
             float * part = (mode == 0) ? PARTD : PART;
-            be.attn(QBUF, QBUF, kp, vp, part, d_tables, hp.n_head, hp.n_head_kv, hp.head_dim, nsp, inf, hp.attn_scale,
+            be.attn(QBUF, QBUF, kp, vp, part, d_tables, hp.n_head, hp.n_head_kv, hp.head_dim, nsp, ginf(dev), hp.attn_scale,
                     max_blocks, inf->n_rows, nreal_call, nullptr, -1, ksc, vsc);
-            be.attn_combine(part, QBUF, ATTN_OUT, inf, hp.n_head, hp.head_dim, nsp, inf->n_rows, nreal_call);
+            be.attn_combine(part, QBUF, ATTN_OUT, ginf(dev), hp.n_head, hp.head_dim, nsp, inf->n_rows, nreal_call);
             ph1(dev, ph_t, t_ac, true);
             dbg_stats("attn_gated", dev, ATTN_OUT, (size_t)n_tok * hp.n_head * hp.head_dim, 0);
             }

@@ -405,6 +405,16 @@ struct profile {
         // 22.9 -> 22.7-22.9 ms/token (neutral-to-gain, within 0.2 ms noise),
         // hashes unchanged, unit-tested bit-exact vs the non-fast reference.
         int i8q_fast;
+        // Signed-dp4a warp-split HC down GEMV (same geometry/order; drops the
+        // 0x80 XOR + activation-sum plane).
+        int i8q_hcdn_vs;
+        // Precompute the per-head GDN beta/alpha coefficients once per layer in
+        // the conv launch and reuse them in the decode recurrence kernel.
+        int gdn_precomp;
+        // Copy the small per-step step_info to device memory once per device
+        // per forward so mixer/GDN/attention work-groups do not read it over
+        // PCIe from host USM.
+        int device_info;
     } decode;
 };
 

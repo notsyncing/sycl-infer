@@ -456,7 +456,8 @@ void conv_state_update_launch(sycl::queue & q, const float * qkv_raw, float * co
 void gdn_launch(sycl::queue & q, const float * conv_out, const float * alpha, const float * dt_bias,
                 const float * ssm_a, const float * beta, float * state, float * attn_out, const step_info * info,
                 int head_dim, int n_k_heads, int n_heads, int conv_dim, float scale, int n_slots, int n_rows,
-                int row0 = 0, int tpb_arg = -1, int nreal_arg = -1, pc_snap snap = {});
+                int row0 = 0, int tpb_arg = -1, int nreal_arg = -1, pc_snap snap = {},
+                const float * pre_bt = nullptr, const float * pre_g = nullptr);
 void gated_norm_launch(sycl::queue & q, const float * attn, const float * z, const float * weight, float * out,
                        const step_info * info, int n_heads, int head_dim, float eps, int n_rows, int n_real,
                        int row0 = 0, bool sigmoid_gate = false);
@@ -470,7 +471,9 @@ void gated_norm_launch(sycl::queue & q, const float * attn, const float * z, con
 void gdn_conv_launch(sycl::queue & q, const float * qkv_raw, float * conv_state, const float * conv_w,
                      float * conv_out, const step_info * info, int conv_dim, int kernel_size, int head_k_dim,
                      int n_k_heads, float eps, int n_rows, int n_real, int row0, int tpb_arg, bool cross_row,
-                     bool update_state, pc_snap snap);
+                     bool update_state, pc_snap snap, const float * alpha_raw = nullptr,
+                     const float * beta_raw = nullptr, const float * dt_bias = nullptr,
+                     const float * ssm_a = nullptr, float * pre_bt = nullptr, float * pre_g = nullptr);
 void gdn_head_launch(sycl::queue & q, const float * qkv_raw, float * conv_state, int conv_k, const float * conv_out,
                      const float * alpha, const float * dt_bias, const float * ssm_a, const float * beta,
                      float * state, float * attn_out, const float * z, const float * norm_w, float * merged,

@@ -42,6 +42,11 @@ struct qwen4exp_state {
         float * router_logits = nullptr;
         int32_t * router_ids = nullptr;
         float * router_wts = nullptr;
+        // Device copy of the per-step step_info (see q4_forward): every kernel
+        // in the mixer/attention chain reads pos/slot/active from it, and a
+        // host-USM pointer costs a PCIe read per work-group.
+        step_info * info_dev = nullptr;
+        float * gdn_bg = nullptr; // [2][R][n_heads] precomputed GDN beta*sigmoid and gate
     };
     std::vector<q4_bufs> q4b_;
     float * q4_host_res_ = nullptr; // host staging for a partition handoff

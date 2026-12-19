@@ -885,6 +885,98 @@ static void i8_grp_quant_gemv_vsplit_impl(queue & q, const i8_grp_seg * segs, in
     });
 }
 
+// Signed-dp4a variant of the warp-split kernel for the HC down shape (K 8192,
+// N 256): same geometry/tiling/reduction order, but no 0x80 bias XOR, no
+// per-group activation sum plane and no xs staging.  The stored int8 weights
+// and quantized activations are multiplied directly; integers are exact and
+// the float accumulation stays in the baseline's lane order.
+template <int RB, int W, bool POST_SILU>
+static void i8_grp_quant_gemv_vsplit_signed_impl(queue & q, const i8_grp_seg & S, int K, const float * x,
+                                                  float post_silu_scale) {
+    const int ng = K / 32;
+    constexpr int TX = RB * W * 32;
+    const int nwg = (S.n_rows + RB - 1) / RB;
+    const int N = S.n_rows;
+    q.submit([&](handler & h) {
+        local_accessor<int, 1> xq_s((size_t)K / 4, h);
+        local_accessor<uint16_t, 1> asa_s((size_t)ng, h);
+        local_accessor<uint16_t, 1> meta((size_t)RB * ng, h);
+        local_accessor<int32_t, 1> exch((size_t)RB * ng, h);
+        h.parallel_for(nd_range<1>((size_t)nwg * TX, TX),
+                       [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+            const int lid = (int)it.get_local_id(0);
+            const int warp = lid / 32;
+            const int lane = lid % 32;
+            const int rloc = warp / W;
+            const int wi = warp % W;
+            const sub_group sg = it.get_sub_group();
+            int8_t * xq_b = reinterpret_cast<int8_t *>(xq_s.get_pointer().get());
+            for (int g = warp; g < ng; g += RB * W) {
+                const int idx = g * 32 + lane;
+                const float v = x[idx];
+                const float mx = reduce_over_group(sg, sycl::fabs(v), sycl::maximum<float>());
+                const float sc = mx > 0.f ? mx / 127.0f : 1.0f;
+                const float inv = 1.0f / sc;
+                const int qi = (int)sycl::round(v * inv);
+                const int8_t qv = (int8_t)sycl::max(-127, sycl::min(127, qi));
+                if (lane == 0) {
+                    sycl::half hsc(sc);
+                    uint16_t bits;
+                    __builtin_memcpy((void *)&bits, &hsc, sizeof(bits));
+                    asa_s[g] = bits;
+                }
+                xq_b[idx] = qv;
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+            for (int i = lid; i < RB * ng; i += TX) {
+                const int g = i / RB;
+                const int row = (int)it.get_group(0) * RB + (i % RB);
+                meta[i] = row < N ? S.wsc[(size_t)g * N + row] : (uint16_t)0;
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+            const int row = (int)it.get_group(0) * RB + rloc;
+            if (row < N) {
+                const int8_t * wrow = S.w8 + (size_t)row * K;
+                const int * xqg = xq_s.get_pointer().get();
+                for (int g = wi * 32 + lane; g < ng; g += W * 32) {
+                    const uint4 w0 = *reinterpret_cast<const uint4 *>(wrow + (size_t)g * 32);
+                    const uint4 w1 = *reinterpret_cast<const uint4 *>(wrow + (size_t)g * 32 + 16);
+                    const int * xp = xqg + (size_t)g * 8;
+                    int32_t q0 = 0, q1 = 0, q2 = 0, q3 = 0;
+                    q0 = dp4a_s8s8((int32_t)xp[0], w0.x(), q0);
+                    q1 = dp4a_s8s8((int32_t)xp[1], w0.y(), q1);
+                    q2 = dp4a_s8s8((int32_t)xp[2], w0.z(), q2);
+                    q3 = dp4a_s8s8((int32_t)xp[3], w0.w(), q3);
+                    q0 = dp4a_s8s8((int32_t)xp[4], w1.x(), q0);
+                    q1 = dp4a_s8s8((int32_t)xp[5], w1.y(), q1);
+                    q2 = dp4a_s8s8((int32_t)xp[6], w1.z(), q2);
+                    q3 = dp4a_s8s8((int32_t)xp[7], w1.w(), q3);
+                    exch[(size_t)rloc * ng + g] = (q0 + q1) + (q2 + q3);
+                }
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+            if (row < N && wi == 0) {
+                const int32_t * qrow = exch.get_pointer().get() + (size_t)rloc * ng;
+                float acc = 0.f;
+                for (int g = lane; g < ng; g += 32) {
+                    acc += w4_h2f(asa_s[g]) * w4_h2f(meta[(size_t)g * RB + rloc]) * (float)qrow[g];
+                }
+                const float tot = reduce_over_group(sg, acc, plus<float>());
+                if (lane == 0) {
+                    float v = S.alpha * tot;
+                    if (S.residual) {
+                        v += S.residual[row];
+                    }
+                    if constexpr (POST_SILU) {
+                        v = silu_f(v * post_silu_scale);
+                    }
+                    S.out[row] = v;
+                }
+            }
+        });
+    });
+}
+
 // K == 512 (ng == 16) down projection: one warp per row already, but only 16
 // lanes hold a group.  Lanes 0..15 compute the first 16 bytes of group l and
 // lanes 16..31 the second 16; the two integer partial dots are summed with a
@@ -1080,6 +1172,36 @@ void i8_grp_quant_gemv_launch(queue & q, const i8_grp_seg * segs, int n_segs, in
     const int dn_tiles = fastq ? tile_clamp(si::dev::profile_int(q, "PF_Q4_I8Q_DN_TILES", dp.shape.i8q_dn_tiles)) : 1;
     if (n_segs >= 1 && n_segs <= 4) {
         const int ng = K / 32;
+        static const int hcdn_vs_env = [] {
+            const char * e = si::env::str("PF_Q4_HCDN_VS");
+            return e ? atoi(e) : -1;
+        }();
+        const bool hcdn_vs_on = hcdn_vs_env >= 0 ? hcdn_vs_env != 0 : (dp.decode.i8q_hcdn_vs != 0);
+        const int hcdn_vs = hcdn_vs_on ? (hcdn_vs_env > 1 ? hcdn_vs_env : 1) : 0;
+        if (ng == 256 && n_segs == 1 && total_rows <= 512 && up == nullptr && hcdn_vs > 0) {
+            if (hcdn_vs == 2) {
+                if (post_silu_scale != 0.f) {
+                    i8_grp_quant_gemv_vsplit_signed_impl<4, 8, true>(q, segs[0], K, x, post_silu_scale);
+                } else {
+                    i8_grp_quant_gemv_vsplit_signed_impl<4, 8, false>(q, segs[0], K, x, 0.f);
+                }
+                return;
+            }
+            if (hcdn_vs == 3) {
+                if (post_silu_scale != 0.f) {
+                    i8_grp_quant_gemv_vsplit_signed_impl<8, 2, true>(q, segs[0], K, x, post_silu_scale);
+                } else {
+                    i8_grp_quant_gemv_vsplit_signed_impl<8, 2, false>(q, segs[0], K, x, 0.f);
+                }
+                return;
+            }
+            if (post_silu_scale != 0.f) {
+                i8_grp_quant_gemv_vsplit_signed_impl<8, 4, true>(q, segs[0], K, x, post_silu_scale);
+            } else {
+                i8_grp_quant_gemv_vsplit_signed_impl<8, 4, false>(q, segs[0], K, x, 0.f);
+            }
+            return;
+        }
         const size_t budget = (size_t)dp.slm.budget_bytes;
         const auto vsplit_slm = [&](int rb) -> size_t {
             return (size_t)K + (size_t)ng * 6 + (size_t)rb * ng * 6;

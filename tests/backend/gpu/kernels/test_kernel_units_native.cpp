@@ -513,6 +513,37 @@ static void test_i8grp(queue & q) {
         free(d_up, q); free(d_res, q);
         for (int i = 0; i < 4; i++) { free(d_o0[i], q); free(d_o1[i], q); }
     }
+    // Signed warp-split HC-down shape (K=8192, N=256, one segment): the
+    // profile default selects the signed-dp4a vsplit kernel, which must be
+    // bit-identical to the signed fast reference for both post-silu modes.
+    {
+        const int K2 = 8192, N2 = 256;
+        std::vector<int8_t> w2((size_t)N2 * K2);
+        std::vector<uint16_t> sc2((size_t)(K2 / 32) * N2);
+        std::vector<float> x2(K2);
+        for (size_t i = 0; i < w2.size(); i++) w2[i] = (int8_t)((int)((i * 37 + 11) % 251) - 125);
+        for (size_t i = 0; i < sc2.size(); i++) sc2[i] = (uint16_t)(0x3800 + (i * 17) % 0x300);
+        for (int i = 0; i < K2; i++) x2[i] = rnd(i + 9100);
+        int8_t * dw2 = dev<int8_t>(q, w2.size());
+        uint16_t * dsc2 = dev<uint16_t>(q, sc2.size());
+        float * dx2 = dev<float>(q, K2);
+        float * do0 = dev<float>(q, N2), *do1 = dev<float>(q, N2);
+        up(q, dw2, w2); up(q, dsc2, sc2); up(q, dx2, x2);
+        for (float post : {0.f, 0.25f}) {
+            i8_grp_seg s0{dw2, dsc2, N2, do0, N2, 1.f, nullptr};
+            i8_grp_seg s1{dw2, dsc2, N2, do1, N2, 1.f, nullptr};
+            i8_grp_quant_gemv_launch(q, &s0, 1, N2, dx2, nullptr, K2, post);
+            i8_grp_quant_gemv_fast_launch(q, &s1, 1, N2, dx2, nullptr, K2, post);
+            std::vector<float> g0(N2), g1(N2);
+            dn(q, g0, do0); dn(q, g1, do1);
+            size_t bad = 0;
+            for (int n = 0; n < N2; n++)
+                if (std::memcmp(&g0[n], &g1[n], 4) != 0) bad++;
+            if (bad != 0) fail("i8_grp_quant_gemv_signed_hcdn", "not bit-identical to fast");
+            else std::printf("%-32s n=%-4d post=%.2f bit-identical OK\n", "i8_grp_quant_gemv_signed_hcdn", N2, post);
+        }
+        free(dw2, q); free(dsc2, q); free(dx2, q); free(do0, q); free(do1, q);
+    }
 
     free(d_w, q); free(d_wsc, q); free(d_xq, q); free(d_asa, q); free(d_xs, q); free(d_out, q);
     free(d_xq2, q); free(d_asa2, q); free(d_xs2, q); free(d_out2, q); free(d_xf, q);

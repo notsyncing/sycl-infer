@@ -178,6 +178,32 @@ static void test_gdn_head(queue & q) {
     check_f32("gdn_head state", gst, gst_ref, 1e-6, 1e-3);
     check_f32("gdn_head conv state", gc, gc_ref, 1e-6, 1e-3);
 
+    // Precomputed GDN coefficients: the conv launch fills beta/gate once per
+    // head into scratch and the decode recurrence reads them; both the conv
+    // output and the recurrence result must be bit-identical to the fallback.
+    {
+        std::vector<float> cwv((size_t)4 * conv_dim);
+        for (size_t i = 0; i < cwv.size(); i++) cwv[i] = rnd((int)i + 1700) * 0.05f;
+        float * d_cw = dev<float>(q, cwv.size());
+        float * d_cor_pre = dev<float>(q, cor.size());
+        float * d_pbt = dev<float>(q, n_head), *d_pg = dev<float>(q, n_head);
+        float * d_st_pre = dev<float>(q, st0.size());
+        float * d_attn_pre = dev<float>(q, (size_t)tpb * n_heads_hd);
+        up(q, d_cw, cwv);
+        up(q, d_st_pre, st0);
+        gdn_conv_launch(q, d_raw, d_cst_ref, d_cw, d_cor_pre, d_info, conv_dim, 4, hd, n_kv, eps, 1, 1, 0, tpb,
+                        false, false, {}, d_alpha, d_beta, d_dt, d_ssm, d_pbt, d_pg);
+        gdn_launch(q, d_cor, d_alpha, d_dt, d_ssm, d_beta, d_st_pre, d_attn_pre, d_info, hd, n_kv, n_head, conv_dim,
+                   scale, n_slots, 1, 0, tpb, 1, {}, d_pbt, d_pg);
+        std::vector<float> attn_pre((size_t)tpb * n_heads_hd), gst_pre(st0.size());
+        dn(q, attn_pre, d_attn_pre);
+        dn(q, gst_pre, d_st_pre);
+        check_f32("gdn_precomp attn exact", attn_pre, attn_ref, 0.0, 0.0);
+        check_f32("gdn_precomp state exact", gst_pre, gst_ref, 0.0, 0.0);
+        free(d_cw, q); free(d_cor_pre, q); free(d_pbt, q); free(d_pg, q);
+        free(d_st_pre, q); free(d_attn_pre, q);
+    }
+
     free(d_raw, q); free(d_cor, q); free(d_alpha, q); free(d_beta, q); free(d_dt, q); free(d_ssm, q);
     free(d_nw, q); free(d_z, q); free(d_st, q); free(d_st_ref, q); free(d_attn, q); free(d_attn_ref, q);
     free(d_merged, q); free(d_merged_ref, q); free(d_cst, q); free(d_cst_ref, q); free(d_info, q);

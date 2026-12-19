@@ -218,6 +218,9 @@ static const profile arc_a770 = {
         // warp-split GEMV paths (bit-identical; A770 depth-512 A/B 22.9 ->
         // 22.7-22.9 ms/token, hashes unchanged; inherited on the other cards).
         .i8q_fast = 1,
+        .i8q_hcdn_vs = 1,
+        .gdn_precomp = 1,
+        .device_info = 1,
     },
 };
 

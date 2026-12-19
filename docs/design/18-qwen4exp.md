@@ -1668,3 +1668,47 @@ wall 从 36.1 ms 降到 34.1 ms（主机成为瓶颈时才有收益）。
 
 `PF_Q4_STEP_TIME=1` 是该路径的诊断：直接路径打印 `submit`/`flush+drain`/`total`，
 回放路径打印 `prologue`/`enqueue`/`drain`/`epilogue` 以及每段的设备 span。
+
+## 13. Round-7 decode optimization (2026-12-19)
+
+Three bit-exact changes in the qwen4exp model-owned decode path; all stream
+hashes are unchanged on the 35B (`depth512 tg8/tg32`, `depth1024 tg8/tg32`).
+
+* **Device `step_info` mirror (`decode.device_info`, `PF_Q4_DINFO`).**
+  `q4_bufs::info_dev` is a per-device `step_info` allocated in `q4_alloc`;
+  `q4_forward` enqueues one H2D copy per device at the top of the call (not
+  under graph capture, whose replay cannot enqueue it) and passes `ginf(dev)`
+  to every qwen4exp kernel launcher (embed, conv_l2/conv_state_update, gdn,
+  gated_norm, qk_norm_rope, attn, attn_combine).  This removes a PCIe read of
+  the metadata fields from every work-group.  Host-side code still uses `inf`;
+  launchers must not dereference the `step_info *` on the host — qwen4exp now
+  passes the host-known `tpb`/`n_real` explicitly (`inf->tpb`, `nreal_arg=1`)
+  to `gdn_conv_launch`/`conv_l2_launch`/`conv_state_update_launch`/`gdn_launch`.
+* **GDN coefficient precompute (`decode.gdn_precomp`, `PF_Q4_GDN_PRE`).**
+  The decode WG4 conv launch computes `bt = sigmoid(beta)` and
+  `g = exp(ssm_a * log(1+exp(alpha + dt_bias)))` once per head (on the v-head
+  group's lane 0, into `q4_bufs::gdn_bg`, sized `2 * R * dt_rank`) and
+  `gdn_f4_shared_kernel<C, 8, true>` reads them instead of evaluating the
+  three transcendentals in every row warp.  `gdn_head_coeffs` is shared by
+  both kernels; the recurrence output is bit-identical to the fallback.  Only
+  plain single-row decode enables it (`mode == 0, n_tok == 1, n_rows == 1`).
+  Probe: GDN recurrence 38.6 -> 29.8 us, conv+gdn pair 48.2 -> 41.0 us/layer.
+* **Signed warp-split HC down (`decode.i8q_hcdn_vs`, `PF_Q4_HCDN_VS`).**
+  For `K == 8192, N == 256, one segment, up == nullptr`, the grouped-int8
+  quant GEMV uses `i8_grp_quant_gemv_vsplit_signed_impl<RB=8, W=4>`: the same
+  geometry/SLM staging/warp-split/exchange and lane-order float accumulation
+  as the vsplit kernel, but signed `dp4a_s8s8` on the stored int8 weights
+  (no `0x80` bias XOR), no `xs` activation-sum plane and no xs staging.
+  Probe 26-31 -> 21.5 us/call; output is bit-identical to both the old vsplit
+  and the fast kernel.
+* **Residual measurement.**  `PF_Q4_PHASE=1` (wait-serialised; relative
+  shares only) attributed the non-MoE ~18.7 ms as GDN 6.6, attention 3.1,
+  HC 6.9, head 1.6, PLE 0.4; isolated AOT probes put dense GEMV calibration at
+  ~290-297 GB/s (qkv group 90.6 us, ssm_out 30.8 us) against HC down ~100 GB/s
+  and GDN conv+gdn 56.2 us/layer, plus ~5 us per launch in an async loop.
+  The ~10.3 ms round-6 residual is therefore dominated by small-grid kernel
+  device time and launch gaps, not host submission; the three changes above
+  remove ~0.6-0.7 ms of it (24.1 -> 23.5 tg8 @512, 23.3 -> 22.7 tg32 @512,
+  23.7 -> 23.2 tg32 @1024).  Rejected: HC up xor reduction (no speedup,
+  changed bit hash), one-warp-per-row HC down (29-67 us), W8/RB4 and W2/RB8
+  signed vsplit (22.2/26.0 us vs 21.5 us).
