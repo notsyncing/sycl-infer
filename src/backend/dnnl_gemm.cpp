@@ -3164,7 +3164,7 @@ bool dnnl_gemm::gemm_i8_quant_group(const float * x, const float * up, const voi
     if (slm > (size_t)si::dev::for_queue(p->q).slm.budget_bytes / 2) {
         return false;
     }
-    i8_grp_seg segs[4];
+    i8_grp_seg segs[4] = {};
     int total = 0;
     for (int i = 0; i < n_segs; i++) {
         auto it = p->weights.find(keys[i]);
@@ -3199,7 +3199,7 @@ bool dnnl_gemm::gemm_i8_quant_group_fast(const float * x, const float * up, cons
     if (slm > (size_t)si::dev::for_queue(p->q).slm.budget_bytes / 2) {
         return false;
     }
-    i8_grp_seg segs[4];
+    i8_grp_seg segs[4] = {};
     int total = 0;
     for (int i = 0; i < n_segs; i++) {
         auto it = p->weights.find(keys[i]);
@@ -3230,7 +3230,7 @@ bool dnnl_gemm::gemm_i8_conv_group(const float * x, const void * const * keys, c
     if (!x || n_segs != 4 || K <= 0 || (K % 32) != 0) {
         return false;
     }
-    i8_grp_seg segs[4];
+    i8_grp_seg segs[4] = {};
     for (int i = 0; i < n_segs; i++) {
         auto it = p->weights.find(keys[i]);
         if (it == p->weights.end() || !it->second.ok || !it->second.dev || !it->second.scales) {
@@ -3309,7 +3309,7 @@ bool dnnl_gemm::gemm_i8_group(const act_view & v, const void * const * keys, con
     if (n_segs < 1 || n_segs > 4 || !view_is_current(v) || M != v.m || K != v.k || M < 1 || M > 13 || K <= 0 || K % 32) {
         return false;
     }
-    i8_grp_seg segs[4];
+    i8_grp_seg segs[4] = {};
     int total = 0;
     for (int i = 0; i < n_segs; i++) {
         auto it = p->weights.find(keys[i]);

@@ -2345,3 +2345,128 @@ recurrence 18.0, gated_norm+quant+ssm_out 31.8 -> 129.1 us/layer x 30 =
   riding on persistent work-groups create a ~3 us tail that cancels the
   ~2-3 us phase-1 savings (the non-persistent early-beta grid already avoids
   the extra WG).
+## 16. Round-10 decode LM head split across GPUs + shared-router rows/warp (2026-12-20)
+
+Setup identical to Round-9: 2x Arc A770 16 GB, AOT Release
+(`-DSYCL_INFER_AOT=ON -DSYCL_INFER_AOT_DEVICE=acm-g10
+-DDNNL_ROOT=/opt/intel/oneapi/dnnl/2026.1`), model
+`Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf`, layer map
+`0-19:gpu.0,20-39:gpu.1`, env
+`PF_PREFIX_CACHE=0 PF_HEAD_U4=0 PF_MOE_DOWN_I8=0` (graph off unless noted),
+harness `dev/bench_tg.cpp` linked against `build-aot/libsycl_infer_core.a`,
+one process per cell under `flock /tmp/kilo_gpu.lock`, reps 2, idle box
+(load <1 at the measured cells).  Both shipped changes are bit-exact and all
+stream hashes are unchanged.
+
+| cell | direct graph=0 best / mean ms/tok | graph=1 best / mean | hash |
+|---|---:|---:|---|
+| depth 512 default (split on) | 19.6 / 19.8 | 19.3 / 19.6 | `d9dad41601e82183` |
+| depth 512 `PF_Q4_HEAD_SPLIT=0` | 20.3 / 20.5 | 20.0 / 20.3 | `d9dad41601e82183` |
+| depth 1024 default (split on) | 19.8 / 20.0 | 19.4 / 20.0 | `0d2b24dad5e83d3f` |
+| depth 1024 `PF_Q4_HEAD_SPLIT=0` | 20.7 / 20.8 | 20.2 / 20.8 | `0d2b24dad5e83d3f` |
+
+The LM head was the largest single weight stream in decode: Q8_0 248320 x
+2048 converted to the oneDNN int8 store is ~540 MB (508 MB values + 32 MB
+g-major f16 scales), ~1.4-1.5 ms on one A770 (`PF_Q4_HEAD_TIME`).  Round-10
+splits its rows across the two cards when there is a second GPU partition:
+
+* **New model-profile policy `policy.head_split`** (default false; true in
+  `src/model/arch/qwen4exp/profile.cpp`, pinned in `test_model_profile`; env
+  override `PF_Q4_HEAD_SPLIT=0/1`).  The setup in `engine::q4_head_split_setup`
+  (called at the end of `q4_alloc` after the expert banks) requires:
+  multi-device with devices 0 and 1 both GPU, an untied head, the int8 head
+  active (it returns early if device 0 has a native u4/k5/cb4 head store, so
+  the default `PF_HEAD_U4=1` path is untouched), and the int8 store's planes
+  resolvable.  Device 0 reuses rows `[0, N/2)` of its existing full store;
+  device 1 registers a half store of the upper rows through
+  `dnnl_gemm::add_weight_blocks` from the GGUF rows (`124160` rows = 258 MiB
+  extra on dev 1, logged as `[q4] decode LM head split across 2 GPUs: ...`).
+* **`i8_grp_seg::wsc_stride`** (new trailing field, default 0 = `n_rows`):
+  the fast grouped-int8 GEMV reads `wsc[g * wsc_stride + n]`, so device 0's
+  lower slice keeps the full store's g-major scale stride while `n_rows` is
+  `N/2`.  Device 0's per-row arithmetic is identical to the full GEMV; the
+  unit test `i8_grp_quant_gemv_fast_slice` in `test_kernel_units_native`
+  asserts the sliced output is bit-identical to the first half of the full
+  GEMV; all `i8_grp_seg` arrays in `dnnl_gemm.cpp` are now zero-initialized.
+* **Two independent M=1 GEMVs, no cross-GPU logits traffic.**  After the final
+  HC mixer on device 0 the 8 KiB input vector is copied once through a pinned
+  host staging buffer to device 1 (the blocking D2H also waits for the mixer).
+  Each device runs `i8_grp_quant_gemv_fast_launch` over its half (`half` and
+  `N - half` rows, same 2048-wide activation quantizer, same 32-lane row
+  reduction).  Pure-greedy decode (`dec_argmax_dev_`) writes device-local
+  logits per card, runs `mtp_argmax_launch` over each half and combines the
+  two `(idx, val)` pairs on the host with the same strict-`>`/lowest-index tie
+  rule as the single full scan; paths that fetch logits (sampling, logprobs,
+  tests, `dev/bench_tg`) have each card write its half directly into the
+  host-USM `d_logits` row, so there is no post-sync gather.
+* **Graph phase.**  The recorded head phase keeps the final HC mixer only;
+  `q4_replay_decode_graphs` (and the direct path after the mixer) submits the
+  split head, `sync_all()`, then `q4_head_split_finish()` (argmax combine or,
+  for greedy=false, nothing because the halves were written in place).
+  `test_q4_graph` with `PF_HEAD_U4=0` passes `max|diff|=0, mismatches=0,
+  top1=8/8`, which exercises the graph/direct logits equality through the
+  split; with the default u4 head it also passes (head split disabled).
+* **Reported cost after the split**: a temporary no-head forward ablation
+  (`PF_Q4_ABL_NOHEAD`, removed before commit) measured the split head at
+  ~0.75-0.8 ms/token remaining; full head before the split was ~1.4-1.5 ms.
+  The measured A/B gain is 0.7 ms at depth 512 and 0.8-0.9 ms at depth 1024,
+  direct and graph, hashes unchanged.
+
+**Shared router gate+up rows-per-warp 2** (`moe_router_softmax_topk_decode`,
+the `PF_Q4_SHROUTER` extra work-groups): one work-group now handles two rows
+per warp (`sh_rpw = 2`), halving the number of work-groups (64 instead of 128
+at the 35B shape) and the activation re-quantization each work-group repeats.
+Bits are identical (the per-row quantizer, dp4a order and 32-lane reduction
+are unchanged; `router_shared` in `test_moe_kernels` passes bit-identically).
+A standalone probe of the exact shared gate+up geometry measured 22.6 ->
+15.8 us/layer; full decode is neutral within +-0.1 ms because the shared work
+is hidden under the single-work-group softmax/top-k/CSR work-group (the
+`PF_Q4_SHROUTER=0` A/B delta stays ~0.3 ms).  Kept as the smaller kernel work
+with no end-to-end cost.
+
+**Fresh attribution in this scope (clean graph cells, depth 512):** head
+split remaining ~0.75-0.8 ms (no-head ablation); router logits kernel
+~0.6-0.8 ms (`PF_MOE_RT_SKIPLOG` ablation, bit-identical logits unaffected by
+the rejected prefetch forms); routed experts gate/up+down+reduce ~2.4-2.6 ms
+(`PF_Q4_ABL_NOEXP`: 19.7 -> 17.1 mean); PLE ~0.3-0.4 ms (`PF_Q4_NOPLE`:
+19.7 -> 19.4); shared gate+up hidden in the router (`PF_Q4_SHROUTER=0`:
++0.3 ms); shared down ~8.3 us/layer standalone (~0.33 ms sequential; probe).
+Dense GDN/attention/HC remain the Round-9 owners' numbers.
+
+**Explored and rejected in this scope (all bit-exact unless noted):**
+
+* **Split the decode router softmax/top-k/CSR into three kernels** (probs,
+  warp-parallel rank+shared gate/up, CSR finalize): unit tests passed
+  bit-exact (`router decode FAST2`), but graph A/B was 19.3/19.7 -> 19.6/19.9
+  (+0.2-0.3 ms).  The single-WG softmax kernel's ~33 us/layer is mostly its
+  one-work-group execution, while the added small-kernel dispatches and the
+  single-WG probs/finalize launches cost more than the parallel rank saves.
+* **Iterative tie-aware top-k max (8 passes) inside the decode kernel**:
+  bit-exact (`FAST2` OK), graph A/B 19.3/19.6 -> 19.7/20.0-20.1 (+0.4 ms);
+  the 16 work-group barriers on one work-group cost ~10 us/layer.  Reverted.
+* **512-thread decode router work-group** (shared gate+up probe 26.3 ->
+  12.7 us and standalone WG512 faster): full graph 19.4/19.7 -> 19.5/19.9
+  (+0.2 ms) because the softmax work-group with 16 warps/barriers slows down;
+  reverted to WG256.
+* **Router logits prefetch arrays / float4+SLM transpose / 2-4 loader warps**:
+  bit-exact probe improvements (v0 16.7, prefetch 15.2, vec4-slm 12.3,
+  loader2 11.5, loader4 11.2 us for 2 MB) but full decode A/B neutral
+  (19.4/19.7 both pref on and off; `PF_MOE_RT_SKIPLOG` leaves ~0.6-0.8 ms) —
+  the 40-layer cold weight stream does not benefit; reverted to the simple
+  kernel.
+* **IQ4_XS cb4 SLM codebook LUT (256-entry uint16 f16-table of kQ4Cb)**:
+  bit-exact probe fused gate/up 61.4 -> 57.6 us best (6%, ~0.04 ms/token
+  over 8 layers) — too small for the kernel/SLM complexity; not shipped.
+* **Hoisted activation loop in the fused u4/cb4 gate/up kernel**: bit-exact
+  but probe 163 vs 41 us (register/occupancy collapse); rejected.
+* **Shared down lane-split for K=512 (ng=16, half of each warp idle)**:
+  bit-exact probe 8.30 -> 8.08 us (2.6%); not shipped.
+* **Shared gate+up WG512 / rows-per-warp 4**: probe 12.7 us (WG512) but
+  WG512 softmax regression above; RPW4 21.9 us worse than RPW2 15.8 us.
+* **Head split when a native u4 head store is active**: not attempted — the
+  u4 head is a different precision class and the split is intentionally gated
+  to the int8 head (standard `PF_HEAD_U4=0`); the default u4 path stays
+  single-card and its stream untouched.
+* **Shared down reserve-lane / metabank and down-tail tuning**: down tail
+  is ~0.8 ms vs a ~0.7 ms 240 MB bandwidth floor; no precision-preserving
+  layout change beat it.

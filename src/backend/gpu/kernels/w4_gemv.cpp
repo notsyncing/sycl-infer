@@ -1356,6 +1356,7 @@ static void i8_grp_quant_gemv_fast_impl(queue & q, const i8_grp_seg * segs, int 
             const int n = row - b;
             const int8_t * wrow = S.w8 + (size_t)n * K;
             float acc = 0.f;
+            const int wss = S.wsc_stride > 0 ? S.wsc_stride : S.n_rows;
             for (int g = lane; g < ng; g += 32) {
                 const uint4 w0 = *reinterpret_cast<const uint4 *>(wrow + (size_t)g * 32);
                 const uint4 w1 = *reinterpret_cast<const uint4 *>(wrow + (size_t)g * 32 + 16);
@@ -1369,7 +1370,7 @@ static void i8_grp_quant_gemv_fast_impl(queue & q, const i8_grp_seg * segs, int 
                 qd = dp4a_s8s8(xp[5], w1.y(), qd);
                 qd = dp4a_s8s8(xp[6], w1.z(), qd);
                 qd = dp4a_s8s8(xp[7], w1.w(), qd);
-                const float ma = w4_h2f(S.wsc[(size_t)g * S.n_rows + n]);
+                const float ma = w4_h2f(S.wsc[(size_t)g * (size_t)wss + n]);
                 acc += w4_h2f(asa_s[g]) * ma * (float)qd;
             }
             const float tot = reduce_over_group(sgg, acc, plus<float>());

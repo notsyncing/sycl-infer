@@ -554,7 +554,175 @@ void engine::q4_alloc() {
     }
     // Prefix-cache extras (PLE history + QSA pool/ring) live in host vectors
     // indexed by the generic checkpoint slot.
+    q4_head_split_setup();
     q4_pc_alloc();
+}
+
+// Decode LM head split across two GPUs (model_profile::policy.head_split).
+// The head's logits are row-independent, so device 1 keeps the upper half of
+// the int8 store (add_weight_blocks from the GGUF rows) and device 0 reuses the
+// lower half of its existing full store through i8_grp_seg::wsc_stride.  Each
+// card runs the same M=1 grouped-int8 GEMV and (pure-greedy) its own partial
+// argmax, writing device-local logits so neither the head write nor the argmax
+// crosses PCIe.  Bit-identical to the single-card head per row; only the two
+// (idx, val) pairs cross back and are combined with the same lowest-index tie
+// rule as mtp_argmax_launch.
+void engine::q4_head_split_setup() {
+    q4x_.q4_head_split_ = false;
+    q4x_.q4_head_split_ready_ = false;
+    const bool want = si::env::i32("PF_Q4_HEAD_SPLIT", (mp_ && mp_->policy.head_split) ? 1 : 0) != 0;
+    if (!want || !multi_dev || backends_.size() < 2 || cpu_mode) {
+        return;
+    }
+    if ((int)dev_kind_.size() < 2 || dev_kind_[0] != 0 || dev_kind_[1] != 0 || !dev_queues_[0] || !dev_queues_[1]) {
+        return;
+    }
+    const hparams & hp = m.hp;
+    if (!m.output.data || m.output.data == m.tok_embd.data || m.output.K != hp.n_embd || m.output.K <= 0
+        || (m.output.K % 32) != 0 || m.output.N <= 1) {
+        return;
+    }
+    dnnl_gemm * D0 = dnnl_for(0);
+    dnnl_gemm * D1 = dnnl_for(1);
+    if (!D0 || !D1) {
+        return;
+    }
+    // Only when the int8 head is the active decode head: a native u4/k5/cb4
+    // head store (PF_HEAD_U4 default) has its own decode GEMV and is left
+    // untouched (the split would change the head's precision class).
+    if (D0->has_weight_w4(m.output.data) || D0->has_weight_k5(m.output.data)
+        || D0->has_weight_cb4(m.output.data)) {
+        return;
+    }
+    const int8_t * lo_w8 = nullptr;
+    const uint16_t * lo_wsc = nullptr;
+    int wk = 0, wn = 0;
+    if (!D0->weight_i8_group_planes(m.output.data, &lo_w8, &lo_wsc, &wk, &wn) || !lo_w8 || !lo_wsc
+        || wk != hp.n_embd || wn != (int)m.output.N) {
+        return;
+    }
+    const int N = (int)m.output.N;
+    const int half = N / 2;
+    const int n_hi = N - half;
+    const size_t rb = quant_row_bytes(m.output.type, m.output.K);
+    const void * srcs[1] = {(const char *)m.output.data + (size_t)half * rb};
+    const int rows[1] = {n_hi};
+    const size_t before = D1->weight_bytes();
+    bool ok = false;
+    try {
+        ok = D1->add_weight_blocks(&q4x_.q4_head_hi_key_, srcs, rows, 1, m.output.type, m.output.K, n_hi,
+                                   /*lazy=*/true);
+    } catch (...) {
+        ok = false;
+    }
+    if (!ok) {
+        si::logf("[q4] head split: device 1 half store registration failed - keeping the single-card head\n");
+        return;
+    }
+    const int8_t * hi_w8 = nullptr;
+    const uint16_t * hi_wsc = nullptr;
+    int hk = 0, hn = 0;
+    if (!D1->weight_i8_group_planes(&q4x_.q4_head_hi_key_, &hi_w8, &hi_wsc, &hk, &hn) || !hi_w8 || !hi_wsc
+        || hk != hp.n_embd || hn != n_hi) {
+        si::logf("[q4] head split: device 1 half store plane lookup failed - keeping the single-card head\n");
+        return;
+    }
+    const int n_embd = hp.n_embd;
+    void * mhi = dev_alloc_on(1, (size_t)n_embd * sizeof(float));
+    void * llo = dev_alloc_on(0, (size_t)half * sizeof(float));
+    void * lhi = dev_alloc_on(1, (size_t)n_hi * sizeof(float));
+    void * ail = dev_alloc_on(0, sizeof(int32_t));
+    void * aih = dev_alloc_on(1, sizeof(int32_t));
+    void * avl = dev_alloc_on(0, sizeof(float));
+    void * avh = dev_alloc_on(1, sizeof(float));
+    float * mhost = sycl::malloc_host<float>((size_t)n_embd, q);
+    int32_t * hl = sycl::malloc_host<int32_t>(1, q);
+    int32_t * hh = sycl::malloc_host<int32_t>(1, q);
+    float * hvl = sycl::malloc_host<float>(1, q);
+    float * hvh = sycl::malloc_host<float>(1, q);
+    if (!mhi || !llo || !lhi || !ail || !aih || !avl || !avh || !mhost || !hl || !hh || !hvl || !hvh) {
+        return;
+    }
+    q4x_.q4_head_mixed_hi_ = (float *)mhi;
+    q4x_.q4_head_logits_lo_ = (float *)llo;
+    q4x_.q4_head_logits_hi_ = (float *)lhi;
+    q4x_.q4_head_am_idx_lo_ = (int32_t *)ail;
+    q4x_.q4_head_am_idx_hi_ = (int32_t *)aih;
+    q4x_.q4_head_am_val_lo_ = (float *)avl;
+    q4x_.q4_head_am_val_hi_ = (float *)avh;
+    q4x_.q4_head_mixed_host_ = mhost;
+    q4x_.q4_head_am_host_lo_ = hl;
+    q4x_.q4_head_am_host_hi_ = hh;
+    q4x_.q4_head_amv_host_lo_ = hvl;
+    q4x_.q4_head_amv_host_hi_ = hvh;
+    q4x_.q4_head_lo_w8_ = lo_w8;
+    q4x_.q4_head_lo_wsc_ = lo_wsc;
+    q4x_.q4_head_hi_w8_ = hi_w8;
+    q4x_.q4_head_hi_wsc_ = hi_wsc;
+    q4x_.q4_head_half_ = half;
+    if ((size_t)1 >= dev_used_bytes_.size()) {
+        dev_used_bytes_.resize(2, 0);
+    }
+    dev_used_bytes_[1] += D1->weight_bytes() - before;
+    q4x_.q4_head_split_ = true;
+    q4x_.q4_head_split_ready_ = true;
+    si::logf("[q4] decode LM head split across 2 GPUs: %d + %d rows (%.0f MiB extra on dev 1)\n", half, n_hi,
+            (D1->weight_bytes() - before) / (1024.0 * 1024.0));
+}
+
+void engine::q4_head_split_submit(int n_tok) {
+    if (!q4x_.q4_head_split_ready_ || n_tok != 1 || !multi_dev || backends_.size() < 2) {
+        return;
+    }
+    const hparams & hp = m.hp;
+    const int n_embd = hp.n_embd;
+    const int N = (int)m.output.N;
+    const int half = q4x_.q4_head_half_;
+    const int n_hi = N - half;
+    sycl::queue & q0 = dev_queue(0);
+    sycl::queue & q1 = dev_queue(1);
+    qwen4exp_state::q4_bufs & b0 = q4x_.q4b_[0];
+    // mixed lives on device 0 after the final HC mixer; one 8 KiB host hop
+    // hands it to device 1.  The blocking D2H copy also waits for the mixer.
+    q0.memcpy(q4x_.q4_head_mixed_host_, b0.mixed, (size_t)n_embd * sizeof(float)).wait();
+    q1.memcpy(q4x_.q4_head_mixed_hi_, q4x_.q4_head_mixed_host_, (size_t)n_embd * sizeof(float));
+    // Pure greedy takes the two partial argmaxes into device-local logits.
+    // Any path that later fetches logits (sampling, logprobs, tests) has each
+    // card write its half straight into the host-USM d_logits row, so no
+    // post-sync gather runs; the 500 KiB halves overlap with the GEMV.
+    const bool greedy = dec_argmax_dev_;
+    float * out_lo = greedy ? q4x_.q4_head_logits_lo_ : d_logits;
+    float * out_hi = greedy ? q4x_.q4_head_logits_hi_ : d_logits + half;
+    i8_grp_seg sho{q4x_.q4_head_hi_w8_, q4x_.q4_head_hi_wsc_, n_hi, out_hi, n_hi, 1.0f, nullptr, 0};
+    i8_grp_quant_gemv_fast_launch(q1, &sho, 1, n_hi, q4x_.q4_head_mixed_hi_, nullptr, n_embd, 0.f);
+    i8_grp_seg slo{q4x_.q4_head_lo_w8_, q4x_.q4_head_lo_wsc_, half, out_lo, half, 1.0f, nullptr, N};
+    i8_grp_quant_gemv_fast_launch(q0, &slo, 1, half, b0.mixed, nullptr, n_embd, 0.f);
+    if (greedy) {
+        mtp_argmax_launch(q0, q4x_.q4_head_logits_lo_, half, q4x_.q4_head_am_idx_lo_, q4x_.q4_head_am_val_lo_, 1);
+        mtp_argmax_launch(q1, q4x_.q4_head_logits_hi_, n_hi, q4x_.q4_head_am_idx_hi_, q4x_.q4_head_am_val_hi_, 1);
+        q0.memcpy(q4x_.q4_head_am_host_lo_, q4x_.q4_head_am_idx_lo_, sizeof(int32_t));
+        q0.memcpy(q4x_.q4_head_amv_host_lo_, q4x_.q4_head_am_val_lo_, sizeof(float));
+        q1.memcpy(q4x_.q4_head_am_host_hi_, q4x_.q4_head_am_idx_hi_, sizeof(int32_t));
+        q1.memcpy(q4x_.q4_head_amv_host_hi_, q4x_.q4_head_am_val_hi_, sizeof(float));
+    }
+    q4x_.q4_head_split_step_ = true;
+    q4x_.q4_head_split_step_greedy_ = greedy;
+}
+
+void engine::q4_head_split_finish() {
+    if (!q4x_.q4_head_split_step_) {
+        return;
+    }
+    if (q4x_.q4_head_split_step_greedy_) {
+        const int half = q4x_.q4_head_half_;
+        const int i0 = *q4x_.q4_head_am_host_lo_;
+        const float v0 = *q4x_.q4_head_amv_host_lo_;
+        const int i1 = *q4x_.q4_head_am_host_hi_ + half;
+        const float v1 = *q4x_.q4_head_amv_host_hi_;
+        const int best = (v1 > v0) ? i1 : i0;
+        std::memcpy(h_logits, &best, sizeof(int32_t));
+    }
+    q4x_.q4_head_split_step_ = false;
 }
 
 // The routed bank, the routers and the shared expert are read from the host
@@ -4804,6 +4972,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
     static const bool head_time = si::env::flag("PF_Q4_HEAD_TIME");
     sycl::event htime0, htime1;
     bool head_w4_done = false;
+    bool head_split_direct = false;
     if (mode != 0) {
         // a prefill (mode 1 tail or mode 2 rows) only needs the last token's
         // head; a decode (mode 0) needs one row per sequence below
@@ -4842,6 +5011,18 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
         } else {
             DQ(d0).memcpy(d_last_hidden, b0.mixed, (size_t)n_embd * sizeof(float));
         }
+        const bool head_split_step = q4x_.q4_head_split_ && q4x_.q4_head_split_ready_ && !q4x_.q4_verify_on_
+                                     && n_tok == 1 && !is_cpu(d0) && !q4dbg;
+        if (head_split_step) {
+            // The head's row-independent GEMVs run on both GPUs after the mixer;
+            // a recorded head phase keeps only the mixer (the split runs in
+            // q4_replay_decode_graphs / after the direct mixer).
+            if (!cap) {
+                q4_head_split_submit(n_tok);
+                head_split_direct = true;
+            }
+            seg_mark(14, d0); // final HC mixer + split LM head
+        } else {
         // PF_Q4_HEAD_W4 (default 0): read the LM head from the native u4 store
         // that setup_md_dnnl already registers (PF_HEAD_U4, default on) instead
         // of the raw Q8_0 device copy.  Q8_0 -> per-32 u4 is 1.0625 -> 0.625
@@ -4922,6 +5103,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             }
             si::logf("\n");
         }
+        }
     }
     if (steptime) {
         t_submit = now_ms() - t_step0;
@@ -4942,6 +5124,9 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             sync_all();
         } else {
             BE(0).synchronize();
+        }
+        if (head_split_direct) {
+            q4_head_split_finish();
         }
     }
     if (steptime && mode == 0) {
@@ -5383,10 +5568,18 @@ void engine::q4_replay_decode_graphs(int n_tok) {
         }
     }
     const double t2 = st ? now() : 0.0;
+    const bool head_split_replay = q4x_.q4_head_split_ && q4x_.q4_head_split_ready_ && !q4x_.q4_verify_on_
+                                   && n_tok == 1 && !cpu_mode && !si::env::flag("PF_Q4_DUMP");
+    if (head_split_replay) {
+        q4_head_split_submit(n_tok);
+    }
     if (multi_dev) {
         sync_all();
     } else {
         be_of(0).synchronize();
+    }
+    if (head_split_replay) {
+        q4_head_split_finish();
     }
     const double t3 = st ? now() : 0.0;
     q4_dec_epilogue(n_tok);

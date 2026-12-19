@@ -210,6 +210,12 @@ struct i8_grp_seg {
     int out_stride;
     float alpha;
     const float * residual;
+    // g-major scale-plane row stride (rows in the weight store); 0 = n_rows.
+    // A row slice of a larger store (the split decode LM head: lower half of
+    // device 0's full store) reads rows 0..n_rows-1 of w8 but keeps the full
+    // store's scale stride.  Only the fast launch reads it; other launches get
+    // 0 and use n_rows.
+    int wsc_stride = 0;
 };
 void i8_grp_gemv_rows_multi_launch(sycl::queue & q, const i8_grp_seg * segs, int n_segs, int total_rows,
                                     const int8_t * xq, const uint16_t * asa, const float * xs, int M, int K);

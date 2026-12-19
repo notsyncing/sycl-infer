@@ -218,6 +218,14 @@ struct model_profile {
             int i4_above = 0;
         };
         kv_ctx_tier kv_tiers[3] = {};
+        // Decode-mode LM head split across two GPUs: each card holds one row
+        // range of the int8 head store and runs the row-independent GEMV (and
+        // its partial argmax) concurrently, so the head's weight stream is
+        // halved.  Bit-identical per row; requires a multi-GPU all-GPU split
+        // and an untied head registered in the oneDNN int8 store.  Env
+        // override: PF_Q4_HEAD_SPLIT=0/1.  A model-owned forward mechanism,
+        // declared by the architecture like decode_graph.
+        bool head_split = false;
     } policy;
 
     // The vendor's recommended sampling for this architecture, from its model

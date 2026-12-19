@@ -705,6 +705,10 @@ struct engine {
                        float * qbuf, const float * kbuf, const float * vbuf, float * attn_out);
     void q4_alloc_banks();
     void q4_alloc();
+    // Decode LM head split across two GPUs (model_profile::policy.head_split).
+    void q4_head_split_setup();
+    void q4_head_split_submit(int n_tok);
+    void q4_head_split_finish();
     // int8 store of the routed down planes, for the layers that do not run in
     // the VRAM bank (and for the host-miss / FFCMP diagnostics).
     void q4_build_down_i8();

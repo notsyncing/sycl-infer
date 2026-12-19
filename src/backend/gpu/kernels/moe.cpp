@@ -1135,7 +1135,13 @@ static sycl::event moe_router_softmax_topk_decode(queue & q, float * logits, int
     const int sh_ng = have_sh ? sh_K / 32 : 0;
     const int sh_rb = WG / 32;
     const int sh_rows = have_sh ? 2 * sh_nseg : 0;
-    const int sh_nwg = have_sh ? (sh_rows + sh_rb - 1) / sh_rb : 0;
+    // Two rows per warp: one work-group quantizes the activation once for
+    // twice as many rows (64 WGs instead of 128 at the 35B shape), which the
+    // standalone probe measures as 22.6 -> 15.8 us/layer for the shared
+    // gate+up GEMV.  Per-row arithmetic and reduction order are unchanged
+    // (bit-identical).
+    const int sh_rpw = 2;
+    const int sh_nwg = have_sh ? (sh_rows + sh_rb * sh_rpw - 1) / (sh_rb * sh_rpw) : 0;
     return q.submit([&](handler & h) {
         local_accessor<float, 1> pl((size_t)n_expert, h);
         local_accessor<float, 1> red((size_t)NSG + 1, h);
@@ -1171,35 +1177,37 @@ static sycl::event moe_router_softmax_topk_decode(queue & q, float * logits, int
                     xq_b[idx] = qv;
                 }
                 it.barrier(sycl::access::fence_space::local_space);
-                const int row = (gid - 1) * sh_rb + warp;
-                if (row >= sh_rows) {
-                    return;
-                }
-                const bool upseg = row >= sh_nseg;
-                const int n = upseg ? row - sh_nseg : row;
-                const int8_t * wrow = (upseg ? sh_wu : sh_wg) + (size_t)n * (size_t)sh_K;
-                const uint16_t * wsc = upseg ? sh_wusc : sh_wgsc;
                 const int * xp0 = sh_xq_s.get_pointer().get();
-                float acc = 0.f;
-                for (int g = lane; g < sh_ng; g += 32) {
-                    const uint4 w0 = *reinterpret_cast<const uint4 *>(wrow + (size_t)g * 32);
-                    const uint4 w1 = *reinterpret_cast<const uint4 *>(wrow + (size_t)g * 32 + 16);
-                    const int * xp = xp0 + (size_t)g * 8;
-                    int32_t qd = 0;
-                    qd = dp4a_s8s8(xp[0], w0.x(), qd);
-                    qd = dp4a_s8s8(xp[1], w0.y(), qd);
-                    qd = dp4a_s8s8(xp[2], w0.z(), qd);
-                    qd = dp4a_s8s8(xp[3], w0.w(), qd);
-                    qd = dp4a_s8s8(xp[4], w1.x(), qd);
-                    qd = dp4a_s8s8(xp[5], w1.y(), qd);
-                    qd = dp4a_s8s8(xp[6], w1.z(), qd);
-                    qd = dp4a_s8s8(xp[7], w1.w(), qd);
-                    const float ma = moe_h2f(wsc[(size_t)g * (size_t)sh_nseg + n]);
-                    acc += moe_h2f(sh_asa_s[g]) * ma * (float)qd;
-                }
-                const float tot = reduce_over_group(sgg, acc, plus<float>());
-                if (lane == 0) {
-                    sh_out[upseg ? (n + sh_nseg) : n] = tot;
+                for (int rr = 0; rr < sh_rpw; rr++) {
+                    const int row = ((gid - 1) * sh_rpw + rr) * sh_rb + warp;
+                    if (row >= sh_rows) {
+                        continue;
+                    }
+                    const bool upseg = row >= sh_nseg;
+                    const int n = upseg ? row - sh_nseg : row;
+                    const int8_t * wrow = (upseg ? sh_wu : sh_wg) + (size_t)n * (size_t)sh_K;
+                    const uint16_t * wsc = upseg ? sh_wusc : sh_wgsc;
+                    float acc = 0.f;
+                    for (int g = lane; g < sh_ng; g += 32) {
+                        const uint4 w0 = *reinterpret_cast<const uint4 *>(wrow + (size_t)g * 32);
+                        const uint4 w1 = *reinterpret_cast<const uint4 *>(wrow + (size_t)g * 32 + 16);
+                        const int * xp = xp0 + (size_t)g * 8;
+                        int32_t qd = 0;
+                        qd = dp4a_s8s8(xp[0], w0.x(), qd);
+                        qd = dp4a_s8s8(xp[1], w0.y(), qd);
+                        qd = dp4a_s8s8(xp[2], w0.z(), qd);
+                        qd = dp4a_s8s8(xp[3], w0.w(), qd);
+                        qd = dp4a_s8s8(xp[4], w1.x(), qd);
+                        qd = dp4a_s8s8(xp[5], w1.y(), qd);
+                        qd = dp4a_s8s8(xp[6], w1.z(), qd);
+                        qd = dp4a_s8s8(xp[7], w1.w(), qd);
+                        const float ma = moe_h2f(wsc[(size_t)g * (size_t)sh_nseg + n]);
+                        acc += moe_h2f(sh_asa_s[g]) * ma * (float)qd;
+                    }
+                    const float tot = reduce_over_group(sgg, acc, plus<float>());
+                    if (lane == 0) {
+                        sh_out[upseg ? (n + sh_nseg) : n] = tot;
+                    }
                 }
                 return;
             }

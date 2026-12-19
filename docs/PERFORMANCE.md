@@ -2826,6 +2826,8 @@ head_dim (12.05 -> 8.91 us micro, ~0.03 ms ceiling, not worth doubling kernel
 instantiations).
 ### Round-10 HC Q8_0 inject preconversion (2026-12-19, qwen4exp 35B decode)
 
+## 15. qwen4exp round-10 — decode LM head split across GPUs + shared-router rows/warp (2026-12-20)
+
 Setup identical to Round-9: 2x Arc A770 16 GB, AOT Release
 (`-DSYCL_INFER_AOT=ON -DSYCL_INFER_AOT_DEVICE=acm-g10
 -DDNNL_ROOT=/opt/intel/oneapi/dnnl/2026.1`), model
@@ -2966,3 +2968,52 @@ worse, preload 34.9 wo); padded SLM scale staging slower (attn 71.4 vs 68);
 GDN conv epilogue hoist neutral (79.29 vs 79.32), coalesced warp-0 epilogue
 slower (81.74); recurrence norm-share only 0.3-0.6 us/layer; persistent GDN
 conv not shipped (beta/alpha tail cancels phase-1 saving).
+process per cell under `flock /tmp/kilo_gpu.lock`, reps 2, idle box.
+Bit-exact: all stream hashes unchanged.
+
+| cell | direct graph=0 best / mean ms/tok | graph=1 best / mean | hash |
+|---|---:|---:|---|
+| depth 512 default (head split on) | 19.6 / 19.8 | 19.3 / 19.6 | `d9dad41601e82183` |
+| depth 512 `PF_Q4_HEAD_SPLIT=0` | 20.3 / 20.5 | 20.0 / 20.3 | `d9dad41601e82183` |
+| depth 1024 default (head split on) | 19.8 / 20.0 | 19.4 / 20.0 | `0d2b24dad5e83d3f` |
+| depth 1024 `PF_Q4_HEAD_SPLIT=0` | 20.7 / 20.8 | 20.2 / 20.8 | `0d2b24dad5e83d3f` |
+
+What shipped:
+
+* **LM head split across the two GPUs** (`model_profile::policy.head_split`,
+  true in qwen4exp, env `PF_Q4_HEAD_SPLIT`, gated to the int8 head so the
+  default native-u4 head path is unchanged): device 0 reuses the lower half
+  of its full int8 store through the new `i8_grp_seg::wsc_stride`; device 1
+  registers the upper 124160 rows (~258 MiB) via
+  `dnnl_gemm::add_weight_blocks`.  Each card runs the row-independent M=1
+  grouped-int8 GEMV and (greedy) a partial argmax on device-local logits;
+  sampling/logits paths write each half directly to host-USM `d_logits`.
+  Head cost measured by ablation: full ~1.4-1.5 ms -> remaining ~0.75-0.8 ms;
+  decode gain 0.7 ms at depth 512 and 0.8-0.9 ms at depth 1024, direct and
+  graph.  Unit test `i8_grp_quant_gemv_fast_slice` (`test_kernel_units_native`)
+  proves the slice bit-identical; `test_q4_graph` with `PF_HEAD_U4=0` passes
+  `max|diff|=0, mismatches=0, top1=8/8` (and with default u4 head passes with
+  the split disabled).
+* **Shared router gate+up rows-per-warp 2** in
+  `moe_router_softmax_topk_decode`: 128 -> 64 work-groups, activation
+  quantized once per 16 rows; isolated probe 22.6 -> 15.8 us/layer, bit-exact
+  (`router_shared` in `test_moe_kernels`), end-to-end neutral (hidden under
+  the single-WG softmax).
+
+Fresh attribution in this scope (depth 512, clean graph cells): head remaining
+~0.75-0.8 ms; router logits ~0.6-0.8 ms; routed experts ~2.4-2.6 ms; PLE
+~0.3-0.4 ms; shared gate+up hidden (+0.3 ms if unfolded); shared down
+~8.3 us/layer standalone.  Rejected (bit-exact A/Bs): split router
+softmax/topk/CSR into 3 kernels (+0.2-0.3 ms), iterative 8-pass top-k inside
+the decode kernel (+0.4 ms, barrier cost), 512-thread router WG (+0.2 ms;
+softmax slows), router logits prefetch/vec4-SLM/loader warps (isolated
+16.7 -> 11.2 us but full decode neutral, reverted), cb4 SLM codebook LUT
+(probe 61.4 -> 57.6 us, ~0.04 ms/token), hoisted fused-u4 gate/up loop
+(163 vs 41 us probe), shared-down lane-split (8.30 -> 8.08 us probe).
+
+Tests: `test_model_profile` OK; `test_moe_kernels` all stages OK;
+`test_kernel_units_native` OK incl. `i8_grp_quant_gemv_fast_slice`;
+`test_q4_graph` OK (`max|diff|=0`, mismatches=0, top1=8/8) both `PF_HEAD_U4=0`
+and default; `check_arch_boundaries.py` clean; `check_kernel_coverage.py`:
+244/244 declared kernels unit-tested, only the pre-existing stale
+`qsa_pool_store_launch` row fails.

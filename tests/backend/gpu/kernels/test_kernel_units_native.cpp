@@ -594,6 +594,38 @@ static void test_i8grp(queue & q) {
         free(dgrid, q);
     }
 
+    // Row slice of a larger scale plane (split decode LM head): n_rows = half
+    // with wsc_stride = full N must be bit-identical to the first half of the
+    // full fast GEMV.
+    {
+        const int K3 = 512, N3 = 64, half = 32, ng3 = K3 / 32;
+        std::vector<int8_t> w3((size_t)N3 * K3);
+        std::vector<uint16_t> sc3((size_t)ng3 * N3);
+        std::vector<float> x3(K3);
+        for (size_t i = 0; i < w3.size(); i++) w3[i] = (int8_t)((int)((i * 29 + 7) % 253) - 126);
+        for (int g = 0; g < ng3; g++)
+            for (int n = 0; n < N3; n++) sc3[(size_t)g * N3 + n] = ggml_float_to_half(0.001f * (float)((g * 3 + n) % 7 + 1));
+        for (int i = 0; i < K3; i++) x3[i] = rnd(i + 7300);
+        int8_t * dw3 = dev<int8_t>(q, w3.size());
+        uint16_t * dsc3 = dev<uint16_t>(q, sc3.size());
+        float * dx3 = dev<float>(q, K3);
+        float * df3 = dev<float>(q, N3);
+        float * ds3 = dev<float>(q, half);
+        up(q, dw3, w3); up(q, dsc3, sc3); up(q, dx3, x3);
+        i8_grp_seg sf{dw3, dsc3, N3, df3, N3, 1.f, nullptr};
+        i8_grp_seg ss{dw3, dsc3, half, ds3, half, 1.f, nullptr, N3};
+        i8_grp_quant_gemv_fast_launch(q, &sf, 1, N3, dx3, nullptr, K3);
+        i8_grp_quant_gemv_fast_launch(q, &ss, 1, half, dx3, nullptr, K3);
+        std::vector<float> gf(N3), gs(half);
+        q.memcpy(gf.data(), df3, (size_t)N3 * 4).wait();
+        q.memcpy(gs.data(), ds3, (size_t)half * 4).wait();
+        size_t bad = 0;
+        for (int n = 0; n < half; n++) if (std::memcmp(&gf[n], &gs[n], 4) != 0) bad++;
+        if (bad != 0) fail("i8_grp_quant_gemv_fast_slice", "not bit-identical to the full row");
+        else std::printf("%-32s n=%-4d bit-identical OK\n", "i8_grp_quant_gemv_fast_slice", half);
+        free(dw3, q); free(dsc3, q); free(dx3, q); free(df3, q); free(ds3, q);
+    }
+
     free(d_w, q); free(d_wsc, q); free(d_xq, q); free(d_asa, q); free(d_xs, q); free(d_out, q);
     free(d_xq2, q); free(d_asa2, q); free(d_xs2, q); free(d_out2, q); free(d_xf, q);
 }

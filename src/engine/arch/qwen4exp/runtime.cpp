@@ -67,6 +67,46 @@ void arch_ops_registry::q4_destroy(engine & e) {
                 e.q4x_.engram_misses_,
                 100.0 * (double)e.q4x_.engram_hits_ / (double)(e.q4x_.engram_hits_ + e.q4x_.engram_misses_));
     }
+    if (e.q4x_.q4_head_split_ready_) {
+        auto fh = [&](auto * p) {
+            if (p) {
+                sycl::free(p, e.q);
+            }
+        };
+        fh(e.q4x_.q4_head_mixed_host_);
+        fh(e.q4x_.q4_head_am_host_lo_);
+        fh(e.q4x_.q4_head_am_host_hi_);
+        fh(e.q4x_.q4_head_amv_host_lo_);
+        fh(e.q4x_.q4_head_amv_host_hi_);
+        e.q4x_.q4_head_mixed_host_ = nullptr;
+        e.q4x_.q4_head_am_host_lo_ = nullptr;
+        e.q4x_.q4_head_am_host_hi_ = nullptr;
+        e.q4x_.q4_head_amv_host_lo_ = nullptr;
+        e.q4x_.q4_head_amv_host_hi_ = nullptr;
+        if (e.multi_dev && e.dev_queues_.size() >= 2 && e.dev_queues_[0] && e.dev_queues_[1]) {
+            auto fd = [&](auto * p, int d) {
+                if (p) {
+                    sycl::free(p, *e.dev_queues_[(size_t)d]);
+                }
+            };
+            fd(e.q4x_.q4_head_mixed_hi_, 1);
+            fd(e.q4x_.q4_head_logits_lo_, 0);
+            fd(e.q4x_.q4_head_logits_hi_, 1);
+            fd(e.q4x_.q4_head_am_idx_lo_, 0);
+            fd(e.q4x_.q4_head_am_idx_hi_, 1);
+            fd(e.q4x_.q4_head_am_val_lo_, 0);
+            fd(e.q4x_.q4_head_am_val_hi_, 1);
+        }
+        e.q4x_.q4_head_mixed_hi_ = nullptr;
+        e.q4x_.q4_head_logits_lo_ = nullptr;
+        e.q4x_.q4_head_logits_hi_ = nullptr;
+        e.q4x_.q4_head_am_idx_lo_ = nullptr;
+        e.q4x_.q4_head_am_idx_hi_ = nullptr;
+        e.q4x_.q4_head_am_val_lo_ = nullptr;
+        e.q4x_.q4_head_am_val_hi_ = nullptr;
+        e.q4x_.q4_head_split_ready_ = false;
+        e.q4x_.q4_head_split_ = false;
+    }
     if (e.q4x_.q4_ple_raw_) {
         const int rd = e.q4x_.q4_ple_raw_dev_ < 0 ? 0 : e.q4x_.q4_ple_raw_dev_;
         sycl::free(e.q4x_.q4_ple_raw_, e.dev_queue(rd));

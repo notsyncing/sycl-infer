@@ -109,6 +109,12 @@ const model_profile kQwen4ExpProfile = {
         // (n_embd 2560) keeps f16; the 35B (n_embd 2048) downscales to i8
         // past 64k and i4 past 256k.  Explicit --kv-type still wins.
         .kv_tiers = {{2560, 0, 0}, {2048, 65536, 262144}, {0, 65536, 262144}},
+        // The 35B decode head (Q8_0, 248320 x 2048) is the single largest
+        // per-token weight stream (~1.5 ms on one A770); splitting its rows
+        // across the two GPUs when both are GPU partitions halves it with
+        // bit-identical logits (row-independent int8 GEMV).  A one-GPU map or
+        // non-qwen4exp model leaves the mechanism off.
+        .head_split = true,
         // QSA only attends the selected pools, so per-token KV is only needed
         // for the dense-equivalent region below idx_top_k.  Beyond it the sparse
         // path reads one pooled K/V per idx_kpool tokens (see qsa.cpp).

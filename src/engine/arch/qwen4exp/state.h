@@ -174,6 +174,33 @@ struct qwen4exp_state {
     void * q4_ple_raw_ = nullptr;
     int q4_ple_raw_dev_ = -1;
     size_t q4_ple_key_bytes_ = 0;
+    // Decode LM head split across two GPUs (policy.head_split, PF_Q4_HEAD_SPLIT).
+    // Device 0 owns the lower `q4_head_half_` rows of its existing full int8
+    // head store (read with wsc_stride = full N); device 1 owns a separate
+    // half store built at setup.  Each card runs its GEMV and partial argmax
+    // on a device-local logits buffer; only the two argmax pairs cross back.
+    bool q4_head_split_ = false;
+    bool q4_head_split_ready_ = false;
+    int q4_head_half_ = 0;
+    bool q4_head_split_step_ = false;      // a split decode head was submitted
+    bool q4_head_split_step_greedy_ = false;
+    const int8_t * q4_head_lo_w8_ = nullptr;
+    const uint16_t * q4_head_lo_wsc_ = nullptr;
+    const int8_t * q4_head_hi_w8_ = nullptr;
+    const uint16_t * q4_head_hi_wsc_ = nullptr;
+    char q4_head_hi_key_ = 0;              // stable unique key for device 1's store
+    float * q4_head_mixed_hi_ = nullptr;   // [n_embd] on device 1
+    float * q4_head_mixed_host_ = nullptr; // pinned host staging
+    float * q4_head_logits_lo_ = nullptr;  // [half] on device 0
+    float * q4_head_logits_hi_ = nullptr;  // [N-half] on device 1
+    int32_t * q4_head_am_idx_lo_ = nullptr;
+    int32_t * q4_head_am_idx_hi_ = nullptr;
+    float * q4_head_am_val_lo_ = nullptr;
+    float * q4_head_am_val_hi_ = nullptr;
+    int32_t * q4_head_am_host_lo_ = nullptr;
+    int32_t * q4_head_am_host_hi_ = nullptr;
+    float * q4_head_amv_host_lo_ = nullptr;
+    float * q4_head_amv_host_hi_ = nullptr;
     std::vector<void *> q4_owned_; // host buffers freed in ~engine
     // full-layer VRAM expert banks (all 512 experts of a layer); `--moe-vram-mb`
     // is the per-device byte budget.  A layer with a bank runs its whole MoE on
