@@ -804,6 +804,7 @@ si_add_test(test_sched   tests/engine/test_sched.cpp)
 si_add_test(test_capi_rpc tests/server/test_capi_rpc.cpp)
 target_include_directories(test_capi_rpc PRIVATE ${CMAKE_SOURCE_DIR}/research)
 si_add_test(test_q4_batch tests/engine/test_q4_batch.cpp)
+si_add_test(test_q4_graph tests/engine/test_q4_graph.cpp)
 si_add_test(test_inkling2_batch tests/engine/test_inkling2_batch.cpp)
 si_add_test(test_inkling2_spec tests/engine/test_inkling2_spec.cpp)
 si_add_test(test_q4_verify tests/engine/test_q4_verify.cpp)
@@ -1091,6 +1092,10 @@ foreach(name IN ITEMS test_ds41_ops test_gpu_stages test_gpu_vs_ref test_forward
                 "0-16:gpu.0,17-39:gpu.1" 256)
             set_tests_properties(test_q4exp_mtp_accept PROPERTIES LABELS "gpu;model-q4exp;spec"
                 ENVIRONMENT "MVMB=16000;ENGR=20000")
+            add_test(NAME test_q4_graph COMMAND test_q4_graph "${SI_TEST_Q4_35B_MODEL}"
+                "0-16:gpu.0,17-39:gpu.1" 128)
+            set_tests_properties(test_q4_graph PROPERTIES LABELS "gpu;model-q4exp"
+                ENVIRONMENT "PF_HEAD_U4=0;PF_MOE_DOWN_I8=0")
         endif()
         if(SI_TEST_INK_MODEL)
             if(NOT EXISTS "${SI_TEST_INK_MODEL}")

@@ -1653,18 +1653,90 @@ trunk 自带 `blk.40`（完整 HC/QSA/MoE 块）+ `nextn.{eh_proj,enorm,hnorm,hc
 把层循环切成连续的设备段（本模型是 `[dev0 embed+0..19]`、`[dev1 20..39]`、
 `[dev0 head]`），每段在各自 queue 上 `begin_recording`/`end_recording` 录一张
 图；`q4_replay_decode_graphs` 逐段 `ext_oneapi_graph`，段间的残差用现有的
-host staging handoff（`q4_handoff_res`）。逐 kernel 主机标量被冻结，因此真正的
-每步主机状态放在图外的 prologue/epilogue：`q4_dec_prologue` 做 16-gram PLE
-gather（以及默认 `PF_Q4_PLEGPU=0` 时的 host key/value 投影）并刷新 conv 的
-slot/pos/base 与 QSA pending 的 pos/slot；`q4_dec_epilogue` 做 PLE 历史追加和
-`qsa_flush`。图的可用前提是全驻留专家 bank（无 router-ids D2H / LRU）、全 GPU
+host staging handoff（`q4_handoff_res`）。图的可用前提是全驻留专家 bank（无 router-ids D2H / LRU）、全 GPU
 分区、QSA 稠密等价（`pos+1 <= idx_top_k`）且 `PF_QSA_DEFER` 开启；任一不满足或
 录制失败就回落直接路径。默认开。
 
-默认开启后，命令图把每步主机 CPU 从约 48 ms 降到约 28 ms，空闲双 A770 上 wall 不变
-（decode 是设备受限的：dev0 段约 14.3 ms、dev1 段约 16.5 ms、head 约 1.5 ms，
-两卡因残差链串行；逐 kernel 提交本就被设备执行遮盖）。在 2 核 `taskset` 约束下
-wall 从 36.1 ms 降到 34.1 ms（主机成为瓶颈时才有收益）。
+每步主机状态：`q4_dec_prologue` 做 16-gram PLE gather（`q4_ple_raw_` 可用时
+device XACT 投影在录制段里，因此不再重复执行 host key/value 投影）并刷新 conv
+的 slot/pos/base 与 QSA pending 的 pos/slot；`q4_dec_epilogue` 做 PLE 历史追加和
+`qsa_flush`。`step_info` 现在也走设备镜像：录制段的开头把
+`memcpy(info_dev, d_info, sizeof(step_info))` 录成一个图节点（源是 host USM，回放时
+读取当前内容），只写本段所在的 device，所以回放 kernel 读 `ginf(dev)` 与直接路径
+一致，且不把每个 work-group 的 host 读取带回来。
+
+### 2026-12-19 round-8 修复与重测
+
+之前 `PF_Q4_DEC_GRAPH=1` 在 2x A770 上坏掉（常量流 `8307 8307 ...`、hash
+`1cd5647e18375b8b`；phase 1 span ~49 ms）的根因是**录制段的 attention 层索引从 0
+开始**：`q4_forward` 直接路径的 `attn_idx` 随全局层循环递增，而录制 phase 1
+（`il_begin=20`）重新初始化为 0，于是 dev1 的 5 个 attention 层（全局 attention
+索引 5..9）拿到了 dev0 的 attention 层 0..4 的 KV/QSA 指针。既写错/读错卡上的
+KV（输出错），又让 dev1 kernel 跨卡访问 dev0 的 KV（phase 1 变慢）。修复：
+`attn_idx` 在录制开始时按 `[0, il_begin)` 内非 recurrent 层计数预置。另把
+`q4_dec_prologue` 在 device XACT 可用时的 host PLE 投影去掉（prologue 1.2 -> 0.01 ms），
+并把 `step_info` 的 H2D 镜像录进图（此前 capture 强制回 host 指针）。
+
+A/B（2x A770，AOT Release `acm-g10`，oneDNN 2026.1，`bench_tg <gguf> 512 32 2
+0-19:gpu.0,20-39:gpu.1`，env `PF_PREFIX_CACHE=0 PF_HEAD_U4=0 PF_MOE_DOWN_I8=0`，
+交替 4 个进程）：直接路径 best **21.8-21.9** / mean **22.0-22.1 ms/tok**，进程 CPU
+**25.8-26.2** ms/tok；命令图 best **21.1-21.2** / mean **21.5-21.6 ms/tok**，进程 CPU
+**21.3-21.4 ms/tok**，hash `d9dad41601e82183` 完全一致。图的一次性构建约 25-35 ms
+（计入首次 decode 进程；`tg32 reps=2` 中 rep0 多约 0.6-0.8 ms/tok，rep1 即稳态；
+tg8 单进程会被这 30 ms 放大为 ~+4 ms/tok）。稳态 `PF_Q4_STEP_TIME=1` 拆分：
+prologue 0.01、enqueue+handoff 19.4、drain 1.5、epilogue 0.01 ms；两段设备
+9.8 / 9.5 ms + head ~1.4 ms。图现在把主机侧/驱动线程开销降约 4.5 ms/token，并且
+wall 略快 0.7-0.8 ms/token（剩余 kernel dispatch 仍主要在 device 上）。
+
+正确性 cell（graph 与直接路径同 hash）：depth512 tg8 `d9405c7113a8ac6e`（含
+`PF_Q4_DINFO=0`、`PF_Q4_NOQSA=1`、round-7 fusions 全关）；depth1024 tg8
+`047504ee8d498d61`；depth2040 tg16 跨过 2048 QSA 边界后回落直接路径
+`d89843db04e03c09`；`0-16:gpu.0,17-39:gpu.1` map 也是 `d9405c7113a8ac6e`。
+`tests/engine/test_q4_graph.cpp` 在同一 engine 里图回放 vs 直接路径逐 logit
+比较（depth128, 8 steps, `max|diff|=0`）。
+
+### 当前 decode 每 token kernel launch 数（UR trace，直接路径，depth512/tg8）
+
+共 **705** 个 kernel launch（`bench_tg` 固定 teacher-forced 8 步与直接路径差；
+UR trace 统计 `urEnqueueKernelLaunch` 名称）。按类别：
+
+| 类别 | launches | 说明 |
+|---|---:|---|
+| HC（40 层 + head） | 248 | 80 down（signed vsplit）+ 80 up+inject+mix + 77 combine+norm + 3 combine + 4 norm（layer0/layer1/layer20/head）+ head silu/mix/up/down 4 |
+| routed experts（40 层） | 200 | 每层 5：router logits + router softmax/top-k/CSR + gate/up + silu/quant（或 Q5_K raw gate/up）+ down+reduce+gate；其中 32 层 u4 bank 2 kernel，8 层 Q5_K raw 2 kernel |
+| shared expert（40 层） | 80 | 每层 gate+up（vsplit）、down（dn16）各 1 |
+| GDN（30 层） | 120 | 每层 4：qkv group 1 + conv 1 + recurrence 1 + norm+ssm_out 1 |
+| attention（10 层） | 50 | 每层 5：qkv group 1 + qk_norm/rope 1 + attn 1 + combine 1 + wo 1 |
+| LM head | 1 | fast grouped i8 GEMV |
+| PLE（layer 1） | 4 | bf16 key/value + gate + gated_norm + conv residual |
+| embed / heads 之外 | 2 | embed 1 + repeat-to-HC 1 |
+| **合计** | **705** | 30 个 GDN 层 17/层 + 10 个 attention 层 18/层 + extras |
+
+**可融合的剩余机会（按上限收益排序，均为 launch 数；5 us/launch 只是上界）：**
+1. **routed u4 gate/up + silu + quant（32 层 = 32 launches）**：`moe_u4_gateup_siluq_launch`
+   已实现且 unit-test 逐位一致，但 `A.csr_xq/asa/xs` 在 qwen4exp 晚建 u4 bank 时
+   `moe_u4_setup_all()` 只补了 `a.gu`，CSR scratch 仍为 null，`fuse_guq` 条件失败，
+   于是每层退化成 `moe_u4_gemv_impl` + `moe_silu_quant_fused_launch` 两次 launch。
+   在 `moe_u4_setup_all()` 补分配 CSR scratch 即可启用（bit-exact；~0.16 ms/step
+   上界 + 省 `A.gu` 往返；未在本 commit 改，避免碰 kernel/engine 所有权）。
+2. **Q5_K 8 层的 gate/up + quant（8 launches）**：raw bank 的
+   `moe_grp_impl<13>` 已含 silu 后仍单独 `moe_actq_launch` 做 quant；把 quant 折进
+   grouped kernel 可省 8 次（需要新 kernel 变体，bit-exact 可做）。
+3. **GDN conv+recurrence（30 launches）**：每层 conv 与 recurrence 两次 launch，
+   融合需在 recurrence work-group 内重算 conv 窗口（省 30 launches，CONVOUT 流量小，
+   收益主要是 launch；实现复杂）。
+4. **attention combine + wo（10 launches）** / **qk_norm_rope + attn（10）**：
+   前者可把 partial reduce 折进 wo GEMV 的 activation staging（bit-exact，省 10
+   launches）；后者要把 KV 写回和 norm/rope 折进 attn kernel，风险较高。
+5. **HC combine+norm+down**：`PF_Q4_FUSE_HCD=1` 已实现且 bit-identical，每 HC
+   block 省 1 launch（80 total），但 round-5 实测在 depth512 慢 ~0.1-0.2 ms/step
+   （16 个 work-group 重复 combine），保持默认 off；HC 其余 3-launch chain
+   已是依赖链最短（combine+norm / down+silu / up+inject+mix）。
+6. 路由 router logits + top-k/CSR（40）和 shared gate+up/down（80）都受全局
+   top-k / 完整 activation 依赖限制，单 kernel 会失去并行度；不建议。
+   图本身已消掉主机提交（进程 CPU -4.5 ms/tok、wall -0.7 ms/tok）；剩余
+   705 个 launch 的 device dispatch gap 上界 705*5 us≈3.5 ms，但实测图对直接
+   路径 device wall 只差约 ~0.7 ms，即多数 gap 被 in-order queue 遮盖。
 
 `PF_Q4_STEP_TIME=1` 是该路径的诊断：直接路径打印 `submit`/`flush+drain`/`total`，
 回放路径打印 `prologue`/`enqueue`/`drain`/`epilogue` 以及每段的设备 span。

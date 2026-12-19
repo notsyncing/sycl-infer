@@ -1099,19 +1099,20 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
     // Device mirror of the step_info: the mixer/GDN/attention kernels read
     // their per-token metadata (pos/slot/tpb/active) once per work-group;
     // reading it from host USM puts a PCIe read on every work-group, while a
-    // single small H2D copy per device per forward removes that cost.  The
-    // decode graph capture keeps the host pointer (its replay cannot enqueue a
-    // copy), so this is gated on !cap.
+    // single small H2D copy per device per forward removes that cost.  Under a
+    // recorded phase the copy is itself a graph node (source host USM, read at
+    // replay time) for that phase's device only; the other device's queue is
+    // not recording and must not be touched here.
     std::vector<char> q4_info_on((size_t)q4_gs_nd, 0);
     std::vector<char> q4_gdnpre_on((size_t)q4_gs_nd, 0);
     for (int d = 0; d < q4_gs_nd; d++) {
         sycl::queue & qs = dev_queue(d);
         const si::dev::profile & dpr = si::dev::for_queue(qs);
-        q4_info_on[(size_t)d] = (!cap && si::dev::profile_flag(qs, "PF_Q4_DINFO", dpr.decode.device_info != 0)) ? 1 : 0;
+        q4_info_on[(size_t)d] = si::dev::profile_flag(qs, "PF_Q4_DINFO", dpr.decode.device_info != 0) ? 1 : 0;
         q4_gdnpre_on[(size_t)d] =
                 si::dev::profile_flag(qs, "PF_Q4_GDN_PRE", dpr.decode.gdn_precomp != 0) ? 1 : 0;
-        if (q4_info_on[(size_t)d] && !is_cpu(d) && (size_t)d < q4x_.q4b_.size()
-            && q4x_.q4b_[(size_t)d].info_dev) {
+        if (q4_info_on[(size_t)d] && !is_cpu(d) && (!cap || (cap_ph && cap_ph->dev == d))
+            && (size_t)d < q4x_.q4b_.size() && q4x_.q4b_[(size_t)d].info_dev) {
             qs.memcpy(q4x_.q4b_[(size_t)d].info_dev, inf, sizeof(step_info));
         }
     }
@@ -2310,7 +2311,16 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
     // start `cur_dev` at that run's device and the in-loop handoff never fires
     // (the replay path performs it between graphs).
     int cur_dev = (cap && il_begin < hp.n_layer) ? (multi ? layer_dev_[(size_t)il_begin] : 0) : d0;
+    // Global attention-layer index of the first layer this call walks.  A
+    // recorded phase that starts mid-stack must address its own KV slices and
+    // QSA cache entries: leaving it at 0 sent dev1's attention layers to dev0's
+    // KV pointers (wrong output, and a slow cross-device read on the split).
     int attn_idx = 0;
+    if (cap) {
+        for (int il = 0; il < il_begin; il++) {
+            attn_idx += hp.is_recr(il) ? 0 : 1;
+        }
+    }
     bool carry_xn = false;
     static bool warned_qsa = false;
     static const int gdn_conv_fast_env = si::env::i32("PF_GDN_CONV_FAST", 1);
@@ -4976,9 +4986,23 @@ void engine::q4_dec_prologue(int n_tok) {
         // not kernels, so the graph cannot carry them; reproduce hgemv2 here so
         // the recorded gate kernel reads the same key/value the direct path
         // produces.  With PF_Q4_PLEGPU=1 the projections are inside the graph.
+        // PF_Q4_PLE_XACT (default on, AVX-512 host) is the bit-exact device
+        // projection the direct path takes, and it is recorded in the graph as
+        // well; running the host hgemv2 as well would only overwrite the same
+        // key/value buffers with the same numbers at ~1 ms/token.
         static const bool plegpu_dec = si::env::i32("PF_Q4_PLEGPU", 0) != 0;
-        if (!plegpu_dec) {
-            const layer_t & L = m.layers[(size_t)q4_hp(hp).ple_layer];
+        const layer_t & pL = m.layers[(size_t)q4_hp(hp).ple_layer];
+        const int pdev = multi_dev && q4_hp(hp).ple_layer < (int)layer_dev_.size()
+                                 ? layer_dev_[(size_t)q4_hp(hp).ple_layer]
+                                 : 0;
+        const bool pxact_cpu = !multi_dev ? cpu_mode : (dev_kind_[(size_t)pdev] == 1);
+        const bool ple_xact_dev =
+                si::env::i32("PF_Q4_PLE_XACT", 1) != 0 && si::cpu_best_isa() == si::cpu_isa::avx512
+                && !pxact_cpu && !si::env::flag("PF_Q4_ABL_NOGEMV") && q4x_.q4_ple_raw_
+                && q4x_.q4_ple_raw_dev_ == pdev && q4_layer(pL).ple.key.type == 30
+                && q4_layer(pL).ple.value.type == 30;
+        if (!plegpu_dec && !ple_xact_dev) {
+            const layer_t & L = pL;
             const wt & a = q4_layer(L).ple.key;
             const wt & b = q4_layer(L).ple.value;
             static const int ple_chunk_env = si::env::i32("PF_Q4_PLE_CHUNK", 1);
