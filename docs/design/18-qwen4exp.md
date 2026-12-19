@@ -1400,7 +1400,11 @@ does not exist either: rebalancing the map (`0-21/22-39`, `0-16/17-39`) measured
 | `PF_Q4_I8Q_W2=0` | on | warp-split geometry for the decode `i8_grp_quant_gemv_launch` when `K=2048` and 256-2048 rows (35B shared gate/up): two warps share each row, each computes the integer 32-value group dots, and one warp runs the baseline accumulation loop + reduction; bit-identical, fallback for other shapes/cards |
 | `PF_Q4_I8Q_W4=0` | on | warp-split geometry for `K=8192` and <=256 rows (35B HC down): four warps per row stage the integer dots in SLM, the first warp runs the baseline float loop + reduction; requires a 1024-thread work-group and the 22 KB SLM body under the half-budget reserve; bit-identical |
 | `PF_Q4_I8Q_DN=0` | on | lane-split geometry for `K=512` (35B shared down): lanes 0..15/16..31 compute the two 16-byte halves of each 32-byte group, summed as exact integers by a sub-group shift before the baseline lane's float term and 32-lane reduction; bit-identical, steady-clock neutral at the 2048-row production shape (4096 rows ~0.35 us) |
-| `PF_Q4_HCN_FAST=0` | on | fixed-geometry (`n_embd=2048`, `hc=4`) HC combine+norm kernel: same per-thread element stride, WG256 tree and SLM reduction as `hc_combine_norm_impl<256>`; only the final store loop is unrolled (unrolling the first pass changed the AOT `ss` reduction by 1 ulp, max|d| 4.8e-7 at n_tok=512); bit-identical |
+| `PF_Q4_HCN_WG=256\|512\|1024` | profile `shape.hc_combine_wg` (A770/Arc 140V 1024, Iris Xe 512) | HC combine+norm work-group width, clamped to the device's max work-group. Measured A770 35B geometry: WG256/512/1024 = 20.65/13.02/9.77 us/call (80 calls/token); full decode depth512 tg32 23.2 -> 22.9 ms/token (WG512 23.3, neutral), depth1024 23.6 -> 23.3; both stream hashes unchanged (`d9dad41601e82183` / `0d2b24dad5e83d3f`, multiple reps/processes). The reduction tree changes with the width; the generic and fixed kernels agree bit-for-bit at each width and WG1024 vs WG256 differs only in fp reassociation (`max|diff|` 1.19e-7 on xn) |
+| `PF_Q4_HCN_FAST=0` | on | fixed-geometry (`n_embd=2048`, `hc=4`) HC combine+norm kernel at all three profile-backed widths: same per-thread element stride, sub-group tree and SLM reduction as the generic template at that WG; only the final store loop is unrolled (unrolling the first pass changed the AOT `ss` reduction by 1 ulp, max|d| 4.8e-7 at n_tok=512); bit-identical to the generic template at WG256/512/1024 (unit test `max|diff|=0`) |
+| `PF_Q4_I8Q_FAST=0` | on (profile `decode.i8q_fast`) | signed `dp4a_s8s8` (no 0x80 bias XOR, no group-sum reduction/xs plane) and direct g-major weight-scale reads (no SLM meta staging/barrier) inside the grouped-int8 warp-split GEMV paths W2/W4/DN16 and the generic fast fallback; same integer qd and fp accumulation order, bit-identical (`test_kernel_units_native` fast vs non-fast across W2/W4/DN/tails/post/up `bad=0 max|diff|=0`). A770 depth512 tg32 on top of `PF_Q4_HCN_WG=1024`: 22.9 -> 22.7-22.9 ms/token (neutral-to-gain, within the ~0.2 ms box noise), same hash |
+| `PF_Q4_I8Q_W2_TILES` / `_W4_TILES` / `_DN_TILES` | profile `shape.i8q_{w2,w4,dn}_tiles` (1) | row tiles per work-group for the grouped-int8 split kernels (fused into the fast path; 1 is the original geometry). A770 depth512 tg32 A/B: W2 tiles 2/4, DN tiles 2/4/8, W4 tiles 2 all measured 22.8-23.1 vs 22.7 ms/token at default (neutral-to-slower; the activation quantizer sharing is offset by lower warp occupancy), so 1 ships and the fields remain profile-backed A/B geometry. Unit-tested bit-exact including tails (DN tail rows 37 tiles 3, DN 2048 tiles 4, W2 512+512 tiles 2, W4 256 tiles 2) |
+| `PF_Q4_I8Q_DN_RB=16\|32` | profile `shape.i8q_dn_rb` (16) | rows per work-group for the K=512 shared-down lane split; 32 uses a 1024-thread work-group and halves the redundant swiglu/quantizer work per row while keeping the same 2048 warps. A770 depth512 tg32: RB32 22.7 vs RB16 22.7 ms/token (neutral), so 16 stays default; bit-identical (unit tests tail and up cases `bad=0`) |
 | `PF_Q4_ARGMAX_UNROLL=0` | on | one-row device argmax with eight loads in flight per lane, same lane-to-index map and strict-`>` / lowest-index rule; bit-identical (A770 L0 117 -> 70 us for 248320 vocab) |
 | `PF_Q4_SHOVER=0` | on | run the shared GEMVs after `moe_reduce` instead of under the routed-expert H2D wait |
 | `PF_Q4_SHPREF=0` | on | plain strided `moe_gate_add` loops instead of the 8-pair register prefetch |
@@ -1426,6 +1430,21 @@ Round-6 的几何与开关默认已经移入 device profile：`shape.i8q_{fast,w
 router/down 快路径，`decode.*` 是上述 fast-path 开关的每卡默认（A770 全开；Iris Xe 因
 512-thread WG 把 `i8q_fast_rb/w2_rb` 降到 16/8 并关闭 1024-thread 的 `i8q_w4_rb`）。
 所有同名 `PF_*` 环境变量仍可逐项覆盖，便于 A/B。
+
+Round-7 又把 HC combine+norm 宽度和 grouped-int8 split 的 fast/tile 几何移入 profile：
+`shape.hc_combine_wg`（A770/Arc 140V 1024、Iris Xe 512）、`shape.i8q_{w2,w4,dn}_tiles`
+（三卡均 1；A770 tiles 2/4 中性偏慢，保留为 A/B）与 `decode.i8q_fast`（三卡均 1，
+signed-dp4a/直接尺度读取，bit-identical），`shape.i8q_dn_rb` 现支持 16/32（32 需要
+1024-thread WG，A770 测 16 vs 32 中性，默认仍 16）。`PF_Q4_HCN_WG`、`PF_Q4_I8Q_FAST`、
+`PF_Q4_I8Q_{W2,W4,DN}_TILES`、`PF_Q4_I8Q_DN_RB` 覆盖对应字段；`PF_Q4_HCN_WG=1024`
+使 35B decode depth 512/1024 从 23.2/23.6 降到约 22.4-22.5/22.6-22.8 ms/token（tg32
+reps=3 交替 A/B，stream hash `d9dad41601e82183` / `0d2b24dad5e83d3f` 不变，多次进程运行
+全部 in-process STABLE），`PF_Q4_I8Q_FAST` 再带来约 0.1-0.2 ms/token。`PF_Q4_HCN_FAST`
+的固定内核在 WG256/512/1024 三个宽度上均与通用模板 bit-exact（单元测试 `max|diff|=0`）；
+`PF_Q4_HCN_WG` 的 1024 vs 256 只有 xn 的 fp reassociation（`max|diff|` 1.192e-7），
+greedy stream 在 depth512/1024 上逐 bit 一致。测试进程用 `PF_TEST_ENV_RELOAD=1` 关闭
+`profile_flag/profile_int` 的进程级 env 缓存，以便同一进程内比较 off/on 两套内核
+（生产与 benchmark 不设置该变量，仍走缓存）。
 
 内部诊断（默认关，只用于定位；不在上面的主线表里）：`PF_Q4_CAL_SAVE` /
 `PF_Q4_SM_SAVE`（保存校准/静态 slot map）、`PF_Q4_HOT_ONLY` / `PF_Q4_HOT_LAYERS` /

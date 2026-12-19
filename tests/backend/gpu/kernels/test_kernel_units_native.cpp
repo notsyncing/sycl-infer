@@ -25,6 +25,16 @@
 using namespace si;
 using namespace sycl;
 
+// Project env overrides are cached process-wide for the A/B benchmarks; the
+// kernel tests compare off/on arms in one process, so enable the test-only
+// reload before main (the device registry reads this gate once).
+namespace {
+struct TestEnvReloadInit {
+    TestEnvReloadInit() { setenv("PF_TEST_ENV_RELOAD", "1", 1); }
+};
+TestEnvReloadInit g_test_env_reload_init;
+} // namespace
+
 static int g_fail = 0;
 static void fail(const char * name, const char * what) {
     std::printf("%-32s FAIL (%s)\n", name, what);
@@ -480,8 +490,10 @@ static void test_i8grp(queue & q) {
                 const bool use_post = (mode & 2) != 0;
                 const float post = use_post ? 0.37f : 0.f;
                 const float * upp = use_up ? d_up : nullptr;
+                        setenv("PF_Q4_I8Q_FAST", "0", 1);
                 i8_grp_quant_gemv_launch(q, a, ns, tot, d_xf, upp, K, post);
-                i8_grp_quant_gemv_fast_launch(q, b, ns, tot, d_xf, upp, K, post);
+                unsetenv("PF_Q4_I8Q_FAST");
+                        i8_grp_quant_gemv_fast_launch(q, b, ns, tot, d_xf, upp, K, post);
                 std::vector<float> ga(tot), gb(tot);
                 for (int i = 0; i < ns; i++) {
                     q.memcpy(ga.data() + (size_t)i * N, d_o0[i], (size_t)N * 4).wait();
@@ -1221,7 +1233,7 @@ static void test_q4_mixer_gdn(queue & q) {
 // switches, including segment crossings and partial row tiles.
 static void test_i8grp_split(queue & q) {
     auto run_case = [&](const char * label, int K, const std::vector<int> & rows, bool post, float psc,
-                        const char * toggle, const char * disp_label, bool with_up) {
+                        const char * toggle, const char * disp_label, bool with_up, int tiles, int dn_rb) {
         const int ns = (int)rows.size(), ng = K / 32;
         int total = 0;
         for (int r : rows) total += r;
@@ -1257,14 +1269,40 @@ static void test_i8grp_split(queue & q) {
             dout[i] = dev<float>(q, (size_t)N);
             segs[i] = {dw[i], dwsc[i], N, dout[i], N, 1.0f, nullptr};
         }
+        const char * tile_env = nullptr;
+        if (std::strcmp(toggle, "PF_Q4_I8Q_W2") == 0) {
+            tile_env = "PF_Q4_I8Q_W2_TILES";
+        } else if (std::strcmp(toggle, "PF_Q4_I8Q_W4") == 0) {
+            tile_env = "PF_Q4_I8Q_W4_TILES";
+        } else if (std::strcmp(toggle, "PF_Q4_I8Q_DN") == 0) {
+            tile_env = "PF_Q4_I8Q_DN_TILES";
+        }
+        // Reference arm: original non-fast generic kernel (both specialisations
+        // and the signed-dp4a fast path off).  Target arm: profile fast path
+        // with the warp split on and `tiles` rows per work-group.
+        setenv("PF_Q4_I8Q_FAST", "0", 1);
         setenv(toggle, "0", 1);
+        if (tile_env) {
+            unsetenv(tile_env);
+        }
         i8_grp_quant_gemv_launch(q, segs, ns, total, d_x, d_up, K, post ? psc : 0.f);
         q.wait();
         for (int i = 0; i < ns; i++) {
             bases[i].resize((size_t)rows[i]);
             q.memcpy(bases[i].data(), dout[i], (size_t)rows[i] * 4).wait();
         }
+        setenv("PF_Q4_I8Q_FAST", "1", 1);
         setenv(toggle, "1", 1);
+        if (tile_env) {
+            char tb[16];
+            std::snprintf(tb, sizeof(tb), "%d", tiles);
+            setenv(tile_env, tb, 1);
+        }
+        if (std::strcmp(toggle, "PF_Q4_I8Q_DN") == 0) {
+            char rb[16];
+            std::snprintf(rb, sizeof(rb), "%d", dn_rb);
+            setenv("PF_Q4_I8Q_DN_RB", rb, 1);
+        }
         i8_grp_quant_gemv_launch(q, segs, ns, total, d_x, d_up, K, post ? psc : 0.f);
         q.wait();
         size_t bad = 0;
@@ -1286,22 +1324,35 @@ static void test_i8grp_split(queue & q) {
         }
         free(d_x, q);
         if (d_up) free(d_up, q);
+        unsetenv("PF_Q4_I8Q_FAST");
         setenv(toggle, "1", 1);
+        if (tile_env) {
+            unsetenv(tile_env);
+        }
+        unsetenv("PF_Q4_I8Q_DN_RB");
     };
-    run_case("i8_grp_split w2 tail2seg", 2048, {280, 19}, false, 0.f, "PF_Q4_I8Q_W2", "", false);
-    run_case("i8_grp_split w2 post", 2048, {280, 19}, true, 0.25f, "PF_Q4_I8Q_W2", "", false);
-    run_case("i8_grp_split w2 512+512", 2048, {512, 512}, false, 0.f, "PF_Q4_I8Q_W2", "", false);
-    run_case("i8_grp_split w2 512+512 up", 2048, {512, 512}, false, 0.f, "PF_Q4_I8Q_W2", "", true);
-    run_case("i8_grp_split dn tail", 512, {37}, false, 0.f, "PF_Q4_I8Q_DN", "", false);
-    run_case("i8_grp_split dn 2seg", 512, {20, 17}, false, 0.f, "PF_Q4_I8Q_DN", "", false);
-    run_case("i8_grp_split dn 2048", 512, {2048}, false, 0.f, "PF_Q4_I8Q_DN", "", false);
-    run_case("i8_grp_split dn 2048 up", 512, {2048}, false, 0.f, "PF_Q4_I8Q_DN", "", true);
-    run_case("i8_grp_split w4 tail", 8192, {25}, true, 0.25f, "PF_Q4_I8Q_W4", "", false);
-    run_case("i8_grp_split w4 tail no silu", 8192, {25}, false, 0.f, "PF_Q4_I8Q_W4", "", false);
-    run_case("i8_grp_split w4 256", 8192, {256}, true, 0.25f, "PF_Q4_I8Q_W4", "", false);
+    run_case("i8_grp_split w2 tail2seg", 2048, {280, 19}, false, 0.f, "PF_Q4_I8Q_W2", "", false, 1, 16);
+    run_case("i8_grp_split w2 post", 2048, {280, 19}, true, 0.25f, "PF_Q4_I8Q_W2", "", false, 1, 16);
+    run_case("i8_grp_split w2 512+512", 2048, {512, 512}, false, 0.f, "PF_Q4_I8Q_W2", "", false, 1, 16);
+    run_case("i8_grp_split w2 512+512 up", 2048, {512, 512}, false, 0.f, "PF_Q4_I8Q_W2", "", true, 1, 16);
+    run_case("i8_grp_split w2 512+512 t2", 2048, {512, 512}, false, 0.f, "PF_Q4_I8Q_W2", "", true, 2, 16);
+    run_case("i8_grp_split dn tail", 512, {37}, false, 0.f, "PF_Q4_I8Q_DN", "", false, 1, 16);
+    run_case("i8_grp_split dn 2seg", 512, {20, 17}, false, 0.f, "PF_Q4_I8Q_DN", "", false, 1, 16);
+    run_case("i8_grp_split dn 2048", 512, {2048}, false, 0.f, "PF_Q4_I8Q_DN", "", false, 1, 16);
+    run_case("i8_grp_split dn 2048 up", 512, {2048}, false, 0.f, "PF_Q4_I8Q_DN", "", true, 1, 16);
+    run_case("i8_grp_split dn 2048 up t4", 512, {2048}, false, 0.f, "PF_Q4_I8Q_DN", "", true, 4, 16);
+    run_case("i8_grp_split dn tail t3", 512, {37}, false, 0.f, "PF_Q4_I8Q_DN", "", false, 3, 16);
+    run_case("i8_grp_split w4 tail", 8192, {25}, true, 0.25f, "PF_Q4_I8Q_W4", "", false, 1, 16);
+    run_case("i8_grp_split w4 tail no silu", 8192, {25}, false, 0.f, "PF_Q4_I8Q_W4", "", false, 1, 16);
+    run_case("i8_grp_split w4 256", 8192, {256}, true, 0.25f, "PF_Q4_I8Q_W4", "", false, 1, 16);
+    run_case("i8_grp_split w4 256 t2", 8192, {256}, true, 0.25f, "PF_Q4_I8Q_W4", "", false, 2, 16);
+    run_case("i8_grp_split dn 2048 up rb32", 512, {2048}, false, 0.f, "PF_Q4_I8Q_DN", "", true, 1, 32);
+    run_case("i8_grp_split dn tail rb32", 512, {37}, false, 0.f, "PF_Q4_I8Q_DN", "", false, 1, 32);
+    run_case("i8_grp_split dn 2048 rb32 t2", 512, {2048}, false, 0.f, "PF_Q4_I8Q_DN", "", true, 2, 32);
     unsetenv("PF_Q4_I8Q_W2");
     unsetenv("PF_Q4_I8Q_W4");
     unsetenv("PF_Q4_I8Q_DN");
+    unsetenv("PF_Q4_I8Q_FAST");
 }
 
 // Split-workgroup qk_norm_rope (PF_QK_NORM_SPLIT) must put every head's

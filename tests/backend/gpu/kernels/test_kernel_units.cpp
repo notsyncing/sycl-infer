@@ -24,6 +24,16 @@
 using namespace si;
 using namespace sycl;
 
+// Project env overrides are cached process-wide for the A/B benchmarks; the
+// kernel tests compare off/on arms in one process, so enable the test-only
+// reload before main (the device registry reads this gate once).
+namespace {
+struct TestEnvReloadInit {
+    TestEnvReloadInit() { setenv("PF_TEST_ENV_RELOAD", "1", 1); }
+};
+TestEnvReloadInit g_test_env_reload_init;
+} // namespace
+
 static int g_fail = 0;
 
 static void fail(const char * name, const char * what) {
@@ -242,12 +252,13 @@ static void test_q4_hc(queue & q) {
     free(d_nw, q); free(d_xn, q);
 
     // Fixed-geometry (n_embd=2048, hc=4) combine+norm is bit-identical to the
-    // generic WG256 template (env switch toggles the two arms in one process),
-    // including a multi-token tail.
+    // generic template at every profile-backed work-group width (256/512/1024,
+    // the last two hard-coded in the fixed store loop's unroll count), and the
+    // three widths agree with each other within fp reassociation tolerance.
     {
         const int nt = 64, ne = 2048, nhc = 4, res_sz = nt * nhc * ne;
         std::vector<float> r0((size_t)res_sz), blk0((size_t)nt * ne), inj0((size_t)nt * nhc),
-                nwt((size_t)ne * nhc), r_got, x_got, r_ref, x_ref;
+                nwt((size_t)ne * nhc), r_ref, x_ref, r_got, x_got, r_base, x_base;
         for (int i = 0; i < res_sz; i++) r0[(size_t)i] = rnd(i + 3500);
         for (int i = 0; i < nt * ne; i++) blk0[(size_t)i] = rnd(i + 5000);
         for (int i = 0; i < nt * nhc; i++) inj0[(size_t)i] = rnd(i + 6000);
@@ -257,18 +268,41 @@ static void test_q4_hc(queue & q) {
         float * drr = dev<float>(q, r0.size()), *dxr = dev<float>(q, (size_t)res_sz);
         float * drg = dev<float>(q, r0.size()), *dxg = dev<float>(q, (size_t)res_sz);
         up(q, dbl, blk0); up(q, din, inj0); up(q, dnw0, nwt);
-        up(q, drr, r0); up(q, drg, r0);
-        setenv("PF_Q4_HCN_FAST", "0", 1);
-        q4_hc_combine_norm_launch(q, drr, dbl, din, dnw0, dxr, nt, ne, nhc, eps);
-        setenv("PF_Q4_HCN_FAST", "1", 1);
-        q4_hc_combine_norm_launch(q, drg, dbl, din, dnw0, dxg, nt, ne, nhc, eps);
-        q.wait();
-        r_ref.resize((size_t)res_sz); x_ref.resize((size_t)res_sz);
-        down(q, r_ref, drr); down(q, x_ref, dxr);
-        r_got.resize((size_t)res_sz); x_got.resize((size_t)res_sz);
-        down(q, r_got, drg); down(q, x_got, dxg);
-        check_f32("q4_hc_norm_fixed res", r_got, r_ref, 0.0);
-        check_f32("q4_hc_norm_fixed xn", x_got, x_ref, 0.0);
+        const int max_wg = (int)q.get_device().get_info<sycl::info::device::max_work_group_size>();
+        for (int wg : {256, 512, 1024}) {
+            if (wg > max_wg) {
+                continue;
+            }
+            char wgb[16];
+            std::snprintf(wgb, sizeof(wgb), "%d", wg);
+            up(q, drr, r0); up(q, drg, r0);
+            setenv("PF_Q4_HCN_WG", wgb, 1);
+            setenv("PF_Q4_HCN_FAST", "0", 1);
+            q4_hc_combine_norm_launch(q, drr, dbl, din, dnw0, dxr, nt, ne, nhc, eps);
+            setenv("PF_Q4_HCN_FAST", "1", 1);
+            q4_hc_combine_norm_launch(q, drg, dbl, din, dnw0, dxg, nt, ne, nhc, eps);
+            q.wait();
+            r_ref.resize((size_t)res_sz); x_ref.resize((size_t)res_sz);
+            down(q, r_ref, drr); down(q, x_ref, dxr);
+            r_got.resize((size_t)res_sz); x_got.resize((size_t)res_sz);
+            down(q, r_got, drg); down(q, x_got, dxg);
+            char nm[64];
+            std::snprintf(nm, sizeof(nm), "q4_hc_norm_fixed wg%d res", wg);
+            check_f32(nm, r_got, r_ref, 0.0);
+            std::snprintf(nm, sizeof(nm), "q4_hc_norm_fixed wg%d xn", wg);
+            check_f32(nm, x_got, x_ref, 0.0);
+            if (wg == 256) {
+                r_base = r_ref;
+                x_base = x_ref;
+            } else {
+                char nb[64];
+                std::snprintf(nb, sizeof(nb), "q4_hc_norm_wg%d_vs_256 res", wg);
+                check_f32(nb, r_ref, r_base, 1e-5, 1e-3);
+                std::snprintf(nb, sizeof(nb), "q4_hc_norm_wg%d_vs_256 xn", wg);
+                check_f32(nb, x_ref, x_base, 1e-4, 1e-3);
+            }
+        }
+        unsetenv("PF_Q4_HCN_WG");
         unsetenv("PF_Q4_HCN_FAST");
         free(dbl, q); free(din, q); free(dnw0, q);
         free(drr, q); free(dxr, q); free(drg, q); free(dxg, q);
@@ -588,8 +622,12 @@ static void test_q4_hc_combine_down(queue & q) {
     up(q, d_w8, w8);
     up(q, d_wsc, wsc);
 
-    // reference: combine_norm, then the grouped-int8 down GEMV with post-silu
+    // reference: combine_norm, then the grouped-int8 down GEMV with post-silu.
+    // The fused kernel owns the original WG256 reduction tree, so pin the
+    // profile-backed width here to make the comparison exact.
+    setenv("PF_Q4_HCN_WG", "256", 1);
     q4_hc_combine_norm_launch(q, d_rold, d_blk, d_inj, d_nw, d_xn_old, 1, n_embd, hc, eps).wait();
+    unsetenv("PF_Q4_HCN_WG");
     i8_grp_seg seg{};
     seg.w8 = d_w8;
     seg.wsc = d_wsc;

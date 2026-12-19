@@ -184,8 +184,10 @@ struct profile {
         // work-group).  32 is the measured A770 value, 16 the 512-thread
         // fallback.  The warp-split shapes carry their own rows-per-WG:
         // W=2 for K=2048 narrow rows, W=4 for K=8192 HC down (needs a
-        // 1024-thread work-group), and the 16-lane K=512 down split.  0
-        // disables that specialization (fallback to the generic kernel).
+        // 1024-thread work-group), and the 16-lane K=512 down split (its
+        // rows/WG is i8q_dn_rb: 16, or 32 on a 1024-thread card; A770 A/B
+        // 16 vs 32 was neutral so 16 ships, PF_Q4_I8Q_DN_RB overrides).
+        // 0 disables that specialization (fallback to the generic kernel).
         int i8q_fast_rb;
         int i8q_w2_rb;
         int i8q_w4_rb;
@@ -198,6 +200,25 @@ struct profile {
         int i8q_w4_min_rows;
         int i8q_w4_max_rows;
         int i8q_dn_max_rows;
+        // HC combine+norm work-group width (hardware-capped by max_work_group,
+        // so Iris Xe is 512).  Measured on A770 with the 35B geometry
+        // (n_embd 2048, hc 4): WG256 20.65 us/call, WG512 13.02, WG1024 9.77
+        // (x80 calls/token -> 1.652 / 1.042 / 0.782 ms).  Full decode A/B at
+        // depth 512/1024: 23.2 -> 22.9 / 23.6 -> 23.3 ms/token, stream hashes
+        // unchanged (d9dad41601e82183 / 0d2b24dad5e83d3f).  The reduction tree
+        // changes with the width; unit tests pin the generic/fixed bit-exactness
+        // at each width and the scalar tolerance.  1024 on the 1024-thread
+        // cards, 512 on Iris Xe.
+        int hc_combine_wg;
+        // Row tiles per work-group for the grouped-int8 warp-split paths
+        // (K=2048 W2, K=8192 W4, K=512 DN16): one activation quantization per
+        // work-group is amortized over `tiles` row tiles.  1 is the original
+        // geometry.  Measured on A770 (depth 512 tg32): tiles 2/4 were neutral
+        // to slightly slower than 1 (22.8-23.1 vs 22.7 ms/token), so the
+        // shipped default is 1; kept as profile-backed A/B geometry.
+        int i8q_w2_tiles;
+        int i8q_w4_tiles;
+        int i8q_dn_tiles;
     } shape;
 
     // The gather's stage-1 max reduction is a latency fix for running ONE
@@ -372,6 +393,13 @@ struct profile {
         int attn_combine_fast;
         int qk_norm_split;
         int attn_nsp_depth;
+        // Signed-dp4a + direct g-major scale reads + no xs plane inside the
+        // grouped-int8 warp-split GEMV paths (W2/W4/DN16 and the generic
+        // fallback when fast).  Bit-identical integer/fp accumulation order;
+        // A770 full decode A/B (on top of hc_combine_wg 1024, depth 512 tg32):
+        // 22.9 -> 22.7-22.9 ms/token (neutral-to-gain, within 0.2 ms noise),
+        // hashes unchanged, unit-tested bit-exact vs the non-fast reference.
+        int i8q_fast;
     } decode;
 };
 

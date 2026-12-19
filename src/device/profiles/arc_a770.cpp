@@ -97,6 +97,18 @@ static const profile arc_a770 = {
         .i8q_w4_min_rows = 16,
         .i8q_w4_max_rows = 256,
         .i8q_dn_max_rows = 4096,
+        // HC combine+norm width: MEASURED on A770 (WG256/512/1024 ->
+        // 20.65/13.02/9.77 us/call, 80 calls/token; full decode depth512/1024
+        // 23.2->22.9 / 23.6->23.3 ms/token, hashes unchanged).  A770 is the
+        // 1024-thread card; Iris Xe caps a work-group at 512; Arc 140V
+        // inherits 1024 (its work-group cap allows it, unmeasured).
+        .hc_combine_wg = 1024,
+        // Grouped-int8 warp-split row tiles per work-group: 1 = original
+        // one-tile geometry.  A770 depth-512 A/B: tiles 2/4 neutral-to-slower
+        // (22.8-23.1 vs 22.7 ms/token), so 1 ships; INHERITED elsewhere.
+        .i8q_w2_tiles = 1,
+        .i8q_w4_tiles = 1,
+        .i8q_dn_tiles = 1,
     },
 
     // MEASURED: a single work-group over the whole key block cost 18.1 ms of the
@@ -200,6 +212,10 @@ static const profile arc_a770 = {
         .attn_combine_fast = 1,
         .qk_norm_split = 1,
         .attn_nsp_depth = 1,
+        // Signed-dp4a + direct weight-scale reads inside the grouped-int8
+        // warp-split GEMV paths (bit-identical; A770 depth-512 A/B 22.9 ->
+        // 22.7-22.9 ms/token, hashes unchanged; inherited on the other cards).
+        .i8q_fast = 1,
     },
 };
 

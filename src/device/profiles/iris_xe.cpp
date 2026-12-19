@@ -109,6 +109,16 @@ static const profile iris_xe = {
         .i8q_w4_min_rows = 16,
         .i8q_w4_max_rows = 256,
         .i8q_dn_max_rows = 4096,
+        // HC combine+norm width: the widest this 512-thread part accepts
+        // (MEASURED hardware cap; the A770's 1024-thread width does not launch
+        // here, so the launcher also clamps to wg_clamped_for_queue).
+        .hc_combine_wg = 512,
+        // Grouped-int8 warp-split row tiles per work-group: 1 = original
+        // one-tile geometry.  A770 depth-512 A/B: tiles 2/4 neutral-to-slower
+        // (22.8-23.1 vs 22.7 ms/token), so 1 ships; INHERITED elsewhere.
+        .i8q_w2_tiles = 1,
+        .i8q_w4_tiles = 1,
+        .i8q_dn_tiles = 1,
     },
 
     // gather_red INHERITED: a one-work-group version would be worse still at 96
@@ -219,6 +229,10 @@ static const profile iris_xe = {
         .attn_combine_fast = 1,
         .qk_norm_split = 1,
         .attn_nsp_depth = 1,
+        // Signed-dp4a + direct weight-scale reads inside the grouped-int8
+        // warp-split GEMV paths (bit-identical; A770 depth-512 A/B 22.9 ->
+        // 22.7-22.9 ms/token, hashes unchanged; inherited on the other cards).
+        .i8q_fast = 1,
     },
 };
 

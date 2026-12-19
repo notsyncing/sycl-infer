@@ -482,12 +482,26 @@ sycl::event q4_hc_combine_norm_launch(queue & q, float * residual, const float *
                                       const float * norm_w, float * out, int n_tok, int n_embd, int hc, float eps) {
     const si::dev::profile & hdp = si::dev::for_queue(q);
     const bool hcn_fast = si::dev::profile_flag(q, "PF_Q4_HCN_FAST", hdp.decode.hcn_fast != 0);
-    const int want = si::dev::wg_clamped_for_queue(q, 256);
+    // Work-group width is a per-card tuning (profile shape.hc_combine_wg,
+    // PF_Q4_HCN_WG for an A/B) clamped to the device's actual maximum.  The
+    // fixed 35B geometry keeps its unrolled store loop for all three widths;
+    // the first pass is deliberately not unrolled (see the comment above).
+    const int want = si::dev::wg_clamped_for_queue(
+            q, si::dev::profile_int(q, "PF_Q4_HCN_WG", hdp.shape.hc_combine_wg));
+    if (n_embd == 2048 && hc == 4 && hcn_fast) {
+        if (want >= 1024) {
+            return hc_combine_norm_fixed_impl<1024, 2048, 4>(q, residual, block_out, inject, norm_w, out, n_tok, eps);
+        }
+        if (want >= 512) {
+            return hc_combine_norm_fixed_impl<512, 2048, 4>(q, residual, block_out, inject, norm_w, out, n_tok, eps);
+        }
+        return hc_combine_norm_fixed_impl<256, 2048, 4>(q, residual, block_out, inject, norm_w, out, n_tok, eps);
+    }
+    if (want >= 1024) {
+        return hc_combine_norm_impl<1024>(q, residual, block_out, inject, norm_w, out, n_tok, n_embd, hc, eps);
+    }
     if (want >= 512) {
         return hc_combine_norm_impl<512>(q, residual, block_out, inject, norm_w, out, n_tok, n_embd, hc, eps);
-    }
-    if (hcn_fast && want == 256 && n_embd == 2048 && hc == 4) {
-        return hc_combine_norm_fixed_impl<256, 2048, 4>(q, residual, block_out, inject, norm_w, out, n_tok, eps);
     }
     return hc_combine_norm_impl<256>(q, residual, block_out, inject, norm_w, out, n_tok, n_embd, hc, eps);
 }

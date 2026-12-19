@@ -295,6 +295,20 @@ bool has_dpas(const sycl::device & d) {
 // literal is not an option either, since `const char (&)[N]` instantiates by
 // length and two same-length literals collapse into one instantiation.
 int cached_env(const char * name, int unset_value) {
+    // Unit tests flip PF_* overrides inside one process to compare two kernel
+    // geometries against each other; without this test-only bypass the first
+    // read would pin the whole process.  Read the gate once (the test sets it
+    // in a static initializer before main, so no getenv cost in production) and
+    // only then bypass the name cache.  Production/benchmark runs leave it
+    // unset and keep the cache.
+    static const bool test_reload = [] {
+        const char * e = si::env::str("PF_TEST_ENV_RELOAD");
+        return e != nullptr && e[0] != '\0' && !(e[0] == '0' && e[1] == '\0');
+    }();
+    if (test_reload) {
+        const char * e = si::env::str(name);
+        return e ? std::atoi(e) : unset_value;
+    }
     struct slot {
         const char * name;
         int val;
