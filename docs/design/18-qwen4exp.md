@@ -1325,6 +1325,7 @@ does not exist either: rebalancing the map (`0-21/22-39`, `0-16/17-39`) measured
 | `PF_Q4_BANK=0` / `PF_Q4_BANK_LAYER=1` | on / off | all-host path / whole-layer bank (A/B) |
 | `PF_Q4_BANK_Q5K` | on | bank the Q5_K gate/up routed planes (profile `bank_q5k`); `=0` restores raw (without it 8 layers run the host path) |
 | `PF_Q4_PIN_SRC=0` | on | stage from the mmap instead of the pinned expert source |
+| `PF_Q4_PIN_KEEP=1` | off | keep the pinned expert source after a full-residency init fill; default releases it once every layer is full-resident (18.8 GiB on the 35B; `PF_Q4_CPU_MISS`/`PF_Q4_FFCMP` also keep it) |
 | `PF_Q4_PREAD=0` / `PF_Q4_PREAD_WORKERS=N` | on / 8 | read the pinned expert source with parallel `pread` from each shard fd; `=0` restores the serial memcpy; 8 and 16 workers both measure the drive's ~1.15 GB/s ceiling |
 | `PF_Q4_PREFAULT_ALL=1` | off | touch every tensor in the prefault again (the old behaviour); the default skips a banked layer's experts and the GPU-resident shared/router tensors |
 | `PF_Q4_KEEPCACHE=0` | on (qwen4exp) | `page_out_host` drops the PTEs but keeps the shard page cache, so a restart is warm; `=0` restores the `POSIX_FADV_DONTNEED` eviction |
@@ -1394,7 +1395,7 @@ does not exist either: rebalancing the map (`0-21/22-39`, `0-16/17-39`) measured
 
 | `PF_Q4_PERDEV_R=0` | on | per-device bank slots/layer (device 0's share otherwise sits unused) |
 | `PF_Q4_DOWN_PREF=0` | on | issue the down plane last and wait for it just before `down`; `0` = one wait for all three planes |
-| `PF_Q4_DOWN_I8_ALL=1` | off | build the routed-down int8 store for every layer (42.2 GiB / ~110 s) instead of only the non-banked ones |
+| `PF_Q4_DOWN_I8_ALL=1` | off | build the routed-down int8 store for every layer (42.2 GiB / ~110 s); default builds only non-banked layers (0 on a full-residency 35B) |
 | `PF_Q4_Q5NPB=8` | 1 | rows per warp for `moe_down_q5_1_launch`; 1 and 8 are the only instantiations |
 | `PF_Q4_Q5_LANE=1` | off | one lane per 32-value block in that kernel (+1.15-1.25x, **not bit-identical**) |
 | `PF_Q4_SHFUSE=0` | on | unfused shared expert (quantize + one gemm per segment, 5 launches) instead of the fused 2-launch path |
@@ -1753,18 +1754,22 @@ hashes are unchanged on the 35B (`depth512 tg8/tg32`, `depth1024 tg8/tg32`).
 
 * **Device `step_info` mirror (`decode.device_info`, `PF_Q4_DINFO`).**
   `q4_bufs::info_dev` is a per-device `step_info` allocated in `q4_alloc`;
-  `q4_forward` enqueues one H2D copy per device at the top of the call (not
-  under graph capture, whose replay cannot enqueue it) and passes `ginf(dev)`
-  to every qwen4exp kernel launcher (embed, conv_l2/conv_state_update, gdn,
-  gated_norm, qk_norm_rope, attn, attn_combine).  This removes a PCIe read of
-  the metadata fields from every work-group.  Host-side code still uses `inf`;
-  launchers must not dereference the `step_info *` on the host — qwen4exp now
-  passes the host-known `tpb`/`n_real` explicitly (`inf->tpb`, `nreal_arg=1`)
-  to `gdn_conv_launch`/`conv_l2_launch`/`conv_state_update_launch`/`gdn_launch`.
+  `q4_forward` enqueues one H2D copy per device at the top of the call.  Under
+  graph capture the copy for the recorded phase's device is a graph node (the
+  source is host USM, read at replay time); round-8 added this so the fused
+  GDN conv path is active in the graph too (the direct path's `q4_info_on`
+  condition is not disabled by `cap`).  Every qwen4exp kernel launcher receives
+  `ginf(dev)` (embed, conv_l2/conv_state_update, gdn, gated_norm,
+  qk_norm_rope, attn, attn_combine), removing a PCIe read of the metadata
+  fields from every work-group.  Host-side code still uses `inf`; launchers
+  must not dereference the `step_info *` on the host — qwen4exp passes the
+  host-known `tpb`/`n_real` explicitly (`inf->tpb`, `nreal_arg=1`) to
+  `gdn_conv_launch`/`conv_l2_launch`/`conv_state_update_launch`/`gdn_launch`.
 * **GDN coefficient precompute (`decode.gdn_precomp`, `PF_Q4_GDN_PRE`).**
   The decode WG4 conv launch computes `bt = sigmoid(beta)` and
   `g = exp(ssm_a * log(1+exp(alpha + dt_bias)))` once per head (on the v-head
-  group's lane 0, into `q4_bufs::gdn_bg`, sized `2 * R * dt_rank`) and
+  group's lane 0, into `q4_bufs::gdn_bg`, sized `2 * dt_rank`; the old
+  `2 * R * dt_rank` allocation was R-times oversized) and
   `gdn_f4_shared_kernel<C, 8, true>` reads them instead of evaluating the
   three transcendentals in every row warp.  `gdn_head_coeffs` is shared by
   both kernels; the recurrence output is bit-identical to the fallback.  Only
@@ -1832,9 +1837,13 @@ The conv launch (and its state shift + coefficient precompute) disappears; the
 raw QKV output is still written for the MTP qsave/debug paths.
 
 Fallback (the old `gdn_conv_launch` + `gdn_launch` pair) covers prefill, mode
-1/2, batched/CPU rows, MTP verify, graph capture (no device `step_info` mirror),
-non-4 conv kernels, other head geometry, a segment missing from the oneDNN
-grouped-int8 store, and `PF_Q4_GDN_CONV_FUSE=0` / `PF_MIXER_GEMV_FAST=0`.
+1/2, batched/CPU rows, MTP verify, non-4 conv kernels, other head geometry, a
+segment missing from the oneDNN grouped-int8 store, `PF_Q4_GDN_PRE=0`,
+`PF_Q4_DINFO=0` and `PF_Q4_GDN_CONV_FUSE=0` / `PF_MIXER_GEMV_FAST=0`.  Graph
+capture is **not** a fallback: the round-8 phase-local `step_info` mirror plus
+the round-8 capture fix makes the fused path record normally
+(`test_q4_graph` max|diff|=0); the older "graph capture (no device step_info
+mirror)" note was stale.
 
 **Attention QKV GEMV + `qk_norm_rope` fusion — rejected structurally.**  On the
 35B the attention GEMV group is wq 8192 rows (`16 heads x [q 256 | gate 256]`),
@@ -1923,3 +1932,113 @@ separate delta (`U4ON` and `BOTH` both 21.6).  `test_kernel_units_moe2` all
 units OK (`PF_SKIP_DPAS=1`); `check_kernel_coverage.py` 244/244 declared
 kernels covered (only the pre-existing stale `qsa_pool_store_launch` map row
 still fails); `check_arch_boundaries.py` OK.
+## 15. Round-9 state / allocation / CPU audit (2026-12-19)
+
+**The round-8 graph path is active, not a fallback (docs corrected).**
+`q4_info_on` is resolved from the profile in `q4_alloc` without a `cap` gate;
+under graph capture `q4_forward` records the device `step_info` mirror copy for
+that phase's device, so `conv_fuse_geom` (which checks `q4_info_on`) is true
+while recording as well.  `PF_Q4_GDN_PRE=1`/`PF_Q4_GDN_CONV_FUSE=1` therefore
+record the fused GDN QKV+conv GEMV into the decode graph; `test_q4_graph`
+reports `max|diff|=0` against the direct path.  The comments in §13/§14 saying
+graph capture has no device mirror / is a conv-fusion fallback were stale and
+are corrected above.  `q4_decode_graph_usable` now also falls back for
+diagnostics that read host state inside the layer loop (`PF_Q4_FFCMP`,
+`PF_QSA_ATTN_DUMP`, `PF_Q4_PHASE`) and uses the cached per-device PLE flag.
+
+**Memory fixes (35B, 2x A770 default full-residency bank):**
+
+* **Host down-int8 store.**  `q4_build_down_i8` still exempted Q5_K-bank layers
+  via `decode_only_bank`; round-8 banks Q5_K for prefill and decode, so all 40
+  default layers run on the card.  The exemption built 8 layers (**2.2 GiB**
+  host RAM, **2.1 s** startup) never read outside the CPU-miss/FFCMP/all
+  oracles (which still force `eager`).  Default is now 0 layer(s), 0.0 GiB,
+  0.0 s.
+* **Full-residency pinned expert source.**  A full layer holds all 256 experts
+  on the card after the init fill and has no runtime LRU upload, so the pinned
+  host copy (18.8 GiB for the 40 layers) is released after the init/SM_LOAD/
+  calibration work drains (`PF_Q4_PIN_KEEP=1` restores it; `PF_Q4_CPU_MISS`/
+  `PF_Q4_FFCMP` imply keeping it).  `q4_prefault` skips expert mmap pages for
+  a bank-full layer even after its pin pointer is cleared (`skipped 19.0 GiB
+  already pinned/device` unchanged) and a `PF_Q4_PIN_FREE=0` A/B is not
+  needed: the switch is `PF_Q4_PIN_KEEP=1`.
+* **Upload staging ring.**  The 32 x 0.82 MB pinned ring per card (~52 MiB
+  total) is only needed for runtime LRU/staged-u4 uploads.  When every bank
+  layer is full-resident (40/40 on the 35B) and none is `u4_slots`,
+  `q4_upload_init` is skipped with a log line; partial banks keep it.
+* **Steady scratch.**  `b.gdn_bg` is sized `2*dt_rank` (was `2*R*dt_rank`;
+  decode writes one head vector, precompute is decode-only).  `b.xn` is sized
+  for its own max role (HC norm/QKV/qbuf) rather than the larger prefill
+  attention-partials role of `b.gate`.  Device router buffers
+  (`router_logits/ids/wts`) are allocated lazily in the non-bank GPU fallback;
+  the full-residency bank routes into `A.*` and never reads them.  Together
+  1.5625 MiB/card saved (q4_own dev0 12390->12388 MB, dev1 12003->12002 MB).
+  `q4_moe_acc_` host fallback buffer (64 MiB) is allocated only on the
+  non-bank CPU path; the other host fallback buffers stay allocated for the
+  mixed CPU/GPU fallbacks.
+* **Engine destruction leak (fixed).**  `q4_destroy` freed none of `q4b_`
+  (~119 MiB device + ~66 MiB pinned host per card, plus host `host_segs`),
+  the bank's device planes (~9.9 GiB), the upload staging ring (~52 MiB), the
+  PLE host state (~118 MiB), the host fallback scratch (~66 MiB more), or the
+  QSA selector scratch omitted from the QSA loop (`r_scores`/`r_pools`,
+  `thist/tpref/trem/tcnt`, aux `dsel_stage[0/1]`, ~14 MiB at ctx 4640).
+  `q4_destroy` now drains prefill/copy queues, clears recorded graphs and frees
+  all of it (with the generic `act_set` aliases nulled before `b.xn`/`b.gate`
+  are freed).  In-process engine construct/destroy tests no longer leak, and
+  the prefix-cache disk flush still sees the PLE presence flag
+  (`q4_ple_present_`) after the PLE buffers are gone.
+
+**Host CPU / redundant-path cleanups:**
+
+* **Per-device profile resolution.**  `q4_gs_on`, `q4_info_on`,
+  `q4_gdnpre_on`, `q4_hcq_on`, `q4_info_on`, `q4_nsp_min/pf/dec_ns`,
+  `q4_mixer_fast`, `q4_shfast`, `q4_gdn_fuse`, `q4_nsp_depth`, `q4_ple_dev`,
+  `q4_down_tail` and `dense_dnnl_dec` are resolved once in `q4_alloc` instead
+  of re-reading env/profile mutexes per layer/forward.  The remaining per-layer
+  diagnostic env reads (`PF_Q4_NOPLE`, `PF_Q4_HOSTROUTER`, `PF_Q4_NO_SHGPU`,
+  `PF_Q4_FFCMP`, `PF_Q4_DOWN_NATIVE`, `PF_Q4_HOT_TIME`, `PF_Q4_SHOVER`,
+  `PF_Q4_ATTN_DEC_NS`, `PF_I8_NOGEMV`) are function-local static reads.
+* **Env cache (`cached_env`).**  The table was 32 entries while qwen4exp alone
+  queries more names, so later names fell through to `getenv` on every call
+  under a mutex, and a cached `val` conflated an explicit 0 with unset.  It is
+  now 256 entries, stores `found` separately, scans lock-free (atomic publish
+  of append-only slots) and takes the mutex only on first sighting.  The
+  `PF_TEST_ENV_RELOAD` bypass is unchanged.
+* **Zero per-token vector allocations.**  The default full-residency decode
+  used to allocate/free about 79 heap vectors per token: 5 top-level flag
+  vectors, 3 PLE index vectors, `q4_ple_gather`'s idx vector, 2 QSA pos/slot
+  vectors x 10 attention layers, QSA `ik` x 10, and `dpend.reserve` x 40
+  bank layers (even though `layer_full` never uses it).  They now live in
+  per-engine state (`q4x_.*`, `qsa_state::pos_scratch_/slot_scratch_/
+  iq_scratch_/ik_scratch_`, `q4x_.q4_ple_idx_`), and `dpend` is inside the
+  non-full LRU block; repeated PLE/QSA scratch resizes reuse capacity.
+* **Residual handoff waits.**  `q4_handoff_res` kept `qf.wait()` (redundant
+  before an in-order D2H copy waited by `.wait()`) and waited for the H2D copy
+  on the destination queue even though every queue is in-order and the next
+  consumer is enqueued on that same queue; the D2H wait remains (host-to-host
+  visibility), the two redundant waits are gone.  Graph phase spans measure
+  ~9.1/9.0 ms, total graph step 19.7-20.1 ms at tg8.
+* **Generic boundary cleanup.**  `alloc_act_set`'s local `q4_share` variable
+  in `src/engine/engine.cpp` (generic file) was renamed
+  `shared_attn_scratch`; `check_arch_boundaries.py` is clean again.
+* **Residual host CPU.**  `PF_Q4_STEP_TIME` direct submit remains ~18.7-19.1 ms
+  for ~635 kernel launches (flush+drain ~1.5 ms).  The removed allocations/
+  env locks are below that launch-submission floor; wall/stream changes are
+  neutral (`d9dad41601e82183` at depth 512, `0d2b24dad5e83d3f` at 1024
+  unchanged).
+
+**Kept intentionally:** `PF_Q4_FUSE_HCD` remains an off-by-default A/B (its
+`res_alt` is only 32 KiB/card; the fused combine+down register form measured
+~+0.2 ms/token and is documented); full host fallback scratch stays allocated
+for the mixed/CPU fallback paths (only the single-consumer `q4_moe_acc_` is
+lazy); QSA decode selector device buffers stay preallocated before the bank
+because allocating after bank sizing OOMs at long context; the host PLE
+projection path in `q4_dec_prologue` is only taken when the device projection
+is absent (`ple_xact_dev` false, non-AVX512/ABL) — AVX-512 default records
+the device XACT projection in the graph and skips the host hgemv2, so there is
+no duplicate projection.
+
+Tests/gates: `test_dev_profile`, `test_q4_graph` (35B, layer map, depth 128,
+`max|diff|=0`, `top1=8/8`, also with `PF_Q4_PIN_KEEP=1`), `check_arch_boundaries.py`
+(clean), `check_kernel_coverage.py` (243/243 unit-tested; only the pre-existing
+stale `qsa_pool_store_launch` row fails).

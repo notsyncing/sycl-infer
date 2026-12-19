@@ -257,6 +257,11 @@ struct qsa_state {
     double attn_ms = 0.0;
     long rows = 0;
     long nsel = 0;
+    // Per-call scratch hoisted out of qsa_attention/qsa_apply_update: the dense
+    // decode defer path runs for every attention layer every token, and fresh
+    // pos/slot/iq/ik vectors there were four heap allocations per layer.
+    std::vector<int> pos_scratch_, slot_scratch_;
+    std::vector<float> iq_scratch_, ik_scratch_;
 };
 
 } // namespace si

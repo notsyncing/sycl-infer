@@ -18,6 +18,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <fcntl.h>
 #include <thread>
 #include <cstring>
@@ -75,16 +76,20 @@ void engine::q4_alloc() {
         // shared QKV/QBUF and CONVOUT/PART/PARTD roles so the act_set copies
         // can be reclaimed below.
         size_t work_elems = (size_t)R * (size_t)hc_dim;
+        size_t xn_elems = (size_t)R * (size_t)hc_dim;
         if (mp_ && mp_->policy.prefill_attn_splits > 0) {
             const int pfs = std::min(n_splits, mp_->policy.prefill_attn_splits);
             const size_t pdec_rows = (size_t)std::max(state_slots_, 8);
-            work_elems = std::max({work_elems, (size_t)R * (size_t)hp.qkv_dim(),
-                                   (size_t)R * (size_t)hp.n_head * 2 * (size_t)hp.head_dim,
+            xn_elems = std::max({xn_elems, (size_t)R * (size_t)hp.qkv_dim(),
+                                 (size_t)R * (size_t)hp.n_head * 2 * (size_t)hp.head_dim});
+            work_elems = std::max({xn_elems,
                                    (size_t)R * (size_t)hp.n_head * (size_t)pfs * (size_t)(2 + hp.head_dim),
                                    pdec_rows * (size_t)hp.n_head * (size_t)dec_splits *
                                        (size_t)(2 + hp.head_dim)});
+        } else {
+            work_elems = xn_elems;
         }
-        b.xn = F(work_elems);
+        b.xn = F(xn_elems);
         b.gate = F(work_elems);
         b.mixed = F((size_t)R * hp.n_embd);
         b.block = F((size_t)R * hp.n_embd);
@@ -95,11 +100,17 @@ void engine::q4_alloc() {
         b.segs_cap = 4096;
         b.segs = (gemv_seg *)dev_alloc_on((int)d, (size_t)b.segs_cap * sizeof(gemv_seg));
         b.host_segs = (gemv_seg *)sycl::malloc_host((size_t)b.segs_cap * sizeof(gemv_seg), q);
-        b.router_logits = F((size_t)R * hp.n_expert);
-        b.router_ids = (int32_t *)dev_alloc_on((int)d, (size_t)R * hp.n_expert_used * sizeof(int32_t));
-        b.router_wts = F((size_t)R * hp.n_expert_used);
+        // Device router outputs are allocated lazily in the non-bank fallback;
+        // a full-residency bank path routes into A.* and never reads them.
+        // That saves R*n_expert + 2*R*k scratch per card on the default path.
+        b.router_logits = nullptr;
+        b.router_ids = nullptr;
+        b.router_wts = nullptr;
         b.info_dev = (step_info *)dev_alloc_on((int)d, sizeof(step_info));
-        b.gdn_bg = F((size_t)2 * (size_t)R * (size_t)std::max(1, hp.dt_rank));
+        // Only the decode conv/gdn precompute writes and reads pre_bt/pre_g,
+        // one per dt_rank head for the single token; the offset below separates
+        // the two halves.  Sizing 2*R*dt_rank was R-times too large.
+        b.gdn_bg = F((size_t)2 * (size_t)std::max(1, hp.dt_rank));
         b.hc_xq = (int8_t *)dev_alloc_on((int)d, (size_t)hc_dim);
         b.hc_asa = (uint16_t *)dev_alloc_on((int)d, (size_t)(hc_dim / 32) * sizeof(uint16_t));
         if (!b.res || !b.res_alt || !b.xn || !b.gate || !b.segs || !b.info_dev || !b.gdn_bg || !b.hc_xq
@@ -107,12 +118,59 @@ void engine::q4_alloc() {
             throw std::runtime_error("qwen4exp: q4 activation allocation failed");
         }
     }
+    // Resolve the per-device profile/env defaults once: the layer loop used to
+    // lock the env-cache mutex and walk its table dozens of times per token.
+    const int nd0 = (int)q4x_.q4b_.size();
+    q4x_.q4_gs_on_.assign((size_t)nd0, 0);
+    q4x_.q4_info_on_.assign((size_t)nd0, 0);
+    q4x_.q4_gdnpre_on_.assign((size_t)nd0, 0);
+    q4x_.q4_hcq_on_.assign((size_t)nd0, 0);
+    q4x_.q4_mixer_fast_.assign((size_t)nd0, 0);
+    q4x_.q4_shfast_.assign((size_t)nd0, 0);
+    q4x_.q4_gdn_fuse_.assign((size_t)nd0, 0);
+    q4x_.q4_nsp_depth_.assign((size_t)nd0, 0);
+    q4x_.q4_ple_dev_.assign((size_t)nd0, 0);
+    q4x_.q4_down_tail_.assign((size_t)nd0, 0);
+    q4x_.q4_nsp_min_.assign((size_t)nd0, 0);
+    q4x_.q4_nsp_pf_.assign((size_t)nd0, 0);
+    q4x_.q4_attn_dec_ns_.assign((size_t)nd0, 0);
+    q4x_.q4_hc_q_ready_.assign((size_t)nd0, 0);
+    for (int d = 0; d < nd0; d++) {
+        sycl::queue & qs = dev_queue(d);
+        const si::dev::profile & dpr = si::dev::for_queue(qs);
+        q4x_.q4_gs_on_[(size_t)d] =
+                si::dev::profile_flag(qs, "PF_Q4_GEMVSEG", dpr.caps.desc_ring != 0) ? 1 : 0;
+        q4x_.q4_info_on_[(size_t)d] =
+                si::dev::profile_flag(qs, "PF_Q4_DINFO", dpr.decode.device_info != 0) ? 1 : 0;
+        q4x_.q4_gdnpre_on_[(size_t)d] =
+                si::dev::profile_flag(qs, "PF_Q4_GDN_PRE", dpr.decode.gdn_precomp != 0) ? 1 : 0;
+        q4x_.q4_hcq_on_[(size_t)d] =
+                (si::dev::profile_flag(qs, "PF_Q4_HC_PREQ", dpr.decode.hc_combine_quant != 0)
+                 && si::dev::wg_clamped_for_queue(qs, 1024) >= 1024) ? 1 : 0;
+        q4x_.q4_mixer_fast_[(size_t)d] =
+                si::dev::profile_flag(qs, "PF_MIXER_GEMV_FAST", dpr.decode.mixer_gemv_fast != 0) ? 1 : 0;
+        q4x_.q4_shfast_[(size_t)d] =
+                si::dev::profile_flag(qs, "PF_Q4_SHFUSE_FAST", dpr.decode.i8q_fast != 0) ? 1 : 0;
+        q4x_.q4_gdn_fuse_[(size_t)d] =
+                si::dev::profile_flag(qs, "PF_Q4_GDN_CONV_FUSE", dpr.decode.gdn_conv_gemv_fuse != 0) ? 1 : 0;
+        q4x_.q4_nsp_depth_[(size_t)d] =
+                si::dev::profile_flag(qs, "PF_Q4_ATTN_NSP_DEPTH", dpr.decode.attn_nsp_depth != 0) ? 1 : 0;
+        q4x_.q4_ple_dev_[(size_t)d] =
+                si::dev::profile_flag(qs, "PF_Q4_PLE_DEV",
+                                      (mp_ && mp_->policy.ple_device) && dpr.caps.ple_device != 0) ? 1 : 0;
+        q4x_.q4_down_tail_[(size_t)d] =
+                si::dev::profile_flag(qs, "PF_MOE_DOWN_TAIL", dpr.moe.down_tail != 0) ? 1 : 0;
+        q4x_.q4_nsp_min_[(size_t)d] = si::env::i32("PF_Q4_ATTN_NSP_MIN", dpr.attn.dec_nsp_min);
+        q4x_.q4_nsp_pf_[(size_t)d] = si::env::i32("PF_Q4_ATTN_NSP_PF", 1);
+        q4x_.q4_attn_dec_ns_[(size_t)d] = si::env::i32("PF_Q4_ATTN_DEC_NS", 0);
+    }
+    q4x_.q4_dense_dnnl_dec_ = si::env::i32("PF_Q4_DNNL_DEC", (mp_ && mp_->rep.dnnl_int8) ? 1 : 0) != 0;
     q4x_.q4_host_res_ = (float *)sycl::malloc_host((size_t)R * hc_dim * sizeof(float), q);
     q4x_.q4_host_mix_ = (float *)sycl::malloc_host((size_t)R * hp.n_embd * sizeof(float), q);
     q4x_.q4_host_out_ = (float *)sycl::malloc_host((size_t)R * hp.n_embd * sizeof(float), q);
     q4x_.q4_moe_logits_ = (float *)sycl::malloc_host((size_t)R * hp.n_expert * sizeof(float), q);
     q4x_.q4_moe_wts_ = (float *)sycl::malloc_host((size_t)R * hp.n_expert_used * sizeof(float), q);
-    q4x_.q4_moe_acc_ = (float *)sycl::malloc_host((size_t)R * hp.n_expert_used * hp.n_embd * sizeof(float), q);
+    q4x_.q4_moe_acc_ = nullptr; // lazily allocated by the non-bank CPU path
     // Only the decode CPU-miss path uses this, and its pair count is bounded
     // by kMaxB rows x top-k (not by the kMaxT-token prefill rows).
     q4x_.q4_miss_acc_ = (float *)sycl::malloc_host((size_t)kMaxB * hp.n_expert_used * hp.n_embd * sizeof(float), q);
@@ -125,7 +183,10 @@ void engine::q4_alloc() {
     q4x_.ple_slots_.assign((size_t)R, 0);
     q4x_.ple_poss_.assign((size_t)R, 0);
     q4x_.ple_basepos_.assign((size_t)R, 0);
-    if (!q4x_.q4_host_res_ || !q4x_.q4_moe_logits_ || !q4x_.q4_moe_acc_ || !q4x_.q4_moe_ids_ || !q4x_.q4_miss_acc_) {
+    if (q4_hp(hp).ple_layer >= 0) {
+        q4x_.q4_ple_idx_.assign((size_t)R * (size_t)q4_hp(hp).ple_n_heads, 0);
+    }
+    if (!q4x_.q4_host_res_ || !q4x_.q4_moe_logits_ || !q4x_.q4_moe_ids_ || !q4x_.q4_miss_acc_) {
         throw std::runtime_error("qwen4exp: host scratch allocation failed");
     }
     if (multi_dev) {
@@ -402,6 +463,7 @@ void engine::q4_alloc() {
         q4x_.q4_ple_b_ = (float *)sycl::malloc_host((size_t)R * hc_dim * sizeof(float), q);
         q4x_.q4_ple_prev_ = (int32_t *)sycl::malloc_host((size_t)state_slots_ * 8 * sizeof(int32_t), q);
         q4x_.q4_ple_wdev_ = (float *)sycl::malloc_device((size_t)(3 + q4_hp(hp).ple_conv) * hc_dim * sizeof(float), q);
+        q4x_.q4_ple_present_ = true;
         std::memset(q4x_.q4_ple_hist_, 0, (size_t)state_slots_ * hist_rows * hc_dim * sizeof(float));
         std::memset(q4x_.q4_ple_nhist_, 0, (size_t)state_slots_ * sizeof(int32_t));
         for (int i = 0; i < state_slots_ * 8; i++) {
@@ -500,7 +562,10 @@ void engine::q4_prefault() {
         // experts on the host out of the mmap, so it keeps the prefault.
         const qwen4exp_state::q4_bank_t & b = q4x_.q4_bank_layer_[(size_t)il];
         const bool pinned_layer = have_pin && b.hg && b.hu && b.hd;
-        if (pinned_layer && !prefaul_all) {
+        // A full-residency layer owns every expert on the card even after its
+        // init-only pinned source has been released (q4_alloc_banks).
+        const bool full_layer = b.g && il < (int)q4x_.q4_full_.size() && q4x_.q4_full_[(size_t)il] != 0;
+        if ((pinned_layer || full_layer) && !prefaul_all) {
             skip(L.moe.gate_exps.data);
             skip(L.moe.up_exps.data);
             skip(L.moe.down_exps.data);
@@ -656,7 +721,7 @@ size_t engine::q4_pc_extra_floats(int depth_blocks) const {
     }
     const hparams & hp = m.hp;
     size_t n = 0;
-    if (q4x_.q4_ple_hist_) {
+    if (q4x_.q4_ple_present_) {
         const int hist_rows = (q4_hp(hp).ple_conv - 1) * q4_hp(hp).ple_ngram;
         n += (size_t)hist_rows * (size_t)(q4_hp(hp).hc_mult * hp.n_embd);
         n += 8 + 1; // previous-token ring + nhist
@@ -1115,12 +1180,8 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
     // the A/B override.  Resolved per device so a heterogeneous layer map
     // keeps each card's workaround.
     const int q4_gs_nd = multi ? (int)backends_.size() : 1;
-    std::vector<int> q4_gs_on((size_t)q4_gs_nd, 0);
-    for (int d = 0; d < q4_gs_nd; d++) {
-        const sycl::queue & qs = dev_queue(d);
-        q4_gs_on[(size_t)d] = si::dev::profile_flag(qs, "PF_Q4_GEMVSEG",
-                                                    si::dev::for_queue(qs).caps.desc_ring != 0) ? 1 : 0;
-    }
+    const std::vector<char> & q4_gs_on = q4x_.q4_gs_on_;
+    std::fill(q4x_.q4_hc_q_ready_.begin(), q4x_.q4_hc_q_ready_.end(), 0);
     auto gs_on_for = [&](int d) { return d >= 0 && d < q4_gs_nd && q4_gs_on[(size_t)d] != 0; };
     // Device mirror of the step_info: the mixer/GDN/attention kernels read
     // their per-token metadata (pos/slot/tpb/active) once per work-group;
@@ -1129,24 +1190,13 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
     // recorded phase the copy is itself a graph node (source host USM, read at
     // replay time) for that phase's device only; the other device's queue is
     // not recording and must not be touched here.
-    std::vector<char> q4_info_on((size_t)q4_gs_nd, 0);
-    std::vector<char> q4_gdnpre_on((size_t)q4_gs_nd, 0);
-    std::vector<char> q4_hcq_on((size_t)q4_gs_nd, 0);
+    const std::vector<char> & q4_info_on = q4x_.q4_info_on_;
+    const std::vector<char> & q4_gdnpre_on = q4x_.q4_gdnpre_on_;
+    const std::vector<char> & q4_hcq_on = q4x_.q4_hcq_on_;
     for (int d = 0; d < q4_gs_nd; d++) {
-        sycl::queue & qs = dev_queue(d);
-        const si::dev::profile & dpr = si::dev::for_queue(qs);
-        q4_info_on[(size_t)d] = si::dev::profile_flag(qs, "PF_Q4_DINFO", dpr.decode.device_info != 0) ? 1 : 0;
-        q4_gdnpre_on[(size_t)d] =
-                si::dev::profile_flag(qs, "PF_Q4_GDN_PRE", dpr.decode.gdn_precomp != 0) ? 1 : 0;
-        // The prequantized HC down kernel is a 1024-thread-work-group shape;
-        // clamp the profile default (and the env override) to the device's
-        // actual maximum so a 512-thread part falls back to the normal path.
-        q4_hcq_on[(size_t)d] = si::dev::profile_flag(qs, "PF_Q4_HC_PREQ", dpr.decode.hc_combine_quant != 0)
-                                       && si::dev::wg_clamped_for_queue(qs, 1024) >= 1024
-                               ? 1 : 0;
         if (q4_info_on[(size_t)d] && !is_cpu(d) && (!cap || (cap_ph && cap_ph->dev == d))
             && (size_t)d < q4x_.q4b_.size() && q4x_.q4b_[(size_t)d].info_dev) {
-            qs.memcpy(q4x_.q4b_[(size_t)d].info_dev, inf, sizeof(step_info));
+            dev_queue(d).memcpy(q4x_.q4b_[(size_t)d].info_dev, inf, sizeof(step_info));
         }
     }
     auto ginf = [&](int d) -> const step_info * {
@@ -1364,8 +1414,9 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
         }
         return D->has_weight(w.data) || D->has_weight(wkey(d, w.data));
     };
-    const bool dense_dnnl_dec =
-            si::env::i32("PF_Q4_DNNL_DEC", (mp_ && mp_->rep.dnnl_int8) ? 1 : 0) != 0;
+    const bool dense_dnnl_dec = q4x_.q4_dense_dnnl_dec_;
+    static const bool i8_nogemv_c = si::env::flag("PF_I8_NOGEMV");
+    const int R = kMaxB * kMaxT;
 
     auto dense_weight_key = [&](int d, const wt & w) -> const void * {
         dnnl_gemm * D = dnnl_for(d);
@@ -1409,9 +1460,8 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                 const float * o1[1] = {out};
                 const float * r1[1] = {nullptr};
                 const float a1[1] = {1.0f};
-                const bool fast_ok = fast
-                                     && si::dev::profile_flag(DQ(d), "PF_MIXER_GEMV_FAST",
-                                                              si::dev::for_queue(DQ(d)).decode.mixer_gemv_fast != 0)
+                const bool fast_ok = fast && d >= 0 && d < (int)q4x_.q4_mixer_fast_.size()
+                                     && q4x_.q4_mixer_fast_[(size_t)d] != 0
                                      && DF->gemm_i8_quant_group_fast(x, nullptr, keys1, n1, o1, r1, a1, 1, w.K);
                 if (fast_ok || DF->gemm_i8_quant_group(x, nullptr, keys1, n1, o1, r1, a1, 1, w.K)) {
                     return;
@@ -1598,8 +1648,8 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                 fe++;
             }
             if (ok && fe > 0) {
-                const bool fast_ok = si::dev::profile_flag(DQ(d), "PF_MIXER_GEMV_FAST",
-                                                           si::dev::for_queue(DQ(d)).decode.mixer_gemv_fast != 0)
+                const bool fast_ok = d >= 0 && d < (int)q4x_.q4_mixer_fast_.size()
+                                     && q4x_.q4_mixer_fast_[(size_t)d] != 0
                                      && DM->gemm_i8_quant_group_fast(x, nullptr, fk, fn, fo, fr, fa, fe, fK);
                 if (fast_ok || DM->gemm_i8_quant_group(x, nullptr, fk, fn, fo, fr, fa, fe, fK)) {
                     return;
@@ -1926,7 +1976,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
     hc_combine_pending hc_pend;
     // Per-device flag: the last hc_combine produced the prequantized activation
     // in b.hc_xq/b.hc_asa for the immediately following hc_mix down GEMV.
-    std::vector<char> hc_q_ready((size_t)q4_gs_nd, 0);
+    std::vector<char> & hc_q_ready = q4x_.q4_hc_q_ready_;
     auto hc_mix = [&](int d, const hc_wt & H, float *& inject, hc_ph & ph, bool xn_ready = false) {
         qwen4exp_state::q4_bufs & b = buf(d);
         const int lowr = q4_hp(hp).hc_low_rank;
@@ -2352,15 +2402,13 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
         // reads, RB=32 on 1024-thread cards: 35B A770 probe gate+up 14.2 -> 12.5
         // us, down 9.3 -> 9.0 us, pair 23.2 -> 21.2 us/layer, outputs bit-identical).
         // Default from decode.i8q_fast; =0 restores the W2/DN16 launch forms.
-        const bool shfast = si::dev::profile_flag(DQ(d), "PF_Q4_SHFUSE_FAST",
-                                                  si::dev::for_queue(DQ(d)).decode.i8q_fast != 0) != 0;
+        const bool shfast = d >= 0 && d < (int)q4x_.q4_shfast_.size() && q4x_.q4_shfast_[(size_t)d] != 0;
         const bool plain = !D->has_weight_w4(L.ffn_gate.data) && !D->has_weight_k5(L.ffn_gate.data)
                            && !D->has_weight_cb4(L.ffn_gate.data) && !D->has_weight_w4(L.ffn_up.data)
                            && !D->has_weight_k5(L.ffn_up.data) && !D->has_weight_cb4(L.ffn_up.data)
                            && !D->has_weight_w4(L.ffn_down.data) && !D->has_weight_k5(L.ffn_down.data)
                            && !D->has_weight_cb4(L.ffn_down.data);
-        if (shfuse && ntok == 1 && plain && !si::env::flag("PF_I8_NOGEMV")) {
-            bool gu_ok = gateup_done;
+        if (shfuse && ntok == 1 && plain && !i8_nogemv_c) {            bool gu_ok = gateup_done;
             if (!gu_ok) {
                 const void * k2[2] = {L.ffn_gate.data, L.ffn_up.data};
                 const int n2[2] = {hp.n_ff, hp.n_ff};
@@ -2437,6 +2485,16 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
     bool carry_xn = false;
     static bool warned_qsa = false;
     static const int gdn_conv_fast_env = si::env::i32("PF_GDN_CONV_FAST", 1);
+    static const bool nople_flag = si::env::flag("PF_Q4_NOPLE");
+    static const bool no_shgpu_flag = si::env::flag("PF_Q4_NO_SHGPU");
+    static const bool host_router_flag = si::env::flag("PF_Q4_HOSTROUTER");
+    static const bool shover_flag = si::env::i32("PF_Q4_SHOVER", 1) != 0;
+    static const bool down_native_flag = si::env::flag("PF_Q4_DOWN_NATIVE");
+    static const bool htt_flag = si::env::flag("PF_Q4_HOT_TIME");
+    const char * const ffcmp_env = si::env::str("PF_Q4_FFCMP");
+    const bool ffcmp_on = ffcmp_env != nullptr;
+    const int ffcmp_layer = ffcmp_env ? std::atoi(ffcmp_env) : -1;
+    const char * const qsa_attn_dump = si::env::str("PF_QSA_ATTN_DUMP");
     for (int il = il_begin; il < il_end; il++) {
         q4_il = il;
         const layer_t & L = m.layers[(size_t)il];
@@ -2452,7 +2510,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
         seg_mark(0, dev); // handoff/embedding since the previous layer's end
 
         // ---- PLE: host gather + projections + gate + conv -----------------
-        if (il == q4_hp(hp).ple_layer && q4_layer(L).ple.ok() && !si::env::flag("PF_Q4_NOPLE")) {
+        if (il == q4_hp(hp).ple_layer && q4_layer(L).ple.ok() && !nople_flag) {
             const double tp0 = ph0(dev);
             // PF_Q4_PLEFAULT: page-fault cost of the 16-row gather, split out of
             // the host PLE time.  A major fault here means the 26.8 GiB table is
@@ -2544,13 +2602,10 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             // from_host at the end is needed.  Host USM val/key/gate/normed/hist
             // are read/written by the device over PCIe.  Near-tie vs the host AVX
             // reductions (same contract as the device PLE projection).
-            const sycl::queue & plq = DQ(dev);
             // Model declares the capability, the card says whether the device
             // PLE apply is safe here (Xe2 faults); PF_Q4_PLE_DEV overrides.
-            const bool ple_adev_on =
-                    si::dev::profile_flag(plq, "PF_Q4_PLE_DEV",
-                                          (mp_ && mp_->policy.ple_device) &&
-                                                  si::dev::for_queue(plq).caps.ple_device != 0);
+            const bool ple_adev_on = dev >= 0 && dev < (int)q4x_.q4_ple_dev_.size()
+                                     && q4x_.q4_ple_dev_[(size_t)dev] != 0;
             // The verify uses the host PLE path: the device chunk kernel's
             // per-token window for a k+1 row differs from a single-token decode
             // at row 0, which showed up as a QKV/conv difference at the layers
@@ -2602,21 +2657,14 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             }
             const double pl_ga = plef ? now_ms() : 0.0;
             dbg_stats("ple_gate", dev, q4x_.q4_ple_gate_, (size_t)n_tok * hc, 0);
-            std::vector<int32_t> slots((size_t)n_tok), poss((size_t)n_tok);
+            // Persistent staging arrays (sized R in q4_alloc): the recorded
+            // conv kernel reads them by pointer, and the direct path no longer
+            // allocates two vectors per token.
+            int32_t * const cslots = q4x_.ple_slots_.data();
+            int32_t * const cposs = q4x_.ple_poss_.data();
             for (int i = 0; i < n_tok; i++) {
-                slots[(size_t)i] = slot_of(i);
-                poss[(size_t)i] = pos_of(i);
-            }
-            // A recorded phase cannot pass a stack vector to a kernel it will
-            // replay, so the conv reads these persistent arrays instead (the
-            // per-step prologue refreshes them on the replay path).
-            int32_t * cslots = cap ? q4x_.ple_slots_.data() : slots.data();
-            int32_t * cposs = cap ? q4x_.ple_poss_.data() : poss.data();
-            if (cap) {
-                for (int i = 0; i < n_tok; i++) {
-                    cslots[i] = slots[(size_t)i];
-                    cposs[i] = poss[(size_t)i];
-                }
+                cslots[i] = slot_of(i);
+                cposs[i] = pos_of(i);
             }
             // Prefix cache: the PLE history is host state the device checkpoint
             // pool cannot hold.  Keep the pre-call copy so q4_pc_ple_store can
@@ -2629,7 +2677,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             if (ple_pc) {
                 const int hr = (q4_hp(hp).ple_conv - 1) * q4_hp(hp).ple_ngram;
                 const int hcd = q4_hp(hp).hc_mult * hp.n_embd;
-                const int slot0 = slots[0];
+                const int slot0 = cslots[0];
                 ple_hist_before.assign(q4x_.q4_ple_hist_ + (size_t)slot0 * hr * hcd,
                                        q4x_.q4_ple_hist_ + (size_t)(slot0 + 1) * hr * hcd);
                 ple_nhist_before = q4x_.q4_ple_nhist_[slot0];
@@ -2638,21 +2686,15 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             }
             if (ple_adev) {
                 const int hr = (q4_hp(hp).ple_conv - 1) * q4_hp(hp).ple_ngram;
-                std::vector<int32_t> base_pos((size_t)n_tok, 0);
+                int32_t * const cbase = q4x_.ple_basepos_.data();
                 for (int i = 0; i < n_tok; i++) {
                     int g = 0;
                     for (int jj = 0; jj < i; jj++) {
-                        if (slots[(size_t)jj] == slots[(size_t)i]) {
+                        if (cslots[jj] == cslots[i]) {
                             g++;
                         }
                     }
-                    base_pos[(size_t)i] = poss[(size_t)i] - g;
-                }
-                int32_t * cbase = cap ? q4x_.ple_basepos_.data() : base_pos.data();
-                if (cap) {
-                    for (int i = 0; i < n_tok; i++) {
-                        cbase[i] = base_pos[(size_t)i];
-                    }
+                    cbase[i] = cposs[i] - g;
                 }
                 q4_ple_gated_norm_launch(DQ(dev), q4x_.q4_ple_val_, q4x_.q4_ple_gate_, wyc,
                                          q4x_.q4_ple_a_, q4x_.q4_ple_b_, nullptr, n_tok, n_embd, hc, hp.rms_eps);
@@ -2669,9 +2711,9 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                 // the kernels, so this must run here or a later chunk's conv
                 // reads stale history.
                 for (int i = 0; i < n_tok;) {
-                    const int slot = slots[(size_t)i];
+                    const int slot = cslots[i];
                     int end = i;
-                    while (end < n_tok && slots[(size_t)end] == slot) {
+                    while (end < n_tok && cslots[end] == slot) {
                         end++;
                     }
                     const int cnt = end - i;
@@ -2697,11 +2739,11 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             } else {
                 cpu_q4_ple_apply(q4x_.q4_ple_val_, q4x_.q4_ple_gate_, q4_layer(L).ple.norm_conv, q4_layer(L).ple.conv,
                                  q4x_.q4_host_res_, q4x_.q4_ple_a_, q4x_.q4_ple_b_, q4x_.q4_ple_hist_, q4x_.q4_ple_nhist_,
-                                 nullptr, slots.data(), poss.data(), n_tok, n_embd, hc, q4_hp(hp).ple_ngram,
+                                 nullptr, cslots, cposs, n_tok, n_embd, hc, q4_hp(hp).ple_ngram,
                                  q4_hp(hp).ple_conv, hp.rms_eps);
             }
             if (ple_pc) {
-                q4_pc_ple_store(*inf, slots[0], poss[0], n_tok, inf->tokens, ple_hist_before.data(),
+                q4_pc_ple_store(*inf, cslots[0], cposs[0], n_tok, inf->tokens, ple_hist_before.data(),
                                 ple_nhist_before, ple_prev_before.data(), q4x_.q4_ple_b_);
             }
             const double pl_ap = plef ? now_ms() : 0.0;
@@ -2796,9 +2838,9 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             const bool fused_conv_state = fast_conv && nreal_call == 1;
             const bool gdn_pre = fast_conv && fused_conv_state && mode == 0 && n_tok == 1 && inf->n_rows == 1
                                  && hp.dt_rank > 0 && buf(dev).gdn_bg != nullptr && gdnpre_on_for(dev);
-            const size_t gdn_bg_rows = (size_t)kMaxB * (size_t)kMaxT;
+            const size_t gdn_bg_rows = (size_t)std::max(1, hp.dt_rank);
             float * pre_bt = gdn_pre ? buf(dev).gdn_bg : nullptr;
-            float * pre_g = gdn_pre ? pre_bt + gdn_bg_rows * (size_t)hp.dt_rank : nullptr;
+            float * pre_g = gdn_pre ? pre_bt + gdn_bg_rows : nullptr;
             bool conv_gemv_fused = false;
             double ph_t = ph0(dev);
             if (mode == 0) {
@@ -2809,13 +2851,10 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                 // fused Q8_0+F32 kernel is bit-identical).  The prefill keeps
                 // the per-tensor calls because its oneDNN fast path is per
                 // tensor.
-                const bool conv_fuse_on =
-                        !is_cpu(dev) && si::dev::profile_flag(DQ(dev), "PF_Q4_GDN_CONV_FUSE",
-                                                              si::dev::for_queue(DQ(dev)).decode.gdn_conv_gemv_fuse
-                                                                      != 0);
-                const bool mixer_fast =
-                        !is_cpu(dev) && si::dev::profile_flag(DQ(dev), "PF_MIXER_GEMV_FAST",
-                                                              si::dev::for_queue(DQ(dev)).decode.mixer_gemv_fast != 0);
+                const bool conv_fuse_on = !is_cpu(dev) && dev >= 0 && dev < (int)q4x_.q4_gdn_fuse_.size()
+                                          && q4x_.q4_gdn_fuse_[(size_t)dev] != 0;
+                const bool mixer_fast = !is_cpu(dev) && dev >= 0 && dev < (int)q4x_.q4_mixer_fast_.size()
+                                        && q4x_.q4_mixer_fast_[(size_t)dev] != 0;
                 const bool conv_fuse_geom =
                         !is_cpu(dev) && !abl_nomix && !abl_nogemv && conv_fuse_on && fast_conv && gdn_pre
                         && !q4x_.q4_verify_on_ && dense_dnnl_dec && mixer_fast && n_tok == 1 && inf->n_rows == 1
@@ -3018,14 +3057,18 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                          "result will diverge from the reference at this depth.\n", max_nkv, q4_hp(hp).idx_top_k);
             }
             const si::dev::profile & adp = si::dev::for_queue(DQ(dev));
-            const int nsp_occ = (mode == 0) ? si::env::i32("PF_Q4_ATTN_NSP_MIN", adp.attn.dec_nsp_min)
-                                              : si::env::i32("PF_Q4_ATTN_NSP_PF", 1);
+            const int nsp_occ = (mode == 0) ? (dev >= 0 && dev < (int)q4x_.q4_nsp_min_.size()
+                                                       ? q4x_.q4_nsp_min_[(size_t)dev]
+                                                       : adp.attn.dec_nsp_min)
+                                              : (dev >= 0 && dev < (int)q4x_.q4_nsp_pf_.size()
+                                                         ? q4x_.q4_nsp_pf_[(size_t)dev]
+                                                         : 1);
             // PF_Q4_ATTN_NSP_DEPTH: scale the decode split count with depth
             // (profile geometry: base=16, div=64 on A770 -> 48 at 513 keys, 64
             // at 1025; the core-time win exceeds the extra partials/combine).
             // 0 restores the old (max_nkv+511)/512 schedule.
-            const bool nsp_depth = si::dev::profile_flag(DQ(dev), "PF_Q4_ATTN_NSP_DEPTH",
-                                                         adp.decode.attn_nsp_depth != 0);
+            const bool nsp_depth = dev >= 0 && dev < (int)q4x_.q4_nsp_depth_.size()
+                                   && q4x_.q4_nsp_depth_[(size_t)dev] != 0;
             int nsp;
             if (nsp_depth && mode == 0 && !is_cpu(dev)) {
                 // Optimum of core (A/nsp + C) + combine (B*nsp) scales as
@@ -3045,7 +3088,8 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                 if (dec_splits > 0) {
                     ns_cap = std::max(1, dec_splits);
                 }
-                const int dns = si::env::i32("PF_Q4_ATTN_DEC_NS", 0);
+                const int dns = dev >= 0 && dev < (int)q4x_.q4_attn_dec_ns_.size()
+                                ? q4x_.q4_attn_dec_ns_[(size_t)dev] : 0;
                 if (dns > 0) {
                     ns_cap = std::min(dns, std::max(1, dec_splits));
                 }
@@ -3061,7 +3105,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             ph_t = ph0(dev);
             gemv(dev, L.wo, ATTN_OUT, hp.n_head * hp.head_dim, b.block, n_embd, tb, nblocks, true);
             ph1(dev, ph_t, t_ao, true);
-            if (const char * dp = si::env::str("PF_QSA_ATTN_DUMP")) {
+            if (qsa_attn_dump) {
                 static const int dl = si::env::i32("PF_QSA_ATTN_LAYER", 0);
                 if (n_tok == 1 && attn_idx == dl) {
                     std::vector<float> h((size_t)n_embd);
@@ -3069,7 +3113,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                     qd.memcpy(h.data(), b.block, h.size() * sizeof(float));
                     qd.wait();
                     char path[1024];
-                    snprintf(path, sizeof(path), "%s.wo.%d.%d.bin", dp, attn_idx, inf->pos[0]);
+                    snprintf(path, sizeof(path), "%s.wo.%d.%d.bin", qsa_attn_dump, attn_idx, inf->pos[0]);
                     if (FILE * fp = fopen(path, "wb")) {
                         fwrite(h.data(), sizeof(float), h.size(), fp);
                         fclose(fp);
@@ -3169,7 +3213,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             // shows is the router itself, not the copy.
             static const bool ids_host = si::env::i32("PF_Q4_IDS_HOST", 1) != 0;
             int32_t * ids_out = ids_host ? q4x_.q4_moe_ids_ : A.ids;
-            const bool htt = si::env::flag("PF_Q4_HOT_TIME");
+            const bool htt = htt_flag;
             double thl = htt ? now_ms() : 0.0;
             const double th0 = thl;
             const double q4_up_wait_snap = q4x_.q4_up_wait_ms_;
@@ -3180,8 +3224,6 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             // underneath the gate/up GEMM instead of in front of it.
             // PF_Q4_DOWN_PREF=0 restores the single-wait order.
             static const bool down_pref = si::env::i32("PF_Q4_DOWN_PREF", 1) != 0;
-            std::vector<std::pair<int, int>> dpend;
-            dpend.reserve((size_t)hp.n_expert_used);
             sycl::event pre_ev;
             sycl::event d_ev;
             bool have_pre = false, have_d = false;
@@ -3207,7 +3249,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             bool sgate_ready = false;
             bool down_tail_fused = false;
             bool sh_gateup_done = false;
-            if (si::env::flag("PF_Q4_HOSTROUTER")) {
+            if (host_router_flag) {
                 to_host(dev, q4x_.q4_host_mix_, b.mixed, (size_t)n_tok * n_embd * sizeof(float));
                 cpu_moe_route(q4x_.q4_host_mix_, n_embd, L.moe.gate_inp, L.moe.gate_inp_type, n_tok, n_embd, hp.n_expert, k,
                               q4x_.q4_moe_logits_, q4x_.q4_moe_ids_, q4x_.q4_moe_wts_, true);
@@ -3226,9 +3268,8 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                 const int8_t * rsh_wg = nullptr, * rsh_wu = nullptr;
                 const uint16_t * rsh_wgsc = nullptr, * rsh_wusc = nullptr;
                 if (shrou_c && shfuse && mode == 0 && n_tok == 1 && !abl_nosh
-                    && !si::env::flag("PF_Q4_NO_SHGPU") && si::env::i32("PF_Q4_SHOVER", 1) != 0
-                    && !si::env::flag("PF_I8_NOGEMV") && !is_cpu(dev) && fuse_rtq
-                    && !si::env::flag("PF_Q4_HOSTROUTER") && hp.n_ff > 0 && (n_embd % 32) == 0) {
+                    && !no_shgpu_flag && shover_flag && !i8_nogemv_c && !is_cpu(dev) && fuse_rtq
+                    && !host_router_flag && hp.n_ff > 0 && (n_embd % 32) == 0) {
                     dnnl_gemm * RD = dnnl_for(dev);
                     const bool rplain =
                             RD && !RD->has_weight_w4(L.ffn_gate.data) && !RD->has_weight_k5(L.ffn_gate.data)
@@ -3275,7 +3316,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                 trt = t;
             }
             if (hist_on || (q4x_.q4_hot_ && mode != 0)) {
-                if (!si::env::flag("PF_Q4_HOSTROUTER")) {
+                if (!host_router_flag) {
                     if (ids_host) {
                         // The ids are written straight to host USM; the queue
                         // wait is the fence the D2H copy used to provide.
@@ -3383,7 +3424,8 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                     }
                 }
                 if ((int)act.size() > R) {
-                    if (si::env::flag("PF_Q4_PF_ONEPASS")) {
+                    static const bool pf_onepass = si::env::flag("PF_Q4_PF_ONEPASS");
+                    if (pf_onepass) {
                         si::logf(
                                 "[q4] hot bank: layer %d selects %zu experts against %d slots "
                                 "(PF_Q4_PF_ONEPASS=1: pairs whose expert did not fit are dropped)\n",
@@ -3520,6 +3562,8 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                 uint32_t * age = &q4x_.q4_lru_age_[q4x_.q4_r_off_[(size_t)il]];
                 float * heat = &q4x_.q4_lru_heat_[q4x_.q4_r_off_[(size_t)il]];
                 static const bool use_heat = si::env::flag("PF_Q4_HEAT");
+                std::vector<std::pair<int, int>> dpend;
+                dpend.reserve((size_t)hp.n_expert_used);
                 std::vector<int> slot_e((size_t)R, -1);
                 std::vector<char> slot_act((size_t)R, 0);
                 for (int e = 0; e < E; e++) {
@@ -3897,7 +3941,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                 // PF_Q4_SHOVER=0 restores the old order (shared expert after
                 // the reduce).  Decode M == 1 only; prefill keeps its order.
                 static const bool shover = si::env::i32("PF_Q4_SHOVER", 1) != 0;
-                if (shover && mode == 0 && n_tok == 1 && !si::env::flag("PF_Q4_NO_SHGPU") && !abl_nosh) {
+                if (shover && mode == 0 && n_tok == 1 && !no_shgpu_flag && !abl_nosh) {
                     const bool allow_defer =
                             fuse_shdn_c && fuse_ffn && !abl_noexp && mode == 0 && n_tok == 1;
                     sh_pre = shared_gemms(dev, L, n_tok, b.mixed, A, shtime ? &sh_evs : nullptr, allow_defer,
@@ -3947,8 +3991,8 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                 }
                 bool try_fuse_down_tail = false;
                 if (fuse_ffn && sh_pre && !sh_dn_deferred && !abl_noexp && !abl_nosh && mode == 0 && n_tok == 1 &&
-                    sgate_ready && !cmiss && !si::env::str("PF_Q4_FFCMP") && A.acc &&
-                    si::dev::profile_flag(qd, "PF_MOE_DOWN_TAIL", si::dev::for_queue(qd).moe.down_tail != 0)) {
+                    sgate_ready && !cmiss && !ffcmp_on && A.acc
+                    && dev >= 0 && dev < (int)q4x_.q4_down_tail_.size() && q4x_.q4_down_tail_[(size_t)dev] != 0) {
                     try_fuse_down_tail = true;
                     ectx.fuse_tail = true;
                     ectx.wts = A.wts;
@@ -4189,8 +4233,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             if (!fuse_ffn_tail) {
                 qd.memset(b.block, 0, (size_t)n_tok * n_embd * sizeof(float));
             }
-            const char * ffs = si::env::str("PF_Q4_FFCMP");
-            if (ffs && atoi(ffs) == il) {
+            if (ffcmp_on && ffcmp_layer == il) {
                 if (!ids_host) {
                     qd.memcpy(q4x_.q4_moe_ids_, A.ids, (size_t)np * sizeof(int32_t)).wait();
                 }
@@ -4336,7 +4379,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                                         n_embd, n_tok, n_embd, A.shout, n_embd, b.block, n_embd);
                 }
                 sh_gpu = true;
-            } else if (!si::env::flag("PF_Q4_NO_SHGPU")
+            } else if (!no_shgpu_flag
                        && shared_gemms(dev, L, n_tok, b.mixed, A, shtime ? &sh_evs : nullptr, false, nullptr)) {
                 if (shtime) {
                     const sycl::event ga = qd.ext_oneapi_submit_barrier();
@@ -4411,7 +4454,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                 const layer_t & LN = m.layers[(size_t)(il + 1)];
                 const int ndev = multi ? layer_dev_[(size_t)(il + 1)] : 0;
                 const bool ple_next = (il + 1 == q4_hp(hp).ple_layer) && q4_layer(LN).ple.ok()
-                                      && !si::env::flag("PF_Q4_NOPLE");
+                                      && !nople_flag;
                 if (ndev == dev && !ple_next && q4_layer(LN).hc_attn.ok() && q4_layer(LN).hc_attn.norm) {
                     next_hc = &q4_layer(LN).hc_attn;
                 }
@@ -4429,6 +4472,15 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
         } else {
             // The router and its weights live on the device already; running it
             // there avoids streaming 5 MB of router per layer from host RAM.
+            if (!b.router_logits) {
+                b.router_logits = (float *)dev_alloc_on((int)dev, (size_t)R * hp.n_expert * sizeof(float));
+                b.router_ids =
+                        (int32_t *)dev_alloc_on((int)dev, (size_t)R * hp.n_expert_used * sizeof(int32_t));
+                b.router_wts = (float *)dev_alloc_on((int)dev, (size_t)R * hp.n_expert_used * sizeof(float));
+                if (!b.router_logits || !b.router_ids || !b.router_wts) {
+                    throw std::runtime_error("qwen4exp: router scratch allocation failed");
+                }
+            }
             moe_router_launch(DQ(dev), wptr(dev, L.moe.gate_inp), L.moe.gate_inp_type, b.mixed, n_embd, n_tok, n_embd,
                               hp.n_expert, k, b.router_logits, b.router_ids, b.router_wts);
             sycl::queue & qd = DQ(dev);
@@ -4461,7 +4513,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
         CM.down_K = X.down_i8_K;
         CM.down_N = X.down_i8_N;
         CM.down_E = X.down_i8_E;
-        if (L.moe.down_exps.type == 7 && si::env::flag("PF_Q4_DOWN_NATIVE")) {
+        if (L.moe.down_exps.type == 7 && down_native_flag) {
             CM.down_raw = L.moe.down_exps.data;
             CM.down_row_bytes = quant_row_bytes(L.moe.down_exps.type, L.moe.down_exps.K);
             CM.down_type = L.moe.down_exps.type;
@@ -4501,6 +4553,13 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             }
         }
         const double te0 = q4time ? now_ms() : 0.0;
+        if (!q4x_.q4_moe_acc_) {
+            q4x_.q4_moe_acc_ =
+                    (float *)sycl::malloc_host((size_t)R * hp.n_expert_used * hp.n_embd * sizeof(float), q);
+            if (!q4x_.q4_moe_acc_) {
+                throw std::runtime_error("qwen4exp: host MoE accumulator allocation failed");
+            }
+        }
         cpu_moe_experts(CM, q4x_.q4_host_mix_, n_embd, n_tok, k, q4x_.q4_moe_ids_, nullptr, q4x_.q4_moe_acc_, n_embd, true);
         std::memset(q4x_.q4_host_out_, 0, (size_t)n_tok * n_embd * sizeof(float));
         cpu_moe_reduce(q4x_.q4_moe_acc_, q4x_.q4_moe_wts_, k, n_tok, n_embd, n_embd, q4x_.q4_host_out_, n_embd);
@@ -4513,7 +4572,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
         bool sh_gpu = false;
         if (!is_cpu(dev)) {
             moe_act & A = moe_as_[(size_t)dev];
-            if (!si::env::flag("PF_Q4_NO_SHGPU")
+            if (!no_shgpu_flag
                 && shared_gemms(dev, L, n_tok, b.mixed, A, shtime ? &sh_evs : nullptr, false, nullptr)) {
                 from_host(dev, b.block, q4x_.q4_host_out_, (size_t)n_tok * n_embd * sizeof(float));
                 if (shtime) {
@@ -4993,17 +5052,24 @@ void engine::q4_handoff_res(int from, int to, int n_tok) {
     const int hc_dim = q4_hp(hp).hc_mult * hp.n_embd;
     const size_t bytes = (size_t)n_tok * hc_dim * sizeof(float);
     sycl::queue & qf = dev_queue(from);
-    qf.wait();
+    // Every queue here is in-order: the D2H copy is ordered after the source
+    // device's work, so waiting on its event is the only wait needed.  The D2H
+    // wait makes the bytes visible to the host; the H2D copy is then ordered
+    // before the next work on the destination queue (the next layer/graph), and
+    // q4_host_res_ is only rewritten by a later D2H on that same destination
+    // queue, so a host wait on the H2D event is redundant.
     qf.memcpy(q4x_.q4_host_res_, q4x_.q4b_[(size_t)from].res, bytes).wait();
-    dev_queue(to).memcpy(q4x_.q4b_[(size_t)to].res, q4x_.q4_host_res_, bytes).wait();
+    dev_queue(to).memcpy(q4x_.q4b_[(size_t)to].res, q4x_.q4_host_res_, bytes);
 }
 
 bool engine::q4_decode_graph_usable(int n_rows, int pos0) const {
-    // Default ON: the recorded decode graph is correct (test_decode_vs_prefill
-    // 8/8, test_forward 248068, real text Tokyo) and cuts host CPU from ~48 to
-    // ~28 ms/step.  It is wall-neutral on an idle box (the decode is device
-    // bound), but the host saving matters when the CPU is the constraint (server
-    // under load).  Falls back to the direct forward when not usable.
+    // Default ON: the recorded decode graph is correct (test_q4_graph max|diff|=0
+    // on the 35B with the device step_info mirror and the fused GDN conv path)
+    // and cuts host submission from ~19 ms to ~3 graph submits per step.  It is
+    // wall-neutral on an idle box (the decode is device bound), but the host
+    // saving matters when the CPU is the constraint (server under load).  Falls
+    // back to the direct forward when not usable (diagnostics that read host
+    // state inside the layer loop are excluded too).
     if (si::env::i32("PF_Q4_DEC_GRAPH", mp_ && mp_->policy.decode_graph ? 1 : 0) == 0) {
         return false;
     }
@@ -5046,17 +5112,16 @@ bool engine::q4_decode_graph_usable(int n_rows, int pos0) const {
     if (q4_hp(hp).ple_layer >= 0) {
         const int ple_l = q4_hp(hp).ple_layer;
         const int ple_d = multi_dev && ple_l < (int)layer_dev_.size() ? layer_dev_[(size_t)ple_l] : 0;
-        const sycl::queue & pldq = dev_queue(ple_d);
-        const bool ple_dev_on =
-                si::dev::profile_flag(pldq, "PF_Q4_PLE_DEV",
-                                      (mp_ && mp_->policy.ple_device) &&
-                                              si::dev::for_queue(pldq).caps.ple_device != 0);
+        const bool ple_dev_on = ple_d >= 0 && ple_d < (int)q4x_.q4_ple_dev_.size()
+                                && q4x_.q4_ple_dev_[(size_t)ple_d] != 0;
         if (!ple_dev_on) {
             return false; // PLE apply would be host code
         }
     }
     if (si::env::flag("PF_Q4_HOSTROUTER") || si::env::i32("PF_Q4_CPU_MISS", 0) != 0
-        || si::env::flag("PF_Q4_HIST") || si::env::flag("PF_Q4_NO_SHGPU")) {
+        || si::env::flag("PF_Q4_HIST") || si::env::flag("PF_Q4_NO_SHGPU")
+        || si::env::str("PF_Q4_FFCMP") != nullptr || si::env::str("PF_QSA_ATTN_DUMP") != nullptr
+        || si::env::flag("PF_Q4_PHASE")) {
         return false;
     }
     return true;

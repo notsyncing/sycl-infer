@@ -31,7 +31,14 @@ void engine::q4_ple_gather(int dev, int n_tok, int mode) {
     const int n_embd = hp.n_embd;
     auto tok_of = [&](int i) { return inf->tokens[i]; };
     auto slot_of = [&](int i) { return inf->slot[mode == 2 ? i / kMaxT : i]; };
-    std::vector<int32_t> idx((size_t)q4_hp(hp).ple_n_heads * n_tok);
+    const int n_heads = q4_hp(hp).ple_n_heads;
+    const size_t need_idx = (size_t)n_heads * (size_t)n_tok;
+    std::vector<int32_t> & idx = q4x_.q4_ple_idx_;
+    if (idx.size() < need_idx) {
+        idx.resize(need_idx);
+    }
+    const bool dontneed =
+            si::env::i32("PF_Q4_PLE_DONTNEED", q4x_.engram_ram_mb_ == 0 ? 1 : 0) != 0;
     for (int i = 0; i < n_tok; i++) {
         const int32_t tok = tok_of(i);
         const int slot = slot_of(i);
@@ -61,7 +68,6 @@ void engine::q4_ple_gather(int dev, int n_tok, int mode) {
             }
         }
     }
-    const int n_heads = q4_hp(hp).ple_n_heads;
     const int hd = q4_hp(hp).ple_head_dim;
     const char * base = (const char *)q4_model(m).ple_table.data;
     if (q4x_.engram_cap_ == 0) {
@@ -72,7 +78,6 @@ void engine::q4_ple_gather(int dev, int n_tok, int mode) {
         if (nthr < 1) nthr = 1;
         if (nthr > 16) nthr = 16;
         const size_t rb = quant_row_bytes(q4_model(m).ple_table.type, hd);
-        const bool dont = si::env::i32("PF_Q4_PLE_DONTNEED", q4x_.engram_ram_mb_ == 0 ? 1 : 0) != 0;
         const size_t total = (size_t)n_tok * (size_t)n_heads;
         // The table is an mmap of one shard; resolve its fd and file offset so
         // the gather can use pread instead of mapping pages in.  A page fault
@@ -120,7 +125,7 @@ void engine::q4_ple_gather(int dev, int n_tok, int mode) {
         // One page-aligned fadvise over the file offset range replaces 8192
         // per-row madvise calls (each an mmap_lock write + TLB shootdown) and
         // never faults the table into this process's page tables.
-        if (dont) {
+        if (dontneed) {
             const size_t pg = 4096;
             const size_t tab_rb = quant_row_bytes(q4_model(m).ple_table.type, q4_model(m).ple_table.K);
             const size_t tab_bytes = tab_rb * (size_t)q4_model(m).ple_table.N;
@@ -153,7 +158,7 @@ void engine::q4_ple_gather(int dev, int n_tok, int mode) {
                     q4x_.engram_hits_++;
                 } else {
                     dequantize_row(q4_model(m).ple_table.type, src, dst, hd);
-                    if (si::env::i32("PF_Q4_PLE_DONTNEED", q4x_.engram_ram_mb_ == 0 ? 1 : 0) != 0) {
+                    if (dontneed) {
                         const size_t pg = 4096;
                         const size_t a0 = (size_t)src & ~(pg - 1);
                         const size_t a1 = ((size_t)src + rb + pg - 1) & ~(pg - 1);

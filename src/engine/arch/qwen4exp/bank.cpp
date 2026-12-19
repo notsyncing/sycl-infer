@@ -148,10 +148,6 @@ void engine::q4_build_down_i8() {
                        // path is `i32("PF_Q4_CPU_MISS", 0)`, so an explicit
                        // `PF_Q4_CPU_MISS=0` must not force the full store.
                        || si::env::i32("PF_Q4_CPU_MISS", 0) != 0;
-    // Default ON: without it the Q5_K gate/up layers (32-39 on the 35B) are
-    // not banked and their prefill runs the host expert path - 71 vs 828 tok/s
-    // at 1024 (measured).  PF_Q4_BANK_Q5K=0 restores the old opt-in default.
-    static const bool bank_q5k_gen = si::env::i32("PF_Q4_BANK_Q5K", mp_ && mp_->policy.bank_q5k ? 1 : 0) != 0;
     const double c0 = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
     size_t bytes = 0;
     int nlayers = 0;
@@ -166,12 +162,14 @@ void engine::q4_build_down_i8() {
         if (mirror_mode && !host_layer) {
             continue; // GPU layers read the pinned mirror; no int8 down store
         }
-        // A banked layer computes its routed FFN on the card and never reads
-        // this store - except that a PF_Q4_BANK_Q5K bank is decode-only (the
-        // forward's gate uses it only when mode == 0), so that layer still runs
-        // its prefill through the host path and needs the store.
-        const bool decode_only_bank = bank_q5k_gen && L.moe.gate_exps.type == 13;
-        if (!eager && !decode_only_bank && il < (int)q4x_.q4_bank_layer_.size() && q4x_.q4_bank_layer_[(size_t)il].g) {
+        // A banked layer computes its routed FFN on the card in both modes
+        // (the Q5_K prefill path was folded into the bank in round 8), so a
+        // banked layer never reads this host int8 store unless a diagnostic /
+        // host-fallback knob (`eager`) explicitly asks for it.  Keeping the
+        // old `decode_only_bank` exemption built 8 layers (2.2 GiB host RAM,
+        // ~2.1 s startup) that the default run never touched.
+        if (!eager && il < (int)q4x_.q4_bank_layer_.size() && q4x_.q4_bank_layer_[(size_t)il].g
+            && q4x_.q4_hot_ && q4x_.q4_hot_ready_) {
             continue;
         }
         const int E = L.moe.down_exps.E, N = L.moe.down_exps.N, K = L.moe.down_exps.K;
@@ -1182,14 +1180,28 @@ void engine::q4_alloc_banks() {
                     (double)q5sb_bytes / (1024.0 * 1024.0 * 1024.0), q5sb_s);
         }
         size_t max_plane = 0;
+        bool need_ring = false;
         for (int il = 0; il < hp.n_layer; il++) {
             const qwen4exp_state::q4_bank_t & b = q4x_.q4_bank_layer_[(size_t)il];
             if (!b.g) {
                 continue;
             }
             max_plane = std::max(max_plane, std::max(b.sg, std::max(b.su, b.sd)));
+            // The pinned staging ring only serves runtime expert uploads: an
+            // LRU/partial-bank layer or an on-demand u4 slot bank.  A full
+            // residency bank has none (the pinned source cannot be uploaded
+            // into a full layer), and its 32 x 0.82 MB ring per card was pure
+            // unused pinned USM.
+            const bool full = il < (int)q4x_.q4_full_.size() && q4x_.q4_full_[(size_t)il] != 0;
+            if (b.u4_slots || !full) {
+                need_ring = true;
+            }
         }
-        q4_upload_init(nd, max_plane);
+        if (need_ring) {
+            q4_upload_init(nd, max_plane);
+        } else {
+            si::logf("[q4] upload staging: skipped (all banked layers full-resident; no runtime LRU uploads)\n");
+        }
         const char * sf = si::env::str("PF_Q4_SM_LOAD");
         if (sf) {
             FILE * f = fopen(sf, "rb");
@@ -1267,6 +1279,67 @@ void engine::q4_alloc_banks() {
                     si::logf("[q4] calibration file %s is short (%zu/%zu); ignored\n", cf, n, q4x_.q4_cal_.size());
                     q4x_.q4_cal_.clear();
                 }
+            }
+        }
+        // Full-residency layers hold every expert on the card and have no
+        // runtime LRU upload; the pinned host mirror (18.8 GiB for this model)
+        // was only needed for the one-time init fill.  Keep it only under the
+        // host-CPU-miss diagnostic (which reads bank->hg/hu/hd) or the explicit
+        // PF_Q4_PIN_KEEP override.
+        const bool keep_pin = si::env::i32("PF_Q4_CPU_MISS", 0) != 0
+                              || si::env::str("PF_Q4_FFCMP") != nullptr || si::env::flag("PF_Q4_PIN_KEEP");
+        // The init fill / SM_LOAD / calibration/ uploads enqueue H2D copies
+        // from this pinned source on the compute queues (in-order); the
+        // sources must stay valid until those copies finish.
+        if (!keep_pin && !q4x_.q4_pin_src_.empty()) {
+            for (int d = 0; d < nd; d++) {
+                if (!(multi_dev ? dev_kind_[(size_t)d] == 1 : cpu_mode)) {
+                    dev_queue(d).wait();
+                }
+            }
+        }
+        if (!keep_pin && !q4x_.q4_pin_src_.empty()) {
+            std::vector<void *> drop;
+            size_t free_bytes = 0;
+            int free_layers = 0;
+            for (int il = 0; il < hp.n_layer; il++) {
+                if (il >= (int)q4x_.q4_full_.size() || !q4x_.q4_full_[(size_t)il]) {
+                    continue;
+                }
+                qwen4exp_state::q4_bank_t & b = q4x_.q4_bank_layer_[(size_t)il];
+                if (!b.g || !b.hg || !b.hu || !b.hd) {
+                    continue;
+                }
+                const layer_t & L = m.layers[(size_t)il];
+                drop.push_back(b.hg);
+                drop.push_back(b.hu);
+                drop.push_back(b.hd);
+                free_bytes += (size_t)E * (L.moe.gate_exps.plane_bytes + L.moe.up_exps.plane_bytes
+                                           + L.moe.down_exps.plane_bytes);
+                b.hg = b.hu = b.hd = nullptr;
+                free_layers++;
+            }
+            if (!drop.empty()) {
+                std::vector<std::pair<void *, int>> keep;
+                keep.reserve(q4x_.q4_pin_src_.size());
+                for (auto & pr : q4x_.q4_pin_src_) {
+                    bool hit = false;
+                    for (void * p : drop) {
+                        if (p == pr.first) {
+                            hit = true;
+                            break;
+                        }
+                    }
+                    if (hit) {
+                        sycl::free(pr.first, q);
+                    } else {
+                        keep.push_back(pr);
+                    }
+                }
+                q4x_.q4_pin_src_.swap(keep);
+                si::logf("[q4] released pinned expert source: %d full-resident layer(s), %.1f GiB "
+                                "(PF_Q4_PIN_KEEP=1 or a CPU-miss/FFCMP oracle keeps it)\n",
+                        free_layers, (double)free_bytes / (1024.0 * 1024.0 * 1024.0));
             }
         }
         return;

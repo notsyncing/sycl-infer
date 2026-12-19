@@ -2689,3 +2689,63 @@ the pre-existing stale `qsa_pool_store_launch` row fails);
 `python3 ci/check_arch_boundaries.py` OK.  Explored/not driven further:
 shared-expert deeper fusion and the eager Q5_K down int8 store (sibling audit
 owns the latter); router logits+top-k remains dependency-bound.
+### Round-9 memory/state audit (2026-12-19, qwen4exp 35B decode, 2x A770)
+
+Setup identical to Round-8 above: AOT Release `acm-g10`, model
+`Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf`, layer map
+`0-19:gpu.0,20-39:gpu.1`, env
+`PF_PREFIX_CACHE=0 PF_HEAD_U4=0 PF_MOE_DOWN_I8=0`, `dev/bench_tg.cpp`,
+one process per cell under `flock /tmp/kilo_gpu.lock`, load avg 2.5-7.
+
+| cell (tg32) | before (round-8) | after round-9 | stream hash |
+|---|---:|---:|---|
+| direct depth 512, reps 2 | 21.3-21.4 ms/tok | **21.1 best / 21.3 mean ms/tok** | `d9dad41601e82183` (both reps STABLE) |
+| direct depth 1024, reps 1 | 21.8 ms/tok | **21.9 ms/tok** | `0d2b24dad5e83d3f` |
+| graph depth 512, reps 2 | 20.6 best / 21.0 mean | **20.7 best / 21.0 mean ms/tok** | `d9dad41601e82183` (both reps STABLE) |
+| direct tg8 step split | submit 18.7-19.1, flush+drain 1.5 | **submit 18.7-19.0, flush+drain 1.5-1.6 ms** | `d9405c7113a8ac6e` |
+| graph tg8 phase spans | ~9.3 / ~9.2 ms | **9.0-9.3 / 9.0-9.2 ms**, step 19.7-20.1 ms | `d9405c7113a8ac6e` |
+
+Memory (same standard bench run with `PF_MEM_REPORT=1` and `/usr/bin/time -v`):
+
+| quantity | before | after |
+|---|---:|---:|
+| `PF_MEM_REPORT` dev0 / dev1 own | 12390 / 12003 MB | **12388 / 12002 MB** (3.125 MiB total steady: xn split, gdn_bg, lazy router scratch) |
+| max resident RSS (bench `engram_ram_mb=65536`, peak) | 38,885,448 KB | **34,804,480 KB** (-3.89 GiB) |
+| default down-int8 host store | 8 layers, 2.2 GiB, 2.1 s | **0 layers, 0.0 GiB, 0.0 s** |
+| full-residency pinned expert source | 40 layers, 18.8 GiB held | **18.8 GiB released after init fill** (`PF_Q4_PIN_KEEP=1` keeps) |
+| upload staging ring | 32 x 0.82 MB pinned/card | **skipped** (52 MiB pinned total; partial banks keep it) |
+| engine destroy | leaked `q4b_` (~119 MiB/card + ~66 MiB host/card), bank planes (~9.9 GiB), ring, PLE host ~118 MiB, host fallback ~66 MiB, QSA selector ~14 MiB | **freed/drained cleanly** |
+
+What moved:
+
+* `q4_build_down_i8`: removed the stale `decode_only_bank` exemption; Q5_K
+  layers are banked in both modes, so the default full-residency 35B builds 0
+  host stores (8 -> 0 layers, 2.2 GiB / 2.1 s saved).  `PF_Q4_CPU_MISS`,
+  `PF_Q4_FFCMP` and `PF_Q4_DOWN_I8_ALL` still force `eager`.
+* Full-residency bank releases its pinned expert source once init/SM_LOAD/
+  calibration copies have drained; `q4_prefault` still skips its expert mmap
+  pages (19.0 GiB skipped log unchanged).  Upload staging ring is skipped when
+  every bank layer is full-resident and no `u4_slots` layer exists.
+* Steady per-card VRAM: `gdn_bg` (`2*dt_rank`), `b.xn` sized for its own max
+  role, router device buffers allocated lazily in the non-bank path; lazy host
+  `q4_moe_acc_`.
+* Destruction leak fix and QSA teardown omissions (r_scores/r_pools,
+  thist/tpref/trem/tcnt, aux dsel_stage); prefix-cache disk flush uses
+  `q4_ple_present_` instead of the freed PLE pointer.
+* CPU/hygiene: 79 -> 0 per-token heap vector allocations on the default decode
+  (dpend reserve, QSA/PLE/flag scratch moved to state); profile/env defaults
+  resolved once in `q4_alloc`; `cached_env` 256 entries, lock-free reads,
+  separate unset flag; redundant `qf.wait()`/H2D wait removed from
+  `q4_handoff_res`; generic `engine.cpp` `q4_share` renamed
+  `shared_attn_scratch` (boundary gate clean).
+* No functional change to graph path: the round-8 device `step_info` mirror
+  and fused GDN conv path were already active under graph capture; stale
+  comments/fallbacks corrected (`q4_decode_graph_usable` also rejects
+  `PF_Q4_FFCMP`/`PF_QSA_ATTN_DUMP`/`PF_Q4_PHASE` inside capture).
+
+Tests: `test_dev_profile` OK; `test_q4_graph` OK (`max|diff|=0, mismatches=0,
+top1=8/8`, and with `PF_Q4_PIN_KEEP=1`); `check_arch_boundaries.py` clean;
+`check_kernel_coverage.py`: 243/243 unit-tested, only pre-existing stale
+`qsa_pool_store_launch` row fails.  Wall is neutral (hash-identical); the wins are 18.8 GiB pinned host + 2.2 GiB down
+store + 52 MiB ring released, 3.1 MiB steady device scratch, and clean teardown
+of ~119 MiB/card device + host scratch plus the 9.9 GiB bank planes.

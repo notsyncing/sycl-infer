@@ -10,6 +10,7 @@
 #include "device/device_profile.h"
 #include "device/device_select.h"
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -312,24 +313,39 @@ int cached_env(const char * name, int unset_value) {
     struct slot {
         const char * name;
         int val;
+        int found;
     };
     static std::mutex m;
-    static slot table[32];
-    static int used = 0;
+    // 256 slots: the old 32-entry table overflowed on the qwen4exp profile/env
+    // names and every later call took the mutex + getenv path.  Slots are
+    // immutable once published; readers scan lock-free (release/acquire on
+    // `used`) and only a first sighting takes the mutex, so per-launch
+    // profile_flag/profile_int no longer serialise hot host code.
+    static slot table[256];
+    static std::atomic<int> used{0};
+    const int n = used.load(std::memory_order_acquire);
+    for (int i = 0; i < n; i++) {
+        if (table[i].name == name || std::strcmp(table[i].name, name) == 0) {
+            return table[i].found ? table[i].val : unset_value;
+        }
+    }
     std::lock_guard<std::mutex> lk(m);
-    for (int i = 0; i < used; i++) {
-        if (std::strcmp(table[i].name, name) == 0) {
-            return table[i].val;
+    const int cur = used.load(std::memory_order_relaxed);
+    for (int i = 0; i < cur; i++) {
+        if (table[i].name == name || std::strcmp(table[i].name, name) == 0) {
+            return table[i].found ? table[i].val : unset_value;
         }
     }
     const char * e = si::env::str(name);
-    const int v = e ? std::atoi(e) : unset_value;
-    if (used < (int)(sizeof(table) / sizeof(table[0]))) {
-        table[used].name = name;
-        table[used].val = v;
-        used++;
+    const int val = e ? std::atoi(e) : unset_value;
+    const int found = e ? 1 : 0;
+    if (cur < (int)(sizeof(table) / sizeof(table[0]))) {
+        table[cur].name = name;
+        table[cur].val = val;
+        table[cur].found = found;
+        used.store(cur + 1, std::memory_order_release);
     }
-    return v;
+    return found ? val : unset_value;
 }
 
 int profile_int(const sycl::queue & q, const char * env_name, int profile_default) {

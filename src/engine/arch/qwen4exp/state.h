@@ -124,9 +124,19 @@ struct qwen4exp_state {
     bool q4_hotchk_done_ = false;
     // Decode forwards seen by the q4 path (PF_Q4_CPU_MISS's warm-up gate).
     uint32_t q4_dec_step_ = 0;
-    float * q4_spill_acc_ = nullptr;
     std::vector<uint64_t> q4_hist_pre_, q4_hist_dec_;
     size_t q4_hist_pre_pairs_ = 0, q4_hist_dec_pairs_ = 0;
+    // Per-device forward defaults resolved once in q4_alloc: profile_flag /
+    // profile_int take the env cache mutex and walk its table, and the layer
+    // loop used to re-resolve them for every layer, every token.
+    std::vector<char> q4_gs_on_, q4_info_on_, q4_gdnpre_on_, q4_hcq_on_;
+    std::vector<char> q4_mixer_fast_, q4_shfast_, q4_gdn_fuse_, q4_nsp_depth_, q4_ple_dev_, q4_down_tail_;
+    std::vector<char> q4_hc_q_ready_; // scratch per forward (prequantized HC down)
+    std::vector<int> q4_nsp_min_, q4_nsp_pf_, q4_attn_dec_ns_;
+    bool q4_dense_dnnl_dec_ = false;
+    std::vector<int32_t> q4_ple_idx_; // gather hash rows [R][ple_n_heads]
+    bool q4_ple_present_ = false; // PLE host state allocated; survives q4_destroy
+    // for the destructor's prefix-cache disk flush (sizes, not buffers, remain)
     float * q4_ple_hist_ = nullptr;
     int32_t * q4_ple_nhist_ = nullptr;
     float * q4_ple_emb_ = nullptr;
@@ -232,7 +242,6 @@ struct qwen4exp_state {
     std::vector<float *> q4_verify_hist_;  // [dev] [n][ng][gdn_per+conv_per]
     std::vector<float *> q4_verify_qsave_; // [dev] [ng][n][qkv_dim]
     std::vector<float *> q4_verify_convsave_; // [dev] [ng][2][qkv_dim] pre-verify window
-    float * q4_verify_logits_ = nullptr;   // device 0 [8][n_vocab]
     // pre-verify PLE history (host state): snapshot + restore for a partial accept
     std::vector<float> q4_verify_ple_hist_;
     std::vector<int32_t> q4_verify_ple_prev_;

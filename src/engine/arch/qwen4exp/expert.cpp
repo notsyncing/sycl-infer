@@ -37,16 +37,23 @@ q4_moe_plan q4_resolve_moe_plan(bool dec, const moe_t & moe, const qwen4exp_stat
     // build the kernel).  Resolved once per layer so the inner gate/up
     // and down branches reuse it.  The sub-option envs keep their
     // existing defaults.
-    p.grp_off = si::env::flag("PF_Q4_NOGRP") || si::env::flag("PF_Q4_NOGRP_DOWN");
-    p.grp_up_ok = !si::env::flag("PF_Q4_NOGRP") && !si::env::flag("PF_Q4_NOGRP_UP");
+    static const bool no_grp = si::env::flag("PF_Q4_NOGRP");
+    static const bool no_grp_down = si::env::flag("PF_Q4_NOGRP_DOWN");
+    static const bool no_grp_up = si::env::flag("PF_Q4_NOGRP_UP");
+    p.grp_off = no_grp || no_grp_down;
+    p.grp_up_ok = !no_grp && !no_grp_up;
     p.dpas_cap = si::dev::has_dpas_for_queue(qd);
     p.dpas_on = p.dpas_cap && si::dev::profile_flag(qd, "PF_Q4_DPAS",
                                                      si::dev::for_queue(qd).moe.dpas_expert != 0);
     p.dpas_down = p.dpas_on;
-    p.dpas_cb4 = si::env::i32("PF_Q4_DPAS_CB4", 1) != 0;
-    p.dpas_guq5 = si::env::i32("PF_Q4_DPAS_GUQ5", 0) != 0;
-    p.dpas_dn_on = si::env::i32("PF_Q4_DPAS_DN", 1) != 0;
-    p.dpas_dnq5 = si::env::i32("PF_Q4_DPAS_DNQ5", 1) != 0;
+    static const bool dpas_cb4 = si::env::i32("PF_Q4_DPAS_CB4", 1) != 0;
+    static const bool dpas_guq5 = si::env::i32("PF_Q4_DPAS_GUQ5", 0) != 0;
+    static const bool dpas_dn_on = si::env::i32("PF_Q4_DPAS_DN", 1) != 0;
+    static const bool dpas_dnq5 = si::env::i32("PF_Q4_DPAS_DNQ5", 1) != 0;
+    p.dpas_cb4 = dpas_cb4;
+    p.dpas_guq5 = dpas_guq5;
+    p.dpas_dn_on = dpas_dn_on;
+    p.dpas_dnq5 = dpas_dnq5;
     // The panel repack is a per-layer property (bank->q5sb); PF_Q4_Q5SB=0
     // selects the raw Q5_1 kernel for the A/B in the same binary.
     // Default off (see the startup gate): the repack does not pay for

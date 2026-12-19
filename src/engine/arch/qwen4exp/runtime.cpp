@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <unordered_set>
 
 namespace si {
 
@@ -73,11 +74,31 @@ void arch_ops_registry::q4_destroy(engine & e) {
         e.q4x_.q4_ple_raw_dev_ = -1;
         e.q4x_.q4_ple_key_bytes_ = 0;
     }
+    // Drain any deferred prefill / queued copies before releasing the buffers
+    // they read.  The generic destructor runs after this hook, so complete the
+    // prefilling here or it could submit against freed q4 buffers.
+    e.prefill_flush();
+    e.sync_all();
+    for (auto & uq : e.q4x_.q4_up_q_) {
+        if (uq) {
+            uq->wait();
+        }
+    }
+    // Recorded command graphs hold pointers into q4x_ buffers; drop them
+    // before those buffers are freed.
+    e.q4_dec_.clear();
+    e.q4_dec_ready_ = false;
+    e.q4_dec_state_ = 2;
+    e.q4_dec_phases_.clear();
+    e.md_dec_.clear();
+    e.vf_dec_.clear();
+    std::vector<const void *> host_freed;
     for (void * p : e.q4x_.q4_owned_) {
         std::free(p);
     }
     e.q4x_.q4_owned_.clear();
     for (void * p : e.q4x_.q4_host_usm_) {
+        host_freed.push_back(p);
         sycl::free(p, e.q);
     }
     e.q4x_.q4_host_usm_.clear();
@@ -170,6 +191,24 @@ void arch_ops_registry::q4_destroy(engine & e) {
         if (d.dpools) {
             sycl::free(d.dpools, qd);
         }
+        if (d.thist) {
+            sycl::free(d.thist, qd);
+        }
+        if (d.tpref) {
+            sycl::free(d.tpref, qd);
+        }
+        if (d.trem) {
+            sycl::free(d.trem, qd);
+        }
+        if (d.tcnt) {
+            sycl::free(d.tcnt, qd);
+        }
+        if (d.r_scores) {
+            sycl::free(d.r_scores, qd);
+        }
+        if (d.r_pools) {
+            sycl::free(d.r_pools, qd);
+        }
     }
     e.q4x_.qsa.dev.clear();
     for (auto & x : e.q4x_.qsa.aux) {
@@ -183,8 +222,142 @@ void arch_ops_registry::q4_destroy(engine & e) {
         if (x.sinfo) {
             sycl::free(x.sinfo, qd);
         }
+        for (int k = 0; k < 2; k++) {
+            if (x.dsel_stage[k]) {
+                sycl::free(x.dsel_stage[k], qd);
+            }
+        }
     }
     e.q4x_.qsa.aux.clear();
+    // ---- qwen4exp trunk/scratch allocations ---------------------------------
+    // These used to be left to process exit: an engine destroyed and rebuilt
+    // leaked ~119 MB of device scratch per card, the PLE host buffers
+    // (~118 MB pinned), the host fallback scratch and the bank's device
+    // planes.  Release them while the queues are
+    // alive and leave the generic act_set aliases null so ~engine's own loop
+    // does not double-free b.xn/b.gate.
+    auto qfree_for = [&](int d) -> sycl::queue & {
+        if (!e.multi_dev || d < 0 || d >= (int)e.dev_kind_.size() || e.dev_kind_[(size_t)d] == 1) {
+            return e.q;
+        }
+        return e.dev_queue(d);
+    };
+    for (size_t d = 0; d < e.q4x_.q4b_.size(); d++) {
+        qwen4exp_state::q4_bufs & b = e.q4x_.q4b_[d];
+        if (d < e.as_.size()) {
+            engine::act_set & a = e.as_[d];
+            if (a.qkv == b.xn) a.qkv = nullptr;
+            if (a.qbuf == b.xn) a.qbuf = nullptr;
+            if (a.partials == b.gate) a.partials = nullptr;
+            if (a.partials_dec == b.gate) a.partials_dec = nullptr;
+            if (a.conv_out == b.gate) a.conv_out = nullptr;
+        }
+        sycl::queue & qd = qfree_for((int)d);
+        auto fd = [&](auto * p) {
+            if (p) {
+                sycl::free(p, qd);
+            }
+        };
+        fd(b.res);
+        fd(b.res_alt);
+        fd(b.xn);
+        fd(b.gate);
+        fd(b.mixed);
+        fd(b.block);
+        fd(b.lo);
+        fd(b.inj);
+        fd(b.segs);
+        if (b.host_segs) {
+            sycl::free(b.host_segs, e.q);
+        }
+        fd(b.router_logits);
+        fd(b.router_ids);
+        fd(b.router_wts);
+        fd(b.info_dev);
+        fd(b.gdn_bg);
+        fd(b.hc_xq);
+        fd(b.hc_asa);
+        b = {};
+    }
+    e.q4x_.q4b_.clear();
+    for (size_t d = 0; d < e.q4x_.q4_up_stage_.size(); d++) {
+        if (e.q4x_.q4_up_stage_[d]) {
+            sycl::free(e.q4x_.q4_up_stage_[d], qfree_for((int)d));
+        }
+    }
+    e.q4x_.q4_up_stage_.clear();
+    // Bank layer planes are per device; a mirror layer's pointers are in
+    // q4_host_usm_ (already freed) and shared sm maps appear once per device.
+    {
+        std::vector<std::unordered_set<const void *>> seen(1 + e.q4x_.q4b_.size());
+        if (e.multi_dev && e.dev_kind_.size() + 1 > seen.size()) {
+            seen.resize(e.dev_kind_.size() + 1);
+        }
+        for (int il = 0; il < e.m.hp.n_layer && il < (int)e.q4x_.q4_bank_layer_.size(); il++) {
+            qwen4exp_state::q4_bank_t & b = e.q4x_.q4_bank_layer_[(size_t)il];
+            int d = e.multi_dev && il < (int)e.layer_dev_.size() ? e.layer_dev_[(size_t)il] : 0;
+            if (d < 0) d = 0;
+            if ((size_t)d + 1 > seen.size()) {
+                seen.resize((size_t)d + 1);
+            }
+            sycl::queue & qd = qfree_for(d);
+            auto release = [&](void * p) {
+                if (!p) {
+                    return;
+                }
+                for (const void * h : host_freed) {
+                    if (h == p) {
+                        return;
+                    }
+                }
+                if (seen[(size_t)d].insert(p).second) {
+                    sycl::free(p, qd);
+                }
+            };
+            release(b.g);
+            release(b.u);
+            release(b.d);
+            release(b.sm);
+            release(b.sm2);
+        }
+    }
+    e.q4x_.q4_bank_layer_.clear();
+    auto fh = [&](auto * p) {
+        if (p) {
+            sycl::free(p, e.q);
+        }
+    };
+    fh(e.q4x_.q4_host_res_);
+    fh(e.q4x_.q4_host_mix_);
+    fh(e.q4x_.q4_host_out_);
+    fh(e.q4x_.q4_moe_logits_);
+    fh(e.q4x_.q4_moe_wts_);
+    fh(e.q4x_.q4_moe_acc_);
+    fh(e.q4x_.q4_miss_acc_);
+    fh(e.q4x_.q4_moe_sh_);
+    fh(e.q4x_.q4_moe_shout_);
+    fh(e.q4x_.q4_moe_ids_);
+    e.q4x_.q4_host_res_ = e.q4x_.q4_host_mix_ = e.q4x_.q4_host_out_ = nullptr;
+    e.q4x_.q4_moe_logits_ = e.q4x_.q4_moe_wts_ = e.q4x_.q4_moe_acc_ = nullptr;
+    e.q4x_.q4_miss_acc_ = e.q4x_.q4_moe_sh_ = e.q4x_.q4_moe_shout_ = nullptr;
+    e.q4x_.q4_moe_ids_ = nullptr;
+    fh(e.q4x_.q4_ple_hist_);
+    fh(e.q4x_.q4_ple_nhist_);
+    fh(e.q4x_.q4_ple_emb_);
+    fh(e.q4x_.q4_ple_key_);
+    fh(e.q4x_.q4_ple_val_);
+    fh(e.q4x_.q4_ple_gate_);
+    fh(e.q4x_.q4_ple_a_);
+    fh(e.q4x_.q4_ple_b_);
+    fh(e.q4x_.q4_ple_prev_);
+    fh(e.q4x_.q4_ple_wdev_);
+    e.q4x_.q4_ple_hist_ = nullptr;
+    e.q4x_.q4_ple_nhist_ = nullptr;
+    e.q4x_.q4_ple_emb_ = e.q4x_.q4_ple_key_ = e.q4x_.q4_ple_val_ = nullptr;
+    e.q4x_.q4_ple_gate_ = e.q4x_.q4_ple_a_ = e.q4x_.q4_ple_b_ = nullptr;
+    e.q4x_.q4_ple_prev_ = nullptr;
+    e.q4x_.q4_ple_wdev_ = nullptr;
+    e.q4x_.q4_ple_wdev_ready_ = false;
     // moe_dpas.cpp keeps per-queue scratch keyed by the queue address; free it
     // while the queues are still alive (duplicates are safe - release is
     // idempotent).
@@ -299,7 +472,7 @@ void arch_ops_registry::q4_pc_serialize(engine & e, float * out, int st, int dep
     const hparams & hp = e.m.hp;
     const qwen4exp_hparams & qh = q4_hp(hp);
     float * w = out;
-    if (e.q4x_.q4_ple_hist_ && st >= 0 && (size_t)st < e.q4x_.q4_pc_ple_.size()) {
+    if (e.q4x_.q4_ple_present_ && st >= 0 && (size_t)st < e.q4x_.q4_pc_ple_.size()) {
         const int hist_rows = (qh.ple_conv - 1) * qh.ple_ngram;
         const int hc_dim = qh.hc_mult * hp.n_embd;
         const qwen4exp_state::q4_pc_ple_state & p = e.q4x_.q4_pc_ple_[(size_t)st];
@@ -345,7 +518,7 @@ void arch_ops_registry::q4_pc_deserialize(engine & e, const float * in, int st, 
     const hparams & hp = e.m.hp;
     const qwen4exp_hparams & qh = q4_hp(hp);
     const float * r = in;
-    if (e.q4x_.q4_ple_hist_) {
+    if (e.q4x_.q4_ple_present_) {
         const int hist_rows = (qh.ple_conv - 1) * qh.ple_ngram;
         const int hc_dim = qh.hc_mult * hp.n_embd;
         qwen4exp_state::q4_pc_ple_state & p = e.q4x_.q4_pc_ple_[(size_t)st];

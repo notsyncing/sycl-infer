@@ -306,10 +306,11 @@ void engine::qsa_idx_dev_ensure(int dev, int n_tok) {
 // `mixed` copy + host projection.
 void engine::qsa_early_indexer(int a, const layer_t & L, int dev, int mode, int n_tok, const step_info * inf,
                                const float * mixed) {
+    static const bool qsa_mix_unset = si::env::str("PF_QSA_MIX") == nullptr;
     const bool usable = q4x_.qsa.idx_dev && q4x_.qsa.early && q4x_.qsa.on && q4x_.qsa.devattn && mode == 0 && n_tok == 1 && a >= 0
                         && a < (int)q4x_.qsa.cache.size() && a < (int)q4x_.qsa.early_ev.size() && q4_layer(L).idx.ok()
                         && q4_layer(L).idx.q_proj.type == 30 && q4_layer(L).idx.k_proj.type == 30
-                        && std::getenv("PF_QSA_MIX") == nullptr;
+                        && qsa_mix_unset;
     const bool is_cpu_dev = multi_dev ? (dev_kind_[(size_t)dev] == 1) : cpu_mode;
     const hparams & hp = m.hp;
     const int slot = inf->slot[0];
@@ -664,8 +665,14 @@ void engine::qsa_apply_update(int a, const layer_t & L, int n_tok, const int * p
     // token's q is never scored, and the next token computes its own.
     // PF_QSA_IDX_DEV instead supplies iq (already normed+RoPEd) and the raw ik
     // from the device; the ring/pool/mirror update below is unchanged.
-    std::vector<float> iq((with_q && !iq_pre) ? (size_t)n_tok * inh * id : 0);
-    std::vector<float> ik(ik_pre ? 0 : (size_t)n_tok * id);
+    std::vector<float> & iq = q4x_.qsa.iq_scratch_;
+    std::vector<float> & ik = q4x_.qsa.ik_scratch_;
+    if (with_q && !iq_pre) {
+        iq.resize((size_t)n_tok * (size_t)inh * (size_t)id);
+    }
+    if (!ik_pre) {
+        ik.resize((size_t)n_tok * (size_t)id);
+    }
     if (!iq_pre || !ik_pre) {
         if (q4_layer(L).idx.k_proj.type == 30) {
             if (with_q && !iq_pre) {
@@ -1495,7 +1502,10 @@ bool engine::qsa_attention(int a, const layer_t & L, int dev, int n_tok, const s
     // sparse attention, so its copy is skipped while the selector is
     // dense-equivalent.
     bool need = false;
-    std::vector<int> posv((size_t)n_tok), slotv((size_t)n_tok);
+    std::vector<int> & posv = q4x_.qsa.pos_scratch_;
+    std::vector<int> & slotv = q4x_.qsa.slot_scratch_;
+    posv.resize((size_t)n_tok);
+    slotv.resize((size_t)n_tok);
     for (int i = 0; i < n_tok; i++) {
         const int row = inf->tpb == 1 ? i : i / inf->tpb;
         const int t = inf->tpb == 1 ? 0 : i % inf->tpb;
