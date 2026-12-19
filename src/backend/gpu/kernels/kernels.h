@@ -609,6 +609,17 @@ sycl::event q4_ple_conv_residual_launch(sycl::queue & q, const float * gated, co
                                         const int32_t * n_hist, const int32_t * rows, const int32_t * slots,
                                         const int32_t * poss, const int32_t * base_pos, int n_tok, int n_embd,
                                         int hc, int ngram, int kern, int hist_rows);
+// Single-launch n_tok==1 epilogue: one 256-thread work-group per stream runs
+// the gate, gated-norm and conv-residual arithmetic above in order, keeping
+// the current token's gated/normed rows in SLM.  Bit-identical outputs to the
+// three launches (same subgroup reductions and channel loop order).
+sycl::event q4_ple_apply_fused_launch(sycl::queue & q, const float * key, const float * hidden, const float * w_key,
+                                      const float * w_query, const float * value, const float * w_conv,
+                                      const float * conv_w, float * residual, float * gate, float * gated,
+                                      float * normed, const float * hist, const int32_t * n_hist,
+                                      const int32_t * rows, const int32_t * slots, const int32_t * poss,
+                                      const int32_t * base_pos, int n_tok, int n_embd, int hc, float eps,
+                                      int ngram, int kern, int hist_rows);
 // Bit-exact BF16 PLE projection on the device (M=1).  Raw GGUF bf16 weight rows
 // for key/value, float activation; output is bit-identical to the host AVX-512
 // dequant_sb(type 30) + dot_f32_avx512 path.  K must be a multiple of 256.
@@ -916,7 +927,10 @@ bool moe_router_launch(sycl::queue & q, const void * gate_inp, uint32_t gp_type,
                        const int8_t * sh_wg = nullptr, const uint16_t * sh_wgsc = nullptr,
                        const int8_t * sh_wu = nullptr, const uint16_t * sh_wusc = nullptr,
                        float * sh_out = nullptr, int sh_nseg = 0, int sh_K = 0,
-                       bool * shared_done = nullptr);
+                       bool * shared_done = nullptr, const int8_t * shd_w8 = nullptr,
+                       const uint16_t * shd_wsc = nullptr, float * shd_out = nullptr, const float * shd_x = nullptr,
+                       const float * shd_up = nullptr, int shd_nrows = 0, int shd_K = 0,
+                       bool * shared_down_done = nullptr);
 // Opt-in multi-partial softmax + top-k over PRECOMPUTED per-token logits.  The
 // single-work-group fused path in moe_router_launch is the default; this is only
 // called from there when PF_MOE_TOPK_SPLIT selects S in {2,4,8}.  `split <= 1`

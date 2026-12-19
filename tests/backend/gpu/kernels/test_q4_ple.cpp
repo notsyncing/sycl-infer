@@ -123,8 +123,18 @@ static void test_ple_bf16_gemv(queue & q) {
     };
     fill(wk, nk);
     fill(wv, nv);
+    setenv("PF_Q4_PLE_GEMV_WGS", "0", 1);
     si::q4_ple_bf16_gemv_launch(q, wk, wv, nk, nv, x, K, ok, ov);
     q.wait();
+    float * okp = shf((size_t)nk), * ovp = shf((size_t)nv);
+    setenv("PF_Q4_PLE_GEMV_WGS", "1", 1);
+    si::q4_ple_bf16_gemv_launch(q, wk, wv, nk, nv, x, K, okp, ovp);
+    q.wait();
+    unsetenv("PF_Q4_PLE_GEMV_WGS");
+    int pmis = 0;
+    for (int r = 0; r < nk; r++) pmis += std::memcmp(&ok[r], &okp[r], 4) != 0;
+    for (int r = 0; r < nv; r++) pmis += std::memcmp(&ov[r], &ovp[r], 4) != 0;
+    free(okp, q); free(ovp, q);
     std::vector<float> rk(nk), rv(nv);
     for (int r = 0; r < nk; r++) rk[r] = bf16_gemv_ref(wk + (size_t)r * K, x, K);
     for (int r = 0; r < nv; r++) rv[r] = bf16_gemv_ref(wv + (size_t)r * K, x, K);
@@ -182,11 +192,11 @@ static void test_ple_bf16_gemv(queue & q) {
             mh = std::max(mh, (double)std::fabs(ov[r] - hv[r]));
         }
     }
-    const bool okb = mism == 0 && (!host_avx512 || mismh == 0);
-    std::printf("%-32s n=%-5d mism=%d r512=%d h512=%d ref_host=%d max|diff|=%.3e d512=%.3e dhost=%.3e %s\n",
-                "q4_ple_bf16_gemv (bit-exact)", nk + nv, mism, mismhs, mismrefs, mismrefh, md, ms, mh,
+    const bool okb = mism == 0 && pmis == 0 && (!host_avx512 || mismh == 0);
+    std::printf("%-32s n=%-5d mism=%d pers=%d r512=%d h512=%d ref_host=%d max|diff|=%.3e d512=%.3e dhost=%.3e %s\n",
+                "q4_ple_bf16_gemv (bit-exact)", nk + nv, mism, pmis, mismhs, mismrefs, mismrefh, md, ms, mh,
                 okb ? "OK" : "FAIL");
-    if (mism || mismhs) {
+    if (mism || pmis || mismhs) {
         for (int which = 0; which < 2; which++) {
             const int nrows = which ? nv : nk;
             for (int r = 0; r < nrows; r++) {
@@ -281,6 +291,67 @@ static void test_tail_shdn_bit_exact(queue & q) {
     free(blk_new, q); free(res_new, q);
 }
 
+static void test_ple_apply_fused(queue & q) {
+    // n_tok == 1 fused epilogue vs the three separate launches: every output
+    // (gate, gated, normed, residual) must be bit-identical.
+    const int n_embd = 256, hc = 4, ngram = 2, kern = 4, hist_rows = 6, n_slots = 1;
+    const int hc_dim = hc * n_embd;
+    const float eps = 1e-6f;
+    auto rnd = [](int i) { return std::sin((float)i * 12.9898f + 1.234f) * 0.5f; };
+    auto sh = [&](size_t n) { return malloc_shared<float>(n, q); };
+    float * key = sh((size_t)hc * n_embd), *hid = sh((size_t)hc * n_embd);
+    float * wk = sh((size_t)hc * n_embd), *wq = sh((size_t)hc * n_embd);
+    float * value = sh((size_t)n_embd), *wconv = sh((size_t)hc * n_embd), *cw = sh((size_t)kern * hc_dim);
+    float * hist = sh((size_t)n_slots * hist_rows * hc_dim);
+    for (int i = 0; i < hc * n_embd; i++) {
+        key[i] = rnd(i + 1);
+        hid[i] = rnd(i + 900);
+        wk[i] = 0.5f + rnd(i + 7) * 0.1f;
+        wq[i] = 0.5f + rnd(i + 70) * 0.1f;
+        wconv[i] = 0.5f + rnd(i + 600) * 0.2f;
+    }
+    for (int i = 0; i < n_embd; i++) value[i] = rnd(i + 300);
+    for (int i = 0; i < kern * hc_dim; i++) cw[i] = rnd(i + 700) * 0.5f;
+    for (int i = 0; i < n_slots * hist_rows * hc_dim; i++) hist[i] = rnd(i + 1000) * 0.2f;
+    auto si32 = [&](size_t n) { return malloc_shared<int32_t>(n, q); };
+    int32_t * nhist = si32(1), *slots = si32(1), *poss = si32(1), *base = si32(1);
+    nhist[0] = 2; slots[0] = 0; poss[0] = 5; base[0] = 5;
+    const size_t nres = (size_t)hc_dim;
+    std::vector<float> res0(nres);
+    for (size_t i = 0; i < nres; i++) res0[i] = rnd((int)i + 1100) * 0.1f;
+    float * res_ref = sh(nres), * res_new = sh(nres);
+    float * gate_ref = sh(hc), * gate_new = sh(hc);
+    float * gated_ref = sh((size_t)hc_dim), * gated_new = sh((size_t)hc_dim);
+    float * norm_ref = sh((size_t)hc_dim), * norm_new = sh((size_t)hc_dim);
+    for (size_t i = 0; i < nres; i++) { res_ref[i] = res0[i]; res_new[i] = res0[i]; }
+    si::q4_ple_gate_launch(q, key, hid, wk, wq, gate_ref, nullptr, 1, n_embd, hc, eps);
+    si::q4_ple_gated_norm_launch(q, value, gate_ref, wconv, gated_ref, norm_ref, nullptr, 1, n_embd, hc, eps);
+    si::q4_ple_conv_residual_launch(q, gated_ref, norm_ref, cw, res_ref, hist, nhist, nullptr, slots, poss, base, 1,
+                                    n_embd, hc, ngram, kern, hist_rows);
+    si::q4_ple_apply_fused_launch(q, key, hid, wk, wq, value, wconv, cw, res_new, gate_new, gated_new, norm_new, hist,
+                                  nhist, nullptr, slots, poss, base, 1, n_embd, hc, eps, ngram, kern, hist_rows);
+    q.wait();
+    int bad = 0;
+    double md = 0;
+    auto cmp = [&](const float * a, const float * b, size_t n) {
+        for (size_t i = 0; i < n; i++) {
+            if (std::memcmp(&a[i], &b[i], 4) != 0) bad++;
+            md = std::max(md, (double)std::fabs(a[i] - b[i]));
+        }
+    };
+    cmp(gate_ref, gate_new, (size_t)hc);
+    cmp(gated_ref, gated_new, (size_t)hc_dim);
+    cmp(norm_ref, norm_new, (size_t)hc_dim);
+    cmp(res_ref, res_new, nres);
+    std::printf("%-32s n=%d bad=%d max|diff|=%.3e %s\n", "q4_ple_apply_fused", n_embd, bad, md,
+                bad ? "FAIL" : "OK");
+    if (bad) g_fail++;
+    free(key, q); free(hid, q); free(wk, q); free(wq, q); free(value, q); free(wconv, q); free(cw, q);
+    free(hist, q); free(nhist, q); free(slots, q); free(poss, q); free(base, q); free(res_ref, q);
+    free(res_new, q); free(gate_ref, q); free(gate_new, q); free(gated_ref, q); free(gated_new, q);
+    free(norm_ref, q); free(norm_new, q);
+}
+
 int main() {
     queue q{gpu_selector_v, property::queue::in_order()};
     const int n_tok = 4, n_embd = 16, hc = 2, ngram = 2, kern = 4;
@@ -331,6 +402,7 @@ int main() {
     chk("q4_ple_gated_norm normed", dnorm, rnorm, n_tok * hc_dim, 1e-4);
     chk("q4_ple_conv_residual", dres, rres, n_tok * hc_dim, 1e-4);
 
+    test_ple_apply_fused(q);
     test_tail_shdn_bit_exact(q);
     test_ple_bf16_gemv(q);
 

@@ -270,6 +270,9 @@ static const profile iris_xe = {
         // unmeasured cards keep the three-launch path.
         .gdn_mega = 0,
         .gdn_mega_wgs = 0,
+        .router_fuse = 0,
+        .ple_fuse = 0,
+        .ple_gemv_wgs = 0,
     },
 };
 

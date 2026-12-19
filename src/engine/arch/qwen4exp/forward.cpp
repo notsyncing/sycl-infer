@@ -2888,9 +2888,12 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
     static const bool fuse_shdn_c = si::env::i32("PF_Q4_FUSE_SHDN", 0) != 0;
     auto shared_gemms = [&](int d, const layer_t & L, int ntok, float * mixed, moe_act & A,
                             std::vector<sh_ev> * evs, bool allow_defer, bool * deferred,
-                            bool gateup_done = false) -> bool {
+                            bool gateup_done = false, bool down_done = false) -> bool {
         if (deferred) {
             *deferred = false;
+        }
+        if (down_done) {
+            return true;
         }
         dnnl_gemm * D = dnnl_for(d);
         if (!D || !D->has_weight(L.ffn_gate.data) || !D->has_weight(L.ffn_up.data)
@@ -3147,7 +3150,20 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                 si::logf("[q4pleg] dev=%d key=%.4f val=%.4f total=%.4f ms\n", dev, kdur(0, 1), kdur(1, 2),
                         kdur(0, 2));
             }
+            // Persistent staging arrays (sized R in q4_alloc): the recorded
+            // conv kernel reads them by pointer, and the direct path no longer
+            // allocates two vectors per token.  Filled before the epilogue so
+            // the fused gate/norm/conv launch and the history save share them.
+            int32_t * const cslots = q4x_.ple_slots_.data();
+            int32_t * const cposs = q4x_.ple_poss_.data();
+            for (int i = 0; i < n_tok; i++) {
+                cslots[i] = slot_of(i);
+                cposs[i] = pos_of(i);
+            }
             const float * wyk = nullptr, *wyq = nullptr, *wyc = nullptr, *wcv = nullptr;
+            bool ple_fused = false;
+            int32_t * const cbase = q4x_.ple_basepos_.data();
+            const int ple_hr = (q4_hp(hp).ple_conv - 1) * q4_hp(hp).ple_ngram;
             if (ple_adev) {
                 if (!q4x_.q4_ple_wdev_ready_) {
                     const size_t cd = (size_t)hc_dim;
@@ -3163,23 +3179,36 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                 wyq = wyk + hc_dim;
                 wyc = wyq + hc_dim;
                 wcv = wyc + hc_dim;
-                q4_ple_gate_launch(DQ(dev), q4x_.q4_ple_key_, b.res, wyk, wyq, q4x_.q4_ple_gate_, nullptr, n_tok,
-                                   n_embd, hc, hp.rms_eps);
+                for (int i = 0; i < n_tok; i++) {
+                    int g = 0;
+                    for (int jj = 0; jj < i; jj++) {
+                        if (cslots[jj] == cslots[i]) {
+                            g++;
+                        }
+                    }
+                    cbase[i] = cposs[i] - g;
+                }
+                const si::dev::profile & ple_dp = si::dev::for_queue(DQ(dev));
+                const bool ple_fuse_on = si::dev::profile_flag(
+                        DQ(dev), "PF_Q4_PLE_FUSE", ple_dp.decode.ple_fuse != 0);
+                if (ple_fuse_on && n_tok == 1
+                    && (size_t)n_embd * 8 + 256 <= (size_t)ple_dp.slm.budget_bytes / 2) {
+                    q4_ple_apply_fused_launch(DQ(dev), q4x_.q4_ple_key_, b.res, wyk, wyq, q4x_.q4_ple_val_, wyc, wcv,
+                                              b.res, q4x_.q4_ple_gate_, q4x_.q4_ple_a_, q4x_.q4_ple_b_,
+                                              q4x_.q4_ple_hist_, q4x_.q4_ple_nhist_, nullptr, cslots, cposs,
+                                              cbase, n_tok, n_embd, hc, hp.rms_eps, q4_hp(hp).ple_ngram,
+                                              q4_hp(hp).ple_conv, ple_hr);
+                    ple_fused = true;
+                } else {
+                    q4_ple_gate_launch(DQ(dev), q4x_.q4_ple_key_, b.res, wyk, wyq, q4x_.q4_ple_gate_, nullptr, n_tok,
+                                       n_embd, hc, hp.rms_eps);
+                }
             } else {
                 cpu_q4_ple_gate(q4x_.q4_ple_key_, q4x_.q4_host_res_, q4_layer(L).ple.norm_key,
                                 q4_layer(L).ple.norm_query, q4x_.q4_ple_gate_, nullptr, n_tok, n_embd, hc, hp.rms_eps);
             }
             const double pl_ga = plef ? now_ms() : 0.0;
             dbg_stats("ple_gate", dev, q4x_.q4_ple_gate_, (size_t)n_tok * hc, 0);
-            // Persistent staging arrays (sized R in q4_alloc): the recorded
-            // conv kernel reads them by pointer, and the direct path no longer
-            // allocates two vectors per token.
-            int32_t * const cslots = q4x_.ple_slots_.data();
-            int32_t * const cposs = q4x_.ple_poss_.data();
-            for (int i = 0; i < n_tok; i++) {
-                cslots[i] = slot_of(i);
-                cposs[i] = pos_of(i);
-            }
             // Prefix cache: the PLE history is host state the device checkpoint
             // pool cannot hold.  Keep the pre-call copy so q4_pc_ple_store can
             // rebuild the history at every block boundary this chunk completes
@@ -3199,22 +3228,14 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                                        q4x_.q4_ple_prev_ + (size_t)slot0 * 8 + (q4_hp(hp).ple_ngram - 1));
             }
             if (ple_adev) {
-                const int hr = (q4_hp(hp).ple_conv - 1) * q4_hp(hp).ple_ngram;
-                int32_t * const cbase = q4x_.ple_basepos_.data();
-                for (int i = 0; i < n_tok; i++) {
-                    int g = 0;
-                    for (int jj = 0; jj < i; jj++) {
-                        if (cslots[jj] == cslots[i]) {
-                            g++;
-                        }
-                    }
-                    cbase[i] = cposs[i] - g;
+                const int hr = ple_hr;
+                if (!ple_fused) {
+                    q4_ple_gated_norm_launch(DQ(dev), q4x_.q4_ple_val_, q4x_.q4_ple_gate_, wyc,
+                                             q4x_.q4_ple_a_, q4x_.q4_ple_b_, nullptr, n_tok, n_embd, hc, hp.rms_eps);
+                    q4_ple_conv_residual_launch(DQ(dev), q4x_.q4_ple_a_, q4x_.q4_ple_b_, wcv, b.res,
+                                                q4x_.q4_ple_hist_, q4x_.q4_ple_nhist_, nullptr, cslots, cposs,
+                                                cbase, n_tok, n_embd, hc, q4_hp(hp).ple_ngram, q4_hp(hp).ple_conv, hr);
                 }
-                q4_ple_gated_norm_launch(DQ(dev), q4x_.q4_ple_val_, q4x_.q4_ple_gate_, wyc,
-                                         q4x_.q4_ple_a_, q4x_.q4_ple_b_, nullptr, n_tok, n_embd, hc, hp.rms_eps);
-                q4_ple_conv_residual_launch(DQ(dev), q4x_.q4_ple_a_, q4x_.q4_ple_b_, wcv, b.res,
-                                            q4x_.q4_ple_hist_, q4x_.q4_ple_nhist_, nullptr, cslots, cposs,
-                                            cbase, n_tok, n_embd, hc, q4_hp(hp).ple_ngram, q4_hp(hp).ple_conv, hr);
                 // the host hist update (loop 4) reads normed (q4_ple_b_) on the
                 // host, so the conv must have completed first.  A recorded
                 // phase defers it to the per-step epilogue (q4_ple_commit).
@@ -3846,6 +3867,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             bool sgate_ready = false;
             bool down_tail_fused = false;
             bool sh_gateup_done = false;
+            bool sh_down_done = false;
             if (host_router_flag) {
                 to_host(dev, q4x_.q4_host_mix_, b.mixed, (size_t)n_tok * n_embd * sizeof(float));
                 cpu_moe_route(q4x_.q4_host_mix_, n_embd, L.moe.gate_inp, L.moe.gate_inp_type, n_tok, n_embd, hp.n_expert, k,
@@ -3862,8 +3884,10 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                 // shared_gemms path would accept; shared_done reports whether
                 // the decode-fused branch actually consumed it.
                 bool want_rsh = false;
+                bool want_rd = false;
                 const int8_t * rsh_wg = nullptr, * rsh_wu = nullptr;
-                const uint16_t * rsh_wgsc = nullptr, * rsh_wusc = nullptr;
+                const int8_t * rsh_dw8 = nullptr;
+                const uint16_t * rsh_wgsc = nullptr, * rsh_wusc = nullptr, * rsh_dwsc = nullptr;
                 if (shrou_c && shfuse && mode == 0 && n_tok == 1 && !abl_nosh
                     && !no_shgpu_flag && shover_flag && !i8_nogemv_c && !is_cpu(dev) && fuse_rtq
                     && !host_router_flag && hp.n_ff > 0 && (n_embd % 32) == 0) {
@@ -3884,6 +3908,11 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                             && gK == n_embd && uK == n_embd && gN == hp.n_ff && uN == hp.n_ff && rsh_wg
                             && rsh_wu && rsh_wgsc && rsh_wusc) {
                             want_rsh = true;
+                            int dK = 0, dN = 0;
+                            if (RD->weight_i8_group_planes(L.ffn_down.data, &rsh_dw8, &rsh_dwsc, &dK, &dN)
+                                && dK == hp.n_ff && dN == n_embd && rsh_dw8 && rsh_dwsc) {
+                                want_rd = true;
+                            }
                         }
                     }
                 }
@@ -3895,7 +3924,10 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                             want_rsh ? rsh_wg : nullptr, want_rsh ? rsh_wgsc : nullptr,
                             want_rsh ? rsh_wu : nullptr, want_rsh ? rsh_wusc : nullptr,
                             want_rsh ? A.sh : nullptr, want_rsh ? hp.n_ff : 0, want_rsh ? n_embd : 0,
-                            &sh_gateup_done);
+                            &sh_gateup_done, want_rd ? rsh_dw8 : nullptr, want_rd ? rsh_dwsc : nullptr,
+                            want_rd ? A.shout : nullptr, want_rd ? A.sh : nullptr,
+                            want_rd ? (A.sh + hp.n_ff) : nullptr, want_rd ? n_embd : 0, want_rd ? hp.n_ff : 0,
+                            &sh_down_done);
                 } else {
                     moe_router_launch(qd, wptr(dev, L.moe.gate_inp), L.moe.gate_inp_type, b.mixed, n_embd, n_tok,
                                       n_embd, hp.n_expert, k, A.logits, ids_out, A.wts, nullptr, 0, nullptr, nullptr,
@@ -4542,7 +4574,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                     const bool allow_defer =
                             fuse_shdn_c && fuse_ffn && !abl_noexp && mode == 0 && n_tok == 1;
                     sh_pre = shared_gemms(dev, L, n_tok, b.mixed, A, shtime ? &sh_evs : nullptr, allow_defer,
-                                          &sh_dn_deferred, sh_gateup_done);
+                                          &sh_dn_deferred, sh_gateup_done, sh_down_done);
                 }
                 // Wait for the gate/up (+ slot map) H2D here, not before
                 // quant_x: the CSR + activation-quantisation kernels were

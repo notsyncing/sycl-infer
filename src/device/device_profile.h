@@ -508,6 +508,24 @@ struct profile {
         // fields zero and falls back to the three-launch path.
         int gdn_mega;
         int gdn_mega_wgs;
+        // Round-12 qwen4exp decode: fold the shared expert's gate/up + gate
+        // dot into the router-logits launch (extra 256-thread work-groups) and
+        // the shared down projection into the router selection launch (extra
+        // work-groups hidden under the single selection WG).  Bit-identical
+        // arithmetic per output row; env PF_Q4_ROUTER_FUSE overrides.  Measured
+        // on the A770; 0 on the other cards until swept.
+        int router_fuse;
+        // Round-12 PLE decode epilogue: one 256-thread work-group per stream
+        // runs gate -> gated-norm -> conv-residual with the current token's
+        // gated/normed rows kept in SLM (same reductions/order, bit-identical
+        // to the three kernels; saves 2 launches and two host-USM reads).
+        // Measured on the A770; 0 on the other cards until swept.
+        int ple_fuse;
+        // Round-12 persistent grid for the bit-exact BF16 PLE projection
+        // (rows_key + rows_val rows): one persistent 256-thread work-group
+        // grid loops row tiles; A770 512 WGs (probe 0.240 ->0.201 ms, 42 MB),
+        // 0 keeps the original one-tile-per-WG grid.
+        int ple_gemv_wgs;
     } decode;
 };
 

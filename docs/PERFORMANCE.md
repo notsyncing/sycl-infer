@@ -3441,3 +3441,95 @@ stays on the measured round-11 schedule (no nsp change is bit-exact).
 declared kernels unit-tested with only the pre-existing stale
 `qsa_pool_store_launch` row failing.  Default (mega off) streams hash
 unchanged at depth 512 direct and graph.
+
+## 18. qwen4exp round-12 — launch audit + fused router/shared and PLE epilogue/persistent BF16 GEMV (2026-12-20)
+
+2x Arc A770 16 GB, AOT Release `acm-g10`, oneDNN 2026.1, model
+`Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf`, layer map
+`0-19:gpu.0,20-39:gpu.1`, env `PF_PREFIX_CACHE=0 PF_HEAD_U4=0 PF_MOE_DOWN_I8=0`,
+`bench_tg <gguf> {512,1024} 32 2`, one process/cell, `flock /tmp/kilo_gpu.lock`.
+All cells bit-exact: depth512 `d9dad41601e82183`, depth1024 `0d2b24dad5e83d3f`.
+
+**Fresh launch audit (merged round-11 tree, UR tracing layer on a direct
+`benchtg` `ntok=1 - ntok=0` pair, depth 8, one token of decode):** 596
+kernel launches/token.  Scope-owned launches were 3/layer for the router and
+shared expert (120): router logits (321 WGs x 32 threads = 321 warps, one
+warp per expert + 64 1-warp quant WGs + 1 gate warp), router softmax/top-k/CSR
+(WG0 + 64 shared gate/up WGs x 256 threads), and the shared-down fast GEMV
+launch (64 WGs x 1024).  PLE was 4 launches on layer 1 (3 epilogue launches:
+gate, gated-norm, conv-residual + the BF16 key/value GEMV).  The rest was
+sibling HC/GDN/attention/embed plus the routed gate/up (40: 24 u4 bank + 8
+cb4 + 8 Q5_K raw grouped) and routed down/tail (40: 32 Q5_K + 8 Q6_K hoist)
+launches, and the LM-head small tail.
+
+Scope audit:
+
+| stage (old default) | grid / resident warps | old device / timeline |
+|---|---|---|
+| router logits + quant + gate | 321 WGs x 32 threads = 321 warps (7.8% of 4096) | ~17-20 us/layer (~0.7-0.8 ms/token) |
+| router selection + shared gate/up | 1 selection WG (8 warps) + 64 WGs x 256 (512 warps, hidden) | ~18.8 us/layer (~0.75 ms/token; selection serial, shared work hidden) |
+| shared down (fast grouped-int8) | 64 WGs x 1024 = 2048 warps (50%) | ~8.3 us/layer (~0.33 ms/token), separate launch |
+| PLE BF16 key/value GEMV | 640 WGs x 256 = 5120 warps (1.25 waves), 42 MB | 0.240 ms/layer-1 probe |
+| PLE epilogue (gate/norm/conv) | 4 WGs x 256 + range conv, 3 launches | 36.2 us/layer-1 probe |
+| LM head split | 124160 rows/half per card, full occupancy | ~0.75-0.8 ms/token, ~339 GB/s of 376 GB/s peak |
+| head small tail (HC norm/mix/silu) | 256-1024 threads | <0.04 ms/token |
+
+**Shipped:**
+
+* **Two-launch router/shared decode fusion** (`decode.router_fuse`, A770 1 /
+  Iris Xe & Arc 140V 0, env `PF_Q4_ROUTER_FUSE`; bit-exact).  Launch 1
+  (`moe_router_logits_shared_decode<RT>`, 105 WGs x 256 = 840 warps) runs
+  router logits (one 32-lane sub-group per expert), the 64 activation-quant
+  groups, the shared gate dot and the shared-expert gate/up GEMV concurrently.
+  Launch 2 (`moe_router_softmax_topk_shdown<256>`, 129 WGs x 256 = 1032 warps)
+  runs the exact 256-thread selection WG0 while 128 work-groups compute the
+  shared-expert down projection (2 rows/warp), hiding it under selection.  No
+  grid barrier or cooperative launch is used: a kernel boundary is the only
+  ordering needed (launch 1 produces logits and A.sh; launch 2 consumes them).
+  Every kernel body copies the old arithmetic/reduction/accumulation order:
+  `test_moe_kernels` `router_fused` compares logits, ids, wts, CSR, quant and
+  shared gate/up/down bit-for-bit (`bad=0`) against the three-launch path.
+  Decode launches/token 596 -> 554 (-42: 40 router launch + 2 PLE epilogue);
+  final same-session A/B old (`PF_Q4_ROUTER_FUSE=0 PF_Q4_PLE_FUSE=0
+  PF_Q4_PLE_GEMV_WGS=0`) vs default (best/mean, hashes unchanged):
+  depth-512 direct 17.8/17.9 -> 17.4/17.5, graph 17.4/17.8 -> 17.2/17.5;
+  depth-1024 direct 18.0/18.1 -> 17.6/17.8, graph 17.6/18.2 -> 17.3/17.8
+  ms/token.  Router-only at depth-1024 direct measured 17.6/17.9 (i.e. the
+  router fusion carries most of the 0.3-0.4 ms; the PLE pieces are ~0.0-0.1).
+* **Persistent BF16 PLE projection grid** (`decode.ple_gemv_wgs`: A770 512,
+  Iris Xe/Arc 140V 0; env `PF_Q4_PLE_GEMV_WGS`, 0 disables).  The old
+  640-WG grid is 1.25 waves at the 35B shape; the persistent grid loops rows
+  over 512 WGs with the same lane/r-order and reduction tree.  Probe 0.240 ->
+  0.201 ms (-16%); `test_q4_ple` runs env 0 vs 1 bit-identical (`pers=0
+  max|diff|=0`).  End-to-end contribution is ~0.02 ms/token (within the table
+  deltas above).
+* **Fused n_tok==1 PLE epilogue** (`decode.ple_fuse`, A770 1 / others 0, env
+  `PF_Q4_PLE_FUSE`; bit-exact).  One 256-thread work-group per stream runs
+  gate -> gated-norm -> conv-residual in order with the current token's
+  gated/normed rows in SLM, saving two launches and host-USM reads.
+  `test_q4_ple` `q4_ple_apply_fused` compares gate/gated/normed/residual
+  bit-for-bit (`bad=0`).  Isolated device probe 36.2 -> 40.1 us (the single WG
+  serialises the 8 channels/thread conv), so end-to-end is neutral; kept for
+  the two eliminated launches and CPU work removal.
+
+**Rejected/explored (not shipped):** single cooperative launch merging the two
+router/shared launches with a software grid barrier (would need guaranteed
+co-residency of >=129 256-thread WGs and wider selection barriers; the two-
+launch split already removes 40 launches/layer-group without that risk);
+split-K router logits (changes the fixed 32-lane K chain / fp order, not
+bit-exact; round-10/11 prefetch/loader/tile experiments were neutral/rejected);
+head small-kernel fusion (HC norm + silu + mix are <0.04 ms total and the
+split head is at bandwidth peak); split-K/M-bucket variants not retried.
+
+Tests: `test_dev_profile` pins `decode.router_fuse`, `decode.ple_fuse` and
+`decode.ple_gemv_wgs` on all three profiles (+ unknown); `test_model_profile`
+and `test_arch_ops` OK; `test_q4_ple` (fused bit-exact + persistent env 0/1
+bit-exact `pers=0 max|diff|=0`); `test_moe_kernels` `router_fused`
+bit-identical (logits/ids/wts/CSR/quant/sh gate+up/sh down) and `router_shared`
+OK; `test_forward` 35B OK; `test_q4_graph` 35B map `0-16:gpu.0,17-39:gpu.1`
+depth128 `max|diff|=0 mismatches=0 top1=8/8` (3 graph phases);
+`test_decode_vs_prefill` 35B map `0-19/20-39` all 8 length cases OK (margins
+3.4-11.9); `test_sched` 20/20 decode rows moved and the same pre-existing
+2/4 four-sequence prefill-oracle result as round-11; boundaries clean;
+coverage 245/245 declared kernels unit-tested with only the pre-existing stale
+`qsa_pool_store_launch` row.

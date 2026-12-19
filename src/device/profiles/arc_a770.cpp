@@ -275,6 +275,12 @@ static const profile arc_a770 = {
         // remains the measured resident 64-WG shape.
         .gdn_mega = 0,
         .gdn_mega_wgs = 64,
+        // Round-12: router logits + shared gate/up folded into one launch and
+        // router selection + shared down into one launch (bit-identical; A770
+        // depth-512/1024 decode A/B in docs/PERFORMANCE.md section 18).
+        .router_fuse = 1,
+        .ple_fuse = 1,
+        .ple_gemv_wgs = 512,
     },
 };
 
