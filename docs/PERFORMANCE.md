@@ -2749,3 +2749,77 @@ top1=8/8`, and with `PF_Q4_PIN_KEEP=1`); `check_arch_boundaries.py` clean;
 `qsa_pool_store_launch` row fails.  Wall is neutral (hash-identical); the wins are 18.8 GiB pinned host + 2.2 GiB down
 store + 52 MiB ring released, 3.1 MiB steady device scratch, and clean teardown
 of ~119 MiB/card device + host scratch plus the 9.9 GiB bank planes.
+### Round-9 decode: single-token GDN recurrence and HC-down scale staging (2026-12-19, qwen4exp 35B decode)
+
+Setup identical to Round-8: 2x Arc A770 16 GB, AOT Release
+(`-DSYCL_INFER_AOT=ON -DSYCL_INFER_AOT_DEVICE=acm-g10
+-DDNNL_ROOT=/opt/intel/oneapi/dnnl/2026.1`), model
+`Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf`, layer map
+`0-19:gpu.0,20-39:gpu.1`, env
+`PF_PREFIX_CACHE=0 PF_HEAD_U4=0 PF_MOE_DOWN_I8=0` (graph off unless noted),
+harness `dev/bench_tg.cpp` linked against `build-aot/libsycl_infer_core.a`,
+one process per cell under `flock /tmp/kilo_gpu.lock`, reps 5, box under
+shared load (~14-19) but stream-stable.  Both changes are bit-exact and stream
+hashes are unchanged.
+
+| cell | direct graph=0 best / mean ms/tok | graph=1 best / mean | hash |
+|---|---:|---:|---|
+| depth 512 default | 20.2 / 20.3 | 20.0 / 20.2 | `d9dad41601e82183` |
+| depth 512 `PF_GDN_SINGLE=0` | 21.4 / 21.5 | - | `d9dad41601e82183` |
+| depth 512 `PF_Q4_HCDN_META=0` | 20.3 / 20.4 | - | `d9dad41601e82183` |
+| depth 1024 default | 20.5 / 20.7 | 20.1 / 20.4 | `0d2b24dad5e83d3f` |
+| depth 1024 `PF_GDN_SINGLE=0` | 21.6 / 21.8 | - | `0d2b24dad5e83d3f` |
+| depth 1024 `PF_Q4_HCDN_META=0` | 20.6 / 20.8 | - | `0d2b24dad5e83d3f` |
+
+Previous baseline in the same harness: 21.3-21.4 ms/tok at depth 512 and
+21.8 ms/tok at depth 1024 (graph best ~20.6).  Both new switches are default
+on in all three device profiles (`decode.gdn_single`, `decode.hcdn_meta`,
+env `PF_GDN_SINGLE` / `PF_Q4_HCDN_META`), pinned in `test_dev_profile`.
+
+What shipped:
+
+* **Single-token GDN recurrence template** (`gdn_f4_shared_kernel<C, WPW,
+  PRECOMP, SINGLE>` in `src/backend/gpu/kernels/gdn.cpp`).  The shared-qk
+  decode recurrence had a runtime `for (t < n_real)` trip count; the compiler
+  could not unroll it and the state/address live ranges stayed loop-carried.
+  A warmed AOT microbench of the exact body: runtime-trip with runtime geometry
+  38.8 us, compile-time single token with runtime geometry 18.96 us, const
+  geometry+single 17.47 us, simple no-info/no-loop 16.2 us.  `gdn_launch`
+  dispatches `SINGLE` for `n_rows == 1 && row0 == 0 && nreal_arg == 1 &&
+  tpb_arg == 1` (plain decode); `head_dim` is `constexpr 128` inside the
+  shared kernel (its launcher condition).  Warmed library probe (300 reps):
+  GDN recurrence 39.4 -> 23.6 us/layer, full GDN 3-kernel sequence 172.6 ->
+  151.9 us/layer; full decode -1.1 to -1.3 ms/token.  Bit-exact: unit test
+  `test_gdn_single` checks output+state vs a scalar reference and the
+  `PF_GDN_SINGLE` off/on arms (`max|diff| = 0`).
+* **HC-down coalesced SLM weight-scale staging** (`hc_down_quant_impl<META>`
+  in `src/backend/gpu/kernels/q4exp.cpp`).  The direct g-major `wsc[g*256+row]`
+  read is one cache line per lane across `g`; staging the 8x256 f16 scales in
+  SLM coalesced before the existing exchange barrier (4 KB SLM, no extra
+  barrier) measured 15.62 -> 13.11 us/call in the warm microbench.  Bit-exact
+  (same `(q0+q1)+(q2+q3)` exchange, accumulation order and reduction);
+  `test_q4_hc_prequant` runs both `PF_Q4_HCDN_META` arms with 0 diff.  Full
+  decode -0.1 to -0.2 ms/token (80 calls/token).
+
+Fresh warm kernel attribution (35B decode geometry; `probe_r9` 300 reps after
+0.3 s GPU warm-up, one launch's async wall includes submission; small kernels
+are submit-bound in the library probe): GDN conv/qkv GEMV 88.55 us, recurrence
+23.62, gated_norm+quant+ssm_out 34.01, GDN total 151.9 us/layer x 30 =
+4.56 ms; attention qkv 68.55, qk_norm_rope 18.50, core+combine 60.15 (d512
+nsp48), wo 31.04 = 178.2 us/layer x 10 = 1.78 ms; HC down 13.11 us (warm
+micro) x 80 = 1.05 ms, HC up+mix+inject ~13-18 us and combine+norm+quant
+~5-17 us (probe submit-bound).  The rest of the 20.2 ms direct cell is routed
++ shared experts, LM head, PLE and embed.
+
+Rejected/neutral in this scope (details in design 18 §15): HC up XOR
+reduction (not bit-exact: 4370/258 diffs, same 12.27 us speed); HC up weight
+prefetch (bit-exact, micro 12.16 -> 11.39 us, full decode neutral 20.2/20.3
+vs 20.2/20.3); HC down RB4/W8 (13.38 vs 13.11 us staged); grouped-int8 GEMV
+prefetch before the quantizer barrier (isolated direct 82.1 -> 80.0 us but
+full decode regressed 20.3 -> 21.6 ms, reverted); compile-time `ng=64`
+(83.51 vs 83.53 us); GDN geometry sweeps (WPW16/WPW4/no-SLM within noise or
+worse; full decode `PF_GDN_WG=16` 22.4, `=4` 26.6, `PF_GDN_VEC=0` 33.4 ms/tok);
+attention nsp schedule (d1024 nsp80 73.9 vs nsp64 82.0 us but depth-div
+change shifts other depths, ~0.06 ms ceiling); `qk_norm_rope` constexpr
+head_dim (12.05 -> 8.91 us micro, ~0.03 ms ceiling, not worth doubling kernel
+instantiations).

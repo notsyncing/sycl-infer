@@ -603,11 +603,13 @@ sycl::event q4_hc_combine_norm_quant_launch(queue & q, float * residual, const f
 }
 
 // HC down from the prequantized activation: the signed-dp4a warp-split kernel
-// (RB=8 rows/WG, W=4 warps/row, 1024-thread work-group, signed dp4a, direct
-// wsc reads) with the activation quantizer replaced by a copy of the caller's
-// xq/asa into SLM.  Same integer qd, same per-lane float accumulation order
-// and same sub-group reduction as i8_grp_quant_gemv_vsplit_signed_impl<8,4>,
-// so the output is bit-identical.
+// (RB=8 rows/WG, W=4 warps/row, 1024-thread work-group, signed dp4a) with the
+// activation quantizer replaced by reading the caller's xq/asa.  META stages
+// the g-major f16 weight scales into SLM coalesced (default on) instead of the
+// direct strided wsc read; both paths have the same integer qd, per-lane float
+// accumulation order and sub-group reduction as
+// i8_grp_quant_gemv_vsplit_signed_impl<8,4>, so the output is bit-identical.
+template <bool META = false>
 static bool hc_down_quant_impl(queue & q, const int8_t * xq, const uint16_t * asa, const int8_t * w8,
                                const uint16_t * wsc, float * out, int N, float post_silu_scale) {
     constexpr int RB = 8;
@@ -621,6 +623,7 @@ static bool hc_down_quant_impl(queue & q, const int8_t * xq, const uint16_t * as
     const int nwg = N / RB;
     q.submit([&](handler & h) {
         local_accessor<int32_t, 1> exch((size_t)RB * NG, h);
+        local_accessor<uint16_t, 1> meta((size_t)(META ? RB * NG : 1), h);
         h.parallel_for(nd_range<1>((size_t)nwg * TX, TX), [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
             const int lid = (int)it.get_local_id(0);
             const int warp = lid / 32;
@@ -633,6 +636,16 @@ static bool hc_down_quant_impl(queue & q, const int8_t * xq, const uint16_t * as
             // reading them directly (no per-WG SLM copy or staging barrier)
             // measured 13.8 vs 18.1 us/call and frees the SLM budget so more
             // work-groups are resident.
+            if constexpr (META) {
+                // Stage the (group, row) f16 weight scales coalesced into SLM;
+                // direct g-major reads are one cache line per lane across g.
+                const int gid = (int)it.get_group(0);
+                for (int i = lid; i < RB * NG; i += TX) {
+                    const int g = i / RB;
+                    const int ln = i % RB;
+                    meta[i] = wsc[(size_t)g * N + gid * RB + ln];
+                }
+            }
             const int * xqg = reinterpret_cast<const int *>(xq);
             if (row < N) {
                 const int8_t * wrow = w8 + (size_t)row * K;
@@ -657,7 +670,8 @@ static bool hc_down_quant_impl(queue & q, const int8_t * xq, const uint16_t * as
                 const int32_t * qrow = exch.get_pointer().get() + (size_t)rloc * NG;
                 float acc = 0.f;
                 for (int g = lane; g < NG; g += 32) {
-                    acc += hc_up_h2f(asa[g]) * hc_up_h2f(wsc[(size_t)g * N + row]) * (float)qrow[g];
+                    const uint16_t ws = META ? meta[(size_t)g * RB + rloc] : wsc[(size_t)g * N + row];
+                    acc += hc_up_h2f(asa[g]) * hc_up_h2f(ws) * (float)qrow[g];
                 }
                 const float tot = reduce_over_group(sg, acc, plus<float>());
                 if (lane == 0) {
@@ -674,7 +688,11 @@ bool q4_hc_down_quant_launch(queue & q, const int8_t * xq, const uint16_t * asa,
     if (K != 8192) {
         return false;
     }
-    return hc_down_quant_impl(q, xq, asa, w8, wsc, out, N, post_silu_scale);
+    const si::dev::profile & hdp = si::dev::for_queue(q);
+    if (si::dev::profile_flag(q, "PF_Q4_HCDN_META", hdp.decode.hcdn_meta != 0)) {
+        return hc_down_quant_impl<true>(q, xq, asa, w8, wsc, out, N, post_silu_scale);
+    }
+    return hc_down_quant_impl<false>(q, xq, asa, w8, wsc, out, N, post_silu_scale);
 }
 
 sycl::event q4_hc_norm_launch(queue & q, const float * x, const float * w, float * out, int n_tok, int n_embd,

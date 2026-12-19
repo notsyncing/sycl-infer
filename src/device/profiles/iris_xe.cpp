@@ -243,6 +243,8 @@ static const profile iris_xe = {
         // work-group (Iris Xe has 512; Xe2 is unmeasured), so off until an A/B
         // on this card; env PF_Q4_HC_PREQ=1 forces it where WG1024 exists.
         .hc_combine_quant = 0,
+        .hcdn_meta = 1,
+        .gdn_single = 1,
     },
 };
 

@@ -2042,3 +2042,129 @@ Tests/gates: `test_dev_profile`, `test_q4_graph` (35B, layer map, depth 128,
 `max|diff|=0`, `top1=8/8`, also with `PF_Q4_PIN_KEEP=1`), `check_arch_boundaries.py`
 (clean), `check_kernel_coverage.py` (243/243 unit-tested; only the pre-existing
 stale `qsa_pool_store_launch` row fails).
+## 15. Round-9 decode optimization (2026-12-19)
+
+Two bit-exact changes in the qwen4exp decode kernels (no lossy change, no
+arithmetic reassociation; stream hashes unchanged on the 35B at depth 512/1024
+and with the decode graph on).
+
+**Single-token GDN recurrence template (`decode.gdn_single`, `PF_GDN_SINGLE`,
+default 1 on all three profiles).**  The shared-qk GDN recurrence
+(`gdn_f4_shared_kernel`) took a runtime `n_real` and ran the per-token body in
+a `for (int t = 0; t < n_real; t++)` loop whose trip count the device compiler
+could not see.  On the 35B decode (`n_real == 1`, `tpb == 1`, `n_rows == 1`,
+`head_dim == 128`, `C == 1`, `WPW == 8`, 32 value heads, 16 key heads) the
+runtime-trip kernel measured 36-41 us/call in a warmed AOT microbench and
+39.4 us/call in the library probe, while the same body with a compile-time
+single-token trip count measured 19.5-23.6 us/call (the loop back-edge keeps
+the state and pointer live ranges larger and prevents the straight-line
+schedule).  `gdn_launch` now dispatches `gdn_f4_shared_kernel<C, 8, PRECOMP,
+SINGLE>` when `n_rows == 1 && row0 == 0 && nreal_arg == 1 && tpb_arg == 1`;
+inside `SINGLE`, `r` is 0, `wid = gid`, `tpb = 1`, `n_real = 1`, and the
+unrolled body keeps the exact dot4 / sg_sum / fma4 order (bit-identical; the
+generic path for prefill, MTP verify, multi-row batches and other geometry is
+unchanged).  `head_dim` is now a `constexpr 128` inside the shared kernel (the
+launcher already only dispatches it for `head_dim == 128`), which turns the
+`col_groups` division into a shift and shrinks the runtime address code.
+Fresh warmed library probe: GDN recurrence 39.4 -> 23.6 us/layer, full GDN
+3-kernel sequence 172.6 -> 151.9 us/layer.  Unit test `test_gdn_single` in
+`test_kernel_units` checks the single-token output and updated state against a
+scalar reference and checks the `PF_GDN_SINGLE=0/1` arms bit-for-bit
+(`max|diff| = 0`).  Full decode A/B (depth 512, tg32, reps 5, direct):
+default 20.2 best / 20.3 mean ms/tok vs `PF_GDN_SINGLE=0` 21.4 / 21.5
+(hash `d9dad41601e82183` both); depth 1024: 20.5 / 20.7 vs 21.6 / 21.8
+(hash `0d2b24dad5e83d3f` both).
+
+**Coalesced SLM weight-scale staging in the prequantized HC down kernel
+(`decode.hcdn_meta`, `PF_Q4_HCDN_META`, default 1 on all three profiles).**
+`hc_down_quant_impl` read the g-major f16 weight-scale plane
+`wsc[g * N + row]` directly.  With N=256 and one row per final-reduction warp
+the 32 lanes walk `g = lane + 32j`, i.e. one cache line per lane; the warm
+microbench measured 15.62 us/call direct vs 13.11 us/call when each work-group
+stages its 8 x 256 f16 scales into SLM coalesced before the existing barrier
+(4 KB extra SLM, no extra barrier; the exchange array is 8 KB).  The staged
+kernel keeps the exact group sum `(q0+q1)+(q2+q3)`, the same per-lane float
+accumulation order and the same `reduce_over_group`; `test_q4_hc_prequant`
+now also runs the `PF_Q4_HCDN_META=0` arm and checks the output is
+bit-identical (`max|diff| = 0`).  Full decode A/B (depth 512 tg32 reps 5):
+20.2 / 20.3 default vs `PF_Q4_HCDN_META=0` 20.3 / 20.4; depth 1024:
+20.5 / 20.7 vs 20.6 / 20.8; hashes unchanged.  The win is ~0.1-0.2 ms/token
+(80 calls/token; the 2.5 us kernel delta is partly hidden behind submit).
+
+**Final matrix** (2x Arc A770, AOT Release, `-DDNNL_ROOT=/opt/intel/oneapi/dnnl/2026.1`,
+layer map `0-19:gpu.0,20-39:gpu.1`, `PF_PREFIX_CACHE=0 PF_HEAD_U4=0
+PF_MOE_DOWN_I8=0`, `bench_tg` one process per cell under `flock
+/tmp/kilo_gpu.lock`, best/mean of reps 5, box under shared load ~14-19):
+
+| cell | direct graph=0 | graph=1 | hash |
+|---|---:|---:|---|
+| depth 512 default | 20.2 / 20.3 ms/tok | 20.0 / 20.2 | `d9dad41601e82183` |
+| depth 512 `PF_GDN_SINGLE=0` | 21.4 / 21.5 | - | `d9dad41601e82183` |
+| depth 512 `PF_Q4_HCDN_META=0` | 20.3 / 20.4 | - | `d9dad41601e82183` |
+| depth 1024 default | 20.5 / 20.7 ms/tok | 20.1 / 20.4 | `0d2b24dad5e83d3f` |
+| depth 1024 `PF_GDN_SINGLE=0` | 21.6 / 21.8 | - | `0d2b24dad5e83d3f` |
+| depth 1024 `PF_Q4_HCDN_META=0` | 20.6 / 20.8 | - | `0d2b24dad5e83d3f` |
+
+Warm per-kernel attribution (`probe_r9` AOT probe, 300 reps after a 0.3 s GPU
+warm-up; small kernels are `submit`-bound in the library-linked probe, the HC
+down/up numbers below are the self-contained loaded microbench; one launch's
+async wall includes its submission gap):
+
+| kernel (35B decode geometry) | us/call | calls/token | ms/token |
+|---|---:|---:|---:|
+| GDN qkv + conv/window + beta/alpha GEMV | 88.55 | 30 | 2.66 |
+| GDN recurrence (single-token template) | 23.62 | 30 | 0.71 |
+| GDN gated_norm + quant + ssm_out GEMV | 34.01 | 30 | 1.02 |
+| attention qkv GEMV group | 68.55 | 10 | 0.69 |
+| qk_norm_rope (f16 pool) | 18.50 | 10 | 0.19 |
+| attention core + combine (d512, nsp 48) | 60.15 | 10 | 0.60 |
+| attention wo GEMV | 31.04 | 10 | 0.31 |
+| HC down prequant (warm micro 13.11) | 13.11 | 80 | 1.05 |
+| HC up+mix+inject (library probe 17.85 is submit-bound) | ~13-18 | 80 | 1.07-1.43 |
+| HC combine+norm+quant (library probe 16.88 submit-bound) | ~5-17 | 80 | 0.4-1.35 |
+
+The GDN/attention numbers sum to ~6.2 ms/token; the routed+shared experts,
+LM head, PLE and embed are the remainder of the ~20.2 ms direct cell.
+
+**Explored and rejected in this scope (A770; full decode where noted).**
+
+* **HC up+mix+inject XOR reduction**: replacing the four 32-lane masked
+  `reduce_over_group` calls with a 3-step xor inside each 8-lane stream group
+  ran at the same speed (12.27 vs 12.28 us/call) and was NOT bit-exact
+  (4370/8192 gate and 258/2048 mixed values differed: the old mask-and-reduce
+  tree is not the within-group xor4/2/1 tree).  Rejected.
+* **HC up channel-weight prefetch before the staging barrier**: bit-exact,
+  warm micro 12.16 -> 11.39-11.46 us/call (5.5%), but full decode A/B was
+  neutral (20.2 / 20.3 with it off as well; 80 calls/token = 0.05 ms upper
+  bound below the noise).  Not shipped.
+* **HC down RB=4/W=8 (64 WGs, 4 warps/row) with or without scale staging**:
+  bit-exact and slightly slower (15.30 vs 15.62 us direct, 13.38 vs 13.11 us
+  staged).  Rejected; RB=8/W=4 with `meta` staging is kept.
+* **Prefetching the first weight group before the quantizer barrier in the
+  grouped-int8 GEMVs** (`fast_impl`, GDN conv GEMV, GDN norm+ssm_out): the
+  isolated generic GEMV microbench liked it (K2048 N12352 direct 82.1 vs
+  prefetch 80.0 us; prequantized input + prefetch 77.9 us), but full decode at
+  depth 512 (reps 3) regressed 20.3 -> 21.6 ms/tok with it on (the early loads
+  raise register pressure and compete for DRAM while the quantizer runs), and
+  no stream hash moved.  Reverted, not shipped.  Pre-quantizing the activation
+  in a separate launch was not pursued further: the isolated gain was ~4% per
+  GEMV against 80 extra launches and global `xq` re-reads.
+* **Compile-time `ng` in the grouped-int8 GEMV** (`NG=64` for K=2048): no
+  change (83.51 vs 83.53 us); the K=2048 lane loop is only two iterations and
+  the kernel is bandwidth-bound.
+* **GDN recurrence geometry sweeps** (warmed micro, 15-16 us floor for the
+  simple copy): shared SLM WPW8 16.19, WPW16 16.16, WPW4 16.42, no-SLM WPW8
+  16.83, no-SLM WPW16 16.92 us; scalar `PF_GDN_VEC=0` full decode 33.4 ms/tok;
+  `PF_GDN_WG=16` 22.4 and `PF_GDN_WG=4` 26.6 ms/tok at depth 512.  Kept the
+  shared SLM WPW8 shape.
+* **Attention depth/nsp**: warm probe d512 nsp48 core+combine 59.57 us vs
+  nsp64 60.54 vs nsp80 61.16; d1024 nsp64 82.04 vs nsp80 73.91 us (SLM staging
+  fits nsp<=80; at nsp>=96 the staged buffer exceeds half the SLM budget and
+  combine jumps to 57 us).  Changing `dec_nsp_depth_div` from 64 to ~48 would
+  pick nsp80 at 1024 but also changes every other depth and the pinned profile
+  table; left unchanged for a ~0.06 ms/token upper bound.
+* **`qk_norm_rope` compile-time head_dim**: warmed micro with the 35B f16 path
+  12.05 us/call runtime head_dim vs 8.91 us/call constexpr 256 (one 640-thread
+  WG 26.62 us, much worse), a ~3.1 us/layer / ~0.03 ms/token ceiling.  Not
+  shipped: doubling the dtype/layout instantiations of the full kernel is not
+  worth 0.03 ms.

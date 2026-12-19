@@ -421,12 +421,17 @@ static inline void gdn_head_coeffs(float alpha_v, float beta_v, float dt_bias_v,
 // dot4 / fma4 / sg_sum order as gdn_f4_kernel, bit-identical.  Decode
 // (n_real == 1) only, with col_groups a multiple of WPW so a work-group never
 // spans two heads.
-template <int C, int WPW, bool PRECOMP = false>
+template <int C, int WPW, bool PRECOMP = false, bool SINGLE = false>
 static void gdn_f4_shared_kernel(queue & q, const float * conv_out, const float * alpha, const float * dt_bias,
                                  const float * ssm_a, const float * beta, float * state, float * attn_out,
-                                 const step_info * info, int head_dim, int n_k_heads, int n_heads, int conv_dim,
+                                 const step_info * info, int head_dim_in, int n_k_heads, int n_heads, int conv_dim,
                                  float scale, int n_rows, int row0, int tpb_arg, int nreal_arg, pc_snap snap,
                                  const float * pre_bt, const float * pre_g, bool norm_pre, float norm_eps) {
+    (void)head_dim_in;
+    // The launcher only dispatches this kernel for head_dim == 128; making it a
+    // compile-time constant turns the col_groups division into a shift and
+    // shrinks the register footprint (the runtime form measured ~1.5 us slower).
+    constexpr int head_dim = 128;
     const int col_groups = head_dim / C;
     const int total_warps = n_heads * col_groups;
     const int n_wg = (total_warps * n_rows + WPW - 1) / WPW;
@@ -438,9 +443,9 @@ static void gdn_f4_shared_kernel(queue & q, const float * conv_out, const float 
                        [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
             const int tid = (int)it.get_local_id(0);
             const int gid = (int)it.get_group(0) * WPW + tid / 32;
-            const int r = gid / total_warps;
+            const int r = SINGLE ? 0 : gid / total_warps;
             const int rr = row0 + r;
-            const int wid = gid % total_warps;
+            const int wid = SINGLE ? gid : gid % total_warps;
             const int lane = tid % 32;
             if (rr >= info->n_rows || !info->active[rr]) {
                 return;
@@ -450,8 +455,12 @@ static void gdn_f4_shared_kernel(queue & q, const float * conv_out, const float 
             const int qk_head = head % n_k_heads;
             const sub_group sgg = it.get_sub_group();
             const int j0 = 4 * lane;
-            const int tpb = tpb_arg > 0 ? tpb_arg : info->tpb;
-            const int n_real = nreal_arg > 0 ? nreal_arg : row_nr(info, rr);
+            // SINGLE: the decode row has one token and tpb == 1 (host dispatch
+            // condition).  A compile-time trip count lets the compiler remove
+            // the loop back-edge and keep the state in registers; the generic
+            // runtime-trip loop measured 2x this kernel on the A770.
+            const int tpb = SINGLE ? 1 : (tpb_arg > 0 ? tpb_arg : info->tpb);
+            const int n_real = SINGLE ? 1 : (nreal_arg > 0 ? nreal_arg : row_nr(info, rr));
             const int pc_on = info->pc_active;
             const int pbase = info->pos[rr];
             float * st = state + (size_t)info->slot[rr] * n_heads * head_dim * head_dim
@@ -1108,7 +1117,32 @@ void gdn_launch(queue & q, const float * conv_out, const float * alpha, const fl
         const int cc = (c == 1) ? 1 : (c == 2 ? 2 : 4);
         const int cg = head_dim / cc;
         if (cg >= wpw && cg % wpw == 0) {
+            const bool single =
+                    si::dev::profile_flag(q, "PF_GDN_SINGLE", dp.decode.gdn_single != 0) && n_rows == 1 && row0 == 0
+                    && nreal_arg == 1 && tpb_arg == 1;
             if (pre_bt && pre_g) {
+                if (single) {
+                    switch (cc) {
+                    case 1:
+                        gdn_f4_shared_kernel<1, 8, true, true>(q, conv_out, alpha, dt_bias, ssm_a, beta, state,
+                                                               attn_out, info, head_dim, n_k_heads, n_heads, conv_dim,
+                                                               scale, n_rows, row0, tpb_arg, nreal_arg, snap, pre_bt,
+                                                               pre_g, qk_norm_pre, norm_eps);
+                        return;
+                    case 2:
+                        gdn_f4_shared_kernel<2, 8, true, true>(q, conv_out, alpha, dt_bias, ssm_a, beta, state,
+                                                               attn_out, info, head_dim, n_k_heads, n_heads, conv_dim,
+                                                               scale, n_rows, row0, tpb_arg, nreal_arg, snap, pre_bt,
+                                                               pre_g, qk_norm_pre, norm_eps);
+                        return;
+                    default:
+                        gdn_f4_shared_kernel<4, 8, true, true>(q, conv_out, alpha, dt_bias, ssm_a, beta, state,
+                                                               attn_out, info, head_dim, n_k_heads, n_heads, conv_dim,
+                                                               scale, n_rows, row0, tpb_arg, nreal_arg, snap, pre_bt,
+                                                               pre_g, qk_norm_pre, norm_eps);
+                        return;
+                    }
+                }
                 switch (cc) {
                 case 1:
                     gdn_f4_shared_kernel<1, 8, true>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out, info,
@@ -1124,6 +1158,28 @@ void gdn_launch(queue & q, const float * conv_out, const float * alpha, const fl
                     gdn_f4_shared_kernel<4, 8, true>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out, info,
                                                      head_dim, n_k_heads, n_heads, conv_dim, scale, n_rows, row0,
                                                      tpb_arg, nreal_arg, snap, pre_bt, pre_g, qk_norm_pre, norm_eps);
+                    return;
+                }
+            }
+            if (single) {
+                switch (cc) {
+                case 1:
+                    gdn_f4_shared_kernel<1, 8, false, true>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out,
+                                                            info, head_dim, n_k_heads, n_heads, conv_dim, scale, n_rows,
+                                                            row0, tpb_arg, nreal_arg, snap, nullptr, nullptr,
+                                                            qk_norm_pre, norm_eps);
+                    return;
+                case 2:
+                    gdn_f4_shared_kernel<2, 8, false, true>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out,
+                                                            info, head_dim, n_k_heads, n_heads, conv_dim, scale, n_rows,
+                                                            row0, tpb_arg, nreal_arg, snap, nullptr, nullptr,
+                                                            qk_norm_pre, norm_eps);
+                    return;
+                default:
+                    gdn_f4_shared_kernel<4, 8, false, true>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out,
+                                                            info, head_dim, n_k_heads, n_heads, conv_dim, scale, n_rows,
+                                                            row0, tpb_arg, nreal_arg, snap, nullptr, nullptr,
+                                                            qk_norm_pre, norm_eps);
                     return;
                 }
             }

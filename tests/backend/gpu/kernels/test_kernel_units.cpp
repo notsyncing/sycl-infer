@@ -724,6 +724,14 @@ static void test_q4_hc_prequant(queue & q) {
     check_f32("q4_hc_prequant res", rnew, rold, 0.0, 0.0);
     check_f32("q4_hc_prequant xn", xnnew, xnold, 0.0, 0.0);
     check_f32("q4_hc_prequant lo", lonew, loold, 0.0, 0.0);
+    // env override off arm must be bit-identical (scale staging only reorders reads)
+    setenv("PF_Q4_HCDN_META", "0", 1);
+    q4_hc_down_quant_launch(q, d_xq, d_asa, d_w8, d_wsc, d_lo_new, K, N, post_silu_scale);
+    q.wait();
+    std::vector<float> looff(N);
+    down(q, looff, d_lo_new);
+    check_f32("q4_hcdn_meta off lo", looff, lonew, 0.0, 0.0);
+    setenv("PF_Q4_HCDN_META", "1", 1);
 
     free(d_rold, q); free(d_rnew, q); free(d_blk, q); free(d_inj, q); free(d_nw, q);
     free(d_xn_old, q); free(d_xn_new, q); free(d_lo_old, q); free(d_lo_new, q);
@@ -1211,6 +1219,84 @@ static void test_moe_reduce_gate_combine(queue & q) {
     free(d_gf, q); free(d_gb, q); free(d_res, q); free(d_blk, q); free(d_r, q);
 }
 
+// gdn_launch single-token decode path (SINGLE template) vs scalar reference and
+// vs the generic runtime-trip arm (bit-identical; same arithmetic order).
+static void test_gdn_single(queue & q) {
+    const int hd = 128, nkh = 2, nh = 4, conv_dim = 2 * nkh * hd + nh * hd; // 1024
+    const int k_off = nkh * hd, v_off = 2 * nkh * hd;
+    std::vector<float> conv(conv_dim), alpha(nh), beta(nh), dtb(nh), ssma(nh), state((size_t)nh * hd * hd);
+    for (size_t i = 0; i < conv.size(); i++) conv[i] = rnd((int)i + 5000) * 1.5f;
+    for (int i = 0; i < nh; i++) {
+        alpha[i] = rnd(5100 + i) * 0.5f;
+        beta[i] = rnd(5200 + i) * 0.5f;
+        dtb[i] = rnd(5300 + i) * 0.2f;
+        ssma[i] = -0.1f - 0.05f * i;
+    }
+    for (size_t i = 0; i < state.size(); i++) state[i] = rnd((int)i + 5400) * 0.2f;
+    float * d_conv = dev<float>(q, conv.size());
+    float * d_alpha = dev<float>(q, alpha.size()), *d_beta = dev<float>(q, beta.size());
+    float * d_dtb = dev<float>(q, dtb.size()), *d_ssma = dev<float>(q, ssma.size());
+    float * d_st = dev<float>(q, state.size());
+    float * d_out = dev<float>(q, (size_t)nh * hd);
+    step_info h{};
+    h.n_rows = 1; h.n_real = 1; h.tpb = 1; h.active[0] = 1; h.slot[0] = 0; h.n_real_row[0] = 1;
+    step_info * d_info = sycl::malloc_device<step_info>(1, q);
+    const float scale = 1.0f / std::sqrt((float)hd);
+    up(q, d_conv, conv); up(q, d_alpha, alpha); up(q, d_beta, beta); up(q, d_dtb, dtb); up(q, d_ssma, ssma);
+    // scalar reference
+    std::vector<float> ref((size_t)nh * hd), st_ref = state;
+    for (int hh = 0; hh < nh; hh++) {
+        const int qh = hh % nkh;
+        const float bt = 1.0f / (1.0f + std::exp(-beta[hh]));
+        const float sp = std::log(1.0f + std::exp(alpha[hh] + dtb[hh]));
+        const float g = std::exp(ssma[hh] * sp);
+        for (int c = 0; c < hd; c++) {
+            const float * stp = &st_ref[((size_t)hh * hd + c) * hd];
+            const float * kp = &conv[k_off + qh * hd];
+            const float * qp = &conv[qh * hd];
+            float kvv = 0.f;
+            for (int j = 0; j < hd; j++) kvv += stp[j] * kp[j];
+            const float del = (conv[v_off + hh * hd + c] - g * kvv) * bt;
+            float at = 0.f;
+            for (int j = 0; j < hd; j++) {
+                const float sn = g * stp[j] + kp[j] * del;
+                st_ref[((size_t)hh * hd + c) * hd + j] = sn;
+                at += sn * qp[j];
+            }
+            ref[(size_t)hh * hd + c] = at * scale;
+        }
+    }
+    // The state update is observed through a second token whose output depends
+    // on the updated state; compare only the first-token output plus state.
+    auto run = [&](const char * single_env, float * bout) {
+        setenv("PF_GDN_SINGLE", single_env, 1);
+        q.memcpy(d_st, state.data(), state.size() * 4);
+        q.memcpy(d_info, &h, sizeof(h));
+        q.wait();
+        gdn_launch(q, d_conv, d_alpha, d_dtb, d_ssma, d_beta, d_st, d_out, d_info, hd, nkh, nh, conv_dim, scale,
+                   kMaxB, 1, 0, 1, 1, pc_snap{}, nullptr, nullptr, false, 1e-6f);
+        q.wait();
+        std::vector<float> got((size_t)nh * hd);
+        down(q, got, d_out);
+        std::memcpy(bout, got.data(), got.size() * 4);
+    };
+    std::vector<float> on((size_t)nh * hd), off((size_t)nh * hd);
+    run("1", on.data());
+    std::vector<float> st_on(state.size()), st_off(state.size());
+    down(q, st_on, d_st);
+    check_f32("gdn_single vs ref", on, ref, 2e-4, 1e-3);
+    check_f32("gdn_single state vs ref", st_on, st_ref, 2e-4, 1e-3);
+    run("0", off.data());
+    down(q, st_off, d_st);
+    check_f32("gdn_single off vs ref", off, ref, 2e-4, 1e-3);
+    check_f32("gdn_single on vs off", on, off, 0.0, 0.0);
+    check_f32("gdn_single state on vs off", st_on, st_off, 0.0, 0.0);
+    setenv("PF_GDN_SINGLE", "1", 1);
+    sycl::free(d_info, q);
+    free(d_conv, q); free(d_alpha, q); free(d_beta, q); free(d_dtb, q); free(d_ssma, q);
+    free(d_st, q); free(d_out, q);
+}
+
 int main() {
     try {
         queue q{sycl::gpu_selector_v, sycl::property::queue::in_order()};
@@ -1223,6 +1309,7 @@ int main() {
         test_q4_hc_up_mix_inject(q);
         test_q4_hc_combine_down(q);
         test_q4_hc_prequant(q);
+        test_gdn_single(q);
         test_moe_reduce_gate_combine(q);
         test_mtp_capture_argmax(q);
         test_w4_split(q);

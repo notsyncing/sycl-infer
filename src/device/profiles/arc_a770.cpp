@@ -226,6 +226,8 @@ static const profile arc_a770 = {
         // A770 probe down 26.3 -> 14.3 us/call, combine+down pair 26.5 -> 22.6
         // us/call, 80 calls/token; full decode -0.28 ms/token, hash unchanged).
         .hc_combine_quant = 1,
+        .hcdn_meta = 1,
+        .gdn_single = 1,
     },
 };
 

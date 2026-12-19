@@ -425,6 +425,13 @@ struct profile {
         // activation quantizer from the signed-dp4a down GEMV; bit-identical).
         // MEASURED on A770 35B decode; 1024-thread work-groups only.
         int hc_combine_quant;
+        // Stage the HC-down f16 weight scales (g-major [ng][N]) coalesced in
+        // SLM instead of one cache line per lane across g.  Bit-identical.
+        int hcdn_meta;
+        // Compile-time single-token trip count for the decode GDN recurrence:
+        // the runtime-trip loop keeps the state live across the loop back-edge
+        // and measures 2x.  Bit-identical.
+        int gdn_single;
     } decode;
 };
 
