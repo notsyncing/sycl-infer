@@ -40,7 +40,7 @@ struct compute_backend {
     virtual void rmsnorm(const float * x, const float * w, float * out, int n_rows, int n, float eps) = 0;
     virtual void copy_row(const float * src, float * dst, const step_info * info, int n, int row) = 0;
     virtual void embed(const void * table, uint32_t type, const step_info * info, float * out, int n_embd,
-                       size_t row_bytes) = 0;
+                       size_t row_bytes, int max_rows = 0) = 0;
     // MTP (NextN) draft head input preparation, see kernels.h
     // MTP: copy the post-output-norm hidden rows into the draft head's buffer
     virtual void mtp_capture(const float * src, float * dst, int n_rows, int n) = 0;

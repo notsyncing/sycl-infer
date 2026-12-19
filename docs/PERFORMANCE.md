@@ -3129,3 +3129,98 @@ per cell under flock, idle box.  Tests: `test_dev_profile` OK; `test_kernel_unit
 `check_arch_boundaries.py` clean; `check_kernel_coverage.py` 244/244
 declared kernels unit-tested with only the pre-existing stale
 `qsa_pool_store_launch` row.
+## 17. qwen4exp round-11 — fused gate/up occupancy (1024-thread WG) + exact embed grid (2026-12-20)
+
+2x Arc A770 16 GB, AOT Release `acm-g10`, oneDNN 2026.1, model
+`Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf`, layer map
+`0-19:gpu.0,20-39:gpu.1`, env `PF_PREFIX_CACHE=0 PF_HEAD_U4=0 PF_MOE_DOWN_I8=0`,
+`bench_tg <gguf> {512,1024} 32 2`, one process/cell, `flock /tmp/kilo_gpu.lock`.
+All cells bit-exact: depth512 `d9dad41601e82183`, depth1024 `0d2b24dad5e83d3f`.
+
+| cell | new (`moe.gu_siluq_wg=1024`) best / mean ms/tok | `PF_Q4_GUQ_WG=512` best / mean | hash |
+|---|---:|---:|---|
+| depth 512 graph=1 | 17.6 / 18.0 | 18.0 / 18.3 | `d9dad41601e82183` |
+| depth 1024 graph=1 | 17.7 / 18.1 | 18.0 / 18.7 | `0d2b24dad5e83d3f` |
+| depth 512 direct | 18.0 / 18.2 | 18.3 / 18.4 | `d9dad41601e82183` |
+| depth 1024 direct | 18.2 / 18.5 | 18.6 / 18.8 | `0d2b24dad5e83d3f` |
+
+Shipped:
+
+* **Fused u4/cb4 decode gate/up+silu+quant work-group width**
+  (`moe_u4_gateup_siluq_impl<CB, TX>`, `device_profile::moe.gu_siluq_wg`,
+  `PF_Q4_GUQ_WG`; A770 1024, Iris Xe/Arc 140V 512; falls back to 512 when the
+  device max work-group is < 1024).  The old 512-thread form has 16 warps
+  x 2 channels/warp x 4 single-row passes; the 1024-thread form has 32 warps,
+  one output channel per warp (gate then up), same 64-row tile, SLM metadata
+  and silu/quant epilogue.  The 35B shape (K 2048, n_ff 512) moves
+  128 WGs x 16 warps = 2048 warps to 128 x 32 = 4096 warps (50% -> full
+  occupancy on the A770's 4096-warp model) and halves each warp's serial row
+  chain.  Bit-identical per-row loop/reduction, verified at both widths in
+  `test_kernel_units_moe2` (map/null-h/up and tails, `bit-exact`), and by
+  unchanged stream hashes.  Only the geometry/template differs; no rounding
+  change.
+* **Exact embed grid when the host knows the token count**
+  (`embed_launch(..., max_rows)`, backend `embed` optional `max_rows`,
+  qwen4exp passes `n_tok`).  Decode launches `1*n_sb` = 8 work-groups instead
+  of the graph-safe fixed `kMaxB*kMaxT*n_sb` = 8192 (prefill launches exactly
+  `n_tok*n_sb`); `max_rows == 0` preserves the fixed grid for generic
+  graph-recorded callers.  Neutral in time (18.0/18.3 vs 18.0/18.3 at the
+  decode; no hash change), ships as exact work removal and covers the
+  embed stage in `embed_stage.cpp`.
+
+Occupancy audit of the rest of the scope (35B decode):
+
+| kernel | grid / resident warps | conclusion |
+|---|---|---|
+| fused gate/up (u4/cb4) | 128 WGs x 16 warps -> 128 x 32 | changed, -0.3..-0.6 ms |
+| down tail Q5_K/Q6_K hoist | 512 WGs x 256 threads = 4096 warps | already 100%; ~0.8 ms vs 0.7 ms floor |
+| shared down dn16 (K=512) | 128 WGs x 512 (RB16) = 2048 warps | lane-split exact (earlier probe 8.30 -> 8.08 us, 2.6%); kernel launch/floor dominates |
+| router logits decode | 256 WGs x 1 warp = 256 warps (6%) | bit-exact warp increase requires changing the fixed 32-lane chain; packed BF16 below rejects |
+| router softmax+shared gate/up | 1 WG + 64 WGs x 8 warps | shared work hidden under the single-WG rank scan |
+| LM head split | 124160 rows/half per card, full occupancy | ~254 MB/half in 0.75-0.8 ms ~339 GB/s of 376 GB/s measured peak |
+| PLE gate/norm | 4 WGs; WG256/512/1024 tried | neutral, reverted |
+| PLE BF16 GEMV | 640 WGs x 8 warps, 40 MB | SLM x-staging neutral; transposed layout aborted (see rejects) |
+| embed | 8192 -> 8 WGs decode | exact work reduction, neutral |
+
+Rejected / neutral in the scope (all bit-exact except the corrupted-cell test):
+
+* **Packed BF16 router rows (`PF_Q4_ROUTER_BF16`)**: the GGUF f32
+  `ffn_gate_inp` is BF16-exact for all experts e>0 on 40/40 layers (40.0 MiB
+  packed, ~1 MB/layer; only expert 0 has a few low mantissa bits, which keep
+  the f32 path).  Verified bit-identical, but depth512 graph decode was
+  18.3/18.7 vs 17.9/18.2 ms/token (**+0.4 ms**, slower): the router GEMV is
+  latency/instruction-bound at 256 warps and the 2-byte lane load plus
+  bf16->f32 shift per element costs more than the halved bytes.  Reverted.
+* **Fused gate/up ILP2** (preload both `ng=64` groups into registers before
+  the two 8-dp4a terms): 18.6/18.9 vs 17.9/18.2 ms/token (register pressure,
+  +0.7 ms); reverted.
+* **Fused gate/up at 1024** is the only WG change that won; `moe_down_tail`
+  and dn16 were already full/lane-split, and 1024-thread WG on shapes whose
+  rows-per-warp barely drops (router softmax, gated PLE) was neutral/slower.
+* **PLE gate/norm WG512/WG1024** (`PF_Q4_PLE_WG`): 17.9/18.3 and 18.0/18.3 vs
+  17.9/18.2 at default WG256; neutral, reverted.
+* **PLE X-SLM** (stage x once per 16-row WG): 18.0/18.3 vs 17.9/18.2,
+  neutral; transposed BF16 superblock layout (`PF_Q4_PLE_LAYOUT`) aborted at
+  setup (a single 40 MB pageable host->device copy in the transposed path
+  raised `DEVICE_LOST`; not shipped).
+* **Persistent GEMV for the LM head** (`PF_Q4_GEMV_PERSIST_MAX=1e6`):
+  18.0/18.3 vs 17.9/18.2, neutral (head already bandwidth-bound; persistent
+  saves activation re-quantization only); reverted.
+* **Shared-down fusion at the FFN tail** (`PF_Q4_FUSE_SHDN=1`): 17.9/18.2-18.3
+  vs 18.0/18.3 mean identical; remains off.
+* **Router softmax / shared gate+up WG experiments** and **router logits
+  prefetch/loader**: round-10 rejects stand unchanged.
+
+Tests: `test_dev_profile` (A770 pin `moe.gu_siluq_wg=1024`, Iris Xe/Arc 140V
+512), `test_model_profile`, `test_arch_ops` OK; `test_kernel_units_moe2` all
+units OK including `moe_u4_gateup_siluq_launch` at both WG512 and WG1024
+(bit-exact, map/null-h); `test_forward` 35B OK; `test_decode_vs_prefill` 8/8
+length cases OK (splits, hash-relevant margins 3.4-11.9); `test_sched` 20-row
+decode 20/20 rows moved, 4-seq prefill oracle 2/4 byte-identical
+(pre-existing qwen4exp scheduler behaviour, sections 1-5 pass);
+`check_arch_boundaries.py` OK; `check_kernel_coverage.py` 244/244 declared
+kernels unit-tested with only the pre-existing stale
+`qsa_pool_store_launch` row failing.  `test_gpu_stages`/`test_gpu_vs_ref`
+remain unrunnable with the 35B-only model (absent 0.8B model; `cpu_ref` has
+no qwen4exp HC/PLE/QSA forward); embed correctness is exercised by the
+bit-identical decode/prefill streams and `test_forward`/`test_decode_vs_prefill`.

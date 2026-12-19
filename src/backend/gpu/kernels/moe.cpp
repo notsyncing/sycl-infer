@@ -5693,7 +5693,7 @@ inline int32_t gu_group_dot_words(const uint4 & wv, uint32_t a0, uint32_t a1, ui
     return qd;
 }
 
-template <bool CB>
+template <bool CB, int TX>
 static bool moe_u4_gateup_siluq_impl(queue & q, const uint8_t * bank, size_t plane_bytes,
                                      const int32_t * slot_map, const int32_t * ids, int n_pairs,
                                      const int8_t * xq, const uint16_t * asa, const float * xs, int K, int n_ff,
@@ -5703,6 +5703,7 @@ static bool moe_u4_gateup_siluq_impl(queue & q, const uint8_t * bank, size_t pla
         (n_ff & 31) != 0 || K <= 0 || (K & 31) != 0) {
         return false;
     }
+    static_assert(TX == 512 || TX == 1024, "fused gate/up work-group is 512 (2 rows/warp) or 1024 (1 row/warp)");
     const int ng = K / 32;
     const int ng_h = n_ff / 32;
     const int ncb = ng_h;
@@ -5713,7 +5714,6 @@ static bool moe_u4_gateup_siluq_impl(queue & q, const uint8_t * bank, size_t pla
     // staging writes one fixed group across 32 rows, so the +2 padding makes
     // those 32 stores land on 32 distinct SLM banks for the even ng we ship.
     const int ngp = ng + 2;
-    constexpr int TX = 512;
     const size_t slm_bytes =
         (size_t)2 * 64 * (size_t)ngp * sizeof(uint16_t) + (size_t)K + (size_t)ng * 6 + 2 * 32 * sizeof(float);
     if (slm_bytes > (size_t)si::dev::for_queue(q).slm.budget_bytes) {
@@ -5776,17 +5776,11 @@ static bool moe_u4_gateup_siluq_impl(queue & q, const uint8_t * bank, size_t pla
                 l_off[(size_t)r * ngp + g] = off[src];
             }
             it.barrier(sycl::access::fence_space::local_space);
-            const int c0 = sg * 2;
-            const int c1 = c0 + 1;
-            const uint8_t * wg0 = plane + (size_t)(n0 + c0) * row_bytes;
-            const uint8_t * wg1 = plane + (size_t)(n0 + c1) * row_bytes;
-            const uint8_t * wu0 = plane + (size_t)(n_ff + n0 + c0) * row_bytes;
-            const uint8_t * wu1 = plane + (size_t)(n_ff + n0 + c1) * row_bytes;
             const sub_group sgg = it.get_sub_group();
             // One output row per pass.  Four rows fused into one loop made
             // LLVM keep every row's weight/nibble temporaries live (SIMD32
             // asked for >128 regs and spilled ~230 bytes, collapsing occupancy
-            // to one work-group and costing ~3.4x); four single-row passes are
+            // to one work-group and costing ~3.4x); single-row passes are
             // shaped like the old GEMV loop and keep the register footprint low.
 #define GU_ROW_PASS(WPTR, ROWIDX, RESULT)                                                                     \
     {                                                                                                        \
@@ -5810,18 +5804,43 @@ static bool moe_u4_gateup_siluq_impl(queue & q, const uint8_t * bank, size_t pla
         }                                                                                                    \
         RESULT = reduce_over_group(sgg, acc_, plus<float>());                                                \
     }
-            float tg0, tg1, tu0, tu1;
-            GU_ROW_PASS(wg0, c0, tg0)
-            GU_ROW_PASS(wg1, c1, tg1)
-            GU_ROW_PASS(wu0, 32 + c0, tu0)
-            GU_ROW_PASS(wu1, 32 + c1, tu1)
-#undef GU_ROW_PASS
-            if (lane == 0) {
-                l_gate[c0] = tg0;
-                l_gate[c1] = tg1;
-                l_up[c0] = tu0;
-                l_up[c1] = tu1;
+            if constexpr (TX == 1024) {
+                // 32 warps, one output channel per warp: gate then up.  Two
+                // warps per channel block doubles the resident warps of the same
+                // 64-row tile (128 WGs x 32 warps vs 128 x 16 on the 35B shape)
+                // and halves each warp's serial row chain; every row still runs
+                // the same 32-lane loop and reduction, so the quantized output
+                // is bit-identical to the 512-thread form.
+                const int c = sg;
+                const uint8_t * wg = plane + (size_t)(n0 + c) * row_bytes;
+                const uint8_t * wu = plane + (size_t)(n_ff + n0 + c) * row_bytes;
+                float tg, tu;
+                GU_ROW_PASS(wg, c, tg)
+                GU_ROW_PASS(wu, 32 + c, tu)
+                if (lane == 0) {
+                    l_gate[c] = tg;
+                    l_up[c] = tu;
+                }
+            } else {
+                const int c0 = sg * 2;
+                const int c1 = c0 + 1;
+                const uint8_t * wg0 = plane + (size_t)(n0 + c0) * row_bytes;
+                const uint8_t * wg1 = plane + (size_t)(n0 + c1) * row_bytes;
+                const uint8_t * wu0 = plane + (size_t)(n_ff + n0 + c0) * row_bytes;
+                const uint8_t * wu1 = plane + (size_t)(n_ff + n0 + c1) * row_bytes;
+                float tg0, tg1, tu0, tu1;
+                GU_ROW_PASS(wg0, c0, tg0)
+                GU_ROW_PASS(wg1, c1, tg1)
+                GU_ROW_PASS(wu0, 32 + c0, tu0)
+                GU_ROW_PASS(wu1, 32 + c1, tu1)
+                if (lane == 0) {
+                    l_gate[c0] = tg0;
+                    l_gate[c1] = tg1;
+                    l_up[c0] = tu0;
+                    l_up[c1] = tu1;
+                }
             }
+#undef GU_ROW_PASS
             it.barrier(sycl::access::fence_space::local_space);
             if (sg != 0) {
                 return;
@@ -5852,20 +5871,40 @@ static bool moe_u4_gateup_siluq_impl(queue & q, const uint8_t * bank, size_t pla
     return true;
 }
 
+static int guq_wg_for(const queue & q) {
+    const si::dev::profile & dp = si::dev::for_queue(q);
+    const int want = si::dev::profile_int(q, "PF_Q4_GUQ_WG", dp.moe.gu_siluq_wg);
+    return want >= 1024 && si::dev::wg_clamped_for_queue(q, 1024) >= 1024 ? 1024 : 512;
+}
+
+template <bool CB>
+static bool moe_u4_gateup_siluq_dispatch(queue & q, const uint8_t * bank, size_t plane_bytes,
+                                        const int32_t * slot_map, const int32_t * ids, int n_pairs,
+                                        const int8_t * xq, const uint16_t * asa, const float * xs, int K, int n_ff,
+                                        int8_t * out_xq, uint16_t * out_asa, float * out_xs, float * out_h,
+                                        int out_h_stride, int top_k) {
+    if (guq_wg_for(q) == 1024) {
+        return moe_u4_gateup_siluq_impl<CB, 1024>(q, bank, plane_bytes, slot_map, ids, n_pairs, xq, asa, xs,
+                                                 K, n_ff, out_xq, out_asa, out_xs, out_h, out_h_stride, top_k);
+    }
+    return moe_u4_gateup_siluq_impl<CB, 512>(q, bank, plane_bytes, slot_map, ids, n_pairs, xq, asa, xs, K,
+                                            n_ff, out_xq, out_asa, out_xs, out_h, out_h_stride, top_k);
+}
+
 bool moe_u4_gateup_siluq_launch(queue & q, const uint8_t * bank, size_t plane_bytes, const int32_t * slot_map,
                                 const int32_t * ids, int n_pairs, const int8_t * xq, const uint16_t * asa,
                                 const float * xs, int K, int n_ff, int8_t * out_xq, uint16_t * out_asa,
                                 float * out_xs, float * out_h, int out_h_stride, int top_k) {
-    return moe_u4_gateup_siluq_impl<false>(q, bank, plane_bytes, slot_map, ids, n_pairs, xq, asa, xs, K, n_ff,
-                                           out_xq, out_asa, out_xs, out_h, out_h_stride, top_k);
+    return moe_u4_gateup_siluq_dispatch<false>(q, bank, plane_bytes, slot_map, ids, n_pairs, xq, asa, xs, K,
+                                              n_ff, out_xq, out_asa, out_xs, out_h, out_h_stride, top_k);
 }
 
 bool moe_cb4_gateup_siluq_launch(queue & q, const uint8_t * bank, size_t plane_bytes, const int32_t * slot_map,
                                  const int32_t * ids, int n_pairs, const int8_t * xq, const uint16_t * asa,
                                  const float * xs, int K, int n_ff, int8_t * out_xq, uint16_t * out_asa,
                                  float * out_xs, float * out_h, int out_h_stride, int top_k) {
-    return moe_u4_gateup_siluq_impl<true>(q, bank, plane_bytes, slot_map, ids, n_pairs, xq, asa, xs, K, n_ff,
-                                          out_xq, out_asa, out_xs, out_h, out_h_stride, top_k);
+    return moe_u4_gateup_siluq_dispatch<true>(q, bank, plane_bytes, slot_map, ids, n_pairs, xq, asa, xs, K, n_ff,
+                                             out_xq, out_asa, out_xs, out_h, out_h_stride, top_k);
 }
 
 // Down int8 bank decode GEMV (see the declaration in kernels.h).

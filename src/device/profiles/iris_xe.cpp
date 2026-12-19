@@ -202,6 +202,7 @@ static const profile iris_xe = {
         .rt_csrpar = 1,
         .rt_fast2 = 1,
         .down_tail = 1,
+        .gu_siluq_wg = 512,
     },
 
     // INHERITED from the A770, unmeasured on this part: PLE device apply, the

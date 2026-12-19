@@ -107,7 +107,8 @@ struct cpu_backend : compute_backend {
         cpu_copy_row(src, dst, &ci, n, row);
     }
     void embed(const void * table, uint32_t type, const step_info * info, float * out, int n_embd,
-               size_t row_bytes) override {
+               size_t row_bytes, int max_rows = 0) override {
+        (void)max_rows;
         const cpu_step_info ci = to_cpu_info(info);
         cpu_embed(table, type, &ci, out, n_embd, row_bytes);
     }

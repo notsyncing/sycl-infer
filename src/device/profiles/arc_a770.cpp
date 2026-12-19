@@ -191,6 +191,12 @@ static const profile arc_a770 = {
         .rt_csrpar = 1,
         .rt_fast2 = 1,
         .down_tail = 1,
+        // Measured: the fused u4 gate/up kernel's 64-row tile runs two warps
+        // per channel block at 1024 threads (128 WGs x 32 warps) instead of
+        // 512 (128 x 16); depth-512 graph decode 18.0/18.3 -> 17.6/17.9
+        // ms/token, bit-identical stream hash (PF_Q4_GUQ_WG=512 restores the
+        // half-occupancy form).
+        .gu_siluq_wg = 1024,
     },
 
     // Capabilities/workarounds: all on/trusted on the measured reference card.

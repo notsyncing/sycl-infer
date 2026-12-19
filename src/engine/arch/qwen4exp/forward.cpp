@@ -2581,7 +2581,8 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
     if (cap_embed) {
         qwen4exp_state::q4_bufs & b = buf(d0);
         const double t0 = ph0(d0);
-        BE(d0).embed(wptr(d0, m.tok_embd.data), m.tok_embd.type, ginf(d0), b.mixed, n_embd, m.tok_embd_row_bytes);
+        BE(d0).embed(wptr(d0, m.tok_embd.data), m.tok_embd.type, ginf(d0), b.mixed, n_embd, m.tok_embd_row_bytes,
+                     n_tok);
         if (is_cpu(d0)) {
             for (int i = 0; i < n_tok; i++) {
                 for (int s = 0; s < hc; s++) {

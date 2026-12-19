@@ -55,8 +55,8 @@ struct gpu_backend : compute_backend {
         copy_row_launch(q, src, dst, info, n, row);
     }
     void embed(const void * table, uint32_t type, const step_info * info, float * out, int n_embd,
-               size_t row_bytes) override {
-        embed_launch(q, table, type, info, out, n_embd, row_bytes);
+               size_t row_bytes, int max_rows = 0) override {
+        embed_launch(q, table, type, info, out, n_embd, row_bytes, max_rows);
     }
     void mtp_capture(const float * src, float * dst, int n_rows, int n) override {
         mtp_capture_launch(q, src, dst, n_rows, n);

@@ -2,6 +2,7 @@
 #include "kernel_utils.h"
 #include "device/device_profile.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -13,7 +14,7 @@ using namespace si::kd;
 
 // ---------------------------------------------------------------------------
 void embed_launch(queue & q, const void * table, uint32_t type, const step_info * info, float * out, int n_embd,
-                  size_t row_bytes) {
+                  size_t row_bytes, int max_rows) {
     // n_embd is not necessarily a multiple of 256: Qwen2-VL's 896 is 3.5
     // superblocks, and truncating to 3 left the last 128 embedding values
     // unwritten.  The partial superblock is a prefix of the block types whose
@@ -56,6 +57,10 @@ void embed_launch(queue & q, const void * table, uint32_t type, const step_info 
     int wgs = si::dev::profile_int(q, "PF_EMBED_WGS", dp.shape.embed_wgs);
     if (wgs < 1) {
         wgs = 1;
+    }
+    if (max_rows > 0) {
+        const int n_sb = (n_embd + 255) / 256;
+        wgs = std::min(wgs, std::max(1, max_rows * n_sb));
     }
     constexpr int EWG = 256;
     const int total_threads = wgs * EWG;

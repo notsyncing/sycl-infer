@@ -362,6 +362,10 @@ struct profile {
         // down + weighted reduce + shared-gate tail fusion (PF_MOE_DOWN_TAIL).
         int rt_fast2;
         int down_tail;
+        // Work-group width of the fused u4/cb4 decode gate/up+silu+quant kernel
+        // (512 = 2 channels per warp, 1024 = 1 channel per warp on cards whose
+        // max work-group accepts 1024 threads; PF_Q4_GUQ_WG overrides).
+        int gu_siluq_wg;
     } moe;
 
     // Hardware/driver capabilities and workarounds, as distinct from tunings:

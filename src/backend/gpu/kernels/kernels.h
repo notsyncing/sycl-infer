@@ -178,7 +178,7 @@ void mtp_gather_argmax_launch(sycl::queue & q, const float * vals, const int32_t
 void mtp_argmax_launch(sycl::queue & q, const float * logits, int n, int32_t * out_idx, float * out_val, int M);
 void copy_row_launch(sycl::queue & q, const float * src, float * dst, const step_info * info, int n, int row = -1);
 void embed_launch(sycl::queue & q, const void * table, uint32_t type, const step_info * info, float * out, int n_embd,
-                  size_t row_bytes);
+                  size_t row_bytes, int max_rows = 0);
 // 4-bit (u4) decode GEMV (M == 1) and the even/odd activation split it needs.
 // See src/backend/gpu/kernels/w4_gemv.cpp and common/w4.h.
 void w4_split_act_launch(sycl::queue & q, const int8_t * axg, int8_t * axe, int8_t * axo, int M, int K);

@@ -741,7 +741,9 @@ static void test_fused_gateup_siluq(queue & q) {
         return a.size() == b.size() &&
                std::memcmp((const void *)a.data(), (const void *)b.data(), a.size() * sizeof(a[0])) == 0;
     };
-    for (int use_map = 0; use_map < 2; use_map++) {
+    for (int wg_sel = 0; wg_sel < 2; wg_sel++) {
+        setenv("PF_Q4_GUQ_WG", wg_sel ? "1024" : "512", 1);
+        for (int use_map = 0; use_map < 2; use_map++) {
         int32_t * d_sm = nullptr;
         if (use_map) {
             // slot 0 -> 1 and expert 1 non-resident: exercises the slot map
@@ -763,8 +765,11 @@ static void test_fused_gateup_siluq(queue & q) {
         dn(q, rxs, d_rxs); dn(q, fxs, d_fxs);
         const bool ok = launched && same_bytes(rxq, fxq) && same_bytes(rasa, fasa) && same_bytes(rxs, fxs) &&
                         same_bytes(rh, fh);
-        std::printf("%-34s %s\n", use_map ? "moe_u4_gateup_siluq_launch map" : "moe_u4_gateup_siluq_launch",
-                    ok ? "OK (bit-exact)" : "FAIL");
+        char glabel[64];
+        std::snprintf(glabel, sizeof(glabel), "%s wg%d",
+                      use_map ? "moe_u4_gateup_siluq_launch map" : "moe_u4_gateup_siluq_launch",
+                      wg_sel ? 1024 : 512);
+        std::printf("%-38s %s\n", glabel, ok ? "OK (bit-exact)" : "FAIL");
         if (!ok) g_fail++;
         // The f32 hidden destination is optional; null must leave the quantized
         // tile bit-identical (decode skips the A.h write).
@@ -779,10 +784,14 @@ static void test_fused_gateup_siluq(queue & q) {
             dn(q, fxq, d_fxq); dn(q, fasa, d_fasa); dn(q, fxs, d_fxs);
             const bool okn = launched_null && same_bytes(rxq, fxq) && same_bytes(rasa, fasa) &&
                              same_bytes(rxs, fxs);
-            std::printf("%-34s %s\n", "moe_u4_gateup_siluq_launch null-h", okn ? "OK (bit-exact)" : "FAIL");
+            std::snprintf(glabel, sizeof(glabel), "moe_u4_gateup_siluq_launch null-h wg%d",
+                          wg_sel ? 1024 : 512);
+            std::printf("%-38s %s\n", glabel, okn ? "OK (bit-exact)" : "FAIL");
             if (!okn) g_fail++;
         }
         if (d_sm) sycl::free(d_sm, q);
+    }
+    unsetenv("PF_Q4_GUQ_WG");
     }
 
     // CB4 / IQ4_XS codebook plane (one expert, ids all zero).

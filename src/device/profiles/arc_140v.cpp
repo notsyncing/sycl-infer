@@ -208,6 +208,7 @@ static const profile arc_140v = {
         .rt_csrpar = 1,
         .rt_fast2 = 1,
         .down_tail = 1,
+        .gu_siluq_wg = 512,
     },
 
     // Measured workarounds/facts for this part (docs/PERFORMANCE.md §5.6):
