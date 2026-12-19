@@ -56,6 +56,11 @@ struct qwen4exp_state {
         // Preconverted at setup so the decode fused HC tail can run the exact
         // Q8_0 lane/warp reduction order without the per-block decode.
         std::vector<float *> hc_inject_f32;
+        // Per-(layer, sublayer) row-major [N][NG] transpose of the f16
+        // per-32-group scale plane of the HC down weight in the oneDNN int8
+        // store, indexed il*2 + 0/1.  Built once at setup; the distributed-
+        // finalize HC down reads its two scales per lane coalesced.
+        std::vector<uint16_t *> hc_down_sc_t;
     };
     std::vector<q4_bufs> q4b_;
     float * q4_host_res_ = nullptr; // host staging for a partition handoff

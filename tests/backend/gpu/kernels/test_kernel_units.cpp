@@ -717,9 +717,14 @@ static void test_q4_hc_prequant(queue & q) {
     uint16_t * d_asa = dev<uint16_t>(q, (size_t)hc_dim / 32);
     int8_t * d_w8 = dev<int8_t>(q, w8.size());
     uint16_t * d_wsc = dev<uint16_t>(q, wsc.size());
+    std::vector<uint16_t> wsct((size_t)N * ng);
+    for (int g = 0; g < ng; g++) {
+        for (int row = 0; row < N; row++) wsct[(size_t)row * ng + g] = wsc[(size_t)g * N + row];
+    }
+    uint16_t * d_wsct = dev<uint16_t>(q, wsct.size());
     up(q, d_rold, res_in); up(q, d_rnew, res_in);
     up(q, d_blk, block); up(q, d_inj, inject); up(q, d_nw, normw);
-    up(q, d_w8, w8); up(q, d_wsc, wsc);
+    up(q, d_w8, w8); up(q, d_wsc, wsc); up(q, d_wsct, wsct);
 
     // Reference: combine+norm followed by the profile's signed-dp4a down GEMV
     // (post-silu), the path the fused launcher replaces.
@@ -732,7 +737,9 @@ static void test_q4_hc_prequant(queue & q) {
 
     // New: combine+norm+quant, then down from the prequantized activation.
     q4_hc_combine_norm_quant_launch(q, d_rnew, d_blk, d_inj, d_nw, d_xn_new, d_xq, d_asa, 1, n_embd, hc, eps).wait();
-    const bool launched = q4_hc_down_quant_launch(q, d_xq, d_asa, d_w8, d_wsc, d_lo_new, K, N, post_silu_scale);
+    setenv("PF_Q4_HCDN_DIST", "0", 1);
+    const bool launched = q4_hc_down_quant_launch(q, d_xq, d_asa, d_w8, d_wsc, d_lo_new, K, N, post_silu_scale,
+                                                  d_wsct);
     q.wait();
     if (!launched) {
         std::printf("%-32s FAIL (down launcher declined geometry)\n", "q4_hc_combine_norm_quant");
@@ -747,18 +754,151 @@ static void test_q4_hc_prequant(queue & q) {
     check_f32("q4_hc_prequant res", rnew, rold, 0.0, 0.0);
     check_f32("q4_hc_prequant xn", xnnew, xnold, 0.0, 0.0);
     check_f32("q4_hc_prequant lo", lonew, loold, 0.0, 0.0);
+    // Distributed-finalize arm (row-major scale table) must be bit-identical.
+    setenv("PF_Q4_HCDN_DIST", "1", 1);
+    q4_hc_down_quant_launch(q, d_xq, d_asa, d_w8, d_wsc, d_lo_new, K, N, post_silu_scale, d_wsct);
+    q.wait();
+    std::vector<float> lodist(N);
+    down(q, lodist, d_lo_new);
+    check_f32("q4_hcdn_dist lo", lodist, loold, 0.0, 0.0);
+    // Without the transposed table the distributed arm falls back to the
+    // baseline finalize even when enabled.
+    q4_hc_down_quant_launch(q, d_xq, d_asa, d_w8, d_wsc, d_lo_new, K, N, post_silu_scale, nullptr);
+    q.wait();
+    std::vector<float> lonull(N);
+    down(q, lonull, d_lo_new);
+    check_f32("q4_hcdn_dist null table lo", lonull, loold, 0.0, 0.0);
+    setenv("PF_Q4_HCDN_DIST", "0", 1);
     // env override off arm must be bit-identical (scale staging only reorders reads)
     setenv("PF_Q4_HCDN_META", "0", 1);
-    q4_hc_down_quant_launch(q, d_xq, d_asa, d_w8, d_wsc, d_lo_new, K, N, post_silu_scale);
+    q4_hc_down_quant_launch(q, d_xq, d_asa, d_w8, d_wsc, d_lo_new, K, N, post_silu_scale, d_wsct);
     q.wait();
     std::vector<float> looff(N);
     down(q, looff, d_lo_new);
     check_f32("q4_hcdn_meta off lo", looff, lonew, 0.0, 0.0);
     setenv("PF_Q4_HCDN_META", "1", 1);
+    unsetenv("PF_Q4_HCDN_DIST");
 
     free(d_rold, q); free(d_rnew, q); free(d_blk, q); free(d_inj, q); free(d_nw, q);
     free(d_xn_old, q); free(d_xn_new, q); free(d_lo_old, q); free(d_lo_new, q);
-    free(d_xq, q); free(d_asa, q); free(d_w8, q); free(d_wsc, q);
+    free(d_xq, q); free(d_asa, q); free(d_w8, q); free(d_wsc, q); free(d_wsct, q);
+}
+
+// ---------------------------------------------------------------------------
+static void test_embed_launch(queue & q) {
+    // Persistent-grid embed: device-side row/partial-row limits, image-row
+    // override, partial tail superblock (896 = 3 buffers of 256), and the
+    // inactive-token slots left untouched.
+    const int n_embd = 896, nv = 8;
+    const int nblk = (n_embd + 31) / 32;
+    const size_t row_bytes = (size_t)nblk * 34;
+    std::vector<char> table((size_t)nv * row_bytes, 0);
+    for (int r = 0; r < nv; r++) {
+        char * rp = table.data() + (size_t)r * row_bytes;
+        for (int b = 0; b < nblk; b++) {
+            block_q8_0 * q8 = reinterpret_cast<block_q8_0 *>(rp + (size_t)b * 34);
+            q8->d = ggml_float_to_half(0.01f * (float)(r + 1) * (float)(b % 3 + 1));
+            for (int i = 0; i < 32; i++) {
+                q8->qs[i] = (int8_t)(((r * 37 + b * 11 + i * 5) % 255) - 127);
+            }
+        }
+    }
+    char * d_table = (char *)dev<char>(q, table.size());
+    q.memcpy(d_table, table.data(), table.size()).wait();
+
+    std::vector<float> img((size_t)2 * n_embd);
+    for (size_t i = 0; i < img.size(); i++) img[i] = 0.25f * (float)((int)i % 17) - 1.f;
+    float * d_img = dev<float>(q, img.size());
+    up(q, d_img, img);
+
+    auto ref_elem = [&](int tok, int col) -> float {
+        const char * rp = table.data() + (size_t)tok * row_bytes + (size_t)(col >> 5) * 34;
+        const block_q8_0 * q8 = reinterpret_cast<const block_q8_0 *>(rp);
+        return ggml_half_to_float(q8->d) * (float)q8->qs[col & 31];
+    };
+
+    // Case 1: two partial rows in a tpb=4 chunk (row 0 has 4 tokens, row 1 has
+    // 2), token 1 of row 0 uses the image-row override, and slots 6/7 are
+    // inactive and must stay sentinel.
+    {
+        step_info hi{};
+        hi.n_rows = 2;
+        hi.n_real = 4;
+        hi.tpb = 4;
+        hi.n_real_row[0] = 4;
+        hi.n_real_row[1] = 2;
+        for (int i = 0; i < kMaxB * kMaxT; i++) hi.img_row[i] = -1;
+        for (int i = 0; i < 8; i++) hi.tokens[i] = (i + 1) % nv;
+        hi.img_row[1] = 1;
+        hi.img_embd = d_img;
+        step_info * d_info = (step_info *)dev<char>(q, sizeof(step_info));
+        q.memcpy(d_info, &hi, sizeof(step_info)).wait();
+        std::vector<float> sentinel((size_t)8 * n_embd, -999.f), got((size_t)8 * n_embd, -999.f);
+        float * d_out = dev<float>(q, sentinel.size());
+        up(q, d_out, sentinel);
+        embed_launch(q, d_table, 8, d_info, d_out, n_embd, row_bytes);
+        down(q, got, d_out);
+        int bad = 0;
+        for (int t = 0; t < 8; t++) {
+            const int row = t / hi.tpb;
+            const int sub = t - row * hi.tpb;
+            const bool active = row < hi.n_rows && sub < hi.n_real_row[row];
+            for (int col = 0; col < n_embd; col++) {
+                const float exp = active ? (hi.img_row[t] >= 0 ? img[(size_t)1 * n_embd + col] : ref_elem(hi.tokens[t], col))
+                                         : -999.f;
+                if (got[(size_t)t * n_embd + col] != exp) bad++;
+            }
+        }
+        std::printf("%-32s bad=%d %s\n", "embed_launch partial/img rows", bad, bad ? "FAIL" : "OK");
+        if (bad) g_fail++;
+        sycl::free(d_out, q);
+        sycl::free(d_info, q);
+    }
+    // Case 2: decode-like tpb=1 single row; only that row written.
+    {
+        step_info hi{};
+        hi.n_rows = 1;
+        hi.n_real = 1;
+        hi.tpb = 1;
+        for (int i = 0; i < kMaxB * kMaxT; i++) hi.img_row[i] = -1;
+        hi.tokens[0] = 5;
+        step_info * d_info = (step_info *)dev<char>(q, sizeof(step_info));
+        q.memcpy(d_info, &hi, sizeof(step_info)).wait();
+        std::vector<float> sentinel((size_t)4 * n_embd, -7.f), got((size_t)4 * n_embd, -7.f);
+        float * d_out = dev<float>(q, sentinel.size());
+        up(q, d_out, sentinel);
+        embed_launch(q, d_table, 8, d_info, d_out, n_embd, row_bytes);
+        down(q, got, d_out);
+        int bad = 0;
+        for (int col = 0; col < n_embd; col++) {
+            if (got[col] != ref_elem(5, col)) bad++;
+            for (int t = 1; t < 4; t++) {
+                if (got[(size_t)t * n_embd + col] != -7.f) bad++;
+            }
+        }
+        std::printf("%-32s bad=%d %s\n", "embed_launch decode row", bad, bad ? "FAIL" : "OK");
+        if (bad) g_fail++;
+        // PF_EMBED_PERSIST=0 (old fixed max grid) must produce the same row.
+        setenv("PF_EMBED_PERSIST", "0", 1);
+        std::vector<float> got_old((size_t)4 * n_embd, -7.f);
+        up(q, d_out, sentinel);
+        embed_launch(q, d_table, 8, d_info, d_out, n_embd, row_bytes);
+        down(q, got_old, d_out);
+        unsetenv("PF_EMBED_PERSIST");
+        int bad_old = 0;
+        for (int col = 0; col < n_embd; col++) {
+            if (got_old[col] != got[col]) bad_old++;
+            for (int t = 1; t < 4; t++) {
+                if (got_old[(size_t)t * n_embd + col] != -7.f) bad_old++;
+            }
+        }
+        std::printf("%-32s bad=%d %s\n", "embed_launch persist=0 arm", bad_old, bad_old ? "FAIL" : "OK");
+        if (bad_old) g_fail++;
+        sycl::free(d_out, q);
+        sycl::free(d_info, q);
+    }
+    sycl::free(d_table, q);
+    sycl::free(d_img, q);
 }
 
 // ---------------------------------------------------------------------------
@@ -1332,6 +1472,7 @@ int main() {
         test_q4_hc_up_mix_inject(q);
         test_q4_hc_combine_down(q);
         test_q4_hc_prequant(q);
+        test_embed_launch(q);
         test_gdn_single(q);
         test_moe_reduce_gate_combine(q);
         test_mtp_capture_argmax(q);

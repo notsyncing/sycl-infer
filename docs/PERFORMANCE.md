@@ -3018,3 +3018,88 @@ Tests: `test_model_profile` OK; `test_moe_kernels` all stages OK;
 and default; `check_arch_boundaries.py` clean; `check_kernel_coverage.py`:
 244/244 declared kernels unit-tested, only the pre-existing stale
 `qsa_pool_store_launch` row fails.
+
+## 16. qwen4exp round-11 — HC occupancy/coalescing, distributed HC-down finalize, persistent embed grid (2026-12-19/20)
+
+Setup: 2x Arc A770 16 GB, AOT Release (`-DSYCL_INFER_AOT=ON
+-DSYCL_INFER_AOT_DEVICE=acm-g10 -DDNNL_ROOT=/opt/intel/oneapi/dnnl/2026.1`),
+model `Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf`, layer map
+`0-19:gpu.0,20-39:gpu.1`, env `PF_PREFIX_CACHE=0 PF_HEAD_U4=0
+PF_MOE_DOWN_I8=0`, `dev/bench_tg` 3 reps, one process per cell under
+`flock /tmp/kilo_gpu.lock`; the box was shared with sibling builds (load
+3-20), so the same-binary old/new cells are the authoritative comparison.
+
+| cell | round-11 default best / mean ms/tok | old flags best / mean | hash |
+|---|---:|---:|---|
+| d512 direct | 18.1 / 18.2 | 18.3 / 18.4 | `d9dad41601e82183` |
+| d512 graph (=1) | 17.8 / 18.0 | 17.9 / 18.2 | `d9dad41601e82183` |
+| d1024 direct | 18.2 / 18.4 | 18.6 / 18.7 | `0d2b24dad5e83d3f` |
+| d1024 graph (=1) | 17.9 / 18.3 | 18.1 / 18.4 | `0d2b24dad5e83d3f` |
+
+Old flags = `PF_Q4_HCDN_DIST=0 PF_EMBED_PERSIST=0` on the same binary (all
+other round-11 changes are small/bit-exact and always on).  All streams are
+in-process STABLE; hashes match round 10 exactly.  Isolated depth-512 direct
+cells: `PF_Q4_HCDN_DIST=1 PF_EMBED_PERSIST=0` 18.1 / 18.1 vs old 18.3 / 18.4;
+`PF_Q4_HCDN_DIST=0 PF_EMBED_PERSIST=1` 18.3 / 18.4 (within the ±0.1 ms
+reps-3 noise; the combined gain is down-finalize + embed + small HC tail
+changes).  Note the absolute depth-1024 old cell here is 18.6 / 18.7, not the
+earlier 19.8 / 19.4 quote (same binary, same hash, lower shared-box load).
+
+Work-group / occupancy audit (35B decode geometry: hc=4, n_embd=2048,
+hc_dim=8192, lowr=256; A770 = 32 Xe cores, 1024 threads/core, 8 Send ports/Xe
+core, 16 VEs x 8 lanes x 8 hardware threads; 512-thread WG = half a core's
+threads, 1024-thread WG = one core):
+
+| launcher | baseline grid | active device use | round-11 change |
+|---|---|---|---|
+| `q4_hc_combine_norm_quant_launch` | 4 WG x 1024 (one per stream) = 4096 thr | 4 of 32 Xe cores (1/8 device threads) | single barrier: every sub-group reduces the 32 second-level partials itself instead of sub-group 0 writing `red[0]` + second barrier (bit-identical; same for `hc_norm_impl`, `hc_combine_norm_impl`, fixed `hc_combine_norm`) |
+| `q4_hc_down_quant_launch` | 32 WG x 1024 = 32768 thr (1 WG/core, 100% thread occupancy) | all 32 cores, but old finalize ran on only 8 warps/WG (warp 0 of each row; 24/32 warps idle) | distributed finalize (`decode.hcdn_dist`, `PF_Q4_HCDN_DIST`): all 4 K-split warps form their two float terms (p = a*b, q = qd) in registers and store to SLM; warp 0 sums the 8 terms/lane in the original runtime-trip order; row-major `[N][NG]` f16 scale transpose (`hc_down_sc_t`, 128 KiB/sublayer, 5 MiB/card) gives coalesced 64 B scale reads. Bit-identical (`max|diff|=0`). |
+| `q4_hc_up_mix_inject_launch` | 128 mix WG x 512 + 2 inject WG x 512 = 130 WG, 66560 thr | 2 waves of 64 resident WG (2 per core) on 32 cores; inject tail is 2 WG x 256 threads/row reading 64 KiB/core | scale staging moved onto the 256 idle quant sub-group threads (`sgid >= 8`) concurrently with activation quantization; `gate_out` passed null in decode when `PF_Q4_DUMP` is off (skips 8192 scalar scattered gate stores); inject preload kept at U8. Bit-identical. |
+| `embed_launch` | `kMaxB*kMaxT*n_sb*256` = 8192 WG x 256 = 2.10 M work-items fixed max grid | decode (1 row) activates 2048 elements; 99.98% work-items early-return; probe 19.26 us/call | persistent grid (`decode.embed_persist`, `PF_EMBED_PERSIST`; `shape.embed_wgs`, `PF_EMBED_WGS`): 128 WG x 256 = 32768 threads loops over device-declared `min(n_rows*tpb,kMaxB*kMaxT)*n_embd`; decode activates 8 WG/2048 threads; prefill loops 64 elements/thread. Bit-identical. |
+| final HC head (`q4_hc_norm_launch` 4 WG x 256 = 1024 thr, 9.9 us/call; `q4_hc_mix_launch` 2048 work-items, 4.8 us; embed/repeat/silu once/token) | unchanged | ring1/tail once per token | norm single-barrier + head/repeat fusion left out (<=~0.02-0.04 ms/token ceiling; LM head is sibling-owned) |
+
+Warm library probe (40 distinct per-sublayer weight sets > L2, one process,
+submit/clock floor ~3 us, load-shared): HC down 11.75-12.21 -> 10.34 us/call
+with the distributed finalize (exact a4), 1.4-1.9 us/call win x80; HC down
+META-global distributed (needs a staging barrier) 11.90 us/call, neutral/slower
+than baseline; HC down unrolled/non-exact variants 9.6-10.1 us but differ from
+the reference by 1-2 ulp (54-88/256 values, max|d| 1.9e-6) and were rejected.
+`hc_down SKIP_FINAL` 8.8 us/call shows the old finalize was ~2.9 us of the
+11.75; pure 2 MiB streaming at 32 WG x 1024 (4 uint4/thread) was 8.0 us.
+Up+mix+inject: full 14.96, mix-only 11.20, inject-only 11.08 (2 WG), inject
+4 x 256 WG 10.63; stage-overlap + null gate is bit-identical and saves
+~0.2-0.3 us/call; fast 8-lane reduction 14.83 us but gate differs 3.8e-6
+(rejected); C8/WG256 15.21; inject-first 15.00 (neutral); preload4 14.83
+(0.13 us, dropped to avoid a profile constant); preload1 22.74; compact
+int8+scale inject 16.9 (byte loads/conversions; JIT ICE on U4; rejected).
+Combine+norm+quant 6.28 -> 6.14 us/call with single barrier (no-reduction
+diagnostic 5.68; combine_norm 5.72); splitting the 4 stream WGs needs a
+cross-WG reduction (second launch or out-of-place residual swap) and was not
+shipped (estimated <=~0.1 ms/token).  Embed old fixed max grid 19.26 us/call;
+new persistent grid not separately probed (the probe TU hit an IGC ICE on a
+candidate kernel); end-to-end delta is in the table above.
+
+What shipped:
+
+* `decode.hcdn_dist` (default 1 A770, 0 Iris Xe/Arc 140V, env
+  `PF_Q4_HCDN_DIST`): `hc_down_quant_dist_impl` + `wsc_t` in
+  `q4_hc_down_quant_launch`; `q4_alloc` transposes the oneDNN q8 group-scale
+  plane once per (layer, sublayer) into `q4_bufs::hc_down_sc_t` (freed in
+  `q4_destroy`).  Bit-identical (`test_q4_hc_prequant` dist on/off/null-table
+  arms all max|diff|=0).
+* `decode.embed_persist` (default 1 all profiles, env `PF_EMBED_PERSIST`) and
+  `shape.embed_wgs` (128 all profiles, measured A770, env `PF_EMBED_WGS`):
+  persistent-grid `embed_launch` with the old max grid kept as the `=0` arm;
+  model-free test `test_embed_launch` (partial/img rows, decode row, q8 partial
+  superblock, persist=0 identity) and map row updated to name
+  `test_kernel_units.cpp`.
+* `q4_hc_up_mix_inject_impl` stage overlap, `q4_hc_norm`/`combine_norm`/
+  `combine_norm_quant` single-barrier reductions, and null `gate_out` in the
+  decode HC mixer (all bit-exact).
+
+Tests: `test_dev_profile`, `test_model_profile`, `test_kernel_units` (incl.
+new `q4_hcdn_dist` / `embed_launch` cases) all OK on remote; full 35B
+`bench_tg` depths 512/1024 direct+graph hashes identical and STABLE;
+`check_arch_boundaries.py` clean; `check_kernel_coverage.py` 244/244 declared
+kernels unit-tested with only the pre-existing stale `qsa_pool_store_launch`
+row failing.

@@ -42,15 +42,11 @@ static sycl::event hc_norm_impl(queue & q, const float * x, const float * w, flo
                 red[sgi] = ss;
             }
             it.barrier();
-            if (sgi == 0) {
-                float v = (sgl < NSG && sgl < 32) ? red[sgl] : 0.f;
-                v = reduce_over_group(sg, v, plus<float>());
-                if (sgl == 0) {
-                    red[0] = v;
-                }
-            }
-            it.barrier();
-            const float scale = 1.0f / sycl::sqrt(red[0] / n_embd + eps);
+            // Every sub-group reduces the 32 partial sums itself (same tree as
+            // the baseline's sub-group-0 pass): one barrier instead of two.
+            float tot = (sgl < NSG && sgl < 32) ? red[sgl] : 0.f;
+            tot = reduce_over_group(sg, tot, plus<float>());
+            const float scale = 1.0f / sycl::sqrt(tot / n_embd + eps);
             for (int k = tid; k < n_embd; k += WG) {
                 orow[k] = xr[k] * scale * g[k];
             }
@@ -88,15 +84,9 @@ static sycl::event hc_combine_norm_impl(queue & q, float * residual, const float
                 red[sgi] = ss;
             }
             it.barrier();
-            if (sgi == 0) {
-                float v = (sgl < NSG && sgl < 32) ? red[sgl] : 0.f;
-                v = reduce_over_group(sg, v, plus<float>());
-                if (sgl == 0) {
-                    red[0] = v;
-                }
-            }
-            it.barrier();
-            const float scale = 1.0f / sycl::sqrt(red[0] / n_embd + eps);
+            float tot = (sgl < NSG && sgl < 32) ? red[sgl] : 0.f;
+            tot = reduce_over_group(sg, tot, plus<float>());
+            const float scale = 1.0f / sycl::sqrt(tot / n_embd + eps);
             for (int k = tid; k < n_embd; k += WG) {
                 orow[k] = rr[k] * scale * g[k];
             }
@@ -142,15 +132,9 @@ static sycl::event hc_combine_norm_fixed_impl(queue & q, float * residual, const
                 red[sgi] = ss;
             }
             it.barrier();
-            if (sgi == 0) {
-                float x = (sgl < NSG && sgl < 32) ? red[sgl] : 0.f;
-                x = reduce_over_group(sg, x, plus<float>());
-                if (sgl == 0) {
-                    red[0] = x;
-                }
-            }
-            it.barrier();
-            const float scale = 1.0f / sycl::sqrt(red[0] / (float)NEMBD + eps);
+            float tot = (sgl < NSG && sgl < 32) ? red[sgl] : 0.f;
+            tot = reduce_over_group(sg, tot, plus<float>());
+            const float scale = 1.0f / sycl::sqrt(tot / (float)NEMBD + eps);
 #pragma unroll
             for (int it = 0; it < ITERS; it++) {
                 const int k = tid + it * WG;
@@ -199,15 +183,9 @@ static sycl::event hc_combine_norm_quant_fixed_impl(queue & q, float * residual,
                 red[sgi] = ss;
             }
             it.barrier();
-            if (sgi == 0) {
-                float x = (lane < NSG && lane < 32) ? red[lane] : 0.f;
-                x = reduce_over_group(sg, x, plus<float>());
-                if (lane == 0) {
-                    red[0] = x;
-                }
-            }
-            it.barrier();
-            const float scale = 1.0f / sycl::sqrt(red[0] / (float)NEMBD + eps);
+            float tot = (lane < NSG && lane < 32) ? red[lane] : 0.f;
+            tot = reduce_over_group(sg, tot, plus<float>());
+            const float scale = 1.0f / sycl::sqrt(tot / (float)NEMBD + eps);
             int8_t * xqr = xq + ((size_t)i * HC_T + s) * NEMBD;
             uint16_t * asar = asa + ((size_t)i * HC_T + s) * (NEMBD / 32);
 #pragma unroll
@@ -683,12 +661,88 @@ static bool hc_down_quant_impl(queue & q, const int8_t * xq, const uint16_t * as
     return true;
 }
 
+// Distributed-finalize variant of the 35B HC down (~1.3-2 us/call faster on
+// A770): each of the four W=4 warps of a row already holds the int32 qd of its
+// two K-groups per lane in registers.  Instead of exchanging 256 int32 through
+// SLM and leaving 3/4 of the work-group idle while warp 0 recomputes every
+// product, every warp forms its two float terms (a*b and qd) and stores them
+// to SLM; after the single barrier warp 0 sums the 8 terms per lane in the
+// exact reference order.  The scale table is the row-major transpose
+// [N][NG] of the g-major oneDNN plane, so the two scale loads per lane are a
+// coalesced 64 B read instead of a 512 B stride.  The per-lane accumulation
+// loop trips on a runtime N>>5 so the AOT compiler does not unroll/reassociate
+// it: the result is bit-identical to hc_down_quant_impl (test_q4_hc_prequant).
+static void hc_down_quant_dist_impl(queue & q, const int8_t * xq, const uint16_t * asa, const int8_t * w8,
+                                    const uint16_t * wsc_t, float * out, int N, float post_silu_scale) {
+    constexpr int RB = 8, W = 4, K = 8192, NG = 256, TX = RB * W * 32;
+    const int nwg = N / RB;
+    q.submit([&](handler & h) {
+        local_accessor<float, 1> terms((size_t)RB * NG * 2, h);
+        h.parallel_for(nd_range<1>((size_t)nwg * TX, TX), [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+            const int lid = (int)it.get_local_id(0);
+            const int warp = lid / 32;
+            const int lane = lid % 32;
+            const int rloc = warp / W;
+            const int wi = warp % W;
+            const sub_group sg = it.get_sub_group();
+            const int row = (int)it.get_group(0) * RB + rloc;
+            const int * xqg = reinterpret_cast<const int *>(xq);
+            float * tr = terms.get_pointer().get() + (size_t)rloc * (2 * NG);
+            float * tq = tr + NG;
+            if (row < N) {
+                const int8_t * wrow = w8 + (size_t)row * K;
+                const uint16_t * srow = wsc_t + (size_t)row * NG;
+#pragma unroll
+                for (int kk = 0; kk < 2; kk++) {
+                    const int k = wi + 4 * kk;
+                    const int g = lane + 32 * k;
+                    const uint4 w0 = *reinterpret_cast<const uint4 *>(wrow + (size_t)g * 32);
+                    const uint4 w1 = *reinterpret_cast<const uint4 *>(wrow + (size_t)g * 32 + 16);
+                    const int * xp = xqg + (size_t)g * 8;
+                    int32_t q0 = 0, q1 = 0, q2 = 0, q3 = 0;
+                    q0 = dp4a_s8s8((int32_t)xp[0], w0.x(), q0);
+                    q1 = dp4a_s8s8((int32_t)xp[1], w0.y(), q1);
+                    q2 = dp4a_s8s8((int32_t)xp[2], w0.z(), q2);
+                    q3 = dp4a_s8s8((int32_t)xp[3], w0.w(), q3);
+                    q0 = dp4a_s8s8((int32_t)xp[4], w1.x(), q0);
+                    q1 = dp4a_s8s8((int32_t)xp[5], w1.y(), q1);
+                    q2 = dp4a_s8s8((int32_t)xp[6], w1.z(), q2);
+                    q3 = dp4a_s8s8((int32_t)xp[7], w1.w(), q3);
+                    const int32_t qd = (q0 + q1) + (q2 + q3);
+                    tr[k * 32 + lane] = hc_up_h2f(asa[g]) * hc_up_h2f(srow[g]);
+                    tq[k * 32 + lane] = (float)qd;
+                }
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+            if (row < N && wi == 0) {
+                const float * tp = terms.get_pointer().get() + (size_t)rloc * (2 * NG);
+                const float * qp = tp + NG;
+                const int nk = N >> 5; // runtime trip count: keep the exact add order
+                float acc = 0.f;
+                for (int k = 0; k < nk; k++) {
+                    acc += tp[k * 32 + lane] * qp[k * 32 + lane];
+                }
+                const float tot = reduce_over_group(sg, acc, plus<float>());
+                if (lane == 0) {
+                    out[row] = silu_f(tot * post_silu_scale);
+                }
+            }
+        });
+    });
+}
+
 bool q4_hc_down_quant_launch(queue & q, const int8_t * xq, const uint16_t * asa, const int8_t * w8,
-                             const uint16_t * wsc, float * out, int K, int N, float post_silu_scale) {
+                             const uint16_t * wsc, float * out, int K, int N, float post_silu_scale,
+                             const uint16_t * wsc_t) {
     if (K != 8192) {
         return false;
     }
     const si::dev::profile & hdp = si::dev::for_queue(q);
+    if (wsc_t && N == 256 && si::dev::wg_clamped_for_queue(q, 1024) >= 1024
+        && si::dev::profile_flag(q, "PF_Q4_HCDN_DIST", hdp.decode.hcdn_dist != 0)) {
+        hc_down_quant_dist_impl(q, xq, asa, w8, wsc_t, out, N, post_silu_scale);
+        return true;
+    }
     if (si::dev::profile_flag(q, "PF_Q4_HCDN_META", hdp.decode.hcdn_meta != 0)) {
         return hc_down_quant_impl<true>(q, xq, asa, w8, wsc, out, N, post_silu_scale);
     }
@@ -1404,7 +1458,23 @@ static sycl::event hc_up_mix_inject_impl(queue & q, const int8_t * w8, const uin
                                    reinterpret_cast<int8_t *>(xq_s.get_pointer().get())[idx] = qv;
                                }
                                // ---- weight-scale staging: g-major, 16 channels / stream contiguous ----
-                               {
+                               // The 256-thread activation quantizer above uses sub-groups 0..NG-1;
+                               // on a 512-thread work-group the remaining 256 threads stage the
+                               // 512 scales concurrently instead of waiting at the barrier.
+                               if constexpr (WG > NG * 32) {
+                                   if (sgid >= NG) {
+                                       constexpr int STAGE_T = WG - NG * 32;
+                                       constexpr int STAGE_N = NG * 4 * C_PER_WG;
+                                       for (int i = tid - NG * 32; i < STAGE_N; i += STAGE_T) {
+                                           const int cl = i % C_PER_WG;
+                                           const int s = (i / C_PER_WG) & 3;
+                                           const int g = i / (4 * C_PER_WG);
+                                           const int row = s * n_embd + cbase + cl;
+                                           sw_s[((size_t)g * 4 + (size_t)s) * C_PER_WG + (size_t)cl] =
+                                                   wsc[(size_t)g * (size_t)n_up_rows + (size_t)row];
+                                       }
+                                   }
+                               } else {
                                    const int cl = tid & (C_PER_WG - 1);
                                    const int s = (tid >> 4) & 3;
                                    const int g = tid >> 6;

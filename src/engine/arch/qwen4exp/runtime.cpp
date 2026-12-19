@@ -322,6 +322,11 @@ void arch_ops_registry::q4_destroy(engine & e) {
                 sycl::free(p, qd);
             }
         }
+        for (uint16_t * p : b.hc_down_sc_t) {
+            if (p) {
+                sycl::free(p, qd);
+            }
+        }
         b = {};
     }
     e.q4x_.q4b_.clear();

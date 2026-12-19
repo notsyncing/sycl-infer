@@ -113,6 +113,7 @@ static const profile iris_xe = {
         // (MEASURED hardware cap; the A770's 1024-thread width does not launch
         // here, so the launcher also clamps to wg_clamped_for_queue).
         .hc_combine_wg = 512,
+        .embed_wgs = 128, // INHERITED from A770 (unmeasured on this card)
         // Grouped-int8 warp-split row tiles per work-group: 1 = original
         // one-tile geometry.  A770 depth-512 A/B: tiles 2/4 neutral-to-slower
         // (22.8-23.1 vs 22.7 ms/token), so 1 ships; INHERITED elsewhere.
@@ -244,8 +245,10 @@ static const profile iris_xe = {
         // on this card; env PF_Q4_HC_PREQ=1 forces it where WG1024 exists.
         .hc_combine_quant = 0,
         .hcdn_meta = 1,
+        .hcdn_dist = 0, // 0: hc_down_quant_dist needs a 1024-thread work-group (hardware cap 512).
         .gdn_single = 1,
         .hc_inj_f32 = 1,
+        .embed_persist = 1, // persistent-grid embed (bit-identical; measured on A770)
         // Round-10: bit-identical decode specialisations measured on the A770
         // (GDN recurrence 23.4->18.8 us, conv beta/alpha 82.6->79.3, gated-norm
         // ssm_out 32.6->31.7, persistent fast GEMV attention qkv 68.1->64.0).

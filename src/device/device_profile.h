@@ -210,6 +210,14 @@ struct profile {
         // at each width and the scalar tolerance.  1024 on the 1024-thread
         // cards, 512 on Iris Xe.
         int hc_combine_wg;
+        // Persistent-grid work-group count for embed_launch (256-thread
+        // groups).  The launch extent is fixed so command-graph capture stays
+        // valid; the kernel loops over the active rows/elements declared by
+        // the device step_info, so a decode step (one row) activates 2048
+        // threads instead of scheduling 8192 mostly-idle work-groups.
+        // MEASURED on A770 (depth 512 tg32, 35B): 128 work-groups (4 per Xe
+        // core) is the full-occupancy grid; INHERITED on the other cards.
+        int embed_wgs;
         // Row tiles per work-group for the grouped-int8 warp-split paths
         // (K=2048 W2, K=8192 W4, K=512 DN16): one activation quantization per
         // work-group is amortized over `tiles` row tiles.  1 is the original
@@ -428,6 +436,12 @@ struct profile {
         // Stage the HC-down f16 weight scales (g-major [ng][N]) coalesced in
         // SLM instead of one cache line per lane across g.  Bit-identical.
         int hcdn_meta;
+        // Distributed-finalize HC down: each of the four K-split warps forms
+        // its two float terms (from a row-major transposed f16 scale table
+        // [N][NG]) and warp 0 sums the 8 terms per lane in the original order.
+        // Bit-identical to the one-warp finalize; needs the 1024-thread
+        // work-group, so Iris Xe keeps the baseline path.  Measured on A770.
+        int hcdn_dist;
         // Compile-time single-token trip count for the decode GDN recurrence:
         // the runtime-trip loop keeps the state live across the loop back-edge
         // and measures 2x.  Bit-identical.
@@ -437,6 +451,10 @@ struct profile {
         // inject path; removes the per-block f16 decode/byte loads that made
         // the inject WGs the kernel's latency tail).
         int hc_inj_f32;
+        // Persistent-grid embed lookup (bit-identical): a fixed wgs*256 grid
+        // loops over the device-declared active rows/elements instead of
+        // scheduling kMaxB*kMaxT*n_sb*256 work-items for every decode token.
+        int embed_persist;
         // Round-10 qwen4exp decode: compile-time q/k-norm branch in the shared
         // GDN recurrence (bit-identical; A770 23.4 -> 18.8 us/layer), beta/alpha
         // heads folded onto the first main work-groups of the fused GDN

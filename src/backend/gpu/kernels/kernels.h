@@ -544,7 +544,8 @@ sycl::event q4_hc_combine_norm_quant_launch(sycl::queue & q, float * residual, c
 // the activation quantization bits are produced by the combine kernel.  Returns
 // false (launching nothing) outside that geometry.
 bool q4_hc_down_quant_launch(sycl::queue & q, const int8_t * xq, const uint16_t * asa, const int8_t * w8,
-                             const uint16_t * wsc, float * out, int K, int N, float post_silu_scale);
+                             const uint16_t * wsc, float * out, int K, int N, float post_silu_scale,
+                             const uint16_t * wsc_t = nullptr);
 sycl::event q4_silu_scale_launch(sycl::queue & q, float * x, int n, float scale);
 // K is not a multiple of 256 (the HC up projection's 320): the ordinary GEMV
 // works in 256-value superblocks and would drop the tail.

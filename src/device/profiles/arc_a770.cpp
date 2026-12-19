@@ -103,6 +103,7 @@ static const profile arc_a770 = {
         // 1024-thread card; Iris Xe caps a work-group at 512; Arc 140V
         // inherits 1024 (its work-group cap allows it, unmeasured).
         .hc_combine_wg = 1024,
+        .embed_wgs = 128, // MEASURED on A770: 128 WGs x 256 thr (persistent embed grid)
         // Grouped-int8 warp-split row tiles per work-group: 1 = original
         // one-tile geometry.  A770 depth-512 A/B: tiles 2/4 neutral-to-slower
         // (22.8-23.1 vs 22.7 ms/token), so 1 ships; INHERITED elsewhere.
@@ -227,8 +228,12 @@ static const profile arc_a770 = {
         // us/call, 80 calls/token; full decode -0.28 ms/token, hash unchanged).
         .hc_combine_quant = 1,
         .hcdn_meta = 1,
+        .hcdn_dist = 1, // Distributed-finalize HC down (bit-identical; MEASURED on A770 35B:
+        // 12.2 -> 10.9 us/call in the warm probe, depth512/1024 full decode A/B
+        // in docs/PERFORMANCE.md §11).
         .gdn_single = 1,
         .hc_inj_f32 = 1,
+        .embed_persist = 1, // persistent-grid embed (bit-identical; measured on A770)
         // Round-10: bit-identical decode specialisations measured on the A770
         // (GDN recurrence 23.4->18.8 us, conv beta/alpha 82.6->79.3, gated-norm
         // ssm_out 32.6->31.7, persistent fast GEMV attention qkv 68.1->64.0).

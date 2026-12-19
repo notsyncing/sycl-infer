@@ -220,6 +220,74 @@ void engine::q4_alloc() {
             }
         }
     }
+    // Row-major transpose of the HC-down f16 group scales for the distributed
+    // finalize kernel (dist mode only): 128 KiB per sublayer (5 MiB/card on
+    // the 35B).  The oneDNN store keeps them g-major [ng][N]; the kernel reads
+    // [row][g] coalesced across its 32 lanes.
+    for (int d = 0; d < nd0; d++) {
+        qwen4exp_state::q4_bufs & b = q4x_.q4b_[(size_t)d];
+        b.hc_down_sc_t.assign((size_t)hp.n_layer * 2, nullptr);
+        if ((multi_dev ? dev_kind_[(size_t)d] == 1 : cpu_mode) || q4_hp(hp).hc_mult != 4
+            || q4_hp(hp).hc_low_rank != 256 || hc_dim != 8192) {
+            continue;
+        }
+        sycl::queue & qd = dev_queue(d);
+        const si::dev::profile & dpr = si::dev::for_queue(qd);
+        if (!si::dev::profile_flag(qd, "PF_Q4_HCDN_DIST", dpr.decode.hcdn_dist != 0)
+            || si::dev::wg_clamped_for_queue(qd, 1024) < 1024) {
+            continue;
+        }
+        dnnl_gemm * D = dnnl_for(d);
+        if (!D) {
+            continue;
+        }
+        qd.wait();
+        for (int il = 0; il < hp.n_layer; il++) {
+            const int ldev = multi_dev ? layer_dev_[(size_t)il] : 0;
+            if (ldev != d) {
+                continue;
+            }
+            const layer_t & L = m.layers[(size_t)il];
+            const hc_wt * mods[2] = {&q4_layer(L).hc_attn, &q4_layer(L).hc_ffn};
+            for (int wh = 0; wh < 2; wh++) {
+                const wt & w = mods[wh]->down;
+                if (!w.data) {
+                    continue;
+                }
+                const void * key = nullptr;
+                if (D->has_weight(w.data)) {
+                    key = w.data;
+                } else {
+                    const void * k1 = wkey(d, w.data);
+                    if (k1 && k1 != w.data && D->has_weight(k1)) {
+                        key = k1;
+                    }
+                }
+                const int8_t * w8 = nullptr;
+                const uint16_t * wsc = nullptr;
+                int wk = 0, wn = 0;
+                if (!key || !D->weight_i8_group_planes(key, &w8, &wsc, &wk, &wn) || !wsc || wk != hc_dim
+                    || wn != q4_hp(hp).hc_low_rank) {
+                    continue;
+                }
+                const int ng = hc_dim / 32;
+                std::vector<uint16_t> hsc((size_t)ng * (size_t)wn);
+                qd.memcpy(hsc.data(), wsc, hsc.size() * sizeof(uint16_t)).wait();
+                std::vector<uint16_t> hst(hsc.size());
+                for (int g = 0; g < ng; g++) {
+                    for (int row = 0; row < wn; row++) {
+                        hst[(size_t)row * (size_t)ng + (size_t)g] = hsc[(size_t)g * (size_t)wn + (size_t)row];
+                    }
+                }
+                uint16_t * dst = (uint16_t *)dev_alloc_on(d, hst.size() * sizeof(uint16_t));
+                if (!dst) {
+                    continue;
+                }
+                qd.memcpy(dst, hst.data(), hst.size() * sizeof(uint16_t)).wait();
+                b.hc_down_sc_t[(size_t)il * 2 + (size_t)wh] = dst;
+            }
+        }
+    }
     q4x_.q4_dense_dnnl_dec_ = si::env::i32("PF_Q4_DNNL_DEC", (mp_ && mp_->rep.dnnl_int8) ? 1 : 0) != 0;
     q4x_.q4_host_res_ = (float *)sycl::malloc_host((size_t)R * hc_dim * sizeof(float), q);
     q4x_.q4_host_mix_ = (float *)sycl::malloc_host((size_t)R * hp.n_embd * sizeof(float), q);
@@ -2202,7 +2270,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
     // in b.hc_xq/b.hc_asa for the immediately following hc_mix down GEMV.
     std::vector<char> & hc_q_ready = q4x_.q4_hc_q_ready_;
     auto hc_mix = [&](int d, const hc_wt & H, float *& inject, hc_ph & ph, bool xn_ready = false,
-                      const float * inj_f32 = nullptr) {
+                      const float * inj_f32 = nullptr, const uint16_t * down_sc_t = nullptr) {
         qwen4exp_state::q4_bufs & b = buf(d);
         const int lowr = q4_hp(hp).hc_low_rank;
         bool hcd_done = false;
@@ -2289,7 +2357,8 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                         int wk = 0, wn = 0;
                         if (DF->weight_i8_group_planes(kf, &w8, &wsc, &wk, &wn) && wk == hc_dim && wn == lowr
                             && b.hc_xq && b.hc_asa
-                            && q4_hc_down_quant_launch(DQ(d), b.hc_xq, b.hc_asa, w8, wsc, b.lo, hc_dim, lowr, inv_hc)) {
+                            && q4_hc_down_quant_launch(DQ(d), b.hc_xq, b.hc_asa, w8, wsc, b.lo, hc_dim, lowr, inv_hc,
+                                                      down_sc_t)) {
                             down_silu_fused = true;
                         }
                     }
@@ -2360,7 +2429,10 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                 && DF->weight_i8_group_planes(key, &w8, &wsc, &wk, &wn)
                 && wk == lowr && wn == hc_dim && w8 && wsc && (((uintptr_t)w8 & 15) == 0)) {
                 const float * inj_f32_use = (H.inject.type == 8 && inj_f32) ? inj_f32 : nullptr;
-                sycl::event e = q4_hc_up_mix_inject_launch(DQ(d), w8, wsc, b.lo, b.gate, iw, H.inject.type, b.xn,
+                // b.gate is dead after the mixer (only PF_Q4_DUMP reads it), so a
+                // normal decode step skips the 8192-float scattered gate stores.
+                float * gate_dst = q4dbg ? b.gate : nullptr;
+                sycl::event e = q4_hc_up_mix_inject_launch(DQ(d), w8, wsc, b.lo, gate_dst, iw, H.inject.type, b.xn,
                                                            hc_dim, b.inj, hc, H.inject.K, H.inject.N, b.xn,
                                                            b.mixed, n_embd, hc, inj_f32_use);
                 if (hctime) {
@@ -3017,7 +3089,8 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
         dbg_stats("res_in", dev, b.res, (size_t)n_tok * hc_dim, hc);
         // ---- token mixer ---------------------------------------------------
         float * inj1 = nullptr;
-        hc_mix(dev, q4_layer(L).hc_attn, inj1, ph_ha, carry_xn, hc_inj_f32_a);
+        hc_mix(dev, q4_layer(L).hc_attn, inj1, ph_ha, carry_xn, hc_inj_f32_a,
+               b.hc_down_sc_t.size() > (size_t)il * 2 ? b.hc_down_sc_t[(size_t)il * 2] : nullptr);
         carry_xn = false;
         seg_mark(2, dev); // HC attn norm/down/up/inject/mix
         dbg_stats("hc_mixed_attn", dev, b.mixed, (size_t)n_tok * n_embd, 0);
@@ -3363,7 +3436,8 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
         // ---- FFN: routed bank + shared expert on the host ------------------
         const double tm0 = q4time ? now_ms() : 0.0;
         float * inj2 = nullptr;
-        hc_mix(dev, Hffn, inj2, ph_hf, ffn_xn_ready, hc_inj_f32_f);
+        hc_mix(dev, Hffn, inj2, ph_hf, ffn_xn_ready, hc_inj_f32_f,
+               b.hc_down_sc_t.size() > (size_t)il * 2 + 1 ? b.hc_down_sc_t[(size_t)il * 2 + 1] : nullptr);
         seg_mark(5, dev); // HC ffn norm/down/up/inject/mix
         dbg_stats("hc_mixed_ffn", dev, b.mixed, (size_t)n_tok * n_embd, 0);
         const double tc0 = q4time ? now_ms() : 0.0;
