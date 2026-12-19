@@ -2901,3 +2901,68 @@ combine+norm+quant register caching (neutral 10.65 vs 10.75 us and NOT
 bit-exact: `xn` 1-ulp on 1746/8192 values from AOT reassociation);
 `PF_Q4_FUSE_HCD` combine+down remains off (duplicates combine per WG);
 head HC tail / embed+repeat fusions are ~0.01-0.04 ms/token ceilings.
+### Round-10 GDN/attention decode specializations (2026-12-19, qwen4exp 35B decode)
+
+Same box/harness/build/env as Round-9 (`2x Arc A770 16 GB`, AOT Release,
+`-DDNNL_ROOT=/opt/intel/oneapi/dnnl/2026.1`, model
+`Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf`, layer map
+`0-19:gpu.0,20-39:gpu.1`, `PF_PREFIX_CACHE=0 PF_HEAD_U4=0 PF_MOE_DOWN_I8=0`,
+one process/cell under `flock /tmp/kilo_gpu.lock`, box shared load ~17,
+reps 5 at depth 512 / 3 at 1024).  Four bit-exact changes in scope GDN and
+attention; hashes unchanged.  `ALL=0` below is
+`PF_GDN_NORM_SPEC=0 PF_Q4_GDN_BETA_EARLY=0 PF_Q4_GN_SPEC=0
+PF_Q4_GEMV_PERSIST=0` on the same binary.
+
+| cell | default best / mean ms/tok | all flags 0 best / mean | hash |
+|---|---:|---:|---|
+| depth 512 direct | 19.9 / 20.0 | 20.2 / 20.4 | `d9dad41601e82183` |
+| depth 1024 direct | 20.2 / 20.4 | 20.6 / 20.7 | `0d2b24dad5e83d3f` |
+| depth 512 graph | 19.6 / 19.8 | 20.0 / 20.3 | `d9dad41601e82183` |
+| depth 1024 graph | 19.7 / 20.2 | 20.2 / 20.6 | `0d2b24dad5e83d3f` |
+
+Profile fields (`decode.*`, all three profiles, env A/B override):
+`gdn_norm_spec` (`PF_GDN_NORM_SPEC`), `gdn_conv_beta_early`
+(`PF_Q4_GDN_BETA_EARLY`), `gn_gemv_spec` (`PF_Q4_GN_SPEC`), `gemv_persist`
+(`PF_Q4_GEMV_PERSIST`).
+
+Fresh warm attribution (library probe, 35B decode geometry): GDN conv/qkv +
+conv epilogue + beta/alpha 79.25 us/layer (was 82.3/82.6; Round-9 88.55),
+GDN recurrence 18.0 us/layer (was 23.4; 23.62), gated_norm+quant+ssm_out
+31.81 us/layer (off 32.61; 34.01) -> GDN 3-kernel 129.1 us/layer x 30 =
+3.87 ms/token.  Attention qkv 63.9 us/layer (persist off 65.95; 68.55),
+qk_norm_rope ~18.5, core+combine 60.2 (d512 nsp48), wo 31.0 -> 173.6 us/layer
+x 10 = 1.74 ms/token.  Scope total ~5.61 ms/token (Round-9 ~6.2).
+
+What shipped: (1) compile-time `NORMPRE_MODE` in the shared GDN recurrence
+(runtime `norm_pre` bool measured +4.6 us/layer; recurrence 23.4 -> 18.0 us);
+(2) beta/alpha coefficient heads placed on warp 0 of the first `n_heads`
+main work-groups of the fused GDN qkv+conv GEMV instead of a 385th tail
+work-group (82.3 -> 79.2 us); (3) `gdn_norm_quant_gemv_spec_impl<32,128>` for
+the 35B ssm_out geometry, with runtime `ng` in the weight loop (constexpr `ng`
+changed FMA contraction and caused a 1-ULP diff; fixed, 32.61 -> 31.81 us);
+(4) persistent-grid fast grouped-int8 GEMV for tile counts above the resident
+WG slots (`full_wgs > slots && total_rows <= 16384`), with `HAS_UP` compile-
+time (a runtime up branch made the 3-seg attention kernel 76.8 vs 63.4 us);
+256-4096 warp exactness pinned in `test_kernel_units_native`
+(`max|diff| = 0`), plus A/B bit-identity for the GDN conv early beta/alpha
+and norm_spec arms.
+
+Tests: `test_dev_profile`, `test_model_profile` OK; `test_kernel_units` all
+units OK; `test_kernel_units_native` all units OK (new h32/d128 gated-norm
+case, persistent-GEMV 4128-row cases, norm_spec A/B, early-beta A/B);
+`test_decode_vs_prefill` on 35B 8/8 OK; `test_forward` 35B OK;
+`check_arch_boundaries.py` clean; `check_kernel_coverage.py` 244/244 unit-
+tested with only the pre-existing stale `qsa_pool_store_launch` row failing.
+`test_sched` on 35B: 20-row decode section and sections 1-5 pass; the
+4-sequence prefill oracle reports 2/4 byte-identical both with defaults and
+with `ALL=0` (pre-existing qwen4exp scheduler behaviour, unchanged by this
+round).  `test_gpu_stages`/`test_gpu_vs_ref` default to the absent 0.8B model
+and `cpu_ref` has no qwen4exp HC/PLE/QSA forward, so those two were not run.
+
+Rejected/neutral in scope: warp-split and coalesced half-group GEMVs
+(barrier/exchange slower: wo 35-44 vs 29.7, attn 67-72 vs 64-68); hybrid
+attention tail neutral (67.5 vs 68.1); compile-time `NG`/preload (neutral or
+worse, preload 34.9 wo); padded SLM scale staging slower (attn 71.4 vs 68);
+GDN conv epilogue hoist neutral (79.29 vs 79.32), coalesced warp-0 epilogue
+slower (81.74); recurrence norm-share only 0.3-0.6 us/layer; persistent GDN
+conv not shipped (beta/alpha tail cancels phase-1 saving).

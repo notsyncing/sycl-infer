@@ -1387,6 +1387,161 @@ static void i8_grp_quant_gemv_fast_impl(queue & q, const i8_grp_seg * segs, int 
     });
 }
 
+// Persistent-grid form of the fast grouped-int8 GEMV: launch at most `slots`
+// work-groups and let each warp walk row tiles with stride `slots`.  The
+// activation quantization then runs once per resident work-group instead of
+// once per row tile, and the row grid no longer quantizes in waves (observed
+// qkv 64-bit group: 76.7 -> 73.7 us, attention qkv 68.1 -> 64.0 us on the
+// A770, both bit-identical per row).  Used only when the natural tile count
+// exceeds the resident work-group slots and the row count is one dense
+// projection's (<=16384); small or LM-head shapes keep the original grid.
+template <int RB, int NS, bool POST_SILU = false, bool HAS_UP = false>
+static void i8_grp_quant_gemv_fast_persist_impl(queue & q, const i8_grp_seg * segs, int total_rows, const float * x,
+                                                const float * up, int K, int slots, float post_silu_scale = 0.f) {
+    const int ng = K / 32;
+    constexpr int TX = RB * 32;
+    const int full_wgs = (total_rows + RB - 1) / RB;
+    const int nwg = (slots > 0 && slots < full_wgs) ? slots : full_wgs;
+    i8_grp_seg sv[NS];
+#pragma unroll
+    for (int i = 0; i < NS; i++) {
+        sv[i] = segs[i];
+    }
+    q.submit([&](handler & h) {
+        local_accessor<int, 1> xq_s((size_t)K / 4, h);
+        local_accessor<uint16_t, 1> asa_s((size_t)ng, h);
+        h.parallel_for(nd_range<1>((size_t)nwg * TX, TX), [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+            const int lid = (int)it.get_local_id(0);
+            const int sg = lid / 32;
+            const int lane = lid % 32;
+            int8_t * xq_b = reinterpret_cast<int8_t *>(xq_s.get_pointer().get());
+            const sub_group sgg = it.get_sub_group();
+            for (int g = sg; g < ng; g += RB) {
+                const int idx = g * 32 + lane;
+                float v = x[idx];
+                if constexpr (HAS_UP) {
+                    if (up) {
+                        v = silu_f(v) * up[idx];
+                    }
+                }
+                const float mx = reduce_over_group(sgg, sycl::fabs(v), sycl::maximum<float>());
+                const float sc = mx > 0.f ? mx / 127.0f : 1.0f;
+                const float inv = 1.0f / sc;
+                const int qi = (int)sycl::round(v * inv);
+                const int8_t qv = (int8_t)sycl::max(-127, sycl::min(127, qi));
+                if (lane == 0) {
+                    sycl::half hsc(sc);
+                    uint16_t bits;
+                    __builtin_memcpy((void *)&bits, &hsc, sizeof(bits));
+                    asa_s[g] = bits;
+                }
+                xq_b[idx] = qv;
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+            const int grp = (int)it.get_group(0);
+            for (int tile = grp; tile < full_wgs; tile += nwg) {
+                const int row = tile * RB + sg;
+                if (row >= total_rows) {
+                    continue;
+                }
+                int b = 0, s = 0, nr = sv[0].n_rows;
+                while (row >= b + nr && s + 1 < NS) {
+                    b += nr;
+                    s++;
+                    nr = sv[s].n_rows;
+                }
+                const i8_grp_seg & S = sv[s];
+                const int n = row - b;
+                const int8_t * wrow = S.w8 + (size_t)n * K;
+                float acc = 0.f;
+                for (int g = lane; g < ng; g += 32) {
+                    const uint4 w0 = *reinterpret_cast<const uint4 *>(wrow + (size_t)g * 32);
+                    const uint4 w1 = *reinterpret_cast<const uint4 *>(wrow + (size_t)g * 32 + 16);
+                    const int * xp = xq_s.get_pointer().get() + (size_t)g * 8;
+                    int32_t qd = 0;
+                    qd = dp4a_s8s8(xp[0], w0.x(), qd);
+                    qd = dp4a_s8s8(xp[1], w0.y(), qd);
+                    qd = dp4a_s8s8(xp[2], w0.z(), qd);
+                    qd = dp4a_s8s8(xp[3], w0.w(), qd);
+                    qd = dp4a_s8s8(xp[4], w1.x(), qd);
+                    qd = dp4a_s8s8(xp[5], w1.y(), qd);
+                    qd = dp4a_s8s8(xp[6], w1.z(), qd);
+                    qd = dp4a_s8s8(xp[7], w1.w(), qd);
+                    const float ma = w4_h2f(S.wsc[(size_t)g * S.n_rows + n]);
+                    acc += w4_h2f(asa_s[g]) * ma * (float)qd;
+                }
+                const float tot = reduce_over_group(sgg, acc, plus<float>());
+                if (lane == 0) {
+                    float v = S.alpha * tot;
+                    if (S.residual) {
+                        v += S.residual[n];
+                    }
+                    if constexpr (POST_SILU) {
+                        v = silu_f(v * post_silu_scale);
+                    }
+                    S.out[n] = v;
+                }
+            }
+        });
+    });
+}
+
+template <int RB, bool POST_SILU>
+static void i8_grp_quant_gemv_fast_run(queue & q, const i8_grp_seg * segs, int n_segs, int total_rows, const float * x,
+                                       const float * up, int K, float post_silu_scale) {
+    const si::dev::profile & dp = si::dev::for_queue(q);
+    const bool persist_on = si::dev::profile_flag(q, "PF_Q4_GEMV_PERSIST", dp.decode.gemv_persist != 0);
+    const int slots_raw = (RB == 32) ? (dp.hw.compute_units / 4) : (dp.hw.compute_units / 2);
+    const int slots = slots_raw > 0 ? slots_raw : 0;
+    const int full_wgs = (total_rows + RB - 1) / RB;
+    const bool persist = persist_on && slots > 0 && full_wgs > slots && total_rows <= 16384;
+    auto dispatch = [&](auto run) {
+        switch (n_segs) {
+        case 1: run(std::integral_constant<int, 1>{}); return;
+        case 2: run(std::integral_constant<int, 2>{}); return;
+        case 3: run(std::integral_constant<int, 3>{}); return;
+        case 4: run(std::integral_constant<int, 4>{}); return;
+        default: break;
+        }
+    };
+    if (persist) {
+        if (up) {
+            if (post_silu_scale != 0.f) {
+                dispatch([&](auto ns) {
+                    i8_grp_quant_gemv_fast_persist_impl<RB, decltype(ns)::value, true, true>(q, segs, total_rows, x, up,
+                                                                                             K, slots, post_silu_scale);
+                });
+            } else {
+                dispatch([&](auto ns) {
+                    i8_grp_quant_gemv_fast_persist_impl<RB, decltype(ns)::value, false, true>(q, segs, total_rows, x,
+                                                                                              up, K, slots);
+                });
+            }
+        } else if (post_silu_scale != 0.f) {
+            dispatch([&](auto ns) {
+                i8_grp_quant_gemv_fast_persist_impl<RB, decltype(ns)::value, true, false>(q, segs, total_rows, x, up,
+                                                                                          K, slots, post_silu_scale);
+            });
+        } else {
+            dispatch([&](auto ns) {
+                i8_grp_quant_gemv_fast_persist_impl<RB, decltype(ns)::value, false, false>(q, segs, total_rows, x, up,
+                                                                                           K, slots);
+            });
+        }
+        return;
+    }
+    if (post_silu_scale != 0.f) {
+        dispatch([&](auto ns) {
+            i8_grp_quant_gemv_fast_impl<RB, decltype(ns)::value, true>(q, segs, total_rows, x, up, K, post_silu_scale);
+        });
+    } else {
+        dispatch([&](auto ns) {
+            i8_grp_quant_gemv_fast_impl<RB, decltype(ns)::value, false>(q, segs, total_rows, x, up, K);
+        });
+    }
+}
+
+
 void i8_grp_quant_gemv_fast_launch(queue & q, const i8_grp_seg * segs, int n_segs, int total_rows, const float * x,
                                    const float * up, int K, float post_silu_scale) {
     if (K <= 0 || (K % 32) != 0) {
@@ -1399,35 +1554,10 @@ void i8_grp_quant_gemv_fast_launch(queue & q, const i8_grp_seg * segs, int n_seg
     }
     const int rb_pref = si::dev::for_queue(q).shape.i8q_fast_rb;
     const int rb = (rb_pref == 32 && si::dev::wg_clamped_for_queue(q, 1024) >= 1024) ? 32 : 16;
-    auto dispatch = [&](auto run) {
-        switch (n_segs) {
-        case 1: run(std::integral_constant<int, 1>{}); return;
-        case 2: run(std::integral_constant<int, 2>{}); return;
-        case 3: run(std::integral_constant<int, 3>{}); return;
-        case 4: run(std::integral_constant<int, 4>{}); return;
-        default: break;
-        }
-    };
-    if (post_silu_scale != 0.f) {
-        if (rb == 32) {
-            dispatch([&](auto ns) {
-                i8_grp_quant_gemv_fast_impl<32, decltype(ns)::value, true>(q, segs, total_rows, x, up, K, post_silu_scale);
-            });
-        } else {
-            dispatch([&](auto ns) {
-                i8_grp_quant_gemv_fast_impl<16, decltype(ns)::value, true>(q, segs, total_rows, x, up, K, post_silu_scale);
-            });
-        }
-        return;
-    }
     if (rb == 32) {
-        dispatch([&](auto ns) {
-            i8_grp_quant_gemv_fast_impl<32, decltype(ns)::value, false>(q, segs, total_rows, x, up, K);
-        });
+        i8_grp_quant_gemv_fast_run<32, false>(q, segs, n_segs, total_rows, x, up, K, post_silu_scale);
     } else {
-        dispatch([&](auto ns) {
-            i8_grp_quant_gemv_fast_impl<16, decltype(ns)::value, false>(q, segs, total_rows, x, up, K);
-        });
+        i8_grp_quant_gemv_fast_run<16, false>(q, segs, n_segs, total_rows, x, up, K, post_silu_scale);
     }
 }
 
@@ -1439,35 +1569,10 @@ static void i8_grp_quant_gemv_fast_dispatch(queue & q, const i8_grp_seg * segs, 
     }
     const int rb_pref = si::dev::for_queue(q).shape.i8q_fast_rb;
     const int rb = (rb_pref == 32 && si::dev::wg_clamped_for_queue(q, 1024) >= 1024) ? 32 : 16;
-    auto dispatch = [&](auto run) {
-        switch (n_segs) {
-        case 1: run(std::integral_constant<int, 1>{}); return;
-        case 2: run(std::integral_constant<int, 2>{}); return;
-        case 3: run(std::integral_constant<int, 3>{}); return;
-        case 4: run(std::integral_constant<int, 4>{}); return;
-        default: break;
-        }
-    };
-    if (post_silu_scale != 0.f) {
-        if (rb == 32) {
-            dispatch([&](auto ns) {
-                i8_grp_quant_gemv_fast_impl<32, decltype(ns)::value, true>(q, segs, total_rows, x, up, K, post_silu_scale);
-            });
-        } else {
-            dispatch([&](auto ns) {
-                i8_grp_quant_gemv_fast_impl<16, decltype(ns)::value, true>(q, segs, total_rows, x, up, K, post_silu_scale);
-            });
-        }
-        return;
-    }
     if (rb == 32) {
-        dispatch([&](auto ns) {
-            i8_grp_quant_gemv_fast_impl<32, decltype(ns)::value, false>(q, segs, total_rows, x, up, K);
-        });
+        i8_grp_quant_gemv_fast_run<32, false>(q, segs, n_segs, total_rows, x, up, K, post_silu_scale);
     } else {
-        dispatch([&](auto ns) {
-            i8_grp_quant_gemv_fast_impl<16, decltype(ns)::value, false>(q, segs, total_rows, x, up, K);
-        });
+        i8_grp_quant_gemv_fast_run<16, false>(q, segs, n_segs, total_rows, x, up, K, post_silu_scale);
     }
 }
 

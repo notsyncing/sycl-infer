@@ -173,6 +173,10 @@ static void decode_profile_values(const char * who, const dev::profile & p, int 
     expect_int((std::string(who) + " decode.hcdn_meta").c_str(), p.decode.hcdn_meta, 1);
     expect_int((std::string(who) + " decode.gdn_single").c_str(), p.decode.gdn_single, 1);
     expect_int((std::string(who) + " decode.hc_inj_f32").c_str(), p.decode.hc_inj_f32, 1);
+    expect_int((std::string(who) + " decode.gdn_norm_spec").c_str(), p.decode.gdn_norm_spec, 1);
+    expect_int((std::string(who) + " decode.gdn_conv_beta_early").c_str(), p.decode.gdn_conv_beta_early, 1);
+    expect_int((std::string(who) + " decode.gn_gemv_spec").c_str(), p.decode.gn_gemv_spec, 1);
+    expect_int((std::string(who) + " decode.gemv_persist").c_str(), p.decode.gemv_persist, 1);
     if (p.shape.i8q_fast_rb != 16 && p.shape.i8q_fast_rb != 32) {
         fprintf(stderr, "FAIL %s shape.i8q_fast_rb=%d is not an instantiated tile\n", who, p.shape.i8q_fast_rb);
         g_fail++;

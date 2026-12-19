@@ -246,6 +246,13 @@ static const profile iris_xe = {
         .hcdn_meta = 1,
         .gdn_single = 1,
         .hc_inj_f32 = 1,
+        // Round-10: bit-identical decode specialisations measured on the A770
+        // (GDN recurrence 23.4->18.8 us, conv beta/alpha 82.6->79.3, gated-norm
+        // ssm_out 32.6->31.7, persistent fast GEMV attention qkv 68.1->64.0).
+        .gdn_norm_spec = 1,
+        .gdn_conv_beta_early = 1,
+        .gn_gemv_spec = 1,
+        .gemv_persist = 1,
     },
 };
 

@@ -421,13 +421,19 @@ static inline void gdn_head_coeffs(float alpha_v, float beta_v, float dt_bias_v,
 // dot4 / fma4 / sg_sum order as gdn_f4_kernel, bit-identical.  Decode
 // (n_real == 1) only, with col_groups a multiple of WPW so a work-group never
 // spans two heads.
-template <int C, int WPW, bool PRECOMP = false, bool SINGLE = false>
+// NORMPRE_MODE: 0 = compile the deferred q/k L2 norm out, 1 = compile it in,
+// 2 = runtime `norm_pre` branch (the old form, kept for the A/B).  On the 35B
+// decode the runtime bool measured 23.6 us/layer against 18.8 us for the
+// compile-time form (the branch keeps the norm temporaries live across the
+// join and inflates the register footprint of this 4096-warp kernel).
+template <int C, int WPW, bool PRECOMP = false, bool SINGLE = false, int NORMPRE_MODE = 2>
 static void gdn_f4_shared_kernel(queue & q, const float * conv_out, const float * alpha, const float * dt_bias,
                                  const float * ssm_a, const float * beta, float * state, float * attn_out,
                                  const step_info * info, int head_dim_in, int n_k_heads, int n_heads, int conv_dim,
                                  float scale, int n_rows, int row0, int tpb_arg, int nreal_arg, pc_snap snap,
                                  const float * pre_bt, const float * pre_g, bool norm_pre, float norm_eps) {
     (void)head_dim_in;
+    (void)norm_pre;
     // The launcher only dispatches this kernel for head_dim == 128; making it a
     // compile-time constant turns the col_groups division into a shift and
     // shrinks the register footprint (the runtime form measured ~1.5 us slower).
@@ -487,7 +493,7 @@ static void gdn_f4_shared_kernel(queue & q, const float * conv_out, const float 
                 float4 q4{qk[j0], qk[j0 + 1], qk[j0 + 2], qk[j0 + 3]};
                 float4 k4{qk[head_dim + j0], qk[head_dim + j0 + 1], qk[head_dim + j0 + 2],
                           qk[head_dim + j0 + 3]};
-                if (norm_pre) {
+                auto apply_norm = [&]() {
                     // deferred q/k L2 norm: conv_out carries pre-norm silu; the
                     // exact 128-tree association ((v0^2+v2^2)+(v1^2+v3^2)) ->
                     // sg_sum is computed from the staged SLM values (read-only
@@ -503,6 +509,13 @@ static void gdn_f4_shared_kernel(queue & q, const float * conv_out, const float 
                     const float invk = 1.0f / sycl::fmax(sycl::sqrt(sg_sum(ak + bk, sgg)), norm_eps);
                     q4 = mul4(q4, invq);
                     k4 = mul4(k4, invk);
+                };
+                if constexpr (NORMPRE_MODE == 1) {
+                    apply_norm();
+                } else if constexpr (NORMPRE_MODE == 2) {
+                    if (norm_pre) {
+                        apply_norm();
+                    }
                 }
                 float bt, g;
                 if constexpr (PRECOMP) {
@@ -552,6 +565,28 @@ static void gdn_f4_shared_kernel(queue & q, const float * conv_out, const float 
             }
         });
     });
+}
+
+template <int C, int WPW, bool PRECOMP = false, bool SINGLE = false>
+static void gdn_f4_shared_sel(queue & q, const float * conv_out, const float * alpha, const float * dt_bias,
+                              const float * ssm_a, const float * beta, float * state, float * attn_out,
+                              const step_info * info, int head_dim_in, int n_k_heads, int n_heads, int conv_dim,
+                              float scale, int n_rows, int row0, int tpb_arg, int nreal_arg, pc_snap snap,
+                              const float * pre_bt, const float * pre_g, bool norm_pre, float norm_eps,
+                              int norm_mode) {
+#define SI_GDN_SHARED_CALL(MODE)                                                                                      \
+    gdn_f4_shared_kernel<C, WPW, PRECOMP, SINGLE, MODE>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out,  \
+                                                        info, head_dim_in, n_k_heads, n_heads, conv_dim, scale,    \
+                                                        n_rows, row0, tpb_arg, nreal_arg, snap, pre_bt, pre_g,     \
+                                                        norm_pre, norm_eps)
+    if (norm_mode == 2) {
+        SI_GDN_SHARED_CALL(2);
+    } else if (norm_mode == 1) {
+        SI_GDN_SHARED_CALL(1);
+    } else {
+        SI_GDN_SHARED_CALL(0);
+    }
+#undef SI_GDN_SHARED_CALL
 }
 
 // ---------------------------------------------------------------------------
@@ -1120,84 +1155,87 @@ void gdn_launch(queue & q, const float * conv_out, const float * alpha, const fl
             const bool single =
                     si::dev::profile_flag(q, "PF_GDN_SINGLE", dp.decode.gdn_single != 0) && n_rows == 1 && row0 == 0
                     && nreal_arg == 1 && tpb_arg == 1;
+            // PF_GDN_NORM_SPEC=0 restores the runtime norm_pre branch (A/B).
+            const bool norm_spec = si::dev::profile_flag(q, "PF_GDN_NORM_SPEC", dp.decode.gdn_norm_spec != 0);
+            const int norm_mode = !norm_spec ? 2 : (qk_norm_pre ? 1 : 0);
             if (pre_bt && pre_g) {
                 if (single) {
                     switch (cc) {
                     case 1:
-                        gdn_f4_shared_kernel<1, 8, true, true>(q, conv_out, alpha, dt_bias, ssm_a, beta, state,
+                        gdn_f4_shared_sel<1, 8, true, true>(q, conv_out, alpha, dt_bias, ssm_a, beta, state,
                                                                attn_out, info, head_dim, n_k_heads, n_heads, conv_dim,
                                                                scale, n_rows, row0, tpb_arg, nreal_arg, snap, pre_bt,
-                                                               pre_g, qk_norm_pre, norm_eps);
+                                                               pre_g, qk_norm_pre, norm_eps, norm_mode);
                         return;
                     case 2:
-                        gdn_f4_shared_kernel<2, 8, true, true>(q, conv_out, alpha, dt_bias, ssm_a, beta, state,
+                        gdn_f4_shared_sel<2, 8, true, true>(q, conv_out, alpha, dt_bias, ssm_a, beta, state,
                                                                attn_out, info, head_dim, n_k_heads, n_heads, conv_dim,
                                                                scale, n_rows, row0, tpb_arg, nreal_arg, snap, pre_bt,
-                                                               pre_g, qk_norm_pre, norm_eps);
+                                                               pre_g, qk_norm_pre, norm_eps, norm_mode);
                         return;
                     default:
-                        gdn_f4_shared_kernel<4, 8, true, true>(q, conv_out, alpha, dt_bias, ssm_a, beta, state,
+                        gdn_f4_shared_sel<4, 8, true, true>(q, conv_out, alpha, dt_bias, ssm_a, beta, state,
                                                                attn_out, info, head_dim, n_k_heads, n_heads, conv_dim,
                                                                scale, n_rows, row0, tpb_arg, nreal_arg, snap, pre_bt,
-                                                               pre_g, qk_norm_pre, norm_eps);
+                                                               pre_g, qk_norm_pre, norm_eps, norm_mode);
                         return;
                     }
                 }
                 switch (cc) {
                 case 1:
-                    gdn_f4_shared_kernel<1, 8, true>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out, info,
+                    gdn_f4_shared_sel<1, 8, true>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out, info,
                                                      head_dim, n_k_heads, n_heads, conv_dim, scale, n_rows, row0,
-                                                     tpb_arg, nreal_arg, snap, pre_bt, pre_g, qk_norm_pre, norm_eps);
+                                                     tpb_arg, nreal_arg, snap, pre_bt, pre_g, qk_norm_pre, norm_eps, norm_mode);
                     return;
                 case 2:
-                    gdn_f4_shared_kernel<2, 8, true>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out, info,
+                    gdn_f4_shared_sel<2, 8, true>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out, info,
                                                      head_dim, n_k_heads, n_heads, conv_dim, scale, n_rows, row0,
-                                                     tpb_arg, nreal_arg, snap, pre_bt, pre_g, qk_norm_pre, norm_eps);
+                                                     tpb_arg, nreal_arg, snap, pre_bt, pre_g, qk_norm_pre, norm_eps, norm_mode);
                     return;
                 default:
-                    gdn_f4_shared_kernel<4, 8, true>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out, info,
+                    gdn_f4_shared_sel<4, 8, true>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out, info,
                                                      head_dim, n_k_heads, n_heads, conv_dim, scale, n_rows, row0,
-                                                     tpb_arg, nreal_arg, snap, pre_bt, pre_g, qk_norm_pre, norm_eps);
+                                                     tpb_arg, nreal_arg, snap, pre_bt, pre_g, qk_norm_pre, norm_eps, norm_mode);
                     return;
                 }
             }
             if (single) {
                 switch (cc) {
                 case 1:
-                    gdn_f4_shared_kernel<1, 8, false, true>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out,
+                    gdn_f4_shared_sel<1, 8, false, true>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out,
                                                             info, head_dim, n_k_heads, n_heads, conv_dim, scale, n_rows,
                                                             row0, tpb_arg, nreal_arg, snap, nullptr, nullptr,
-                                                            qk_norm_pre, norm_eps);
+                                                            qk_norm_pre, norm_eps, norm_mode);
                     return;
                 case 2:
-                    gdn_f4_shared_kernel<2, 8, false, true>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out,
+                    gdn_f4_shared_sel<2, 8, false, true>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out,
                                                             info, head_dim, n_k_heads, n_heads, conv_dim, scale, n_rows,
                                                             row0, tpb_arg, nreal_arg, snap, nullptr, nullptr,
-                                                            qk_norm_pre, norm_eps);
+                                                            qk_norm_pre, norm_eps, norm_mode);
                     return;
                 default:
-                    gdn_f4_shared_kernel<4, 8, false, true>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out,
+                    gdn_f4_shared_sel<4, 8, false, true>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out,
                                                             info, head_dim, n_k_heads, n_heads, conv_dim, scale, n_rows,
                                                             row0, tpb_arg, nreal_arg, snap, nullptr, nullptr,
-                                                            qk_norm_pre, norm_eps);
+                                                            qk_norm_pre, norm_eps, norm_mode);
                     return;
                 }
             }
             switch (cc) {
             case 1:
-                gdn_f4_shared_kernel<1, 8, false>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out, info,
+                gdn_f4_shared_sel<1, 8, false>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out, info,
                                                   head_dim, n_k_heads, n_heads, conv_dim, scale, n_rows, row0, tpb_arg,
-                                                  nreal_arg, snap, nullptr, nullptr, qk_norm_pre, norm_eps);
+                                                  nreal_arg, snap, nullptr, nullptr, qk_norm_pre, norm_eps, norm_mode);
                 return;
             case 2:
-                gdn_f4_shared_kernel<2, 8, false>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out, info,
+                gdn_f4_shared_sel<2, 8, false>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out, info,
                                                   head_dim, n_k_heads, n_heads, conv_dim, scale, n_rows, row0, tpb_arg,
-                                                  nreal_arg, snap, nullptr, nullptr, qk_norm_pre, norm_eps);
+                                                  nreal_arg, snap, nullptr, nullptr, qk_norm_pre, norm_eps, norm_mode);
                 return;
             default:
-                gdn_f4_shared_kernel<4, 8, false>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out, info,
+                gdn_f4_shared_sel<4, 8, false>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out, info,
                                                   head_dim, n_k_heads, n_heads, conv_dim, scale, n_rows, row0, tpb_arg,
-                                                  nreal_arg, snap, nullptr, nullptr, qk_norm_pre, norm_eps);
+                                                  nreal_arg, snap, nullptr, nullptr, qk_norm_pre, norm_eps, norm_mode);
                 return;
             }
         }

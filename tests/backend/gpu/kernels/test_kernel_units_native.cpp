@@ -544,6 +544,55 @@ static void test_i8grp(queue & q) {
         }
         free(dw2, q); free(dsc2, q); free(dx2, q); free(do0, q); free(do1, q);
     }
+    // Persistent-grid fast path: total_rows=4128 => 129 RB=32 tiles > 128
+    // work-group slots, so the default profile takes the persistent form.  It
+    // must be bit-identical to the original grid (PF_Q4_GEMV_PERSIST=0) and to
+    // the generic non-fast kernel, with and without up-silu/post-silu.
+    {
+        const int Kp = 256, Np = 4128;
+        std::vector<int8_t> wp((size_t)Np * Kp);
+        std::vector<uint16_t> scp((size_t)(Kp / 32) * Np);
+        std::vector<float> xp(Kp);
+        for (size_t i = 0; i < wp.size(); i++) wp[i] = (int8_t)((int)((i * 29 + 7) % 251) - 125);
+        for (size_t i = 0; i < scp.size(); i++) scp[i] = (uint16_t)(0x3800 + (i * 13) % 0x280);
+        for (int i = 0; i < Kp; i++) xp[i] = rnd(i + 9600);
+        int8_t * dwp = dev<int8_t>(q, wp.size());
+        uint16_t * dscp = dev<uint16_t>(q, scp.size());
+        float * dxp = dev<float>(q, xp.size());
+        float * dup = dev<float>(q, xp.size());
+        float * dref = dev<float>(q, Np), *dpers = dev<float>(q, Np), *dgrid = dev<float>(q, Np);
+        up(q, dwp, wp); up(q, dscp, scp); up(q, dxp, xp); up(q, dup, xp);
+        for (int mode = 0; mode < 4; mode++) {
+            const bool use_up = (mode & 1) != 0;
+            const bool use_post = (mode & 2) != 0;
+            const float post = use_post ? 0.31f : 0.f;
+            const float * upp = use_up ? dup : nullptr;
+            i8_grp_seg sr{dwp, dscp, Np, dref, Np, 1.0f, nullptr};
+            i8_grp_seg sp{dwp, dscp, Np, dpers, Np, 1.0f, nullptr};
+            i8_grp_seg sg2{dwp, dscp, Np, dgrid, Np, 1.0f, nullptr};
+            setenv("PF_Q4_I8Q_FAST", "0", 1);
+            i8_grp_quant_gemv_launch(q, &sr, 1, Np, dxp, upp, Kp, post);
+            unsetenv("PF_Q4_I8Q_FAST");
+            setenv("PF_Q4_GEMV_PERSIST", "0", 1);
+            i8_grp_quant_gemv_fast_launch(q, &sg2, 1, Np, dxp, upp, Kp, post);
+            unsetenv("PF_Q4_GEMV_PERSIST");
+            setenv("PF_Q4_GEMV_PERSIST", "1", 1);
+            i8_grp_quant_gemv_fast_launch(q, &sp, 1, Np, dxp, upp, Kp, post);
+            unsetenv("PF_Q4_GEMV_PERSIST");
+            std::vector<float> hr(Np), hp(Np), hg(Np);
+            dn(q, hr, dref); dn(q, hp, dpers); dn(q, hg, dgrid);
+            size_t bad = 0;
+            for (int n = 0; n < Np; n++) {
+                if (std::memcmp(&hr[n], &hp[n], 4) != 0 || std::memcmp(&hg[n], &hp[n], 4) != 0) bad++;
+            }
+            char nm[64];
+            std::snprintf(nm, sizeof(nm), "i8_grp_fast_persist u%d p%d", (int)use_up, (int)use_post);
+            if (bad != 0) fail(nm, "not bit-identical");
+            else std::printf("%-32s n=%-5d bit-identical OK\n", nm, Np);
+        }
+        free(dwp, q); free(dscp, q); free(dxp, q); free(dup, q); free(dref, q); free(dpers, q);
+        free(dgrid, q);
+    }
 
     free(d_w, q); free(d_wsc, q); free(d_xq, q); free(d_asa, q); free(d_xs, q); free(d_out, q);
     free(d_xq2, q); free(d_asa2, q); free(d_xs2, q); free(d_out2, q); free(d_xf, q);
@@ -1159,7 +1208,7 @@ static void test_q4_mixer_gdn(queue & q) {
         int n_heads, head_dim, N;
         bool sigmoid_gate;
     };
-    const shape cases[3] = {{8, 128, 33, true}, {3, 64, 5, true}, {8, 128, 17, false}};
+    const shape cases[4] = {{8, 128, 33, true}, {3, 64, 5, true}, {8, 128, 17, false}, {32, 128, 3, true}};
     const float eps = 1e-5f;
     for (const shape & c : cases) {
         const int K = c.n_heads * c.head_dim;
@@ -1225,6 +1274,24 @@ static void test_q4_mixer_gdn(queue & q) {
                 nbad++;
             }
             maxd = std::max(maxd, (double)std::fabs(got[(size_t)n] - ref[(size_t)n]));
+        }
+        // The specialised 32-head/128-dim geometry (35B) must be bit-identical
+        // to the old generic dispatcher (PF_Q4_GN_SPEC=0).
+        {
+            float * d_ab = dev<float>(q, (size_t)c.N);
+            setenv("PF_Q4_GN_SPEC", "0", 1);
+            i8_grp_seg gs_ab{d_w, d_wsc, c.N, d_ab, c.N, 1.0f, nullptr};
+            q4_gdn_norm_quant_gemv_launch(q, gs_ab, d_attn, d_z, d_norm, c.n_heads, c.head_dim, eps, c.sigmoid_gate, K);
+            unsetenv("PF_Q4_GN_SPEC");
+            std::vector<float> ab((size_t)c.N);
+            q.memcpy(ab.data(), d_ab, ab.size() * 4).wait();
+            for (int n = 0; n < c.N; n++) {
+                if (got[(size_t)n] != ab[(size_t)n]) {
+                    nbad++;
+                    maxd = std::max(maxd, (double)std::fabs(got[(size_t)n] - ab[(size_t)n]));
+                }
+            }
+            free(d_ab, q);
         }
         char name[64];
         std::snprintf(name, sizeof(name), "q4_gdn_mixer h%d d%d N%d", c.n_heads, c.head_dim, c.N);
@@ -1661,11 +1728,59 @@ static void test_q4_gdn_conv_gemv(queue & q) {
                                                   pbt_got, pg_got);
     gdn_launch(q, fcor, fa, ddt, dsa, fb, st_got, att_got, dinfo, hd, n_kv, n_heads, conv_dim, scale, n_slots, 1, 0,
                tpb, 1, {}, pbt_got, pg_got, true, eps);
-
     auto fetch = [&](std::vector<float> & h, const float * d, size_t n) {
         h.resize(n);
         q.memcpy(h.data(), d, n * sizeof(float)).wait();
     };
+
+    // PF_GDN_NORM_SPEC=0 (runtime norm_pre branch) must be bit-identical to the
+    // profile-default compile-time branch for this same pre-norm recurrence.
+    float * st_got2 = dev<float>(q, st0.size()), *att_got2 = dev<float>(q, (size_t)hd);
+    {
+        up(q, st_got2, st0);
+        setenv("PF_GDN_NORM_SPEC", "0", 1);
+        gdn_launch(q, fcor, fa, ddt, dsa, fb, st_got2, att_got2, dinfo, hd, n_kv, n_heads, conv_dim, scale, n_slots,
+                   1, 0, tpb, 1, {}, pbt_got, pg_got, true, eps);
+        unsetenv("PF_GDN_NORM_SPEC");
+    }
+    // PF_Q4_GDN_BETA_EARLY=0 (extra beta/alpha work-group) must be bit-identical
+    // to the profile-default early distribution, including the conv epilogue.
+    {
+        float * e_q = dev<float>(q, conv_dim), *e_z = dev<float>(q, gate_rows);
+        float * e_b = dev<float>(q, dt_rank), *e_a = dev<float>(q, dt_rank);
+        float * e_co = dev<float>(q, conv_dim);
+        float * e_cs = dev<float>(q, cst.size());
+        float * e_bt = dev<float>(q, dt_rank), *e_pg = dev<float>(q, dt_rank);
+        up(q, e_cs, cst);
+        i8_grp_seg es[4] = {{dw0, dsc0, conv_dim, e_q, conv_dim, 1.f, nullptr},
+                            {dw1, dsc1, gate_rows, e_z, gate_rows, 1.f, nullptr},
+                            {dw2, dsc2, dt_rank, e_b, dt_rank, 1.f, nullptr},
+                            {dw3, dsc3, dt_rank, e_a, dt_rank, 1.f, nullptr}};
+        setenv("PF_Q4_GDN_BETA_EARLY", "0", 1);
+        q4_gdn_conv_gemv_launch(q, es, 4, dx, K, dinfo, e_cs, dcw, e_co, conv_dim, {}, ddt, dsa, e_bt, e_pg);
+        unsetenv("PF_Q4_GDN_BETA_EARLY");
+        std::vector<float> vq, vz, vb, va, vco, vcs, vbt, vpg;
+        fetch(vq, e_q, conv_dim); fetch(vz, e_z, gate_rows); fetch(vb, e_b, dt_rank); fetch(va, e_a, dt_rank);
+        fetch(vco, e_co, conv_dim); fetch(vcs, e_cs, cst.size()); fetch(vbt, e_bt, dt_rank); fetch(vpg, e_pg, dt_rank);
+        // exact() checks below compare the default path against the reference;
+        // this one pins the two dispatch templates against each other.
+        auto bitcmp = [&](const char * nm, const std::vector<float> & a, const std::vector<float> & b) {
+            size_t bad = 0;
+            for (size_t i = 0; i < a.size(); i++) if (std::memcmp(&a[i], &b[i], 4) != 0) bad++;
+            if (bad != 0) { std::printf("%-40s FAIL (early A/B bad=%zu)\n", nm, bad); g_fail++; }
+            else std::printf("%-40s early A/B bit-identical OK\n", nm);
+        };
+        std::vector<float> hq2, hz2, hb2, ha2, hco2, hcs2, hbt2, hpg2;
+        fetch(hq2, fq, conv_dim); fetch(hz2, fz, gate_rows); fetch(hb2, fb, dt_rank); fetch(ha2, fa, dt_rank);
+        fetch(hco2, fcor, conv_dim); fetch(hcs2, fcst, cst.size());
+        fetch(hbt2, pbt_got, dt_rank); fetch(hpg2, pg_got, dt_rank);
+        bitcmp("qkv", hq2, vq); bitcmp("gate", hz2, vz); bitcmp("beta", hb2, vb); bitcmp("alpha", ha2, va);
+        bitcmp("conv_out", hco2, vco); bitcmp("conv_state", hcs2, vcs); bitcmp("pre_bt", hbt2, vbt);
+        bitcmp("pre_g", hpg2, vpg);
+        free(e_q, q); free(e_z, q); free(e_b, q); free(e_a, q); free(e_co, q); free(e_cs, q);
+        free(e_bt, q); free(e_pg, q);
+    }
+
     std::vector<float> h_rq, h_fq, h_rz, h_fz, h_rb, h_fb, h_ra, h_fa, h_rcor, h_fcor, h_rcst, h_fcst;
     std::vector<float> h_pbtr, h_pbtg, h_pgr, h_pgg, h_aref, h_agot, h_sref, h_sgot;
     fetch(h_rq, rq, conv_dim); fetch(h_fq, fq, conv_dim);
@@ -1704,6 +1819,12 @@ static void test_q4_gdn_conv_gemv(queue & q) {
     exact("pre_g", h_pgr, h_pgg);
     exact("recurrence attn", h_aref, h_agot);
     exact("recurrence state", h_sref, h_sgot);
+    {
+        std::vector<float> h_agot2, h_sgot2;
+        fetch(h_agot2, att_got2, (size_t)hd); fetch(h_sgot2, st_got2, st0.size());
+        exact("norm_spec A/B attn", h_agot, h_agot2);
+        exact("norm_spec A/B state", h_sgot, h_sgot2);
+    }
 
     // Prefix-cache conv-window snapshot: pos 31 completes a 32-token block, so
     // both the fused epilogue and the reference conv kernel snapshot the old
@@ -1757,7 +1878,8 @@ static void test_q4_gdn_conv_gemv(queue & q) {
     free(pbt_ref, q); free(pg_ref, q);
     free(fq, q); free(fz, q); free(fb, q); free(fa, q); free(fcor, q); free(fcst, q);
     free(pbt_got, q); free(pg_got, q);
-    free(st_ref, q); free(st_got, q); free(att_ref, q); free(att_got, q); free(dinfo, q);
+    free(st_ref, q); free(st_got, q); free(att_ref, q); free(att_got, q);
+    free(st_got2, q); free(att_got2, q); free(dinfo, q);
 }
 // Shared-expert 35B decode shapes: the fast grouped-int8 launch must be
 // bit-identical to the W2/DN16 production launch it replaces.

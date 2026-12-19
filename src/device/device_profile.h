@@ -437,6 +437,18 @@ struct profile {
         // inject path; removes the per-block f16 decode/byte loads that made
         // the inject WGs the kernel's latency tail).
         int hc_inj_f32;
+        // Round-10 qwen4exp decode: compile-time q/k-norm branch in the shared
+        // GDN recurrence (bit-identical; A770 23.4 -> 18.8 us/layer), beta/alpha
+        // heads folded onto the first main work-groups of the fused GDN
+        // qkv+conv GEMV (bit-identical; A770 82.6 -> 79.3 us/layer), the 35B
+        // gated-norm+ssm_out geometry specialised (bit-identical; 32.6 -> 31.7
+        // us/layer), and the persistent-grid fast grouped-int8 GEMV (bit-
+        // identical; attention qkv 68.1 -> 64.0 us/layer).  Measured on the
+        // A770, INHERITED on the other cards.
+        int gdn_norm_spec;
+        int gdn_conv_beta_early;
+        int gn_gemv_spec;
+        int gemv_persist;
     } decode;
 };
 

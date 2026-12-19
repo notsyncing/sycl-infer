@@ -2260,3 +2260,88 @@ noted):**
   embed-write-to-4-streams or head up+mix via the existing iN=0 mixed
   launcher would save at most ~0.01 ms/token and adds new kernel surface;
   left for a measured need.
+## 16. Round-10 GDN/attention decode specialization (2026-12-19)
+
+Four bit-exact decode changes on the 35B GDN and attention paths (no lossy
+change, no arithmetic reassociation, stream hashes unchanged at depth 512/1024
+with and without the decode graph).  All are profile defaults on the A770 and
+inherited on the other two profiles (`PF_* = 0` restores the old form):
+
+* `decode.gdn_norm_spec` (`PF_GDN_NORM_SPEC`): the shared-qk GDN recurrence
+  `gdn_f4_shared_kernel` now dispatches `NORMPRE_MODE` 0/1/2 from the launcher
+  (`qk_norm_pre` is host-known; 2 is the old runtime branch kept for the A/B).
+  With `qk_norm_pre` a runtime bool the norm temporaries stay live across the
+  branch join and the 4096-warp kernel pays ~4.6 us/layer; the compile-time
+  form is bit-identical (`test_kernel_units_native` checks the `PF_GDN_NORM_SPEC`
+  arms `max|diff| = 0`, plus the existing scalar/conv reference).  Warmed
+  library probe: GDN recurrence 23.4 -> 18.0 us/layer.
+* `decode.gdn_conv_beta_early` (`PF_Q4_GDN_BETA_EARLY`):
+  `q4_gdn_conv_gemv_impl<RB, EARLY>` folds the beta/alpha coefficient heads
+  onto warp 0 of the first `n_heads` main work-groups instead of a 385th
+  tail work-group whose 64 serial rows cost ~3 us.  The grid becomes exactly
+  `qkv_wgs + gate_wgs` (3 full waves on 35B); guard `n_heads <= nwg` and
+  `s3.n_rows == s2.n_rows`.  Bit-identical outputs/pre_bt/pre_g/conv_state
+  (`max|diff| = 0` in both the unit A/B and the two-launch reference test);
+  probe 82.3/82.6 -> 79.2 us/layer.
+* `decode.gn_gemv_spec` (`PF_Q4_GN_SPEC`): the 35B gated-norm+quant+ssm_out
+  shape (`n_heads=32`, `head_dim=128`, `K=4096`) dispatches a compile-time
+  geometry kernel (`gdn_norm_quant_gemv_spec_impl<32,128>`).  The weight group
+  bound stays a runtime `ng`: making it `constexpr` changed the compiler's
+  FMA contraction and produced a 1-ULP mismatch on the unit-test data
+  (`8.7e-7` max), while the runtime loop is bit-identical and keeps the phase
+  loop unrolled (probe 32.61 -> 31.81 us/layer; `h32 d128` unit case added).
+* `decode.gemv_persist` (`PF_Q4_GEMV_PERSIST`): when the fast grouped-int8
+  GEMV's row tiles exceed the resident work-group slots (`full_wgs > slots`,
+  `total_rows <= 16384`; attention qkv 9216 rows = 288 tiles vs 128 slots),
+  dispatch a persistent grid that quantizes the activation once per resident
+  work-group and walks tiles with stride `slots`.  `HAS_UP` is a template
+  parameter: a runtime `up` branch in the 3-segment persistent kernel measured
+  76.8 vs 63.4 us/layer (register pressure), while the compiled-out arm is
+  bit-identical (`test_kernel_units_native` runs 4128-row up/post-silu arms
+  against both the original grid and the generic kernel, `max|diff| = 0`).
+  Probe: qkv+gate 76.5 -> 73.5-74.1 us, attention qkv 65.95 -> 63.4-63.9 us.
+
+Final A/B (2x A770, AOT Release, layer map `0-19:gpu.0,20-39:gpu.1`, env
+`PF_PREFIX_CACHE=0 PF_HEAD_U4=0 PF_MOE_DOWN_I8=0`, reps 5 at 512 / 3 at 1024,
+box under shared load ~17):
+
+| cell | default best / mean | all flags 0 best / mean | hash |
+|---|---:|---:|---|
+| depth 512 direct | 19.9 / 20.0 ms/tok | 20.2 / 20.4 | `d9dad41601e82183` |
+| depth 1024 direct | 20.2 / 20.4 ms/tok | 20.6 / 20.7 | `0d2b24dad5e83d3f` |
+| depth 512 graph | 19.6 / 19.8 ms/tok | 20.0 / 20.3 | `d9dad41601e82183` |
+| depth 1024 graph | 19.7 / 20.2 ms/tok | 20.2 / 20.6 | `0d2b24dad5e83d3f` |
+
+Fresh warm attribution (35B decode geometry): GDN conv/qkv+beta/alpha 79.25,
+recurrence 18.0, gated_norm+quant+ssm_out 31.8 -> 129.1 us/layer x 30 =
+3.87 ms; attention qkv 63.9, qk_norm_rope ~18.5, core+combine 60.2, wo 31.0 =
+173.6 us/layer x 10 = 1.74 ms.  GDN+attention scope ~5.61 ms/token (round-9
+~6.2).
+
+**Explored and rejected (warmed probe; all bit-exact unless noted):**
+* Warp-split grouped-int8 GEMV (`RB16 W2`, `RB8 W2/W4`): slower (wo 35.2 vs
+  29.7; attn qkv 72.0 vs 67.9; qkv+gate 80.5 vs 76.5) - the barrier + SLM
+  exchange and the single accumulating warp outweigh the occupancy gain.
+* Coalesced half-group load + pair-xor GEMV (4 warps/row, contiguous 16 B
+  loads): bit-identical but slower (wo 41-44 us vs 30; attn 67 vs 64) because
+  exchange/barrier/phase-1 dominate; hybrid attention tail (main 8192 +
+  tail 1024 coalesced) was neutral 67.5 vs 68.1 (main path 67.0).
+* Compile-time `NG` / preload in the fast GEMV (`NG64/128`): weight-loop
+  constant is neutral (wo 29.49 vs 29.69) and preloading all groups regressed
+  sharply (wo 34.9, attn 72.7); phase-only unroll was neutral (qkv+gate 77.1
+  vs 76.4).
+* SLM weight-scale staging with padded stride `RB+1`: bit-identical but slower
+  (attn qkv 71.4 vs 68.0, qkv+gate 78.4 vs 76.5, wo 31.0 vs 29.7).
+* GDN conv epilogue instruction/memory rewrite (hoisted state loads, float4
+  conv_w): identical 79.29 vs 79.32 us; coalesced warp-0 epilogue via SLM
+  (32 channels at once) was bit-identical but slower 81.74 vs 79.39.
+* GDN recurrence norm broadcast via SLM (warp 0 computes q/k norms, other
+  warps read): bit-identical 18.50 vs 18.81 (SNAP=1), 17.63 vs 18.28 (no
+  snapshot), only ~0.3-0.6 us/layer; not shipped.
+* State-copy floor with the same 4096-warp grid: 12.94 us/layer (4 MB
+  read+write, 324 GB/s), with recurrence overhead 5.1 us (norm pre + 3
+  sg_sum reductions + 2 dot/fma chains).
+* Persistent-grid GDN conv GEMV: not shipped - the 2 extra beta/alpha rows
+  riding on persistent work-groups create a ~3 us tail that cancels the
+  ~2-3 us phase-1 savings (the non-persistent early-beta grid already avoids
+  the extra WG).
