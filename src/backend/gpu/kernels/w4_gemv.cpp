@@ -1492,10 +1492,19 @@ static void i8_grp_quant_gemv_fast_run(queue & q, const i8_grp_seg * segs, int n
                                        const float * up, int K, float post_silu_scale) {
     const si::dev::profile & dp = si::dev::for_queue(q);
     const bool persist_on = si::dev::profile_flag(q, "PF_Q4_GEMV_PERSIST", dp.decode.gemv_persist != 0);
-    const int slots_raw = (RB == 32) ? (dp.hw.compute_units / 4) : (dp.hw.compute_units / 2);
+    // Round-11: one 1024-thread WG fills a 16-vector-engine Xe core, so the
+    // persistent grid is one resident wave: 32 WGs on the A770 (attention qkv
+    // 65.4 -> 57.9 us/layer).  Only 4096..16384-row shapes take it: the
+    // 2048-row wo/shared-down GEMVs (64 WGs) and 1024-row shared gate/up do
+    // not fill a 32-WG wave (end-to-end -0.1 ms when they were included).
+    // profile_int keeps PF_Q4_GEMV_SLOTS for the A/B.
+    const int slots_prof = dp.decode.gemv_persist_wgs > 0
+                               ? (RB == 32 ? dp.decode.gemv_persist_wgs : dp.decode.gemv_persist_wgs * 2)
+                               : ((RB == 32) ? (dp.hw.compute_units / 4) : (dp.hw.compute_units / 2));
+    const int slots_raw = si::dev::profile_int(q, "PF_Q4_GEMV_SLOTS", slots_prof);
     const int slots = slots_raw > 0 ? slots_raw : 0;
     const int full_wgs = (total_rows + RB - 1) / RB;
-    const bool persist = persist_on && slots > 0 && full_wgs > slots && total_rows <= 16384;
+    const bool persist = persist_on && slots > 0 && full_wgs > slots && total_rows >= 4096 && total_rows <= 16384;
     auto dispatch = [&](auto run) {
         switch (n_segs) {
         case 1: run(std::integral_constant<int, 1>{}); return;

@@ -2470,3 +2470,112 @@ Dense GDN/attention/HC remain the Round-9 owners' numbers.
 * **Shared down reserve-lane / metabank and down-tail tuning**: down tail
   is ~0.8 ms vs a ~0.7 ms 240 MB bandwidth floor; no precision-preserving
   layout change beat it.
+
+## Round 11 — GDN/attention occupancy, persistent grids and bandwidth audit (qwen4exp 35B decode)
+
+2026-12-20, `Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf`, 2x A770,
+AOT Release `acm-g10`, oneDNN 2026.1, layer map
+`0-19:gpu.0,20-39:gpu.1`, env `PF_PREFIX_CACHE=0 PF_HEAD_U4=0 PF_MOE_DOWN_I8=0`,
+`bench_tg <gguf> <512|1024> 32 3`, one process per cell under
+`flock /tmp/kilo_gpu.lock`.  All stream hashes stayed identical
+(`d9dad41601e82183` at 512, `0d2b24dad5e83d3f` at 1024), in-process STABLE.
+
+Guided by the A770 occupancy model (32 Xe cores, 16 vector engines per core,
+8 hardware threads per VE, 8 Send ports per core; a 1024-thread work-group
+is roughly one Xe core's thread budget, so a kernel whose grid is one
+work-group per core has to walk many row tiles per warp and reuse the
+activation quantizer, while a half-empty 512-thread grid does not):
+
+| kernel | grid (WG x threads) | warps | us/layer old -> new | GB/s old -> new |
+|---|---|---:|---:|---:|
+| GDN qkv+conv fused (`q4_gdn_conv_gemv`) | 384x1024 -> persistent 64x1024 | 12k -> 2k active per wave, 6 tiles/WG | **80.5 -> 77.0** | 334 -> 349 |
+| GDN gated_norm+quant+ssm_out | 64x1024 | 2048 | 32.6 (unchanged) | 274 |
+| GDN recurrence (C=1, 8 warps/WG) | 512x256 | 4096 | 19.0 (unchanged) | 222 |
+| attention qkv (`wq|wk|wv`, 9216 rows) | 288x1024 -> persistent 32x1024 | 9 tiles/WG | **65.4 -> 57.9** | 306 -> 346 |
+| attention wo | 64x1024 | 2048 | 30.9 -> 30.7 | 291 |
+| qk_norm_rope (f16 pool) | 20x32 | 20 | 15.9 (unchanged) | - |
+| attention core d512, nsp48 | 768x32 | 768 | 33.75 core (classic) | 31 (unique-cache) |
+| attention core+combine d512, nsp48 | 768 warps + 64x1024 combine | - | 49.95 total | - |
+| attention core+combine d1024, nsp80 | 1280 warps + 64x1024 | - | 63.16 total (nsp64 66.09) | - |
+| attention combine at nsp96 (staged) | 64x1024, 26.6 KiB SLM | - | 25.2 (was 57.5 unstaged) | - |
+
+**Shipped**
+
+* **`decode.gdn_conv_persist_wgs` (A770 64; 0 on Iris Xe / Arc 140V until
+  swept, env `PF_Q4_GDN_CONV_PERSIST`, `PF_Q4_GDN_CONV_SLOTS`).**  The fused
+  GDN qkv+gate+beta/alpha GEMV now launches 64 persistent work-groups; each
+  quantizes `x` once (phase 1 64x instead of 384x) and walks its share of the
+  384 32-row tiles.  Work-group 0 carries the 32 beta/alpha heads on all 32
+  warps (2 row-times) and gives two main tiles to groups 1/2 so the 64-WG
+  split is balanced (7/7/6...6 row-times).  `test_kernel_units_native`
+  compares a 4-WG persistent launch against the default grid: every output
+  (`qkv, gate, beta, alpha, conv_out, conv_state, pre_bt, pre_g`) is
+  bit-identical.  Probe: 80.5 -> 77.0 us (334 -> 349 GB/s; 386 row-units/64).
+  `PF_Q4_GDN_BETA_EARLY=1` stays the default non-persistent form for cards
+  without the profile value (probe 80.5 us; the extra first-32-WG stretch vs
+  385-WG beta-first was neutral).
+* **`decode.gemv_persist_wgs` (A770 32; 0 elsewhere, env
+  `PF_Q4_GEMV_SLOTS`) for 4096..16384-row grouped-int8 fast GEMVs.**  The
+  persistent grid is now one 1024-thread work-group per 16-VE Xe core
+  (compute_units/16; RB=16 doubles it) instead of compute_units/4 = 128, so
+  attention qkv (288 tiles) runs 32 WGs x 9 tiles and quantizes the activation
+  32x rather than 288x: 65.4 -> 57.9 us/layer (306 -> 346 GB/s).  The
+  4096-row minimum was required by the full-decode A/B: applying it to the
+  2048-row wo / shared-down (64 WGs) and 1024-row shared gate/up shapes
+  regressed decode by ~0.1 ms (`PF_Q4_GEMV_SLOTS=128` recovered it); with
+  the gate only attention qkv takes the form.  `wo` is neutral (30.9 ->30.7).
+* **`attn.dec_nsp_depth_div` A770 64 -> 50.**  With the classic decode
+  attention kernel the split optimum at d1024 is nsp=80 (63.16 us total vs
+  66.09 at nsp64); div 50 gives 48 at d512 (49.95 us, unchanged), 80 at
+  d1024, 96 at d2048.  Pinned in `test_dev_profile`.
+* **Combine stages up to the card's full 48 KiB SLM budget.**  `tile_bytes`
+  already includes the w/l buffers; the old half-budget cap sent nsp>=96
+  (depth >=2k) to the unstaged path (combine 57.5 us, total 134 us at d2048;
+  staged 25.2 us, total 89.8 us at nsp96).  nsp<=80 (d512/d1024 profile
+  picks) is unchanged.
+* **End-to-end (same-session old `bench_tg_base` vs new, tg32 reps 3):**
+
+| depth | graph | old best / mean | new best / mean | hash |
+|---:|---:|---:|---:|---|
+| 512 | 0 | 18.3 / 18.4 | **18.2 / 18.3** | `d9dad41601e82183` |
+| 512 | 1 | 18.0 / 18.2 | **17.9 / 18.1** | `d9dad41601e82183` |
+| 1024 | 0 | 18.5 / 18.7 | **18.4 / 18.6** | `0d2b24dad5e83d3f` |
+| 1024 | 1 | 18.1 / 18.5 | **18.0 / 18.4** | `0d2b24dad5e83d3f` |
+
+**Explored and rejected (all probes on the same box, device us/layer)**
+
+* **Dedicated f16 256-wide decode attention kernel** (vec-only, block-table
+  walk per 32-key block, constexpr HD=256, no scalar/fusion branches):
+  bit-identical partials (ad-hoc unit test nsp 1/3/8/17, table remap,
+  inactive row, removed with the kernel) but *slower* than the existing
+  classic kernel: core 36.12 vs 33.75 at
+  nsp48, 34.96 vs 31.76 at nsp64, 31.00 vs 29.99 at nsp80; total 52.27 vs
+  49.95.  The generic kernel's register allocation was already better; the
+  rewrite and the per-key block loop were dropped.  The block-table walk in
+  the classic kernel was reverted too.
+* **Projected dot reductions / two-key unroll (U2) in decode attention**:
+  U2 core 50.5 vs 34.9 us at nsp64 (register pressure dropped occupancy);
+  prefetch-ahead form 134 us at nsp48.  Rejected.
+* **2/4 query heads per warp sharing one K/V load (HPG grouping)**: core
+  55.4 (HPG2) and 127 (HPG4) at nsp48 vs 41.3 (HPG1) — fewer warps cost more
+  than the 8:1 GQA L2 re-read saves.  Rejected.
+* **Combine G/L geometry** (G=32 L=16/32, G=64 L=8, G=128 L=4/8): staged
+  combine 16.5-16.8 us at nsp48 vs 16.2 default; no gain.
+* **Persistent gated_norm+ssm_out (GN slots 16/24/32/48) and RB=16**: 33.2 /
+  36.7 vs 32.6 us; the 64-WG default already fills the one-wave grid and its
+  phase 1 is not the bottleneck.  Rejected.
+* **GDN recurrence geometry**: C=2/4 (`PF_GDN_COLS_MIN=1`), WPW=4/16,
+  no shared q/k, runtime norm spec off: all slower than C=1/WPW8 shared SLM
+  (55-61 us for WG4/COL4 etc); kept default.
+* **GDN conv RB=16** (768x512): 84.4 vs 80.4; kept RB=32.
+* **Fast GEMV RB=16** on wo/qkv: 68.1 vs 65.4; kept RB=32.
+* **`qk_norm_rope` split off** (640-thread single WG): 29.3 vs 15.9 us; kept
+  the split-warp form.
+* **Apply the 32-WG persistent grid to every fast GEMV** (`total_rows >32`
+  tiles): end-to-end 18.4/18.5 vs 18.3/18.4 for the old slots (shared down /
+  wo at 64 WGs lost more than attention qkv gained); restricted to
+  >=4096-row shapes and verified end-to-end.  `test_kernel_units_attn2`,
+  `test_kernel_units_native` (including the persistent GDN conv A/B) and
+  `test_dev_profile` all OK; `check_arch_boundaries.py` clean;
+  `check_kernel_coverage.py` 244/244 declared kernels unit-tested with only
+  the pre-existing stale `qsa_pool_store_launch` row.

@@ -658,7 +658,12 @@ void attn_combine_launch(queue & q, const float * partials, const float * gate, 
     if (fast && max_wg >= G && n_splits > 0 && n_splits <= 256 && G > 0 && head_dim % G == 0) {
         const int chunks = head_dim / G;
         const size_t tile_bytes = ((size_t)n_splits * (size_t)G + 256 + 256) * sizeof(float);
-        const bool stage = tile_bytes <= (size_t)dp.slm.budget_bytes / 2;
+        // tile_bytes already includes the w/l buffers.  Stage up to the card's
+        // SLM budget: the 1024-thread combine work-group is already one per Xe
+        // core, and the old half-budget cap sent nsp>=96 (d>=2k) to the
+        // unstaged path (57.5 us combine vs 25.1 at nsp96; 134 -> 101 us layer).
+        // nsp<=80 (d512/d1024 profile picks 48/80) is unchanged.
+        const bool stage = tile_bytes <= (size_t)dp.slm.budget_bytes;
         if (stage) {
             // Loader roles per output dimension: as many as the card's max
             // work-group allows (1024 threads -> L=16 for G=64 on A770; 512 ->

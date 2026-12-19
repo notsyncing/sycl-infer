@@ -130,7 +130,10 @@ static const profile arc_a770 = {
         .kv_rot = 1,           // i4 K Hadamard rotation; measured, see AGENTS.md
         .dec_nsp_min = 16,
         .dec_nsp_depth_base = 16,
-        .dec_nsp_depth_div = 64,
+        // Round-11: div 50 picks nsp=48 at d512, 80 at d1024 and 96 at d2048
+        // (classic decode attention total 66.09 -> 63.16 us/layer at d1024,
+        // 49.95 unchanged at d512).
+        .dec_nsp_depth_div = 50,
         .combine_loaders_max = 16,
     },
 
@@ -241,6 +244,11 @@ static const profile arc_a770 = {
         .gdn_conv_beta_early = 1,
         .gn_gemv_spec = 1,
         .gemv_persist = 1,
+        // Round-11 (A770, measured; not yet swept on Iris Xe / Arc 140V):
+        // P = 32 one-wave persistent fast GEMV WGs (>=4096-row shapes) and
+        // 64-WG persistent GDN conv GEMV.
+        .gemv_persist_wgs = 32,
+        .gdn_conv_persist_wgs = 64,
     },
 };
 

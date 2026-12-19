@@ -439,6 +439,154 @@ static void q4_gdn_conv_gemv_impl(queue & q, const i8_grp_seg & s0, const i8_grp
     });
 }
 
+// Round-11 GDN conv/qkv GEMV persistent grid (35B: 384 main tiles; slots=64
+// on the A770 measured 80.5 -> 77.0 us/layer, 334 -> 349 GB/s).  Each WG
+// quantizes the activation once and walks several row tiles, so phase 1 runs
+// slots times instead of once per 32-row tile.  Group 0 carries the 32
+// beta/alpha heads on all 32 warps (2 row times) and gives two main tiles to
+// groups 1 and 2, balancing 386 work units over 64 groups as 7/7/6...6.
+template <int RB>
+static void q4_gdn_conv_gemv_persist_impl(queue & q, const i8_grp_seg & s0, const i8_grp_seg & s1,
+                                          const i8_grp_seg & s2, const i8_grp_seg & s3, const float * x, int K,
+                                          int ng, const step_info * info, float * conv_state, const float * conv_w,
+                                          float * conv_out, int conv_dim, pc_snap snap, const float * dt_bias,
+                                          const float * ssm_a, float * pre_bt, float * pre_g, int slots) {
+    constexpr int TX = RB * 32;
+    const int qkv_wgs = (s0.n_rows + RB - 1) / RB;
+    const int gate_wgs = (s1.n_rows + RB - 1) / RB;
+    const int tiles = qkv_wgs + gate_wgs;
+    const int nwg = slots;
+    const int n_heads = s2.n_rows;
+    q.submit([&](handler & h) {
+        local_accessor<int, 1> xq_s((size_t)K / 4, h);
+        local_accessor<uint16_t, 1> asa_s((size_t)ng, h);
+        h.parallel_for(nd_range<1>((size_t)nwg * TX, TX), [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+            const int lid = (int)it.get_local_id(0);
+            const int sg = lid / 32;
+            const int lane = lid % 32;
+            int8_t * xq_b = reinterpret_cast<int8_t *>(xq_s.get_pointer().get());
+            const int * xq_i = xq_s.get_pointer().get();
+            const sub_group sgg = it.get_sub_group();
+            for (int g = sg; g < ng; g += RB) {
+                const int idx = g * 32 + lane;
+                float v = x[idx];
+                const float mx = reduce_over_group(sgg, sycl::fabs(v), sycl::maximum<float>());
+                const float sc = mx > 0.f ? mx / 127.0f : 1.0f;
+                const float inv = 1.0f / sc;
+                const int qi = (int)sycl::round(v * inv);
+                const int8_t qv = (int8_t)sycl::max(-127, sycl::min(127, qi));
+                if (lane == 0) {
+                    sycl::half hsc(sc);
+                    uint16_t bits;
+                    __builtin_memcpy((void *)&bits, &hsc, sizeof(bits));
+                    asa_s[g] = bits;
+                }
+                xq_b[idx] = qv;
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+            const uint16_t * asa = asa_s.get_pointer().get();
+            const int grp = (int)it.get_group(0);
+            auto beta_alpha_head = [&](int h) {
+                const float tb = q4_i8_row_tot(xq_i, asa, s2, h, K, ng, sgg, lane);
+                float bv = 0.f;
+                if (lane == 0) {
+                    bv = s2.alpha * tb;
+                    if (s2.residual) {
+                        bv += s2.residual[h];
+                    }
+                    s2.out[h] = bv;
+                }
+                const float ta = q4_i8_row_tot(xq_i, asa, s3, h, K, ng, sgg, lane);
+                if (lane == 0) {
+                    float av = s3.alpha * ta;
+                    if (s3.residual) {
+                        av += s3.residual[h];
+                    }
+                    s3.out[h] = av;
+                    float bt, gg;
+                    q4_gdn_head_coeffs(av, bv, dt_bias[h], ssm_a[h], bt, gg);
+                    pre_bt[h] = bt;
+                    pre_g[h] = gg;
+                }
+            };
+            auto main_tile = [&](int tile) {
+                if (tile < qkv_wgs) {
+                    const int n = tile * RB + sg;
+                    if (n < s0.n_rows) {
+                        const float tot = q4_i8_row_tot(xq_i, asa, s0, n, K, ng, sgg, lane);
+                        if (lane == 0) {
+                            float v = s0.alpha * tot;
+                            if (s0.residual) {
+                                v += s0.residual[n];
+                            }
+                            s0.out[n] = v;
+                            const int ch = n;
+                            const int slot = info->slot[0];
+                            float * cstate = conv_state + (size_t)slot * 3 * conv_dim;
+                            float acc = 0.f;
+#pragma unroll
+                            for (int i = 0; i < 4; i++) {
+                                const float wv = conv_w[(size_t)i + (size_t)4 * ch];
+                                const float xv = (i < 3) ? cstate[(size_t)i * conv_dim + ch] : v;
+                                acc = sycl::fma(wv, xv, acc);
+                            }
+                            const float cv = silu_f(acc);
+                            conv_out[ch] = cv;
+                            const int end_tok = info->pos[0] + 1;
+                            const int cap = (info->pc_active && end_tok % kBlockSize == 0)
+                                                ? info->pc_row_slot[(end_tok / kBlockSize) % kPcMapLen]
+                                                : -1;
+                            float * snapdst = cap >= 0
+                                                  ? snap.base + (size_t)cap * snap.stride + snap.layer_off
+                                                        + snap.gdn_per
+                                                  : nullptr;
+                            const float old1 = cstate[(size_t)1 * conv_dim + ch];
+                            const float old2 = cstate[(size_t)2 * conv_dim + ch];
+                            if (!info->mtp_dry) {
+                                cstate[(size_t)0 * conv_dim + ch] = old1;
+                                cstate[(size_t)1 * conv_dim + ch] = old2;
+                                cstate[(size_t)2 * conv_dim + ch] = v;
+                            }
+                            if (snapdst) {
+                                snapdst[(size_t)0 * conv_dim + ch] = old1;
+                                snapdst[(size_t)1 * conv_dim + ch] = old2;
+                                snapdst[(size_t)2 * conv_dim + ch] = v;
+                            }
+                        }
+                    }
+                } else {
+                    const int n = (tile - qkv_wgs) * RB + sg;
+                    if (n < s1.n_rows) {
+                        const float tot = q4_i8_row_tot(xq_i, asa, s1, n, K, ng, sgg, lane);
+                        if (lane == 0) {
+                            float v = s1.alpha * tot;
+                            if (s1.residual) {
+                                v += s1.residual[n];
+                            }
+                            s1.out[n] = v;
+                        }
+                    }
+                }
+            };
+            if (grp == 0) {
+                for (int h = sg; h < n_heads; h += RB) {
+                    beta_alpha_head(h);
+                }
+            }
+            const int first = (grp == 0) ? 2 * nwg : grp;
+            for (int tile = first; tile < tiles; tile += nwg) {
+                main_tile(tile);
+            }
+            if (grp == 1 && tiles > 0) {
+                main_tile(0);
+            }
+            if (grp == 2 && nwg >= 3 && nwg < tiles) {
+                main_tile(nwg);
+            }
+        });
+    });
+}
+
 } // namespace
 
 bool q4_gdn_norm_quant_gemv_launch(queue & q, const i8_grp_seg & seg, const float * attn, const float * z,
@@ -505,6 +653,15 @@ bool q4_gdn_conv_gemv_launch(queue & q, const i8_grp_seg * segs, int n_segs, con
         return false;
     }
     const bool early_on = si::dev::profile_flag(q, "PF_Q4_GDN_BETA_EARLY", dp.decode.gdn_conv_beta_early != 0);
+    const int conv_pslots = si::dev::profile_int(q, "PF_Q4_GDN_CONV_SLOTS",
+                                                 dp.decode.gdn_conv_persist_wgs > 0
+                                                     ? dp.decode.gdn_conv_persist_wgs : 64);
+    if (dp.shape.i8q_fast_rb == 32 && si::dev::wg_clamped_for_queue(q, 1024) >= 1024 && conv_pslots >= 3
+        && si::dev::profile_flag(q, "PF_Q4_GDN_CONV_PERSIST", dp.decode.gdn_conv_persist_wgs > 0)) {
+        q4_gdn_conv_gemv_persist_impl<32>(q, segs[0], segs[1], segs[2], segs[3], x, K, ng, info, conv_state, conv_w,
+                                          conv_out, conv_dim, snap, dt_bias, ssm_a, pre_bt, pre_g, conv_pslots);
+        return true;
+    }
     if (dp.shape.i8q_fast_rb == 32 && si::dev::wg_clamped_for_queue(q, 1024) >= 1024) {
         const int nwg = (segs[0].n_rows + 31) / 32 + (segs[1].n_rows + 31) / 32;
         const bool early = early_on && segs[2].n_rows <= nwg && segs[3].n_rows == segs[2].n_rows;

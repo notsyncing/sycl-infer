@@ -1813,6 +1813,44 @@ static void test_q4_gdn_conv_gemv(queue & q) {
         free(e_bt, q); free(e_pg, q);
     }
 
+    // Round-11 persistent GDN conv GEMV grid (4 WGs here, so the same rows are
+    // walked in a different tile order than the default grid) must be
+    // bit-identical to the non-persistent/default dispatch in every output.
+    {
+        float * p_q = dev<float>(q, conv_dim), *p_z = dev<float>(q, gate_rows);
+        float * p_b = dev<float>(q, dt_rank), *p_a = dev<float>(q, dt_rank);
+        float * p_co = dev<float>(q, conv_dim);
+        float * p_cs = dev<float>(q, cst.size());
+        float * p_bt = dev<float>(q, dt_rank), *p_pg = dev<float>(q, dt_rank);
+        up(q, p_cs, cst);
+        i8_grp_seg ps[4] = {{dw0, dsc0, conv_dim, p_q, conv_dim, 1.f, nullptr},
+                            {dw1, dsc1, gate_rows, p_z, gate_rows, 1.f, nullptr},
+                            {dw2, dsc2, dt_rank, p_b, dt_rank, 1.f, nullptr},
+                            {dw3, dsc3, dt_rank, p_a, dt_rank, 1.f, nullptr}};
+        setenv("PF_Q4_GDN_CONV_PERSIST", "1", 1);
+        setenv("PF_Q4_GDN_CONV_SLOTS", "4", 1);
+        q4_gdn_conv_gemv_launch(q, ps, 4, dx, K, dinfo, p_cs, dcw, p_co, conv_dim, {}, ddt, dsa, p_bt, p_pg);
+        unsetenv("PF_Q4_GDN_CONV_PERSIST");
+        unsetenv("PF_Q4_GDN_CONV_SLOTS");
+        std::vector<float> aq, az, ab, aa, aco, acs, abt, apg, dq2, dz2, db2, da2, dco2, dcs2, dbt2, dpg2;
+        fetch(aq, p_q, conv_dim); fetch(az, p_z, gate_rows); fetch(ab, p_b, dt_rank); fetch(aa, p_a, dt_rank);
+        fetch(aco, p_co, conv_dim); fetch(acs, p_cs, cst.size()); fetch(abt, p_bt, dt_rank); fetch(apg, p_pg, dt_rank);
+        fetch(dq2, fq, conv_dim); fetch(dz2, fz, gate_rows); fetch(db2, fb, dt_rank); fetch(da2, fa, dt_rank);
+        fetch(dco2, fcor, conv_dim); fetch(dcs2, fcst, cst.size()); fetch(dbt2, pbt_got, dt_rank);
+        fetch(dpg2, pg_got, dt_rank);
+        auto bitcmp = [&](const char * nm, const std::vector<float> & a, const std::vector<float> & b) {
+            size_t bad = 0;
+            for (size_t i = 0; i < a.size(); i++) if (std::memcmp(&a[i], &b[i], 4) != 0) bad++;
+            if (bad != 0) { std::printf("%-40s FAIL (persist A/B bad=%zu)\n", nm, bad); g_fail++; }
+            else std::printf("%-40s persist A/B bit-identical OK\n", nm);
+        };
+        bitcmp("qkv", dq2, aq); bitcmp("gate", dz2, az); bitcmp("beta", db2, ab); bitcmp("alpha", da2, aa);
+        bitcmp("conv_out", dco2, aco); bitcmp("conv_state", dcs2, acs); bitcmp("pre_bt", dbt2, abt);
+        bitcmp("pre_g", dpg2, apg);
+        free(p_q, q); free(p_z, q); free(p_b, q); free(p_a, q); free(p_co, q); free(p_cs, q);
+        free(p_bt, q); free(p_pg, q);
+    }
+
     std::vector<float> h_rq, h_fq, h_rz, h_fz, h_rb, h_fb, h_ra, h_fa, h_rcor, h_fcor, h_rcst, h_fcst;
     std::vector<float> h_pbtr, h_pbtg, h_pgr, h_pgg, h_aref, h_agot, h_sref, h_sgot;
     fetch(h_rq, rq, conv_dim); fetch(h_fq, fq, conv_dim);

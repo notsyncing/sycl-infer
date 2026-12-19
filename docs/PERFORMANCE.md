@@ -3103,3 +3103,29 @@ new `q4_hcdn_dist` / `embed_launch` cases) all OK on remote; full 35B
 `check_arch_boundaries.py` clean; `check_kernel_coverage.py` 244/244 declared
 kernels unit-tested with only the pre-existing stale `qsa_pool_store_launch`
 row failing.
+**2026-12-20 round-11 GDN/attention occupancy (2x A770, AOT Release `acm-g10`,
+oneDNN 2026.1, `bench_tg <Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf> <512|1024> 32 3 0-19:gpu.0,20-39:gpu.1`,
+env `PF_PREFIX_CACHE=0 PF_HEAD_U4=0 PF_MOE_DOWN_I8=0`, old/new same session,
+ids `d9dad41601e82183` / `0d2b24dad5e83d3f` in-process STABLE):** shipped
+`decode.gdn_conv_persist_wgs=64` (A770) — fused GDN qkv+conv GEMV persistent
+grid, phase 1 384x ->64x, probe 80.5 ->77.0 us (334 ->349 GB/s), bit-identical
+(`test_kernel_units_native`); `decode.gemv_persist_wgs=32` for 4096..16384-row
+fast grouped-int8 GEMVs — attention qkv 288 ->32 WGs x9 tiles, probe
+65.4 ->57.9 us (306 ->346 GB/s); `attn.dec_nsp_depth_div` 64 ->50 (d1024
+nsp64 ->80, classic attention total 66.09 ->63.16 us; d512 unchanged 48);
+combine stages up to the full 48 KiB SLM budget (nsp96 combine 57.5 ->25.2 us,
+d2048 layer 134 ->89.8 us).  End-to-end old -> new: d512 direct 18.3/18.4 ->
+18.2/18.3, graph 18.0/18.2 ->17.9/18.1; d1024 direct 18.5/18.7 ->18.4/18.6,
+graph 18.1/18.5 ->18.0/18.4 ms/tok (best/mean), hashes unchanged.
+Rejected: dedicated f16 decode attention kernel (classic 33.75 vs 36.12 us
+core at nsp48; bit-identical but slower), two-key unroll/prefetch (50.5/134 us),
+HPG2/4 query grouping (55/127 us), combine G/L geometry (neutral), persistent
+GN ssm_out (33.2 vs32.6), RB16 for GN/conv/gemv (36.7/84.4/68.1 vs 32.6/80.4/
+65.4), recurrence C=2/4/WG4/16/no-SLM (slower), qk_norm split off (29.3 vs
+15.9), and applying 32-WG persistent GEMV to the 64-WG wo/shared-down shapes
+(18.4/18.5 vs18.3/18.4); ordinary whole-decode A/B + kernel probes one process
+per cell under flock, idle box.  Tests: `test_dev_profile` OK; `test_kernel_units_attn2` all units OK;
+`test_kernel_units_native` all units OK incl. persistent conv A/B;
+`check_arch_boundaries.py` clean; `check_kernel_coverage.py` 244/244
+declared kernels unit-tested with only the pre-existing stale
+`qsa_pool_store_launch` row.

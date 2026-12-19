@@ -265,6 +265,10 @@ static const profile arc_140v = {
         .gdn_conv_beta_early = 1,
         .gn_gemv_spec = 1,
         .gemv_persist = 1,
+        // INHERITED (not measured): the A770's round-11 occupancy grid sizes
+        // are off, so these cards keep the pre-round-11 shapes until swept.
+        .gemv_persist_wgs = 0,
+        .gdn_conv_persist_wgs = 0,
     },
 };
 

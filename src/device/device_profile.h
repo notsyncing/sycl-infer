@@ -467,6 +467,15 @@ struct profile {
         int gdn_conv_beta_early;
         int gn_gemv_spec;
         int gemv_persist;
+        // Round-11 occupancy-guided decode defaults.  gemv_persist_wgs is the
+        // persistent fast-GEMV grid size for a 1024-thread work-group (RB=32;
+        // doubled for RB=16); 0 keeps the old compute_units/4 formula on a card
+        // that has not been measured.  A770: 32 (one 1024-thread WG per Xe
+        // core; attention qkv 65.4 -> 57.9 us/layer, >=4096-row shapes only).
+        int gemv_persist_wgs;
+        // Persistent GDN conv+qkv GEMV grid size (0 = non-persistent; A770 64:
+        // 80.5 -> 77.0 us/layer, 334 -> 349 GB/s; phase 1 runs 64 vs 384 times).
+        int gdn_conv_persist_wgs;
     } decode;
 };
 
