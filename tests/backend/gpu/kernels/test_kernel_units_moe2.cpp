@@ -766,6 +766,22 @@ static void test_fused_gateup_siluq(queue & q) {
         std::printf("%-34s %s\n", use_map ? "moe_u4_gateup_siluq_launch map" : "moe_u4_gateup_siluq_launch",
                     ok ? "OK (bit-exact)" : "FAIL");
         if (!ok) g_fail++;
+        // The f32 hidden destination is optional; null must leave the quantized
+        // tile bit-identical (decode skips the A.h write).
+        if (!use_map) {
+            const std::vector<int8_t> zxq((size_t)np * Nf, 0x5a);
+            const std::vector<uint16_t> zasa((size_t)np * ng_h, 0x5a5a);
+            const std::vector<float> zxs((size_t)np * ng_h, -7.f);
+            up(q, d_fxq, zxq); up(q, d_fasa, zasa); up(q, d_fxs, zxs);
+            const bool launched_null = moe_u4_gateup_siluq_launch(
+                    q, d_bank, pl, d_sm, d_ids, np, d_xq, d_asa, d_xs, K, Nf, d_fxq, d_fasa, d_fxs, nullptr,
+                    Nf, top_k);
+            dn(q, fxq, d_fxq); dn(q, fasa, d_fasa); dn(q, fxs, d_fxs);
+            const bool okn = launched_null && same_bytes(rxq, fxq) && same_bytes(rasa, fasa) &&
+                             same_bytes(rxs, fxs);
+            std::printf("%-34s %s\n", "moe_u4_gateup_siluq_launch null-h", okn ? "OK (bit-exact)" : "FAIL");
+            if (!okn) g_fail++;
+        }
         if (d_sm) sycl::free(d_sm, q);
     }
 
@@ -809,6 +825,141 @@ static void test_fused_gateup_siluq(queue & q) {
     free(d_bank, q); free(d_ids, q); free(d_xq, q); free(d_asa, q); free(d_xs, q);
     free(d_gu, q); free(d_rh, q); free(d_fh, q); free(d_rxq, q); free(d_fxq, q);
     free(d_rasa, q); free(d_fasa, q); free(d_rxs, q); free(d_fxs, q);
+}
+
+// ---------------------------------------------------------------------------
+// Fused Q5_K grouped gate/up + silu + quantize: compare one launch bit-for-bit
+// against moe_grp_gate_up_launch (type 13, decode tile 61) + moe_actq_launch,
+// with and without a resident slot (slot_map < 0) and with a null f32 hidden
+// destination.
+static std::vector<block_q5_K> make_q5k(int N, int K) {
+    std::vector<block_q5_K> b((size_t)N * (K / 256));
+    for (size_t i = 0; i < b.size(); i++) {
+        b[i].d = ggml_float_to_half(0.004f * (float)((i % 5) + 1));
+        b[i].dmin = ggml_float_to_half(0.001f * (float)((i % 3) + 1));
+        for (int j = 0; j < K_SCALE_SIZE; j++) b[i].scales[j] = (uint8_t)(0x11 + 7 * j + i);
+        for (int j = 0; j < QK_K / 8; j++) b[i].qh[j] = (uint8_t)((i * 29 + j * 7) & 0xFF);
+        for (int j = 0; j < QK_K / 2; j++) b[i].qs[j] = (uint8_t)((i * 37 + j * 11) & 0xFF);
+    }
+    return b;
+}
+
+static void test_grp_q5_siluq(queue & q) {
+    const int K = 256, Nf = 64, ng = K / 32, ng_h = Nf / 32, top_k = 2, np = 2, E = 2, n_expert = 2;
+    auto bg0 = make_q5k(Nf, K), bu0 = make_q5k(Nf, K);
+    std::vector<block_q5_K> g((size_t)E * bg0.size()), u((size_t)E * bu0.size());
+    for (int e = 0; e < E; e++) {
+        auto bg = make_q5k(Nf, K), bu = make_q5k(Nf, K);
+        for (auto & b : bg) b.d = ggml_float_to_half(ggml_half_to_float(b.d) * (1.0f + 0.1f * (float)e));
+        for (auto & b : bu) b.d = ggml_float_to_half(ggml_half_to_float(b.d) * (0.8f + 0.2f * (float)e));
+        std::memcpy(g.data() + (size_t)e * bg.size(), bg.data(), bg.size() * sizeof(block_q5_K));
+        std::memcpy(u.data() + (size_t)e * bu.size(), bu.data(), bu.size() * sizeof(block_q5_K));
+    }
+    const size_t plane = bg0.size() * sizeof(block_q5_K);
+    std::vector<float> x((size_t)K);
+    for (size_t i = 0; i < x.size(); i++) x[i] = rnd((int)i + 2100);
+    act a = make_act(x, K);
+    uint8_t * d_g = dalloc<uint8_t>(q, (size_t)E * plane);
+    uint8_t * d_u = dalloc<uint8_t>(q, (size_t)E * plane);
+    q.memcpy(d_g, g.data(), (size_t)E * plane).wait();
+    q.memcpy(d_u, u.data(), (size_t)E * plane).wait();
+    int32_t * d_off = dalloc<int32_t>(q, n_expert + 1), *d_pair = dalloc<int32_t>(q, np),
+            *d_act = dalloc<int32_t>(q, n_expert), *d_nact = dalloc<int32_t>(q, 1);
+    up(q, d_off, std::vector<int32_t>{0, 1, 2}); up(q, d_pair, std::vector<int32_t>{0, 1});
+    up(q, d_act, std::vector<int32_t>{0, 1}); up(q, d_nact, std::vector<int32_t>{2});
+    int8_t * d_xq = dalloc<int8_t>(q, K);
+    uint16_t * d_asa = dalloc<uint16_t>(q, ng);
+    float * d_xs = dalloc<float>(q, ng);
+    up(q, d_xq, a.xq); up(q, d_asa, a.asa); up(q, d_xs, a.xs);
+    float * d_rh = dalloc<float>(q, (size_t)np * Nf), *d_fh = dalloc<float>(q, (size_t)np * Nf);
+    int8_t * d_rxq = dalloc<int8_t>(q, (size_t)np * Nf), *d_fxq = dalloc<int8_t>(q, (size_t)np * Nf);
+    uint16_t * d_rasa = dalloc<uint16_t>(q, (size_t)np * ng_h), *d_fasa = dalloc<uint16_t>(q, (size_t)np * ng_h);
+    float * d_rxs = dalloc<float>(q, (size_t)np * ng_h), *d_fxs = dalloc<float>(q, (size_t)np * ng_h);
+    auto same_bytes = [](const auto & a_, const auto & b_) {
+        return a_.size() == b_.size() &&
+               std::memcmp((const void *)a_.data(), (const void *)b_.data(), a_.size() * sizeof(a_[0])) == 0;
+    };
+    const std::vector<std::vector<int32_t>> maps = {{0, 1}, {1, 0}, {1, -1}};
+    for (size_t mi = 0; mi < maps.size(); mi++) {
+        const std::vector<int32_t> & sm = maps[mi];
+        // Expert 1 is non-resident in the last map: the grouped kernel skips
+        // its work-group (leaving the row untouched) and the down tail
+        // contributes zero for that pair; compare only the resident row and
+        // assert the skipped row is not written.
+        const bool skip_row1 = sm[1] < 0;
+        const size_t cmp_nf = skip_row1 ? (size_t)Nf : (size_t)np * Nf;
+        const size_t cmp_ng = skip_row1 ? (size_t)ng_h : (size_t)np * ng_h;
+        int32_t * d_sm = dalloc<int32_t>(q, E);
+        up(q, d_sm, sm);
+        const std::vector<float> h0((size_t)np * Nf, -7.f);
+        const std::vector<int8_t> x0((size_t)np * Nf, 0x5a);
+        const std::vector<uint16_t> a0((size_t)np * ng_h, 0x5a5a);
+        const std::vector<float> s0((size_t)np * ng_h, -7.f);
+        up(q, d_rh, h0); up(q, d_rxq, x0); up(q, d_rasa, a0); up(q, d_rxs, s0);
+        up(q, d_fh, h0); up(q, d_fxq, x0); up(q, d_fasa, a0); up(q, d_fxs, s0);
+        const bool ref_ok = moe_grp_gate_up_launch(q, d_g, d_u, d_sm, plane, plane, d_off, d_pair, d_act, d_nact,
+                                                   n_expert, n_expert, np, d_xq, d_asa, d_xs, d_rh, Nf, K, Nf,
+                                                   top_k, 13, 13, true);
+        if (!ref_ok) {
+            fail("moe_grp_gate_up_launch Q5_K dec", "declined");
+            sycl::free(d_sm, q);
+            continue;
+        }
+        moe_actq_launch(q, d_rh, Nf, np, Nf, d_rxq, d_rasa, d_rxs);
+        const bool declined = moe_grp_gate_up_q5_siluq_launch(q, d_g, d_u, d_sm, plane, plane, d_off, d_pair,
+                                                              d_act, d_nact, n_expert, n_expert, np, d_xq,
+                                                              d_asa, d_xs, d_fxq, d_fasa, d_fxs, d_fh, K, Nf,
+                                                              top_k, 13, 13, false);
+        if (declined) {
+            fail("moe_grp_gate_up_q5_siluq_launch", "accepted prefill geometry");
+        }
+        const bool launched = moe_grp_gate_up_q5_siluq_launch(q, d_g, d_u, d_sm, plane, plane, d_off, d_pair,
+                                                              d_act, d_nact, n_expert, n_expert, np, d_xq,
+                                                              d_asa, d_xs, d_fxq, d_fasa, d_fxs, d_fh, K, Nf,
+                                                              top_k, 13, 13, true);
+        std::vector<float> rh((size_t)np * Nf), fh((size_t)np * Nf);
+        std::vector<int8_t> rxq((size_t)np * Nf), fxq((size_t)np * Nf);
+        std::vector<uint16_t> rasa((size_t)np * ng_h), fasa((size_t)np * ng_h);
+        std::vector<float> rxs((size_t)np * ng_h), fxs((size_t)np * ng_h);
+        dn(q, rh, d_rh); dn(q, fh, d_fh);
+        dn(q, rxq, d_rxq); dn(q, fxq, d_fxq);
+        dn(q, rasa, d_rasa); dn(q, fasa, d_fasa);
+        dn(q, rxs, d_rxs); dn(q, fxs, d_fxs);
+        bool ok = launched && same_bytes(rh, fh) && same_bytes(rxq, fxq) && same_bytes(rasa, fasa) &&
+                  same_bytes(rxs, fxs);
+        if (skip_row1) {
+            ok = launched && std::memcmp(rh.data(), fh.data(), cmp_nf * sizeof(float)) == 0 &&
+                 std::memcmp(rxq.data(), fxq.data(), cmp_nf) == 0 &&
+                 std::memcmp(rasa.data(), fasa.data(), cmp_ng * sizeof(uint16_t)) == 0 &&
+                 std::memcmp(rxs.data(), fxs.data(), cmp_ng * sizeof(float)) == 0 &&
+                 std::memcmp(fxq.data() + Nf, x0.data() + Nf, (size_t)Nf) == 0 &&
+                 std::memcmp(fasa.data() + ng_h, a0.data() + ng_h, (size_t)ng_h * sizeof(uint16_t)) == 0 &&
+                 std::memcmp(fxs.data() + ng_h, s0.data() + ng_h, (size_t)ng_h * sizeof(float)) == 0;
+        }
+        std::printf("%-34s %s\n", mi == 0 ? "moe_grp_gate_up_q5_siluq_launch"
+                                          : (mi == 1 ? "moe_grp_gate_up_q5_siluq map" : "moe_grp_gate_up_q5_siluq skip"),
+                    ok ? "OK (bit-exact)" : "FAIL");
+        if (!ok) g_fail++;
+        // null f32 hidden destination: the quantized tile stays bit-exact.
+        up(q, d_fxq, x0); up(q, d_fasa, a0); up(q, d_fxs, s0);
+        const bool launched_null = moe_grp_gate_up_q5_siluq_launch(
+                q, d_g, d_u, d_sm, plane, plane, d_off, d_pair, d_act, d_nact, n_expert, n_expert, np, d_xq,
+                d_asa, d_xs, d_fxq, d_fasa, d_fxs, nullptr, K, Nf, top_k, 13, 13, true);
+        dn(q, fxq, d_fxq); dn(q, fasa, d_fasa); dn(q, fxs, d_fxs);
+        bool okn = launched_null && same_bytes(rxq, fxq) && same_bytes(rasa, fasa) && same_bytes(rxs, fxs);
+        if (skip_row1) {
+            okn = launched_null && std::memcmp(rxq.data(), fxq.data(), cmp_nf) == 0 &&
+                  std::memcmp(rasa.data(), fasa.data(), cmp_ng * sizeof(uint16_t)) == 0 &&
+                  std::memcmp(rxs.data(), fxs.data(), cmp_ng * sizeof(float)) == 0 &&
+                  std::memcmp(fxq.data() + Nf, x0.data() + Nf, (size_t)Nf) == 0;
+        }
+        std::printf("%-34s %s\n", "moe_grp_gate_up_q5_siluq null-h", okn ? "OK (bit-exact)" : "FAIL");
+        if (!okn) g_fail++;
+        sycl::free(d_sm, q);
+    }
+    free(d_g, q); free(d_u, q); free(d_off, q); free(d_pair, q); free(d_act, q); free(d_nact, q);
+    free(d_xq, q); free(d_asa, q); free(d_xs, q); free(d_rh, q); free(d_fh, q);
+    free(d_rxq, q); free(d_fxq, q); free(d_rasa, q); free(d_fasa, q); free(d_rxs, q); free(d_fxs, q);
 }
 
 // ---------------------------------------------------------------------------
@@ -2045,6 +2196,7 @@ int main() {
         test_u4_gemv_fused(q);
         test_cb4_grouped(q);
         test_fused_gateup_siluq(q);
+        test_grp_q5_siluq(q);
         moe_dpas_release(q); // no scratch yet: must be a safe no-op
         // PF_SKIP_DPAS lets a host-side unit sweep isolate the non-DPAS
         // kernels without running the pre-existing DPAS cases on this link.

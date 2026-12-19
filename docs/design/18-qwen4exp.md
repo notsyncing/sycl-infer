@@ -1357,7 +1357,8 @@ does not exist either: rebalancing the map (`0-21/22-39`, `0-16/17-39`) measured
 | `PF_Q4_FUSE_SILU=0` | on | fold `q4_silu_scale` into the dense down GEMV epilogue (bit-identical) |
 | `PF_Q4_FUSE_FFN=0` | on | fuse routed reduce + shared gate add (+ the next HC combine/norm) into the FFN tail (bit-identical) |
 | `PF_Q4_FUSE_SILUQ=0` | on | routed decode silu + activation quantize in one per-32-group kernel (`moe_silu_quant_fused_launch`, bit-identical) |
-| `PF_Q4_FUSE_GUQ=0` | on | routed decode gate/up GEMV + silu + activation quantize in one 512-thread WG per (pair, 32-channel block) kernel (`moe_u4_gateup_siluq_launch` / `moe_cb4_gateup_siluq_launch`, bit-identical; writes the quantized hidden tile into the CSR activation buffer and the down consumes it). 2x A770 microbench 36.7-37.1 vs 38.5-39.2 us/layer for the two-kernel sequence; `=0` restores `moe_u4_gemv_launch` + `moe_silu_quant_fused_launch` |
+| `PF_Q4_FUSE_GUQ=0` | on | routed decode gate/up GEMV + silu + activation quantize in one 512-thread WG per (pair, 32-channel block) kernel (`moe_u4_gateup_siluq_launch` / `moe_cb4_gateup_siluq_launch`, bit-identical; writes the quantized hidden tile into the CSR activation buffer and the down consumes it).  The late-built qwen4exp bank used to leave `A.csr_xq/asa/xs` null so the branch never ran; `moe_bank_scratch_alloc()` now allocates it per banked device (round 9), so u4/cb4 decode takes the fused launch and skips the f32 `A.h` write when the down dtype consumes the quantized tile. 2x A770 microbench 36.7-37.1 vs 38.5-39.2 us/layer for the two-kernel sequence; end-to-end direct/graph A/B is +0.1-0.2 ms/token slower (occupancy/SLM, see §15), so `=0` is the restore switch for the two-kernel `moe_u4_gemv_launch` + `moe_silu_quant_fused_launch` path |
+| `PF_Q4_FUSE_GUQ5=0` | on | the Q5_K (8-layer raw bank) sibling of `PF_Q4_FUSE_GUQ`: `moe_grp_gate_up_q5_siluq_launch` folds the per-32-group activation quantize into the grouped gate/up+silu decode epilogue (bit-identical to `moe_grp_gate_up_launch` + `moe_actq_launch`, removes 8 launches/token); `=0` keeps the two launches |
 | `PF_Q4_ACT_SLM=1` | off | stage the routed decode u4 GEMV activation row once per work-group in SLM in the transposed conflict-free layout; measured neutral/slightly slower (33.7-34.1 us/layer either way on 2x A770), A/B only |
 | `PF_Q4_FUSE_RTQ=0` | on | decode router softmax/top-k also builds the CSR, and router logits quantizes the token activation in extra workgroups (bit-identical; quant moved out of the single top-k WG) |
 | `PF_Q4_GEMV_SEGTYPE=0` | on | dispatch a GEMV call group per segment type; `0` skips the fused Q8_0+F32 launch, but either way a mixed group no longer takes segment 0's kernel |
@@ -1387,7 +1388,7 @@ does not exist either: rebalancing the map (`0-21/22-39`, `0-16/17-39`) measured
 | `--mtp N` / `PF_Q4_MTP_DRAFT` / `PF_Q4_MTP_DRAFT_FILE` | off / off / – | qwen4exp MTP: draft count (CLI `--mtp`), bind the bundled NextN block, use a Q8_0 sidecar GGUF; see §12 |
 | `PF_Q4_MTP_GPU_DEV` / `PF_Q4_NOQSA` | 1 / off | device the draft runs on / force dense attention (an `--mtp` run sets it unless `PF_Q4_MTP_QSA=1`) |
 | `PF_Q4_MTP_QSA` / `PF_Q4_MTP_CAP` | off / 65536 | keep QSA in an MTP run / cap the draft ring's positions (longer sequences fall back to plain decode) |
-| `PF_Q4_U4_DECG=0` | on | restore the fused u4/cb4 GEMV in decode instead of the grouped kernel.  The GEMV is measurably wrong for this bank (FFCMP cos 0.000 at il 5/20 vs 0.99998 grouped) at ~9% less decode time; the grouped kernel is the default until it is fixed |
+| `PF_Q4_U4_DECG=1` | off | A/B switch: force the grouped (prefill-shaped) u4 GEMM path for a decode instead of the M=1 fused u4/cb4 GEMV.  Default 0 uses the fused decode GEMV; the old "GEMV is wrong" observation was the missing late-bank `A.gu/A.csr` scratch (all-zero accumulator), fixed by `moe_bank_scratch_alloc()` |
 | `PF_Q4_HIST=1`, `PF_Q4_TIME`, `PF_Q4_PHASE`, `PF_Q4_HCTIME`, `PF_Q4_HOT_TIME` | off | routing histogram / phase attribution |
 | `PF_Q4_PREFAULT=0` / `PF_Q4_NOPLE=1` / `PF_Q4_FFCMP=<layer>` | on / off / off | skip prefault / skip PLE / routed-FFN host oracle |
 
@@ -1845,3 +1846,80 @@ would cut the 288-work-group grid to roughly 20 and serialize the 0.8 ms GEMV
 to remove a 0.4 ms rope launch.  No bit-exact row-epilogue form exists without
 that geometry change, so it is not shipped.  The attention combine+wo fusion
 was already rejected in `q4_mixer.cpp` (2.4x slower).
+
+
+## 15. Round-9 routed expert scratch / gate-up+silu+quant fusion (2026-12-19)
+
+**Late-bank scratch fix (bit-identical, default on).**  `moe_u4_setup_all()`
+runs after `alloc_buffers()` for qwen4exp, because the profile's `moe` owner is
+the architecture rather than the engine cache.  At `moe_acts_alloc()` time
+`moe_host_only_` was true, so the pre-bank predicate skipped every bank scratch
+and the late backfill only provided `A.gu/g2/pos`; `A.csr_xq/asa/xs` stayed
+null and `q4_moe_gate_up`'s fused `fuse_guq` test failed silently, leaving all
+32 u4/cb4 layers on the two-launch path.  `moe_bank_scratch_alloc()` is now the
+single idempotent allocator shared by `moe_acts_alloc()` and
+`moe_u4_setup_all()`, called only for devices that actually hold a banked
+layer.  For qwen4exp's late bank it sizes the CSR rows at `n_ff_exp` (the fused
+decode stride; `PF_Q4_XMX=3` prefill still requests `n_embd` + `csr_corr`) and
+skips the generic `A.gather` consumer: default scratch is ~5.3 MiB/device
+(`cp = P+512` rows, `n_ff=512`) against 22.2 MiB/device for the generic
+`n_embd` shape.  The on-demand staged-u4 path (`PF_Q4_U4_STAGE=1`) gets its
+scratch after `q4_alloc_banks()` because those slot banks are built inside it.
+
+**Q5_K fused grouped gate/up+silu+quant (`PF_Q4_FUSE_GUQ5`, default on).**
+`moe_grp_gate_up_q5_siluq_launch` is the grouped decode kernel's case-61 tile
+(M=1, NSG=32, C=1, looped grid; Q5_K type 13) with a new `SILUQ` epilogue: the
+32 column values of one pair row are staged, max/scale/round/clamp and the
+integer group sum reproduce `moe_actq_launch`'s bits (max is order-independent,
+integer sum exact), and the quantized tile goes straight to
+`csr_xq/asa/xs` (optional f32 `out_h`, like the u4 fused kernel).  It removes
+the 8 Q5_K layers' `moe_actq_launch`.  Unit test
+`test_kernel_units_moe2::test_grp_q5_siluq` gates bit-exactness against
+`moe_grp_gate_up_launch(dec=1)` + `moe_actq_launch` for identity/swapped slot
+maps, an inactive expert slot (skipped row unwritten), and a null `out_h`;
+`ci/kernel_test_map.txt` has the row.  u4/cb4 fused launches also get a null
+`out_h` check, and the host `PF_Q4_GU_TIME` line reports `fused=1` when either
+fused path ran.
+
+**Audit fixes in the same scope.**
+* `PF_Q4_U4_STAGE=1` (on-demand u4 slot bank) cb4 fused and GEMV fallback used
+  `A.ids` while the non-cb4 sibling used `c.ids_out`; with `PF_Q4_IDS_HOST`
+  default on, `A.ids` is stale and the router wrote only the pinned host
+  `ids_out`.  Both now use `c.ids_out`.
+* `q4_moe_down`'s Q5_1/Q8_0 dedicated dispatch set `okd=true` without checking
+  the launcher's shape preconditions (`n_ff_exp % 32 == 0`, positive rows;
+  Q5_1 panel also `% 128`).  A bad shape made the launcher return without
+  writing and skipped the final fallback, leaving a zero/stale down output; the
+  guard now falls through to the next path.
+* `PF_Q4_U4_DECG` semantics/comments corrected (it is an A/B switch: `=1`
+  forces the grouped decode path, default 0 uses fused GEMV); the stale "GEMV
+  is measurably wrong" text was the old missing-scratch symptom.
+* Pre-existing boundary-check violation `q4_share` in `engine.cpp` renamed
+  `shared_mixer_scratch`; `check_arch_boundaries.py` is clean.
+
+**Measured on 2x A770 (AOT Release `acm-g10`, oneDNN 2026.1,
+`bench_tg <gguf> <512|1024> 32 1 0-19:gpu.0,20-39:gpu.1`, env
+`PF_PREFIX_CACHE=0 PF_HEAD_U4=0 PF_MOE_DOWN_I8=0 PF_Q4_DEC_GRAPH=0`,
+alternating processes, calm load).**  Both fused paths are enabled and
+bit-identical (`[gu] fused=1` for all 32 u4/cb4 and 8 Q5_K decode layers):
+
+| cell | depth512 best | depth1024 best | hash 512 / 1024 |
+|---|---|---|---|
+| `PF_Q4_FUSE_GUQ=0` (two-launch baseline) | 21.4-21.5 ms/tok | 21.8-22.1 ms/tok | `d9dad41601e82183` / `0d2b24dad5e83d3f` |
+| default (u4+cb4 + Q5_K fused) | 21.6 ms/tok | 21.9-22.2 ms/tok | identical |
+| u4+cb4 fused, `PF_Q4_FUSE_GUQ5=0` | 21.6 ms/tok | - | identical |
+
+With the decode graph on (merged default, depth512 tg32 reps=2): baseline
+best 20.6-20.7 / mean 21.0-21.1 vs fused best 20.9 / mean 21.3 ms/tok, hash
+identical.  So the fusion removes 40 launches/token (32 u4/cb4 + 8 Q5_K) and
+the `A.h` write/read, but on A770 it measures +0.1-0.3 ms/token slower in situ,
+even though the isolated kernel microbench had it 2 us/layer faster.  The
+likely cause is occupancy/parallelism: the fused u4 kernel uses one 512-thread
+WG with 19.6 KiB SLM per (pair, 32-channel block) ~ 128 WGs/layer, while the
+old `moe_u4_gemv_launch` (RB=16, N=2*n_ff=1024) launches 512 WGs of the same
+width with 4 KiB meta SLM.  Kept default on per the task directive with
+`PF_Q4_FUSE_GUQ=0` / `PF_Q4_FUSE_GUQ5=0` as A/B restores; Q5_K fused adds no
+separate delta (`U4ON` and `BOTH` both 21.6).  `test_kernel_units_moe2` all
+units OK (`PF_SKIP_DPAS=1`); `check_kernel_coverage.py` 244/244 declared
+kernels covered (only the pre-existing stale `qsa_pool_store_launch` map row
+still fails); `check_arch_boundaries.py` OK.

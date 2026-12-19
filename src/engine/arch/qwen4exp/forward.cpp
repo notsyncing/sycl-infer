@@ -350,6 +350,29 @@ void engine::q4_alloc() {
     }
     moe_u4_setup_all();
     q4_alloc_banks();
+    {
+        // On-demand u4 slot banks are built inside q4_alloc_banks(), after
+        // moe_u4_setup_all() has already run; they run the same fused
+        // gate/up+silu+quant and GEMV fallbacks and need the same scratch.
+        const int nd = multi_dev ? (int)backends_.size() : 1;
+        std::vector<bool> need((size_t)nd, false);
+        for (size_t il = 0; il < q4x_.q4_bank_layer_.size(); il++) {
+            if (!q4x_.q4_bank_layer_[il].u4_slots) {
+                continue;
+            }
+            const int dev = multi_dev ? layer_dev_[il] : 0;
+            if (dev >= 0 && (size_t)dev < need.size()) {
+                need[(size_t)dev] = true;
+            }
+        }
+        const bool xmx3 = si::env::i32("PF_Q4_XMX", 0) == 3;
+        for (int d = 0; d < nd; d++) {
+            if (need[(size_t)d]) {
+                moe_bank_scratch_alloc(d, /*need_u4=*/true, /*need_gather=*/false,
+                                       xmx3 ? hp.n_embd : hp.n_ff_exp, /*need_corr=*/xmx3);
+            }
+        }
+    }
     q4_build_down_i8();
     if (q4_hp(hp).ple_layer >= 0 && q4x_.engram_ram_mb_ > 0 && q4_hp(hp).ple_head_dim > 0) {
         const size_t row_bytes = (size_t)q4_hp(hp).ple_head_dim * sizeof(float) + sizeof(int32_t);

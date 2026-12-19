@@ -2236,12 +2236,13 @@ static inline uint32_t moe_dp4a_w(const char * sb, int gb, int lane) {
 // from SLM: half the weight traffic, no register hold, M-able.  Q4_K only (the
 // qs layout this cache assumes), KC==0, prefill (non-decode).
 template <uint32_t QT, int FUSE, int M, int C, int NSG, int HOIST = 1, int KC = 0, int SB128 = 0, int COAL = 0,
-          int HLOAD = 0>
+          int HLOAD = 0, int SILUQ = 0>
 static void moe_grp_impl(queue & q, const char * w0, const char * w1, size_t plane0, size_t plane1,
                          const int32_t * slot_map, const int32_t * off, const int32_t * pair,
                          const int32_t * active, const int32_t * n_active, int n_act_max, int n_expert,
                          int n_pairs, bool flat, const int8_t * xq, const uint16_t * asa, const float * xs, float * out,
-                         int out_stride, int K, int N, int top_k, bool persist) {
+                         int out_stride, int K, int N, int top_k, bool persist, int8_t * out_xq = nullptr,
+                         uint16_t * out_asa = nullptr, float * out_xs = nullptr) {
     constexpr int SG = 8; // 8 lanes x 4 values = one 32-value scale group
     constexpr int TX = NSG * SG;
     constexpr int RB = NSG * C; // columns one work-group owns
@@ -2344,6 +2345,8 @@ static void moe_grp_impl(queue & q, const char * w0, const char * w1, size_t pla
         local_accessor<int32_t, 1> l_item(1, h);
         // COAL: one column's 128-byte qs (32 uint32) per (bank, column in RB).
         local_accessor<uint32_t, 1> l_w((size_t)(COAL ? (FUSE * RB * 32) : 1), h);
+        // SILUQ: the 32-column group's silu*up values, plus [sc, inv] at RB/RB+1.
+        local_accessor<float, 1> l_q((size_t)(SILUQ ? (RB + 2) : 1), h);
         h.parallel_for(nd_range<1>((size_t)(persist ? (npersist > 0 ? npersist : 1024) : (flat ? ngrid : ngrid_loop)) * TX, TX),
                      [=](nd_item<1> it) {
         const int lid = (int)it.get_local_id(0);
@@ -2847,7 +2850,58 @@ static void moe_grp_impl(queue & q, const char * w0, const char * w1, size_t pla
                             // every lane must enter the collective
                             v[f] = sg_sum<SG>(acc[m][f][c], sgg);
                         }
-                        if (lane == 0) {
+                        if constexpr (SILUQ) {
+                            static_assert(FUSE == 2 && M == 1 && C == 1 && NSG == 32,
+                                          "fused grouped gate/up+quant needs the M=1, 32-column decode tile");
+                            // One work-group owns the whole 32-column quant group
+                            // (cb*32..cb*32+31) of one pair row.  Stage the 32
+                            // silu*up values, then reproduce moe_actq_launch: max
+                            // |v| (order-independent), f16 scale, round/clamp
+                            // per element, integer group sum.  The sum is exact
+                            // and the max is order-independent, so the bits match
+                            // the two-kernel path exactly.
+                            const int pair_row = pair[i0 + m];
+                            const int col = n0 + c;
+                            if (lane == 0) {
+                                const float vv = silu_f(v[0]) * v[1];
+                                if (out) {
+                                    out[(size_t)pair_row * (size_t)out_stride + (size_t)col] = vv;
+                                }
+                                l_q[(size_t)(lid / SG)] = vv;
+                            }
+                            it.barrier(access::fence_space::local_space);
+                            if (lid == 0) {
+                                float mx = 0.f;
+                                for (int i = 0; i < RB; i++) {
+                                    mx = sycl::fmax(mx, sycl::fabs(l_q[(size_t)i]));
+                                }
+                                const float sc = mx > 0.f ? mx / 127.0f : 0.f;
+                                l_q[(size_t)RB] = sc;
+                                l_q[(size_t)RB + 1] = sc > 0.f ? (127.0f / mx) : 0.f;
+                            }
+                            it.barrier(access::fence_space::local_space);
+                            if (lid < 32) {
+                                const float vv = l_q[(size_t)lid];
+                                const int qi = (int)sycl::round(vv * l_q[(size_t)RB + 1]);
+                                const int8_t q8 = (int8_t)sycl::max(-127, sycl::min(127, qi));
+                                out_xq[(size_t)pair_row * (size_t)N + (size_t)cb * 32 + (size_t)lid] = q8;
+                                l_q[(size_t)lid] = (float)q8;
+                            }
+                            it.barrier(access::fence_space::local_space);
+                            if (lid == 0) {
+                                int s = 0;
+                                for (int i = 0; i < 32; i++) {
+                                    s += (int)l_q[(size_t)i];
+                                }
+                                const size_t gidx = (size_t)pair_row * (size_t)(N / 32) + (size_t)cb;
+                                sycl::half hsc(l_q[(size_t)RB]);
+                                uint16_t bits;
+                                __builtin_memcpy((void *)&bits, &hsc, sizeof(bits));
+                                out_asa[gidx] = bits;
+                                out_xs[gidx] = (float)s;
+                            }
+                            it.barrier(access::fence_space::local_space);
+                        } else if (lane == 0) {
                             out[(size_t)pair[i0 + m] * (size_t)out_stride + n0 + c] =
                                 (FUSE == 2) ? silu_f(v[0]) * v[1] : v[0];
                         }
@@ -3528,6 +3582,42 @@ bool moe_grp_gate_up_launch(queue & q, const void * gbank, const void * ubank, c
     default: return false;
     }
 #undef SI_MOE_GRP_GU
+}
+
+// Fused Q5_K decode gate/up + silu + per-32-group activation quantization.
+// Same grouped kernel and exact reduction as moe_grp_gate_up_launch's Q5_K
+// decode (case 61: M=1, NSG=32, C=1, looped grid), with the epilogue writing
+// the quantized hidden tile straight to out_xq/out_asa/out_xs instead of the
+// f32 h + separate moe_actq_launch.  Bit-identical to the two-launch path.
+// Returns false (caller keeps the two launches) for any other geometry, or
+// when the forced decode tile/profile overrides move off case 61.
+bool moe_grp_gate_up_q5_siluq_launch(queue & q, const void * gbank, const void * ubank,
+                                     const int32_t * slot_map, size_t slot_gb, size_t slot_ub,
+                                     const int32_t * off, const int32_t * pair, const int32_t * active,
+                                     const int32_t * n_active, int n_act_max, int n_expert, int n_pairs,
+                                     const int8_t * xq, const uint16_t * asa, const float * xs, int8_t * out_xq,
+                                     uint16_t * out_asa, float * out_xs, float * out_h, int n_embd, int n_ff_exp,
+                                     int top_k, uint32_t gtype, uint32_t utype, bool dec) {
+    if (!gbank || !ubank || !slot_map || !off || !pair || !active || !n_active || !xq || !asa || !xs ||
+        !out_xq || !out_asa || !out_xs || gtype != 13 || utype != 13 || !dec || n_embd <= 0 || n_ff_exp <= 0 ||
+        top_k <= 0 || n_pairs <= 0 || n_pairs > top_k || n_expert <= 0 || n_act_max <= 0 ||
+        (n_embd % 256) != 0 || (n_ff_exp % 32) != 0) {
+        return false;
+    }
+    static const int persist_env = si::env::i32("PF_MOE_PERSIST", 0);
+    const si::dev::profile & dp = si::dev::for_queue(q);
+    const bool flat_dec = si::dev::profile_flag(q, "PF_MOE_FLAT_DEC", dp.moe.flat_dec != 0);
+    const int cfg_resolved = moe_cfg_for(q, true, true);
+    const int auto_dec = (((n_embd % 256) == 0) && ((n_ff_exp % 32) == 0)) ? 61 : 58;
+    const int cfg = cfg_resolved ? cfg_resolved : auto_dec;
+    if (cfg != 61 || flat_dec || persist_env != 0) {
+        return false;
+    }
+    moe_grp_impl<13, 2, 1, 1, 32, 1, 0, 0, 0, 0, 1>(
+            q, (const char *)gbank, (const char *)ubank, slot_gb, slot_ub, slot_map, off, pair, active,
+            n_active, n_act_max, n_expert, n_pairs, /*flat=*/false, xq, asa, xs, out_h, n_ff_exp, n_embd,
+            n_ff_exp, top_k, /*persist=*/false, out_xq, out_asa, out_xs);
+    return true;
 }
 
 bool moe_grp_down_launch(queue & q, const void * dbank, const int32_t * slot_map, size_t slot_db, const int32_t * off,

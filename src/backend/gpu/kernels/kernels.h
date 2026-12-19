@@ -927,6 +927,19 @@ bool moe_grp_gate_up_launch(sycl::queue & q, const void * gbank, const void * ub
                             const int32_t * active, const int32_t * n_active, int n_act_max, int n_expert,
                             int n_pairs, const int8_t * xq, const uint16_t * asa, const float * xs, float * h, int h_stride,
                             int n_embd, int n_ff_exp, int top_k, uint32_t gtype, uint32_t utype, bool dec);
+// Fused Q5_K (type 13) decode gate/up + silu + per-32-group activation
+// quantization.  One launch replaces moe_grp_gate_up_launch() (case 61 decode
+// tile) + moe_actq_launch(), writing the same f32 silu*up row (out_h optional)
+// and the quantized hidden tile to out_xq/out_asa/out_xs.  Bit-identical to
+// the two-launch sequence; returns false when the geometry/config is outside
+// the M=1 32-column decode tile so the caller keeps the two launches.
+bool moe_grp_gate_up_q5_siluq_launch(sycl::queue & q, const void * gbank, const void * ubank,
+                                     const int32_t * slot_map, size_t slot_gb, size_t slot_ub,
+                                     const int32_t * off, const int32_t * pair, const int32_t * active,
+                                     const int32_t * n_active, int n_act_max, int n_expert, int n_pairs,
+                                     const int8_t * xq, const uint16_t * asa, const float * xs, int8_t * out_xq,
+                                     uint16_t * out_asa, float * out_xs, float * out_h, int n_embd, int n_ff_exp,
+                                     int top_k, uint32_t gtype, uint32_t utype, bool dec);
 // Decode GEMV over the routed down int8 bank (PF_MOE_DOWN_I8): one warp per
 // (pair, output row), 32 lanes covering a 32-value group each, contiguous int8
 // reads.  out[p][n] = sum_g asa[p][g] * step[g][n] * dot(xq[p][g], q8[n][g]).

@@ -2628,3 +2628,64 @@ launch/prequantization paths plus the signed-dp4a/register-mix HC-up kernel
   (no win; bank conflicts were not the limiter).
 * *Shared W1 gate/up* 13.5-14.0 us vs fast 12.3-12.5 us; *C32 WG1024 HC up*
   15.4 vs V2 15.0 us.
+
+
+## 14. qwen4exp round-9 — late-bank scratch, Q5_K gate/up+silu+quant fusion (2026-12-19)
+
+Measured on 2x Arc A770 16 GB (`bench_tg <Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf>
+<512|1024> 32 1 0-19:gpu.0,20-39:gpu.1`, AOT Release `acm-g10`, build
+`-DCMAKE_BUILD_TYPE=Release -DSYCL_INFER_AOT=ON -DSYCL_INFER_AOT_DEVICE=acm-g10
+-DSYCL_INFER_AOT_JOBS=28 -DDNNL_ROOT=/opt/intel/oneapi/dnnl/2026.1`, link
+`libsycl_infer_core.a /opt/intel/oneapi/dnnl/2026.1/lib/libdnnl.so
+/usr/lib/x86_64-linux-gnu/libssl.so.3
+/usr/lib/x86_64-linux-gnu/libcrypto.so.3 -lpthread -ldl`, env
+`PF_PREFIX_CACHE=0 PF_HEAD_U4=0 PF_MOE_DOWN_I8=0 PF_Q4_DEC_GRAPH=0`,
+`LD_LIBRARY_PATH=/opt/intel/oneapi/dnnl/2026.1/lib:$LD_LIBRARY_PATH`,
+serialized with flock build/GPU locks and calm load 0.2-2.5).
+
+**What changed.**  `moe_bank_scratch_alloc()` (engine.cpp) is the one
+idempotent per-device bank-scratch allocator; `moe_u4_setup_all()` now calls it
+for devices holding a late qwen4exp bank layer, which allocates the missing
+`A.csr_xq/asa/xs` (and gu/g2/pos) so the existing bit-identical
+`moe_u4_gateup_siluq_launch` / `moe_cb4_gateup_siluq_launch` runs on all 32
+u4/cb4 decode layers (verified `[gu] ... fused=1` with `PF_Q4_GU_TIME=1`).
+qwen4exp's late CSR width is `n_ff_exp` (5.3 MiB/device at `cp=P+512`,
+`n_ff=512`; default skips unused `A.gather` and `A.csr_corr`; `PF_Q4_XMX=3`
+keeps `n_embd` + corr).  Staged u4 (`PF_Q4_U4_STAGE=1`) gets scratch after
+`q4_alloc_banks()`.  New `moe_grp_gate_up_q5_siluq_launch` folds
+`moe_actq_launch` into the grouped Q5_K gate/up+silu decode epilogue with the
+same bits (8 layers, 8 launches removed; optional null f32 `out_h`).  Also
+fixed: `PF_Q4_U4_STAGE` cb4 stale `A.ids` -> `c.ids_out`; Q5_1/Q8_0 down
+dispatch precondition guard so an unsupported shape falls back instead of
+silently no-op; `PF_Q4_U4_DECG` docs/comment; `engine.cpp` `q4_share` boundary
+rename.
+
+**A/B (alternating processes).**  Launches removed: 40/token (32 u4/cb4 + 8
+Q5_K), plus the u4 decode `A.h` write/read.
+
+| cell | depth512 best (t/s) | depth1024 best (t/s) | hash 512 / 1024 |
+|---|---|---|---|
+| `PF_Q4_FUSE_GUQ=0` baseline | 21.4-21.5 (46.6-47.3) | 21.8-22.1 (45.3-45.9) | `d9dad41601e82183` / `0d2b24dad5e83d3f` |
+| default fused | 21.6 (46.3-46.4) | 21.9-22.2 (45.1-45.7) | identical |
+| u4/cb4 fused only (`PF_Q4_FUSE_GUQ5=0`) | 21.6 (46.3) | - | identical |
+
+Graph-on cell (merged default, depth512 tg32 reps=2, `PF_Q4_DEC_GRAPH` unset):
+baseline best 20.6-20.7 / mean 21.0-21.1 vs fused best 20.9 / mean 21.3
+ms/token, hashes `d9dad41601e82183` identical in both reps of both cells.
+The fused kernels are bit-exact in the model-free unit test (`test_grp_q5_siluq`
+bit-exact incl. null `out_h`, swapped map, skipped inactive slot; u4 fused
+null-`out_h` bit-exact) and in the stream hashes above, but in situ they
+measure +0.1-0.2 ms/token slower in direct and +0.2-0.3 in graph mode on
+A770.  The u4 fused launch is a 512-thread WG per (pair, 32-channel block) with
+19.6 KiB SLM (128 WGs/layer at n_pairs 8), against the old
+`moe_u4_gemv_launch` RB=16 4 KiB-meta grid (512 WGs); the isolated 2 us/layer
+win did not survive the full-model occupancy mix.  Q5_K fused adds ~0 vs
+u4-only.  Default remains on per the task directive; `PF_Q4_FUSE_GUQ=0`
+restores the two-kernel path for both, `PF_Q4_FUSE_GUQ5=0` only the Q5_K one.
+
+**Tests/gates.**  `test_kernel_units_moe2` (`PF_SKIP_DPAS=1`) all units OK;
+`python3 ci/check_kernel_coverage.py` 244 declared kernels / 244 tested (only
+the pre-existing stale `qsa_pool_store_launch` row fails);
+`python3 ci/check_arch_boundaries.py` OK.  Explored/not driven further:
+shared-expert deeper fusion and the eager Q5_K down int8 store (sibling audit
+owns the latter); router logits+top-k remains dependency-bound.

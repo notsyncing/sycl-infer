@@ -1527,18 +1527,18 @@ engine::act_set engine::alloc_act_set(int dev) {
     const int R = kMaxB * kMaxT;
     auto A = [&](size_t n) { return (float *)dev_alloc_on(dev, n * sizeof(float)); };
     act_set a;
-    const bool q4_share = mp_ && mp_->policy.prefill_attn_splits > 0;
+    const bool shared_mixer_scratch = mp_ && mp_->policy.prefill_attn_splits > 0;
     a.x = A((size_t)R * hp.n_embd);
     a.xnorm = A((size_t)R * hp.n_embd);
     const size_t qkv_elems = (size_t)R * hp.qkv_dim();
     const size_t qbuf_elems = (size_t)R * hp.n_head * 2 * hp.head_dim;
     const size_t z_elems = (size_t)R * hp.d_inner;
     const size_t kvb_elems = (size_t)R * hp.n_head_kv * hp.head_dim;
-    a.z = A(q4_share ? std::max(z_elems, 2 * kvb_elems) : z_elems);
+    a.z = A(shared_mixer_scratch ? std::max(z_elems, 2 * kvb_elems) : z_elems);
     a.beta = A((size_t)R * hp.dt_rank);
     a.alpha = A((size_t)R * hp.dt_rank);
     int pf_splits = n_splits;
-    if (q4_share) {
+    if (shared_mixer_scratch) {
         pf_splits = std::min(pf_splits, mp_->policy.prefill_attn_splits);
     }
     const size_t part_elems = (size_t)R * hp.n_head * (size_t)pf_splits * (2 + hp.head_dim);
@@ -1551,7 +1551,7 @@ engine::act_set engine::alloc_act_set(int dev) {
     const size_t attnpre_elems = z_elems;
     const size_t attnout_elems = (size_t)R * hp.n_head * hp.head_dim;
     const size_t merged_elems = z_elems;
-    if (q4_share) {
+    if (shared_mixer_scratch) {
         // qwen4exp layers are either a GDN mixer or a full-attention mixer, so
         // their scratch sets are disjoint; and dense prefill (PART) vs decode /
         // sparse QSA prefill (PARTD) are never live together.  Overlap them to
@@ -1601,6 +1601,68 @@ engine::act_set engine::alloc_act_set(int dev) {
         dev_queue(dev).memcpy(a.rope_freqs, h_rope_freqs_.data(), h_rope_freqs_.size() * sizeof(float)).wait();
     }
     return a;
+}
+
+void engine::moe_bank_scratch_alloc(int dev, bool need_u4, bool need_gather, int csr_width, bool need_corr) {
+    const hparams & hp = m.hp;
+    const size_t R = (size_t)kMaxB * kMaxT;
+    const size_t P = R * (size_t)hp.n_expert_used;
+    auto I = [&](size_t n) { return (int32_t *)dev_alloc_on(dev, n * sizeof(int32_t)); };
+    auto F = [&](size_t n) { return (float *)dev_alloc_on(dev, n * sizeof(float)); };
+    if ((size_t)dev >= moe_as_.size()) {
+        return;
+    }
+    moe_act & a = moe_as_[(size_t)dev];
+    if (!a.gu) {
+        // +512 rows of slack: the CSR-order prefill writes each tile's padded
+        // rows past its real pair count, and the next tile (or expert) owns
+        // that range and overwrites it.  The last tile must still land inside
+        // the allocation.
+        // gu holds the fused gate+up GEMM output ([2*n_ff_exp] per pair row);
+        // g2 is the old separate-up destination, kept for the non-banked paths.
+        a.gu = F((P + 512) * (size_t)hp.n_ff_exp * 2);
+    }
+    if (!a.g2) {
+        // g2 is the prefill grouped path's gate scratch; it is disjoint from
+        // the decode/oneDNN use of gu (which is 2x wider), so share gu.
+        a.g2 = a.gu;
+    }
+    if (!a.pos) {
+        a.pos = I(P + 512);
+    }
+    if (need_u4) {
+        if (need_gather && !a.gather) {
+            a.gather = F(256 * (size_t)hp.n_embd);
+        }
+        // CSR-order activation staging for the oneDNN expert GEMMs and the
+        // fused gate/up+silu+quant kernel (see moe_gate_up_u4 /
+        // moe_down_i8 / moe_u4_gateup_siluq_launch).  +512 rows covers the
+        // last tile's padding.  The caller sizes the row width to its largest
+        // consumer (generic MoE: n_embd; qwen4exp's fused decode: n_ff_exp,
+        // unless the XMX=3 prefill path also wants n_embd and csr_corr).
+        const size_t cp = P + 512;
+        const size_t cg = (size_t)(csr_width > 0 ? csr_width : hp.n_embd) / 32;
+        const size_t cw = (size_t)(csr_width > 0 ? csr_width : hp.n_embd);
+        if (!a.csr_xq) {
+            a.csr_xq = (int8_t *)dev_alloc_on(dev, cp * cw);
+        }
+        if (!a.csr_asa) {
+            a.csr_asa = (uint16_t *)dev_alloc_on(dev, cp * cg * 2);
+        }
+        if (!a.csr_xs) {
+            a.csr_xs = F(cp * cg);
+        }
+        if (need_corr && !a.csr_corr) {
+            a.csr_corr = (uint16_t *)dev_alloc_on(dev, cp * cg * 2);
+        }
+    }
+    if (!a.gu || !a.g2 || !a.pos) {
+        throw std::runtime_error("expert bank scratch allocation failed");
+    }
+    if (need_u4 && ((need_gather && !a.gather) || !a.csr_xq || !a.csr_asa || !a.csr_xs ||
+                    (need_corr && !a.csr_corr))) {
+        throw std::runtime_error("u4 expert bank scratch allocation failed");
+    }
 }
 
 void engine::moe_acts_alloc(int dev) {
@@ -1656,39 +1718,11 @@ void engine::moe_acts_alloc(int dev) {
     // and an unbaked MoE run do not pay 17 MB per device for nothing).
     const bool bank_scratch = moe_bank_auto() && (moe_u4bank_wanted() || moe_down_i8_wanted());
     const bool u4_scratch = (moe_bank_auto() && moe_u4bank_wanted()) || moe_u4_any_;
-    if (moe_u4_any_ || moe_i8_any_ || bank_scratch) {
-        // +512 rows of slack: the CSR-order prefill writes each tile's padded
-        // rows past its real pair count, and the next tile (or expert) owns
-        // that range and overwrites it.  The last tile must still land inside
-        // the allocation.
-        // gu holds the fused gate+up GEMM output ([2*n_ff_exp] per pair row);
-        // g2 is the old separate-up destination, kept for the non-banked paths.
-        a.gu = F((P + 512) * (size_t)hp.n_ff_exp * 2);
-        // g2 is the prefill grouped path's gate scratch; it is disjoint from
-        // the decode/oneDNN use of gu (which is 2x wider), so share gu.
-        a.g2 = a.gu;
-        a.pos = I(P + 512);
-    }
-    if (u4_scratch) {
-        a.gather = F(256 * (size_t)hp.n_embd);
-        // CSR-order activation staging for the oneDNN expert GEMMs (see
-        // moe_gate_up_u4 / moe_down_i8).  +512 rows covers the last tile's
-        // padding.  The gate/up shape is the larger one (n_embd >= n_ff_exp).
-        const size_t cp = P + 512;
-        const size_t cg = (size_t)hp.n_embd / 32;
-        a.csr_xq = (int8_t *)dev_alloc_on(dev, cp * (size_t)hp.n_embd);
-        a.csr_asa = (uint16_t *)dev_alloc_on(dev, cp * cg * 2);
-        a.csr_xs = F(cp * cg);
-        a.csr_corr = (uint16_t *)dev_alloc_on(dev, cp * cg * 2);
+    if (moe_u4_any_ || moe_i8_any_ || bank_scratch || u4_scratch) {
+        moe_bank_scratch_alloc(dev, u4_scratch, u4_scratch, hp.n_embd, /*need_corr=*/u4_scratch);
     }
     if (!a.ids || !a.h || !a.acc || !a.slotmap) {
         throw std::runtime_error("MoE scratch allocation failed");
-    }
-    if ((moe_u4_any_ || bank_scratch) && (!a.gu || !a.g2 || !a.pos)) {
-        throw std::runtime_error("expert bank scratch allocation failed");
-    }
-    if ((moe_u4_any_ || u4_scratch) && (!a.gather || !a.csr_xq || !a.csr_asa || !a.csr_xs || !a.csr_corr)) {
-        throw std::runtime_error("u4 expert bank scratch allocation failed");
     }
 }
 
@@ -2154,24 +2188,30 @@ void engine::moe_u4_setup_all() {
     }
     if (moe_u4_any_) {
         // qwen4exp builds its u4 bank here, after alloc_buffers()/moe_acts_alloc()
-        // already ran, so the pre-bank predicate missed the fused gate/up
-        // scratch and moe_u4_gemv wrote through a null `gu`.  Allocate it now.
-        const hparams & hp = m.hp;
-        const size_t P = (size_t)kMaxB * kMaxT * (size_t)hp.n_expert_used;
+        // already ran, so the pre-bank predicate missed the bank scratch: the
+        // fused gate/up GEMV wrote through a null `gu`, and the fused
+        // gate/up+silu+quant kernel's `A.csr_xq/asa/xs` test failed so it never
+        // ran (32 launches/token left on the two-kernel path).  Allocate the
+        // per-device scratch for the devices that actually hold a bank layer.
+        const int nL = m.hp.n_layer;
         for (int d = 0; d < nd && (size_t)d < moe_as_.size(); d++) {
-            moe_act & a = moe_as_[(size_t)d];
-            if (!a.gu) {
-                a.gu = (float *)dev_alloc_on(d, (P + 512) * (size_t)hp.n_ff_exp * 2 * sizeof(float));
+            bool has_bank = false;
+            for (int il = 0; il < nL; il++) {
+                const int ldev = multi_dev ? layer_dev_[(size_t)il] : 0;
+                if (ldev == d && (size_t)il < moe_u4_bank_.size() && moe_u4_bank_[(size_t)il]) {
+                    has_bank = true;
+                    break;
+                }
             }
-            if (!a.g2) {
-                a.g2 = a.gu;
+            if (!has_bank) {
+                continue;
             }
-            if (!a.pos) {
-                a.pos = (int32_t *)dev_alloc_on(d, (P + 512) * sizeof(int32_t));
-            }
-            if (!a.gu || !a.g2 || !a.pos) {
-                throw std::runtime_error("qwen4exp: u4 bank scratch allocation failed");
-            }
+            // qwen4exp's forward has no generic A.gather consumer; skip it.
+            // Its fused decode consumes pair rows at n_ff_exp width; only the
+            // opt-in PF_Q4_XMX=3 prefill path needs n_embd + csr_corr.
+            const bool xmx3 = si::env::i32("PF_Q4_XMX", 0) == 3;
+            moe_bank_scratch_alloc(d, /*need_u4=*/true, /*need_gather=*/false,
+                                   xmx3 ? m.hp.n_embd : m.hp.n_ff_exp, /*need_corr=*/xmx3);
         }
     }
 }

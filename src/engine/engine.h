@@ -828,6 +828,12 @@ struct engine {
     act_set alloc_act_set(int dev);
     // MoE scratch for one device; a no-op when the model is dense
     void moe_acts_alloc(int dev);
+    // Idempotent bank scratch for one device (gu/g2/pos always; the u4
+    // activation staging only when a u4/cb4 bank was built).  Shared by
+    // moe_acts_alloc() and the model-owned late-bank setup so the two paths
+    // cannot drift (a missing csr_xq/asa/xs silently disables the fused
+    // gate/up+silu+quant kernel).
+    void moe_bank_scratch_alloc(int dev, bool need_u4, bool need_gather, int csr_width, bool need_corr);
     // fill the expert slot tables (identity when every expert is resident)
     void setup_moe_slots();
     // point the d_* members at backend `dev`'s buffers (no-op single-device)

@@ -53,13 +53,11 @@ q4_moe_plan q4_resolve_moe_plan(bool dec, const moe_t & moe, const qwen4exp_stat
     // itself on this shape.
     static const bool q5sb_kernel = si::env::i32("PF_Q4_Q5SB", 0) != 0;
     p.q5sb_kernel = q5sb_kernel;
-    // The fused-GEMV decode path is measurably WRONG for this bank: with it
-    // the layer's accumulator is all zeros against the host reference; the
-    // named flag keeps the grouped kernel until the GEMV is fixed.
-    // Default ON: the fused gate/up GEMV was broken only because the bank
-    // scratch (A.gu/g2/pos) was allocated before qwen4exp's late u4 bank build
-    // and was null; moe_u4_setup_all() now allocates it after the bank is
-    // built.  ~10% faster decode and bit-identical on the test prompts.
+    // PF_Q4_U4_DECG is an A/B switch, not a capability: =1 forces the grouped
+    // (prefill-shaped) u4 GEMM path for a decode instead of the M=1 fused
+    // GEMV.  Default 0 uses the fused decode GEMV; the all-zero accumulator
+    // that once made it look broken was the late qwen4exp bank's missing
+    // A.gu/A.csr scratch (now allocated by moe_bank_scratch_alloc()).
     static const bool u4_decg = si::env::i32("PF_Q4_U4_DECG", 0) != 0;
     p.u4_decg = u4_decg;
     static const int xmx = si::env::i32("PF_Q4_XMX", 0);
@@ -142,6 +140,7 @@ void engine::q4_moe_gate_up(const q4_expert_ctx & c, const q4_moe_plan & p, cons
     // sequence (and 39.0 us with the old unstaged GEMV) at the 35B decode shape,
     // bit-identical token stream; PF_Q4_FUSE_GUQ=0 restores the old path.
     static const bool fuse_guq = si::env::i32("PF_Q4_FUSE_GUQ", 1) != 0;
+    static const bool q5_fuse = si::env::i32("PF_Q4_FUSE_GUQ5", 1) != 0;
     sycl::queue & qd = *c.q;
     const int il = c.il;
     const int dev = c.dev;
@@ -155,7 +154,20 @@ void engine::q4_moe_gate_up(const q4_expert_ctx & c, const q4_moe_plan & p, cons
     const bool dec = p.dec;
     const qwen4exp_state::q4_bank_t * bank = c.bank;
     const auto & A = c.A;
+    // A fused gate/up+silu+quant launch writes only the quantized hidden tile
+    // (in the disjoint CSR activation buffer); the down projections that run
+    // off it never read the f32 A.h.  Keep A.h only when a fallback path can
+    // consume it (grp_off / a down dtype the grouped or tail kernel declines)
+    // or the host diagnostic reads it.
+    const bool dn32 = (n_ff_exp % 32) == 0;
+    const bool dn256 = (n_ff_exp % 256) == 0 && (n_embd % 32) == 0;
+    const bool down_quant_only =
+            !p.grp_off && ((p.down_type == 7 && dn32) || (p.down_type == 8 && dn32) ||
+                           ((p.down_type == 12 || p.down_type == 13 || p.down_type == 14) && dn256));
+    const bool keep_h = si::env::str("PF_Q4_FFCMP") || si::env::flag("PF_Q4_FFCMP_H") || !down_quant_only;
+    float * const guq_h = keep_h ? A.h : nullptr;
     bool ok = false;
+    bool used_fused_guq = false;
     const bool gu_time = si::env::flag("PF_Q4_GU_TIME");
     auto gu_t0 = std::chrono::steady_clock::now();
     if (si::env::flag("PF_Q4_DPAS_DBG")) {
@@ -192,14 +204,15 @@ void engine::q4_moe_gate_up(const q4_expert_ctx & c, const q4_moe_plan & p, cons
                     if (p.bank_cb4) {
                         fused_guq = moe_cb4_gateup_siluq_launch(
                             qd, ubank, gp, nullptr, c.ids_out, np, A.xq, A.asa, A.xs, n_embd, n_ff_exp,
-                            A.csr_xq, A.csr_asa, A.csr_xs, A.h, n_ff_exp, k);
+                            A.csr_xq, A.csr_asa, A.csr_xs, guq_h, n_ff_exp, k);
                     } else {
                         fused_guq = moe_u4_gateup_siluq_launch(
                             qd, ubank, gp, nullptr, c.ids_out, np, A.xq, A.asa, A.xs, n_embd, n_ff_exp,
-                            A.csr_xq, A.csr_asa, A.csr_xs, A.h, n_ff_exp, k);
+                            A.csr_xq, A.csr_asa, A.csr_xs, guq_h, n_ff_exp, k);
                     }
                 }
                 if (fused_guq) {
+                    used_fused_guq = true;
                     if (h_quantized) {
                         *h_quantized = true;
                     }
@@ -392,16 +405,20 @@ void engine::q4_moe_gate_up(const q4_expert_ctx & c, const q4_moe_plan & p, cons
                 bool fused_guq = false;
                 if (fuse_guq && fuse_siluq && A.csr_xq && A.csr_asa && A.csr_xs) {
                     if (p.bank_cb4) {
+                        // Same id source as the non-cb4 sibling: ids_out is the
+                        // pinned host buffer the router wrote when PF_Q4_IDS_HOST
+                        // is on (default), and A.ids is stale there.
                         fused_guq = moe_cb4_gateup_siluq_launch(
-                            qd, ub, gp, smap, A.ids, np, A.xq, A.asa, A.xs, n_embd, n_ff_exp, A.csr_xq,
-                            A.csr_asa, A.csr_xs, A.h, n_ff_exp, k);
+                            qd, ub, gp, smap, c.ids_out, np, A.xq, A.asa, A.xs, n_embd, n_ff_exp, A.csr_xq,
+                            A.csr_asa, A.csr_xs, guq_h, n_ff_exp, k);
                     } else {
                         fused_guq = moe_u4_gateup_siluq_launch(
                             qd, ub, gp, smap, c.ids_out, np, A.xq, A.asa, A.xs, n_embd, n_ff_exp, A.csr_xq,
-                            A.csr_asa, A.csr_xs, A.h, n_ff_exp, k);
+                            A.csr_asa, A.csr_xs, guq_h, n_ff_exp, k);
                     }
                 }
                 if (fused_guq) {
+                    used_fused_guq = true;
                     if (h_quantized) {
                         *h_quantized = true;
                     }
@@ -410,7 +427,7 @@ void engine::q4_moe_gate_up(const q4_expert_ctx & c, const q4_moe_plan & p, cons
                     }
                 } else {
                     if (p.bank_cb4) {
-                        moe_cb4_gemv_launch(qd, ub, gp, smap, A.ids, np, A.xq, A.asa, A.xs, n_embd,
+                        moe_cb4_gemv_launch(qd, ub, gp, smap, c.ids_out, np, A.xq, A.asa, A.xs, n_embd,
                                             2 * n_ff_exp, A.gu, 2 * n_ff_exp, nullptr, k);
                     } else {
                         moe_u4_gemv_launch(qd, ub, gp, smap, c.ids_out, np, A.xq, A.asa, A.xs, n_embd,
@@ -488,6 +505,29 @@ void engine::q4_moe_gate_up(const q4_expert_ctx & c, const q4_moe_plan & p, cons
                                        A.h, np);
         }
     }
+    // Raw Q5_K decode gate/up + silu + quantize in one grouped launch: the same
+    // flat/looped grouped kernel and bit-identical reduction, with the
+    // per-32-group activation quantizer folded into its epilogue (it used to
+    // write A.h and launch moe_actq_launch for the down's xq/asa/xs).  The
+    // quantized hidden tile goes to the disjoint CSR buffer, like the fused u4
+    // decode path.
+    if (!ok && dec && p.q5_gate_up && q5_fuse && fuse_guq && fuse_siluq && bank->g && bank->u &&
+        A.csr_xq && A.csr_asa && A.csr_xs && A.xq && A.asa && A.xs && A.off && A.pair && A.active &&
+        A.nact) {
+        if (moe_grp_gate_up_q5_siluq_launch(qd, bank->g, bank->u, smap, bank->sg, bank->su, A.off, A.pair,
+                                            A.active, A.nact, n_act, n_expert, np, A.xq, A.asa, A.xs,
+                                            A.csr_xq, A.csr_asa, A.csr_xs, guq_h, n_embd, n_ff_exp, k,
+                                            13, 13, dec)) {
+            ok = true;
+            used_fused_guq = true;
+            if (h_quantized) {
+                *h_quantized = true;
+            }
+            if (h_in_csr) {
+                *h_in_csr = true;
+            }
+        }
+    }
     if (!ok && p.grp_up_ok) {
         ok = moe_grp_gate_up_launch(qd, bank->g, bank->u, smap, bank->sg, bank->su, A.off, A.pair,
                                     A.active, A.nact, n_act, n_expert, np, A.xq, A.asa, A.xs, A.h,
@@ -504,8 +544,9 @@ void engine::q4_moe_gate_up(const q4_expert_ctx & c, const q4_moe_plan & p, cons
         const double ms = std::chrono::duration<double, std::milli>(
                               std::chrono::steady_clock::now() - gu_t0)
                               .count();
-        si::logf("[gu] il=%d dec=%d ms=%.2f u4=%d cb4=%d ok=%d\n", il, (int)dec, ms,
-                 (int)(p.bank_kind == q4_moe_bank_kind::u4_full), (int)p.bank_cb4, (int)ok);
+        si::logf("[gu] il=%d dec=%d ms=%.2f u4=%d cb4=%d q5=%d fused=%d ok=%d\n", il, (int)dec, ms,
+                 (int)(p.bank_kind == q4_moe_bank_kind::u4_full), (int)p.bank_cb4, (int)p.q5_gate_up,
+                 (int)used_fused_guq, (int)ok);
     }
 }
 
@@ -553,7 +594,7 @@ bool engine::q4_moe_down(const q4_expert_ctx & c, const q4_moe_plan & p, const i
         }
     }
     bool okd = false;
-    if (p.down_type == 7 && !p.grp_off) {
+    if (p.down_type == 7 && !p.grp_off && np > 0 && n_embd > 0 && (n_ff_exp % 32) == 0) {
         // Q5_1 is one 32-value group per block, not a 256-value
         // superblock, so `moe_grp_down_launch` declines the bank's
         // K = n_ff_exp = 640 and the down used to fall through to
@@ -562,7 +603,7 @@ bool engine::q4_moe_down(const q4_expert_ctx & c, const q4_moe_plan & p, const i
         // A/B back to that path.  A layer whose pinned source was
         // repacked into the 128-value panel format takes the same
         // kernel on that layout; the arithmetic is identical.
-        if (p.q5sb_kernel && p.bank_q5sb) {
+        if (p.q5sb_kernel && p.bank_q5sb && (n_ff_exp % 128) == 0) {
             moe_down_q5_1_sb_launch(qd, bank->d, smap, bank->sd, A.off, A.pair, A.active, A.nact, n_act,
                                     n_expert, np, A.xq, A.asa, A.xs, A.acc, n_embd, n_embd,
                                     n_ff_exp);
@@ -572,7 +613,7 @@ bool engine::q4_moe_down(const q4_expert_ctx & c, const q4_moe_plan & p, const i
                                  n_ff_exp);
         }
         okd = true;
-    } else if (p.down_type == 8 && !p.grp_off) {
+    } else if (p.down_type == 8 && !p.grp_off && np > 0 && n_embd > 0 && (n_ff_exp % 32) == 0) {
         // Q8_0's 34-byte block is one 32-value group, like Q5_1 but
         // with signed weights and no minimum; this is the kernel
         // that makes layers 4, 30, 46 and 47 bankable.
