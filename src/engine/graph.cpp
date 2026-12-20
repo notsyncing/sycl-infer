@@ -1597,10 +1597,7 @@ auto moe_call = [&](size_t idx) {
             // int8 one (both decode and the single-token prefill head are M == 1
             // here).  The MTP verify is excluded: its head readout is part of the
             // acceptance oracle and stays on the int8 store it was measured with.
-            static const bool head_u4 = [] {
-                const char * e = si::env::str("PF_HEAD_U4");
-                return !e || atoi(e) != 0;
-            }();
+            const bool head_u4 = head_u4_enabled();
             const bool is_head = head_u4 && plan.has_head && idx + 1 == plan.calls.size() && !inf->mtp_dry;
             // decode reads the even/odd split in the u4 GEMV; prefill does not
             // do_split also feeds the native-u4 GEMM's even/odd activation planes,

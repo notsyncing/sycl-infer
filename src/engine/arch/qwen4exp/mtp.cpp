@@ -2391,7 +2391,7 @@ std::vector<int> q4_mtp_generate(engine & e, const std::vector<int> & prompt, co
     double t_prefill_ms = 0, t_runhead_ms = 0, t_init_ms = 0, t_stage_ms = 0;
     double t_pre_fwd = 0, t_pre_cap = 0;
     e.reset_state();
-    const int k = std::max(1, std::min(8, si::env::i32("PF_Q4_MTP_K", 3)));
+    const int k = std::max(1, std::min(8, si::env::i32("PF_Q4_MTP_K", 4)));
     const int want = std::min(g.max_tokens, std::max(1, e.max_seq - nprompt - k - 3));
     std::vector<int> blocks;
     const int need = (nprompt + want + k + 4 + kBlockSize - 1) / kBlockSize + 1;

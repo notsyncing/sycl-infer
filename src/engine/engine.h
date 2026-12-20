@@ -706,6 +706,8 @@ struct engine {
     void q4_alloc_banks();
     void q4_alloc();
     // Decode LM head split across two GPUs (model_profile::policy.head_split).
+    // PF_HEAD_U4 defaults off when the split is available; explicit env wins.
+    bool head_u4_enabled() const;
     void q4_head_split_setup();
     void q4_head_split_submit(int n_tok);
     void q4_head_split_finish();

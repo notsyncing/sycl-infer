@@ -3657,6 +3657,28 @@ void engine::release_host_weight_pages() {
 // device copy of a converted tensor, so the partition's linears live once as
 // int8.  Returns false if no device can run the int8 matmul (caller falls back
 // to the SIn/dp4a path).
+bool engine::head_u4_enabled() const {
+    const char * e = si::env::str("PF_HEAD_U4");
+    if (e) {
+        return atoi(e) != 0;
+    }
+    // The two-GPU split reads the int8 head on both cards; the native-u4 store
+    // is single-card and q4_head_split_setup refuses to split beside it.  When
+    // the profile declares head_split and the partition can run it, prefer the
+    // split.  Explicit PF_HEAD_U4=1 still selects the u4 store.
+    const char * es = si::env::str("PF_Q4_HEAD_SPLIT");
+    const bool split_env_on = !(es && atoi(es) == 0);
+    if (mp_ && mp_->policy.head_split && split_env_on && multi_dev && backends_.size() >= 2 && !cpu_mode
+        && dev_kind_.size() >= 2 && dev_kind_[0] == 0 && dev_kind_[1] == 0 && dev_queues_[0] && dev_queues_[1]) {
+        const hparams & hp = m.hp;
+        if (m.output.data && m.output.data != m.tok_embd.data && m.output.K == hp.n_embd && m.output.K > 0
+            && (m.output.K % 32) == 0 && m.output.N > 1) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool engine::setup_md_dnnl() {
     if (aops_ && !aops_->md_dnnl) {
         // The ds41 GPU forward has no seg_plan; its dense linears get their own
@@ -3908,7 +3930,8 @@ bool engine::setup_md_dnnl() {
             // embed kernel reads the GGUF-quantized rows.  It is converted
             // after the upload, keyed by the uploaded device pointer - see
             // setup_multi_device.
-            // PF_HEAD_U4 (default on): an *extra* native 4-bit store for the LM
+            // PF_HEAD_U4 (default on unless a profile-declared two-GPU head split is
+            // available): an *extra* native 4-bit store for the LM
             // head, read by the M == 1 decode/prefill GEMV and by the native
             // batched GEMM (M <= 32).  The head is Q6_K in the file (0.82 B/w)
             // and the int8 conversion is 1.0625 B/w - on this model that is 29%
@@ -3921,10 +3944,7 @@ bool engine::setup_md_dnnl() {
             // The int8 store is registered *explicitly*: the branch above would
             // see the u4 key already present and skip it.  PF_HEAD_U4=0
             // restores the int8-only head exactly.
-            static const bool head_u4 = [] {
-                const char * e = si::env::str("PF_HEAD_U4");
-                return !e || atoi(e) != 0;
-            }();
+            const bool head_u4 = head_u4_enabled();
             if (head_u4) {
                 if (D->add_weight(m.output.data, m.output.data, m.output.type, m.output.K, m.output.N)) {
                     dev_ok = true;
@@ -5334,10 +5354,7 @@ std::vector<float> engine::run_head() {
         // is the *stale planes*, not the 4-bit weight error.)  The wider form
         // costs one extra 2048-value kernel and leaves the int8 path's
         // arithmetic untouched.
-        static const bool head_u4 = [] {
-            const char * e = si::env::str("PF_HEAD_U4");
-            return !e || atoi(e) != 0;
-        }();
+        const bool head_u4 = head_u4_enabled();
         const act_view av = D->quantize(d_last_hidden, nullptr, hp.n_embd, hp.n_embd, 1, hp.n_embd,
                                         /*do_split=*/head_u4);
         if (hk && av.valid()) {
