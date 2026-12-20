@@ -214,6 +214,7 @@ static const profile arc_140v = {
         .down_tail = 1,
         .gu_siluq_wg = 512,
         .guq5_hload = 1, // INHERITED from the A770, unmeasured here
+        .vfy_gu_ord = 0, // unmeasured here; token-major order
     },
 
     // Measured workarounds/facts for this part (docs/PERFORMANCE.md §5.6):

@@ -392,6 +392,11 @@ struct profile {
         // PF_Q4_GUQ5_HLOAD: hoist the Q5_K superblock words/scale factors in
         // the Q5_K grouped decode gate/up (FUSE=2 HLOAD branch).
         int guq5_hload;
+        // PF_Q4_VERIFY_GU_ORD: MTP-verify u4/cb4 gate/up launched in the
+        // router's CSR pair order (column block outer) so duplicate experts'
+        // work-groups share their weight block in L2/L1.  Bit-identical per
+        // pair; measured on A770; 0 keeps token-major order on other cards.
+        int vfy_gu_ord;
     } moe;
 
     // Hardware/driver capabilities and workarounds, as distinct from tunings:

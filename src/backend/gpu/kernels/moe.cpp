@@ -5748,9 +5748,26 @@ void moe_reduce_launch(queue & q, const float * acc, const float * wts, int top_
             return;
         }
         float a = 0.f;
-        for (int j = 0; j < top_k; j++) {
-            const size_t pr = (size_t)t * top_k + j;
-            a += wts[pr] * acc[pr * (size_t)acc_stride + e];
+        if (top_k == 8) {
+            // Load all eight rank rows up front (independent loads) and keep
+            // the sequential j=0..7 accumulation order: bit-identical to the
+            // runtime loop, without serializing eight DRAM latencies on the
+            // 40-work-group verify grid.
+            float v[8];
+            const size_t base = (size_t)t * 8;
+#pragma unroll
+            for (int j = 0; j < 8; j++) {
+                v[j] = acc[(base + (size_t)j) * (size_t)acc_stride + e];
+            }
+#pragma unroll
+            for (int j = 0; j < 8; j++) {
+                a += wts[base + (size_t)j] * v[j];
+            }
+        } else {
+            for (int j = 0; j < top_k; j++) {
+                const size_t pr = (size_t)t * top_k + j;
+                a += wts[pr] * acc[pr * (size_t)acc_stride + e];
+            }
         }
         out[(size_t)t * out_stride + e] += a;
     });
@@ -6365,9 +6382,9 @@ inline int32_t gu_group_dot_words(const uint4 & wv, uint32_t a0, uint32_t a1, ui
     return qd;
 }
 
-template <bool CB, int TX>
+template <bool CB, int TX, bool ORD>
 static bool moe_u4_gateup_siluq_impl(queue & q, const uint8_t * bank, size_t plane_bytes,
-                                     const int32_t * slot_map, const int32_t * ids, int n_pairs,
+                                     const int32_t * slot_map, const int32_t * ids, const int32_t * pair, int n_pairs,
                                      const int8_t * xq, const uint16_t * asa, const float * xs, int K, int n_ff,
                                      int8_t * out_xq, uint16_t * out_asa, float * out_xs, float * out_h,
                                      int out_h_stride, int top_k) {
@@ -6407,8 +6424,22 @@ static bool moe_u4_gateup_siluq_impl(queue & q, const uint8_t * bank, size_t pla
             const int lane = lid & 31;
             const int sg = lid >> 5;
             const int gid = (int)it.get_group(0);
-            const int p = gid / ncb;
-            const int cb = gid - p * ncb;
+            int p, cb;
+            if constexpr (ORD) {
+                // CSR pair order with the column block inner (the same layout
+                // as the token-major grid): each pair's 16 column blocks stay
+                // consecutive so its 1.3 MiB expert plane streams contiguously,
+                // and the CSR list places all pairs of one expert next to each
+                // other so a duplicate expert's plane is still in L2 when the
+                // next pair reads it.  Every work-group keeps the per-pair work
+                // and grid balance of the token-major kernel.
+                const int qpos = gid / ncb;
+                cb = gid - qpos * ncb;
+                p = pair ? pair[qpos] : qpos;
+            } else {
+                p = gid / ncb;
+                cb = gid - p * ncb;
+            }
             const int n0 = cb * 32;
             const int e = ids[p];
             const int slot = slot_map ? slot_map[e] : e;
@@ -6549,34 +6580,60 @@ static int guq_wg_for(const queue & q) {
     return want >= 1024 && si::dev::wg_clamped_for_queue(q, 1024) >= 1024 ? 1024 : 512;
 }
 
-template <bool CB>
+template <bool CB, bool ORD>
 static bool moe_u4_gateup_siluq_dispatch(queue & q, const uint8_t * bank, size_t plane_bytes,
-                                        const int32_t * slot_map, const int32_t * ids, int n_pairs,
-                                        const int8_t * xq, const uint16_t * asa, const float * xs, int K, int n_ff,
-                                        int8_t * out_xq, uint16_t * out_asa, float * out_xs, float * out_h,
-                                        int out_h_stride, int top_k) {
+                                        const int32_t * slot_map, const int32_t * ids, const int32_t * pair,
+                                        int n_pairs, const int8_t * xq, const uint16_t * asa, const float * xs,
+                                        int K, int n_ff, int8_t * out_xq, uint16_t * out_asa, float * out_xs,
+                                        float * out_h, int out_h_stride, int top_k) {
     if (guq_wg_for(q) == 1024) {
-        return moe_u4_gateup_siluq_impl<CB, 1024>(q, bank, plane_bytes, slot_map, ids, n_pairs, xq, asa, xs,
-                                                 K, n_ff, out_xq, out_asa, out_xs, out_h, out_h_stride, top_k);
+        return moe_u4_gateup_siluq_impl<CB, 1024, ORD>(q, bank, plane_bytes, slot_map, ids, pair, n_pairs, xq, asa,
+                                                      xs, K, n_ff, out_xq, out_asa, out_xs, out_h, out_h_stride,
+                                                      top_k);
     }
-    return moe_u4_gateup_siluq_impl<CB, 512>(q, bank, plane_bytes, slot_map, ids, n_pairs, xq, asa, xs, K,
-                                            n_ff, out_xq, out_asa, out_xs, out_h, out_h_stride, top_k);
+    return moe_u4_gateup_siluq_impl<CB, 512, ORD>(q, bank, plane_bytes, slot_map, ids, pair, n_pairs, xq, asa, xs,
+                                                 K, n_ff, out_xq, out_asa, out_xs, out_h, out_h_stride, top_k);
 }
 
 bool moe_u4_gateup_siluq_launch(queue & q, const uint8_t * bank, size_t plane_bytes, const int32_t * slot_map,
                                 const int32_t * ids, int n_pairs, const int8_t * xq, const uint16_t * asa,
                                 const float * xs, int K, int n_ff, int8_t * out_xq, uint16_t * out_asa,
                                 float * out_xs, float * out_h, int out_h_stride, int top_k) {
-    return moe_u4_gateup_siluq_dispatch<false>(q, bank, plane_bytes, slot_map, ids, n_pairs, xq, asa, xs, K,
-                                              n_ff, out_xq, out_asa, out_xs, out_h, out_h_stride, top_k);
+    return moe_u4_gateup_siluq_dispatch<false, false>(q, bank, plane_bytes, slot_map, ids, nullptr, n_pairs, xq, asa,
+                                                     xs, K, n_ff, out_xq, out_asa, out_xs, out_h, out_h_stride,
+                                                     top_k);
 }
 
 bool moe_cb4_gateup_siluq_launch(queue & q, const uint8_t * bank, size_t plane_bytes, const int32_t * slot_map,
                                  const int32_t * ids, int n_pairs, const int8_t * xq, const uint16_t * asa,
                                  const float * xs, int K, int n_ff, int8_t * out_xq, uint16_t * out_asa,
                                  float * out_xs, float * out_h, int out_h_stride, int top_k) {
-    return moe_u4_gateup_siluq_dispatch<true>(q, bank, plane_bytes, slot_map, ids, n_pairs, xq, asa, xs, K, n_ff,
-                                             out_xq, out_asa, out_xs, out_h, out_h_stride, top_k);
+    return moe_u4_gateup_siluq_dispatch<true, false>(q, bank, plane_bytes, slot_map, ids, nullptr, n_pairs, xq, asa,
+                                                    xs, K, n_ff, out_xq, out_asa, out_xs, out_h, out_h_stride,
+                                                    top_k);
+}
+
+// Ordered per-pair sibling: same work per work-group and same per-pair dot /
+// epilogue as moe_u4_gateup_siluq_launch, but the grid walks the router's CSR
+// pair order (column block outer) so the pairs of one expert and block run on
+// adjacent work-groups and share the weight block in L2/L1 instead of being
+// scattered by the token-major pair order.  `pair[q]` maps CSR slot q to the
+// original pair id (activation row pair/top_k, output row pair).
+bool moe_u4_gateup_siluq_ord_launch(queue & q, const uint8_t * bank, size_t plane_bytes,
+                                   const int32_t * slot_map, const int32_t * ids, const int32_t * pair, int n_pairs,
+                                   const int8_t * xq, const uint16_t * asa, const float * xs, int K, int n_ff,
+                                   int8_t * out_xq, uint16_t * out_asa, float * out_xs, float * out_h,
+                                   int out_h_stride, int top_k, bool cb4) {
+    if (!ids || !pair) {
+        return false;
+    }
+    if (cb4) {
+        return moe_u4_gateup_siluq_dispatch<true, true>(q, bank, plane_bytes, slot_map, ids, pair, n_pairs, xq, asa,
+                                                       xs, K, n_ff, out_xq, out_asa, out_xs, out_h, out_h_stride,
+                                                       top_k);
+    }
+    return moe_u4_gateup_siluq_dispatch<false, true>(q, bank, plane_bytes, slot_map, ids, pair, n_pairs, xq, asa, xs,
+                                                    K, n_ff, out_xq, out_asa, out_xs, out_h, out_h_stride, top_k);
 }
 
 // Down int8 bank decode GEMV (see the declaration in kernels.h).

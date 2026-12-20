@@ -95,6 +95,7 @@ q4_ple_conv_residual_launch = tests/backend/gpu/kernels/test_q4_ple.cpp
 q4_ple_apply_fused_launch = tests/backend/gpu/kernels/test_q4_ple.cpp
 moe_cb4_gemv_launch = tests/backend/gpu/kernels/test_kernel_units_moe2.cpp
 moe_u4_gateup_siluq_launch = tests/backend/gpu/kernels/test_kernel_units_moe2.cpp
+moe_u4_gateup_siluq_ord_launch = tests/backend/gpu/kernels/test_kernel_units_moe2.cpp
 moe_cb4_gateup_siluq_launch = tests/backend/gpu/kernels/test_kernel_units_moe2.cpp
 moe_i8_gemv_down_launch = tests/backend/gpu/kernels/test_kernel_units_moe2.cpp
 moe_reduce_csr_launch = tests/backend/gpu/kernels/test_kernel_units.cpp

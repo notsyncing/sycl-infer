@@ -208,6 +208,7 @@ static const profile iris_xe = {
         .down_tail = 1,
         .gu_siluq_wg = 512,
         .guq5_hload = 1, // INHERITED from the A770, unmeasured here
+        .vfy_gu_ord = 0, // unmeasured here; token-major order
     },
 
     // INHERITED from the A770, unmeasured on this part: PLE device apply, the

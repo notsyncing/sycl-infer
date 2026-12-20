@@ -1193,6 +1193,15 @@ bool moe_cb4_gateup_siluq_launch(sycl::queue & q, const uint8_t * bank, size_t p
                                  const int32_t * slot_map, const int32_t * ids, int n_pairs, const int8_t * xq,
                                  const uint16_t * asa, const float * xs, int K, int n_ff, int8_t * out_xq,
                                  uint16_t * out_asa, float * out_xs, float * out_h, int out_h_stride, int top_k);
+// Ordered per-pair MTP-verify sibling of moe_u4_gateup_siluq_launch: identical
+// work and arithmetic per pair, but the grid is ordered by the router's CSR pair
+// list (pair[q] = original pair id) with the column block outer, so duplicate
+// experts' work-groups run adjacent and share the weight block in L2/L1.
+bool moe_u4_gateup_siluq_ord_launch(sycl::queue & q, const uint8_t * bank, size_t plane_bytes,
+                                    const int32_t * slot_map, const int32_t * ids, const int32_t * pair,
+                                    int n_pairs, const int8_t * xq, const uint16_t * asa, const float * xs, int K,
+                                    int n_ff, int8_t * out_xq, uint16_t * out_asa, float * out_xs, float * out_h,
+                                    int out_h_stride, int top_k, bool cb4);
 // down: [p_e, n_ff_exp] x [n_ff_exp, n_embd] per active expert.  Same contract.
 bool moe_grp_down_launch(sycl::queue & q, const void * dbank, const int32_t * slot_map, size_t slot_db,
                          const int32_t * off, const int32_t * pair, const int32_t * active, const int32_t * n_active,

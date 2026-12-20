@@ -735,6 +735,8 @@ static void test_fused_gateup_siluq(queue & q) {
     }
     uint8_t * d_bank = dalloc<uint8_t>(q, 2 * pl);
     int32_t * d_ids = dalloc<int32_t>(q, np);
+    int32_t * d_pair = dalloc<int32_t>(q, np);
+    up(q, d_pair, std::vector<int32_t>{0, 2, 4, 6, 1, 3, 5, 7});
     int8_t * d_xq = dalloc<int8_t>(q, xq.size());
     uint16_t * d_asa = dalloc<uint16_t>(q, asa.size());
     float * d_xs = dalloc<float>(q, xs.size());
@@ -798,6 +800,27 @@ static void test_fused_gateup_siluq(queue & q) {
             std::printf("%-38s %s\n", glabel, okn ? "OK (bit-exact)" : "FAIL");
             if (!okn) g_fail++;
         }
+        // Ordered (CSR pair-order) launcher: same per-pair arithmetic, so the
+        // quantized rows and hidden values must be bit-identical to the
+        // token-major launch just checked.
+        {
+            const bool launched_ord = moe_u4_gateup_siluq_ord_launch(
+                    q, d_bank, pl, d_sm, d_ids, d_pair, np, d_xq, d_asa, d_xs, K, Nf, d_fxq, d_fasa, d_fxs, d_fh,
+                    Nf, top_k, false);
+            std::vector<float> fh((size_t)np * Nf);
+            std::vector<int8_t> fxq((size_t)np * Nf);
+            std::vector<uint16_t> fasa((size_t)np * ng_h);
+            std::vector<float> fxs((size_t)np * ng_h);
+            dn(q, fh, d_fh); dn(q, fxq, d_fxq); dn(q, fasa, d_fasa); dn(q, fxs, d_fxs);
+            const bool ok = launched_ord && same_bytes(rxq, fxq) && same_bytes(rasa, fasa) && same_bytes(rxs, fxs) &&
+                            same_bytes(rh, fh);
+            char glabel[64];
+            std::snprintf(glabel, sizeof(glabel), "%s wg%d",
+                          use_map ? "moe_u4_gateup_siluq_ord_launch map" : "moe_u4_gateup_siluq_ord_launch",
+                          wg_sel ? 1024 : 512);
+            std::printf("%-38s %s\n", glabel, ok ? "OK (bit-exact)" : "FAIL");
+            if (!ok) g_fail++;
+        }
         if (d_sm) sycl::free(d_sm, q);
     }
     unsetenv("PF_Q4_GUQ_WG");
@@ -840,7 +863,7 @@ static void test_fused_gateup_siluq(queue & q) {
             if (!ok) g_fail++;
         }
     }
-    free(d_bank, q); free(d_ids, q); free(d_xq, q); free(d_asa, q); free(d_xs, q);
+    free(d_bank, q); free(d_ids, q); free(d_pair, q); free(d_xq, q); free(d_asa, q); free(d_xs, q);
     free(d_gu, q); free(d_rh, q); free(d_fh, q); free(d_rxq, q); free(d_fxq, q);
     free(d_rasa, q); free(d_fasa, q); free(d_rxs, q); free(d_fxs, q);
 }

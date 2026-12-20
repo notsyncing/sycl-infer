@@ -208,7 +208,21 @@ void engine::q4_moe_gate_up(const q4_expert_ctx & c, const q4_moe_plan & p, cons
                     // reading activation tile in A.xq cannot race it; the down
                     // dispatch receives those pointers through the forward's
                     // h_in_csr flag.
-                    if (p.bank_cb4) {
+                    // MTP verify: launch the same per-pair kernel in the
+                    // router's CSR pair order (column block outer) so the
+                    // pairs of one expert and block run on adjacent
+                    // work-groups and share the weight block in L2/L1.
+                    // Identical arithmetic per pair (bit-exact); the
+                    // PF_Q4_VERIFY_GU_ORD=0 A/B restores token-major order.
+                    const bool gu_ord = dec && np > k && A.pair
+                                        && si::dev::profile_flag(qd, "PF_Q4_VERIFY_GU_ORD",
+                                                                 si::dev::for_queue(qd).moe.vfy_gu_ord != 0);
+                    if (gu_ord
+                        && moe_u4_gateup_siluq_ord_launch(qd, ubank, gp, nullptr, c.ids_out, A.pair, np, A.xq,
+                                                          A.asa, A.xs, n_embd, n_ff_exp, A.csr_xq, A.csr_asa,
+                                                          A.csr_xs, guq_h, n_ff_exp, k, p.bank_cb4)) {
+                        fused_guq = true;
+                    } else if (p.bank_cb4) {
                         fused_guq = moe_cb4_gateup_siluq_launch(
                             qd, ubank, gp, nullptr, c.ids_out, np, A.xq, A.asa, A.xs, n_embd, n_ff_exp,
                             A.csr_xq, A.csr_asa, A.csr_xs, guq_h, n_ff_exp, k);
@@ -411,7 +425,15 @@ void engine::q4_moe_gate_up(const q4_expert_ctx & c, const q4_moe_plan & p, cons
             if (dec) {
                 bool fused_guq = false;
                 if (fuse_guq && fuse_siluq && A.csr_xq && A.csr_asa && A.csr_xs) {
-                    if (p.bank_cb4) {
+                    const bool gu_ord = dec && np > k && A.pair
+                                        && si::dev::profile_flag(qd, "PF_Q4_VERIFY_GU_ORD",
+                                                                 si::dev::for_queue(qd).moe.vfy_gu_ord != 0);
+                    if (gu_ord
+                        && moe_u4_gateup_siluq_ord_launch(qd, ub, gp, smap, c.ids_out, A.pair, np, A.xq, A.asa,
+                                                          A.xs, n_embd, n_ff_exp, A.csr_xq, A.csr_asa, A.csr_xs,
+                                                          guq_h, n_ff_exp, k, p.bank_cb4)) {
+                        fused_guq = true;
+                    } else if (p.bank_cb4) {
                         // Same id source as the non-cb4 sibling: ids_out is the
                         // pinned host buffer the router wrote when PF_Q4_IDS_HOST
                         // is on (default), and A.ids is stale there.

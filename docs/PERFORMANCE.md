@@ -4343,3 +4343,93 @@ no extra state).
   only for A/B: it pays ~18-20 ms per prompt token and differs from the plain
   prefill at near-ties.
 
+
+## Round 3 — qwen4exp 35B MTP verify routed gate/up order + reduce unroll (2026-12-20)
+
+Scope: routed-expert verify compute + GDN verify compute. Setup: 2x A770 AOT
+acm-g10, oneDNN 2026.1, `bench_mtp2` external Q8_0 sidecar, standard env
+(`PF_Q4_MTP_DRAFT=1 PF_Q4_MTP_DRAFT_FILE=<sidecar> PF_Q4_MTP_K=4 PF_Q4_NOQSA=1`),
+map `0-19:gpu.0,20-39:gpu.1`.
+
+**Fresh breakdown (same tree, merged HEAD 0eb8a6c + this round):**
+
+* `PF_Q4_MTP_VBENCH=5,10` baseline 30.67 ms/forward (reps=10; box drifts
+  ±0.5 ms across cells).  Same-session A/B with `PF_Q4_VERIFY_GU_ORD=0`:
+  reps=10 30.34/30.49 -> 30.24/30.28; reps=20 30.29 -> 30.27 and
+  33.44 -> 32.80 (one pair under concurrent-build load); the ordered kernel's
+  isolated gain is clear, the end-to-end delta is 0.0-0.6 ms depending on box
+  load because the real routing's duplicate experts are closer in the
+  token-major order than the probe's synthetic spread.
+* Temporary per-kernel ablations on the verify forward (`PF_Q4_ABL_GU/DN/RED`,
+  removed): gate/up 4.81 ms, down 4.47 ms, reduce 0.95 ms, `NOEXP` 10.61 ms
+  (the RED delta is inflated because skipping reduce perturbs the next layer's
+  routing; the isolated reduce kernel is 0.0052 ms/layer).
+* Isolated probe (`dev/probe_vfy`, 20 spread experts / 40 pairs, M=5):
+  u4 gate/up per-pair 0.1339-0.1376 ms/layer -> ordered 0.1169-0.1190
+  (pair-major CSR grid); down Q5_K 0.0659, Q6_K 0.0916; reduce 0.0052;
+  GDN pre 0.0925; GDN recurrence 0.0506 with rollback snapshots / 0.0303
+  without; GDN gated-norm+ssm_out 0.0495 ms/layer.
+* Selftest `PF_Q4_MTP_SELFTEST=1` k=4 32 tokens: new and
+  `PF_Q4_VERIFY_GU_ORD=0` both first diverge at idx=19 (margin 0.401),
+  rows ok=18 bad=13 (near-tie<2: 3, max|margin| 12.82), stream 19/32.
+
+**Shipped:**
+
+* `moe_u4_gateup_siluq_ord_launch` (`moe.cpp`; the existing per-pair fused
+  u4/cb4 gate/up kernel templated on `ORD`): same work per work-group and the
+  same per-pair dot / silu+quant epilogue, but the grid walks the router's CSR
+  pair order (`pair[q]` -> original pair id) with the column block inner, so
+  each pair's 16 blocks still stream its 1.3 MiB expert plane contiguously
+  while the CSR list places all pairs of one expert next to each other (their
+  duplicate weight read hits L2 instead of being scattered by token-major
+  order).  Bit-identical per pair (unit test covers wg 512/1024 and slot map).
+  Profile field `moe.vfy_gu_ord` (A770 1; Iris Xe/Arc 140V 0 unmeasured;
+  unknown 0), env `PF_Q4_VERIFY_GU_ORD`, pinned in `test_dev_profile`.
+* `moe_reduce_launch`: `top_k == 8` loads all eight rank rows up front and
+  keeps the sequential j=0..7 accumulation order (bit-identical; avoids eight
+  serial DRAM latencies on the 40-work-group verify grid).  Isolated kernel
+  0.0052 ms/layer.
+
+**Rejected (measured; removed from the branch):**
+
+* Grouped-by-expert u4 gate/up (one WG per active expert x 32-channel block
+  reading the plane once for all its pairs): first form spilled ~200 B/thread
+  (52.7 vs 33.7 ms VBENCH); two-pass form 0.119 ms/layer vs 0.1165 old
+  (load imbalance: a 5-pair expert makes the tail 5x a single-pair WG; the
+  per-pair grid's 5 balanced waves win).
+* Column-block-outer ordered grid: 30.71 vs 30.57 ms VBENCH (scatters 40
+  experts' planes across the bank and loses contiguous streaming); replaced by
+  pair-major CSR order above.
+* Down M=3 HLOAD tile (case 63): probe Q5_K 0.0851 vs 0.0661, Q6_K 0.1200 vs
+  0.0917 ms/layer (+29-30%; register pressure/occupancy), matching round-2's
+  M=4 rejection.
+* GDN projection C=1 (1024-thread WG, 128 subgroups x 1 column): 0.1039 vs
+  0.0927 ms/layer (+12%; doubles activation SLM reads/staging even with 2x
+  resident warps).
+* GDN projection software prefetch of the next 32-group block: 0.0952 vs
+  0.0924 ms/layer.
+* GDN recurrence float4-lane mapping: 0.0796 vs 0.0513 ms/layer with snapshots
+  and 0.0623 vs 0.0303 without (+50-105%); vector loads/register pressure lose.
+* GDN recurrence prefetch of the next token's q/k: 0.0909 vs 0.0534 ms/layer
+  with snapshots (+70%).
+* GDN gated-norm+ssm_out split-K 2/4 warps per row: 0.0532/0.0590 vs 0.0493
+  ms/layer (doubled per-WG activation staging + barrier); full unroll of the
+  four K iterations: 0.2024 vs 0.0504 (spill); two-group double buffer:
+  0.0680 vs 0.0494; RB=8/16 (smaller WGs): 0.0685/0.0525 vs 0.0495 (more
+  staging work-groups).
+
+**Tests / coverage / boundaries:**
+
+* `test_dev_profile`: all checks OK (new `moe.vfy_gu_ord` pinned).
+* `test_kernel_units_moe2` (Level Zero, `PF_SKIP_DPAS=1`): all units OK,
+  including new `moe_u4_gateup_siluq_ord_launch` bit-exact vs the token-major
+  launcher at wg 512/1024 and with the slot map.
+* `python3 ci/check_arch_boundaries.py` clean; `ci/check_kernel_coverage.py`
+  258/258 declared kernels unit-tested, only the pre-existing stale
+  `qsa_pool_store_launch` row (not declared) failing as recorded.
+* k sweep `bench_mtp2` k=1,2,4,6 at 32/128 tokens: mean_acc identical between
+  `PF_Q4_VERIFY_GU_ORD=1` and `=0` (32t: 0.88/1.54/2.30/2.88; 128t:
+  0.74/1.27/2.31/2.10).  End-to-end ms/token cells were dominated by
+  concurrent-build host load on the shared box (e.g. k=4 128t 19.81 vs 16.16
+  with the same mean_acc), so the VBENCH and isolated kernel numbers above are
+  the attributable measurements.
