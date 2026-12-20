@@ -532,6 +532,37 @@ and the staged selector produce the same stream: `test_decode_vs_prefill` passes
 `PF_QSA_PF_STAGED=0` and `=1`, and the 2064-token case is byte-identical to the pre-change
 argmaxes.
 
+**Direct-selection sparse prefill (`PF_QSA_DIRECT`, default on, 2026-12-21).**
+The sparse prefill wave used to copy each row's selected paged-KV rows into
+the compact pool (`qsa_gather_rows_launch`) before `attn`/`attn_combine`: at
+the 16k shape (8 rows/wave, nsp 32, ~2051 keys) the gather alone measured
+33.1 ms per attention layer (f16) and 18.2 ms (i8), on top of classic
+attention 29.4/33.9 ms and combine 4.7 ms.  `qsa_attn_direct_launch` now
+consumes the same `dsel`/`dcounts` and `src_table` and resolves each
+selected key (`sp = sel[r][kk]`, block `src_table[sp/32]`, offset `sp%32`)
+directly inside the attention warp, with the classic arithmetic per
+(row, head, split) in the same split/key order.  The partials are therefore
+bit-identical to gather + classic attention: `test_kernel_units_moe_qsa` runs
+both for f16 and i8 with a non-identity source table, ragged counts and block
+crossings (`qsa_attn_direct_launch` `max|diff|=0`).  Both prefill entry points
+(`qsa_devattn_prefill_run` host-selected and `_run_dev` device-selected, plus
+staged tiles) use it when `head_dim==256`, K/V dtypes are equal and f16 or
+i8; `i4` (and mixed dtypes) keep the gather path, and `PF_QSA_DIRECT=0`
+restores the old path.  `qsa_sinfo_multi_launch` still builds the wave
+`step_info` consumed by `attn_combine`.  Probe (`dev/qsa_attn_probe`, 128
+waves = one 1024-token attention layer): f16 gather+attn 67.2 ->
+direct+combine 27.4 ms; i8 56.8 -> 35.1 ms.  Engine `bench_long` (2x A770 AOT
+`acm-g10`, oneDNN 2026.1, 35B Q4_K_M, map `0-19:gpu.0,20-39:gpu.1`,
+`PF_PREFIX_CACHE=0 PF_MOE_DOWN_I8=0`, depth = prompt tokens, tg32):
+512 564.3 tok/s (baseline 570), 4k 732 -> **835.3**, 16k 657.5 -> **816.9**,
+64k (i8) 643.0 -> **735.3** (same-session A/B; hash `4675731e8260d98c` both),
+128k (i8) 518.5 -> **575.2**, stream hashes unchanged at 512/4k/16k/64k/128k;
+decode path untouched.  Rejected in the probe: oneDNN XMX per row (M=8,
+489 ms/layer i8), HPG-shared SLM staging (2x slower: scalar staging +
+work-group barriers), 2/4 heads per warp (register spill, ~4x slower), packed
+multi-warp work-groups (slower), nsp 24/40/48 (32 is the occupancy optimum),
+key unroll 2/4 (neutral), lane-0 exp broadcast (25.5 vs 22.6 ms).
+
 **Correctness and the old f16 rounding caveat (superseded).**  This paragraph
 described the removed host mirror: it used `ggml_float_to_half` (truncating)
 while the device KV store casts to `sycl::half` (round-to-nearest), a one-ulp
@@ -1387,6 +1418,7 @@ does not exist either: rebalancing the map (`0-21/22-39`, `0-16/17-39`) measured
 | `PF_QSA_SEL_DEV_DEPTH=N` | 16384 | first decode position that uses the device selector (0 = host everywhere); see §11 |
 | `PF_QSA_TOPK_PAR=0` | on | single-work-group radix select instead of the multi-work-group exact top-k (byte-identical; the parallel form removes the O(depth)-on-one-EU wall at 1M); see §11 |
 | `PF_QSA_PF_SEL_DEV=0` | on | host sparse-prefill selector instead of the device one (16k/64k 531/473 vs 682/651 tok/s); see §11 |
+| `PF_QSA_DIRECT=0` | on | f16/i8 sparse prefill reads selected paged KV rows directly through `dsel`/`src_table` and skips the compact gather (bit-identical; i4 still gathers); see Stage 4 / 2026-12-21 |
 | `--mtp N` / `PF_Q4_MTP_DRAFT` / `PF_Q4_MTP_DRAFT_FILE` | off / off / – | qwen4exp MTP: draft count (CLI `--mtp`), bind the bundled NextN block, use a Q8_0 sidecar GGUF; see §12 |
 | `PF_Q4_MTP_GPU_DEV` / `PF_Q4_NOQSA` | 1 / off | device the draft runs on / force dense attention (an `--mtp` run sets it unless `PF_Q4_MTP_QSA=1`) |
 | `PF_Q4_MTP_QSA` / `PF_Q4_MTP_CAP` | off / 65536 | keep QSA in an MTP run / cap the draft ring's positions (longer sequences fall back to plain decode) |

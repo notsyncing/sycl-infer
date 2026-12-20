@@ -374,6 +374,17 @@ void qsa_gather_rows_launch(sycl::queue & q, const void * kpool, const void * vp
                             int n_kv, int head_dim, int block_size, void * ck, void * cv,
                             const void * kscales = nullptr, const void * vscales = nullptr, void * cks = nullptr,
                             void * cvs = nullptr, int krow_bytes = 0, int vrow_bytes = 0, int nq = 0);
+// Direct sparse-prefill attention (qsa_attention PF_QSA_DIRECT): the selected
+// key lists name paged KV rows through `src_table`, and the attention warps
+// read those rows directly instead of gathering them into a compact pool.
+// Bit-identical to qsa_gather_rows_launch + attn_launch on the compact pool;
+// supports equal f16 and i8 K/V (returns false otherwise, so i4 keeps the
+// gather path).  `sel` is [n_rows][row_stride], `counts` is [n_rows].
+bool qsa_attn_direct_launch(sycl::queue & q, const float * qbuf, const void * kpool, const void * vpool,
+                            const void * kscales, const void * vscales, float * partials,
+                            const int32_t * src_table, const int32_t * sel, const int32_t * counts,
+                            int row_stride, int n_head, int n_head_kv, int head_dim, int n_splits, int n_rows,
+                            float scale);
 // QSA device indexer (PF_QSA_IDX_DEV): a BF16 GEMV of the two indexer
 // projections over one token, then q_norm + RoPE on the q rows.  `x` is the
 // live `mixed` activation (device USM), `qw`/`kw` are the uploaded BF16

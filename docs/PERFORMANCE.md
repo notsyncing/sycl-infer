@@ -527,7 +527,10 @@ Prefill peaks at 2k (915.5 tok/s) on chunk amortisation and falls to 626/527 tok
 64k/128k as the per-token QSA selector/attention work grows with depth.  Decode is flat across
 the range (39.3 -> 44.6 ms from 512 to 128k): the i8 tier no longer decays because the QSA
 device attention/selector path now accepts i8 and i4 as well as f16 (`qsa_attention` device
-prefill/decode + `qsa_pf_sel_ensure` accept the scale plane).
+prefill/decode + `qsa_pf_sel_ensure` accept the scale plane).  (This table was measured before
+the 2026-12-21 QSA direct-selection change; on the `bench_long` shape that change moved prefill
+4k 732 -> 835, 16k 657 -> 817, 64k i8 643 -> 735 and 128k i8 519 -> 575 tok/s at unchanged
+stream hashes - see §5.3.1.)
 
 **By concurrency, at depth 512.**  Same configuration, `dev/bench_conc` N slots, each a fresh
 384-token prompt, 128 decode steps, best of two reps (N=32 also two reps); `ctx` is
@@ -1024,8 +1027,11 @@ except the pre-existing stale `qsa_pool_store_launch` row.
   [design 18 §7.4](design/18-qwen4exp.md#74-decode-gpu-overlap-measured-blocker-2026-12-10).
 * **Prefill is expert-bound.**  The routed-expert GEMM reads the expert set on every chunk; the
   measured single-stream prefill is 915 tok/s at 2k and 527-626 tok/s at 64k-128k, with the u4
-  gate/up bank packed in every measured cell.  At 1M only the raw bank fits, so closing the
-  remaining prefill gap needs a faster raw/u4 expert GEMM rather than a wider KV pool.
+  gate/up bank packed in every measured cell.  With the 2026-12-21 QSA direct-selection
+  attention the 16k `bench_long` chunk is ~1254 ms clean, of which attention is ~274 ms, mixer
+  (GDN + attention projections) ~700 ms, routed experts ~440-490 ms (`q4seg` barrier-inflated
+  524 ms) and QSA selector/update ~6 ms; at 1M only the raw bank fits, so closing the remaining
+  prefill gap needs a faster raw/u4 expert GEMM rather than a wider KV pool.
 
 ### 5.3 Long context: exact per-token KV, QSA device paths, 1M residency
 
@@ -1050,6 +1056,56 @@ the real footprint.
 device keeps ~490 MiB free on gpu.0 (`PF_HEAD_U4=0`) and ~130 MiB on gpu.1 after the QSA
 preallocation.  `--max-slots 1` is required for 1M (extra slots would need extra per-layer
 selector pools at that depth).
+
+### 5.3.1 QSA direct-selection sparse prefill (2026-12-21)
+
+The sparse prefill wave used to copy each 8-row wave's selected paged-KV rows
+into the compact pool (`qsa_gather_rows_launch`) before classic attention and
+combine.  `qsa_attn_direct_launch` reads the same rows directly through
+`dsel`/`src_table` inside the attention warp with the classic arithmetic and
+split order (bit-identical partials; unit test `max|diff|=0` vs gather +
+`attn_launch`, f16 and i8; i4 keeps the gather path; `PF_QSA_DIRECT=0` restores
+the old path).  Model-free probe `dev/qsa_attn_probe` at the 16k shape (T=8,
+nsp=32, 2051 keys, 128 waves = one 1024-token attention layer) measured:
+
+| per attention layer (ms) | gather | classic attn | combine | old total | direct | new total |
+|---|---:|---:|---:|---:|---:|---:|
+| f16 | 33.1 | 29.4 | 4.7 | 67.2 | 22.7 | **27.4** |
+| i8 | 18.2 | 33.9 | 4.7 | 56.8 | 30.5 | **35.1** |
+
+Engine `dev/bench_long <gguf> <depth> 32 1 0-19:gpu.0,20-39:gpu.1`, built AOT
+`acm-g10` with oneDNN 2026.1 (2x A770, 35B Q4_K_M, `PF_PREFIX_CACHE=0
+PF_MOE_DOWN_I8=0`, depth = prompt tokens, tg32 = 32 greedy tokens, one process
+per cell; KV auto f16 <=64k, i8 >64k; baseline numbers from the pre-change
+binary/bench_long):
+
+| depth | baseline prefill | direct prefill | gain | direct decode | stream hash |
+|---:|---:|---:|---:|---:|---|
+| 512 | 564-570 tok/s | 564.3 tok/s | ~0 (dense path) | 18.2 ms/tok | `d9dad41601e82183` (=baseline) |
+| 4 096 | 732 tok/s | **835.3 tok/s** | +14.1% | 23.2 ms/tok | `f51a32ada66089e0` (=baseline) |
+| 16 384 | 656.6-657.5 tok/s | **816.9 tok/s** | +24.3% | 23.7 ms/tok | `c75a31cc051bd711` (=baseline) |
+| 65 536 | 643.0 tok/s | **735.3 tok/s** | +14.4% | 23.4 ms/tok | `4675731e8260d98c` (A/B both) |
+| 131 072 | 518.5 tok/s | **575.2 tok/s** | +10.9% | 27.1 ms/tok | `aba17f1f25f76374` |
+
+The 64k cell was a same-session A/B: direct off 101.921 s (643.0 tok/s) vs on
+89.132 s (735.3 tok/s), hash identical `4675731e8260d98c`; 16k off 24.95 s
+(656.6) vs on 20.057 s (816.9), hash identical `c75a31cc051bd711`.  128k is i8
+KV and stages the per-device selector pool.  Decode is untouched; the box
+varies +/-1-3 ms/tok between cells (512/4k/64k decode varied with load even
+direct off).  After this change the barrier-inflated 16k `q4seg` still puts
+mixer ~783 ms of 1493 ms (attention path ~274 ms of that; GDN + projections
+the rest) and routed experts ~524 ms (gu 317, down 164, shared 24) of a clean
+~1254 ms chunk, so the routed-expert prefill GEMM is the remaining largest
+prefill component (QSA selector/update ~6 ms/chunk).  Rejected in the probe:
+oneDNN XMX per row (M=8, 489 ms/layer i8), HPG-shared SLM staging (2x slower
+from scalar staging + barriers), 2/4 heads per warp (register spill),
+packed multi-warp work-groups, nsp 24/40/48, key unroll 2/4, lane-0 exp
+broadcast (25.5 vs 22.6 ms).  Mandatory tests: `test_decode_vs_prefill` 8/8 on
+0.8B, `test_sched`/`test_forward`/`test_gpu_stages`/`test_gpu_vs_ref` OK,
+`test_kernel_units_moe_qsa` OK (direct f16/i8 max|diff|=0); the stale
+`qsa_pool_store_launch` test/map row left from the pooled-KV removal was
+deleted, so `check_kernel_coverage.py` is 260/260 and
+`check_arch_boundaries.py` OK.
 
 ### 5.4 Residency and memory knobs
 

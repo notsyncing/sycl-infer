@@ -142,6 +142,127 @@ void qsa_gather_rows_launch(queue & q, const void * kpool, const void * vpool, c
     });
 }
 
+// Direct sparse-prefill attention: read the selected paged KV rows through
+// `src_table` instead of copying them into the compact pool first.  The
+// arithmetic is the classic vectorized kernel's, key for key in split order, so
+// the partials match gather + attn bit for bit.  `counts[r]` is the number of
+// selected keys for row r and `sel[r]` names their sequence positions.
+bool qsa_attn_direct_launch(queue & q, const float * qbuf, const void * kpool, const void * vpool,
+                            const void * kscales, const void * vscales, float * partials,
+                            const int32_t * src_table, const int32_t * sel, const int32_t * counts,
+                            int row_stride, int n_head, int n_head_kv, int head_dim, int n_splits, int n_rows,
+                            float scale) {
+    if (n_rows <= 0 || n_head <= 0 || n_head_kv <= 0 || n_head % n_head_kv != 0 || head_dim != 256
+        || n_splits <= 0 || row_stride <= 0 || !kpool || !vpool || !partials || !src_table || !sel || !counts) {
+        return false;
+    }
+    const kv_dtype_t dk = kv_k_dtype(), dv = kv_v_dtype();
+    if (dk != dv) {
+        return false;
+    }
+    if (dk != kv_dtype_t::f16 && dk != kv_dtype_t::i8) {
+        return false;
+    }
+    if (dk == kv_dtype_t::i8 && (!kscales || !vscales)) {
+        return false;
+    }
+    auto launch = [&](const auto * kp_base, const auto * vp_base, const sycl::half * ksc_base,
+                      const sycl::half * vsc_base) {
+        using KV = std::remove_cv_t<std::remove_pointer_t<decltype(kp_base)>>;
+        constexpr bool SC = std::is_same_v<KV, int8_t>;
+        constexpr int HD = 256;
+        const int qstride = n_head * 2 * head_dim;
+        const int pstride = 2 + head_dim;
+        const int total_warps = n_rows * n_head * n_splits;
+        q.parallel_for(nd_range<1>((size_t)total_warps * 32, 32),
+                       [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+            const int lw = (int)it.get_group(0);
+            const int r = lw / (n_head * n_splits);
+            const int rem0 = lw % (n_head * n_splits);
+            const int h = rem0 / n_splits;
+            const int s = rem0 % n_splits;
+            const int kvh = (h * n_head_kv) / n_head;
+            const int lane = (int)it.get_local_id(0);
+            const sub_group sgg = it.get_sub_group();
+            float * part = partials + ((size_t)r * n_head + h) * n_splits * pstride + (size_t)s * pstride;
+            const int n_kv = counts[r];
+            const int chunk = (n_kv + n_splits - 1) / n_splits;
+            const int t0 = s * chunk;
+            const int t1 = sycl::min(t0 + chunk, n_kv);
+            if (t0 >= t1) {
+                if (lane == 0) {
+                    part[0] = -INFINITY;
+                    part[1] = 0.f;
+                }
+#pragma unroll
+                for (int i = 0; i < HD / 32; i++) {
+                    part[2 + lane + 32 * i] = 0.f;
+                }
+                return;
+            }
+            const int d0 = lane * 4;
+            const int d1 = d0 + HD / 2;
+            const float * qh = qbuf + (size_t)r * qstride + (size_t)h * 2 * head_dim;
+            const sycl::float4 qa = *reinterpret_cast<const sycl::float4 *>(qh + d0);
+            const sycl::float4 qb = *reinterpret_cast<const sycl::float4 *>(qh + d1);
+            const int32_t * selr = sel + (size_t)r * row_stride;
+            sycl::float4 aa(0.f, 0.f, 0.f, 0.f), ab(0.f, 0.f, 0.f, 0.f);
+            float m = -INFINITY, l = 0.f;
+            for (int kk = t0; kk < t1; kk++) {
+                const int sp = selr[kk];
+                const int kb = src_table[sp / kBlockSize];
+                const int ko = sp % kBlockSize;
+                const size_t unit = (size_t)kb * n_head_kv + kvh;
+                const KV * kp = kd::kv_row_data(kp_base, unit, ko, head_dim);
+                const KV * vp = kd::kv_row_data(vp_base, unit, ko, head_dim);
+                const sycl::float4 ka = kd::kv_ld4(kp + d0);
+                const sycl::float4 kb4 = kd::kv_ld4(kp + d1);
+                const sycl::float4 va = kd::kv_ld4(vp + d0);
+                const sycl::float4 vb = kd::kv_ld4(vp + d1);
+                float dot;
+                float vsA = 1.f, vsB = 1.f;
+                if constexpr (SC) {
+                    const auto * ks = kd::kv_row_scales(ksc_base, unit, ko, head_dim);
+                    const auto * vs = kd::kv_row_scales(vsc_base, unit, ko, head_dim);
+                    const float sA = (float)ks[lane / 8];
+                    const float sB = (float)ks[4 + lane / 8];
+                    vsA = (float)vs[lane / 8];
+                    vsB = (float)vs[4 + lane / 8];
+                    dot = kd::dot4(qa, ka) * sA + kd::dot4(qb, kb4) * sB;
+                } else {
+                    dot = kd::dot4(qa, ka) + kd::dot4(qb, kb4);
+                }
+                dot = kd::sg_sum(dot, sgg) * scale;
+                if (dot > m) {
+                    const float corr = sycl::exp(m - dot);
+                    m = dot;
+                    l = l * corr + 1.0f;
+                    aa = kd::fma4(va, vsA, kd::mul4(aa, corr));
+                    ab = kd::fma4(vb, vsB, kd::mul4(ab, corr));
+                } else {
+                    const float e = sycl::exp(dot - m);
+                    l += e;
+                    aa = kd::fma4(va, e * vsA, aa);
+                    ab = kd::fma4(vb, e * vsB, ab);
+                }
+            }
+            if (lane == 0) {
+                part[0] = m;
+                part[1] = l;
+            }
+            *reinterpret_cast<sycl::float4 *>(part + 2 + d0) = aa;
+            *reinterpret_cast<sycl::float4 *>(part + 2 + d1) = ab;
+        });
+    };
+    if (dk == kv_dtype_t::f16) {
+        launch((const sycl::half *)kpool, (const sycl::half *)vpool, nullptr, nullptr);
+    } else {
+        launch((const int8_t *)kpool, (const int8_t *)vpool, (const sycl::half *)kscales,
+               (const sycl::half *)vscales);
+    }
+    return true;
+}
+
 // QSA device indexer: one token's indexer projection.  The host implementation
 // (cpu_qsa_bf16_gemv + head_norm + head_rope) is the oracle; here each output
 // row is one sub-group whose lanes walk the K dimension, then lane 0 writes the

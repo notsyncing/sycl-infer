@@ -1131,9 +1131,20 @@ void engine::qsa_devattn_prefill_run(int a, int dev, int n_tok, int slot, const 
     const int W = std::min(d.cap_wave, n_tok);
     const int nsp_fit = std::min(nsp_max, std::max(8, ((nsp_max + W - 1) / W + 7) / 8 * 8));
     const int nsp = (nsp_env > 0 && nsp_env <= nsp_max) ? nsp_env : nsp_fit;
+    const bool direct_ok = si::env::i32("PF_QSA_DIRECT", 1) != 0 && hd == 256
+                           && kv_k_dtype() == kv_v_dtype()
+                           && (kv_k_dtype() == kv_dtype_t::f16 || kv_k_dtype() == kv_dtype_t::i8);
     for (int w = 0; w < n_tok; w += W) {
         const int T = std::min(W, n_tok - w);
         qsa_sinfo_multi_launch(q, x.sinfo, d.dcounts + w, T);
+        if (direct_ok
+            && qsa_attn_direct_launch(q, qbuf + (size_t)w * qstride, kp, vp, ksc, vsc, part, src,
+                                      d.dsel + (size_t)w * d.cap_keys, d.dcounts + w, d.cap_keys, nh, nkv, hd, nsp,
+                                      T, hp.attn_scale)) {
+            cbe.attn_combine(part, qbuf + (size_t)w * qstride, attn_out + (size_t)w * nh * hd, x.sinfo, nh, hd,
+                             nsp, T, 1);
+            continue;
+        }
         qsa_gather_rows_launch(q, kp, vp, src, d.dsel + (size_t)w * d.cap_keys, d.dcounts + w, d.cap_keys,
                                d.cap_blocks, T, nkv, hd, kBlockSize, d.ck, d.cv, ksc, vsc, d.cks, d.cvs,
                                (int)kv_dtype_row_bytes(kv_k_dtype(), hd), (int)kv_dtype_row_bytes(kv_v_dtype(), hd),
@@ -1195,9 +1206,20 @@ void engine::qsa_devattn_prefill_run_dev(int a, int dev, int n_tok, int slot, co
     const int W = std::min(d.cap_wave, n_tok);
     const int nsp_fit = std::min(nsp_max, std::max(8, ((nsp_max + W - 1) / W + 7) / 8 * 8));
     const int nsp = (nsp_env > 0 && nsp_env <= nsp_max) ? nsp_env : nsp_fit;
+    const bool direct_ok = si::env::i32("PF_QSA_DIRECT", 1) != 0 && hd == 256
+                           && kv_k_dtype() == kv_v_dtype()
+                           && (kv_k_dtype() == kv_dtype_t::f16 || kv_k_dtype() == kv_dtype_t::i8);
     for (int w = 0; w < n_tok; w += W) {
         const int T = std::min(W, n_tok - w);
         qsa_sinfo_multi_launch(q, x.sinfo, d.dcounts + w, T);
+        if (direct_ok
+            && qsa_attn_direct_launch(q, qbuf + (size_t)w * qstride, kp, vp, ksc, vsc, part, src,
+                                      d.dsel + (size_t)w * d.cap_keys, d.dcounts + w, d.cap_keys, nh, nkv, hd, nsp,
+                                      T, hp.attn_scale)) {
+            cbe.attn_combine(part, qbuf + (size_t)w * qstride, attn_out + (size_t)w * nh * hd, x.sinfo, nh, hd, nsp,
+                             T, 1);
+            continue;
+        }
         qsa_gather_rows_launch(q, kp, vp, src, d.dsel + (size_t)w * d.cap_keys, d.dcounts + w, d.cap_keys,
                                d.cap_blocks, T, nkv, hd, kBlockSize, d.ck, d.cv, ksc, vsc, d.cks, d.cvs,
                                (int)kv_dtype_row_bytes(kv_k_dtype(), hd), (int)kv_dtype_row_bytes(kv_v_dtype(), hd),

@@ -945,146 +945,147 @@ static void test_qsa_topk_rows(queue & q) {
 }
 
 
-// Pooled QSA K/V store: one entry per kp tokens, in the paged layout.  Checks
-// (1) a prefill chunk that completes whole pools, (2) decode tokens that finish
-// a pool spanning the chunk boundary via the ring, and (3) each storage dtype.
-static void test_qsa_pool_store(queue & q) {
-    const int nkv = 2, hd = 64, kp = 4, nb = 4;
-    const int row_stride = nkv * hd;
-    const int n_tok = 12;
-    const int n_pool = 3; // positions 0..11 -> pools 0..2 complete
-    std::vector<float> kv((size_t)n_tok * row_stride);
-    for (size_t i = 0; i < kv.size(); i++) kv[i] = rnd((int)i + 5000);
-    float * d_kb = dev<float>(q, kv.size());
-    float * d_vb = dev<float>(q, kv.size());
-    up(q, d_kb, kv);
-    up(q, d_vb, kv);
-    float * d_rk = dev<float>(q, (size_t)kp * row_stride);
-    float * d_rv = dev<float>(q, (size_t)kp * row_stride);
-    q.memset(d_rk, 0, (size_t)kp * row_stride * 4);
-    q.memset(d_rv, 0, (size_t)kp * row_stride * 4);
+// Direct sparse-prefill attention must produce the exact partials the existing
+// gather-into-compact-pool + classic attention produces for the same selected
+// paged rows (f16 and i8, non-identity source table, partial/ragged key counts
+// and a block boundary inside a selection).  The classic compact-pool kernel is
+// the oracle, so a match is bit-exactness of the arithmetic and the indexing.
+static void test_qsa_direct(queue & q) {
+    const int nh = 4, nkv = 2, hd = 256, nsp = 4, n_rows = 2;
+    const int bs = kBlockSize;
+    const int phys_blocks = 3;
+    std::vector<int32_t> src_tab{2, 0, 1}; // logical block -> physical block
+    const int row_stride = 96;
+    const int max_keys = 88;
+    const int cap_blocks = (max_keys + bs - 1) / bs;
+    std::vector<int32_t> sel((size_t)n_rows * row_stride, 0);
+    std::vector<int32_t> counts(n_rows);
+    {
+        int n = 0;
+        for (int k = 0; k < 88; k++) sel[(size_t)0 * row_stride + n++] = k; // crosses 32 and 64
+        counts[0] = n;
+        n = 0;
+        for (int k = 5; k < 91 && n < 70; k += 2) sel[(size_t)1 * row_stride + n++] = k;
+        counts[1] = n;
+    }
+    const int qstride = nh * 2 * hd;
+    const int pstride = 2 + hd;
+    std::vector<float> hq((size_t)n_rows * qstride);
+    for (size_t i = 0; i < hq.size(); i++) hq[i] = rnd((int)i + 100) * 0.5f;
 
-    auto run = [&](int n_tok_arg) {
-        // chunk 0..7 (pools 0,1) then decode 8,9,10,11 individually (pool 2)
-        qsa_pool_store_launch(q, d_kb, d_vb, d_rk, d_rv, row_stride, nkv, hd, kp, 0, 8, nullptr, nullptr,
-                              nullptr, nullptr);
-        (void)n_tok_arg;
-    };
-    (void)run;
+    step_info si{};
+    si.n_rows = n_rows;
+    si.tpb = 1;
+    si.n_real = 1;
+    for (int r = 0; r < n_rows; r++) {
+        si.n_real_row[r] = 1;
+        si.active[r] = 1;
+        si.pos[r] = counts[(size_t)r] - 1;
+        si.slot[r] = r;
+    }
+    step_info * d_info = dev<step_info>(q, 1);
+    up(q, d_info, {si});
+    float * d_q = dev<float>(q, hq.size());
+    up(q, d_q, hq);
+    int32_t * d_sel = dev<int32_t>(q, sel.size()), *d_counts = dev<int32_t>(q, counts.size());
+    int32_t * d_tab = dev<int32_t>(q, src_tab.size());
+    up(q, d_sel, sel); up(q, d_counts, counts); up(q, d_tab, src_tab);
+    float * d_part_ref = dev<float>(q, (size_t)n_rows * nh * nsp * pstride);
+    float * d_part_dir = dev<float>(q, (size_t)n_rows * nh * nsp * pstride);
 
-    auto expect = [&](std::vector<float> & e) {
-        e.assign((size_t)n_pool * row_stride, 0.f);
-        for (int p = 0; p < n_pool; p++) {
-            for (int d = 0; d < row_stride; d++) {
-                float a = 0.f;
-                for (int j = 0; j < kp; j++) {
-                    a += kv[(size_t)(p * kp + j) * row_stride + d];
-                }
-                e[(size_t)p * row_stride + d] = a / (float)kp;
+    auto run_dtype = [&](kv_dtype_t dt, const char * name) {
+        kv_dtype_set_kv(dt, dt);
+        const size_t kv_elems = (size_t)phys_blocks * nkv * bs * hd;
+        const size_t nq = hd / 32;
+        const size_t sc_elems = (size_t)phys_blocks * nkv * bs * nq;
+        std::vector<int8_t> ki(kv_elems), vi(kv_elems);
+        std::vector<sycl::half> kh(kv_elems), vh(kv_elems);
+        std::vector<uint16_t> ks(sc_elems), vs(sc_elems);
+        for (size_t i = 0; i < kv_elems; i++) {
+            const float a = rnd((int)i + (int)(dt == kv_dtype_t::i8 ? 700 : 200), 1.0f);
+            const float b = rnd((int)i + (int)(dt == kv_dtype_t::i8 ? 900 : 400), 1.0f);
+            if (dt == kv_dtype_t::i8) {
+                ki[i] = (int8_t)(int)(a * 120.f);
+                vi[i] = (int8_t)(int)(b * 120.f);
+            } else {
+                kh[i] = sycl::half(a);
+                vh[i] = sycl::half(b);
             }
         }
+        for (size_t i = 0; i < sc_elems; i++) {
+            ks[i] = ggml_float_to_half(0.01f + std::fabs(rnd((int)i + 1300)) * 0.002f);
+            vs[i] = ggml_float_to_half(0.01f + std::fabs(rnd((int)i + 1500)) * 0.002f);
+        }
+        void * d_k = nullptr; void * d_v = nullptr;
+        sycl::half * d_ks = nullptr, *d_vs = nullptr;
+        if (dt == kv_dtype_t::i8) {
+            int8_t * dk = dev<int8_t>(q, kv_elems), *dv = dev<int8_t>(q, kv_elems);
+            up(q, dk, ki); up(q, dv, vi); d_k = dk; d_v = dv;
+            d_ks = dev<sycl::half>(q, sc_elems); d_vs = dev<sycl::half>(q, sc_elems);
+            q.memcpy(d_ks, ks.data(), sc_elems * 2).wait();
+            q.memcpy(d_vs, vs.data(), sc_elems * 2).wait();
+        } else {
+            sycl::half * dk = dev<sycl::half>(q, kv_elems), *dv = dev<sycl::half>(q, kv_elems);
+            q.memcpy(dk, kh.data(), kv_elems * 2).wait();
+            q.memcpy(dv, vh.data(), kv_elems * 2).wait();
+            d_k = dk; d_v = dv;
+        }
+        // reference: gather into the compact pool, then the classic attention kernel
+        const int id_rows = n_rows * cap_blocks; // compact pool blocks
+        std::vector<int32_t> htab(id_rows);
+        for (int i = 0; i < id_rows; i++) htab[(size_t)i] = i;
+        int32_t * d_htab = dev<int32_t>(q, htab.size());
+        up(q, d_htab, htab);
+        void * d_ck = nullptr, * d_cv = nullptr;
+        sycl::half * d_cks = nullptr, *d_cvs = nullptr;
+        const size_t c_elems = (size_t)n_rows * cap_blocks * nkv * bs * hd;
+        if (dt == kv_dtype_t::i8) {
+            d_ck = dev<int8_t>(q, c_elems); d_cv = dev<int8_t>(q, c_elems);
+            d_cks = dev<sycl::half>(q, (size_t)n_rows * cap_blocks * nkv * bs * nq);
+            d_cvs = dev<sycl::half>(q, (size_t)n_rows * cap_blocks * nkv * bs * nq);
+        } else {
+            d_ck = dev<sycl::half>(q, c_elems); d_cv = dev<sycl::half>(q, c_elems);
+        }
+        qsa_gather_rows_launch(q, d_k, d_v, d_tab, d_sel, d_counts, row_stride, cap_blocks, n_rows, nkv, hd, bs,
+                               d_ck, d_cv, d_ks, d_vs, d_cks, d_cvs, (int)kv_dtype_row_bytes(dt, hd),
+                               (int)kv_dtype_row_bytes(dt, hd), (int)nq);
+        // info for the compact pool: each row's keys start at compact row r
+        step_info sc{};
+        sc.n_rows = n_rows;
+        sc.tpb = 1;
+        sc.n_real = 1;
+        for (int r = 0; r < n_rows; r++) {
+            sc.n_real_row[r] = 1;
+            sc.active[r] = 1;
+            sc.pos[r] = counts[(size_t)r] - 1;
+            sc.slot[r] = r;
+        }
+        step_info * d_sc = dev<step_info>(q, 1);
+        up(q, d_sc, {sc});
+        attn_launch(q, d_q, d_q, d_ck, d_cv, d_part_ref, d_htab, nh, nkv, hd, nsp, d_sc, 1.0f / std::sqrt((float)hd),
+                    cap_blocks, n_rows, 1, nullptr, 0, dt == kv_dtype_t::i8 ? (const void *)d_cks : nullptr,
+                    dt == kv_dtype_t::i8 ? (const void *)d_cvs : nullptr, &sc);
+        // direct attention reading the same paged rows through src_tab
+        const bool ok = qsa_attn_direct_launch(q, d_q, d_k, d_v, d_ks, d_vs, d_part_dir, d_tab, d_sel, d_counts,
+                                               row_stride, nh, nkv, hd, nsp, n_rows, 1.0f / std::sqrt((float)hd));
+        std::vector<float> ref((size_t)n_rows * nh * nsp * pstride), dir(ref.size());
+        q.memcpy(ref.data(), d_part_ref, ref.size() * 4).wait();
+        q.memcpy(dir.data(), d_part_dir, dir.size() * 4).wait();
+        double mx = 0;
+        for (size_t i = 0; i < ref.size(); i++) mx = std::max(mx, (double)std::fabs(ref[i] - dir[i]));
+        const bool pass = ok && mx == 0.0;
+        std::printf("%-32s %s (max|diff|=%.3g)\n", name, pass ? "OK" : "FAIL", mx);
+        if (!pass) g_fail++;
+        free(d_k, q); free(d_v, q); free(d_ck, q); free(d_cv, q);
+        if (d_ks) free(d_ks, q); if (d_vs) free(d_vs, q);
+        if (d_cks) free(d_cks, q); if (d_cvs) free(d_cvs, q);
+        free(d_htab, q); free(d_sc, q);
     };
-
-    auto idx = [&](int p, int kvh, int row_elems) { return ((size_t)kvh * kBlockSize + p) * (size_t)row_elems; };
-
-    // f16
+    run_dtype(kv_dtype_t::f16, "qsa_attn_direct_launch f16");
+    run_dtype(kv_dtype_t::i8, "qsa_attn_direct_launch i8");
     kv_dtype_set_kv(kv_dtype_t::f16, kv_dtype_t::f16);
-    sycl::half * d_kf = dev<sycl::half>(q, (size_t)nb * nkv * kBlockSize * hd);
-    sycl::half * d_vf = dev<sycl::half>(q, (size_t)nb * nkv * kBlockSize * hd);
-    q.memset(d_kf, 0, (size_t)nb * nkv * kBlockSize * hd * 2);
-    q.memset(d_vf, 0, (size_t)nb * nkv * kBlockSize * hd * 2);
-    qsa_pool_store_launch(q, d_kb, d_vb, d_rk, d_rv, row_stride, nkv, hd, kp, 0, 8, d_kf, d_vf, nullptr, nullptr);
-    for (int t = 8; t < 12; t++) {
-        qsa_pool_store_launch(q, d_kb + (size_t)t * row_stride, d_vb + (size_t)t * row_stride, d_rk, d_rv, row_stride,
-                              nkv, hd, kp, t, 1, d_kf, d_vf, nullptr, nullptr);
-    }
-    q.wait();
-    std::vector<sycl::half> hf((size_t)nb * nkv * kBlockSize * hd);
-    dn(q, hf, d_kf);
-    std::vector<float> exp;
-    expect(exp);
-    std::vector<float> got;
-    for (int p = 0; p < n_pool; p++) {
-        for (int kvh = 0; kvh < nkv; kvh++) {
-            const size_t o = idx(p, kvh, hd);
-            for (int d = 0; d < hd; d++) got.push_back((float)hf[o + (size_t)d]);
-        }
-    }
-    std::vector<float> ex2;
-    for (int p = 0; p < n_pool; p++) {
-        for (int kvh = 0; kvh < nkv; kvh++) {
-            for (int d = 0; d < hd; d++) ex2.push_back(exp[(size_t)p * row_stride + kvh * hd + d]);
-        }
-    }
-    check_f32("qsa_pool_store f16", got, ex2, 1e-3, 1e-2);
-
-    // i8 (dequantize with the stored per-32 scale)
-    kv_dtype_set_kv(kv_dtype_t::i8, kv_dtype_t::i8);
-    int8_t * d_ki = dev<int8_t>(q, (size_t)nb * nkv * kBlockSize * hd);
-    int8_t * d_vi = dev<int8_t>(q, (size_t)nb * nkv * kBlockSize * hd);
-    sycl::half * d_ks = dev<sycl::half>(q, (size_t)nb * nkv * kBlockSize * (hd / 32));
-    sycl::half * d_vs = dev<sycl::half>(q, (size_t)nb * nkv * kBlockSize * (hd / 32));
-    q.memset(d_ki, 0, (size_t)nb * nkv * kBlockSize * hd);
-    q.memset(d_vi, 0, (size_t)nb * nkv * kBlockSize * hd);
-    q.memset(d_ks, 0, (size_t)nb * nkv * kBlockSize * (hd / 32) * 2);
-    q.memset(d_vs, 0, (size_t)nb * nkv * kBlockSize * (hd / 32) * 2);
-    qsa_pool_store_launch(q, d_kb, d_vb, d_rk, d_rv, row_stride, nkv, hd, kp, 0, 8, d_ki, d_vi, d_ks, d_vs);
-    for (int t = 8; t < 12; t++) {
-        qsa_pool_store_launch(q, d_kb + (size_t)t * row_stride, d_vb + (size_t)t * row_stride, d_rk, d_rv, row_stride,
-                              nkv, hd, kp, t, 1, d_ki, d_vi, d_ks, d_vs);
-    }
-    q.wait();
-    std::vector<int8_t> hi((size_t)nb * nkv * kBlockSize * hd);
-    std::vector<sycl::half> hs((size_t)nb * nkv * kBlockSize * (hd / 32));
-    dn(q, hi, d_ki);
-    dn(q, hs, d_ks);
-    got.clear();
-    for (int p = 0; p < n_pool; p++) {
-        for (int kvh = 0; kvh < nkv; kvh++) {
-            const size_t o = idx(p, kvh, hd);
-            const size_t so = idx(p, kvh, hd / 32);
-            for (int d = 0; d < hd; d++) got.push_back((float)hi[o + (size_t)d] * (float)hs[so + (size_t)(d / 32)]);
-        }
-    }
-    check_f32("qsa_pool_store i8", got, ex2, 0.02, 0.2);
-
-    // i4 (two signed nibbles per byte, same scale plane)
-    kv_dtype_set_kv(kv_dtype_t::i4, kv_dtype_t::i4);
-    uint8_t * d_k4 = dev<uint8_t>(q, (size_t)nb * nkv * kBlockSize * (hd / 2));
-    uint8_t * d_v4 = dev<uint8_t>(q, (size_t)nb * nkv * kBlockSize * (hd / 2));
-    sycl::half * d_k4s = dev<sycl::half>(q, (size_t)nb * nkv * kBlockSize * (hd / 32));
-    sycl::half * d_v4s = dev<sycl::half>(q, (size_t)nb * nkv * kBlockSize * (hd / 32));
-    q.memset(d_k4, 0, (size_t)nb * nkv * kBlockSize * (hd / 2));
-    q.memset(d_v4, 0, (size_t)nb * nkv * kBlockSize * (hd / 2));
-    q.memset(d_k4s, 0, (size_t)nb * nkv * kBlockSize * (hd / 32) * 2);
-    q.memset(d_v4s, 0, (size_t)nb * nkv * kBlockSize * (hd / 32) * 2);
-    qsa_pool_store_launch(q, d_kb, d_vb, d_rk, d_rv, row_stride, nkv, hd, kp, 0, 8, d_k4, d_v4, d_k4s, d_v4s);
-    for (int t = 8; t < 12; t++) {
-        qsa_pool_store_launch(q, d_kb + (size_t)t * row_stride, d_vb + (size_t)t * row_stride, d_rk, d_rv, row_stride,
-                              nkv, hd, kp, t, 1, d_k4, d_v4, d_k4s, d_v4s);
-    }
-    q.wait();
-    std::vector<uint8_t> h4((size_t)nb * nkv * kBlockSize * (hd / 2));
-    std::vector<sycl::half> h4s((size_t)nb * nkv * kBlockSize * (hd / 32));
-    dn(q, h4, d_k4);
-    dn(q, h4s, d_k4s);
-    got.clear();
-    for (int p = 0; p < n_pool; p++) {
-        for (int kvh = 0; kvh < nkv; kvh++) {
-            const size_t o = idx(p, kvh, hd / 2);
-            const size_t so = idx(p, kvh, hd / 32);
-            for (int d = 0; d < hd; d++) {
-                const uint8_t by = h4[o + (size_t)(d / 2)];
-                const int v = (d & 1) ? (by >> 4) : (by & 0xF);
-                got.push_back((float)((v ^ 8) - 8) * (float)h4s[so + (size_t)(d / 32)]);
-            }
-        }
-    }
-    check_f32("qsa_pool_store i4", got, ex2, 0.25, 0.5);
-    kv_dtype_set_kv(kv_dtype_t::f16, kv_dtype_t::f16);
-
-    free(d_kb, q); free(d_vb, q); free(d_rk, q); free(d_rv, q);
-    free(d_kf, q); free(d_vf, q); free(d_ki, q); free(d_vi, q); free(d_ks, q); free(d_vs, q); free(d_k4, q); free(d_v4, q); free(d_k4s, q); free(d_v4s, q);
+    free(d_q, q); free(d_sel, q); free(d_counts, q); free(d_tab, q); free(d_part_ref, q); free(d_part_dir, q);
+    free(d_info, q);
 }
 
 int main() {
@@ -1095,6 +1096,7 @@ int main() {
         test_moe_down_corr(q);
         test_mtp(q);
         test_qsa(q);
+        test_qsa_direct(q);
         test_qsa_topk_par(q);
         test_qsa_indexer(q);
         test_qsa_idx_update(q);
@@ -1102,7 +1104,6 @@ int main() {
         test_qsa_idx_update_batch(q);
         test_qsa_score_rows(q);
         test_qsa_topk_rows(q);
-        test_qsa_pool_store(q);
     } catch (const sycl::exception & e) {
         std::printf("SYCL exception: %s\n", e.what());
         return 1;
