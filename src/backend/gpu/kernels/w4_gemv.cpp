@@ -347,9 +347,11 @@ static void i8_grp_gemv_rows_multi_impl(queue & q, const i8_grp_seg * segs, cons
             const i8_grp_seg & S = seg_v[si];
             const int n = rem;
             // g-major scale staging for this row (the plane is [K/32][n_rows] of
-            // its own segment), then the same group loop as the M=1 GEMV.
+            // its own segment, or a row slice of a larger store with wsc_stride),
+            // then the same group loop as the M=1 GEMV.
+            const int wsc_stride = S.wsc_stride > 0 ? S.wsc_stride : S.n_rows;
             for (int g = lane; g < ng; g += 32) {
-                meta[g] = S.wsc[(size_t)g * S.n_rows + n];
+                meta[g] = S.wsc[(size_t)g * wsc_stride + n];
             }
             it.barrier(sycl::access::fence_space::local_space);
             const int8_t * wrow = S.w8 + (size_t)n * K;

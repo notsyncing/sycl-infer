@@ -445,6 +445,31 @@ static void test_i8grp(queue & q) {
     q.memcpy(gotm.data(), d_out2, gotm.size() * 4).wait();
     check_f32("i8_grp_gemv_rows_multi", gotm, expr, 1e-5, 1e-3);
 
+    // Row slice of a wider scale plane (wsc_stride = 2N): the first N rows of a
+    // full store borrowed through the full store's g-major scale stride (the
+    // split LM head's lower half).
+    {
+        const int Nfull = 2 * N;
+        std::vector<int8_t> wfull((size_t)Nfull * K, 0);
+        std::vector<uint16_t> wscfull((size_t)ng * Nfull);
+        std::memcpy(wfull.data(), w.data(), w.size());
+        for (size_t i = 0; i < wscfull.size(); i++) wscfull[i] = ggml_float_to_half(3.0f);
+        for (int g = 0; g < ng; g++) {
+            for (int n = 0; n < N; n++) wscfull[(size_t)g * Nfull + n] = wsc[(size_t)g * N + n];
+        }
+        int8_t * d_wfull = dev<int8_t>(q, wfull.size());
+        uint16_t * d_wscfull = dev<uint16_t>(q, wscfull.size());
+        up(q, d_wfull, wfull); up(q, d_wscfull, wscfull);
+        i8_grp_seg sslice = {d_wfull, d_wscfull, N, d_out2, N, 1.f, nullptr, Nfull};
+        std::vector<float> zero2((size_t)M * N, 0.f);
+        q.memcpy(d_out2, zero2.data(), zero2.size() * 4).wait();
+        i8_grp_gemv_rows_multi_launch(q, &sslice, 1, N, d_xq2, d_asa2, d_xs2, M, K);
+        std::vector<float> gots((size_t)M * N);
+        q.memcpy(gots.data(), d_out2, gots.size() * 4).wait();
+        check_f32("i8_grp_gemv_rows_multi wsc_stride", gots, expr, 1e-5, 1e-3);
+        free(d_wfull, q); free(d_wscfull, q);
+    }
+
     // fused quantizer + GEMV: use the contiguous float row.
     i8_grp_seg qs{d_w, d_wsc, N, d_out, N, 1.f, nullptr};
     float * d_xf = dev<float>(q, x.size());

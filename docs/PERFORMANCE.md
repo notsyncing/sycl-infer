@@ -1071,6 +1071,73 @@ built for model-owned MTP), and generic MTP/verify buffers are not allocated for
 model-owned path.  The ~1 GiB draft weights/KV ring do not fit beside the 1M full-resident
 bank, so the 1M deployment runs without `--mtp`; with a smaller `--ctx` the MTP path is
 available and needs its own re-measurement against this shared-store decode.
+
+#### 5.5.1 Verify head + cycle orchestration (round 13, 2026-12-20)
+
+2x A770, AOT Release `acm-g10`, oneDNN 2026.1, `Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf`
++ `mtp-Qwen4-35B-A3B-Q8_0.gguf` sidecar, layer map `0-16:gpu.0,17-39:gpu.1`, harness
+`dev/bench_mtp2 <gguf> <map> <tokens> <k> 1 1`, env
+`PF_PREFIX_CACHE=0 PF_HEAD_U4=0 PF_MOE_DOWN_I8=0 PF_Q4_MTP_DRAFT=1
+PF_Q4_MTP_DRAFT_FILE=<sidecar> PF_Q4_NOQSA=1 PF_Q4_MTP_TIME=1 PF_Q4_MTP_VTIME=1`.
+The verify head used to run the trunk HC head + the shared 248320x2048 int8 LM head per row
+(one full 508 MB head read per verify row, ~7.7-8.0 ms for n=5) and argmaxed each row with a
+separate kernel launch + 4-byte D2H wait.  It now:
+
+- batches the trunk HC head across the n rows (one `q4_hc_norm`/silu/up/mix; the down GEMV
+  keeps the per-row raw path so each row's `hout` stays bit-identical);
+- reads the LM head once for all n rows through `i8_grp_gemv_rows_multi_launch` (the per-row
+  arithmetic is the M=1 grouped GEMV's, so logits are bit-identical to the old per-row read;
+  `PF_Q4_MTP_HEAD_BATCH=0` restores the old loop);
+- when the decode head split is ready (`policy.head_split`, `PF_Q4_HEAD_SPLIT`), runs device 0's
+  lower `half` rows of its full int8 store and device 1's upper half store in parallel, each
+  writing device-local logits and a per-row partial argmax, and merges on the host with the
+  lowest-index tie rule (`PF_Q4_MTP_HEAD_SPLIT=0` keeps it single-card; the `rows_multi` kernel
+  now honours `i8_grp_seg::wsc_stride` for device 0's row slice);
+- argmaxes all n rows with one `mtp_argmax_launch` call and one D2H copy
+  (`PF_Q4_MTP_ARGMAX_BATCH=0` restores per-call launches); `q4_mtp_verify_argmax` returns the
+  cached token, so the accept loop and bonus lookup have no device work or syncs.
+
+Head A/B at n=5 (same session, `bench_mtp2 ... 32 4 1 1`, `VTIME`): old per-row head
+**7.67-8.02 ms**, single-card batched **2.35-2.42 ms**, split **1.44-1.50 ms**.  `VHEAD`
+(`PF_Q4_MTP_VTIME=2` per-phase waits) at n=5 split: `hc=0.17 gemm=0.84 argmax=0.27 ms` plus
+~0.24 ms for the 40 KB host staging copy + two 5-row activation quantizers.  For n=2 (k=1)
+old 2.83-2.85 -> split 1.20-1.31 ms; n=7 (k=6) split ~1.66 ms.  `save` (conv-window snapshot +
+PLE history + step_info) went 0.35 -> 0.16 ms after merging the two conv copies per layer into
+one contiguous 2-row copy; rollback merges the conv window to one copy for j>=2 and at most two
+for j<=1, and drops its trailing `sync_all` (the copies are enqueued ahead of the next cycle's
+kernels on each in-order queue; the next cycle's residual-row copy on device 0 is the only host
+wait).  Post-verify cycle overhead outside the verify call (`PF_Q4_MTP_TIME=2`, synced attribution,
+k=4 ntok=32: `draft=12.35 verify=72.36 roll=0.19 resid=0.29 cyc=85.19 ms/cycle`): rollback
+0.19 ms/cycle average (0.51 ms on the 3/8 cycles that rolled, device copies included) +
+residual-row copy 0.29 ms; argmax loop 0 ms.  The unsynced `PF_Q4_MTP_TIME=1` roll line
+(0.13-0.29 ms) is host submission only; the copies are queue-ordered ahead of the next cycle.
+
+End-to-end 128 tokens, quiet cells, one process per cell (plain 19.27 ms/token, hash
+`a4b41224c0c044bd`): new default (split head + batched argmax) **k=1 45.31 ms/token**
+(mean accepted drafts 0.79, cycle 68.4 ms), **k=2 39.07** (1.37, 75.1 ms), **k=4 38.34**
+(1.76, 86.6 ms), **k=6 38.87** (2.17, 98.8 ms); steady `cycle/(acc+1)` = 38.2 / 31.7 / 31.4 /
+31.2 ms/token.  Most of the end-to-end cell is prompt prefill + draft prefix commit/init
+(~0.9 s at 128 tokens, sibling-owned) and the verify forward (~70 ms/cycle at n=5, sibling-owned);
+the head+orchestration now contributes ~1.9 ms/cycle.  Stream hashes are identical old-head vs
+new-head at every k: ntok32 **`0a8c25cfff9adc97`** for k=1,2,4,6 (plain `1320547c9f3ede09`),
+ntok128 k=1 `2b9dc975f2675396`, k=2 `028ec57f33cc6c52`, k=4 `faabbaa67164316f`, k=6
+`2e5b72e93f2e648e` (different k gives a different verify batch shape and so different near-tie
+branches).  `PF_Q4_MTP_SELFTEST=1` is byte-identical to the pre-change baseline at every k:
+first divergence from the plain reference is token idx 19 at margin 0.27-0.44 (<2 near tie),
+ok=25 bad=6 near-tie<2: 3-4, max|margin| 7.3-8.5 (branch-continuation tokens after the near
+tie); `PF_Q4_MTP_STATECMP=1` prints the same component diffs as the baseline.
+
+Rejected/deferred: `nat_gemm` fmt=3 for the small-M head (rows_multi is already bit-identical
+and 0.84 ms per half, so re-tuning the GEMM buys little and loses bit-exactness); changing
+`mtp_argmax_launch`'s M>1 work-group width (bit-exact but would retune the 27B/DFlash paths for
+~0.1 ms here); shrinking the 288 KB PLE-history host snapshot (measurement showed `save` is
+dominated by launch submission, not the copy); a one-copy full conv_state snapshot (would need
+a new index layout for <0.05 ms).  Tests: `test_kernel_units_native` all OK including
+`i8_grp_gemv_rows_multi wsc_stride` (`max|diff|=9.537e-07`); `check_kernel_coverage.py`
+248/248 declared kernels covered (only the pre-existing stale `qsa_pool_store_launch` row);
+`check_arch_boundaries.py` OK.  Switches: `PF_Q4_MTP_HEAD_BATCH`, `PF_Q4_MTP_HEAD_SPLIT`,
+`PF_Q4_MTP_ARGMAX_BATCH` (all default on), `PF_Q4_MTP_VTIME=2` for the head breakdown; no new
+device-profile fields (the batched kernels use the existing geometry and card profile).
 ### 5.6 Qwen4-35B-A3B on the Arc 140V (Lunar Lake handheld)
 
 The same 35B `qwen4exp` file on a 31.8 GiB-RAM Lunar Lake iGPU (64 Xe2 EUs, ~28 GiB shared

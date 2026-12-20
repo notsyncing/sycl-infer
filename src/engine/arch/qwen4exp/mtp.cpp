@@ -750,10 +750,20 @@ bool q4_mtp_gpu_init(engine & e, q4_mtp_gpu_state & st, int cap, int dev) {
             e.q4x_.q4_verify_convsave_[(size_t)d] =
                 (float *)gpu_alloc(qd, (size_t)ng * 2 * (size_t)hp.qkv_dim() * sizeof(float));
         }
-        st.vxn0 = gpu_f32(q0, (size_t)st.hc_dim);
-        st.vlo0 = gpu_f32(q0, (size_t)st.low_rank);
-        st.vgate0 = gpu_f32(q0, (size_t)st.hc_dim);
-        st.vlogits = gpu_f32(q0, (size_t)8 * (size_t)st.n_vocab);
+        const int mv = q4_mtp_gpu_state::kMaxVerifyRows;
+        st.vxn0 = gpu_f32(q0, (size_t)mv * (size_t)st.hc_dim);
+        st.vlo0 = gpu_f32(q0, (size_t)mv * (size_t)st.low_rank);
+        st.vgate0 = gpu_f32(q0, (size_t)mv * (size_t)st.hc_dim);
+        st.vhout0 = gpu_f32(q0, (size_t)mv * (size_t)st.n_embd);
+        st.vlogits = gpu_f32(q0, (size_t)mv * (size_t)st.n_vocab);
+        st.varg_buf0 = gpu_i32(q0, 2 * (size_t)mv);
+        st.h_arg_buf0 = (int32_t *)sycl::malloc_host(2 * (size_t)mv * sizeof(int32_t), q0);
+        st.h_vhout_stage = (float *)sycl::malloc_host((size_t)mv * (size_t)st.n_embd * sizeof(float), q0);
+        if (!st.varg_buf0 || !st.h_arg_buf0 || !st.h_vhout_stage) {
+            si::logf("[q4mtp] GPU draft: verify-head staging allocation failed\n");
+            q4_mtp_gpu_free(e, st);
+            return false;
+        }
     }
 
     // Weights (the draft block lives outside model::layers, so nothing else
@@ -811,11 +821,39 @@ bool q4_mtp_gpu_init(engine & e, q4_mtp_gpu_state & st, int cap, int dev) {
     bool head_in_store = false;
     if (dnnl_gemm * D = e.dnnl_for(0)) {
         head_in_store = D->has_weight(e.m.output.data);
+        const int8_t * w8 = nullptr;
+        const uint16_t * wsc = nullptr;
+        int wk = 0, wn = 0;
+        if (D->weight_i8_group_planes(e.m.output.data, &w8, &wsc, &wk, &wn) && w8 && wsc && wk == st.n_embd
+            && wn == st.n_vocab) {
+            st.head_w8 = w8;
+            st.head_wsc = wsc;
+            st.head_i8_ok = true;
+        }
     }
     if (!st.out_head && !head_in_store) {
         si::logf("[q4mtp] GPU draft: the LM head has no device copy\n");
         q4_mtp_gpu_free(e, st);
         return false;
+    }
+    // Split verify head: device 0's lower half of the full int8 store and
+    // device 1's upper half store, each writing device-local logits and a
+    // per-row partial argmax.  Allocated only when the engine's decode head
+    // split is live (same stores, no extra weight memory).
+    if (si::env::i32("PF_Q4_MTP_HEAD_SPLIT", 1) != 0 && e.multi_dev && e.q4x_.q4_head_split_ready_
+        && e.q4x_.q4_head_lo_w8_ && e.q4x_.q4_head_hi_w8_ && st.head_i8_ok && e.dnnl_for(0) && e.dnnl_for(1)
+        && e.backends_.size() >= 2) {
+        const int half = e.q4x_.q4_head_half_;
+        if (half > 0 && half < st.n_vocab) {
+            const int mv = q4_mtp_gpu_state::kMaxVerifyRows;
+            sycl::queue & q1 = e.dev_queue(1);
+            st.vhout1 = gpu_f32(q1, (size_t)mv * (size_t)st.n_embd);
+            st.vlogits_hi = gpu_f32(q1, (size_t)mv * (size_t)(st.n_vocab - half));
+            st.varg_buf1 = gpu_i32(q1, 2 * (size_t)mv);
+            st.h_arg_buf1 = (int32_t *)sycl::malloc_host(2 * (size_t)mv * sizeof(int32_t), q1);
+            st.vhead_half = half;
+            st.vhead_split_ok = st.vhout1 && st.vlogits_hi && st.varg_buf1 && st.h_arg_buf1;
+        }
     }
     q.wait();
     if (devi != 0) {
@@ -871,7 +909,23 @@ void q4_mtp_gpu_free(engine & e, q4_mtp_gpu_state & st) {
     fr(st.vxn0, q0);
     fr(st.vlo0, q0);
     fr(st.vgate0, q0);
+    fr(st.vhout0, q0);
     fr(st.vlogits, q0);
+    fr(st.varg_buf0, q0);
+    fr(st.h_arg_buf0, q0);
+    fr(st.h_vhout_stage, q0);
+    if (e.multi_dev && e.backends_.size() >= 2) {
+        sycl::queue & q1 = e.dev_queue(1);
+        fr(st.vhout1, q1);
+        fr(st.vlogits_hi, q1);
+        fr(st.varg_buf1, q1);
+        fr(st.h_arg_buf1, q1);
+    } else {
+        fr(st.vhout1, q0);
+        fr(st.vlogits_hi, q0);
+        fr(st.varg_buf1, q0);
+        fr(st.h_arg_buf1, q0);
+    }
     fr(st.logits, q0);
     fr(st.argmax, q0);
     for (size_t d = 0; d < e.q4x_.q4_verify_hist_.size(); d++) {
@@ -931,7 +985,8 @@ void q4_mtp_verify(engine & e, q4_mtp_gpu_state & st, const std::vector<int> & t
     const hparams & hp = e.m.hp;
     const int n = (int)toks.size();
     st.vn = n;
-    const bool vt = si::env::flag("PF_Q4_MTP_VTIME");
+    const int vtm = si::env::i32("PF_Q4_MTP_VTIME", 0);
+    const bool vt = vtm != 0;
     const auto tv0 = std::chrono::steady_clock::now();
     const size_t conv_dim = (size_t)hp.qkv_dim();
     const size_t conv_per = (size_t)(hp.conv_k - 1) * conv_dim;
@@ -952,10 +1007,11 @@ void q4_mtp_verify(engine & e, q4_mtp_gpu_state & st, const std::vector<int> & t
                 continue;
             }
             const int gl = e.multi_dev ? e.layer_gdn_local_[(size_t)il] : e.m.gdn_layer_index[(size_t)il];
+            // Rows 1 and 2 of the 3-row window are contiguous in conv_state and
+            // land in csave[gl][0..1] contiguously: one copy instead of two.
             float * src = cst + (size_t)gl * (size_t)e.state_slots_ * conv_per + conv_dim;
-            qd.memcpy(e.q4x_.q4_verify_convsave_[(size_t)d] + (size_t)gl * 2 * conv_dim, src, conv_dim * sizeof(float));
-            qd.memcpy(e.q4x_.q4_verify_convsave_[(size_t)d] + ((size_t)gl * 2 + 1) * conv_dim, src + conv_dim,
-                      conv_dim * sizeof(float));
+            qd.memcpy(e.q4x_.q4_verify_convsave_[(size_t)d] + (size_t)gl * 2 * conv_dim, src,
+                      2 * conv_dim * sizeof(float));
         }
     }
     // PLE history snapshot (host state).
@@ -1037,7 +1093,7 @@ void q4_mtp_verify(engine & e, q4_mtp_gpu_state & st, const std::vector<int> & t
     }
     e.q4x_.q4_verify_on_ = false;
 
-    // Per-row head on the primary device: the trunk HC head + shared LM head.
+    // Head on the primary device: the trunk HC head + shared LM head.
     const qwen4exp_model_extras & MX = q4_model(e.m);
     const int n_embd = st.n_embd, hc = st.hc, hc_dim = st.hc_dim, lr = st.low_rank;
     sycl::queue & q0 = e.dev_queue(0);
@@ -1045,25 +1101,176 @@ void q4_mtp_verify(engine & e, q4_mtp_gpu_state & st, const std::vector<int> & t
     const void * hcd = e.wptr(0, MX.hc_head.down.data);
     const void * hcu = e.wptr(0, MX.hc_head.up.data);
     const float * res0 = e.q4x_.q4b_[0].res;
-    // Per-row head.  A batched M=8 read (one weight pass) was tried and is
-    // both slower (43.7 vs 4.4 ms; the Q8_0 TB=8 path is a generic kernel) and
-    // wrong per row, so the k+1 single-row reads stay.
-    for (int t = 0; t < n; t++) {
-        q4_hc_norm_launch(q0, res0 + (size_t)t * hc_dim, hcn, st.vxn0, 1, n_embd, hc, hp.rms_eps);
-        mtp_gemv(e, st, 0, st.segs0, st.hsegs0, hcd, MX.hc_head.down.type, MX.hc_head.down.K, MX.hc_head.down.N, st.vxn0,
-                 hc_dim, st.vlo0, lr);
-        q4_silu_scale_launch(q0, st.vlo0, lr, 1.0f / (float)hc);
-        q4_up_gemv_launch(q0, hcu, MX.hc_head.up.type, st.vlo0, lr, st.vgate0, hc_dim, 1, lr, hc_dim);
-        q4_hc_mix_launch(q0, st.vxn0, st.vgate0, st.hout0, 1, n_embd, hc);
-        mtp_head_gemv(e, st, st.hout0, n_embd, st.vlogits + (size_t)t * st.n_vocab, st.n_vocab);
+    const bool head_batch = si::env::i32("PF_Q4_MTP_HEAD_BATCH", 1) != 0;
+    const bool argmax_batch = si::env::i32("PF_Q4_MTP_ARGMAX_BATCH", 1) != 0;
+    const int kMaxRows = q4_mtp_gpu_state::kMaxVerifyRows;
+    const bool can_split = head_batch && argmax_batch && st.vhead_split_ok && n <= kMaxRows
+                           && si::env::i32("PF_Q4_MTP_HEAD_SPLIT", 1) != 0;
+    st.vhead_split = false;
+    st.vargmax_valid = false;
+    dnnl_gemm * D0 = e.dnnl_for(0);
+    if (head_batch && st.head_i8_ok && D0 && n <= kMaxRows) {
+        // Batched HC head: norm/silu/mix are per-row independent, the down GEMV
+        // keeps the per-row raw path (bit-identical), the up GEMV's n_tok grid
+        // has unchanged per-(token,row) arithmetic, so every row's hout is
+        // bit-identical to the per-row loop.
+        q4_hc_norm_launch(q0, res0, hcn, st.vxn0, n, n_embd, hc, hp.rms_eps);
+        for (int t = 0; t < n; t++) {
+            mtp_gemv(e, st, 0, st.segs0, st.hsegs0, hcd, MX.hc_head.down.type, MX.hc_head.down.K,
+                     MX.hc_head.down.N, st.vxn0 + (size_t)t * hc_dim, hc_dim, st.vlo0 + (size_t)t * lr, lr);
+        }
+        q4_silu_scale_launch(q0, st.vlo0, n * lr, 1.0f / (float)hc);
+        if (MX.hc_head.up.type == 8) {
+            q4_up_gemv_launch(q0, hcu, MX.hc_head.up.type, st.vlo0, lr, st.vgate0, hc_dim, n, lr, hc_dim);
+        } else {
+            for (int t = 0; t < n; t++) {
+                q4_up_gemv_launch(q0, hcu, MX.hc_head.up.type, st.vlo0 + (size_t)t * lr, lr,
+                                  st.vgate0 + (size_t)t * hc_dim, hc_dim, 1, lr, hc_dim);
+            }
+        }
+        q4_hc_mix_launch(q0, st.vxn0, st.vgate0, st.vhout0, n, n_embd, hc);
+        const auto thc0 = std::chrono::steady_clock::now();
+        if (vtm >= 2) {
+            q0.wait();
+        }
+        const auto thc1 = std::chrono::steady_clock::now();
+
+        // Batched LM head: the grouped-int8 rows_multi kernel reads the 508 MB
+        // head once for all n rows and is bit-identical per row to the M=1
+        // grouped GEMV.  The split form runs device 0's lower half and device
+        // 1's upper half store in parallel and merges per-row partial argmaxes
+        // on the host (lowest-index tie rule: hi only wins if strictly larger).
+        bool split_done = false;
+        auto tgemm0 = thc1;
+        auto tgemm1 = thc1;
+        if (can_split) {
+            const int half = st.vhead_half;
+            const int n_hi = st.n_vocab - half;
+            const size_t hbytes = (size_t)n * (size_t)n_embd * sizeof(float);
+            dnnl_gemm * D1 = e.dnnl_for(1);
+            if (D1) {
+                auto ev_copy = q0.memcpy(st.h_vhout_stage, st.vhout0, hbytes);
+                ev_copy.wait();
+                // Both queues now have the HC head behind them: copy the rows to
+                // device 1 and quantize on each card in parallel.
+                sycl::queue & q1 = e.dev_queue(1);
+                q1.memcpy(st.vhout1, st.h_vhout_stage, hbytes);
+                act_view v0 = D0->quantize(st.vhout0, nullptr, n_embd, 0, n, n_embd, false);
+                act_view v1 = D1->quantize(st.vhout1, nullptr, n_embd, 0, n, n_embd, false);
+                const int8_t * xq0 = D0->act_grp_data(v0);
+                const uint16_t * asa0 = D0->act_grp_scales(v0);
+                const float * xs0 = D0->act_group_sums(v0);
+                const int8_t * xq1 = D1->act_grp_data(v1);
+                const uint16_t * asa1 = D1->act_grp_scales(v1);
+                const float * xs1 = D1->act_group_sums(v1);
+                if (xq0 && asa0 && xs0 && xq1 && asa1 && xs1) {
+                    i8_grp_seg shi{e.q4x_.q4_head_hi_w8_, e.q4x_.q4_head_hi_wsc_, n_hi, st.vlogits_hi, n_hi, 1.0f,
+                                   nullptr, 0};
+                    i8_grp_seg slo{e.q4x_.q4_head_lo_w8_, e.q4x_.q4_head_lo_wsc_, half, st.vlogits, half, 1.0f,
+                                   nullptr, st.n_vocab};
+                    i8_grp_gemv_rows_multi_launch(q1, &shi, 1, n_hi, xq1, asa1, xs1, n, n_embd);
+                    i8_grp_gemv_rows_multi_launch(q0, &slo, 1, half, xq0, asa0, xs0, n, n_embd);
+                    tgemm0 = std::chrono::steady_clock::now();
+                    if (vtm >= 2) {
+                        q0.wait();
+                        q1.wait();
+                    }
+                    tgemm1 = std::chrono::steady_clock::now();
+                    mtp_argmax_launch(q1, st.vlogits_hi, n_hi, st.varg_buf1, (float *)(st.varg_buf1 + kMaxRows),
+                                      n);
+                    auto ev1 = q1.memcpy(st.h_arg_buf1, st.varg_buf1, 2 * (size_t)kMaxRows * sizeof(int32_t));
+                    mtp_argmax_launch(q0, st.vlogits, half, st.varg_buf0, (float *)(st.varg_buf0 + kMaxRows), n);
+                    auto ev0 = q0.memcpy(st.h_arg_buf0, st.varg_buf0, 2 * (size_t)kMaxRows * sizeof(int32_t));
+                    ev0.wait();
+                    ev1.wait();
+                    for (int r = 0; r < n; r++) {
+                        const int i0 = st.h_arg_buf0[r];
+                        const int i1 = st.h_arg_buf1[r];
+                        float f0 = 0.f, f1 = 0.f;
+                        std::memcpy(&f0, (const char *)st.h_arg_buf0 + (size_t)(kMaxRows + r) * sizeof(float),
+                                    sizeof(float));
+                        std::memcpy(&f1, (const char *)st.h_arg_buf1 + (size_t)(kMaxRows + r) * sizeof(float),
+                                    sizeof(float));
+                        st.vargmax[r] = (f1 > f0) ? (i1 + half) : i0;
+                    }
+                    st.vargmax_valid = true;
+                    st.vhead_split = true;
+                    split_done = true;
+                }
+            }
+        }
+        if (!split_done) {
+            act_view v = D0->quantize(st.vhout0, nullptr, n_embd, 0, n, n_embd, false);
+            const int8_t * xq = D0->act_grp_data(v);
+            const uint16_t * asa = D0->act_grp_scales(v);
+            const float * xs = D0->act_group_sums(v);
+            bool gemm_ok = false;
+            if (xq && asa && xs) {
+                i8_grp_seg seg{st.head_w8, st.head_wsc, st.n_vocab, st.vlogits, st.n_vocab, 1.0f, nullptr, 0};
+                i8_grp_gemv_rows_multi_launch(q0, &seg, 1, st.n_vocab, xq, asa, xs, n, n_embd);
+                gemm_ok = true;
+            }
+            if (!gemm_ok) {
+                for (int t = 0; t < n; t++) {
+                    mtp_head_gemv(e, st, st.vhout0 + (size_t)t * n_embd, n_embd,
+                                  st.vlogits + (size_t)t * st.n_vocab, st.n_vocab);
+                }
+            }
+            tgemm0 = std::chrono::steady_clock::now();
+            if (vtm >= 2) {
+                q0.wait();
+            }
+            tgemm1 = std::chrono::steady_clock::now();
+            if (argmax_batch) {
+                mtp_argmax_launch(q0, st.vlogits, st.n_vocab, st.varg_buf0, nullptr, n);
+                auto ev = q0.memcpy(st.h_arg_buf0, st.varg_buf0, (size_t)n * sizeof(int32_t));
+                ev.wait();
+                for (int r = 0; r < n; r++) {
+                    st.vargmax[r] = st.h_arg_buf0[r];
+                }
+                st.vargmax_valid = true;
+            } else {
+                q0.wait();
+            }
+        }
+        if (vtm >= 2) {
+            const auto te = std::chrono::steady_clock::now();
+            auto ms = [](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) {
+                return std::chrono::duration<double, std::milli>(b - a).count();
+            };
+            si::logf("[q4mtp] VHEAD n=%d hc=%.2f gemm=%.2f argmax=%.2f%s\n", n, ms(thc0, thc1), ms(tgemm0, tgemm1),
+                     ms(tgemm1, te), st.vhead_split ? " (split)" : "");
+        }
+    } else {
+        // Per-row head (the pre-batch path; PF_Q4_MTP_HEAD_BATCH=0 A/B).
+        for (int t = 0; t < n; t++) {
+            q4_hc_norm_launch(q0, res0 + (size_t)t * hc_dim, hcn, st.vxn0, 1, n_embd, hc, hp.rms_eps);
+            mtp_gemv(e, st, 0, st.segs0, st.hsegs0, hcd, MX.hc_head.down.type, MX.hc_head.down.K,
+                     MX.hc_head.down.N, st.vxn0, hc_dim, st.vlo0, lr);
+            q4_silu_scale_launch(q0, st.vlo0, lr, 1.0f / (float)hc);
+            q4_up_gemv_launch(q0, hcu, MX.hc_head.up.type, st.vlo0, lr, st.vgate0, hc_dim, 1, lr, hc_dim);
+            q4_hc_mix_launch(q0, st.vxn0, st.vgate0, st.hout0, 1, n_embd, hc);
+            mtp_head_gemv(e, st, st.hout0, n_embd, st.vlogits + (size_t)t * st.n_vocab, st.n_vocab);
+        }
+        if (argmax_batch && n <= kMaxRows) {
+            mtp_argmax_launch(q0, st.vlogits, st.n_vocab, st.varg_buf0, nullptr, n);
+            auto ev = q0.memcpy(st.h_arg_buf0, st.varg_buf0, (size_t)n * sizeof(int32_t));
+            ev.wait();
+            for (int r = 0; r < n; r++) {
+                st.vargmax[r] = st.h_arg_buf0[r];
+            }
+            st.vargmax_valid = true;
+        } else {
+            q0.wait();
+        }
     }
-    q0.wait();
     const auto tv3 = std::chrono::steady_clock::now();
     if (vt) {
         auto ms = [](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) {
             return std::chrono::duration<double, std::milli>(b - a).count();
         };
-        si::logf("[q4mtp] VTIME n=%d save=%.2f fwd=%.2f head=%.2f\n", n, ms(tv0, tv1), ms(tv1, tv2), ms(tv2, tv3));
+        si::logf("[q4mtp] VTIME n=%d save=%.2f fwd=%.2f head=%.2f%s\n", n, ms(tv0, tv1), ms(tv1, tv2), ms(tv2, tv3),
+                 st.vhead_split ? " (split)" : "");
     }
     if (si::env::flag("PF_Q4_MTP_DBG")) {
         std::vector<float> hr((size_t)hc_dim), lg((size_t)st.n_vocab);
@@ -1076,7 +1283,9 @@ void q4_mtp_verify(engine & e, q4_mtp_gpu_state & st, const std::vector<int> & t
             }
         }
         int dv = 0;
-        {
+        if (st.vargmax_valid) {
+            dv = st.vargmax[0];
+        } else {
             mtp_argmax_launch(q0, st.vlogits, st.n_vocab, st.argmax, nullptr, 1);
             q0.memcpy(&dv, st.argmax, sizeof(int)).wait();
         }
@@ -1084,7 +1293,22 @@ void q4_mtp_verify(engine & e, q4_mtp_gpu_state & st, const std::vector<int> & t
     }
 }
 
+static void mtp_verify_fetch_logits(engine & e, q4_mtp_gpu_state & st, int row, float * out) {
+    if (st.vhead_split && st.vlogits_hi) {
+        const int half = st.vhead_half;
+        const int n_hi = st.n_vocab - half;
+        e.dev_queue(0).memcpy(out, st.vlogits + (size_t)row * (size_t)half, (size_t)half * sizeof(float)).wait();
+        e.dev_queue(1).memcpy(out + half, st.vlogits_hi + (size_t)row * (size_t)n_hi, (size_t)n_hi * sizeof(float)).wait();
+    } else {
+        e.dev_queue(0).memcpy(out, st.vlogits + (size_t)row * (size_t)st.n_vocab,
+                              (size_t)st.n_vocab * sizeof(float)).wait();
+    }
+}
+
 int q4_mtp_verify_argmax(engine & e, q4_mtp_gpu_state & st, int row) {
+    if (st.vargmax_valid && row >= 0 && row < q4_mtp_gpu_state::kMaxVerifyRows) {
+        return st.vargmax[row];
+    }
     sycl::queue & q0 = e.dev_queue(0);
     mtp_argmax_launch(q0, st.vlogits + (size_t)row * st.n_vocab, st.n_vocab, st.argmax, nullptr, 1);
     int a = 0;
@@ -1118,15 +1342,18 @@ void q4_mtp_rollback(engine & e, q4_mtp_gpu_state & st, int j, const std::vector
             qd.memcpy(gst + (size_t)gl * (size_t)e.state_slots_ * gdn_per,
                       hist + (size_t)j * (size_t)ng * per + (size_t)gl * per, gdn_per * sizeof(float));
             float * cs = cst + (size_t)gl * (size_t)e.state_slots_ * conv_per;
-            const float * v2 = qsave + (size_t)gl * (size_t)st.vn * conv_dim + (size_t)j * conv_dim;
-            const float * v1 = j >= 1 ? qsave + (size_t)gl * (size_t)st.vn * conv_dim + (size_t)(j - 1) * conv_dim
-                                      : csave + (size_t)gl * 2 * conv_dim + conv_dim;
-            const float * v0 = j >= 2 ? qsave + (size_t)gl * (size_t)st.vn * conv_dim + (size_t)(j - 2) * conv_dim
-                                      : (j == 1 ? csave + (size_t)gl * 2 * conv_dim + conv_dim
-                                                : csave + (size_t)gl * 2 * conv_dim);
-            qd.memcpy(cs, v0, conv_dim * sizeof(float));
-            qd.memcpy(cs + conv_dim, v1, conv_dim * sizeof(float));
-            qd.memcpy(cs + 2 * conv_dim, v2, conv_dim * sizeof(float));
+            const float * qs = qsave + (size_t)gl * (size_t)st.vn * conv_dim;
+            const float * cbase = csave + (size_t)gl * 2 * conv_dim;
+            if (j >= 2) {
+                // [j-2, j-1, j] are contiguous tap rows.
+                qd.memcpy(cs, qs + (size_t)(j - 2) * conv_dim, 3 * conv_dim * sizeof(float));
+            } else if (j == 1) {
+                qd.memcpy(cs, cbase + conv_dim, conv_dim * sizeof(float));
+                qd.memcpy(cs + conv_dim, qs, 2 * conv_dim * sizeof(float));
+            } else {
+                qd.memcpy(cs, cbase, 2 * conv_dim * sizeof(float));
+                qd.memcpy(cs + 2 * conv_dim, qs, conv_dim * sizeof(float));
+            }
         }
     }
     // PLE: restore the pre-verify history, then append the accepted rows.
@@ -1160,7 +1387,11 @@ void q4_mtp_rollback(engine & e, q4_mtp_gpu_state & st, int j, const std::vector
             p[qh.ple_ngram - 2] = toks[(size_t)t];
         }
     }
-    e.sync_all();
+    // No host wait here: the state copies are enqueued on each device's
+    // in-order queue ahead of the next cycle's draft/verify kernels, and the
+    // one host-side dependency in the loop (the residual row copy on device 0)
+    // is a blocking copy queued after them.  A sync_all drained both queues
+    // for nothing.
 }
 
 void q4_mtp_state_save(engine & e, q4_mtp_gpu_state & st) {
@@ -1552,12 +1783,18 @@ std::vector<int> q4_mtp_generate(engine & e, const std::vector<int> & prompt, co
     int cyc = 0, acc = 0, emitted = 1;
     long st_row_ok = 0, st_row_bad = 0, st_row_neartie = 0;
     float st_row_margin = 0.f;
-    const bool tstat = si::env::flag("PF_Q4_MTP_TIME");
+    const int tmode = si::env::i32("PF_Q4_MTP_TIME", 0);
+    const bool tstat = tmode != 0;
+    double t_draft = 0, t_verify = 0, t_roll = 0, t_resid = 0, t_cyc = 0;
+    int n_roll = 0;
+    auto tms = [](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+    };
+    std::vector<float> dh((size_t)hc_dim), rr((size_t)hc_dim);
     while ((int)out.size() < g.max_tokens && pos < e.max_seq - 1) {
         const auto c0 = std::chrono::steady_clock::now();
         cand[0] = tok;
         const float * hp_chain = hprev.data();
-        std::vector<float> dh((size_t)hc_dim);
         for (int i = 0; i < k; i++) {
             const int t = (i == 0) ? tok : cand[(size_t)i];
             cand[(size_t)i + 1] = q4_mtp_gpu_step(e, st, t, hp_chain, pos + i, dh.data());
@@ -1596,9 +1833,15 @@ std::vector<int> q4_mtp_generate(engine & e, const std::vector<int> & prompt, co
             }
             si::logf("  j=%d\n", j);
         }
+        const auto r0 = std::chrono::steady_clock::now();
         if (j < k) {
             q4_mtp_rollback(e, st, j, cand);
+            n_roll++;
+            if (tmode >= 2) {
+                e.sync_all();
+            }
         }
+        const auto r1 = std::chrono::steady_clock::now();
         if (statecmp) {
             q4_mtp_state_save(e, st);
             auto mg = st.sv_gdn;
@@ -1684,8 +1927,7 @@ std::vector<int> q4_mtp_generate(engine & e, const std::vector<int> & prompt, co
                 } else {
                     st_row_bad++;
                     std::vector<float> lr((size_t)st.n_vocab);
-                    e.dev_queue(0).memcpy(lr.data(), st.vlogits + (size_t)r * st.n_vocab,
-                                          (size_t)st.n_vocab * sizeof(float)).wait();
+                    mtp_verify_fetch_logits(e, st, r, lr.data());
                     int b1 = 0, b2 = -1;
                     for (int i = 1; i < st.n_vocab; i++) {
                         if (lr[(size_t)i] > lr[(size_t)b1]) {
@@ -1710,9 +1952,10 @@ std::vector<int> q4_mtp_generate(engine & e, const std::vector<int> & prompt, co
             }
         }
         // The next cycle's draft step 0 needs the trunk residual at pos+j.
-        std::vector<float> rr((size_t)hc_dim);
+        const auto s0 = std::chrono::steady_clock::now();
         e.dev_queue(0).memcpy(rr.data(), e.q4x_.q4b_[0].res + (size_t)j * hc_dim, (size_t)hc_dim * sizeof(float)).wait();
         std::memcpy(hprev.data(), rr.data(), (size_t)hc_dim * sizeof(float));
+        const auto s1 = std::chrono::steady_clock::now();
         acc += j;
         cyc++;
         bool stop = false;
@@ -1729,6 +1972,21 @@ std::vector<int> q4_mtp_generate(engine & e, const std::vector<int> & prompt, co
         }
         pos += j + 1;
         tok = bonus;
+        const auto cend = std::chrono::steady_clock::now();
+        {
+            const double md = tms(c0, c1), mv = tms(c1, c2), mr = tms(r0, r1), ms = tms(s0, s1);
+            const double mc = tms(c0, cend);
+            t_draft += md;
+            t_verify += mv;
+            t_roll += mr;
+            t_resid += ms;
+            t_cyc += mc;
+            if (tstat && cyc % 8 == 0) {
+                const int tok_after = (stop || (int)out.size() >= g.max_tokens) ? emitted : emitted + 1;
+                si::logf("[q4mtp] cycles=%d tok=%d acc=%.2f draft=%.1f verify=%.1f roll=%.1f resid=%.1f cyc=%.1f ms | %.1f ms/token\n",
+                         cyc, tok_after, (double)acc / cyc, md, mv, mr, ms, mc, mc / (double)(j + 1));
+            }
+        }
         if (stop || (int)out.size() >= g.max_tokens) {
             break;
         }
@@ -1737,16 +1995,12 @@ std::vector<int> q4_mtp_generate(engine & e, const std::vector<int> & prompt, co
         if (e.is_eos(tok) || !cb(tok)) {
             break;
         }
-        if (tstat && cyc % 8 == 0) {
-            const double md =
-                std::chrono::duration<double, std::milli>(c1 - c0).count();
-            const double mv = std::chrono::duration<double, std::milli>(c2 - c1).count();
-            si::logf("[q4mtp] cycles=%d tok=%d acc=%.2f draft=%.1f verify=%.1f ms | %.1f ms/token\n", cyc, emitted,
-                     (double)acc / cyc, md, mv, (md + mv) / (double)emitted);
-        }
     }
     if (tstat) {
-        si::logf("[q4mtp] done cycles=%d emitted=%d mean_acc=%.2f\n", cyc, emitted, cyc ? (double)acc / cyc : 0.0);
+        const double c = std::max(cyc, 1);
+        si::logf("[q4mtp] done cycles=%d emitted=%d mean_acc=%.2f draft=%.2f verify=%.2f roll=%.2f resid=%.2f cyc=%.2f ms/cycle roll_ms/cycle=%.2f (n_roll=%d)\n",
+                 cyc, emitted, cyc ? (double)acc / cyc : 0.0, t_draft / c, t_verify / c, t_roll / c, t_resid / c,
+                 t_cyc / c, t_roll / c, n_roll);
     }
     if (selftest) {
         const int n = (int)std::min(out.size(), ref.size());

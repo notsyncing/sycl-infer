@@ -107,10 +107,31 @@ struct q4_mtp_gpu_state {
     int32_t * ids = nullptr, *csr_off = nullptr, *csr_cur = nullptr, *csr_active = nullptr, *csr_pair = nullptr,
               *csr_nact = nullptr, *slot_map = nullptr;
     float * wts = nullptr, *moe_h = nullptr, *moe_acc = nullptr;
-    // verify-head scratch on the primary device (the trunk HC head + LM head)
+    // verify-head scratch on the primary device (the trunk HC head + LM head).
+    // The batched head reads the LM head once for all n verify rows; the split
+    // form runs the lower/upper vocab halves on devices 0/1 and merges the two
+    // per-row partial argmaxes on the host.  kMaxVerifyRows = max MTP k + 1.
+    static constexpr int kMaxVerifyRows = 9;
     float * vxn0 = nullptr, *vlo0 = nullptr, *vgate0 = nullptr;
-    float * vlogits = nullptr; // [8][n_vocab]
-    int vn = 0;                // rows in the current verify
+    float * vhout0 = nullptr;   // [kMaxVerifyRows][n_embd] on dev 0
+    float * vlogits = nullptr;  // [kMaxVerifyRows][n_vocab] full, or [kMaxVerifyRows][half] when split
+    int vn = 0;                 // rows in the current verify
+    // Batch-head planes on the primary device (full grouped-int8 head store).
+    const int8_t * head_w8 = nullptr;
+    const uint16_t * head_wsc = nullptr;
+    bool head_i8_ok = false;
+    // Split verify head (device 1 half store + device-local logits/argmax).
+    float * vhout1 = nullptr;      // [kMaxVerifyRows][n_embd] on dev 1
+    float * vlogits_hi = nullptr;  // [kMaxVerifyRows][n_hi] on dev 1
+    int32_t * varg_buf0 = nullptr; // [2*kMaxVerifyRows] on dev 0: idx then val
+    int32_t * varg_buf1 = nullptr; // [2*kMaxVerifyRows] on dev 1
+    float * h_vhout_stage = nullptr; // host-USM staging for the split activation rows
+    int32_t * h_arg_buf0 = nullptr, *h_arg_buf1 = nullptr;
+    int vhead_half = 0;
+    bool vhead_split = false; // the last verify used the split head
+    bool vhead_split_ok = false;
+    int vargmax[kMaxVerifyRows] = {};
+    bool vargmax_valid = false;
 
     // device weights
     std::vector<void *> owned;
