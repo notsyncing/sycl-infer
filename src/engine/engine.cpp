@@ -382,8 +382,12 @@ engine::engine(const engine_config & cfg)
     // already holds the row on the host, but a speculative path has to download
     // the verify's rows.
     spec_margin_on_ = cfg.spec_margins || si::env::flag("PF_SPEC_MARGIN");
-    // MTP draft length: --mtp N (0/absent = off), PF_MTP as an env override.
+    // MTP draft length: --mtp N / --spec-type mtp (0 = off), PF_MTP as an env
+    // override; -1 means the CLI asked for the profile's measured optimum.
     mtp.mtp_k = cfg.mtp_k;
+    if (mtp.mtp_k < 0) {
+        mtp.mtp_k = mp_ ? mp_->policy.mtp_k : 4;
+    }
     if (const char * em = si::env::str("PF_MTP")) {
         const int v = atoi(em);
         if (v >= 0) {
@@ -395,8 +399,8 @@ engine::engine(const engine_config & cfg)
     // A model-owned MTP (spec.mtp_owned) is not auto-enabled here - it is a
     // near-greedy, short-context, single-stream win that the server disables.
     if (mtp.mtp_k <= 0 && mp_->policy.auto_mtp && mp_->spec.mtp && m.has_mtp) {
-        mtp.mtp_k = 4;
-        si::logf("[mtp] %s: auto-enabled k=4 (auto_mtp, NextN head present)\n", mp_->key);
+        mtp.mtp_k = mp_->policy.mtp_k;
+        si::logf("[mtp] %s: auto-enabled k=%d (auto_mtp, NextN head present)\n", mp_->key, mtp.mtp_k);
     }
     // A model-owned NextN path (spec.mtp_owned) is a declared capability too:
     // its draft/verify lives in the architecture's own forward, so the generic

@@ -82,6 +82,7 @@ const model_profile kQwen4ExpProfile = {
         // fast card takes more host miss traffic.  Explicit --layer-map and
         // --no-expert-link-skew still override.
         .link_aware_bank = true,
+        .mtp_k = 4, // measured optimum (k=4 1.49x at 512 tokens; k=8 slower)
         // Recommended two-GPU auto split by model size (n_embd), same shape as
         // kv_tiers.  35B (n_embd 2048): 17 of 40 layers on gpu.0 = the measured
         // `0-16:gpu.0,17-39:gpu.1`; a naive even split places the PLE layer and

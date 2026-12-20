@@ -332,7 +332,7 @@ int main(int argc, char ** argv) {
     std::string spec_draft;     // DFlash/DFlash2 drafter GGUF
     int spec_nmax = 0;          // draft tokens per cycle (0 = the type's default)
     int spec_dev = 0;           // device partition the draft runs on
-    int mtp_k = -1;             // legacy --mtp length (0/absent = off, env PF_MTP)
+    int mtp_k = -1;             // -1 absent, -2 requested without N (profile default), >=0 explicit N
     std::string cmd;
     bool bad_arg = false;
 
@@ -468,14 +468,10 @@ int main(int argc, char ** argv) {
         } else if (a == "--spec-draft-device") {
             spec_dev = std::atoi(next().c_str());
         } else if (a == "--mtp") {
-            // The draft length is optional: a bare `--mtp` uses the measured
-            // optimum and never swallows the next flag (`--mtp gen ...`).  k=4
-            // minimizes ms/token (a sweep with the u4 draft head over two
-            // prompts gives k=2..8 -> 40.2/38.1/38.1/39.0/40.6/47.6 ms/token on
-            // a technical prompt and 41.1/40.8/43.1/52.7 for k=3/4/6/8 on
-            // another): each extra draft costs ~5.4 ms and each extra verify row
-            // ~5.7 ms, while the marginal acceptance past k=4 is only 0.1-0.2.
-            mtp_k = 4;
+            // The draft length is optional: a bare `--mtp` uses the model
+            // profile's measured optimum and never swallows the next flag
+            // (`--mtp gen ...`); an explicit N still wins.
+            mtp_k = -2;
             if (i + 1 < argc) {
                 const char * nv = argv[i + 1];
                 bool num = nv[0] != '\0';
@@ -623,7 +619,7 @@ int main(int argc, char ** argv) {
                 stype = e;
             }
         }
-        if (mtp_k > 0 && stype.empty()) {
+        if (mtp_k != -1 && stype.empty()) {
             stype = "mtp"; // legacy --mtp
         }
         if (stype == "dflash") {
@@ -640,8 +636,9 @@ int main(int argc, char ** argv) {
         int draft_k = 0;             // dflash2 draft length
         if (stype == "mtp") {
             // --mtp [N] wins (including N = 0 = off); --spec-draft-n-max is the
-            // llama.cpp spelling; bare --spec-type mtp is the measured optimum k=4
-            mtp_len = (mtp_k >= 0) ? mtp_k : (spec_nmax > 0 ? spec_nmax : 4);
+            // llama.cpp spelling; bare --mtp / --spec-type mtp uses the model
+            // profile's measured optimum (-1 sentinel).
+            mtp_len = (mtp_k >= 0) ? mtp_k : (spec_nmax > 0 ? spec_nmax : -1);
         } else if (stype == "dflash2") {
             draft_k = spec_nmax;
         }
@@ -687,11 +684,13 @@ int main(int argc, char ** argv) {
         // already exists).  Opt in with PF_Q4_MTP_QSA=1 until the margin oracle
         // has run on it; without it --mtp keeps the dense, pool-free config.
         const bool mtp_qsa = si::env::flag("PF_Q4_MTP_QSA");
-        if (cmd == "gen" && mtp_len > 0) {
-            setenv("PF_Q4_MTP_DRAFT", "1", 0);
-            char kb[16];
-            snprintf(kb, sizeof(kb), "%d", mtp_len);
-            setenv("PF_Q4_MTP_K", kb, 1);
+        if (cmd == "gen" && mtp_len != 0) {
+            setenv("PF_Q4_MTP_DRAFT", "1", 1);
+            if (mtp_len > 0) {
+                char kb[16];
+                snprintf(kb, sizeof(kb), "%d", mtp_len);
+                setenv("PF_Q4_MTP_K", kb, 1);
+            }
             if (!mtp_qsa) {
                 setenv("PF_Q4_NOQSA", "1", 1);
             }
@@ -749,6 +748,9 @@ int main(int argc, char ** argv) {
             return kExitStartupFailure;
         }
         engine & e = *ep;
+        if (mtp_len < 0) {
+            mtp_len = e.mtp.mtp_k; // -1 = profile default, resolved by the engine
+        }
         {
             const char * isa = cpu_isa_spec();
             if (e.cpu_mode) {

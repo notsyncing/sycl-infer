@@ -149,6 +149,10 @@ struct model_profile {
         // single-stream win, so a server or a long-context run must not get it
         // by default.  An explicit --mtp / PF_MTP always wins.
         bool auto_mtp = false;
+        // Draft tokens per verify cycle for this architecture's MTP path (the
+        // measured optimum).  A model whose speculative win differs overrides
+        // it; explicit --mtp N / PF_MTP / PF_Q4_MTP_K always win.
+        int mtp_k = 4;
         // Recommended two-GPU split for the synthesised map, per model size.
         // The tier is selected by n_embd exactly like kv_tiers (the largest tier
         // with min_embd <= n_embd wins), so one architecture can split its 35B
