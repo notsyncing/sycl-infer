@@ -4508,6 +4508,20 @@ k sweep with the new path (`PF_Q4_MTP_TIME=1`, one process per token count):
 (The 32-token cells include the cold prefill/draft inflation; the 128-token k=4
 row is the comparable cell.)
 
+### Host CPU / memory
+
+* The quant fold removes **one host launch per layer** (the separate
+  `moe_actq_launch`): **-40 launches per verify forward** (40 layers; the
+  extra quant work-groups ride the existing router-logits launch).  At the
+  normal-queue ~5.5 us/launch submission cost recorded in `AGENTS.md`, that
+  is **~0.22 ms/forward of host CPU** accounted; the measured VBENCH
+  -0.28 ms/forward is consistent with the device-side launch/overlap win plus
+  that submission saving.  The multi-token logits grid is the same launch and
+  the same buffers.
+* **VRAM / RAM delta: 0 bytes** — no new device or host allocations, no
+  buffer resizes, no profile fields; `PF_MEM_REPORT` accounting is unchanged
+  and `PF_Q4_VERIFY_RTQ=0` restores the pre-change launch count.
+
 ### Quality
 
 `PF_Q4_MTP_SELFTEST=1 PF_Q4_MTP_STATECMP=1`, k=4, 32 tokens: first divergence
