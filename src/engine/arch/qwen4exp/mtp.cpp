@@ -1663,48 +1663,6 @@ bool q4_mtp_gpu_init(engine & e, q4_mtp_gpu_state & st, int cap, int dev) {
         e.q4x_.q4_verify_hist_.assign((size_t)nd, nullptr);
         e.q4x_.q4_verify_qsave_.assign((size_t)nd, nullptr);
         e.q4x_.q4_verify_convsave_.assign((size_t)nd, nullptr);
-<<<<<<< HEAD
-        for (int d = 0; d < nd; d++) {
-            if ((e.multi_dev ? e.dev_kind_[(size_t)d] : (e.cpu_mode ? 1 : 0)) == 1) {
-                continue;
-            }
-            const int ng = d < (int)e.n_gdn_dev_.size() ? e.n_gdn_dev_[(size_t)d] : 0;
-            if (ng <= 0) {
-                continue;
-            }
-            sycl::queue & qd = e.dev_queue(d);
-            // qsave copies n tokens per layer at stride n (k=8 writes 9 rows),
-            // but the per-token GDN snapshots need only n-1 rows: forward sets
-            // pc_row_slot[t] = t only for t + 1 < n, and rollback uses row j
-            // with j < k <= n-1.  With n_max = kMaxVerifyRows = 9, rows 0..7
-            // are reachable; the ninth row was never written or read (one
-            // full [ng][gdn_per+conv_per] stride wasted per card, 32.9 MB on
-            // each A770 for the 35B split).
-            e.q4x_.q4_verify_hist_[(size_t)d] =
-                (float *)mtp_alloc(e, st, d, (size_t)(q4_mtp_gpu_state::kMaxVerifyRows - 1) * (size_t)ng *
-                                                    (gdn_per + conv_per) * sizeof(float));
-            e.q4x_.q4_verify_qsave_[(size_t)d] =
-                (float *)mtp_alloc(e, st, d, (size_t)ng * (size_t)q4_mtp_gpu_state::kMaxVerifyRows *
-                                                 (size_t)hp.qkv_dim() * sizeof(float));
-            e.q4x_.q4_verify_convsave_[(size_t)d] =
-                (float *)mtp_alloc(e, st, d, (size_t)ng * 2 * (size_t)hp.qkv_dim() * sizeof(float));
-        }
-        const int mv = q4_mtp_gpu_state::kMaxVerifyRows;
-        st.vxn0 = mtp_f32(e, st, 0, (size_t)mv * (size_t)st.hc_dim);
-        st.vlo0 = mtp_f32(e, st, 0, (size_t)mv * (size_t)st.low_rank);
-        st.vgate0 = mtp_f32(e, st, 0, (size_t)mv * (size_t)st.hc_dim);
-        st.vhout0 = mtp_f32(e, st, 0, (size_t)mv * (size_t)st.n_embd);
-        st.vlogits = mtp_f32(e, st, 0, (size_t)mv * (size_t)st.n_vocab);
-        st.varg_buf0 = mtp_i32(e, st, 0, 2 * (size_t)mv);
-        st.h_arg_buf0 = (int32_t *)sycl::malloc_host(2 * (size_t)mv * sizeof(int32_t), q0);
-        st.h_vhout_stage = (float *)sycl::malloc_host((size_t)mv * (size_t)st.n_embd * sizeof(float), q0);
-        if (!st.h_arg_buf0 || !st.h_vhout_stage) {
-            si::logf("[q4mtp] GPU draft: verify-head staging allocation failed\n");
-            q4_mtp_gpu_free(e, st);
-            return false;
-        }
-=======
->>>>>>> 9acefad (qwen4exp: size MTP verify buffers to the request's k+1 rows)
     }
 
     // Weights (the draft block lives outside model::layers, so nothing else
@@ -2152,10 +2110,12 @@ static bool mtp_verify_ensure(engine & e, q4_mtp_gpu_state & st, int rows) {
             if (ng <= 0) {
                 continue;
             }
-            // n rows = k+1: qsave writes n tokens per layer at stride n and the
-            // per-token GDN snapshots need up to n-1 rows.
+            // n rows = k+1: qsave writes n tokens per layer at stride n; the
+            // per-token GDN snapshots need only the n-1 non-final rows
+            // (pc_row_slot[t]=t for t+1<n; rollback reads j<k<=n-1), so one
+            // fewer row avoids ~33 MB/card on the 35B split.
             e.q4x_.q4_verify_hist_[(size_t)d] = (float *)mtp_alloc(
-                    e, st, d, (size_t)mv * (size_t)ng * (gdn_per + conv_per) * sizeof(float));
+                    e, st, d, (size_t)std::max(1, mv - 1) * (size_t)ng * (gdn_per + conv_per) * sizeof(float));
             e.q4x_.q4_verify_qsave_[(size_t)d] = (float *)mtp_alloc(
                     e, st, d, (size_t)ng * (size_t)mv * (size_t)hp.qkv_dim() * sizeof(float));
             e.q4x_.q4_verify_convsave_[(size_t)d] = (float *)mtp_alloc(
