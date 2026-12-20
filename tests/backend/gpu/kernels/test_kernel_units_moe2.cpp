@@ -25,6 +25,15 @@
 using namespace si;
 using namespace sycl;
 
+// Mid-process PF_* flips below compare kernel geometries in one binary; make
+// the device-profile env cache reload per read (test binaries only).
+namespace {
+struct TestEnvReloadInit {
+    TestEnvReloadInit() { setenv("PF_TEST_ENV_RELOAD", "1", 1); }
+};
+TestEnvReloadInit g_env_reload_init;
+} // namespace
+
 static int g_fail = 0;
 static void fail(const char * name, const char * what) {
     std::printf("%-34s FAIL (%s)\n", name, what);
@@ -966,9 +975,140 @@ static void test_grp_q5_siluq(queue & q) {
         if (!okn) g_fail++;
         sycl::free(d_sm, q);
     }
+    // HLOAD on/off comparison: the Q5_K FUSE=2 superblock-hoist branch is
+    // bit-identical to the generic grouped path for every output.
+    {
+        int32_t * d_sm = dalloc<int32_t>(q, E);
+        up(q, d_sm, std::vector<int32_t>{0, 1});
+        float * h0 = dalloc<float>(q, (size_t)np * Nf), *h1 = dalloc<float>(q, (size_t)np * Nf);
+        int8_t * q0 = dalloc<int8_t>(q, (size_t)np * Nf), *q1 = dalloc<int8_t>(q, (size_t)np * Nf);
+        uint16_t * a0 = dalloc<uint16_t>(q, (size_t)np * ng_h), *a1 = dalloc<uint16_t>(q, (size_t)np * ng_h);
+        float * s0 = dalloc<float>(q, (size_t)np * ng_h), *s1 = dalloc<float>(q, (size_t)np * ng_h);
+        setenv("PF_Q4_GUQ5_HLOAD", "0", 1);
+        const bool ok0 = moe_grp_gate_up_q5_siluq_launch(q, d_g, d_u, d_sm, plane, plane, d_off, d_pair, d_act,
+                                                          d_nact, n_expert, n_expert, np, d_xq, d_asa, d_xs, q0,
+                                                          a0, s0, h0, K, Nf, top_k, 13, 13, true);
+        setenv("PF_Q4_GUQ5_HLOAD", "1", 1);
+        const bool ok1 = moe_grp_gate_up_q5_siluq_launch(q, d_g, d_u, d_sm, plane, plane, d_off, d_pair, d_act,
+                                                          d_nact, n_expert, n_expert, np, d_xq, d_asa, d_xs, q1,
+                                                          a1, s1, h1, K, Nf, top_k, 13, 13, true);
+        unsetenv("PF_Q4_GUQ5_HLOAD");
+        std::vector<float> vh0((size_t)np * Nf), vh1((size_t)np * Nf), vs0((size_t)np * ng_h), vs1((size_t)np * ng_h);
+        std::vector<int8_t> vq0((size_t)np * Nf), vq1((size_t)np * Nf);
+        std::vector<uint16_t> va0((size_t)np * ng_h), va1((size_t)np * ng_h);
+        dn(q, vh0, h0); dn(q, vh1, h1); dn(q, vq0, q0); dn(q, vq1, q1);
+        dn(q, va0, a0); dn(q, va1, a1); dn(q, vs0, s0); dn(q, vs1, s1);
+        const bool ok = ok0 && ok1 && same_bytes(vh0, vh1) && same_bytes(vq0, vq1) && same_bytes(va0, va1) &&
+                        same_bytes(vs0, vs1);
+        std::printf("%-34s %s\n", "moe_grp_gate_up_q5_siluq HLOAD", ok ? "OK (bit-exact)" : "FAIL");
+        if (!ok) g_fail++;
+        free(d_sm, q); free(h0, q); free(h1, q); free(q0, q); free(q1, q); free(a0, q); free(a1, q);
+        free(s0, q); free(s1, q);
+    }
     free(d_g, q); free(d_u, q); free(d_off, q); free(d_pair, q); free(d_act, q); free(d_nact, q);
     free(d_xq, q); free(d_asa, q); free(d_xs, q); free(d_rh, q); free(d_fh, q);
     free(d_rxq, q); free(d_fxq, q); free(d_rasa, q); free(d_fasa, q); free(d_rxs, q); free(d_fxs, q);
+}
+
+// Two-row HLOAD down tile (case 62): for a multi-pair decode (verify) tile,
+// exact active rows (2 + trailing 1) must be bit-identical to the one-row
+// HLOAD tile and match the scalar dequant for every pair.
+static void test_grouped_down_hoist_m2(queue & q) {
+    const int K = 512, N = 32, n_expert = 1, n_pairs = 3, ng = K / 32, nsb = K / 256;
+    std::vector<float> x((size_t)n_pairs * K);
+    for (size_t i = 0; i < x.size(); i++) x[i] = rnd((int)i + 3100);
+    std::vector<int8_t> h_xq((size_t)n_pairs * K);
+    std::vector<uint16_t> h_asa((size_t)n_pairs * ng);
+    std::vector<float> h_xs((size_t)n_pairs * ng);
+    for (int p = 0; p < n_pairs; p++) {
+        std::vector<float> xr(x.begin() + (size_t)p * K, x.begin() + (size_t)(p + 1) * K);
+        act a = make_act(xr, K);
+        std::memcpy(h_xq.data() + (size_t)p * K, a.xq.data(), (size_t)K);
+        std::memcpy(h_asa.data() + (size_t)p * ng, a.asa.data(), (size_t)ng * sizeof(uint16_t));
+        std::memcpy(h_xs.data() + (size_t)p * ng, a.xs.data(), (size_t)ng * sizeof(float));
+    }
+    int32_t * d_off = dalloc<int32_t>(q, 2), *d_pair = dalloc<int32_t>(q, n_pairs),
+            *d_act = dalloc<int32_t>(q, 1), *d_nact = dalloc<int32_t>(q, 1), *d_smap = dalloc<int32_t>(q, 1);
+    up(q, d_off, std::vector<int32_t>{0, n_pairs});
+    up(q, d_pair, std::vector<int32_t>{0, 1, 2});
+    up(q, d_act, std::vector<int32_t>{0});
+    up(q, d_nact, std::vector<int32_t>{1});
+    up(q, d_smap, std::vector<int32_t>{0});
+    int8_t * d_xq = dalloc<int8_t>(q, h_xq.size());
+    uint16_t * d_asa = dalloc<uint16_t>(q, h_asa.size());
+    float * d_xs = dalloc<float>(q, h_xs.size());
+    up(q, d_xq, h_xq); up(q, d_asa, h_asa); up(q, d_xs, h_xs);
+    float * d_m1 = dalloc<float>(q, (size_t)n_pairs * N), *d_m2 = dalloc<float>(q, (size_t)n_pairs * N);
+
+    for (int dt = 13; dt <= 14; dt++) {
+        std::vector<uint8_t> bank((size_t)N * nsb * (dt == 13 ? sizeof(block_q5_K) : sizeof(block_q6_K)));
+        if (dt == 13) {
+            auto * blk = (block_q5_K *)bank.data();
+            for (size_t i = 0; i < (size_t)N * nsb; i++) {
+                blk[i].d = ggml_float_to_half(0.004f * (float)((i % 5) + 1));
+                blk[i].dmin = ggml_float_to_half(0.001f * (float)((i % 3) + 1));
+                for (int j = 0; j < K_SCALE_SIZE; j++) blk[i].scales[j] = (uint8_t)(0x11 + 7 * j + i);
+                for (int j = 0; j < QK_K / 8; j++) blk[i].qh[j] = (uint8_t)((i * 29 + j * 7) & 0xFF);
+                for (int j = 0; j < QK_K / 2; j++) blk[i].qs[j] = (uint8_t)((i * 37 + j * 11) & 0xFF);
+            }
+        } else {
+            auto * blk = (block_q6_K *)bank.data();
+            for (size_t i = 0; i < (size_t)N * nsb; i++) {
+                blk[i].d = ggml_float_to_half(0.003f * (float)((i % 4) + 1));
+                for (int j = 0; j < QK_K / 2; j++) blk[i].ql[j] = (uint8_t)((i * 41 + j * 13) & 0xFF);
+                for (int j = 0; j < QK_K / 4; j++) blk[i].qh[j] = (uint8_t)((i * 17 + j * 5) & 0xFF);
+                for (int j = 0; j < QK_K / 16; j++) blk[i].scales[j] = (int8_t)((int)((i + j) % 9) - 4);
+            }
+        }
+        const size_t plane = bank.size();
+        uint8_t * d_bank = dalloc<uint8_t>(q, plane);
+        up(q, d_bank, bank);
+        up(q, d_m1, std::vector<float>((size_t)n_pairs * N, -7.f));
+        up(q, d_m2, std::vector<float>((size_t)n_pairs * N, -7.f));
+        // pair_top_k = n_pairs picks the one-row HLOAD tile (61); 1 picks
+        // the two-row multi-pair tile (62) with a trailing one-row tile.
+        const bool ok1 = moe_grp_down_launch(q, d_bank, d_smap, plane, d_off, d_pair, d_act, d_nact, 1, n_expert,
+                                             n_pairs, d_xq, d_asa, d_xs, d_m1, N, N, K, (uint32_t)dt, true, n_pairs);
+        const bool ok2 = moe_grp_down_launch(q, d_bank, d_smap, plane, d_off, d_pair, d_act, d_nact, 1, n_expert,
+                                             n_pairs, d_xq, d_asa, d_xs, d_m2, N, N, K, (uint32_t)dt, true, 1);
+        std::vector<float> g1((size_t)n_pairs * N), g2((size_t)n_pairs * N);
+        dn(q, g1, d_m1); dn(q, g2, d_m2);
+        bool eq = g1.size() == g2.size() && std::memcmp(g1.data(), g2.data(), g1.size() * 4) == 0;
+        // Scalar dequant oracle for every pair/column (pair 2 is the trailing
+        // M=2 remainder tile).
+        std::vector<float> w((size_t)N * K);
+        for (int n = 0; n < N; n++) {
+            for (int sb = 0; sb < nsb; sb++) {
+                if (dt == 13) {
+                    dequantize_block_q5_K((const block_q5_K *)bank.data() + (size_t)n * nsb + (size_t)sb,
+                                          w.data() + (size_t)n * K + (size_t)sb * 256);
+                } else {
+                    dequantize_block_q6_K((const block_q6_K *)bank.data() + (size_t)n * nsb + (size_t)sb,
+                                          w.data() + (size_t)n * K + (size_t)sb * 256);
+                }
+            }
+        }
+        for (int p = 0; p < n_pairs && eq; p++) {
+            for (int n = 0; n < N; n++) {
+                double ref = 0.0, scale = 0.0;
+                for (int k = 0; k < K; k++) {
+                    const double a = (double)h_xq[(size_t)p * K + k] *
+                                     (double)ggml_half_to_float(h_asa[(size_t)p * ng + k / 32]);
+                    const double wv = (double)w[(size_t)n * K + k];
+                    ref += a * wv;
+                    scale += std::fabs(a * wv);
+                }
+                const double got = (double)g2[(size_t)p * N + n];
+                const double qerr = std::fabs(got - ref) / std::max(scale, 1e-12);
+                if (qerr > 5e-5) eq = false;
+            }
+        }
+        std::printf("%-34s %s (type %d, %d pairs)\n", "grouped down hoist M=2", ok1 && ok2 && eq ? "OK (bit-exact)" : "FAIL", dt, n_pairs);
+        if (!(ok1 && ok2 && eq)) g_fail++;
+        free(d_bank, q);
+    }
+    free(d_off, q); free(d_pair, q); free(d_act, q); free(d_nact, q); free(d_smap, q);
+    free(d_xq, q); free(d_asa, q); free(d_xs, q); free(d_m1, q); free(d_m2, q);
 }
 
 // ---------------------------------------------------------------------------
@@ -2306,6 +2446,7 @@ int main() {
         test_grouped_gate_up(q);
         test_grouped_gate_up_iq4xs(q);
         test_grouped_down_hoist(q);
+        test_grouped_down_hoist_m2(q);
         test_row_gemv(q);
         test_row_gate_up(q);
         test_gemv_mix_and_kv(q);

@@ -1023,10 +1023,16 @@ bool q4_mtp_gpu_init(engine & e, q4_mtp_gpu_state & st, int cap, int dev) {
                 continue;
             }
             sycl::queue & qd = e.dev_queue(d);
+            // Sized by the verify row ceiling (kMaxVerifyRows = k_max + 1 = 9),
+            // not the pre-k=8 8-row count: qsave copies n tokens per layer at
+            // stride n (k=8 writes 9 rows), and the per-token GDN snapshots
+            // need up to n-1 rows.
             e.q4x_.q4_verify_hist_[(size_t)d] =
-                (float *)mtp_alloc(e, st, d, (size_t)8 * (size_t)ng * (gdn_per + conv_per) * sizeof(float));
+                (float *)mtp_alloc(e, st, d, (size_t)q4_mtp_gpu_state::kMaxVerifyRows * (size_t)ng *
+                                                    (gdn_per + conv_per) * sizeof(float));
             e.q4x_.q4_verify_qsave_[(size_t)d] =
-                (float *)mtp_alloc(e, st, d, (size_t)ng * 8 * (size_t)hp.qkv_dim() * sizeof(float));
+                (float *)mtp_alloc(e, st, d, (size_t)ng * (size_t)q4_mtp_gpu_state::kMaxVerifyRows *
+                                                 (size_t)hp.qkv_dim() * sizeof(float));
             e.q4x_.q4_verify_convsave_[(size_t)d] =
                 (float *)mtp_alloc(e, st, d, (size_t)ng * 2 * (size_t)hp.qkv_dim() * sizeof(float));
         }

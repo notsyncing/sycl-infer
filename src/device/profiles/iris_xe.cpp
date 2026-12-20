@@ -178,6 +178,7 @@ static const profile iris_xe = {
         .cfg_gate = 43,
         .cfg_down = 43,
         .cfg_dec = 0,
+        .cfg_dec_multi = 62, // INHERITED from the A770, unmeasured here
         .flat = 1,
         .flat_dec = 0,
         .dp4a = 1,
@@ -206,6 +207,7 @@ static const profile iris_xe = {
         .rt_fast2 = 1,
         .down_tail = 1,
         .gu_siluq_wg = 512,
+        .guq5_hload = 1, // INHERITED from the A770, unmeasured here
     },
 
     // INHERITED from the A770, unmeasured on this part: PLE device apply, the

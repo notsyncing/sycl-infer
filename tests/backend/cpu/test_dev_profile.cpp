@@ -80,6 +80,7 @@ static void profile_values(const char * who, const dev::profile & p, int row_gem
     // 0 is the measured value: "auto" picks one row per expert for a
     // single-token decode and two for a batched one.
     expect_int((std::string(who) + " moe.cfg_dec").c_str(), p.moe.cfg_dec, 0);
+    expect_int((std::string(who) + " moe.cfg_dec_multi").c_str(), p.moe.cfg_dec_multi, 62);
     expect_int((std::string(who) + " moe.flat").c_str(), p.moe.flat, 1);
     expect_int((std::string(who) + " moe.flat_dec").c_str(), p.moe.flat_dec, 0);
     expect_int((std::string(who) + " moe.dp4a").c_str(), p.moe.dp4a, 1);
@@ -153,6 +154,7 @@ static void decode_profile_values(const char * who, const dev::profile & p, int 
     expect_int((std::string(who) + " moe.rt_fast2").c_str(), p.moe.rt_fast2, 1);
     expect_int((std::string(who) + " moe.down_tail").c_str(), p.moe.down_tail, 1);
     expect_int((std::string(who) + " moe.gu_siluq_wg").c_str(), p.moe.gu_siluq_wg, guq_wg);
+    expect_int((std::string(who) + " moe.guq5_hload").c_str(), p.moe.guq5_hload, 1);
     expect_int((std::string(who) + " decode.i8q_w2").c_str(), p.decode.i8q_w2, 1);
     expect_int((std::string(who) + " decode.i8q_w4").c_str(), p.decode.i8q_w4, 1);
     expect_int((std::string(who) + " decode.i8q_dn").c_str(), p.decode.i8q_dn, 1);

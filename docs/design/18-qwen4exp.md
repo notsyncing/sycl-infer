@@ -2624,9 +2624,7 @@ the split residual to device 0 first; the per-row head runs HC+LM head itself).
 Measured (2x A770, AOT acm-g10, oneDNN 2026.1, `bench_mtp2` external sidecar,
 depth ~40): verify `VTIME` forward 70.1 -> 36.0 ms; k=4 end-to-end 68.58 ->
 24.81 ms/token; VBENCH n=2/3/5/7 = 27.4/30.4/36.0/41.8 ms.  Selftest first
-divergence stays the same near tie at idx 19 for k=1/2/4/6.  k=8 is blocked by
-the pre-existing 8-token verify buffer allocation in `mtp.cpp` init (draft/init
-scope).  Full tables and rejected ideas: `docs/PERFORMANCE.md` round 13.
+divergence stays the same near tie at idx 19 for k=1/2/4/6.  Full tables and rejected ideas: `docs/PERFORMANCE.md` round 13.
 
 ## Round 14 MTP verify GDN + attention (round-2, 35B external sidecar)
 
@@ -2664,3 +2662,27 @@ stream as fuse=0; rollback/state snapshots unchanged (`test_kernel_units_native`
 new M=5/M=2 cases, C2 GEMV bit-exact vs nat_gemm, norm+ssm_out bit-exact).
 Full tables, phase split and rejected ideas (SG=32 wide shapes, C2 for N=2048
 ssm_out, NSP override) are in `docs/PERFORMANCE.md` round 14.
+
+**Round-2 verify routed experts + k=8 (2026-12-20):** `q4_verify_hist_`,
+`q4_verify_qsave_` and `snap.cap_floats` in `mtp.cpp`/`forward.cpp` are sized by
+`kMaxVerifyRows = 9` (they were 8), so k=8 (n=9) now runs instead of failing in
+init (24.52 ms/token at 128 tokens; k=4 remains best at 17.53 ms/token warm /
+19.02 cold with the 162.7 ms sidecar init).  Verify routing is correlated across
+the speculative rows: 40 pairs/layer hit only ~20.25 unique experts (histogram
+over 40 layers: pe1 450, pe2 145, pe3 69, pe4 77, pe5 69).  The grouped-down
+decode path uses the two-row HLOAD tile case 62 (`moe.cfg_dec_multi = 62`, env
+`PF_MOE_CFG_DEC_MULTI`): the case-61 superblock hoist with exact active-row
+branches (two rows per weight load; a trailing single pair takes the M=1 body,
+never padded dp4a).  Multi-pair Q5_K gate/up also selects case 62 and the
+`moe_grp_impl` FUSE=2 branch hoists each bank's superblock words/scales into
+registers (`moe.guq5_hload = 1`, env `PF_Q4_GUQ5_HLOAD`), bit-identical per
+bank to the generic path.  Paired old/new verify `VTIME` forward 35.82-35.96 ->
+34.74-34.75 ms; routed gate/up+down+reduce ablation ~11.4 -> ~10.3 ms; k=4
+128-token steady cycle 45.56 -> 44.52 ms (verify 37.40 -> 36.30, draft 7.70,
+roll 0.22, resid 0.30); selftest/statecmp identical to old config (idx19 near
+tie margin 0.301, rows ok25/bad6 near-tie rows4).  Rejected: row_gemv down/gateup
+for verify (35.8 -> 62 ms; Xe2 shape), CSR-grouped u4 gate/up reuse (35.6 ->
+36.8; L1/L2 already coalesces duplicates), fused gate+up pass (spills, 35.8 ->
+44.7), precomputed-`xs` zero-point term (36.0 -> 36.7), M=4 HLOAD case63 (slower
+than M=2), down-int8 bank (0 layers under full residency; 42.2 GiB set does not
+fit).  Full tables/tests: `docs/PERFORMANCE.md` round-2 section.

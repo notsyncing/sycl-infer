@@ -4049,3 +4049,124 @@ removed in favor of the SG=32 64-WG path; attention split override at depth ~40
 floor 4. "Bit-exact preferred": the C2 projections are bit-exact with nat_gemm;
 the small remaining diffs (conv fma association, norm tree) pass the selftest
 margin oracle with identical streams.
+## Round-2 — qwen4exp 35B MTP verify routed experts + k=8 buffers (2026-12-20)
+
+2x Arc A770 16 GB, AOT Release `acm-g10`, oneDNN 2026.1, external Q8_0 sidecar
+`mtp-Qwen4-35B-A3B-Q8_0.gguf`, model
+`Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf`, map
+`0-16:gpu.0,17-39:gpu.1`, `max_seq=4096 max_slots=1 engram_ram_mb=65536
+prefix_cache=0`, env `PF_PREFIX_CACHE=0 PF_HEAD_U4=0 PF_MOE_DOWN_I8=0
+PF_Q4_MTP_DRAFT=1 PF_Q4_MTP_DRAFT_FILE=<sidecar> PF_Q4_MTP_K=4 PF_Q4_NOQSA=1
+PF_Q4_MTP_TIME=1 PF_Q4_MTP_VTIME=1`, harness `dev/bench_mtp2.cpp`.
+
+**Paired A/B (old = `PF_MOE_CFG_DEC_MULTI=59 PF_Q4_GUQ5_HLOAD=0`, new =
+defaults, 16-token cells interleaved in one locked session):**
+
+| cell | old verify fwd ms | new verify fwd ms |
+|---|---:|---:|
+| pair 1 | 36.80 | 35.96 |
+| pair 2 | 36.44 | 35.97 |
+| pair 3 (fresh interleave) | 35.96 | 34.74 |
+| pair 4 (fresh interleave) | 35.82 | 34.75 |
+
+Verify forward drops ~1.1 ms (35.8-36.0 -> 34.7-34.8 ms, ~3%).  `PF_Q4_ABL_NOEXP`
+ablation (drops gate/up, down and reduce) leaves 24.48-24.53 ms, so routed
+gate/up+down+reduce is ~10.3 ms after vs ~11.4 ms before; shared ~3.7, the rest
+is HC/GDN/attention/PLE/router (sibling scope).  Old/new selftest and statecmp
+are identical: `PF_Q4_MTP_SELFTEST=1` 32 tokens k=4, first divergence at the
+same near tie idx19 margin 0.301 (`ok=25 bad=6`, near-tie rows 4, max|margin|
+8.31, stream 26/32); `PF_Q4_MTP_STATECMP=1` j=2 gdn=0.182689 conv=4.57847
+ple=16.8538 with identical conv rows.  Raw output/mean_acc unchanged (k=4,
+128 tokens: cycles 39, mean_acc 2.36, draft 7.70, verify 36.30, roll 0.22,
+resid 0.30, steady cycle 44.52 ms vs round-13 45.56; verify 37.40 -> 36.30,
+draft 7.67 -> 7.70).
+
+**k sweep with new defaults (`bench_mtp2` one process per ntok, `PF_Q4_VTIME=1`):**
+
+| tokens | k | ms/token | cycles | mean_acc | draft ms/cyc | verify ms/cyc | cyc ms |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 32 | 1 | 38.40 | 17 | 0.88 | 2.08 | 28.34 | 30.73 |
+| 32 | 2 | 30.19 | 13 | 1.54 | 3.81 | 31.00 | 35.22 |
+| 32 | 4 | 26.88 | 8 | 3.00 | 7.32 | 36.27 | 44.00 |
+| 32 | 6 | 29.27 | 8 | 2.88 | 10.87 | 42.35 | 53.82 |
+| 32 | 8 | 32.01 | 8 | 3.12 | 14.34 | 49.73 | 64.65 |
+| 128 | 1 | 23.06 | 73 | 0.74 | 2.14 | 28.32 | 30.83 |
+| 128 | 2 | 19.48 | 56 | 1.29 | 4.00 | 31.03 | 35.49 |
+| 128 | 4 | 17.53 | 39 | 2.36 | 7.70 | 36.30 | 44.52 |
+| 128 | 6 | 21.72 | 42 | 2.10 | 11.35 | 42.17 | 54.15 |
+| 128 | 8 | 24.52 | 40 | 2.17 | 15.11 | 50.01 | 65.78 |
+
+The 128-token cells run k=1,2,4,6,8 in one process, so the sidecar GPU state is
+warm by k=4 (init 0.04 ms).  A cold k=4 128-token cell with `do_plain=1` is
+2434.0 ms -> **19.02 ms/token** (cycles 39, mean_acc 2.36; includes the 162.7 ms
+cold sidecar init and prefill), vs the round-13 cold baseline 2451.7 ms ->
+19.15 ms/token; the difference is the steady cycle gain (~0.9 ms/cycle x 39 =
+~35 ms, within clock drift).  k=4 stays the best k; k=8 now runs (previously
+OOM in `mtp.cpp` init) at 24.52 ms/token and is not competitive.
+
+**What changed**
+
+* **kMaxVerifyRows = 9 buffers** (`mtp.cpp`, `forward.cpp`): `q4_verify_hist_`
+  and `q4_verify_qsave_` were allocated for 8 rows while k=8 needs n=9; the
+  qsave offset is `gl * verify_n_ * cdim`, so the last layer wrote past the
+  allocation (and hist/cap_floats were sized for n<=8).  All three now use
+  `q4_mtp_gpu_state::kMaxVerifyRows`; k=8 runs without OOM and with the same
+  selftest contract.
+* **Two-row HLOAD down tile (case 62)**: `moe_grp_impl`'s HLOAD branch now
+  handles `M==1||M==2` for Q5_K/Q6_K with exact active rows: a full tile runs
+  the two-row body (one weight word load per group serves both rows), a trailing
+  single pair or `np==1` runs the unchanged M=1 body (no padded dp4a).  Case 62
+  is `SI_MOE_TILE3(2,32,1)` and `moe.cfg_dec_multi` selects it when
+  `n_pairs > top_k` (verify and batched decode) on the profile (env
+  `PF_MOE_CFG_DEC_MULTI`: 62 default, 59 legacy, 61 one-row).  Verify routes
+  40 pairs to ~20.25 unique experts, so the old auto case 59 (M=2 generic, no
+  hoist) was doing generic per-group operand loads; the scalar oracle + M1
+  bit-exact unit test is `test_grouped_down_hoist_m2` in
+  `test_kernel_units_moe2`.
+* **Q5_K gate/up FUSE=2 HLOAD** (`moe.guq5_hload=1`, env
+  `PF_Q4_GUQ5_HLOAD`): the case-61 Q5_K fused gate/up (single-token decode) and
+  the multi-pair grouped Q5_K gate/up (verify) hoist the superblock qs/qh/scales
+  arrays per bank into registers; bank 0 then bank 1 run sequentially so the
+  register arrays are shared.  Each row's group/fma order is unchanged; tested
+  bit-exact against `PF_Q4_GUQ5_HLOAD=0` in `test_kernel_units_moe2`.
+* **Profile fields**: `moe.cfg_dec_multi = 62` and `moe.guq5_hload = 1` in
+  `device_profile.h` and all card profiles (A770 measured; Iris Xe/Arc 140V
+  marked inherited), pinned in `test_dev_profile`, with env overrides.
+
+**Rejected (measured; removed from the branch):**
+
+* `moe_row_gemv_*` for verify down / Q5 gate-up: ~62 ms verify forward vs
+  35.8 baseline (the Xe2 coalesced row kernel is slower on A770 at this shape;
+  raw down/gateup also re-read every pair).
+* CSR-grouped `moe_u4_gateup_siluq` work-group reuse: 35.6 -> 36.8 ms vs the
+  per-pair kernel.  Duplicate expert rows are already shared in L1/L2 when the
+  pair work-groups run concurrently; grouping serializes pairs per WG and adds
+  barriers/metadata staging.
+* Fusing gate and up weight passes in one TX1024 loop (`PF_Q4_GU_FUSE_GU`):
+  35.8 -> 44.7 ms, register spill (two weight words + activation words live).
+* Precomputed `xs` zero-point term in HLOAD (`PF_MOE_HLOAD_XS`): 36.0 -> 36.7 ms;
+  lane-0 branch/divergence and global xs load cost more than the removed dp4a.
+* HLOAD `M=4` tile case 63: 35.3 vs 34.5 ms for M=2 (register pressure / fewer
+  work-groups; M=2 is the sweet spot for pe<=2).
+* Down-int8 bank `PF_MOE_DOWN_I8=1`: 0 layers built on this full-residency 35B
+  (needs 42.2 GiB for all layers; not feasible beside the u4 bank on 2x16GB).
+  The per-card down remains raw Q5_K/Q6_K; `test_grouped_down_hoist`/`m2` cover
+  both types.
+
+**Tests / coverage:**
+
+* `test_kernel_units_moe2`: all units OK, including new
+  `grouped down hoist M=2` (type 13/14, 3 pairs, M2+M1 tiles bit-exact vs M1
+  and scalar dequant, max|d|/sum|a*w| <= 5e-5) and
+  `moe_grp_gate_up_q5_siluq HLOAD` bit-exact vs `PF_Q4_GUQ5_HLOAD=0`.
+* `test_moe_grp_q6`, `test_moe_grp_sb128 2 2 256 256` OK; `test_dev_profile`,
+  `test_model_profile`, `test_arch_ops` all OK.
+* `test_decode_vs_prefill` on 35B split map, prompt 32:
+  `prompt=32 gen0=9419 gen1(decode)=198 ref(prefill)=198 margin=5.809549 OK`.
+* `test_sched` on 35B: concurrent admit and section 8 decode batch `20/20 rows
+  moved` OK; only the pre-existing section 7 prefill oracle `same == nseq`
+  (2/4 byte-identical) failed, the same pre-existing 2/4 row recorded in the
+  round-12 audit.
+* `python3 ci/check_arch_boundaries.py` clean; `ci/check_kernel_coverage.py`
+  250/250 declared kernels unit-tested, with only the pre-existing stale
+  `qsa_pool_store_launch` row (not declared) failing as recorded.

@@ -3490,7 +3490,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                 snap.layer_off = (int64_t)gl * (int64_t)perv;
                 snap.gdn_per = (int32_t)gdn_per;
                 snap.conv_per = (int32_t)conv_per;
-                snap.cap_floats = (int64_t)q4x_.q4_verify_n_ * snap.stride + (int64_t)perv;
+                snap.cap_floats = (int64_t)q4_mtp_gpu_state::kMaxVerifyRows * snap.stride;
             } else if (pc_enabled && d_pc_states) {
                 snap.base = d_pc_states;
                 snap.stride = (int64_t)pc_state_floats;

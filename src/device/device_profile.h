@@ -340,6 +340,10 @@ struct profile {
         int cfg_gate;    // PF_MOE_CFG: gate+up tile case
         int cfg_down;    // PF_MOE_CFG_DOWN: down tile case
         int cfg_dec;     // PF_MOE_CFG_DEC: decode tile case, 0 = auto
+        // PF_MOE_CFG_DEC_MULTI: multi-pair decode (MTP verify / batched) tile
+        // case.  62 = the two-row HLOAD tile (case-61 geometry, exact active
+        // rows); 59 keeps the legacy generic M=2 case on unmeasured cards.
+        int cfg_dec_multi;
         int flat;        // PF_MOE_FLAT: row tile in the grid (prefill)
         int flat_dec;    // PF_MOE_FLAT_DEC: the same on a decode step
         int dp4a;        // PF_MOE_DP4A: grouped dp4a expert GEMM (prefill)
@@ -385,6 +389,9 @@ struct profile {
         // (512 = 2 channels per warp, 1024 = 1 channel per warp on cards whose
         // max work-group accepts 1024 threads; PF_Q4_GUQ_WG overrides).
         int gu_siluq_wg;
+        // PF_Q4_GUQ5_HLOAD: hoist the Q5_K superblock words/scale factors in
+        // the Q5_K grouped decode gate/up (FUSE=2 HLOAD branch).
+        int guq5_hload;
     } moe;
 
     // Hardware/driver capabilities and workarounds, as distinct from tunings:

@@ -172,6 +172,7 @@ static const profile arc_a770 = {
         .cfg_gate = 43,
         .cfg_down = 43,
         .cfg_dec = 0,
+        .cfg_dec_multi = 62, // measured on A770 (MTP verify: 40 pairs -> ~20 experts, 55.6% single-pair; case 62 HLOAD M=2 test_decode_vs_prefill/margin oracle)
         .flat = 1,
         .flat_dec = 0,
         .dp4a = 1,
@@ -204,6 +205,7 @@ static const profile arc_a770 = {
         // ms/token, bit-identical stream hash (PF_Q4_GUQ_WG=512 restores the
         // half-occupancy form).
         .gu_siluq_wg = 1024,
+        .guq5_hload = 1, // measured on A770 (MTP verify: 40 pairs -> ~20 experts, 55.6% single-pair; case 62 HLOAD M=2 test_decode_vs_prefill/margin oracle)
     },
 
     // Capabilities/workarounds: all on/trusted on the measured reference card.

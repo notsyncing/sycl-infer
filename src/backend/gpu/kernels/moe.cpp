@@ -3145,7 +3145,8 @@ static void moe_grp_impl(queue & q, const char * w0, const char * w1, size_t pla
                                 }
                             }
                         }
-                    } else if constexpr (HLOAD && FUSE == 1 && M == 1 && C == 1 && (QT == 13 || QT == 14)) {
+                    } else if constexpr (HLOAD && FUSE == 1 && C == 1 && M >= 1 && M <= 2 &&
+                                         (QT == 13 || QT == 14)) {
                         // Decode grouped-down fast path: the qs/ql/qh words of a
                         // superblock are lane-invariant across the eight 32-value
                         // groups (Q5_K: one qh word serves all 8 groups and one qs
@@ -3156,7 +3157,6 @@ static void moe_grp_impl(queue & q, const char * w0, const char * w1, size_t pla
                         // to moe_dp4a_w/moe_grp_sc below, hence bit-identical.
                         const char * sbp = sbbase[0][0];
                         const float d0 = dv[0][0], dm0 = dmv[0][0];
-                        const int trow = trowv[0];
                         uint32_t wq8[8];
                         float dsc8[8], dmn8[8];
                         if constexpr (QT == 13) {
@@ -3220,16 +3220,92 @@ static void moe_grp_impl(queue & q, const char * w0, const char * w1, size_t pla
                                 moe_grp_sc<QT>(sbp, gg, lane, d0, dm0, dsc8[gg], dmn8[gg]);
                             }
                         }
+#define SI_MOE_HLOAD_ROW_PASS(MM)                                                                       \
+                        _Pragma("clang loop unroll(full)") for (int gg = 0; gg < 8; gg++) {                 \
+                            const int g = koff / 32 + sbi * 8 + gg;                                         \
+                            _Pragma("clang loop unroll(full)") for (int m = 0; m < MM; m++) {               \
+                                const int trow = trowv[m];                                                  \
+                                const uint32_t xa = *reinterpret_cast<const uint32_t *>(                   \
+                                    xq + (size_t)trow * (size_t)K + (size_t)g * 32 + (size_t)lane * 4);     \
+                                const float A = moe_h2f(asa[(size_t)trow * (size_t)ng + g]);               \
+                                const float asl = -A * (float)dp4a_s8u8(xa, 0x01010101u, 0);               \
+                                const int32_t q = dp4a_s8u8(xa, wq8[gg], 0);                                \
+                                acc[m][0][0] = sycl::fma(A * dsc8[gg], (float)q, acc[m][0][0]);             \
+                                acc[m][0][0] = sycl::fma(asl, dmn8[gg], acc[m][0][0]);                      \
+                            }                                                                               \
+                        }
+                        // Exact active rows: a partial tile never runs padded dp4a.
+                        if constexpr (M == 1) {
+                            SI_MOE_HLOAD_ROW_PASS(1)
+                        } else if (np == 1) {
+                            SI_MOE_HLOAD_ROW_PASS(1)
+                        } else {
+                            SI_MOE_HLOAD_ROW_PASS(2)
+                        }
+#undef SI_MOE_HLOAD_ROW_PASS
+                    } else if constexpr (HLOAD && FUSE == 2 && C == 1 && M >= 1 && M <= 2 && QT == 13) {
+                        // Q5_K gate+up: hoist one bank at a time so both banks
+                        // share the same register arrays; each bank's per-row
+                        // accumulation order over the eight groups is unchanged.
 #pragma unroll
-                        for (int gg = 0; gg < 8; gg++) {
-                            const int g = koff / 32 + sbi * 8 + gg;
-                            const uint32_t xa = *reinterpret_cast<const uint32_t *>(
-                                xq + (size_t)trow * (size_t)K + (size_t)g * 32 + (size_t)lane * 4);
-                            const float A = moe_h2f(asa[(size_t)trow * (size_t)ng + g]);
-                            const float asl = -A * (float)dp4a_s8u8(xa, 0x01010101u, 0);
-                            const int32_t q = dp4a_s8u8(xa, wq8[gg], 0);
-                            acc[0][0][0] = sycl::fma(A * dsc8[gg], (float)q, acc[0][0][0]);
-                            acc[0][0][0] = sycl::fma(asl, dmn8[gg], acc[0][0][0]);
+                        for (int f = 0; f < 2; f++) {
+                            const char * sbp = sbbase[f][0];
+                            const float d0 = dv[f][0], dm0 = dmv[f][0];
+                            uint32_t wq8[8];
+                            float dsc8[8], dmn8[8];
+                            const auto * xb = (const block_q5_K *)sbp;
+                            const uint32_t hw = *reinterpret_cast<const uint32_t *>(xb->qh + (lane << 2));
+                            uint32_t qs4[4];
+#pragma unroll
+                            for (int pk = 0; pk < 4; pk++) {
+                                qs4[pk] = *reinterpret_cast<const uint32_t *>(xb->qs + (pk << 5) + (lane << 2));
+                            }
+                            uint32_t sw[3];
+#pragma unroll
+                            for (int w = 0; w < 3; w++) {
+                                sw[w] = *reinterpret_cast<const uint32_t *>(xb->scales + w * 4);
+                            }
+                            auto sbyte = [&](int idx) -> uint32_t {
+                                return (sw[idx >> 2] >> (8 * (idx & 3))) & 0xFFu;
+                            };
+#pragma unroll
+                            for (int gg = 0; gg < 8; gg++) {
+                                const uint32_t v = qs4[gg >> 1];
+                                const uint32_t b = (gg & 1) ? ((v >> 4) & 0x0F0F0F0Fu) : (v & 0x0F0F0F0Fu);
+                                wq8[gg] = b | (((hw >> gg) & 0x01010101u) << 4);
+                                uint32_t sc, mn;
+                                if (gg < 4) {
+                                    sc = sbyte(gg) & 63u;
+                                    mn = sbyte(gg + 4) & 63u;
+                                } else {
+                                    sc = (sbyte(gg + 4) & 0xFu) | ((sbyte(gg - 4) >> 6) << 4);
+                                    mn = (sbyte(gg + 4) >> 4) | ((sbyte(gg) >> 6) << 4);
+                                }
+                                dsc8[gg] = d0 * (float)sc;
+                                dmn8[gg] = dm0 * (float)mn;
+                            }
+#define SI_MOE_HLOAD_GU_PASS(MM)                                                                        \
+                            _Pragma("clang loop unroll(full)") for (int gg = 0; gg < 8; gg++) {         \
+                                const int g = koff / 32 + sbi * 8 + gg;                                 \
+                                _Pragma("clang loop unroll(full)") for (int m = 0; m < MM; m++) {       \
+                                    const int trow = trowv[m];                                          \
+                                    const uint32_t xa = *reinterpret_cast<const uint32_t *>(           \
+                                        xq + (size_t)trow * (size_t)K + (size_t)g * 32 + (size_t)lane * 4); \
+                                    const float A = moe_h2f(asa[(size_t)trow * (size_t)ng + g]);       \
+                                    const float asl = -A * (float)dp4a_s8u8(xa, 0x01010101u, 0);       \
+                                    const int32_t q = dp4a_s8u8(xa, wq8[gg], 0);                        \
+                                    acc[m][f][0] = sycl::fma(A * dsc8[gg], (float)q, acc[m][f][0]);     \
+                                    acc[m][f][0] = sycl::fma(asl, dmn8[gg], acc[m][f][0]);              \
+                                }                                                                       \
+                            }
+                            if constexpr (M == 1) {
+                                SI_MOE_HLOAD_GU_PASS(1)
+                            } else if (np == 1) {
+                                SI_MOE_HLOAD_GU_PASS(1)
+                            } else {
+                                SI_MOE_HLOAD_GU_PASS(2)
+                            }
+#undef SI_MOE_HLOAD_GU_PASS
                         }
                     } else {
     #pragma unroll
@@ -3770,6 +3846,7 @@ static int moe_cfg_tile_m(int cfg) {
     case 58: return 1;
     case 59: return 2;
     case 61: return 1;
+    case 62: return 2;
     default: return 16;
     }
 }
@@ -3826,7 +3903,16 @@ static bool moe_grp_go(queue & q, const char * w0, const char * w1, size_t plane
     // per-column 8-lane K reduction and its order are unchanged).  Keep case 58
     // when the shape is not a multiple of RB=32 or K%256!=0, and case 59 for
     // multi-pair (batched) decode.
-    const int auto_dec = (n_pairs <= top_k) ? ((((K % 256) == 0) && ((N % 32) == 0)) ? 61 : 58) : 59;
+    // Multi-pair decode (verify / batched): the profile's cfg_dec_multi tile
+    // (62 = the two-row HLOAD tile) where the geometry and type support it;
+    // otherwise the legacy M=2 case 59.
+    const si::dev::profile & mdp = si::dev::for_queue(q);
+    const int cfg_multi = si::dev::profile_int(q, "PF_MOE_CFG_DEC_MULTI", mdp.moe.cfg_dec_multi);
+    const bool multi62 = cfg_multi == 62 && (K % 256) == 0 && (N % 32) == 0 &&
+                         (QT == 13 || QT == 14) && (FUSE == 1 || QT == 13);
+    const int auto_dec = (n_pairs <= top_k)
+                                 ? ((((K % 256) == 0) && ((N % 32) == 0)) ? 61 : 58)
+                                 : (multi62 ? 62 : 59);
     const int cfg = dec ? (cfg_resolved ? cfg_resolved : auto_dec) : cfg_resolved;
     // SB128: one 128-byte superblock read per 8-lane slice instead of one
     // 32-byte group (the baseline's even/odd groups re-read the same block).
@@ -4005,6 +4091,9 @@ static bool moe_grp_go(queue & q, const char * w0, const char * w1, size_t plane
     // slices (256 threads/work-group) instead of 16 two-column slices; the
     // per-column 8-lane K reduction and its order are unchanged.
     case 61: SI_MOE_TILE3(1, 32, 1);
+    // Multi-pair decode (MTP verify / batched decode): two rows per expert on
+    // the HLOAD case-61 geometry.  The HLOAD branch runs exact active rows.
+    case 62: SI_MOE_TILE3(2, 32, 1);
     default: SI_MOE_TILE(16, 2);  // 128 thr, 32 col
     }
 #undef SI_MOE_TILE
@@ -4105,10 +4194,17 @@ bool moe_grp_gate_up_q5_siluq_launch(queue & q, const void * gbank, const void *
     if (cfg != 61 || flat_dec || persist_env != 0) {
         return false;
     }
-    moe_grp_impl<13, 2, 1, 1, 32, 1, 0, 0, 0, 0, 1>(
-            q, (const char *)gbank, (const char *)ubank, slot_gb, slot_ub, slot_map, off, pair, active,
-            n_active, n_act_max, n_expert, n_pairs, /*flat=*/false, xq, asa, xs, out_h, n_ff_exp, n_embd,
-            n_ff_exp, top_k, /*persist=*/false, out_xq, out_asa, out_xs);
+    if (si::dev::profile_flag(q, "PF_Q4_GUQ5_HLOAD", dp.moe.guq5_hload != 0)) {
+        moe_grp_impl<13, 2, 1, 1, 32, 1, 0, 0, 0, 1, 1>(
+                q, (const char *)gbank, (const char *)ubank, slot_gb, slot_ub, slot_map, off, pair, active,
+                n_active, n_act_max, n_expert, n_pairs, /*flat=*/false, xq, asa, xs, out_h, n_ff_exp, n_embd,
+                n_ff_exp, top_k, /*persist=*/false, out_xq, out_asa, out_xs);
+    } else {
+        moe_grp_impl<13, 2, 1, 1, 32, 1, 0, 0, 0, 0, 1>(
+                q, (const char *)gbank, (const char *)ubank, slot_gb, slot_ub, slot_map, off, pair, active,
+                n_active, n_act_max, n_expert, n_pairs, /*flat=*/false, xq, asa, xs, out_h, n_ff_exp, n_embd,
+                n_ff_exp, top_k, /*persist=*/false, out_xq, out_asa, out_xs);
+    }
     return true;
 }
 
@@ -4131,10 +4227,14 @@ bool moe_grp_down_launch(queue & q, const void * dbank, const int32_t * slot_map
     if (down_hoist && dec && !flat && persist_env == 0 && n_pairs > 0 && n_expert > 0 &&
         (n_ff_exp % 256) == 0 && (n_embd % 32) == 0) {
         const int cfg_resolved = moe_cfg_for(q, true, true);
+        const int cfg_multi = si::dev::profile_int(q, "PF_MOE_CFG_DEC_MULTI", ddp.moe.cfg_dec_multi);
         // Only the auto-61 / forced-61 geometry takes this specialization; the
         // forced 59 (M=2) tile and any other shape keep the generic dispatch.
         const bool cfg61 = cfg_resolved == 61 ||
-                           (cfg_resolved == 0 && n_pairs <= pair_top_k);
+                           (cfg_resolved == 0 && (n_pairs <= pair_top_k ||
+                                                  (n_pairs > pair_top_k && cfg_multi == 61)));
+        const bool cfg62 = cfg_resolved == 62 ||
+                           (cfg_resolved == 0 && n_pairs > pair_top_k && cfg_multi == 62);
         if (cfg61) {
             switch (dtype) {
             case 13:
@@ -4144,6 +4244,21 @@ bool moe_grp_down_launch(queue & q, const void * dbank, const int32_t * slot_map
                 return true;
             case 14:
                 moe_grp_impl<14, 1, 1, 1, 32, 1, 0, 0, 0, 1>(
+                    q, d, nullptr, slot_db, 0, slot_map, off, pair, active, n_active, n_act_max, n_expert, n_pairs,
+                    false, xq, asa, xs, acc, acc_stride, n_ff_exp, n_embd, pair_top_k, false);
+                return true;
+            default: break;
+            }
+        }
+        if (cfg62) {
+            switch (dtype) {
+            case 13:
+                moe_grp_impl<13, 1, 2, 1, 32, 1, 0, 0, 0, 1>(
+                    q, d, nullptr, slot_db, 0, slot_map, off, pair, active, n_active, n_act_max, n_expert, n_pairs,
+                    false, xq, asa, xs, acc, acc_stride, n_ff_exp, n_embd, pair_top_k, false);
+                return true;
+            case 14:
+                moe_grp_impl<14, 1, 2, 1, 32, 1, 0, 0, 0, 1>(
                     q, d, nullptr, slot_db, 0, slot_map, off, pair, active, n_active, n_act_max, n_expert, n_pairs,
                     false, xq, asa, xs, acc, acc_stride, n_ff_exp, n_embd, pair_top_k, false);
                 return true;
