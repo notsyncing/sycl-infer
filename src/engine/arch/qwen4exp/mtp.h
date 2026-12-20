@@ -150,6 +150,10 @@ struct q4_mtp_gpu_state {
     bool vhead_split = false; // the last verify used the split head
     bool vhead_split_ok = false;
     int vargmax[kMaxVerifyRows] = {};
+    // Verify-row capacity actually allocated (k+1 for the request's k, grown on
+    // demand; the verify history/snapshot buffers dominate device memory).
+    int verify_rows = 0;
+    std::vector<size_t> verify_alloc; // per-device bytes of the verify buffers
     bool vargmax_valid = false;
 
     // device weights
@@ -238,7 +242,7 @@ void q4_mtp_gpu_free(engine & e, q4_mtp_gpu_state & st);
 // when (sidecar path, geometry, device, cap) matches, zeroing only the
 // mutable KV ring/step state; otherwise build it.  `out` is owned by
 // e.q4x_.q4_mtp_gpu and survives until q4_mtp_gpu_cache_free.
-bool q4_mtp_gpu_cache_acquire(engine & e, q4_mtp_gpu_state *& out, int cap, int dev);
+bool q4_mtp_gpu_cache_acquire(engine & e, q4_mtp_gpu_state *& out, int cap, int dev, int verify_rows = 0);
 void q4_mtp_gpu_cache_free(engine & e);
 size_t q4_mtp_gpu_state_bytes(const q4_mtp_gpu_state & st);
 

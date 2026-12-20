@@ -4886,7 +4886,19 @@ tokens (400 tokens: graph `ec225f45...` vs direct `eca1b0e1...`; after waiting t
 both `eca1b0e1...`; 512 both `b5e80ceb...`). The seed copy is now waited (`ev1.wait()`), as is the
 pre-loop seed copy. The residual staging stays at 0.1 ms/cycle.
 
-**Rejected.** `i8_grp_gemv_rows_fast_launch` (RB=32 work-group, M activation rows staged in SLM,
+****Memory/host (precision-neutral addendum).** `mtp_verify_ensure()` allocates the verify/rollback buffers
+(`q4_verify_hist_`, `q4_verify_qsave_`, `q4_verify_convsave_`, verify-head `vxn/vlo/vgate/vhout/vlogits` and pinned
+staging) for the request's `k+1` rows instead of the compile-time `kMaxVerifyRows=9` ceiling, growing on demand
+without freeing the cached weights/KV. `PF_Q4_MTP_TIME=1` accounting, 2x A770 sidecar: persistent draft base
+881.1 MiB device; k=4 verify buffers 328.1 MiB -> **draft state 1209.2 MiB vs 1470.2 MiB (-261.0 MiB, -17.8%)**,
+verify region 589.1 -> 328.1 MiB; k=8 unchanged at 1470.2 MiB; k=4 -> k=8 growth in one process re-ensures in
+5.8 ms. Pinned host verify staging 72 -> 40 KiB at k=4. Streams are bit-identical (128 hash `a2466828d6e0942b`,
+400 hash `eca1b0e1682031b6`), selftest (idx22 margin 0.131) and STATECMP unchanged, k=8 `CACHE=0` 21.5 ms/tok,
+VBENCH n=3 24.99 ms. Host CPU: commit staging host wall 0.33 -> 0.18 ms/step (252 commits in `test_q4exp_mtp_accept`),
+29-token staging 11.7 -> 7.4 ms, draft block ~35 -> ~23 kernels/step with gemv descriptor copies removed; weight
+allocation count 28 -> 42 for the same bytes (grouped-int8 planes per tensor).
+
+Rejected.** `i8_grp_gemv_rows_fast_launch` (RB=32 work-group, M activation rows staged in SLM,
 R=1/2/4 output rows per warp) was implemented and unit-tested bit-identical to
 `i8_grp_gemv_rows_multi_launch`, but `VHEAD gemm` at n=5 measured 1.13 -> 1.25 ms (R=1) and
 6.1 ms (R=2, register pressure), and draft eh was neutral; reverted with no new kernel.

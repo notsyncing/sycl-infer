@@ -1654,14 +1654,16 @@ bool q4_mtp_gpu_init(engine & e, q4_mtp_gpu_state & st, int cap, int dev) {
     }
 
     // Verify/rollback buffers: per-token GDN snapshots, conv taps and the
-    // pre-verify conv window per device, plus the verify head on device 0.
+    // pre-verify conv window per device, plus the verify head.  They are sized
+    // for the request's actual k+1 rows in mtp_verify_ensure() (kMaxVerifyRows
+    // is only the compile-time ceiling: at k=4 the 9-row layout kept 4/9 of
+    // the history region dead, and those snapshots dominate draft VRAM).
     {
-        const size_t gdn_per = (size_t)hp.dt_rank * (size_t)hp.d_state * (size_t)hp.d_state;
-        const size_t conv_per = (size_t)(hp.conv_k - 1) * (size_t)hp.qkv_dim();
         const int nd = e.multi_dev ? (int)e.backends_.size() : 1;
         e.q4x_.q4_verify_hist_.assign((size_t)nd, nullptr);
         e.q4x_.q4_verify_qsave_.assign((size_t)nd, nullptr);
         e.q4x_.q4_verify_convsave_.assign((size_t)nd, nullptr);
+<<<<<<< HEAD
         for (int d = 0; d < nd; d++) {
             if ((e.multi_dev ? e.dev_kind_[(size_t)d] : (e.cpu_mode ? 1 : 0)) == 1) {
                 continue;
@@ -1701,6 +1703,8 @@ bool q4_mtp_gpu_init(engine & e, q4_mtp_gpu_state & st, int cap, int dev) {
             q4_mtp_gpu_free(e, st);
             return false;
         }
+=======
+>>>>>>> 9acefad (qwen4exp: size MTP verify buffers to the request's k+1 rows)
     }
 
     // Weights (the draft block lives outside model::layers, so nothing else
@@ -1842,21 +1846,14 @@ bool q4_mtp_gpu_init(engine & e, q4_mtp_gpu_state & st, int cap, int dev) {
         }
         // Split verify head: device 0's lower half of the full int8 store and
         // device 1's upper half store, each writing device-local logits and a
-        // per-row partial argmax.  Allocated only when the engine's decode head
-        // split is live (same stores, no extra weight memory).
-        if (si::env::i32("PF_Q4_MTP_HEAD_SPLIT", 1) != 0 && e.multi_dev && e.q4x_.q4_head_split_ready_
-            && e.q4x_.q4_head_lo_w8_ && e.q4x_.q4_head_hi_w8_ && st.head_i8_ok && e.dnnl_for(0) && e.dnnl_for(1)
-            && e.backends_.size() >= 2) {
+        // per-row partial argmax.  The buffers are allocated by
+        // mtp_verify_ensure() for the request's row count.
+        if (e.multi_dev && e.q4x_.q4_head_split_ready_ && e.q4x_.q4_head_lo_w8_ && e.q4x_.q4_head_hi_w8_
+            && st.head_i8_ok && e.dnnl_for(0) && e.dnnl_for(1) && e.backends_.size() >= 2) {
             const int half = e.q4x_.q4_head_half_;
             if (half > 0 && half < st.n_vocab) {
-                const int mv = q4_mtp_gpu_state::kMaxVerifyRows;
-                sycl::queue & q1 = e.dev_queue(1);
-                st.vhout1 = mtp_f32(e, st, 1, (size_t)mv * (size_t)st.n_embd);
-                st.vlogits_hi = mtp_f32(e, st, 1, (size_t)mv * (size_t)(st.n_vocab - half));
-                st.varg_buf1 = mtp_i32(e, st, 1, 2 * (size_t)mv);
-                st.h_arg_buf1 = (int32_t *)sycl::malloc_host(2 * (size_t)mv * sizeof(int32_t), q1);
                 st.vhead_half = half;
-                st.vhead_split_ok = st.vhout1 && st.vlogits_hi && st.varg_buf1 && st.h_arg_buf1;
+                st.vhead_split_ok = true;
             }
         }
         q.wait();
@@ -1878,7 +1875,8 @@ void q4_mtp_gpu_free(engine & e, q4_mtp_gpu_state & st) {
         && !st.info_dev && !st.emb_norm_dev && !st.gsegs && !st.graphs && !st.h_fields && !st.h_emb_norm
         && !st.h_prev_stage && !st.hgsegs && !st.eh_xq && !st.eh_asa && !st.eh_xs && !st.commit_cat_dev[0]
         && !st.commit_cat_dev[1] && !st.commit_cat_host[0] && !st.commit_cat_host[1] && !st.commit_info[0]
-        && !st.commit_info[1]) {
+        && !st.commit_info[1] && !st.vxn0 && !st.vlogits && !st.vhout1 && !st.h_arg_buf0 && !st.h_vhout_stage
+        && st.verify_rows == 0) {
         return;
     }
     sycl::queue & q = e.dev_queue(st.dev);
@@ -2000,6 +1998,214 @@ void q4_mtp_gpu_free(engine & e, q4_mtp_gpu_state & st) {
     st = q4_mtp_gpu_state{};
 }
 
+// Frees the verify/snapshot buffers and undoes their device-memory accounting.
+// (q4_mtp_gpu_free has its own full teardown; this is for resizing only.)
+static void mtp_verify_free_buffers(engine & e, q4_mtp_gpu_state & st) {
+    sycl::queue & q0 = e.dev_queue(0);
+    auto fr = [](void * p, sycl::queue & qq) {
+        if (p) {
+            sycl::free(p, qq);
+        }
+    };
+    for (size_t d = 0; d < e.q4x_.q4_verify_hist_.size(); d++) {
+        sycl::queue & qd = e.dev_queue((int)d);
+        fr(e.q4x_.q4_verify_hist_[d], qd);
+        fr(e.q4x_.q4_verify_qsave_[d], qd);
+        fr(e.q4x_.q4_verify_convsave_[d], qd);
+        e.q4x_.q4_verify_hist_[d] = nullptr;
+        e.q4x_.q4_verify_qsave_[d] = nullptr;
+        e.q4x_.q4_verify_convsave_[d] = nullptr;
+    }
+    fr(st.vxn0, q0);
+    fr(st.vlo0, q0);
+    fr(st.vgate0, q0);
+    fr(st.vhout0, q0);
+    fr(st.vlogits, q0);
+    fr(st.varg_buf0, q0);
+    fr(st.h_arg_buf0, q0);
+    fr(st.h_vhout_stage, q0);
+    st.vxn0 = nullptr;
+    st.vlo0 = nullptr;
+    st.vgate0 = nullptr;
+    st.vhout0 = nullptr;
+    st.vlogits = nullptr;
+    st.varg_buf0 = nullptr;
+    st.h_arg_buf0 = nullptr;
+    st.h_vhout_stage = nullptr;
+    if (e.multi_dev && e.backends_.size() >= 2) {
+        sycl::queue & q1 = e.dev_queue(1);
+        fr(st.vhout1, q1);
+        fr(st.vlogits_hi, q1);
+        fr(st.varg_buf1, q1);
+        fr(st.h_arg_buf1, q1);
+    } else {
+        fr(st.vhout1, q0);
+        fr(st.vlogits_hi, q0);
+        fr(st.varg_buf1, q0);
+        fr(st.h_arg_buf1, q0);
+    }
+    st.vhout1 = nullptr;
+    st.vlogits_hi = nullptr;
+    st.varg_buf1 = nullptr;
+    st.h_arg_buf1 = nullptr;
+    for (size_t d = 0; d < st.verify_alloc.size(); d++) {
+        const size_t b = st.verify_alloc[d];
+        if (d < st.alloc_dev.size()) {
+            st.alloc_dev[d] = st.alloc_dev[d] > b ? st.alloc_dev[d] - b : 0;
+        }
+        if (d < e.dev_used_bytes_.size()) {
+            e.dev_used_bytes_[d] = e.dev_used_bytes_[d] > b ? e.dev_used_bytes_[d] - b : 0;
+        }
+    }
+    st.verify_alloc.clear();
+    st.verify_rows = 0;
+}
+
+// Ensure the verify/rollback buffers hold `rows` (the request's k+1).  They are
+// the largest draft allocation (per-token GDN snapshots); growing on demand
+// keeps k<8 from paying the compile-time 9-row ceiling.  Idempotent when the
+// capacity already fits; allocating a larger request frees only these buffers,
+// not the cached weights/KV.
+static bool mtp_verify_ensure(engine & e, q4_mtp_gpu_state & st, int rows) {
+    rows = std::max(1, std::min(rows, q4_mtp_gpu_state::kMaxVerifyRows));
+    if (st.verify_rows >= rows) {
+        return true;
+    }
+    mtp_verify_free_buffers(e, st);
+    const hparams & hp = e.m.hp;
+    const size_t gdn_per = (size_t)hp.dt_rank * (size_t)hp.d_state * (size_t)hp.d_state;
+    const size_t conv_per = (size_t)(hp.conv_k - 1) * (size_t)hp.qkv_dim();
+    const int nd = e.multi_dev ? (int)e.backends_.size() : 1;
+    if ((int)e.q4x_.q4_verify_hist_.size() < nd) {
+        e.q4x_.q4_verify_hist_.resize((size_t)nd, nullptr);
+        e.q4x_.q4_verify_qsave_.resize((size_t)nd, nullptr);
+        e.q4x_.q4_verify_convsave_.resize((size_t)nd, nullptr);
+    }
+    sycl::queue & q0 = e.dev_queue(0);
+    const int mv = rows;
+    const auto before = st.alloc_dev;
+    auto cleanup_failed = [&]() {
+        sycl::queue & qq0 = e.dev_queue(0);
+        auto fr = [](void * p, sycl::queue & qq) {
+            if (p) {
+                sycl::free(p, qq);
+            }
+        };
+        for (size_t d = 0; d < e.q4x_.q4_verify_hist_.size(); d++) {
+            sycl::queue & qd = e.dev_queue((int)d);
+            fr(e.q4x_.q4_verify_hist_[d], qd);
+            fr(e.q4x_.q4_verify_qsave_[d], qd);
+            fr(e.q4x_.q4_verify_convsave_[d], qd);
+            e.q4x_.q4_verify_hist_[d] = nullptr;
+            e.q4x_.q4_verify_qsave_[d] = nullptr;
+            e.q4x_.q4_verify_convsave_[d] = nullptr;
+        }
+        fr(st.vxn0, qq0);
+        fr(st.vlo0, qq0);
+        fr(st.vgate0, qq0);
+        fr(st.vhout0, qq0);
+        fr(st.vlogits, qq0);
+        fr(st.varg_buf0, qq0);
+        fr(st.h_arg_buf0, qq0);
+        fr(st.h_vhout_stage, qq0);
+        st.vxn0 = nullptr;
+        st.vlo0 = nullptr;
+        st.vgate0 = nullptr;
+        st.vhout0 = nullptr;
+        st.vlogits = nullptr;
+        st.varg_buf0 = nullptr;
+        st.h_arg_buf0 = nullptr;
+        st.h_vhout_stage = nullptr;
+        if (e.multi_dev && e.backends_.size() >= 2) {
+            sycl::queue & q1 = e.dev_queue(1);
+            fr(st.vhout1, q1);
+            fr(st.vlogits_hi, q1);
+            fr(st.varg_buf1, q1);
+            fr(st.h_arg_buf1, q1);
+        } else {
+            fr(st.vhout1, qq0);
+            fr(st.vlogits_hi, qq0);
+            fr(st.varg_buf1, qq0);
+            fr(st.h_arg_buf1, qq0);
+        }
+        st.vhout1 = nullptr;
+        st.vlogits_hi = nullptr;
+        st.varg_buf1 = nullptr;
+        st.h_arg_buf1 = nullptr;
+        for (size_t d = 0; d < st.alloc_dev.size(); d++) {
+            const size_t prev = d < before.size() ? before[d] : 0;
+            const size_t delta = st.alloc_dev[d] > prev ? st.alloc_dev[d] - prev : 0;
+            st.alloc_dev[d] -= delta;
+            if (d < e.dev_used_bytes_.size()) {
+                e.dev_used_bytes_[d] = e.dev_used_bytes_[d] > delta ? e.dev_used_bytes_[d] - delta : 0;
+            }
+        }
+        st.verify_alloc.clear();
+        st.verify_rows = 0;
+    };
+    try {
+        for (int d = 0; d < nd; d++) {
+            if ((e.multi_dev ? e.dev_kind_[(size_t)d] : (e.cpu_mode ? 1 : 0)) == 1) {
+                continue;
+            }
+            const int ng = d < (int)e.n_gdn_dev_.size() ? e.n_gdn_dev_[(size_t)d] : 0;
+            if (ng <= 0) {
+                continue;
+            }
+            // n rows = k+1: qsave writes n tokens per layer at stride n and the
+            // per-token GDN snapshots need up to n-1 rows.
+            e.q4x_.q4_verify_hist_[(size_t)d] = (float *)mtp_alloc(
+                    e, st, d, (size_t)mv * (size_t)ng * (gdn_per + conv_per) * sizeof(float));
+            e.q4x_.q4_verify_qsave_[(size_t)d] = (float *)mtp_alloc(
+                    e, st, d, (size_t)ng * (size_t)mv * (size_t)hp.qkv_dim() * sizeof(float));
+            e.q4x_.q4_verify_convsave_[(size_t)d] = (float *)mtp_alloc(
+                    e, st, d, (size_t)ng * 2 * (size_t)hp.qkv_dim() * sizeof(float));
+        }
+        st.vxn0 = mtp_f32(e, st, 0, (size_t)mv * (size_t)st.hc_dim);
+        st.vlo0 = mtp_f32(e, st, 0, (size_t)mv * (size_t)st.low_rank);
+        st.vgate0 = mtp_f32(e, st, 0, (size_t)mv * (size_t)st.hc_dim);
+        st.vhout0 = mtp_f32(e, st, 0, (size_t)mv * (size_t)st.n_embd);
+        st.vlogits = mtp_f32(e, st, 0, (size_t)mv * (size_t)st.n_vocab);
+        st.varg_buf0 = mtp_i32(e, st, 0, 2 * (size_t)q4_mtp_gpu_state::kMaxVerifyRows);
+        st.h_arg_buf0 = (int32_t *)sycl::malloc_host(2 * (size_t)q4_mtp_gpu_state::kMaxVerifyRows * sizeof(int32_t), q0);
+        st.h_vhout_stage = (float *)sycl::malloc_host((size_t)mv * (size_t)st.n_embd * sizeof(float), q0);
+        if (!st.h_arg_buf0 || !st.h_vhout_stage) {
+            cleanup_failed();
+            return false;
+        }
+        if (st.vhead_split_ok) {
+            sycl::queue & q1 = e.dev_queue(1);
+            st.vhout1 = mtp_f32(e, st, 1, (size_t)mv * (size_t)st.n_embd);
+            st.vlogits_hi = mtp_f32(e, st, 1, (size_t)mv * (size_t)(st.n_vocab - st.vhead_half));
+            st.varg_buf1 = mtp_i32(e, st, 1, 2 * (size_t)q4_mtp_gpu_state::kMaxVerifyRows);
+            st.h_arg_buf1 =
+                (int32_t *)sycl::malloc_host(2 * (size_t)q4_mtp_gpu_state::kMaxVerifyRows * sizeof(int32_t), q1);
+            if (!st.h_arg_buf1) {
+                cleanup_failed();
+                return false;
+            }
+        }
+        st.verify_rows = mv;
+        st.verify_alloc.assign(st.alloc_dev.size(), 0);
+        for (size_t d = 0; d < st.alloc_dev.size(); d++) {
+            st.verify_alloc[d] = st.alloc_dev[d] - (d < before.size() ? before[d] : 0);
+        }
+        if (si::env::flag("PF_Q4_MTP_TIME") || si::env::flag("PF_MEM_REPORT")) {
+            size_t vb = 0;
+            for (size_t b : st.verify_alloc) {
+                vb += b;
+            }
+            si::logf("[q4mtp] verify buffers: rows=%d, %.1f MiB draft device (%.1f MiB verify)\n", rows,
+                     (double)q4_mtp_gpu_state_bytes(st) / 1048576.0, (double)vb / 1048576.0);
+        }
+        return true;
+    } catch (const std::exception & ex) {
+        si::logf("[q4mtp] verify buffer allocation failed (%d rows): %s\n", rows, ex.what());
+        cleanup_failed();
+        return false;
+    }
+}
+
 static std::string mtp_cache_key(engine & e, int cap, int dev) {
     const char * path = si::env::str("PF_Q4_MTP_DRAFT_FILE");
     const qwen4exp_model_extras & MX = q4_model(e.m);
@@ -2034,11 +2240,14 @@ static void mtp_gpu_reset_mutable(engine & e, q4_mtp_gpu_state & st) {
     st.sv_ple_nhist = 0;
 }
 
-bool q4_mtp_gpu_cache_acquire(engine & e, q4_mtp_gpu_state *& out, int cap, int dev) {
+bool q4_mtp_gpu_cache_acquire(engine & e, q4_mtp_gpu_state *& out, int cap, int dev, int verify_rows) {
     auto & slot = e.q4x_.q4_mtp_gpu;
     const std::string key = mtp_cache_key(e, cap, dev);
     if (slot && slot->cache_key == key) {
         mtp_gpu_reset_mutable(e, *slot);
+        if (verify_rows > 0 && !mtp_verify_ensure(e, *slot, verify_rows)) {
+            return false;
+        }
         if (si::env::flag("PF_Q4_MTP_TIME")) {
             si::logf("[q4mtp] reusing cached GPU draft on device %d: %d positions, %.1f MiB\n", slot->dev, cap,
                      (double)q4_mtp_gpu_state_bytes(*slot) / 1048576.0);
@@ -2052,6 +2261,10 @@ bool q4_mtp_gpu_cache_acquire(engine & e, q4_mtp_gpu_state *& out, int cap, int 
     }
     auto ns = std::make_unique<q4_mtp_gpu_state>();
     if (!q4_mtp_gpu_init(e, *ns, cap, dev)) {
+        return false;
+    }
+    if (verify_rows > 0 && !mtp_verify_ensure(e, *ns, verify_rows)) {
+        q4_mtp_gpu_free(e, *ns);
         return false;
     }
     ns->cache_key = key;
@@ -2242,6 +2455,9 @@ void q4_mtp_verify(engine & e, q4_mtp_gpu_state & st, const std::vector<int> & t
     const hparams & hp = e.m.hp;
     const int n = (int)toks.size();
     st.vn = n;
+    if (!mtp_verify_ensure(e, st, n)) {
+        throw std::runtime_error("q4 mtp verify buffer allocation failed");
+    }
     const int vtm = si::env::i32("PF_Q4_MTP_VTIME", 0);
     const bool vt = vtm != 0;
     const auto tv0 = std::chrono::steady_clock::now();
@@ -2984,8 +3200,12 @@ std::vector<int> q4_mtp_generate(engine & e, const std::vector<int> & prompt, co
     const auto t_init0 = std::chrono::steady_clock::now();
     const bool mtp_cache_on = si::env::i32("PF_Q4_MTP_CACHE", 1) != 0;
     q4_mtp_gpu_state * st_cached = nullptr;
-    if (mtp_cache_on ? !q4_mtp_gpu_cache_acquire(e, st_cached, mtp_cap, gdev)
+    if (mtp_cache_on ? !q4_mtp_gpu_cache_acquire(e, st_cached, mtp_cap, gdev, k + 1)
                      : !q4_mtp_gpu_init(e, st, mtp_cap, gdev)) {
+        return e.generate(prompt, g, cb, first_logits);
+    }
+    if (!mtp_cache_on && !mtp_verify_ensure(e, st, k + 1)) {
+        q4_mtp_gpu_free(e, st);
         return e.generate(prompt, g, cb, first_logits);
     }
     const auto t_init1 = std::chrono::steady_clock::now();
@@ -3025,6 +3245,10 @@ std::vector<int> q4_mtp_generate(engine & e, const std::vector<int> & prompt, co
         std::vector<int> pt((size_t)vn);
         for (int i = 0; i < vn; i++) {
             pt[(size_t)i] = prompt[(size_t)(i % nprompt)];
+        }
+        if (!mtp_verify_ensure(e, st, vn)) {
+            si::logf("[q4mtp] VBENCH: verify buffer allocation failed\n");
+            return {};
         }
         auto run_v = [&]() {
             step_info * inf = e.d_info;
