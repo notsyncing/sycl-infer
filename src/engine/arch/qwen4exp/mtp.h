@@ -30,6 +30,7 @@
 // output_hc_*; the collapsed n_embd hidden then reads the shared LM head.
 #include <cstdint>
 #include <functional>
+#include <string>
 #include <vector>
 
 #include <sycl/sycl.hpp>
@@ -107,6 +108,11 @@ struct q4_mtp_gpu_state {
     int32_t * ids = nullptr, *csr_off = nullptr, *csr_cur = nullptr, *csr_active = nullptr, *csr_pair = nullptr,
               *csr_nact = nullptr, *slot_map = nullptr;
     float * wts = nullptr, *moe_h = nullptr, *moe_acc = nullptr;
+    // Q8_0 routed-experts dp4a path: activation quant tile for gate/up (1
+    // row of n_embd) and down (top_k rows of n_ff_exp).
+    int8_t *moe_xq = nullptr;
+    uint16_t *moe_asa = nullptr;
+    float *moe_xs = nullptr;
     // verify-head scratch on the primary device (the trunk HC head + LM head).
     // The batched head reads the LM head once for all n verify rows; the split
     // form runs the lower/upper vocab halves on devices 0/1 and merges the two
@@ -156,6 +162,17 @@ struct q4_mtp_gpu_state {
     gemv_seg * segs0 = nullptr, *hsegs0 = nullptr;
     int seg_cap = 0, seg_used = 0;
 
+    // Pinned host staging for the draft step: the 8 KiB hidden crossing to
+    // the primary device (and, with the split head, back from it) and the
+    // 32 KiB residual handed to the next draft step.
+    float *hstage_host = nullptr;
+    float *hnext_host = nullptr;
+    // Device bytes owned by this state, per device (added to the engine's
+    // dev_used_bytes_ accounting and subtracted on free).
+    std::vector<size_t> alloc_dev;
+    // Cache key (sidecar path | geometry | device | cap); empty on a fresh state.
+    std::string cache_key;
+
     std::vector<float> h_emb, h_enorm, h_cat, h_hprev;
     // same-state reference snapshots (selftest / proofs)
     std::vector<std::vector<float>> sv_gdn, sv_conv;
@@ -166,9 +183,17 @@ struct q4_mtp_gpu_state {
 
 // Upload the draft block's weights and allocate the private KV/scratch.  `cap`
 // is the deepest position the ring must hold.  Returns false (and prints one
-// line) when the draft cannot be staged on `dev`.
+// line) when the draft cannot be staged on `dev`.  Pinned-staged upload; all
+// device allocations are accounted in dev_used_bytes_.
 bool q4_mtp_gpu_init(engine & e, q4_mtp_gpu_state & st, int cap, int dev);
 void q4_mtp_gpu_free(engine & e, q4_mtp_gpu_state & st);
+// Engine-cached form used by q4_mtp_generate: reuse the resident draft state
+// when (sidecar path, geometry, device, cap) matches, zeroing only the
+// mutable KV ring/step state; otherwise build it.  `out` is owned by
+// e.q4x_.q4_mtp_gpu and survives until q4_mtp_gpu_cache_free.
+bool q4_mtp_gpu_cache_acquire(engine & e, q4_mtp_gpu_state *& out, int cap, int dev);
+void q4_mtp_gpu_cache_free(engine & e);
+size_t q4_mtp_gpu_state_bytes(const q4_mtp_gpu_state & st);
 
 // Teacher-forced commit of one prefix position (writes the private KV, no head).
 void q4_mtp_gpu_commit(engine & e, q4_mtp_gpu_state & st, int32_t tok, const float * h_prev_host, int pos);

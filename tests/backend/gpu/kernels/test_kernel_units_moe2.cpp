@@ -2186,6 +2186,83 @@ static void test_down_tail_fusion(queue & q) {
     free(d_acc, q); free(d_ref, q); free(d_got, q);
 }
 
+// Q8_0 grouped gate/up straight from the native blocks with the quantized
+// activation tile (the MTP draft sidecar's expert path).  The reference does
+// the same integer dp4a dot and per-group scale product in double.
+static void test_moe_gate_up_q8_0(queue & q) {
+    const int K = 512, N = 64, n_expert = 2, top_k = 2, n_pairs = 2, ng = K / 32;
+    const size_t nb = (size_t)N * (size_t)ng;
+    std::mt19937 rng(0x8a17u);
+    std::uniform_real_distribution<float> u(-1.f, 1.f);
+    auto rnd = [&](int i) { return u(rng) + (float)((i * 13) % 7) * 0.01f; };
+    std::vector<block_q8_0> g((size_t)n_expert * nb), uq((size_t)n_expert * nb);
+    for (int e = 0; e < n_expert; e++) {
+        for (size_t j = 0; j < nb; j++) {
+            block_q8_0 & a = g[(size_t)e * nb + j];
+            block_q8_0 & b = uq[(size_t)e * nb + j];
+            a.d = ggml_float_to_half(0.003f * (float)(((int)j % 9) + 1));
+            b.d = ggml_float_to_half(0.004f * (float)(((int)j % 7) + 1));
+            for (int i = 0; i < 32; i++) {
+                a.qs[i] = (int8_t)((int)(((int)j * 31 + i * 5) % 255) - 127);
+                b.qs[i] = (int8_t)((int)(((int)j * 17 + i * 11) % 255) - 127);
+            }
+        }
+    }
+    std::vector<float> x((size_t)K);
+    for (size_t i = 0; i < x.size(); i++) x[i] = rnd((int)i + 3100);
+    act a = make_act(x, K);
+    int32_t * d_off = dalloc<int32_t>(q, 3), *d_pair = dalloc<int32_t>(q, 2), *d_act = dalloc<int32_t>(q, 2),
+            *d_nact = dalloc<int32_t>(q, 1), *d_smap = dalloc<int32_t>(q, n_expert);
+    // Expert 1 owns pair 0, expert 0 owns pair 1 (pair order is the scatter's).
+    up(q, d_off, std::vector<int32_t>{0, 1, 2});
+    up(q, d_pair, std::vector<int32_t>{0, 1});
+    up(q, d_act, std::vector<int32_t>{1, 0});
+    up(q, d_nact, std::vector<int32_t>{2});
+    up(q, d_smap, std::vector<int32_t>{0, 1});
+    int8_t * d_xq = dalloc<int8_t>(q, K);
+    uint16_t * d_asa = dalloc<uint16_t>(q, ng);
+    up(q, d_xq, a.xq);
+    up(q, d_asa, a.asa);
+    std::vector<uint8_t> gb(g.size() * sizeof(block_q8_0)), ub(uq.size() * sizeof(block_q8_0));
+    std::memcpy(gb.data(), g.data(), gb.size());
+    std::memcpy(ub.data(), uq.data(), ub.size());
+    uint8_t * d_bg = dalloc<uint8_t>(q, gb.size());
+    uint8_t * d_bu = dalloc<uint8_t>(q, ub.size());
+    up(q, d_bg, gb);
+    up(q, d_bu, ub);
+    float * d_h = dalloc<float>(q, (size_t)n_pairs * N);
+    moe_gate_up_q8_0_launch(q, d_bg, d_bu, d_smap, nb * sizeof(block_q8_0), nb * sizeof(block_q8_0), d_off, d_pair,
+                            d_act, d_nact, 2, d_xq, d_asa, d_h, N, K, N, top_k);
+    std::vector<float> got((size_t)n_pairs * N);
+    dn(q, got, d_h);
+    // pair 0 -> expert 1, pair 1 -> expert 0 (active[] order).
+    const int pe[2] = {1, 0};
+    std::vector<float> exp((size_t)n_pairs * N);
+    for (int p = 0; p < n_pairs; p++) {
+        const int e = pe[p];
+        for (int n = 0; n < N; n++) {
+            double sg = 0, su = 0;
+            for (int gr = 0; gr < ng; gr++) {
+                const block_q8_0 & bg = g[(size_t)e * nb + (size_t)n * ng + gr];
+                const block_q8_0 & bu = uq[(size_t)e * nb + (size_t)n * ng + gr];
+                int32_t qg = 0, qu = 0;
+                for (int i = 0; i < 32; i++) {
+                    qg += (int32_t)bg.qs[i] * a.xq[gr * 32 + i];
+                    qu += (int32_t)bu.qs[i] * a.xq[gr * 32 + i];
+                }
+                const double A = ggml_half_to_float(a.asa[gr]);
+                sg += A * ggml_half_to_float(bg.d) * qg;
+                su += A * ggml_half_to_float(bu.d) * qu;
+            }
+            const double sil = sg / (1.0 + std::exp(-sg));
+            exp[(size_t)p * N + n] = (float)(sil * su);
+        }
+    }
+    check_f32("moe_gate_up_q8_0_launch", got, exp, 1e-5, 1e-3);
+    free(d_off, q); free(d_pair, q); free(d_act, q); free(d_nact, q); free(d_smap, q);
+    free(d_xq, q); free(d_asa, q); free(d_bg, q); free(d_bu, q); free(d_h, q);
+}
+
 int main() {
     setenv("PF_ATTN_XMX_MIN", "1", 1);
     setenv("PF_KVSTORE_SUM", "1", 1);
@@ -2225,6 +2302,7 @@ int main() {
         moe_dpas_release(q); // frees the queue's DPAS scratch
         moe_dpas_release(q); // idempotent second release
         test_native_down(q);
+        test_moe_gate_up_q8_0(q);
         test_grouped_gate_up(q);
         test_grouped_gate_up_iq4xs(q);
         test_grouped_down_hoist(q);

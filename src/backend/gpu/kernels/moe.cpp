@@ -5265,6 +5265,79 @@ void moe_down_q8_0_launch(queue & q, const void * dbank, const int32_t * slot_ma
                           xs, acc, acc_stride, n_embd, n_ff_exp);
 }
 
+// Q8_0 gate/up with the quantized activation tile.  Both weights of a row are
+// read in the same pass; 8 lanes cover a 32-value group (4 signed int8 each)
+// and the 32-lane subgroup walks four groups at a time.  dp4a_s8s8 needs no
+// zero-point correction, and `xs` is not used.
+void moe_gate_up_q8_0_launch(queue & q, const void * gbank, const void * ubank, const int32_t * slot_map,
+                             size_t slot_gb, size_t slot_ub, const int32_t * off, const int32_t * pair,
+                             const int32_t * active, const int32_t * n_active, int n_act_max, const int8_t * xq,
+                             const uint16_t * asa, float * h, int h_stride, int n_embd, int n_ff_exp, int top_k) {
+    if (!gbank || !ubank || !slot_map || !off || !pair || !active || !n_active || !xq || !asa || !h || n_act_max <= 0
+        || n_embd <= 0 || n_ff_exp <= 0 || (n_embd % 32) != 0) {
+        return;
+    }
+    const int ng = n_embd / 32;
+    const size_t row_bytes = (size_t)ng * sizeof(block_q8_0);
+    const int nw = n_act_max * n_ff_exp;
+    q.parallel_for(nd_range<1>(moe_grid((size_t)nw * 32), kMoEWG),
+                   [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+                       const int lid = (int)it.get_local_id(0);
+                       const int warp = lid >> 5;
+                       const int lane = lid & 31;
+                       const sub_group sgg = it.get_sub_group();
+                       const int w = (int)it.get_group(0) * kMoENW + warp;
+                       if (w >= nw) {
+                           return;
+                       }
+                       const int ia = w / n_ff_exp;
+                       const int n = w - ia * n_ff_exp;
+                       if (ia >= n_active[0]) {
+                           return;
+                       }
+                       const int e = active[ia];
+                       const int slot = slot_map[e];
+                       if (slot < 0) {
+                           return;
+                       }
+                       const char * grow = (const char *)gbank + (size_t)slot * slot_gb + (size_t)n * row_bytes;
+                       const char * urow = (const char *)ubank + (size_t)slot * slot_ub + (size_t)n * row_bytes;
+                       const int gs = lane >> 3; // group within a 4-group step
+                       const int ch = lane & 7;  // four values within the 32-value group
+                       for (int i0 = off[e]; i0 < off[e + 1]; i0++) {
+                           const int pr = pair[i0];
+                           const int trow = top_k > 0 ? pr / top_k : 0;
+                           const int8_t * xr = xq + (size_t)trow * (size_t)n_embd;
+                           const uint16_t * ar = asa + (size_t)trow * (size_t)ng;
+                           float ag = 0.f, au = 0.f;
+                           for (int g = gs; g < ng; g += 4) {
+                               const auto * bg = (const block_q8_0 *)(grow + (size_t)g * sizeof(block_q8_0));
+                               const auto * bu = (const block_q8_0 *)(urow + (size_t)g * sizeof(block_q8_0));
+                               const char * qpg = (const char *)bg->qs + (size_t)ch * 4;
+                               const char * qpu = (const char *)bu->qs + (size_t)ch * 4;
+                               const uint16_t lg0 = *reinterpret_cast<const uint16_t *>(qpg);
+                               const uint16_t lg1 = *reinterpret_cast<const uint16_t *>(qpg + 2);
+                               const uint16_t lu0 = *reinterpret_cast<const uint16_t *>(qpu);
+                               const uint16_t lu1 = *reinterpret_cast<const uint16_t *>(qpu + 2);
+                               const int32_t wg = (int32_t)((uint32_t)lg0 | ((uint32_t)lg1 << 16));
+                               const int32_t wu = (int32_t)((uint32_t)lu0 | ((uint32_t)lu1 << 16));
+                               const int32_t xa = *reinterpret_cast<const int32_t *>(xr + (size_t)g * 32 +
+                                                                                   (size_t)ch * 4);
+                               const float A = fast_h2f(ar[(size_t)g]);
+                               const int32_t qg = dp4a_s8s8(xa, wg, 0);
+                               const int32_t qu = dp4a_s8s8(xa, wu, 0);
+                               ag = sycl::fma(A * fast_h2f(bg->d), (float)qg, ag);
+                               au = sycl::fma(A * fast_h2f(bu->d), (float)qu, au);
+                           }
+                           const float vg = sg_sum(ag, sgg);
+                           const float vu = sg_sum(au, sgg);
+                           if (lane == 0) {
+                               h[(size_t)pr * (size_t)h_stride + (size_t)n] = silu_f(vg) * vu;
+                           }
+                       }
+                   });
+}
+
 // ---------------------------------------------------------------------------
 // gate + up for every (token, expert) pair in one pass per expert row block.
 // Both tensors are read in the same loop so the activation row is fetched once

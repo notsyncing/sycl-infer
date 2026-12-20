@@ -9,6 +9,7 @@
 
 #include "kernels.h"
 #include "qsa_state.h"
+#include "arch/qwen4exp/mtp.h"
 
 namespace si {
 
@@ -280,6 +281,13 @@ struct qwen4exp_state {
     // The member functions that drive it stay on `engine`; the data lives here
     // because it is qwen4exp-only (see arch/qwen4exp/qsa_state.h).
     qsa_state qsa;
+
+    // Cached GPU draft block: one sidecar/layer's device weights + private KV
+    // ring + verify snapshots survive across generate_spec calls on this engine
+    // (keyed by sidecar path/device/cap), so a second request only zeroes the
+    // mutable ring instead of re-uploading ~0.9 GB over PCIe.  Freed by
+    // q4_destroy (before the queues) via q4_mtp_gpu_cache_free.
+    std::unique_ptr<q4_mtp_gpu_state> q4_mtp_gpu;
 
     // ---- MTP phase 2: verify/rollback state -------------------------------
     // The verify is a short batched forward (k+1 consecutive positions).  It

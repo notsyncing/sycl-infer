@@ -3679,3 +3679,135 @@ only the pre-existing stale `qsa_pool_store_launch` row; `check_arch_boundaries`
 clean; `PF_Q4_MTP_SELFTEST` k=1/2/4/6 as above; `PF_Q4_MTP_STATECMP` values identical
 across `PF_Q4_PLE_VERIFY=0`, `PF_Q4_MTP_ATTN_NSP=1` and `PF_NAT=0` (the nonzero
 mode2-vs-mode0 state diff is pre-existing, not affected by these knobs).
+## 19. qwen4exp MTP draft — cached sidecar GPU state + split head + Q8 MoE decode (2026-12-20)
+
+2x Arc A770 16 GB, AOT Release `acm-g10`, oneDNN 2026.1, model
+`Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf`, Q8_0 sidecar
+`mtp-Qwen4-35B-A3B-Q8_0.gguf`, layer map `0-16:gpu.0,17-39:gpu.1`, env
+`PF_PREFIX_CACHE=0 PF_HEAD_U4=0 PF_MOE_DOWN_I8=0 PF_Q4_MTP_DRAFT=1
+PF_Q4_MTP_DRAFT_FILE=<sidecar> PF_Q4_NOQSA=1 PF_Q4_MTP_TIME=1`, harness `dev/bench_mtp2.cpp` (token-hash variant for
+the same cells).  One process per prompt sequence; the box was shared (load
+avg 15-22), so absolute ms/token moves between runs; the draft-step and init
+numbers below are per-step/inside-process and were stable.  Plain greedy p0
+32 tokens in the same cells was 31.9 ms/token (1020.8 ms incl. no MTP init).
+
+**Cold/warm draft init (35B, Q8_0 sidecar, ~1.40 GiB device state):**
+
+| phase | before this change | after |
+|---|---:|---:|
+| first request, old 28 serialized pageable H2D copies | 0.40-0.95 s warm page cache (4.2 s cold-disk cell in the baseline report) | — |
+| first request, two-8-MiB pinned staging ring + one final wait | — | **173-186 ms** (first 32/128 cells; `167-451 ms` under shared load) |
+| second request same process (cached state, KV ring reset) | 0.39-0.40 s re-upload every `generate_spec` | **0.04-0.05 ms** (`[q4mtp] reusing cached GPU draft ... 1400.3 MiB`) |
+
+The cache is per engine in `qwen4exp_state::q4_mtp_gpu`, keyed by sidecar path
+| geometry | device | cap.  It keeps weights, scratch, identity KV tables/slot
+map and the verify snapshot buffers; acquire zeroes the mutable f16 KV ring,
+`seg_used`, and snapshot metadata.  A key change frees the old state first, an
+init exception frees partial allocations and falls back to plain decode
+(`[q4mtp] GPU draft init failed ...`), and `q4_destroy` calls
+`q4_mtp_gpu_cache_free` before the queues die.  Every allocation is added to
+`dev_used_bytes_` and subtracted on free (the `freeing GPU draft state ...
+1400.3 MiB` teardown line).  `PF_Q4_MTP_CACHE=0` keeps the old per-call
+allocate/free with the same output hash (32-token k=4 hash
+`0a8c25cfff9adc97`).
+
+**Draft step (per token of the k-step draft loop):** phase attribution uses
+`PF_Q4_MTP_GPU_PROF` (adds queue waits at each boundary, so it reads ~0.1-0.2
+ms above the unprofiled mean; see the log format in `mtp.cpp`).  The old
+profiled step was ~3.3 ms/token: head 1.41-1.56, routed MoE 0.55, HC
+mix+head/cross-device 0.47-0.52, attention+wo 0.26, eh_proj 0.18-0.21, HC
+attn 0.13-0.14, HC ffn 0.13, host input 0.03.  After the changes:
+
+| draft sub-phase | old profiled | new profiled |
+|---|---:|---:|
+| LM head (split, 2 cards, partial argmax) | 1.41-1.56 | **0.79-0.82** (half-row 270 MB / ~376 GB/s floor ≈ 0.72) |
+| routed MoE total (router / CSR build / gate+up / down / reduce / shared) | 0.55 | **~0.42** (0.04 / 0.04 / 0.08-0.09 / 0.10 / 0.02 / 0.13-0.14) |
+| HC attention mixer | 0.13-0.14 | 0.11-0.13 |
+| attention + wo + combine | 0.24-0.26 | 0.24-0.25 |
+| HC FFN mixer | 0.13 | 0.13 |
+| `eh_proj` (4 streams, fused multi-segment launch) | 0.18-0.21 | **0.11-0.15** |
+| HC head + cross-device staging + async residual D2H | 0.47-0.52 | **0.11-0.13** |
+| host input dequant/norm/cat + copy | 0.03-0.05 | 0.03-0.05 |
+
+Unprofiled cycle averages in the 128-token sweep were **1.86-1.94 ms/draft
+step** for k=1..6 (baseline report 12.6 ms / 4 = 3.15 ms/step; old local
+profiler ~3.25).  The draft head is now at its bandwidth floor on one card and
+the split is bit-identical to the full head (same `i8_grp_quant_gemv_fast_launch`
+per-row arithmetic, same strict-`>`/lowest-index combine as the trunk decode
+split); it reuses the existing `policy.head_split` setup and buffers, so no new
+device-profile field was needed.
+
+Shipped changes (all A/B-able, default on where noted):
+
+* **Pinned-staged weight upload + cross-request cache** (`PF_Q4_MTP_CACHE`,
+  default 1; `PF_Q4_MTP_TIME` logs init/reuse/free).
+* **Draft LM head split across both cards** (`PF_Q4_MTP_HEAD_SPLIT`, default 1,
+  gated on `policy.head_split`/`q4_head_split_ready_` and two GPU partitions):
+  each card runs its half GEMV + `mtp_argmax_launch`, only 2x(idx,val) cross
+  to pinned host, combined with the trunk tie rule.  The old single-card path
+  remains for one GPU/head-split-off.
+* **Q8_0 routed MoE via the quantized activation tile + native-block dp4a**
+  (`PF_Q4_MTP_Q8MOE`, default 1): new `moe_gate_up_q8_0_launch` (one warp per
+  (active expert, output row), 8 lanes per 32-value group, `dp4a_s8s8`, f16
+  per-group scales, both gate/up weights in one pass, `silu(gate)*up` output)
+  and the existing `moe_down_q8_0_launch`; gate/up 0.30 -> 0.08-0.09 ms, down
+  ~0.10 ms.  `moe_actq_launch` quantizes the one-token gate input / top-k
+  hidden rows.  This changes draft-only accumulation order (activation int8
+  quant) while the target verify still governs; token hashes and
+  `PF_Q4_MTP_SELFTEST` rows were identical to the float path on the tested
+  prompts, and `=0` restores the old generic float path.
+* **CSR build fused to `moe_csr_build_launch`** (one launch instead of
+  clear/count/prefix/scatter) and **four-stream `eh_proj` launched as four
+  segments of one `gemv_group`** (`PF_Q4_MTP_EH_FUSE`, default 1; per-row
+  vectorized Q8 arithmetic unchanged, bit-identical hash); `eh_proj` 4 reads
+  of the same weight are overlapped in one full grid.  The attempted TB=8
+  padded GEMM path was slower (0.39-0.43 vs 0.18 ms, extra token accumulators /
+  local staging) and was not shipped.
+* **Async pinned residual + pinned 8 KiB cross-device staging**: the draft
+  step's residual D2H is enqueued to a pinned host buffer (`hnext_host`) and
+  copied to the caller's vector after the head; the split head's hidden
+  handoff uses pinned `hstage_host` and enqueues the second card's GEMV without
+  a blocking pageable copy.  This plus the head split removed the blocking
+  waits in the old HC/head tail (0.47-0.52 -> 0.11-0.13 ms).
+
+**k sweep (cold first k, warm rest in the same process; 2 prompts: p0 is the
+first request, p1 the second warm request):**
+
+| tokens | k | p0 ms/token | p0 acc | p0 cycles | p1 warm ms/token | p1 acc | p0 hash |
+|---:|---:|---:|---:|---:|---:|---:|---|
+| 32 | 1 | 57.93 | 0.94 | 16 | 54.25 | 0.72 | `0a8c25cfff9adc97` |
+| 32 | 2 | 41.35 | 1.82 | 11 | 46.45 | 1.38 | `0a8c25cfff9adc97` |
+| 32 | 4 | 37.34 | 3.00 | 8 | 56.59 | 1.07 | `0a8c25cfff9adc97` |
+| 32 | 6 | 37.22 | 3.57 | 7 | 52.80 | 1.58 | `0a8c25cfff9adc97` |
+| 128 | 1 | 44.17 | 0.79 | 71 | 44.18 | 0.72 | `2b9dc975f2675396` |
+| 128 | 2 | 35.74 | 1.37 | 54 | 41.20 | 1.05 | `028ec57f33cc6c52` |
+| 128 | 4 | 35.28 | 1.76 | 46 | 44.22 | 1.21 | `faabbaa67164316f` |
+| 128 | 6 | 34.10 | 2.36 | 39 | 49.50 | 1.22 | `c6e5ba578b06f62b` |
+
+The 128-token p0 k=4 cell is 4515 ms total vs the baseline report's 8778 ms
+(init 175 ms vs 4.2 s cold, draft 7.4 ms/cycle vs 12.6 ms, same verify
+~77-78 ms/cycle range).  The 32-token p0 cells are 1191-1854 ms vs the old
+first run 1826 ms with 0.95 s init.  Different k at 128 tokens hash
+differently because speculative acceptance diverges at near ties; 32-token
+cells happened to land on the same stream for all k.  Prompt-to-prompt hashes
+and acceptance are preserved across the A/B switches: three 32-token prompts
+at k=4 (`0a8c25cfff9adc97`, `a85b7659954c7694`, `240651c40ee913de`) were
+identical with `PF_Q4_MTP_Q8MOE=0/1` and with `PF_Q4_MTP_EH_FUSE=0/1`, and
+split on/off produced identical selftest rows and stream counts.
+
+**Tests/risks:** `test_kernel_units_moe2` new case
+`moe_gate_up_q8_0_launch n=128 max|exp|=624.28 max|diff|=4.58e-05 OK`
+(run early with `PF_SKIP_DPAS=1`; full suite is long under shared load);
+`test_model_profile`, `test_arch_ops`, `test_dev_profile` all OK; arch
+boundaries OK; `check_kernel_coverage.py` 249 declared kernels all unit-tested
+with only the pre-existing stale `qsa_pool_store_launch` row failing.
+`PF_Q4_MTP_SELFTEST=1` k=4 32 tokens printed `ok=25 bad=6 (near-tie<2: 3,
+max|margin|=8.25) first_diff=19`, identical to the old draft path (this is the
+pre-existing verify-target stream, sibling A/B scope).  Residual risks: the
+cached state holds 1.40 GiB on device 1 until engine destruction (no
+multi-sidecar LRU; one engine hosts one model/sidecar and a key change frees
+the old state); the Q8 MoE draft path is not bit-identical arithmetic to the
+old float draft (margin/hash verified, switched off by `PF_Q4_MTP_Q8MOE=0`);
+a per-draft-step device command-graph chain (removing the host argmax
+roundtrip) was not implemented; head/attn/MoE are now near bandwidth/launch
+limits on the two cards.

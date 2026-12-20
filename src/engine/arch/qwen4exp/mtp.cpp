@@ -32,6 +32,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <cstdio>
 #include <stdexcept>
 
 #include "engine.h"
@@ -321,27 +322,115 @@ void *gpu_alloc(sycl::queue & q, size_t bytes) {
     }
     return p;
 }
-float *gpu_f32(sycl::queue & q, size_t n) { return (float *)gpu_alloc(q, n * sizeof(float)); }
-int32_t *gpu_i32(sycl::queue & q, size_t n) { return (int32_t *)gpu_alloc(q, n * sizeof(int32_t)); }
+
+void *mtp_alloc(engine & e, q4_mtp_gpu_state & st, int dev, size_t bytes) {
+    if (bytes == 0) {
+        bytes = 1;
+    }
+    void * p = gpu_alloc(e.dev_queue(dev), bytes);
+    if ((size_t)dev >= st.alloc_dev.size()) {
+        st.alloc_dev.resize((size_t)dev + 1, 0);
+    }
+    if ((size_t)dev >= e.dev_used_bytes_.size()) {
+        e.dev_used_bytes_.resize((size_t)dev + 1, 0);
+    }
+    st.alloc_dev[(size_t)dev] += bytes;
+    e.dev_used_bytes_[(size_t)dev] += bytes;
+    return p;
+}
+float *mtp_f32(engine & e, q4_mtp_gpu_state & st, int dev, size_t n) {
+    return (float *)mtp_alloc(e, st, dev, n * sizeof(float));
+}
+int32_t *mtp_i32(engine & e, q4_mtp_gpu_state & st, int dev, size_t n) {
+    return (int32_t *)mtp_alloc(e, st, dev, n * sizeof(int32_t));
+}
 
 compute_backend &mtp_be(engine & e, int dev) { return e.multi_dev ? *e.backends_[(size_t)dev] : e.backend(); }
 
-void *mtp_up(engine & e, q4_mtp_gpu_state & st, int dev, const void * host, size_t bytes) {
-    if (!host || bytes == 0) {
-        return nullptr;
-    }
-    void * d = gpu_alloc(e.dev_queue(dev), bytes);
-    e.dev_queue(dev).memcpy(d, host, bytes).wait();
-    st.owned.push_back(d);
-    return d;
-}
+// Pinned-staged weight upload.  The old path allocated and did a blocking
+// pageable->device copy under a wait per tensor: 28 serialized copies of ~0.9 GB
+// took ~0.4-0.95 s (the pageable path blocks the host until the in-order queue
+// drains, so every tensor paid its own full transfer).  Two pinned USM staging
+// slots overlap the host memcpy with the device copy; the final wait is once at
+// the end of init.  Used only while staging the draft block.
+struct mtp_uploader {
+    engine & e;
+    q4_mtp_gpu_state & st;
+    int dev;
+    sycl::queue & q;
+    unsigned char * stage[2] = {nullptr, nullptr};
+    size_t cap = 0;
+    sycl::event ev[2];
+    bool live[2] = {false, false};
+    int next = 0;
 
-const void *mtp_up_wt(engine & e, q4_mtp_gpu_state & st, int dev, const wt & w) {
-    if (!w.data) {
-        return nullptr;
+    mtp_uploader(engine & e_, q4_mtp_gpu_state & st_, int dev_) : e(e_), st(st_), dev(dev_), q(e_.dev_queue(dev_)) {
+        cap = 8u << 20;
+        for (int i = 0; i < 2; i++) {
+            stage[i] = (unsigned char *)sycl::malloc_host(cap, q);
+            if (!stage[i]) {
+                cap = 0;
+                break;
+            }
+        }
+        if (!stage[0] || !stage[1]) {
+            for (int i = 0; i < 2; i++) {
+                if (stage[i]) {
+                    sycl::free(stage[i], q);
+                    stage[i] = nullptr;
+                }
+            }
+            cap = 0;
+        }
     }
-    return mtp_up(e, st, dev, w.data, quant_row_bytes(w.type, w.K) * (size_t)w.N);
-}
+    ~mtp_uploader() {
+        for (int i = 0; i < 2; i++) {
+            if (live[i]) {
+                ev[i].wait();
+                live[i] = false;
+            }
+        }
+        q.wait();
+        for (int i = 0; i < 2; i++) {
+            if (stage[i]) {
+                sycl::free(stage[i], q);
+                stage[i] = nullptr;
+            }
+        }
+    }
+    void * up(const void * host, size_t bytes) {
+        if (!host || bytes == 0) {
+            return nullptr;
+        }
+        void * d = mtp_alloc(e, st, dev, bytes);
+        st.owned.push_back(d);
+        if (cap == 0) {
+            q.memcpy(d, host, bytes);
+            return d;
+        }
+        size_t off = 0;
+        while (off < bytes) {
+            const size_t n = std::min(cap, bytes - off);
+            const int sl = next;
+            next ^= 1;
+            if (live[sl]) {
+                ev[sl].wait();
+                live[sl] = false;
+            }
+            std::memcpy(stage[sl], (const char *)host + off, n);
+            ev[sl] = q.memcpy((char *)d + off, stage[sl], n);
+            live[sl] = true;
+            off += n;
+        }
+        return d;
+    }
+    const void * wt(const wt & w) {
+        if (!w.data) {
+            return nullptr;
+        }
+        return up(w.data, quant_row_bytes(w.type, w.K) * (size_t)w.N);
+    }
+};
 
 // One raw GEMV through the shared device kernel.  `dsegs`/`hsegs` is the
 // per-device descriptor ring; the copy is enqueued before the kernel on the
@@ -370,6 +459,26 @@ void mtp_gemv(engine & e, q4_mtp_gpu_state & st, int dev, gemv_seg * dsegs, gemv
     sycl::queue & q = e.dev_queue(dev);
     q.memcpy(dsegs + si, hsegs + si, sizeof(s));
     mtp_be(e, dev).gemv_group(type, dsegs + si, 1, N, tb, 0, tb > 1 ? 1 : 0);
+}
+
+// Multi-segment launch: several rows groups sharing the kernel launch (same
+// type/K) with their own x/out pointers and weights.  The ring slots are
+// contiguous; wrapping starts at 0, which is safe on the in-order queue because
+// the existing descriptors are only read by previously launched kernels.
+void mtp_gemv_segs(engine & e, q4_mtp_gpu_state & st, int dev, gemv_seg * dsegs, gemv_seg * hsegs,
+                   const gemv_seg * src, int nsegs, int total_rows) {
+    if (nsegs <= 0 || total_rows <= 0) {
+        return;
+    }
+    int si = st.seg_used;
+    if (si + nsegs > st.seg_cap) {
+        si = 0;
+    }
+    st.seg_used = (si + nsegs) % st.seg_cap;
+    std::memcpy(hsegs + si, src, (size_t)nsegs * sizeof(gemv_seg));
+    sycl::queue & q = e.dev_queue(dev);
+    q.memcpy(dsegs + si, hsegs + si, (size_t)nsegs * sizeof(gemv_seg));
+    mtp_be(e, dev).gemv_group(src[0].type, dsegs + si, nsegs, total_rows, 1, 0, 0);
 }
 
 // Draft/verify readout through the shared LM head.  The trunk's oneDNN int8
@@ -411,6 +520,25 @@ int mtp_run_block(engine & e, q4_mtp_gpu_state & st, int32_t tok, const float * 
     sycl::queue & q = e.dev_queue(dev);
     compute_backend & be = mtp_be(e, dev);
     static const bool gdbg = si::env::flag("PF_Q4_MTP_GPU_DBG");
+    const bool gprof = si::env::flag("PF_Q4_MTP_GPU_PROF");
+    using clk_t = std::chrono::steady_clock;
+    auto pms = [](clk_t::time_point a, clk_t::time_point b) {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+    };
+    clk_t::time_point p_t0 = clk_t::now();
+    double p_in = 0, p_eh = 0, p_hca = 0, p_attn = 0, p_hcf = 0, p_moe = 0, p_hc = 0, p_head = 0;
+    double p_rt = 0, p_csr = 0, p_gu = 0, p_dn = 0, p_sh = 0;
+    auto pmark = [&](double &dst) {
+        if (gprof) {
+            q.wait();
+            if (dev != 0) {
+                e.dev_queue(0).wait();
+            }
+            const auto now = clk_t::now();
+            dst = pms(p_t0, now);
+            p_t0 = now;
+        }
+    };
     auto dbg_rms = [&](const char * tag, const float * p, int n) {
         if (!gdbg || pos > 17) {
             return;
@@ -459,11 +587,34 @@ int mtp_run_block(engine & e, q4_mtp_gpu_state & st, int32_t tok, const float * 
         }
     }
     q.memcpy(st.cat, st.h_cat.data(), st.h_cat.size() * sizeof(float));
-    for (int s = 0; s < hc; s++) {
-        mtp_gemv(e, st, dev, st.segs, st.hsegs, st.eh_proj, st.eh_proj_wt.type, st.eh_proj_wt.K, st.eh_proj_wt.N,
-                 st.cat + (size_t)s * 2 * (size_t)n_embd, 2 * n_embd, st.res + (size_t)s * n_embd, n_embd);
+    pmark(p_in);
+    static const bool eh_fuse = si::env::i32("PF_Q4_MTP_EH_FUSE", 1) != 0;
+    if (eh_fuse && hc <= 4) {
+        gemv_seg ss[4];
+        for (int s = 0; s < hc; s++) {
+            gemv_seg & g = ss[s];
+            g = gemv_seg{};
+            g.dev = dev;
+            g.w = st.eh_proj;
+            g.type = st.eh_proj_wt.type;
+            g.K = st.eh_proj_wt.K;
+            g.n_rows = st.eh_proj_wt.N;
+            g.x = st.cat + (size_t)s * 2 * (size_t)n_embd;
+            g.x_stride = 2 * n_embd;
+            g.out = st.res + (size_t)s * n_embd;
+            g.out_stride = n_embd;
+            g.alpha = 1.0f;
+        }
+        mtp_gemv_segs(e, st, dev, st.segs, st.hsegs, ss, hc, hc * st.eh_proj_wt.N);
+    } else {
+        for (int s = 0; s < hc; s++) {
+            mtp_gemv(e, st, dev, st.segs, st.hsegs, st.eh_proj, st.eh_proj_wt.type, st.eh_proj_wt.K,
+                     st.eh_proj_wt.N, st.cat + (size_t)s * 2 * (size_t)n_embd, 2 * n_embd,
+                     st.res + (size_t)s * n_embd, n_embd);
+        }
     }
     dbg_rms("eh_proj", st.res, hc_dim);
+    pmark(p_eh);
 
     auto run_hc = [&](const gpu_hc & H) {
         q4_hc_norm_launch(q, st.res, H.norm, st.xn, 1, n_embd, hc, hp.rms_eps);
@@ -483,6 +634,7 @@ int mtp_run_block(engine & e, q4_mtp_gpu_state & st, int32_t tok, const float * 
     hca2.ut = st.hca_inject_wt.type;
     hca2.it = st.hca_inject_wt.type;
     run_hc(hca2);
+    pmark(p_hca);
     dbg_rms("hc_mix", st.mixed, n_embd);
     float * inj_attn = st.inj;
     const int qdim = st.n_head * 2 * st.head_dim;
@@ -520,6 +672,7 @@ int mtp_run_block(engine & e, q4_mtp_gpu_state & st, int32_t tok, const float * 
     dbg_rms("wo", st.block, n_embd);
     q4_hc_combine_launch(q, st.res, st.block, inj_attn, 1, n_embd, hc);
     dbg_rms("res_a", st.res, hc_dim);
+    pmark(p_attn);
 
     // 3. HC FFN mixer + routed/shared MoE + HC combine.
     gpu_hc hcf{st.hcf_norm, st.hcf_down, st.gt, hc_dim, lr, st.hcf_up, st.gt, lr, hc_dim,
@@ -527,24 +680,45 @@ int mtp_run_block(engine & e, q4_mtp_gpu_state & st, int32_t tok, const float * 
     hcf.ut = st.hcf_inject_wt.type;
     hcf.it = st.hcf_inject_wt.type;
     run_hc(hcf);
+    pmark(p_hcf);
     float * inj_ffn = st.inj;
     const int npairs = st.top_k;
     const int n_act = std::min(st.n_expert, npairs);
     moe_router_launch(q, st.gate_inp, st.gate_inp_type, st.mixed, n_embd, 1, n_embd, st.n_expert, st.top_k,
                       st.moe_logits, st.ids, st.wts);
-    moe_csr_clear_launch(q, st.csr_off, st.csr_cur, st.csr_active, st.csr_nact, st.n_expert);
-    moe_csr_count_launch(q, st.ids, npairs, st.csr_off);
-    moe_csr_prefix_launch(q, st.csr_off, st.csr_active, st.csr_nact, st.n_expert);
-    moe_csr_scatter_launch(q, st.ids, st.csr_off, st.csr_cur, st.csr_pair, npairs);
-    moe_gate_up_launch(q, st.expert_g, st.expert_u, st.slot_map, st.pg, st.pu, st.csr_off, st.csr_pair, st.csr_active,
-                       st.csr_nact, n_act, st.mixed, n_embd, st.moe_h, st.n_ff_exp, n_embd, st.n_ff_exp, st.top_k,
-                       st.gt, st.ut);
-    moe_down_launch(q, st.expert_d, st.slot_map, st.pd, st.csr_off, st.csr_pair, st.csr_active, st.csr_nact, n_act,
-                    st.moe_h, st.n_ff_exp, st.moe_acc, n_embd, n_embd, st.n_ff_exp, st.dt);
+    pmark(p_rt);
+    moe_csr_build_launch(q, st.ids, npairs, st.n_expert, st.csr_off, st.csr_cur, st.csr_active, st.csr_nact,
+                         st.csr_pair);
+    pmark(p_csr);
+    static const bool q8moe = si::env::i32("PF_Q4_MTP_Q8MOE", 1) != 0;
+    if (q8moe) {
+        // Q8_0 sidecar experts: signed int8 activation tile + native-block
+        // dp4a gate/up/down (no per-weight float dequant in the inner loop).
+        moe_actq_launch(q, st.mixed, n_embd, 1, n_embd, st.moe_xq, st.moe_asa, st.moe_xs);
+        moe_gate_up_q8_0_launch(q, st.expert_g, st.expert_u, st.slot_map, st.pg, st.pu, st.csr_off, st.csr_pair,
+                                st.csr_active, st.csr_nact, n_act, st.moe_xq, st.moe_asa, st.moe_h, st.n_ff_exp,
+                                n_embd, st.n_ff_exp, st.top_k);
+    } else {
+        moe_gate_up_launch(q, st.expert_g, st.expert_u, st.slot_map, st.pg, st.pu, st.csr_off, st.csr_pair,
+                           st.csr_active, st.csr_nact, n_act, st.mixed, n_embd, st.moe_h, st.n_ff_exp, n_embd,
+                           st.n_ff_exp, st.top_k, st.gt, st.ut);
+    }
+    pmark(p_gu);
+    if (q8moe) {
+        moe_actq_launch(q, st.moe_h, st.n_ff_exp, npairs, st.n_ff_exp, st.moe_xq, st.moe_asa, st.moe_xs);
+        moe_down_q8_0_launch(q, st.expert_d, st.slot_map, st.pd, st.csr_off, st.csr_pair, st.csr_active, st.csr_nact,
+                             n_act, st.n_expert, npairs, st.moe_xq, st.moe_asa, st.moe_xs, st.moe_acc, n_embd, n_embd,
+                             st.n_ff_exp);
+    } else {
+        moe_down_launch(q, st.expert_d, st.slot_map, st.pd, st.csr_off, st.csr_pair, st.csr_active, st.csr_nact,
+                        n_act, st.moe_h, st.n_ff_exp, st.moe_acc, n_embd, n_embd, st.n_ff_exp, st.dt);
+    }
+    pmark(p_dn);
     dbg_rms("moe_h", st.moe_h, npairs * st.n_ff_exp);
     dbg_rms("moe_acc", st.moe_acc, npairs * n_embd);
     q.memset(st.block, 0, (size_t)n_embd * sizeof(float));
     moe_reduce_launch(q, st.moe_acc, st.wts, st.top_k, 1, n_embd, n_embd, st.block, n_embd);
+    pmark(p_sh);
     // shared expert: gate/up, silu-gated down, sigmoid gate added to the routed
     // result by the epilogue.
     mtp_gemv(e, st, dev, st.segs, st.hsegs, st.ffn_gate, st.gt, n_embd, st.n_ff, st.mixed, n_embd, st.sh, 2 * st.n_ff);
@@ -558,11 +732,26 @@ int mtp_run_block(engine & e, q4_mtp_gpu_state & st, int32_t tok, const float * 
                         st.block, n_embd);
     q4_hc_combine_launch(q, st.res, st.block, inj_ffn, 1, n_embd, hc);
     dbg_rms("res_moe", st.res, hc_dim);
+    pmark(p_moe);
 
+    // The residual for the next draft step (if any) goes to pinned host
+    // asynchronously: a blocking pageable copy here was on the critical path
+    // once per draft step.  The caller only reads it at its own next step.
+    sycl::event ev_hnext;
+    bool hnext_pending = false;
     if (h_next_host) {
-        q.memcpy(h_next_host, st.res, (size_t)hc_dim * sizeof(float)).wait();
+        if (st.hnext_host) {
+            ev_hnext = q.memcpy(st.hnext_host, st.res, (size_t)hc_dim * sizeof(float));
+            hnext_pending = true;
+        } else {
+            q.memcpy(h_next_host, st.res, (size_t)hc_dim * sizeof(float)).wait();
+        }
     }
     if (!with_head) {
+        if (hnext_pending) {
+            ev_hnext.wait();
+            std::memcpy(h_next_host, st.hnext_host, (size_t)hc_dim * sizeof(float));
+        }
         return 0;
     }
 
@@ -575,19 +764,91 @@ int mtp_run_block(engine & e, q4_mtp_gpu_state & st, int32_t tok, const float * 
     if (dev == 0) {
         dbg_rms("hout", st.hout, n_embd);
     }
-    // The hidden has to cross to the primary device: device USM is not shared
-    // between the partitions, so stage through host memory (8 KB).
-    if (dev != 0) {
-        static thread_local std::vector<float> hstage;
-        hstage.resize((size_t)n_embd);
-        q.memcpy(hstage.data(), st.hout, (size_t)n_embd * sizeof(float)).wait();
-        e.dev_queue(0).memcpy(st.hout0, hstage.data(), (size_t)n_embd * sizeof(float)).wait();
-    }
-    const float * hx = (dev == 0) ? st.hout : st.hout0;
-    mtp_head_gemv(e, st, hx, n_embd, st.logits, st.n_vocab);
-    mtp_argmax_launch(e.dev_queue(0), st.logits, st.n_vocab, st.argmax, nullptr, 1);
+    pmark(p_hc);
+    // Head readout.  The draft only needs the argmax, and the shared LM head
+    // (248320 rows of grouped int8, ~540 MB) is the largest weight stream of a
+    // draft step.  When the trunk decode head split is set up, reuse its two
+    // halves: device 0 reads rows [0, half), device 1 reads [half, N), each
+    // runs the partial argmax on its own device, and only the two (idx, val)
+    // pairs cross to the host.  This is the same bit-identical row split as the
+    // trunk decode head (i8_grp_quant_gemv_fast_launch + mtp_argmax_launch).
+    static const bool mtp_head_split_on = si::env::i32("PF_Q4_MTP_HEAD_SPLIT", 1) != 0;
+    const bool split_head = !gdbg && dev >= 0 && e.multi_dev && e.backends_.size() >= 2 && st.hstage_host
+                            && e.q4x_.q4_head_split_ready_ && mtp_head_split_on;
     int am = 0;
-    e.dev_queue(0).memcpy(&am, st.argmax, sizeof(int)).wait();
+    if (split_head) {
+        int N = (int)e.m.output.N;
+        const int half = e.q4x_.q4_head_half_;
+        const int n_hi = N - half;
+        sycl::queue & q0 = e.dev_queue(0);
+        sycl::queue & q1 = e.dev_queue(1);
+        const size_t hbytes = (size_t)n_embd * sizeof(float);
+        const float * hd0 = nullptr;
+        const float * hd1 = nullptr;
+        if (dev == 0) {
+            // hout lives on device 0; stage it to device 1's half input.
+            q0.memcpy(st.hstage_host, st.hout, hbytes).wait();
+            q1.memcpy(e.q4x_.q4_head_mixed_hi_, st.hstage_host, hbytes);
+            hd0 = st.hout;
+            hd1 = e.q4x_.q4_head_mixed_hi_;
+        } else {
+            // hout lives on the draft device (1); stage it to device 0.
+            q.memcpy(st.hstage_host, st.hout, hbytes).wait();
+            q0.memcpy(st.hout0, st.hstage_host, hbytes);
+            hd0 = st.hout0;
+            hd1 = st.hout;
+        }
+        i8_grp_seg slo{e.q4x_.q4_head_lo_w8_, e.q4x_.q4_head_lo_wsc_, half, e.q4x_.q4_head_logits_lo_, half,
+                       1.0f, nullptr, N};
+        i8_grp_seg shi{e.q4x_.q4_head_hi_w8_, e.q4x_.q4_head_hi_wsc_, n_hi, e.q4x_.q4_head_logits_hi_, n_hi,
+                       1.0f, nullptr, 0};
+        i8_grp_quant_gemv_fast_launch(q0, &slo, 1, half, hd0, nullptr, n_embd, 0.f);
+        i8_grp_quant_gemv_fast_launch(q1, &shi, 1, n_hi, hd1, nullptr, n_embd, 0.f);
+        mtp_argmax_launch(q0, e.q4x_.q4_head_logits_lo_, half, e.q4x_.q4_head_am_idx_lo_,
+                          e.q4x_.q4_head_am_val_lo_, 1);
+        mtp_argmax_launch(q1, e.q4x_.q4_head_logits_hi_, n_hi, e.q4x_.q4_head_am_idx_hi_,
+                          e.q4x_.q4_head_am_val_hi_, 1);
+        q0.memcpy(e.q4x_.q4_head_am_host_lo_, e.q4x_.q4_head_am_idx_lo_, sizeof(int32_t));
+        q0.memcpy(e.q4x_.q4_head_amv_host_lo_, e.q4x_.q4_head_am_val_lo_, sizeof(float));
+        q1.memcpy(e.q4x_.q4_head_am_host_hi_, e.q4x_.q4_head_am_idx_hi_, sizeof(int32_t));
+        q1.memcpy(e.q4x_.q4_head_amv_host_hi_, e.q4x_.q4_head_am_val_hi_, sizeof(float));
+        q0.wait();
+        q1.wait();
+        const int i0 = *e.q4x_.q4_head_am_host_lo_;
+        const float v0 = *e.q4x_.q4_head_amv_host_lo_;
+        const int i1 = *e.q4x_.q4_head_am_host_hi_ + half;
+        const float v1 = *e.q4x_.q4_head_amv_host_hi_;
+        am = (v1 > v0) ? i1 : i0;
+    } else {
+        // The hidden has to cross to the primary device: device USM is not
+        // shared between the partitions, so stage through pinned host (8 KB).
+        if (dev != 0) {
+            if (st.hstage_host) {
+                q.memcpy(st.hstage_host, st.hout, (size_t)n_embd * sizeof(float)).wait();
+                e.dev_queue(0).memcpy(st.hout0, st.hstage_host, (size_t)n_embd * sizeof(float));
+            } else {
+                static thread_local std::vector<float> hstage;
+                hstage.resize((size_t)n_embd);
+                q.memcpy(hstage.data(), st.hout, (size_t)n_embd * sizeof(float)).wait();
+                e.dev_queue(0).memcpy(st.hout0, hstage.data(), (size_t)n_embd * sizeof(float));
+            }
+        }
+        const float * hx = (dev == 0) ? st.hout : st.hout0;
+        mtp_head_gemv(e, st, hx, n_embd, st.logits, st.n_vocab);
+        mtp_argmax_launch(e.dev_queue(0), st.logits, st.n_vocab, st.argmax, nullptr, 1);
+        e.dev_queue(0).memcpy(&am, st.argmax, sizeof(int)).wait();
+    }
+    if (hnext_pending) {
+        ev_hnext.wait();
+        std::memcpy(h_next_host, st.hnext_host, (size_t)hc_dim * sizeof(float));
+    }
+    pmark(p_head);
+    if (gprof && (pos < 4 || (pos >= 20 && pos < 28) || pos % 32 == 0)) {
+        const double moe_total = p_rt + p_csr + p_gu + p_dn + p_sh + p_moe;
+        si::logf("[q4mtpp] pos=%d in=%.3f eh=%.3f hca=%.3f attn=%.3f hcf=%.3f moe=%.3f (rt=%.3f csr=%.3f gu=%.3f dn=%.3f red=%.3f shared=%.3f) hc=%.3f head=%.3f total=%.3f ms\n",
+                 pos, p_in, p_eh, p_hca, p_attn, p_hcf, moe_total, p_rt, p_csr, p_gu, p_dn, p_sh, p_moe, p_hc,
+                 p_head, p_in + p_eh + p_hca + p_attn + p_hcf + moe_total + p_hc + p_head);
+    }
     if (gdbg) {
         static int seen = 0;
         if (seen < 6 || pos % 64 == 0) {
@@ -619,6 +880,14 @@ int mtp_run_block(engine & e, q4_mtp_gpu_state & st, int32_t tok, const float * 
 }
 
 } // namespace
+
+size_t q4_mtp_gpu_state_bytes(const q4_mtp_gpu_state & st) {
+    size_t n = 0;
+    for (size_t v : st.alloc_dev) {
+        n += v;
+    }
+    return n;
+}
 
 bool q4_mtp_gpu_init(engine & e, q4_mtp_gpu_state & st, int cap, int dev) {
     const qwen4exp_model_extras & MX = q4_model(e.m);
@@ -658,15 +927,19 @@ bool q4_mtp_gpu_init(engine & e, q4_mtp_gpu_state & st, int cap, int dev) {
     const int devi = st.dev;
     sycl::queue & q = e.dev_queue(devi);
     sycl::queue & q0 = e.dev_queue(0);
+    try {
+        mtp_uploader up(e, st, devi);
+        st.hstage_host = (float *)sycl::malloc_host((size_t)st.n_embd * sizeof(float), q0);
+        st.hnext_host = (float *)sycl::malloc_host((size_t)st.hc_dim * sizeof(float), q0);
 
-    // KV ring (f16), identity block table, host-USM step_info.
-    {
+        // KV ring (f16), identity block table, host-USM step_info.
+        {
         const size_t kv_n = (size_t)st.max_blocks * (size_t)st.n_head_kv * (size_t)kDraftBlkGpu * (size_t)st.head_dim;
-        st.kv_k = (sycl::half *)gpu_alloc(q, kv_n * sizeof(sycl::half));
-        st.kv_v = (sycl::half *)gpu_alloc(q, kv_n * sizeof(sycl::half));
+        st.kv_k = (sycl::half *)mtp_alloc(e, st, devi, kv_n * sizeof(sycl::half));
+        st.kv_v = (sycl::half *)mtp_alloc(e, st, devi, kv_n * sizeof(sycl::half));
         q.memset(st.kv_k, 0, kv_n * sizeof(sycl::half));
         q.memset(st.kv_v, 0, kv_n * sizeof(sycl::half));
-        st.tables = gpu_i32(q, (size_t)kMaxB * (size_t)st.max_blocks);
+        st.tables = mtp_i32(e, st, devi, (size_t)kMaxB * (size_t)st.max_blocks);
         std::vector<int32_t> tab((size_t)kMaxB * (size_t)st.max_blocks, 0);
         for (int i = 0; i < st.max_blocks; i++) {
             tab[(size_t)i] = i;
@@ -676,37 +949,44 @@ bool q4_mtp_gpu_init(engine & e, q4_mtp_gpu_state & st, int cap, int dev) {
     }
 
     // Scratch.
-    st.cat = gpu_f32(q, (size_t)st.hc * 2 * (size_t)st.n_embd);
-    st.res = gpu_f32(q, (size_t)st.hc_dim);
-    st.xn = gpu_f32(q, (size_t)st.hc_dim);
-    st.lo = gpu_f32(q, (size_t)st.low_rank);
-    st.gate = gpu_f32(q, (size_t)st.hc_dim);
-    st.inj = gpu_f32(q, (size_t)st.hc);
-    st.mixed = gpu_f32(q, (size_t)st.n_embd);
-    st.qbuf = gpu_f32(q, (size_t)st.n_head * 2 * (size_t)st.head_dim);
-    st.kbuf = gpu_f32(q, (size_t)st.n_head_kv * (size_t)st.head_dim);
-    st.vbuf = gpu_f32(q, (size_t)st.n_head_kv * (size_t)st.head_dim);
-    st.attn_out = gpu_f32(q, (size_t)st.n_head * (size_t)st.head_dim);
-    st.partials = gpu_f32(q, (size_t)st.n_head * 64 * (2 + (size_t)st.head_dim));
-    st.block = gpu_f32(q, (size_t)st.n_embd);
-    st.sh = gpu_f32(q, (size_t)2 * st.n_ff);
-    st.shout = gpu_f32(q, (size_t)st.n_embd);
-    st.hout = gpu_f32(q, (size_t)st.n_embd);
-    st.hout0 = gpu_f32(q0, (size_t)st.n_embd);
-    st.logits = gpu_f32(q0, (size_t)st.n_vocab);
-    st.argmax = gpu_i32(q0, 1);
-    st.moe_logits = gpu_f32(q, (size_t)st.n_expert);
+    st.cat = mtp_f32(e, st, devi, (size_t)st.hc * 2 * (size_t)st.n_embd);
+    st.res = mtp_f32(e, st, devi, (size_t)st.hc_dim);
+    st.xn = mtp_f32(e, st, devi, (size_t)st.hc_dim);
+    st.lo = mtp_f32(e, st, devi, (size_t)st.low_rank);
+    st.gate = mtp_f32(e, st, devi, (size_t)st.hc_dim);
+    st.inj = mtp_f32(e, st, devi, (size_t)st.hc);
+    st.mixed = mtp_f32(e, st, devi, (size_t)st.n_embd);
+    st.qbuf = mtp_f32(e, st, devi, (size_t)st.n_head * 2 * (size_t)st.head_dim);
+    st.kbuf = mtp_f32(e, st, devi, (size_t)st.n_head_kv * (size_t)st.head_dim);
+    st.vbuf = mtp_f32(e, st, devi, (size_t)st.n_head_kv * (size_t)st.head_dim);
+    st.attn_out = mtp_f32(e, st, devi, (size_t)st.n_head * (size_t)st.head_dim);
+    st.partials = mtp_f32(e, st, devi, (size_t)st.n_head * 64 * (2 + (size_t)st.head_dim));
+    st.block = mtp_f32(e, st, devi, (size_t)st.n_embd);
+    st.sh = mtp_f32(e, st, devi, (size_t)2 * st.n_ff);
+    st.shout = mtp_f32(e, st, devi, (size_t)st.n_embd);
+    st.hout = mtp_f32(e, st, devi, (size_t)st.n_embd);
+    st.hout0 = mtp_f32(e, st, 0, (size_t)st.n_embd);
+    st.logits = mtp_f32(e, st, 0, (size_t)st.n_vocab);
+    st.argmax = mtp_i32(e, st, 0, 1);
+    st.moe_logits = mtp_f32(e, st, devi, (size_t)st.n_expert);
     const int npairs = st.top_k;
-    st.ids = gpu_i32(q, (size_t)npairs);
-    st.wts = gpu_f32(q, (size_t)npairs);
-    st.moe_h = gpu_f32(q, (size_t)npairs * (size_t)st.n_ff_exp);
-    st.moe_acc = gpu_f32(q, (size_t)npairs * (size_t)st.n_embd);
-    st.csr_off = gpu_i32(q, (size_t)st.n_expert + 1);
-    st.csr_cur = gpu_i32(q, (size_t)st.n_expert);
-    st.csr_active = gpu_i32(q, (size_t)st.n_expert);
-    st.csr_pair = gpu_i32(q, (size_t)npairs);
-    st.csr_nact = gpu_i32(q, 1);
-    st.slot_map = gpu_i32(q, (size_t)st.n_expert);
+    st.ids = mtp_i32(e, st, devi, (size_t)npairs);
+    st.wts = mtp_f32(e, st, devi, (size_t)npairs);
+    st.moe_h = mtp_f32(e, st, devi, (size_t)npairs * (size_t)st.n_ff_exp);
+    st.moe_acc = mtp_f32(e, st, devi, (size_t)npairs * (size_t)st.n_embd);
+    {
+        const size_t xq_n = std::max((size_t)npairs * (size_t)st.n_ff_exp, (size_t)st.n_embd);
+        const size_t xg_n = std::max((size_t)npairs * (size_t)(st.n_ff_exp / 32), (size_t)(st.n_embd / 32));
+        st.moe_xq = (int8_t *)mtp_alloc(e, st, devi, xq_n);
+        st.moe_asa = (uint16_t *)mtp_alloc(e, st, devi, xg_n * sizeof(uint16_t));
+        st.moe_xs = mtp_f32(e, st, devi, xg_n);
+    }
+    st.csr_off = mtp_i32(e, st, devi, (size_t)st.n_expert + 1);
+    st.csr_cur = mtp_i32(e, st, devi, (size_t)st.n_expert);
+    st.csr_active = mtp_i32(e, st, devi, (size_t)st.n_expert);
+    st.csr_pair = mtp_i32(e, st, devi, (size_t)npairs);
+    st.csr_nact = mtp_i32(e, st, devi, 1);
+    st.slot_map = mtp_i32(e, st, devi, (size_t)st.n_expert);
     {
         std::vector<int32_t> sm((size_t)st.n_expert);
         for (int i = 0; i < st.n_expert; i++) {
@@ -716,10 +996,10 @@ bool q4_mtp_gpu_init(engine & e, q4_mtp_gpu_state & st, int cap, int dev) {
     }
     st.seg_cap = 512;
     st.hsegs = (gemv_seg *)sycl::malloc_host((size_t)st.seg_cap * sizeof(gemv_seg), q);
-    st.segs = (gemv_seg *)gpu_alloc(q, (size_t)st.seg_cap * sizeof(gemv_seg));
+    st.segs = (gemv_seg *)mtp_alloc(e, st, devi, (size_t)st.seg_cap * sizeof(gemv_seg));
     if (devi != 0) {
         st.hsegs0 = (gemv_seg *)sycl::malloc_host((size_t)st.seg_cap * sizeof(gemv_seg), q0);
-        st.segs0 = (gemv_seg *)gpu_alloc(q0, (size_t)st.seg_cap * sizeof(gemv_seg));
+        st.segs0 = (gemv_seg *)mtp_alloc(e, st, 0, (size_t)st.seg_cap * sizeof(gemv_seg));
     } else {
         st.hsegs0 = st.hsegs;
         st.segs0 = st.segs;
@@ -744,22 +1024,22 @@ bool q4_mtp_gpu_init(engine & e, q4_mtp_gpu_state & st, int cap, int dev) {
             }
             sycl::queue & qd = e.dev_queue(d);
             e.q4x_.q4_verify_hist_[(size_t)d] =
-                (float *)gpu_alloc(qd, (size_t)8 * (size_t)ng * (gdn_per + conv_per) * sizeof(float));
+                (float *)mtp_alloc(e, st, d, (size_t)8 * (size_t)ng * (gdn_per + conv_per) * sizeof(float));
             e.q4x_.q4_verify_qsave_[(size_t)d] =
-                (float *)gpu_alloc(qd, (size_t)ng * 8 * (size_t)hp.qkv_dim() * sizeof(float));
+                (float *)mtp_alloc(e, st, d, (size_t)ng * 8 * (size_t)hp.qkv_dim() * sizeof(float));
             e.q4x_.q4_verify_convsave_[(size_t)d] =
-                (float *)gpu_alloc(qd, (size_t)ng * 2 * (size_t)hp.qkv_dim() * sizeof(float));
+                (float *)mtp_alloc(e, st, d, (size_t)ng * 2 * (size_t)hp.qkv_dim() * sizeof(float));
         }
         const int mv = q4_mtp_gpu_state::kMaxVerifyRows;
-        st.vxn0 = gpu_f32(q0, (size_t)mv * (size_t)st.hc_dim);
-        st.vlo0 = gpu_f32(q0, (size_t)mv * (size_t)st.low_rank);
-        st.vgate0 = gpu_f32(q0, (size_t)mv * (size_t)st.hc_dim);
-        st.vhout0 = gpu_f32(q0, (size_t)mv * (size_t)st.n_embd);
-        st.vlogits = gpu_f32(q0, (size_t)mv * (size_t)st.n_vocab);
-        st.varg_buf0 = gpu_i32(q0, 2 * (size_t)mv);
+        st.vxn0 = mtp_f32(e, st, 0, (size_t)mv * (size_t)st.hc_dim);
+        st.vlo0 = mtp_f32(e, st, 0, (size_t)mv * (size_t)st.low_rank);
+        st.vgate0 = mtp_f32(e, st, 0, (size_t)mv * (size_t)st.hc_dim);
+        st.vhout0 = mtp_f32(e, st, 0, (size_t)mv * (size_t)st.n_embd);
+        st.vlogits = mtp_f32(e, st, 0, (size_t)mv * (size_t)st.n_vocab);
+        st.varg_buf0 = mtp_i32(e, st, 0, 2 * (size_t)mv);
         st.h_arg_buf0 = (int32_t *)sycl::malloc_host(2 * (size_t)mv * sizeof(int32_t), q0);
         st.h_vhout_stage = (float *)sycl::malloc_host((size_t)mv * (size_t)st.n_embd * sizeof(float), q0);
-        if (!st.varg_buf0 || !st.h_arg_buf0 || !st.h_vhout_stage) {
+        if (!st.h_arg_buf0 || !st.h_vhout_stage) {
             si::logf("[q4mtp] GPU draft: verify-head staging allocation failed\n");
             q4_mtp_gpu_free(e, st);
             return false;
@@ -768,48 +1048,48 @@ bool q4_mtp_gpu_init(engine & e, q4_mtp_gpu_state & st, int cap, int dev) {
 
     // Weights (the draft block lives outside model::layers, so nothing else
     // has uploaded them).
-    st.wq = mtp_up_wt(e, st, devi, L.wq);
-    st.wk = mtp_up_wt(e, st, devi, L.wk);
-    st.wv = mtp_up_wt(e, st, devi, L.wv);
-    st.wo = mtp_up_wt(e, st, devi, L.wo);
-    st.ffn_gate = mtp_up_wt(e, st, devi, L.ffn_gate);
-    st.ffn_up = mtp_up_wt(e, st, devi, L.ffn_up);
-    st.ffn_down = mtp_up_wt(e, st, devi, L.ffn_down);
-    st.q_norm = (const float *)mtp_up(e, st, devi, L.q_norm, (size_t)st.head_dim * sizeof(float));
-    st.k_norm = (const float *)mtp_up(e, st, devi, L.k_norm, (size_t)st.head_dim * sizeof(float));
-    st.hca_norm = (const float *)mtp_up(e, st, devi, X.hc_attn.norm, (size_t)st.hc_dim * sizeof(float));
-    st.hcf_norm = (const float *)mtp_up(e, st, devi, X.hc_ffn.norm, (size_t)st.hc_dim * sizeof(float));
-    st.hca_down = mtp_up_wt(e, st, devi, X.hc_attn.down);
-    st.hca_up = mtp_up_wt(e, st, devi, X.hc_attn.up);
-    st.hca_inject = mtp_up_wt(e, st, devi, X.hc_attn.inject);
-    st.hcf_down = mtp_up_wt(e, st, devi, X.hc_ffn.down);
-    st.hcf_up = mtp_up_wt(e, st, devi, X.hc_ffn.up);
-    st.hcf_inject = mtp_up_wt(e, st, devi, X.hc_ffn.inject);
+    st.wq = up.wt(L.wq);
+    st.wk = up.wt(L.wk);
+    st.wv = up.wt(L.wv);
+    st.wo = up.wt(L.wo);
+    st.ffn_gate = up.wt(L.ffn_gate);
+    st.ffn_up = up.wt(L.ffn_up);
+    st.ffn_down = up.wt(L.ffn_down);
+    st.q_norm = (const float *)up.up(L.q_norm, (size_t)st.head_dim * sizeof(float));
+    st.k_norm = (const float *)up.up(L.k_norm, (size_t)st.head_dim * sizeof(float));
+    st.hca_norm = (const float *)up.up(X.hc_attn.norm, (size_t)st.hc_dim * sizeof(float));
+    st.hcf_norm = (const float *)up.up(X.hc_ffn.norm, (size_t)st.hc_dim * sizeof(float));
+    st.hca_down = up.wt(X.hc_attn.down);
+    st.hca_up = up.wt(X.hc_attn.up);
+    st.hca_inject = up.wt(X.hc_attn.inject);
+    st.hcf_down = up.wt(X.hc_ffn.down);
+    st.hcf_up = up.wt(X.hc_ffn.up);
+    st.hcf_inject = up.wt(X.hc_ffn.inject);
     st.hca_inject_wt = X.hc_attn.inject;
     st.hcf_inject_wt = X.hc_ffn.inject;
     st.eh_proj_wt = MX.draft_eh_proj;
-    st.eh_proj = mtp_up_wt(e, st, devi, MX.draft_eh_proj);
+    st.eh_proj = up.wt(MX.draft_eh_proj);
     st.enorm_host = MX.draft_enorm;
     st.hnorm_host = MX.draft_hnorm;
-    st.enorm = (const float *)mtp_up(e, st, devi, MX.draft_enorm, (size_t)st.n_embd * sizeof(float));
-    st.hnorm = (const float *)mtp_up(e, st, devi, MX.draft_hnorm, (size_t)st.hc_dim * sizeof(float));
-    st.hc_head_norm = (const float *)mtp_up(e, st, devi, MX.draft_head.norm, (size_t)st.hc_dim * sizeof(float));
-    st.hc_head_down = mtp_up_wt(e, st, devi, MX.draft_head.down);
-    st.hc_head_up = mtp_up_wt(e, st, devi, MX.draft_head.up);
+    st.enorm = (const float *)up.up(MX.draft_enorm, (size_t)st.n_embd * sizeof(float));
+    st.hnorm = (const float *)up.up(MX.draft_hnorm, (size_t)st.hc_dim * sizeof(float));
+    st.hc_head_norm = (const float *)up.up(MX.draft_head.norm, (size_t)st.hc_dim * sizeof(float));
+    st.hc_head_down = up.wt(MX.draft_head.down);
+    st.hc_head_up = up.wt(MX.draft_head.up);
     st.gate_inp_type = L.moe.gate_inp_type;
     st.gate_inp_shexp_type = L.moe.gate_inp_shexp_type;
-    st.gate_inp = mtp_up(e, st, devi, L.moe.gate_inp,
+    st.gate_inp = up.up(L.moe.gate_inp,
                          quant_row_bytes(st.gate_inp_type, st.n_embd) * (size_t)st.n_expert);
-    st.gate_inp_shexp = mtp_up(e, st, devi, L.moe.gate_inp_shexp, quant_row_bytes(st.gate_inp_shexp_type, st.n_embd));
+    st.gate_inp_shexp = up.up(L.moe.gate_inp_shexp, quant_row_bytes(st.gate_inp_shexp_type, st.n_embd));
     st.gt = L.moe.gate_exps.type;
     st.ut = L.moe.up_exps.type;
     st.dt = L.moe.down_exps.type;
     st.pg = L.moe.gate_exps.plane_bytes;
     st.pu = L.moe.up_exps.plane_bytes;
     st.pd = L.moe.down_exps.plane_bytes;
-    st.expert_g = mtp_up(e, st, devi, L.moe.gate_exps.data, (size_t)L.moe.gate_exps.E * st.pg);
-    st.expert_u = mtp_up(e, st, devi, L.moe.up_exps.data, (size_t)L.moe.up_exps.E * st.pu);
-    st.expert_d = mtp_up(e, st, devi, L.moe.down_exps.data, (size_t)L.moe.down_exps.E * st.pd);
+    st.expert_g = up.up(L.moe.gate_exps.data, (size_t)L.moe.gate_exps.E * st.pg);
+    st.expert_u = up.up(L.moe.up_exps.data, (size_t)L.moe.up_exps.E * st.pu);
+    st.expert_d = up.up(L.moe.down_exps.data, (size_t)L.moe.down_exps.E * st.pd);
     // The shared LM head stays where the trunk uploaded it (device 0).  With
     // the oneDNN dense store replacing the raw upload the raw device pointer is
     // absent; mtp_head_gemv reads the converted store then.
@@ -831,49 +1111,61 @@ bool q4_mtp_gpu_init(engine & e, q4_mtp_gpu_state & st, int cap, int dev) {
             st.head_i8_ok = true;
         }
     }
-    if (!st.out_head && !head_in_store) {
-        si::logf("[q4mtp] GPU draft: the LM head has no device copy\n");
+        if (!st.out_head && !head_in_store) {
+            si::logf("[q4mtp] GPU draft: the LM head has no device copy\n");
+            q4_mtp_gpu_free(e, st);
+            return false;
+        }
+        // Split verify head: device 0's lower half of the full int8 store and
+        // device 1's upper half store, each writing device-local logits and a
+        // per-row partial argmax.  Allocated only when the engine's decode head
+        // split is live (same stores, no extra weight memory).
+        if (si::env::i32("PF_Q4_MTP_HEAD_SPLIT", 1) != 0 && e.multi_dev && e.q4x_.q4_head_split_ready_
+            && e.q4x_.q4_head_lo_w8_ && e.q4x_.q4_head_hi_w8_ && st.head_i8_ok && e.dnnl_for(0) && e.dnnl_for(1)
+            && e.backends_.size() >= 2) {
+            const int half = e.q4x_.q4_head_half_;
+            if (half > 0 && half < st.n_vocab) {
+                const int mv = q4_mtp_gpu_state::kMaxVerifyRows;
+                sycl::queue & q1 = e.dev_queue(1);
+                st.vhout1 = mtp_f32(e, st, 1, (size_t)mv * (size_t)st.n_embd);
+                st.vlogits_hi = mtp_f32(e, st, 1, (size_t)mv * (size_t)(st.n_vocab - half));
+                st.varg_buf1 = mtp_i32(e, st, 1, 2 * (size_t)mv);
+                st.h_arg_buf1 = (int32_t *)sycl::malloc_host(2 * (size_t)mv * sizeof(int32_t), q1);
+                st.vhead_half = half;
+                st.vhead_split_ok = st.vhout1 && st.vlogits_hi && st.varg_buf1 && st.h_arg_buf1;
+            }
+        }
+        q.wait();
+        if (devi != 0) {
+            q0.wait();
+        }
+        si::logf("[q4mtp] GPU draft on device %d: %d positions, %zu weight allocations, %.1f MiB device\n", devi,
+                 cap, st.owned.size(), (double)q4_mtp_gpu_state_bytes(st) / 1048576.0);
+        return true;
+    } catch (const std::exception & ex) {
+        si::logf("[q4mtp] GPU draft init failed on device %d: %s - falling back to plain decode\n", devi, ex.what());
         q4_mtp_gpu_free(e, st);
         return false;
     }
-    // Split verify head: device 0's lower half of the full int8 store and
-    // device 1's upper half store, each writing device-local logits and a
-    // per-row partial argmax.  Allocated only when the engine's decode head
-    // split is live (same stores, no extra weight memory).
-    if (si::env::i32("PF_Q4_MTP_HEAD_SPLIT", 1) != 0 && e.multi_dev && e.q4x_.q4_head_split_ready_
-        && e.q4x_.q4_head_lo_w8_ && e.q4x_.q4_head_hi_w8_ && st.head_i8_ok && e.dnnl_for(0) && e.dnnl_for(1)
-        && e.backends_.size() >= 2) {
-        const int half = e.q4x_.q4_head_half_;
-        if (half > 0 && half < st.n_vocab) {
-            const int mv = q4_mtp_gpu_state::kMaxVerifyRows;
-            sycl::queue & q1 = e.dev_queue(1);
-            st.vhout1 = gpu_f32(q1, (size_t)mv * (size_t)st.n_embd);
-            st.vlogits_hi = gpu_f32(q1, (size_t)mv * (size_t)(st.n_vocab - half));
-            st.varg_buf1 = gpu_i32(q1, 2 * (size_t)mv);
-            st.h_arg_buf1 = (int32_t *)sycl::malloc_host(2 * (size_t)mv * sizeof(int32_t), q1);
-            st.vhead_half = half;
-            st.vhead_split_ok = st.vhout1 && st.vlogits_hi && st.varg_buf1 && st.h_arg_buf1;
-        }
-    }
-    q.wait();
-    if (devi != 0) {
-        q0.wait();
-    }
-    si::logf("[q4mtp] GPU draft on device %d: %d positions, %zu weight allocations\n", devi, cap, st.owned.size());
-    return true;
 }
 
 void q4_mtp_gpu_free(engine & e, q4_mtp_gpu_state & st) {
-    if (st.owned.empty() && !st.kv_k && !st.info) {
+    if (st.owned.empty() && !st.kv_k && !st.info && st.alloc_dev.empty() && !st.hstage_host && !st.hnext_host) {
         return;
     }
     sycl::queue & q = e.dev_queue(st.dev);
     sycl::queue & q0 = e.dev_queue(0);
+    q.wait();
+    if (st.dev != 0) {
+        q0.wait();
+    }
     auto fr = [](void * p, sycl::queue & qq) {
         if (p) {
             sycl::free(p, qq);
         }
     };
+    fr(st.hstage_host, q0);
+    fr(st.hnext_host, q0);
     fr(st.kv_k, q);
     fr(st.kv_v, q);
     fr(st.tables, q);
@@ -895,6 +1187,9 @@ void q4_mtp_gpu_free(engine & e, q4_mtp_gpu_state & st) {
     fr(st.shout, q);
     fr(st.hout, q);
     fr(st.moe_logits, q);
+    fr(st.moe_xq, q);
+    fr(st.moe_asa, q);
+    fr(st.moe_xs, q);
     fr(st.ids, q);
     fr(st.wts, q);
     fr(st.moe_h, q);
@@ -947,7 +1242,72 @@ void q4_mtp_gpu_free(engine & e, q4_mtp_gpu_state & st) {
         sycl::free(p, q);
     }
     st.owned.clear();
+    if (si::env::flag("PF_Q4_MTP_TIME")) {
+        si::logf("[q4mtp] freeing GPU draft state on device %d: %.1f MiB\n", st.dev,
+                 (double)q4_mtp_gpu_state_bytes(st) / 1048576.0);
+    }
+    for (size_t d = 0; d < st.alloc_dev.size() && d < e.dev_used_bytes_.size(); d++) {
+        e.dev_used_bytes_[d] = e.dev_used_bytes_[d] > st.alloc_dev[d] ? e.dev_used_bytes_[d] - st.alloc_dev[d] : 0;
+    }
     st = q4_mtp_gpu_state{};
+}
+
+static std::string mtp_cache_key(engine & e, int cap, int dev) {
+    const char * path = si::env::str("PF_Q4_MTP_DRAFT_FILE");
+    const qwen4exp_model_extras & MX = q4_model(e.m);
+    char buf[192];
+    std::snprintf(buf, sizeof(buf), "|dev=%d|cap=%d|embd=%d|hc=%d|lr=%d|layer=%p", dev, cap, e.m.hp.n_embd,
+                  q4_hp(e.m.hp).hc_mult, q4_hp(e.m.hp).hc_low_rank, (const void *)MX.draft_layer.get());
+    return std::string(path ? path : "") + buf;
+}
+
+static void mtp_gpu_reset_mutable(engine & e, q4_mtp_gpu_state & st) {
+    sycl::queue & q = e.dev_queue(st.dev);
+    const size_t kv_n = (size_t)st.max_blocks * (size_t)st.n_head_kv * (size_t)kDraftBlkGpu * (size_t)st.head_dim;
+    if (st.kv_k && st.kv_v) {
+        q.memset(st.kv_k, 0, kv_n * sizeof(sycl::half));
+        q.memset(st.kv_v, 0, kv_n * sizeof(sycl::half));
+    }
+    st.seg_used = 0;
+    st.vn = 0;
+    st.sv_gdn.clear();
+    st.sv_conv.clear();
+    st.sv_ple_hist.clear();
+    st.sv_ple_prev.clear();
+    st.sv_ple_nhist = 0;
+}
+
+bool q4_mtp_gpu_cache_acquire(engine & e, q4_mtp_gpu_state *& out, int cap, int dev) {
+    auto & slot = e.q4x_.q4_mtp_gpu;
+    const std::string key = mtp_cache_key(e, cap, dev);
+    if (slot && slot->cache_key == key) {
+        mtp_gpu_reset_mutable(e, *slot);
+        if (si::env::flag("PF_Q4_MTP_TIME")) {
+            si::logf("[q4mtp] reusing cached GPU draft on device %d: %d positions, %.1f MiB\n", slot->dev, cap,
+                     (double)q4_mtp_gpu_state_bytes(*slot) / 1048576.0);
+        }
+        out = slot.get();
+        return true;
+    }
+    if (slot) {
+        q4_mtp_gpu_free(e, *slot);
+        slot.reset();
+    }
+    auto ns = std::make_unique<q4_mtp_gpu_state>();
+    if (!q4_mtp_gpu_init(e, *ns, cap, dev)) {
+        return false;
+    }
+    ns->cache_key = key;
+    out = ns.get();
+    slot = std::move(ns);
+    return true;
+}
+
+void q4_mtp_gpu_cache_free(engine & e) {
+    if (e.q4x_.q4_mtp_gpu) {
+        q4_mtp_gpu_free(e, *e.q4x_.q4_mtp_gpu);
+        e.q4x_.q4_mtp_gpu.reset();
+    }
 }
 
 int q4_mtp_gpu_step(engine & e, q4_mtp_gpu_state & st, int32_t tok, const float * h_prev_host, int pos,
@@ -1716,15 +2076,32 @@ std::vector<int> q4_mtp_generate(engine & e, const std::vector<int> & prompt, co
     }
     // The trunk prefill is complete; now stage the draft block and teach it
     // the committed prefix (token t: (emb(t), residual(t-1))).
-    if (!q4_mtp_gpu_init(e, st, mtp_cap, gdev)) {
+    const auto t_init0 = std::chrono::steady_clock::now();
+    const bool mtp_cache_on = si::env::i32("PF_Q4_MTP_CACHE", 1) != 0;
+    q4_mtp_gpu_state * st_cached = nullptr;
+    if (mtp_cache_on ? !q4_mtp_gpu_cache_acquire(e, st_cached, mtp_cap, gdev)
+                     : !q4_mtp_gpu_init(e, st, mtp_cap, gdev)) {
         return e.generate(prompt, g, cb, first_logits);
+    }
+    const auto t_init1 = std::chrono::steady_clock::now();
+    if (si::env::flag("PF_Q4_MTP_TIME")) {
+        si::logf("[q4mtp] init %.2f ms\n",
+                 std::chrono::duration<double, std::milli>(t_init1 - t_init0).count());
     }
     struct guard {
         engine * e;
         q4_mtp_gpu_state * st;
-        ~guard() { q4_mtp_gpu_free(*e, *st); }
-    } gd{&e, &st};
+        bool own;
+        ~guard() {
+            if (own) {
+                q4_mtp_gpu_free(*e, *st);
+            }
+        }
+    } gd{&e, mtp_cache_on ? st_cached : &st, !mtp_cache_on};
     (void)gd;
+    q4_mtp_gpu_state & stc = mtp_cache_on ? *st_cached : st;
+    {
+    q4_mtp_gpu_state & st = stc;
     for (int t = 0; t < nprompt; t++) {
         const float * h = t > 0 ? hres.data() + (size_t)(t - 1) * hc_dim : nullptr;
         q4_mtp_gpu_commit(e, st, prompt[(size_t)t], h, t);
@@ -2017,6 +2394,7 @@ std::vector<int> q4_mtp_generate(engine & e, const std::vector<int> & prompt, co
                  st_row_ok, st_row_bad, st_row_neartie, st_row_margin, sm, n, first);
     }
     return out;
+    }
 }
 
 } // namespace si

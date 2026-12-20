@@ -119,6 +119,7 @@ void arch_ops_registry::q4_destroy(engine & e) {
     // prefilling here or it could submit against freed q4 buffers.
     e.prefill_flush();
     e.sync_all();
+    q4_mtp_gpu_cache_free(e);
     for (auto & uq : e.q4x_.q4_up_q_) {
         if (uq) {
             uq->wait();

@@ -1173,6 +1173,16 @@ void moe_down_q8_0_launch(sycl::queue & q, const void * dbank, const int32_t * s
                           const int32_t * n_active, int n_act_max, int n_expert, int n_pairs, const int8_t * xq,
                           const uint16_t * asa, const float * xs, float * acc, int acc_stride, int n_embd,
                           int n_ff_exp);
+// Q8_0 gate/up routed-expert GEMV straight from the native blocks with the
+// `moe_actq_launch` signed int8 activation tile: signed*signed dp4a, per-group
+// f16 scales, silu(gate)*up stored at the pair row.  One warp per (active
+// expert, output row), 8 lanes per 32-value group.  Used by the qwen4exp MTP
+// draft layer (external Q8_0 sidecar), whose experts have no grouped dp4a
+// instantiation.
+void moe_gate_up_q8_0_launch(sycl::queue & q, const void * gbank, const void * ubank, const int32_t * slot_map,
+                             size_t slot_gb, size_t slot_ub, const int32_t * off, const int32_t * pair,
+                             const int32_t * active, const int32_t * n_active, int n_act_max, const int8_t * xq,
+                             const uint16_t * asa, float * h, int h_stride, int n_embd, int n_ff_exp, int top_k);
 void moe_reduce_launch(sycl::queue & q, const float * acc, const float * wts, int top_k, int n_tok, int n_embd,
                        int acc_stride, float * out, int out_stride);
 // MoE epilogue: out[t] += sigmoid(gate . x[t]) * shared[t].  A null `gate`
