@@ -773,7 +773,7 @@ static void xmx_output(queue & q, const float * acc, const float * m, const floa
 bool attn_xmx_launch(queue & q, const float * qbuf, const float * gate, const void * kpool, const void * vpool,
                      float * partials, const int32_t * tables, int n_head, int n_head_kv, int head_dim, int n_splits,
                      const step_info * info, float scale, int max_blocks, int n_rows, int n_real, float * out,
-                     const void * kscales, const void * vscales) {
+                     const void * kscales, const void * vscales, const step_info * info_host) {
     if (!attn_xmx_enabled(q) || head_dim != kD || kpool == nullptr || kscales == nullptr || vscales == nullptr) {
         return false;
     }
@@ -790,13 +790,17 @@ bool attn_xmx_launch(queue & q, const float * qbuf, const float * gate, const vo
     const sycl::half * vsc = (const sycl::half *)vscales;
     const auto * kp_base = (const int8_t *)kpool;
     const auto * vp_base = (const int8_t *)vpool;
+    // Host metadata vs the device mirror: the engine may pass a device-USM
+    // step_info (the kernels read that one), so host-side decisions must use
+    // the explicit host copy when provided.
+    const step_info * hi = info_host ? info_host : info;
 
     // the whole key range needed by any active token; the K/V gather is shared
     // by every query row, masked per row in the softmax
     int max_nkv = 0;
     for (int r = 0; r < n_rows; r++) {
-        if (info->active[r]) {
-            max_nkv = std::max(max_nkv, info->pos[r] + row_nr(info, r));
+        if (hi->active[r]) {
+            max_nkv = std::max(max_nkv, hi->pos[r] + row_nr(hi, r));
         }
     }
     if (max_nkv <= 0) {
@@ -809,18 +813,18 @@ bool attn_xmx_launch(queue & q, const float * qbuf, const float * gate, const vo
     // active rows must share one page table (mode 1 / mode 2 both use a single
     // slot for the whole chunk; decode's per-row slots never reach here)
     for (int r = 0; r < n_rows; r++) {
-        if (info->active[r] && info->slot[r] != info->slot[0]) {
+        if (hi->active[r] && hi->slot[r] != hi->slot[0]) {
             return false;
         }
     }
-    const int32_t * table = tables + (size_t)info->slot[0] * max_blocks;
+    const int32_t * table = tables + (size_t)hi->slot[0] * max_blocks;
     xmx_bufs & b = xmx_get(q, HPG * kMaxQ, max_nkv);
 
     // total stacked query rows (every kv head enumerates the same tokens)
     int Mtot = 0;
     for (int r = 0; r < n_rows; r++) {
-        if (info->active[r]) {
-            Mtot += row_nr(info, r) * HPG;
+        if (hi->active[r]) {
+            Mtot += row_nr(hi, r) * HPG;
         }
     }
     if (Mtot == 0) {
@@ -858,8 +862,8 @@ bool attn_xmx_launch(queue & q, const float * qbuf, const float * gate, const vo
             {
                 int srow = 0;
                 for (int r = 0; r < n_rows; r++) {
-                    if (info->active[r]) {
-                        srow += row_nr(info, r);
+                    if (hi->active[r]) {
+                        srow += row_nr(hi, r);
                     }
                 }
                 si::logf("[xmx] HPG=%d n_rows=%d sum_row_nr=%d cap=%d M=%d ", HPG, n_rows, srow,

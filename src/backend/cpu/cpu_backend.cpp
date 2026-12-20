@@ -167,8 +167,9 @@ struct cpu_backend : compute_backend {
     void attn(const float * qbuf, const float * gate, const void * kpool, const void * vpool, float * partials,
               const int32_t * tables, int n_head, int n_head_kv, int head_dim, int n_splits, const step_info * info,
               float scale, int max_blocks, int n_rows, int n_real, float * out, int group, const void * kscales,
-              const void * vscales) override {
+              const void * vscales, const step_info * info_host) override {
         (void)group;
+        (void)info_host;
         const cpu_step_info ci = to_cpu_info(info);
         cpu_attn(qbuf, gate, kpool, vpool, partials, tables, n_head, n_head_kv, head_dim, n_splits, &ci, scale,
                  max_blocks, n_rows, n_real, out, to_cpu_kv(), to_cpu_vkv(), kscales, vscales);

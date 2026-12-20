@@ -437,7 +437,8 @@ void qsa_topk_rows_launch(sycl::queue & q, const float * scores, int n_pool, int
 void attn_launch(sycl::queue & q, const float * qbuf, const float * gate, const void * kpool, const void * vpool,
                  float * partials, const int32_t * tables, int n_head, int n_head_kv, int head_dim, int n_splits,
                  const step_info * info, float scale, int max_blocks, int n_rows, int n_real, float * out = nullptr,
-                 int group = -1, const void * kscales = nullptr, const void * vscales = nullptr);
+                 int group = -1, const void * kscales = nullptr, const void * vscales = nullptr,
+                 const step_info * info_host = nullptr);
 // group: -1 = auto (PF_DEC_GROUP, default on), 0 = classic one-warp-per-head,
 // 1 = grouped (one warp per kv head, 4 query heads sharing each K/V load).
 // Only honoured for n_real == 1, head_dim == 256, n_head == 4*n_head_kv and
@@ -452,7 +453,7 @@ void attn_combine_launch(sycl::queue & q, const float * partials, const float * 
 bool attn_xmx_launch(sycl::queue & q, const float * qbuf, const float * gate, const void * kpool, const void * vpool,
                      float * partials, const int32_t * tables, int n_head, int n_head_kv, int head_dim, int n_splits,
                      const step_info * info, float scale, int max_blocks, int n_rows, int n_real, float * out,
-                     const void * kscales, const void * vscales);
+                     const void * kscales, const void * vscales, const step_info * info_host = nullptr);
 void conv_l2_launch(sycl::queue & q, const float * qkv_raw, float * conv_state, const float * conv_w, float * conv_out,
                     const step_info * info, int conv_dim, int kernel_size, int head_k_dim, int n_k_heads, float eps,
                     int n_rows, int n_real, int row0 = 0, int tpb_arg = -1, bool cross_row = false);

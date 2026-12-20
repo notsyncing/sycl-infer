@@ -111,9 +111,9 @@ struct gpu_backend : compute_backend {
     void attn(const float * qbuf, const float * gate, const void * kpool, const void * vpool, float * partials,
               const int32_t * tables, int n_head, int n_head_kv, int head_dim, int n_splits, const step_info * info,
               float scale, int max_blocks, int n_rows, int n_real, float * out, int group, const void * kscales,
-              const void * vscales) override {
+              const void * vscales, const step_info * info_host) override {
         attn_launch(q, qbuf, gate, kpool, vpool, partials, tables, n_head, n_head_kv, head_dim, n_splits, info, scale,
-                    max_blocks, n_rows, n_real, out, group, kscales, vscales);
+                    max_blocks, n_rows, n_real, out, group, kscales, vscales, info_host);
     }
     void attn_combine(const float * partials, const float * gate, float * out, const step_info * info, int n_head,
                       int head_dim, int n_splits, int n_rows, int n_real) override {

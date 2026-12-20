@@ -4005,7 +4005,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             nsp = std::min(std::max(nsp, 1), ns_cap);
             float * part = (mode == 0 || vfy_parts) ? PARTD : PART;
             be.attn(QBUF, QBUF, kp, vp, part, d_tables, hp.n_head, hp.n_head_kv, hp.head_dim, nsp, ginf(dev), hp.attn_scale,
-                    max_blocks, inf->n_rows, nreal_call, nullptr, -1, ksc, vsc);
+                    max_blocks, inf->n_rows, nreal_call, nullptr, -1, ksc, vsc, inf);
             be.attn_combine(part, QBUF, ATTN_OUT, ginf(dev), hp.n_head, hp.head_dim, nsp, inf->n_rows, nreal_call);
             ph1(dev, ph_t, t_ac, true);
             dbg_stats("attn_gated", dev, ATTN_OUT, (size_t)n_tok * hp.n_head * hp.head_dim, 0);
