@@ -170,6 +170,8 @@ static void decode_profile_values(const char * who, const dev::profile & p, int 
     expect_int((std::string(who) + " decode.attn_combine_fast").c_str(), p.decode.attn_combine_fast, 1);
     expect_int((std::string(who) + " decode.qk_norm_split").c_str(), p.decode.qk_norm_split, 1);
     expect_int((std::string(who) + " decode.attn_nsp_depth").c_str(), p.decode.attn_nsp_depth, 1);
+    expect_int((std::string(who) + " decode.verify_sg").c_str(), p.decode.verify_sg,
+               std::string(who) == "arc_a770" ? 16 : 8);
     expect_int((std::string(who) + " decode.i8q_fast").c_str(), p.decode.i8q_fast, 1);
     expect_int((std::string(who) + " shape.hc_combine_wg").c_str(), p.shape.hc_combine_wg, hc_wg);
     expect_int((std::string(who) + " shape.embed_wgs").c_str(), p.shape.embed_wgs, 128);

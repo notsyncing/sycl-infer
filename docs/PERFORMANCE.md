@@ -4552,3 +4552,136 @@ conv=4.57589 ple=16.8538).  The CSR outputs (`off`, `cur`, `active`,
   `qsa_pool_store_launch` map row failing.
 * No new env/profile fields (the CSR parallel scan is unconditional for
   `n_expert <= 256`).
+
+## Round 4 — qwen4exp 35B MTP verify GDN/attention SG=16 geometry (2x A770 AOT acm-g10, oneDNN 2026.1, 2026-12-21)
+
+Config: external Q8_0 sidecar `mtp-Qwen4-35B-A3B-Q8_0.gguf`, model
+`Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf`, map
+`0-19:gpu.0,20-39:gpu.1`, env `PF_PREFIX_CACHE=0 PF_Q4_MTP_DRAFT=1
+PF_Q4_MTP_DRAFT_FILE=<sidecar> PF_Q4_MTP_K=4 PF_Q4_MTP_TIME=1` (no
+`PF_HEAD_U4`/`PF_Q4_NOQSA`; defaults are SG=16 and the old attention split
+schedule). Box load during the runs varied 3–20 (sibling jobs); clean adjacent
+pairs are quoted and the contended cells are called out.
+
+### Shipped: SG=16 verify GEMV geometry (bit-identical)
+
+`decode.verify_sg` is a device-profile field (A770 16; Iris Xe/Arc 140V/unknown
+8, INHERITED; env `PF_Q4_VERIFY_SG` overrides) and selects the MTP-verify
+grouped-int8 GEMV width in `src/backend/gpu/kernels/q4_verify.cpp`:
+
+* `q4_verify_i8_gemv_c2_sg16_impl<M, 512>`: a 16-lane subgroup owns two columns;
+  each 32-value group is split across a lane pair (16 B = 4 dp4a each, integer
+  dot sum exact), the even lane accumulates the group term in SG=8's lane/group
+  order, and the 16-lane `reduce_over_group` with odd lanes zero has the same
+  tree as the 8-lane reduction.  Work-group column block halves from 128 to 64,
+  doubling resident warps for wo (2048 rows: 16→32 work-groups).  The host
+  requires every segment row count even so a subgroup's two adjacent columns
+  always share one segment; the kernel keeps one compact copy of that segment's
+  metadata (the first array-of-segments SG=16 version spilled: 128 regs,
+  around 8 spilled, 94–121 us vs 49 us).
+* `q4_gdn_verify_pre_sg16_impl<M>`: SG=16 at TX=1024 with the same 128-row
+  work-group / 64 subgroups, so the norm-group and special-coefficient work-group
+  mapping is unchanged.  The RMS norm keeps the SG=8 channel partition (4
+  chunks of 32 channels, 4 per lane) and reduces each 8-lane half through two
+  builtin `reduce_over_group` calls with the other half zeroed (a hand-rolled
+  3-mask shuffle chain differed by 1 ulp on rows 3–4: 627/40960 entries, max
+  6e-8).
+
+Isolated interleaved A/B (same process, warmed, A770):
+
+| kernel | SG=8 (us/call) | SG=16 (us/call) | delta |
+|---|---:|---:|---:|
+| gdn_pre M5 (35B) | 93.63 | 86.19 | -7.44 |
+| attn qkv M5 (9216x2048) | 76.45 | 73.01 | -3.44 |
+| attn wo M5 (2048x4096) | 49.99 | 41.40 | -8.59 |
+
+Per verify forward that is 30×7.44 + 10×3.44 + 10×8.59 = **-0.34 ms**.
+The ssm_out `q4_gdn_norm_quant_gemv_rows_launch` row kernel stays SG=32: its
+reduction tree differs from the SG=32 row kernel (isolated 50.81→47.86 us with
+SG=16, but not bit-exact), so that path was removed.
+
+### Correctness
+
+* `test_kernel_units_native`: new assertion `q4_verify_gemv SG16==SG8` passes
+  bit-exact on all three segments; both SG=8 and SG=16 runs pass the GDN
+  reference checks (M=2 and M=5); `q4_gdn_norm_rows` both arms OK.
+* Pre output hashes (synthetic 35B geometry, M=5, K=2048) are identical between
+  SG=8 and SG=16 for qkv/gate/beta/alpha/conv_out/conv_state/qsave/snapshot;
+  conv_out hash `605a29cafdb62bce`.
+* Model token stream hashes are identical between SG=8 and SG=16 at 32, 128 and
+  512 tokens (512: `e5f250b4718b899f`; 128: `a2466828d6e0942b`).
+* `PF_Q4_MTP_SELFTEST=1 PF_Q4_MTP_STATECMP=1` k=4 32 tokens is identical for
+  SG=8 and SG=16: first divergence idx=22 margin **0.131** (<2 near-tie), rows
+  `ok=30 bad=1` (near-tie<2: 1, max|margin| 0.13), stream 31/32; statecmp conv
+  d0 1.90735e-06, d1 0.118846/1.43883/0.925874, j=2 gdn 0.17393 conv 4.5263
+  ple 12.5876 (hist 9 vs 9), identical to SG=8.
+
+### End-to-end (hash and acceptance unchanged)
+
+`bench_mtp2`, 512 tokens, k=4, `PF_Q4_MTP_TIME=1`, adjacent cells:
+
+| config | hash | ms/token | cycles | mean_acc | draft | verify | cyc ms |
+|---|---|---|---:|---:|---:|---:|---:|
+| SG=8 | `e5f250b4718b899f` | 12.32 / 12.31 | 147 | 2.50 | 8.55 / 8.57 | 31.31 / 31.36 | 40.13 / 40.20 |
+| SG=16 | `e5f250b4718b899f` | **12.24 / 12.19** | 147 | 2.50 | 8.55 / 8.57 | **30.97 / 30.97** | 39.79 / 39.81 |
+
+128 tokens, k=4, clean adjacent pair: SG=8 15.74 ms/token (verify 31.19, cyc
+39.00) vs SG=16 **15.55 ms/token** (verify 30.66, cyc 38.42), both hash
+`a2466828d6e0942b`, mean_acc 2.10, cycles 41.  (An earlier 128-token pair under
+load averaged 19.16 vs 21.34 ms/token with the same hash; box contention, not a
+kernel delta.)
+
+`PF_Q4_MTP_VBENCH=5,20`: clean pair SG=8 29.45 vs SG=16 29.27 ms/forward
+(-0.18 ms); another pair under load was 32.02 vs 32.50 (box drift).
+
+### Rejected / measured dead ends (round 4)
+
+* **Verify attention split-count schedule** (optimum `nsp ~
+  dec_base*sqrt(depth/div)*0.5*sqrt(5/n_tok)`, floor 8): isolated classic
+  core+combine n=5 d40 nsp4 46.9 → nsp12 43.0 us; d160 nsp4 99.8 → nsp12 62.3 /
+  nsp16 61.6 us; d520 nsp16 105 → nsp24 95 us.  The changed split count changes
+  the fp softmax reduction order; in `bench_mtp2` 512 tokens k=4, SG=8+Sched1
+  hashed `4b071d78aa415a48` with mean_acc **1.79** (183 cycles, 15.35 ms/token)
+  and SG=16+Sched1 15.39 ms/token (1.74, 187 cycles) vs 12.33 ms/token and
+  mean_acc 2.50 — a near-tie branch to a lower-acceptance continuation.  Not
+  shipped; the old floor-4 / one-per-32-keys schedule is kept (`PF_Q4_MTP_ATTN_NSP`
+  still pins a count).  The same branch effect is why no non-bit-exact verify
+  change is shipped by default.
+* **Fused verify attention** (one work-group per row/token/head, one warp per
+  split, SLM split reduction with `attn_combine`'s max/exp order, gate applied):
+  unit-tested bit-identical to `attn_launch(nsp)+attn_combine` across f16/f32/
+  bf16, n=2/3/5, pos 0/40/160/520, nsp=4..32 (max|exp| 0.00543, max|diff|=0;
+  i8 declines).  With the required `reqd_sub_group_size(32)` attribute it is
+  neutral-to-slower: n=5 d160 nsp16 fused 61.8 us vs classic core 41.5 +
+  combine 19.8 = 61.3 us; the 80 work-groups (512/768 threads) leave a wave
+  tail and the in-WG barrier cancels the saved combine launch/partials traffic.
+  Removed.  (An earlier 24 us reading came from a build missing the
+  subgroup-size attribute, i.e. a broken half reduction.)
+* **Recurrence float4 state/snapshot layout** (lane*4+j columns, float4
+  loads/stores, same snapshot layout): AOT standalone with snapshots 101.2 vs
+  101.0 us, no snapshots 84.5 vs 84.2 us (bit-exact mode; arithmetic order
+  groups columns differently) — neutral, not shipped.
+* **Prequantized ssm_out row GEMV in SG=16/C=2**: isolated 50.81→47.86 us for
+  the same geometry as wo, but its accumulation/reduction tree differs from the
+  SG=32 warp-per-row kernel (not bit-exact; branch risk) and it is only
+  ~0.09 ms/forward; removed.
+* **C=1 SG=16 geometry for wo/ssm_out**: AOT standalone wo 37.64 vs 38.27 us,
+  prequantized 38.11 vs 38.55 us (vs C=2) — neutral; activation reload cancels
+  the doubled warps.
+* **Hand-rolled 8-lane XOR permutation tree for the SG=16 pre RMS norm**:
+  IGC reassociated the chain differently from the builtin; conv_out differed by
+  1 ulp on 627/40960 entries (max 6e-8, rows 3–4), which was enough to branch
+  the 512-token stream.  Replaced by two builtin `reduce_over_group` calls with
+  one 8-lane half zeroed (bit-exact; hash matched).
+
+### Tests / coverage
+
+* `test_kernel_units_native`: all units OK (incl. `q4_verify_gemv SG16==SG8`
+  3 segments, `verify_gdn M2/M5 sg8/sg16`, `q4_gdn_norm_rows`).
+* `test_kernel_units`, `test_kernel_units_attn2`: all units OK.
+* `test_dev_profile`: all checks OK (pins `decode.verify_sg` A770 16, other/unknown 8).
+* `test_model_profile`, `test_arch_ops`: all checks OK.
+* `test_decode_vs_prefill` (0.8B): all 8 length cases OK.
+* `python3 ci/check_arch_boundaries.py`: OK; `ci/check_kernel_coverage.py`:
+  259/259 declared kernels unit-tested with only the pre-existing stale
+  `qsa_pool_store_launch` map row failing.

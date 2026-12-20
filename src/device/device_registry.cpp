@@ -71,6 +71,7 @@ const profile & unknown_profile() {
         u.shape.vfy_shared_gu_nc = 0;
         u.shape.vfy_shared_dn_nc = 0;
         u.decode.vfy_hc_up = 0;
+        u.decode.verify_sg = 8;
         u.moe.vfy_gu_ord = 0;
         return u;
     }();

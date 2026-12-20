@@ -2298,13 +2298,18 @@ static void test_q4_verify_gemv(queue & q) {
     }
     i8_grp_seg seg[3];
     for (int s = 0; s < 3; s++) seg[s] = {dw[s], dsc[s], Ns[s], dout[s], Ns[s], 1.0f, nullptr};
-    // Both dispatch arms: C2 (SG=8, 2 columns) and the SG=32 persistent form.
-    for (int arm = 0; arm < 2; arm++) {
-        setenv("PF_Q4_VERIFY_C2_MIN_ROWS", arm == 0 ? "1" : "900000", 1);
+    // Dispatch arms: C2 SG=8, C2 SG=16 (the default) and SG=32 persistent.
+    // SG=16 must be bit-identical to SG=8 (same per-group integer dot, same
+    // group order per effective lane, same 8-lane reduction tree).
+    std::vector<float> base[3];
+    for (int arm = 0; arm < 3; arm++) {
+        setenv("PF_Q4_VERIFY_C2_MIN_ROWS", arm < 2 ? "1" : "900000", 1);
+        setenv("PF_Q4_VERIFY_SG", arm == 0 ? "8" : "16", 1);
         setenv("PF_Q4_VERIFY_GEMV_SLOTS", "3", 1);
         const bool ok = q4_verify_i8_gemv_launch(q, seg, 3, total, dx, K, M, K);
         unsetenv("PF_Q4_VERIFY_GEMV_SLOTS");
         unsetenv("PF_Q4_VERIFY_C2_MIN_ROWS");
+        unsetenv("PF_Q4_VERIFY_SG");
         for (int s = 0; s < 3; s++) q.memcpy(got[s].data(), dout[s], got[s].size() * sizeof(float)).wait();
         if (!ok) {
             std::printf("%-40s FAIL (arm%d declined)\n", "q4_verify_gemv M5 3seg", arm);
@@ -2314,6 +2319,18 @@ static void test_q4_verify_gemv(queue & q) {
                 char nm[48];
                 std::snprintf(nm, sizeof(nm), "q4_verify_gemv M5 arm%d seg%d", arm, s);
                 check_f32(nm, got[s], ref[s], 5e-4, 1.0);
+                if (arm == 0) {
+                    base[s] = got[s];
+                } else if (arm == 1) {
+                    size_t bad = 0;
+                    for (size_t i = 0; i < got[s].size(); i++) {
+                        if (std::memcmp(&got[s][i], &base[s][i], 4) != 0) bad++;
+                    }
+                    char nm2[48];
+                    std::snprintf(nm2, sizeof(nm2), "q4_verify_gemv SG16==SG8 seg%d", s);
+                    std::printf("%-40s %s\n", nm2, bad == 0 ? "OK" : "FAIL");
+                    if (bad != 0) g_fail++;
+                }
             }
         }
     }
@@ -2491,26 +2508,26 @@ static void verify_gdn_run(queue & q, int M, const char * tag) {
     std::vector<float> hr, hg;
     fetch(hr, rf.qkv, qkv_sz); fetch(hg, gt.qkv, qkv_sz);
     {
-        char nm[64]; std::snprintf(nm, sizeof(nm), "verify_gdn M%d qkv", M); cmp(nm, hg, hr, 5e-4);
+        char nm[64]; std::snprintf(nm, sizeof(nm), "verify_gdn %s qkv", tag); cmp(nm, hg, hr, 5e-4);
     }
     fetch(hr, rf.z, z_sz); fetch(hg, gt.z, z_sz);
-    { char nm[64]; std::snprintf(nm, sizeof(nm), "verify_gdn M%d gate", M); cmp(nm, hg, hr, 5e-4); }
+    { char nm[64]; std::snprintf(nm, sizeof(nm), "verify_gdn %s gate", tag); cmp(nm, hg, hr, 5e-4); }
     fetch(hr, rf.b, ab_sz); fetch(hg, gt.b, ab_sz);
-    { char nm[64]; std::snprintf(nm, sizeof(nm), "verify_gdn M%d beta", M); cmp(nm, hg, hr, 5e-4); }
+    { char nm[64]; std::snprintf(nm, sizeof(nm), "verify_gdn %s beta", tag); cmp(nm, hg, hr, 5e-4); }
     fetch(hr, rf.a, ab_sz); fetch(hg, gt.a, ab_sz);
-    { char nm[64]; std::snprintf(nm, sizeof(nm), "verify_gdn M%d alpha", M); cmp(nm, hg, hr, 5e-4); }
+    { char nm[64]; std::snprintf(nm, sizeof(nm), "verify_gdn %s alpha", tag); cmp(nm, hg, hr, 5e-4); }
     fetch(hr, rco_norm, qkv_sz); fetch(hg, gt.co, qkv_sz);
-    { char nm[64]; std::snprintf(nm, sizeof(nm), "verify_gdn M%d convout", M); cmp(nm, hg, hr, 5e-4); }
+    { char nm[64]; std::snprintf(nm, sizeof(nm), "verify_gdn %s convout", tag); cmp(nm, hg, hr, 5e-4); }
     fetch(hr, rf.cs, cst0.size()); fetch(hg, gt.cs, cst0.size());
-    { char nm[64]; std::snprintf(nm, sizeof(nm), "verify_gdn M%d conv_state", M); cmp(nm, hg, hr, 5e-4); }
+    { char nm[64]; std::snprintf(nm, sizeof(nm), "verify_gdn %s conv_state", tag); cmp(nm, hg, hr, 5e-4); }
     fetch(hr, rf.st, st0.size()); fetch(hg, gt.st, st0.size());
-    { char nm[64]; std::snprintf(nm, sizeof(nm), "verify_gdn M%d recur state", M); cmp(nm, hg, hr, 5e-4); }
+    { char nm[64]; std::snprintf(nm, sizeof(nm), "verify_gdn %s recur state", tag); cmp(nm, hg, hr, 5e-4); }
     fetch(hr, rf.att, att_sz); fetch(hg, gt.att, att_sz);
-    { char nm[64]; std::snprintf(nm, sizeof(nm), "verify_gdn M%d recur attn", M); cmp(nm, hg, hr, 5e-4); }
+    { char nm[64]; std::snprintf(nm, sizeof(nm), "verify_gdn %s recur attn", tag); cmp(nm, hg, hr, 5e-4); }
     fetch(hr, rf.hist, hist0.size()); fetch(hg, gt.hist, hist0.size());
-    { char nm[64]; std::snprintf(nm, sizeof(nm), "verify_gdn M%d snapshots", M); cmp(nm, hg, hr, 5e-4); }
+    { char nm[64]; std::snprintf(nm, sizeof(nm), "verify_gdn %s snapshots", tag); cmp(nm, hg, hr, 5e-4); }
     fetch(hr, gt.qkv, qkv_sz); fetch(hg, gt.qs, qkv_sz);
-    { char nm[64]; std::snprintf(nm, sizeof(nm), "verify_gdn M%d qsave", M); cmp(nm, hg, hr, 0.0); }
+    { char nm[64]; std::snprintf(nm, sizeof(nm), "verify_gdn %s qsave", tag); cmp(nm, hg, hr, 0.0); }
     // The rollback snapshot is written for t < M-1 only: its last token slot
     // stays at the sentinel.
     if (M >= 2) {
@@ -2535,8 +2552,14 @@ static void verify_gdn_run(queue & q, int M, const char * tag) {
 }
 
 static void test_q4_gdn_verify(queue & q) {
-    verify_gdn_run(q, 5, "M5");
-    verify_gdn_run(q, 2, "M2");
+    for (int sg : {8, 16}) {
+        setenv("PF_Q4_VERIFY_SG", sg == 16 ? "16" : "8", 1);
+        const char * t5 = sg == 16 ? "M5sg16" : "M5sg8";
+        const char * t2 = sg == 16 ? "M2sg16" : "M2sg8";
+        verify_gdn_run(q, 5, t5);
+        verify_gdn_run(q, 2, t2);
+    }
+    unsetenv("PF_Q4_VERIFY_SG");
 }
 
 static void test_q4_gdn_norm_rows(queue & q) {

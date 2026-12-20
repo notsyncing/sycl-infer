@@ -441,6 +441,16 @@ struct profile {
         int attn_combine_fast;
         int qk_norm_split;
         int attn_nsp_depth;
+        // MTP-verify grouped-int8 GEMV subgroup width (8 or 16).  SG=16 splits
+        // each 32-value group across two lanes (16 B each) and halves the
+        // work-group's column block, doubling resident warps for the low-row
+        // shapes.  Bit-identical to SG=8 (same integer per-group dot, same
+        // group order per effective lane, same 8-lane reduction tree; the GDN
+        // pre RMS norm keeps the SG=8 chunk partition), pinned by a unit
+        // assertion.  MEASURED on A770 (interleaved isolated A/B: gdn pre
+        // 93.6->86.2 us, wo 50.0->41.4 us, qkv 76.5->73.0 us).  8 (old path)
+        // INHERITED on other cards.
+        int verify_sg;
         // Signed-dp4a + direct g-major scale reads + no xs plane inside the
         // grouped-int8 warp-split GEMV paths (W2/W4/DN16 and the generic
         // fallback when fast).  Bit-identical integer/fp accumulation order;

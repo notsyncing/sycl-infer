@@ -461,12 +461,18 @@ static inline void qv_quant_rows(const float * x, int x_stride, int M, int ng, i
     }
 }
 
-// SG=8 / C=2 activation quantizer for the C2 kernels: one 8-lane subgroup
+// SG-lane / C=2 activation quantizer for the C2 kernels: one 8-lane slice
 // owns one 32-value group (4 values per lane), mirroring nat_gemm's subgroup
-// width so the reduction and weight-column reuse match it.
-static inline void qv_quant_rows_sg8(const float * x, int x_stride, int M, int ng, int APAD, int sg, int NSG,
-                                     int lane8, const sub_group & sgg, int8_t * xq_b, uint16_t * asa_s) {
-    for (int task = sg; task < M * ng; task += NSG) {
+// width so the reduction and weight-column reuse match it.  SG=16 splits each
+// group across two lanes (16 bytes each) to double the resident warps for the
+// low-row shapes (wo, ssm_out) without changing the group scale.
+template <int SG>
+static inline void qv_quant_rows_sg(const float * x, int x_stride, int M, int ng, int APAD, int sg, int NSG,
+                                    int lane, const sub_group & sgg, int8_t * xq_b, uint16_t * asa_s) {
+    constexpr int G_PER = SG / 8;
+    const int gpart = lane >> 3;
+    const int lane8 = lane & 7;
+    for (int task = sg * G_PER + gpart; task < M * ng; task += NSG * G_PER) {
         const int m = task / ng;
         const int g = task - m * ng;
         float v[4];
@@ -478,8 +484,11 @@ static inline void qv_quant_rows_sg8(const float * x, int x_stride, int M, int n
             v[j] = val;
             lmax = sycl::fmax(lmax, sycl::fabs(val));
         }
-        const float mx = reduce_over_group(sgg, lmax, sycl::maximum<float>());
-        const float sc = mx > 0.f ? mx / 127.0f : 1.0f;
+        // Masks 1..4 stay inside each 8-lane slice for both SG=8 and SG=16.
+        lmax = sycl::fmax(lmax, sycl::permute_group_by_xor(sgg, lmax, 1));
+        lmax = sycl::fmax(lmax, sycl::permute_group_by_xor(sgg, lmax, 2));
+        lmax = sycl::fmax(lmax, sycl::permute_group_by_xor(sgg, lmax, 4));
+        const float sc = lmax > 0.f ? lmax / 127.0f : 1.0f;
         const float inv = 1.0f / sc;
         uint32_t packed = 0u;
 #pragma unroll
@@ -522,7 +531,7 @@ static void q4_verify_i8_gemv_c2_impl(queue & q, const i8_grp_seg s0, const i8_g
             int8_t * xq_b = reinterpret_cast<int8_t *>(xq_s.get_pointer().get());
             const int * xq_i = xq_s.get_pointer().get();
             const uint16_t * asa = asa_s.get_pointer().get();
-            qv_quant_rows_sg8(x, x_stride, M, ng, APAD, sg, NSG, lane, sgg, xq_b, asa_s.get_pointer().get());
+            qv_quant_rows_sg<SG>(x, x_stride, M, ng, APAD, sg, NSG, lane, sgg, xq_b, asa_s.get_pointer().get());
             it.barrier(sycl::access::fence_space::local_space);
             const int row0 = (int)it.get_group(0) * RB + sg * C;
             i8_grp_seg sv[C];
@@ -607,6 +616,147 @@ static void q4_verify_i8_gemv_c2_impl(queue & q, const i8_grp_seg s0, const i8_g
                             v += sv[c].residual[(size_t)m * (size_t)sv[c].out_stride + (size_t)nv[c]];
                         }
                         sv[c].out[(size_t)m * (size_t)sv[c].out_stride + (size_t)nv[c]] = v;
+                    }
+                }
+            }
+        });
+    });
+}
+
+// SG=16 / C=2 form of the same GEMV: each 32-value group is split across a
+// lane pair (16 bytes each) so the warp count doubles for the low-row shapes
+// (wo, ssm_out) while the integer per-group dot stays exact.  The host requires
+// every segment row count to be even, so a subgroup's two adjacent columns
+// always live in one segment and the per-segment metadata is a single copy
+// (keeps the SIMD16 register footprint under the spill threshold).
+template <int M, int TX>
+static void q4_verify_i8_gemv_c2_sg16_impl(queue & q, const i8_grp_seg s0, const i8_grp_seg s1,
+                                           const i8_grp_seg s2, const i8_grp_seg s3, int total_rows, const float * x,
+                                           int x_stride, int K) {
+    const int ng = K / 32;
+    constexpr int APAD = (M <= 7) ? 48 : 32;
+    constexpr int SG = 16, C = 2;
+    constexpr int NSG = TX / SG;
+    constexpr int RB = NSG * C;
+    const int nwg = (total_rows + RB - 1) / RB;
+    q.submit([&](handler & h) {
+        local_accessor<int, 1> xq_s((size_t)M * (size_t)ng * APAD / 4, h);
+        local_accessor<uint16_t, 1> asa_s((size_t)M * (size_t)ng, h);
+        h.parallel_for(nd_range<1>((size_t)nwg * TX, TX), [=](nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+            const int lid = (int)it.get_local_id(0);
+            const int sg = lid / SG;
+            const int lane = lid % SG;
+            const sub_group sgg = it.get_sub_group();
+            int8_t * xq_b = reinterpret_cast<int8_t *>(xq_s.get_pointer().get());
+            const int * xq_i = xq_s.get_pointer().get();
+            const uint16_t * asa = asa_s.get_pointer().get();
+            qv_quant_rows_sg<SG>(x, x_stride, M, ng, APAD, sg, NSG, lane, sgg, xq_b, asa_s.get_pointer().get());
+            it.barrier(sycl::access::fence_space::local_space);
+            const int row0 = (int)it.get_group(0) * RB + sg * C;
+            if (row0 >= total_rows) {
+                return;
+            }
+            const bool ok1 = row0 + 1 < total_rows;
+            int nv0 = row0;
+            int8_t const * w8 = s0.w8;
+            uint16_t const * wsc = s0.wsc;
+            int sws = s0.wsc_stride > 0 ? s0.wsc_stride : s0.n_rows;
+            float alpha = s0.alpha;
+            float * out = s0.out;
+            int ostr = s0.out_stride;
+            const float * residual = s0.residual;
+            if (row0 >= s0.n_rows) {
+                if (row0 < s0.n_rows + s1.n_rows) {
+                    nv0 = row0 - s0.n_rows;
+                    w8 = s1.w8;
+                    wsc = s1.wsc;
+                    sws = s1.wsc_stride > 0 ? s1.wsc_stride : s1.n_rows;
+                    alpha = s1.alpha;
+                    out = s1.out;
+                    ostr = s1.out_stride;
+                    residual = s1.residual;
+                } else if (row0 < s0.n_rows + s1.n_rows + s2.n_rows) {
+                    nv0 = row0 - s0.n_rows - s1.n_rows;
+                    w8 = s2.w8;
+                    wsc = s2.wsc;
+                    sws = s2.wsc_stride > 0 ? s2.wsc_stride : s2.n_rows;
+                    alpha = s2.alpha;
+                    out = s2.out;
+                    ostr = s2.out_stride;
+                    residual = s2.residual;
+                } else {
+                    nv0 = row0 - s0.n_rows - s1.n_rows - s2.n_rows;
+                    w8 = s3.w8;
+                    wsc = s3.wsc;
+                    sws = s3.wsc_stride > 0 ? s3.wsc_stride : s3.n_rows;
+                    alpha = s3.alpha;
+                    out = s3.out;
+                    ostr = s3.out_stride;
+                    residual = s3.residual;
+                }
+            }
+            float acc[M][C];
+#pragma unroll
+            for (int m = 0; m < M; m++) {
+#pragma unroll
+                for (int c = 0; c < C; c++) {
+                    acc[m][c] = 0.f;
+                }
+            }
+            const int lane_g = lane >> 1;
+            const int part = lane & 1;
+            const int8_t * wbase = w8 + (size_t)nv0 * (size_t)K;
+            const uint16_t * wscb = wsc + (size_t)nv0;
+            for (int base = 0; base < ng; base += 8) {
+                const int g = base + lane_g;
+                if (g < ng) {
+                    uint4 wv[C];
+                    float scw[C];
+                    const int8_t * wr = wbase + (size_t)g * 32 + (size_t)part * 16;
+                    wv[0] = *reinterpret_cast<const uint4 *>(wr);
+                    wv[1] = ok1 ? *reinterpret_cast<const uint4 *>(wr + K) : uint4(0, 0, 0, 0);
+                    scw[0] = 0.f;
+                    scw[1] = 0.f;
+                    if (part == 0) {
+                        scw[0] = qv_h2f(wscb[(size_t)g * (size_t)sws]);
+                        if (ok1) {
+                            scw[1] = qv_h2f(wscb[(size_t)g * (size_t)sws + 1]);
+                        }
+                    }
+#pragma unroll
+                    for (int m = 0; m < M; m++) {
+                        const int * xp = xq_i + ((size_t)m * (size_t)ng + (size_t)g) * (APAD / 4) + part * 4;
+                        const uint4 xv = *reinterpret_cast<const uint4 *>(xp);
+                        const float sa = qv_h2f(asa[(size_t)m * (size_t)ng + (size_t)g]);
+#pragma unroll
+                        for (int c = 0; c < C; c++) {
+                            int32_t qd = 0;
+                            qd = dp4a_s8s8((int32_t)xv.x(), (int32_t)wv[c].x(), qd);
+                            qd = dp4a_s8s8((int32_t)xv.y(), (int32_t)wv[c].y(), qd);
+                            qd = dp4a_s8s8((int32_t)xv.z(), (int32_t)wv[c].z(), qd);
+                            qd = dp4a_s8s8((int32_t)xv.w(), (int32_t)wv[c].w(), qd);
+                            qd += sycl::permute_group_by_xor(sgg, qd, 1);
+                            if (part == 0) {
+                                acc[m][c] += sa * (scw[c] * (float)qd);
+                            }
+                        }
+                    }
+                }
+            }
+#pragma unroll
+            for (int c = 0; c < C; c++) {
+                if (c == 1 && !ok1) {
+                    continue;
+                }
+#pragma unroll
+                for (int m = 0; m < M; m++) {
+                    const float tot = reduce_over_group(sgg, acc[m][c], plus<float>());
+                    if (lane == 0) {
+                        float v = alpha * tot;
+                        if (residual) {
+                            v += residual[(size_t)m * (size_t)ostr + (size_t)nv0 + (size_t)c];
+                        }
+                        out[(size_t)m * (size_t)ostr + (size_t)nv0 + (size_t)c] = v;
                     }
                 }
             }
@@ -701,7 +851,7 @@ static void q4_verify_i8_gemv_impl(queue & q, const i8_grp_seg s0, const i8_grp_
     });
 }
 
-template <int M>
+template <int M, int SG>
 static void q4_gdn_verify_pre_c2_impl(queue & q, const i8_grp_seg s0, const i8_grp_seg s1, const i8_grp_seg s2,
                                       const i8_grp_seg s3, const float * x, const step_info * info, float * conv_state,
                                       const float * conv_w, float * conv_out, int conv_dim, pc_snap snap,
@@ -709,7 +859,7 @@ static void q4_gdn_verify_pre_c2_impl(queue & q, const i8_grp_seg s0, const i8_g
                                       float * qsave, int K, int n_k_heads, float norm_eps) {
     const int ng = K / 32;
     constexpr int APAD = (M <= 7) ? 48 : 32;
-    constexpr int SG = 8, C = 2, TX = 512;
+    constexpr int C = 2, TX = (SG == 16 ? 1024 : 512);
     constexpr int NSG = TX / SG;
     constexpr int RB = NSG * C;
     const int n_main = s0.n_rows + s1.n_rows;
@@ -732,7 +882,7 @@ static void q4_gdn_verify_pre_c2_impl(queue & q, const i8_grp_seg s0, const i8_g
             int8_t * xq_b = reinterpret_cast<int8_t *>(xq_s.get_pointer().get());
             const int * xq_i = xq_s.get_pointer().get();
             const uint16_t * asa = asa_s.get_pointer().get();
-            qv_quant_rows_sg8(x, K, M, ng, APAD, sg, NSG, lane, sgg, xq_b, asa_s.get_pointer().get());
+            qv_quant_rows_sg<SG>(x, K, M, ng, APAD, sg, NSG, lane, sgg, xq_b, asa_s.get_pointer().get());
             it.barrier(sycl::access::fence_space::local_space);
             const int grp = (int)it.get_group(0);
             const int row0 = grp * RB + sg * C;
@@ -773,40 +923,101 @@ static void q4_gdn_verify_pre_c2_impl(queue & q, const i8_grp_seg s0, const i8_g
                     acc[m][c] = 0.f;
                 }
             }
-            for (int g = lane; g < ng; g += SG) {
-                uint4 w0[C], w1[C];
-                float scw[C];
-                for (int c = 0; c < C; c++) {
-                    if (ok[c]) {
-                        const int sws = sv[c].wsc_stride > 0 ? sv[c].wsc_stride : sv[c].n_rows;
-                        const int8_t * wr = sv[c].w8 + (size_t)nv[c] * (size_t)K + (size_t)g * 32;
-                        w0[c] = *reinterpret_cast<const uint4 *>(wr);
-                        w1[c] = *reinterpret_cast<const uint4 *>(wr + 16);
-                        scw[c] = qv_h2f(sv[c].wsc[(size_t)g * (size_t)sws + (size_t)nv[c]]);
-                    } else {
-                        w0[c] = uint4(0, 0, 0, 0);
-                        w1[c] = uint4(0, 0, 0, 0);
-                        scw[c] = 0.f;
-                    }
-                }
-#pragma unroll
-                for (int m = 0; m < M; m++) {
-                    const int * xp = xq_i + ((size_t)m * (size_t)ng + (size_t)g) * (APAD / 4);
-                    const uint4 xe = *reinterpret_cast<const uint4 *>(xp);
-                    const uint4 xo = *reinterpret_cast<const uint4 *>(xp + 4);
-                    const float sa = qv_h2f(asa[(size_t)m * (size_t)ng + (size_t)g]);
+            if constexpr (SG == 8) {
+                for (int g = lane; g < ng; g += 8) {
+                    uint4 w0[C], w1[C];
+                    float scw[C];
 #pragma unroll
                     for (int c = 0; c < C; c++) {
-                        int32_t qd = 0;
-                        qd = dp4a_s8s8((int32_t)xe.x(), (int32_t)w0[c].x(), qd);
-                        qd = dp4a_s8s8((int32_t)xe.y(), (int32_t)w0[c].y(), qd);
-                        qd = dp4a_s8s8((int32_t)xe.z(), (int32_t)w0[c].z(), qd);
-                        qd = dp4a_s8s8((int32_t)xe.w(), (int32_t)w0[c].w(), qd);
-                        qd = dp4a_s8s8((int32_t)xo.x(), (int32_t)w1[c].x(), qd);
-                        qd = dp4a_s8s8((int32_t)xo.y(), (int32_t)w1[c].y(), qd);
-                        qd = dp4a_s8s8((int32_t)xo.z(), (int32_t)w1[c].z(), qd);
-                        qd = dp4a_s8s8((int32_t)xo.w(), (int32_t)w1[c].w(), qd);
-                        acc[m][c] += sa * (scw[c] * (float)qd);
+                        if (ok[c]) {
+                            const int sws = sv[c].wsc_stride > 0 ? sv[c].wsc_stride : sv[c].n_rows;
+                            const int8_t * wr = sv[c].w8 + (size_t)nv[c] * (size_t)K + (size_t)g * 32;
+                            w0[c] = *reinterpret_cast<const uint4 *>(wr);
+                            w1[c] = *reinterpret_cast<const uint4 *>(wr + 16);
+                            scw[c] = qv_h2f(sv[c].wsc[(size_t)g * (size_t)sws + (size_t)nv[c]]);
+                        } else {
+                            w0[c] = uint4(0, 0, 0, 0);
+                            w1[c] = uint4(0, 0, 0, 0);
+                            scw[c] = 0.f;
+                        }
+                    }
+#pragma unroll
+                    for (int m = 0; m < M; m++) {
+                        const int * xp = xq_i + ((size_t)m * (size_t)ng + (size_t)g) * (APAD / 4);
+                        const uint4 xe = *reinterpret_cast<const uint4 *>(xp);
+                        const uint4 xo = *reinterpret_cast<const uint4 *>(xp + 4);
+                        const float sa = qv_h2f(asa[(size_t)m * (size_t)ng + (size_t)g]);
+#pragma unroll
+                        for (int c = 0; c < C; c++) {
+                            int32_t qd = 0;
+                            qd = dp4a_s8s8((int32_t)xe.x(), (int32_t)w0[c].x(), qd);
+                            qd = dp4a_s8s8((int32_t)xe.y(), (int32_t)w0[c].y(), qd);
+                            qd = dp4a_s8s8((int32_t)xe.z(), (int32_t)w0[c].z(), qd);
+                            qd = dp4a_s8s8((int32_t)xe.w(), (int32_t)w0[c].w(), qd);
+                            qd = dp4a_s8s8((int32_t)xo.x(), (int32_t)w1[c].x(), qd);
+                            qd = dp4a_s8s8((int32_t)xo.y(), (int32_t)w1[c].y(), qd);
+                            qd = dp4a_s8s8((int32_t)xo.z(), (int32_t)w1[c].z(), qd);
+                            qd = dp4a_s8s8((int32_t)xo.w(), (int32_t)w1[c].w(), qd);
+                            acc[m][c] += sa * (scw[c] * (float)qd);
+                        }
+                    }
+                }
+            } else {
+                constexpr int LPG = SG / 8;
+                constexpr int BYTES = 32 / LPG;
+                const int lane_g = lane / LPG;
+                const int part = lane % LPG;
+                for (int base = 0; base < ng; base += 8) {
+                    const int g = base + lane_g;
+                    if (g < ng) {
+                        uint4 wv[C];
+                        float scw[C];
+#pragma unroll
+                        for (int c = 0; c < C; c++) {
+                            scw[c] = 0.f;
+                            if (ok[c]) {
+                                const int sws = sv[c].wsc_stride > 0 ? sv[c].wsc_stride : sv[c].n_rows;
+                                const int8_t * wr = sv[c].w8 + (size_t)nv[c] * (size_t)K + (size_t)g * 32
+                                                    + (size_t)part * BYTES;
+                                if constexpr (BYTES == 16) {
+                                    wv[c] = *reinterpret_cast<const uint4 *>(wr);
+                                } else {
+                                    const uint2 u = *reinterpret_cast<const uint2 *>(wr);
+                                    wv[c] = uint4(u.x(), u.y(), 0, 0);
+                                }
+                                if (part == 0) {
+                                    scw[c] = qv_h2f(sv[c].wsc[(size_t)g * (size_t)sws + (size_t)nv[c]]);
+                                }
+                            } else {
+                                wv[c] = uint4(0, 0, 0, 0);
+                            }
+                        }
+#pragma unroll
+                        for (int m = 0; m < M; m++) {
+                            const int * xp = xq_i + ((size_t)m * (size_t)ng + (size_t)g) * (APAD / 4)
+                                             + (size_t)part * (BYTES / 4);
+                            uint4 xv;
+                            if constexpr (BYTES == 16) {
+                                xv = *reinterpret_cast<const uint4 *>(xp);
+                            } else {
+                                const uint2 u = *reinterpret_cast<const uint2 *>(xp);
+                                xv = uint4(u.x(), u.y(), 0, 0);
+                            }
+                            const float sa = qv_h2f(asa[(size_t)m * (size_t)ng + (size_t)g]);
+#pragma unroll
+                            for (int c = 0; c < C; c++) {
+                                int32_t qd = 0;
+                                qd = dp4a_s8s8((int32_t)xv.x(), (int32_t)wv[c].x(), qd);
+                                qd = dp4a_s8s8((int32_t)xv.y(), (int32_t)wv[c].y(), qd);
+                                if constexpr (BYTES > 8) {
+                                    qd = dp4a_s8s8((int32_t)xv.z(), (int32_t)wv[c].z(), qd);
+                                    qd = dp4a_s8s8((int32_t)xv.w(), (int32_t)wv[c].w(), qd);
+                                }
+                                if constexpr (LPG >= 2) qd += sycl::permute_group_by_xor(sgg, qd, 1);
+                                if constexpr (LPG >= 4) qd += sycl::permute_group_by_xor(sgg, qd, 2);
+                                if (part == 0) acc[m][c] += sa * (scw[c] * (float)qd);
+                            }
+                        }
                     }
                 }
             }
@@ -896,12 +1107,14 @@ static void q4_gdn_verify_pre_c2_impl(queue & q, const i8_grp_seg s0, const i8_g
             if (grp < n_norm_groups) {
                 it.barrier(sycl::access::fence_space::local_space);
                 const int warp_id = lid / 32;
+                constexpr int NCH = 32 / SG;
+                constexpr int PER_CH = SG * 4;
                 const int chunk = (lid % 32) / SG;
                 if (warp_id < M) {
                     float ss = 0.f;
 #pragma unroll
                     for (int j = 0; j < 4; j++) {
-                        const int ch = chunk * 32 + (lid % SG) + 8 * j;
+                        const int ch = chunk * PER_CH + (lid % SG) + SG * j;
                         const float v = cv_s[(size_t)warp_id * 128 + (size_t)ch];
                         ss += v * v;
                     }
@@ -914,13 +1127,283 @@ static void q4_gdn_verify_pre_c2_impl(queue & q, const i8_grp_seg s0, const i8_g
                 if (warp_id < M) {
                     float sum = 0.f;
 #pragma unroll
-                    for (int q4 = 0; q4 < 4; q4++) {
+                    for (int q4 = 0; q4 < NCH; q4++) {
                         sum += red_s[(size_t)warp_id * 4 + (size_t)q4];
                     }
                     const float inv = 1.0f / sycl::fmax(sycl::sqrt(sum), norm_eps);
 #pragma unroll
                     for (int j = 0; j < 4; j++) {
-                        const int ch = chunk * 32 + (lid % SG) + 8 * j;
+                        const int ch = chunk * PER_CH + (lid % SG) + SG * j;
+                        const float v = cv_s[(size_t)warp_id * 128 + (size_t)ch];
+                        conv_out[(size_t)warp_id * (size_t)conv_dim + (size_t)grp * 128 + (size_t)ch] = v * inv;
+                    }
+                }
+            }
+            if (grp == special_wg) {
+                it.barrier(sycl::access::fence_space::local_space);
+                if (lid < n_heads) {
+                    const int h = lid;
+                    const float A = ssm_a[h];
+                    for (int m = 0; m < M; m++) {
+                        const float bv = bb_s[((size_t)0 * (size_t)M + (size_t)m) * (size_t)n_heads + (size_t)h];
+                        const float av = bb_s[((size_t)1 * (size_t)M + (size_t)m) * (size_t)n_heads + (size_t)h];
+                        const float bt = sigmoid_f(bv);
+                        const float sp = sycl::log(1.0f + sycl::exp(av + dt_bias[h]));
+                        const float gg = sycl::exp(A * sp);
+                        pre_bt[(size_t)m * (size_t)n_heads + (size_t)h] = bt;
+                        pre_g[(size_t)m * (size_t)n_heads + (size_t)h] = gg;
+                    }
+                }
+            }
+        });
+    });
+}
+
+// SG=16 / C=2 GDN verify pre-token-mixer: same fused projections + conv/norm/
+// snapshot/coeffs as the SG=8 form, but two lanes share each 32-value group
+// (TX=1024, same 128-row work-group so the norm-group mapping is unchanged)
+// and the paired segment metadata is a single copy (even segment rows) to keep
+// the SIMD16 image below the register-spill threshold.
+template <int M>
+static void q4_gdn_verify_pre_sg16_impl(queue & q, const i8_grp_seg s0, const i8_grp_seg s1, const i8_grp_seg s2,
+                                        const i8_grp_seg s3, const float * x, const step_info * info,
+                                        float * conv_state, const float * conv_w, float * conv_out, int conv_dim,
+                                        pc_snap snap, const float * dt_bias, const float * ssm_a, float * pre_bt,
+                                        float * pre_g, float * qsave, int K, int n_k_heads, float norm_eps) {
+    const int ng = K / 32;
+    constexpr int APAD = (M <= 7) ? 48 : 32;
+    constexpr int SG = 16, C = 2, TX = 1024;
+    constexpr int NSG = TX / SG;
+    constexpr int RB = NSG * C;
+    const int n_main = s0.n_rows + s1.n_rows;
+    const int total_rows = n_main + s2.n_rows + s3.n_rows;
+    const int nwg = (total_rows + RB - 1) / RB;
+    const int special_wg = n_main / RB;
+    const int n_heads = s2.n_rows;
+    const int n_norm_groups = 2 * n_k_heads;
+    q.submit([&](handler & h) {
+        local_accessor<int, 1> xq_s((size_t)M * (size_t)ng * APAD / 4, h);
+        local_accessor<uint16_t, 1> asa_s((size_t)M * (size_t)ng, h);
+        local_accessor<float, 1> bb_s((size_t)2 * (size_t)M * (size_t)n_heads, h);
+        local_accessor<float, 1> cv_s((size_t)M * 128, h);
+        local_accessor<float, 1> red_s((size_t)M * 4, h);
+        h.parallel_for(nd_range<1>((size_t)nwg * TX, TX), [=](nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+            const int lid = (int)it.get_local_id(0);
+            const int sg = lid / SG;
+            const int lane = lid % SG;
+            const sub_group sgg = it.get_sub_group();
+            int8_t * xq_b = reinterpret_cast<int8_t *>(xq_s.get_pointer().get());
+            const int * xq_i = xq_s.get_pointer().get();
+            const uint16_t * asa = asa_s.get_pointer().get();
+            qv_quant_rows_sg<SG>(x, K, M, ng, APAD, sg, NSG, lane, sgg, xq_b, asa_s.get_pointer().get());
+            it.barrier(sycl::access::fence_space::local_space);
+            const int grp = (int)it.get_group(0);
+            const int row0 = grp * RB + sg * C;
+            const bool valid = row0 < total_rows;
+            int nv0 = 0;
+            int kind = 0;
+            int8_t const * w8 = s0.w8;
+            uint16_t const * wsc = s0.wsc;
+            int sws = s0.wsc_stride > 0 ? s0.wsc_stride : s0.n_rows;
+            float * out = s0.out;
+            int ostr = s0.out_stride;
+            if (valid) {
+                if (row0 < s0.n_rows) {
+                    nv0 = row0;
+                    kind = 0;
+                } else if (row0 < n_main) {
+                    nv0 = row0 - s0.n_rows;
+                    kind = 1;
+                    w8 = s1.w8;
+                    wsc = s1.wsc;
+                    sws = s1.wsc_stride > 0 ? s1.wsc_stride : s1.n_rows;
+                    out = s1.out;
+                    ostr = s1.out_stride;
+                } else if (row0 < n_main + s2.n_rows) {
+                    nv0 = row0 - n_main;
+                    kind = 2;
+                    w8 = s2.w8;
+                    wsc = s2.wsc;
+                    sws = s2.wsc_stride > 0 ? s2.wsc_stride : s2.n_rows;
+                    out = s2.out;
+                    ostr = s2.out_stride;
+                } else {
+                    nv0 = row0 - n_main - s2.n_rows;
+                    kind = 3;
+                    w8 = s3.w8;
+                    wsc = s3.wsc;
+                    sws = s3.wsc_stride > 0 ? s3.wsc_stride : s3.n_rows;
+                    out = s3.out;
+                    ostr = s3.out_stride;
+                }
+            }
+            float acc[M][C];
+#pragma unroll
+            for (int m = 0; m < M; m++) {
+#pragma unroll
+                for (int c = 0; c < C; c++) {
+                    acc[m][c] = 0.f;
+                }
+            }
+            if (valid) {
+                const int lane_g = lane >> 1;
+                const int part = lane & 1;
+                const int8_t * wbase = w8 + (size_t)nv0 * (size_t)K;
+                const uint16_t * wscb = wsc + (size_t)nv0;
+                for (int base = 0; base < ng; base += 8) {
+                    const int g = base + lane_g;
+                    if (g < ng) {
+                        uint4 wv[C];
+                        float scw[C];
+                        const int8_t * wr = wbase + (size_t)g * 32 + (size_t)part * 16;
+                        wv[0] = *reinterpret_cast<const uint4 *>(wr);
+                        wv[1] = *reinterpret_cast<const uint4 *>(wr + K);
+                        scw[0] = 0.f;
+                        scw[1] = 0.f;
+                        if (part == 0) {
+                            scw[0] = qv_h2f(wscb[(size_t)g * (size_t)sws]);
+                            scw[1] = qv_h2f(wscb[(size_t)g * (size_t)sws + 1]);
+                        }
+#pragma unroll
+                        for (int m = 0; m < M; m++) {
+                            const int * xp = xq_i + ((size_t)m * (size_t)ng + (size_t)g) * (APAD / 4) + part * 4;
+                            const uint4 xv = *reinterpret_cast<const uint4 *>(xp);
+                            const float sa = qv_h2f(asa[(size_t)m * (size_t)ng + (size_t)g]);
+#pragma unroll
+                            for (int c = 0; c < C; c++) {
+                                int32_t qd = 0;
+                                qd = dp4a_s8s8((int32_t)xv.x(), (int32_t)wv[c].x(), qd);
+                                qd = dp4a_s8s8((int32_t)xv.y(), (int32_t)wv[c].y(), qd);
+                                qd = dp4a_s8s8((int32_t)xv.z(), (int32_t)wv[c].z(), qd);
+                                qd = dp4a_s8s8((int32_t)xv.w(), (int32_t)wv[c].w(), qd);
+                                qd += sycl::permute_group_by_xor(sgg, qd, 1);
+                                if (part == 0) {
+                                    acc[m][c] += sa * (scw[c] * (float)qd);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (valid) {
+#pragma unroll
+                for (int c = 0; c < C; c++) {
+                    float tot[M];
+#pragma unroll
+                    for (int m = 0; m < M; m++) {
+                        tot[m] = reduce_over_group(sgg, acc[m][c], plus<float>());
+                    }
+                    if (lane == 0) {
+                        const int n = nv0 + c;
+#pragma unroll
+                        for (int m = 0; m < M; m++) {
+                            out[(size_t)m * (size_t)ostr + (size_t)n] = tot[m];
+                            if (kind == 0 && qsave) {
+                                qsave[(size_t)m * (size_t)conv_dim + (size_t)n] = tot[m];
+                            }
+                        }
+                        if (kind == 0) {
+                            float * cstate = conv_state + (size_t)info->slot[0] * 3 * (size_t)conv_dim;
+                            const float cw0 = conv_w[0 + (size_t)4 * n];
+                            const float cw1 = conv_w[1 + (size_t)4 * n];
+                            const float cw2 = conv_w[2 + (size_t)4 * n];
+                            const float cw3 = conv_w[3 + (size_t)4 * n];
+#pragma unroll
+                            for (int m = 0; m < M; m++) {
+                                float cv = 0.f;
+                                const int r0 = m - 3;
+                                const float x0 = r0 >= 0 ? tot[r0]
+                                                         : cstate[(size_t)(r0 + 3) * (size_t)conv_dim + (size_t)n];
+                                cv = sycl::fma(cw0, x0, cv);
+                                const int r1 = m - 2;
+                                const float x1 = r1 >= 0 ? tot[r1]
+                                                         : cstate[(size_t)(r1 + 3) * (size_t)conv_dim + (size_t)n];
+                                cv = sycl::fma(cw1, x1, cv);
+                                const int r2 = m - 1;
+                                const float x2 = r2 >= 0 ? tot[r2]
+                                                         : cstate[(size_t)(r2 + 3) * (size_t)conv_dim + (size_t)n];
+                                cv = sycl::fma(cw2, x2, cv);
+                                cv = sycl::fma(cw3, tot[m], cv);
+                                if (grp < n_norm_groups) {
+                                    cv_s[(size_t)m * 128 + (size_t)(sg * C + c)] = silu_f(cv);
+                                } else {
+                                    conv_out[(size_t)m * (size_t)conv_dim + (size_t)n] = silu_f(cv);
+                                }
+                            }
+                            float nw[3];
+#pragma unroll
+                            for (int r = 0; r < 3; r++) {
+                                const int rel = M - 3 + r;
+                                nw[r] = rel >= 0 ? tot[rel]
+                                                 : cstate[(size_t)(rel + 3) * (size_t)conv_dim + (size_t)n];
+                            }
+                            const int end_tok = info->pos[0] + M;
+                            const int cap = (info->pc_active && end_tok % kBlockSize == 0)
+                                                ? info->pc_row_slot[(end_tok / kBlockSize) % kPcMapLen]
+                                                : -1;
+                            if (!info->mtp_dry) {
+                                cstate[(size_t)0 * (size_t)conv_dim + (size_t)n] = nw[0];
+                                cstate[(size_t)1 * (size_t)conv_dim + (size_t)n] = nw[1];
+                                cstate[(size_t)2 * (size_t)conv_dim + (size_t)n] = nw[2];
+                            }
+                            if (cap >= 0) {
+                                float * dst = snap.base + (size_t)cap * (size_t)snap.stride + snap.layer_off
+                                              + snap.gdn_per;
+                                dst[(size_t)0 * (size_t)conv_dim + (size_t)n] = nw[0];
+                                dst[(size_t)1 * (size_t)conv_dim + (size_t)n] = nw[1];
+                                dst[(size_t)2 * (size_t)conv_dim + (size_t)n] = nw[2];
+                            }
+                        } else if (kind == 2 || kind == 3) {
+                            const int which = kind - 2;
+#pragma unroll
+                            for (int m = 0; m < M; m++) {
+                                bb_s[((size_t)which * (size_t)M + (size_t)m) * (size_t)n_heads + (size_t)n] = tot[m];
+                            }
+                        }
+                    }
+                }
+            }
+            if (grp < n_norm_groups) {
+                it.barrier(sycl::access::fence_space::local_space);
+                const int warp_id = lid / 32;
+                // Keep the SG=8 channel partition (4 chunks of 32 channels,
+                // 4 channels per lane, 8-lane reduction tree) so the RMS sum
+                // is bit-identical to the SG=8 kernel; the 16-lane subgroup
+                // holds two independent 8-lane halves and XOR masks 1/2/4
+                // stay inside each half.
+                const int chunk = (lid % 32) / 8;
+                const int l8 = lid % 8;
+                const float * rsp = red_s.get_pointer().get();
+                if (warp_id < M) {
+                    float ss = 0.f;
+#pragma unroll
+                    for (int j = 0; j < 4; j++) {
+                        const int ch = chunk * 32 + l8 + 8 * j;
+                        const float v = cv_s[(size_t)warp_id * 128 + (size_t)ch];
+                        ss += v * v;
+                    }
+                    // Reduce each 8-lane half through the builtin with the
+                    // other half zeroed: the 16-lane tree with half zeros is
+                    // bit-identical to the SG=8 tree (and avoids relying on
+                    // hand-rolled shuffle association).
+                    const int half = (lane >> 3) & 1;
+                    const float r0 = reduce_over_group(sgg, half == 0 ? ss : 0.f, plus<float>());
+                    const float r1 = reduce_over_group(sgg, half == 1 ? ss : 0.f, plus<float>());
+                    if (l8 == 0) {
+                        red_s[(size_t)warp_id * 4 + (size_t)chunk] = (chunk & 1) ? r1 : r0;
+                    }
+                }
+                it.barrier(sycl::access::fence_space::local_space);
+                if (warp_id < M) {
+                    float sum = 0.f;
+#pragma unroll
+                    for (int q4 = 0; q4 < 4; q4++) {
+                        sum += rsp[(size_t)warp_id * 4 + (size_t)q4];
+                    }
+                    const float inv = 1.0f / sycl::fmax(sycl::sqrt(sum), norm_eps);
+#pragma unroll
+                    for (int j = 0; j < 4; j++) {
+                        const int ch = chunk * 32 + l8 + 8 * j;
                         const float v = cv_s[(size_t)warp_id * 128 + (size_t)ch];
                         conv_out[(size_t)warp_id * (size_t)conv_dim + (size_t)grp * 128 + (size_t)ch] = v * inv;
                     }
@@ -1219,61 +1702,67 @@ static bool q4_verify_gemv_dispatch_m(sycl::queue & q, const i8_grp_seg * s, int
     }
 }
 
-template <int M>
+template <int M, int SG>
 static bool q4_verify_gemv_dispatch_c2_m(sycl::queue & q, const i8_grp_seg * s, int total_rows, const float * x,
                                          int x_stride, int K) {
-    q4_verify_i8_gemv_c2_impl<M>(q, s[0], s[1], s[2], s[3], total_rows, x, x_stride, K);
+    if constexpr (SG == 8) {
+        q4_verify_i8_gemv_c2_impl<M>(q, s[0], s[1], s[2], s[3], total_rows, x, x_stride, K);
+    } else {
+        q4_verify_i8_gemv_c2_sg16_impl<M, 512>(q, s[0], s[1], s[2], s[3], total_rows, x, x_stride, K);
+    }
     return true;
 }
 
+template <int SG>
 static bool q4_verify_gemv_dispatch_c2(sycl::queue & q, const i8_grp_seg * s, int total_rows, const float * x,
                                        int x_stride, int M, int K) {
     switch (M) {
-    case 2: return q4_verify_gemv_dispatch_c2_m<2>(q, s, total_rows, x, x_stride, K);
-    case 3: return q4_verify_gemv_dispatch_c2_m<3>(q, s, total_rows, x, x_stride, K);
-    case 4: return q4_verify_gemv_dispatch_c2_m<4>(q, s, total_rows, x, x_stride, K);
-    case 5: return q4_verify_gemv_dispatch_c2_m<5>(q, s, total_rows, x, x_stride, K);
-    case 6: return q4_verify_gemv_dispatch_c2_m<6>(q, s, total_rows, x, x_stride, K);
-    case 7: return q4_verify_gemv_dispatch_c2_m<7>(q, s, total_rows, x, x_stride, K);
-    case 8: return q4_verify_gemv_dispatch_c2_m<8>(q, s, total_rows, x, x_stride, K);
-    case 9: return q4_verify_gemv_dispatch_c2_m<9>(q, s, total_rows, x, x_stride, K);
+    case 2: return q4_verify_gemv_dispatch_c2_m<2, SG>(q, s, total_rows, x, x_stride, K);
+    case 3: return q4_verify_gemv_dispatch_c2_m<3, SG>(q, s, total_rows, x, x_stride, K);
+    case 4: return q4_verify_gemv_dispatch_c2_m<4, SG>(q, s, total_rows, x, x_stride, K);
+    case 5: return q4_verify_gemv_dispatch_c2_m<5, SG>(q, s, total_rows, x, x_stride, K);
+    case 6: return q4_verify_gemv_dispatch_c2_m<6, SG>(q, s, total_rows, x, x_stride, K);
+    case 7: return q4_verify_gemv_dispatch_c2_m<7, SG>(q, s, total_rows, x, x_stride, K);
+    case 8: return q4_verify_gemv_dispatch_c2_m<8, SG>(q, s, total_rows, x, x_stride, K);
+    case 9: return q4_verify_gemv_dispatch_c2_m<9, SG>(q, s, total_rows, x, x_stride, K);
     default: return false;
     }
 }
 
-template <int M>
+template <int M, int SG>
 static bool q4_gdn_pre_dispatch_c2_m(sycl::queue & q, const i8_grp_seg * s, const float * x, int K,
                                      const step_info * info, float * conv_state, const float * conv_w, float * conv_out,
                                      int conv_dim, pc_snap snap, const float * dt_bias, const float * ssm_a,
                                      float * pre_bt, float * pre_g, float * qsave, int n_k_heads, float norm_eps) {
-    q4_gdn_verify_pre_c2_impl<M>(q, s[0], s[1], s[2], s[3], x, info, conv_state, conv_w, conv_out, conv_dim, snap,
-                                 dt_bias, ssm_a, pre_bt, pre_g, qsave, K, n_k_heads, norm_eps);
+    if constexpr (SG == 8) {
+        q4_gdn_verify_pre_c2_impl<M, SG>(q, s[0], s[1], s[2], s[3], x, info, conv_state, conv_w, conv_out, conv_dim,
+                                         snap, dt_bias, ssm_a, pre_bt, pre_g, qsave, K, n_k_heads, norm_eps);
+    } else {
+        q4_gdn_verify_pre_sg16_impl<M>(q, s[0], s[1], s[2], s[3], x, info, conv_state, conv_w, conv_out, conv_dim,
+                                       snap, dt_bias, ssm_a, pre_bt, pre_g, qsave, K, n_k_heads, norm_eps);
+    }
     return true;
 }
 
+template <int SG>
 static bool q4_gdn_pre_dispatch_c2(sycl::queue & q, const i8_grp_seg * s, const float * x, int M, int K,
                                    const step_info * info, float * conv_state, const float * conv_w, float * conv_out,
                                    int conv_dim, pc_snap snap, const float * dt_bias, const float * ssm_a,
                                    float * pre_bt, float * pre_g, float * qsave, int n_k_heads, float norm_eps) {
+#define QV_PRE(MM) q4_gdn_pre_dispatch_c2_m<MM, SG>(q, s, x, K, info, conv_state, conv_w, conv_out, conv_dim, snap,   \
+                                                    dt_bias, ssm_a, pre_bt, pre_g, qsave, n_k_heads, norm_eps)
     switch (M) {
-    case 2: return q4_gdn_pre_dispatch_c2_m<2>(q, s, x, K, info, conv_state, conv_w, conv_out, conv_dim, snap, dt_bias,
-                                               ssm_a, pre_bt, pre_g, qsave, n_k_heads, norm_eps);
-    case 3: return q4_gdn_pre_dispatch_c2_m<3>(q, s, x, K, info, conv_state, conv_w, conv_out, conv_dim, snap, dt_bias,
-                                               ssm_a, pre_bt, pre_g, qsave, n_k_heads, norm_eps);
-    case 4: return q4_gdn_pre_dispatch_c2_m<4>(q, s, x, K, info, conv_state, conv_w, conv_out, conv_dim, snap, dt_bias,
-                                               ssm_a, pre_bt, pre_g, qsave, n_k_heads, norm_eps);
-    case 5: return q4_gdn_pre_dispatch_c2_m<5>(q, s, x, K, info, conv_state, conv_w, conv_out, conv_dim, snap, dt_bias,
-                                               ssm_a, pre_bt, pre_g, qsave, n_k_heads, norm_eps);
-    case 6: return q4_gdn_pre_dispatch_c2_m<6>(q, s, x, K, info, conv_state, conv_w, conv_out, conv_dim, snap, dt_bias,
-                                               ssm_a, pre_bt, pre_g, qsave, n_k_heads, norm_eps);
-    case 7: return q4_gdn_pre_dispatch_c2_m<7>(q, s, x, K, info, conv_state, conv_w, conv_out, conv_dim, snap, dt_bias,
-                                               ssm_a, pre_bt, pre_g, qsave, n_k_heads, norm_eps);
-    case 8: return q4_gdn_pre_dispatch_c2_m<8>(q, s, x, K, info, conv_state, conv_w, conv_out, conv_dim, snap, dt_bias,
-                                               ssm_a, pre_bt, pre_g, qsave, n_k_heads, norm_eps);
-    case 9: return q4_gdn_pre_dispatch_c2_m<9>(q, s, x, K, info, conv_state, conv_w, conv_out, conv_dim, snap, dt_bias,
-                                               ssm_a, pre_bt, pre_g, qsave, n_k_heads, norm_eps);
+    case 2: return QV_PRE(2);
+    case 3: return QV_PRE(3);
+    case 4: return QV_PRE(4);
+    case 5: return QV_PRE(5);
+    case 6: return QV_PRE(6);
+    case 7: return QV_PRE(7);
+    case 8: return QV_PRE(8);
+    case 9: return QV_PRE(9);
     default: return false;
     }
+#undef QV_PRE
 }
 
 template <int RB>
@@ -1335,7 +1824,17 @@ bool q4_verify_i8_gemv_launch(queue & q, const i8_grp_seg * segs, int n_segs, in
     const int c2_min = si::env::i32("PF_Q4_VERIFY_C2_MIN_ROWS", 1);
     const bool c2_on = si::env::i32("PF_Q4_VERIFY_C2", 1) != 0;
     if (c2_on && total_rows >= c2_min && maxwg >= 512) {
-        return q4_verify_gemv_dispatch_c2(q, s, total_rows, x, x_stride, M, K);
+        const int sg_v = si::dev::profile_int(q, "PF_Q4_VERIFY_SG", si::dev::for_queue(q).decode.verify_sg);
+        bool even_segs = (total_rows & 1) == 0;
+        for (int i = 0; i < n_segs; i++) {
+            if (segs[i].n_rows & 1) {
+                even_segs = false;
+            }
+        }
+        if (sg_v >= 16 && even_segs) {
+            return q4_verify_gemv_dispatch_c2<16>(q, s, total_rows, x, x_stride, M, K);
+        }
+        return q4_verify_gemv_dispatch_c2<8>(q, s, total_rows, x, x_stride, M, K);
     }
     if (maxwg < 1024) {
         return false;
@@ -1377,8 +1876,14 @@ bool q4_gdn_verify_pre_launch(queue & q, const i8_grp_seg * segs, const float * 
     if (slm > (size_t)dp.slm.budget_bytes) {
         return false;
     }
-    return q4_gdn_pre_dispatch_c2(q, segs, x, M, K, info, conv_state, conv_w, conv_out, conv_dim, snap, dt_bias, ssm_a,
-                                  pre_bt, pre_g, qsave, n_k_heads, norm_eps);
+    const int sg_v = si::dev::profile_int(q, "PF_Q4_VERIFY_SG", si::dev::for_queue(q).decode.verify_sg);
+    const bool segs_even = ((segs[0].n_rows | segs[1].n_rows | segs[2].n_rows | segs[3].n_rows) & 1) == 0;
+    if (sg_v >= 16 && segs_even && si::dev::wg_clamped_for_queue(q, 1024) >= 1024) {
+        return q4_gdn_pre_dispatch_c2<16>(q, segs, x, M, K, info, conv_state, conv_w, conv_out, conv_dim, snap,
+                                          dt_bias, ssm_a, pre_bt, pre_g, qsave, n_k_heads, norm_eps);
+    }
+    return q4_gdn_pre_dispatch_c2<8>(q, segs, x, M, K, info, conv_state, conv_w, conv_out, conv_dim, snap, dt_bias,
+                                     ssm_a, pre_bt, pre_g, qsave, n_k_heads, norm_eps);
 }
 
 bool gdn_verify_recur_launch(queue & q, const float * conv_out, const float * pre_bt, const float * pre_g,

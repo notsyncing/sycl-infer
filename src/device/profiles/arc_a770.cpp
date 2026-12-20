@@ -234,6 +234,7 @@ static const profile arc_a770 = {
         .attn_combine_fast = 1,
         .qk_norm_split = 1,
         .attn_nsp_depth = 1,
+        .verify_sg = 16,
         // Signed-dp4a + direct weight-scale reads inside the grouped-int8
         // warp-split GEMV paths (bit-identical; A770 depth-512 A/B 22.9 ->
         // 22.7-22.9 ms/token, hashes unchanged; inherited on the other cards).
