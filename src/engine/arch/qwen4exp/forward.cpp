@@ -111,10 +111,13 @@ void engine::q4_alloc() {
         // head for the single token, pre_g offset by dt_rank).  The MTP verify
         // precompute needs the same two planes for up to kMaxT consecutive
         // tokens (pre_g offset by kMaxT*dt_rank); size both layouts.
-        b.gdn_bg = F((size_t)2 * (size_t)std::max(1, hp.dt_rank) * (size_t)std::max(1, kMaxT));
-        b.vfy_xq = (int8_t *)dev_alloc_on((int)d, (size_t)kMaxT * (size_t)std::max(1, hp.d_inner));
+        // The verify-only coefficient/scratch planes need at most
+        // kMaxVerifyRows (9) rows, not kMaxT (32): 0.21 MB/card on the 35B.
+        const size_t vfy_rows = (size_t)q4_mtp_gpu_state::kMaxVerifyRows;
+        b.gdn_bg = F((size_t)2 * (size_t)std::max(1, hp.dt_rank) * vfy_rows);
+        b.vfy_xq = (int8_t *)dev_alloc_on((int)d, vfy_rows * (size_t)std::max(1, hp.d_inner));
         b.vfy_asa = (uint16_t *)dev_alloc_on(
-                (int)d, (size_t)kMaxT * (size_t)std::max(1, hp.d_inner / 32) * sizeof(uint16_t));
+                (int)d, vfy_rows * (size_t)std::max(1, hp.d_inner / 32) * sizeof(uint16_t));
         // kMaxB rows: MTP verify (2..9 rows) runs combine_norm_quant into these
         // for the following M-row HC down; single-token decode uses rows 0.
         b.hc_xq = (int8_t *)dev_alloc_on((int)d, (size_t)kMaxB * hc_dim);
@@ -3491,7 +3494,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                 snap.layer_off = (int64_t)gl * (int64_t)perv;
                 snap.gdn_per = (int32_t)gdn_per;
                 snap.conv_per = (int32_t)conv_per;
-                snap.cap_floats = (int64_t)q4_mtp_gpu_state::kMaxVerifyRows * snap.stride;
+                snap.cap_floats = (int64_t)(q4_mtp_gpu_state::kMaxVerifyRows - 1) * snap.stride;
             } else if (pc_enabled && d_pc_states) {
                 snap.base = d_pc_states;
                 snap.stride = (int64_t)pc_state_floats;
@@ -3510,13 +3513,13 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             float * pre_bt = gdn_pre ? buf(dev).gdn_bg : nullptr;
             float * pre_g = gdn_pre ? pre_bt + gdn_bg_rows : nullptr;
             // Verify coefficient buffers: [M][dt_rank] each, pre_g after the
-            // full kMaxT-row pre_bt region so the decode two-row layout above
-            // stays untouched.
+            // full kMaxVerifyRows-row pre_bt region so the decode two-row
+            // layout above stays untouched.
             float * pre_bt_v = nullptr;
             float * pre_g_v = nullptr;
             if (q4x_.q4_verify_on_ && mode == 2 && buf(dev).gdn_bg != nullptr && hp.dt_rank > 0) {
                 pre_bt_v = buf(dev).gdn_bg;
-                pre_g_v = pre_bt_v + (size_t)kMaxT * (size_t)hp.dt_rank;
+                pre_g_v = pre_bt_v + (size_t)q4_mtp_gpu_state::kMaxVerifyRows * (size_t)hp.dt_rank;
             }
             bool conv_gemv_fused = false;
             bool gdn_vfy_pre_done = false;

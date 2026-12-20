@@ -1417,12 +1417,15 @@ bool q4_mtp_gpu_init(engine & e, q4_mtp_gpu_state & st, int cap, int dev) {
                 continue;
             }
             sycl::queue & qd = e.dev_queue(d);
-            // Sized by the verify row ceiling (kMaxVerifyRows = k_max + 1 = 9),
-            // not the pre-k=8 8-row count: qsave copies n tokens per layer at
-            // stride n (k=8 writes 9 rows), and the per-token GDN snapshots
-            // need up to n-1 rows.
+            // qsave copies n tokens per layer at stride n (k=8 writes 9 rows),
+            // but the per-token GDN snapshots need only n-1 rows: forward sets
+            // pc_row_slot[t] = t only for t + 1 < n, and rollback uses row j
+            // with j < k <= n-1.  With n_max = kMaxVerifyRows = 9, rows 0..7
+            // are reachable; the ninth row was never written or read (one
+            // full [ng][gdn_per+conv_per] stride wasted per card, 32.9 MB on
+            // each A770 for the 35B split).
             e.q4x_.q4_verify_hist_[(size_t)d] =
-                (float *)mtp_alloc(e, st, d, (size_t)q4_mtp_gpu_state::kMaxVerifyRows * (size_t)ng *
+                (float *)mtp_alloc(e, st, d, (size_t)(q4_mtp_gpu_state::kMaxVerifyRows - 1) * (size_t)ng *
                                                     (gdn_per + conv_per) * sizeof(float));
             e.q4x_.q4_verify_qsave_[(size_t)d] =
                 (float *)mtp_alloc(e, st, d, (size_t)ng * (size_t)q4_mtp_gpu_state::kMaxVerifyRows *

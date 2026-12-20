@@ -4540,6 +4540,34 @@ conv=4.57589 ple=16.8538).  The CSR outputs (`off`, `cur`, `active`,
 * Round-14 dead ends (shared W1/W2/W8, prequant shared, HC up two-warp/column,
   HC down chunked/SLM) were not retried.
 
+### Memory / host accounting (performance-neutral)
+
+* `q4_verify_hist_` stores one GDN snapshot stride per verify row.  Forward
+  sets `pc_row_slot[t] = t` only for `t + 1 < n` and rollback reads row
+  `j < k <= n-1`, so with `n_max = kMaxVerifyRows = 9` only rows 0..7 are
+  reachable — the ninth row was never written or read.  Allocated rows 9→8:
+  one `[n_gdn_dev][gdn_per+conv_per]` stride per card saved.  On the 35B split
+  (15 GDN layers/card, per layer 524288+24576 floats): **32.93 MB/card,
+  65.86 MB (62.8 MiB) total VRAM**, measured in the MTP init log:
+  `GPU draft on device 1: ... 1470.0 MiB device` → **1407.2 MiB device**
+  (-62.8 MiB).  The 104 GiB model (36 GDN layers) saves one full row across
+  all its GDN layers (~79 MB).
+* Verify-only GDN planes `gdn_bg`, `vfy_xq`, `vfy_asa` were sized for `kMaxT`
+  (32) rows while verify caps at `kMaxVerifyRows` (9): allocated 9 rows.
+  Accounted `dev_used_bytes_` saving per card: 23×(4096 + 128×2 + 2×32×4) =
+  105,984 B; **0.21 MB total across two cards**.
+* Output unchanged: 512-token k=4 hash `e5f250b4718b899f`, 12.29 ms/token,
+  mean_acc 2.50, cycles 147; k=8 16-token smoke ok (3 cycles, mean_acc 5.33).
+* Further opportunity (not shipped; MTP init/cache-key owner): `q4_verify_hist_`
+  rows, `q4_verify_qsave_` rows and the verify-head buffers (`vxn0/vlo0/
+  vgate0/vhout0/vlogits/varg_buf0`, and `vhout1/vlogits_hi/varg_buf1`) are
+  still sized for k=8 (9 rows) even with the default k=4 (5 rows).  Sizing to
+  the resolved k+1 (keeping a 9-row path for `PF_Q4_MTP_VBENCH`/k=8) would
+  save a further ~251 MiB/card from `q4_verify_hist_` (8→4 rows), ~1.9 MiB/
+  card from `qsave`, and ~2.5 MB of head rows — about 257 MiB (270 MB) on the
+  35B.  Needs the cache key to include the row count and a grow path if k
+  changes between requests.
+
 ### Tests / coverage
 
 * `test_kernel_units`: all units OK, including `moe_csr_build_off/cur/active/
