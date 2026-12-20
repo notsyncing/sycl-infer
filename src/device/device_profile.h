@@ -210,6 +210,13 @@ struct profile {
         // at each width and the scalar tolerance.  1024 on the 1024-thread
         // cards, 512 on Iris Xe.
         int hc_combine_wg;
+        // Resident work-group count of the cooperative HC sublayer kernel
+        // (decode.hc_coop).  The kernel needs a 1024-thread work-group and
+        // every work-group co-resident across a grid barrier (32 = one per
+        // Xe core on the A770, 16 EUs/core).  0 disables the path (cards
+        // whose limit/work-group count was not measured); PF_Q4_HC_COOP_WGS
+        // overrides for an A/B.
+        int hc_coop_wgs;
         // Persistent-grid work-group count for embed_launch (256-thread
         // groups).  The launch extent is fixed so command-graph capture stays
         // valid; the kernel loops over the active rows/elements declared by
@@ -480,6 +487,15 @@ struct profile {
         // Persistent GDN conv+qkv GEMV grid size (0 = non-persistent; A770 64:
         // 80.5 -> 77.0 us/layer, 334 -> 349 GB/s; phase 1 runs 64 vs 384 times).
         int gdn_conv_persist_wgs;
+        // Round-12 cooperative HC sublayer: fuse HC combine+norm+quant (when
+        // hc_coop_combine), down+silu and up+mix+inject into one persistent
+        // 32x1024 grid with device-scope grid barriers (240 -> 80 kernel
+        // launches/token; bit-identical).  Requires the 1024-thread geometry
+        // and the distributed-exact HC down scale table; PF_Q4_HC_COOP /
+        // PF_Q4_HC_COOP_COMBINE override.  Enabled on the A770 where the grid
+        // and headroom were measured; 0 (unmeasured) on other cards.
+        int hc_coop;
+        int hc_coop_combine;
     } decode;
 };
 

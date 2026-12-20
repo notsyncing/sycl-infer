@@ -785,6 +785,225 @@ static void test_q4_hc_prequant(queue & q) {
 }
 
 // ---------------------------------------------------------------------------
+static void test_q4_hc_sublayer_coop(queue & q) {
+    // Round-12 cooperative HC sublayer: one 32x1024 persistent grid executes
+    // combine+norm+quant (optional), down+silu and up+mix+inject with grid
+    // barriers.  Compare every output bit-exactly against the three existing
+    // launchers, for do_combine on/off, Q8_0 (raw and preconverted) and F32
+    // injects, and repeat on the same barrier slot (monotonic generation).
+    if ((int)q.get_device().get_info<sycl::info::device::max_work_group_size>() < 1024) {
+        std::printf("%-32s SKIP (needs a 1024-thread work-group)\n", "q4_hc_sublayer_coop");
+        return;
+    }
+    const int hc = 4, n_embd = 2048, hc_dim = hc * n_embd, lowr = 256, iN = hc, iK = hc_dim;
+    const int ngd = hc_dim / 32, NUP = hc * n_embd, ngup = lowr / 32;
+    const float eps = 1e-6f, inv_hc = 1.0f / (float)hc;
+    std::vector<float> res0((size_t)hc_dim), blk((size_t)n_embd), inj_old((size_t)hc);
+    std::vector<float> nw((size_t)hc * n_embd);
+    for (size_t i = 0; i < res0.size(); i++) res0[i] = rnd((int)i + 11000) * 0.5f;
+    for (size_t i = 0; i < blk.size(); i++) blk[i] = rnd((int)i + 12000) * 0.5f;
+    for (size_t i = 0; i < inj_old.size(); i++) inj_old[i] = rnd((int)i + 13000);
+    for (size_t i = 0; i < nw.size(); i++) nw[i] = 0.4f + 0.03f * (float)(i % 9);
+    std::vector<int8_t> dw8((size_t)lowr * hc_dim), uw8((size_t)NUP * lowr);
+    for (size_t i = 0; i < dw8.size(); i++) {
+        dw8[i] = (int8_t)std::max(-127, std::min(127, (int)(rnd((int)i + 14000) * 60.f)));
+    }
+    for (size_t i = 0; i < uw8.size(); i++) {
+        uw8[i] = (int8_t)std::max(-127, std::min(127, (int)(rnd((int)i + 15000) * 60.f)));
+    }
+    std::vector<uint16_t> dwsc((size_t)ngd * lowr), dwsc_t((size_t)lowr * ngd), uwsc((size_t)ngup * NUP);
+    for (size_t i = 0; i < dwsc.size(); i++) dwsc[i] = ggml_float_to_half(0.0005f + 0.0001f * (float)(i % 17));
+    for (int row = 0; row < lowr; row++) {
+        for (int g = 0; g < ngd; g++) dwsc_t[(size_t)row * ngd + g] = dwsc[(size_t)g * lowr + row];
+    }
+    for (size_t i = 0; i < uwsc.size(); i++) uwsc[i] = ggml_float_to_half(0.0004f + 0.00008f * (float)(i % 13));
+
+    // Q8_0 inject weights (rows=hc, K=hc_dim, 34-byte blocks) and the exact
+    // preconverted F32 store the forward's PF_Q4_HC_INJ_F32 path builds.
+    const int nb = hc_dim / 32;
+    std::vector<uint8_t> wq((size_t)iN * nb * 34);
+    std::vector<float> wf((size_t)iN * hc_dim);
+    for (int n = 0; n < iN; n++) {
+        for (int b = 0; b < nb; b++) {
+            block_q8_0 * q8 = (block_q8_0 *)&wq[((size_t)n * nb + b) * 34];
+            q8->d = ggml_float_to_half(0.004f + 0.0002f * (float)(b % 23));
+            const float sc = ggml_half_to_float(q8->d);
+            for (int i = 0; i < 32; i++) {
+                int c = (int)(rnd(n * 5000 + b * 32 + i + 16000) * 100.f);
+                q8->qs[i] = (int8_t)std::max(-127, std::min(127, c));
+                wf[(size_t)n * hc_dim + (size_t)b * 32 + i] = sc * (float)q8->qs[i];
+            }
+        }
+    }
+    std::vector<float> wi((size_t)iN * hc_dim);
+    for (size_t i = 0; i < wi.size(); i++) wi[i] = rnd((int)i + 17000) * 0.2f;
+
+    float * d_res0 = dev<float>(q, res0.size());
+    float * d_res_ref = dev<float>(q, res0.size());
+    float * d_res_got = dev<float>(q, res0.size());
+    float * d_blk = dev<float>(q, blk.size());
+    float * d_inj_old = dev<float>(q, inj_old.size());
+    float * d_inj_ref = dev<float>(q, inj_old.size());
+    float * d_inj_got = dev<float>(q, inj_old.size());
+    float * d_nw = dev<float>(q, nw.size());
+    int8_t * d_dw8 = dev<int8_t>(q, dw8.size());
+    uint16_t * d_dwsc = dev<uint16_t>(q, dwsc.size());
+    uint16_t * d_dwsct = dev<uint16_t>(q, dwsc_t.size());
+    int8_t * d_uw8 = dev<int8_t>(q, uw8.size());
+    uint16_t * d_uwsc = dev<uint16_t>(q, uwsc.size());
+    void * d_wq = malloc_device(wq.size(), q);
+    float * d_wf = dev<float>(q, wf.size());
+    float * d_wi = dev<float>(q, wi.size());
+    up(q, d_res0, res0);
+    up(q, d_blk, blk);
+    up(q, d_inj_old, inj_old);
+    up(q, d_nw, nw);
+    up(q, d_dw8, dw8);
+    up(q, d_dwsc, dwsc);
+    up(q, d_dwsct, dwsc_t);
+    up(q, d_uw8, uw8);
+    up(q, d_uwsc, uwsc);
+    q.memcpy(d_wq, wq.data(), wq.size()).wait();
+    up(q, d_wf, wf);
+    up(q, d_wi, wi);
+
+    float * d_xn_ref = dev<float>(q, hc_dim), * d_xn_got = dev<float>(q, hc_dim);
+    float * d_lo_ref = dev<float>(q, lowr), * d_lo_got = dev<float>(q, lowr);
+    float * d_mix_ref = dev<float>(q, n_embd), * d_mix_got = dev<float>(q, n_embd);
+    float * d_gate_ref = dev<float>(q, NUP), * d_gate_got = dev<float>(q, NUP);
+    int8_t * d_xq_ref = dev<int8_t>(q, hc_dim), * d_xq_got = dev<int8_t>(q, hc_dim);
+    uint16_t * d_asa_ref = dev<uint16_t>(q, ngd), * d_asa_got = dev<uint16_t>(q, ngd);
+    uint32_t * d_bar = dev<uint32_t>(q, 64);
+    q.memset(d_bar, 0, 64 * sizeof(uint32_t)).wait();
+
+    setenv("PF_Q4_HCN_WG", "1024", 1);
+    setenv("PF_Q4_HCN_FAST", "1", 1);
+    setenv("PF_Q4_HCDN_DIST", "1", 1);
+    setenv("PF_Q4_HC_COOP", "1", 1);
+    setenv("PF_Q4_HC_COOP_WGS", "32", 1);
+
+    auto run_case = [&](const char * tag, const void * iw, const float * iw_f32, uint32_t type, int ixs) {
+        // Reference: three separate launches.
+        up(q, d_res_ref, res0);
+        up(q, d_inj_ref, inj_old);
+        q4_hc_combine_norm_quant_launch(q, d_res_ref, d_blk, d_inj_old, d_nw, d_xn_ref, d_xq_ref, d_asa_ref, 1,
+                                        n_embd, hc, eps)
+                .wait();
+        const bool down_ok =
+                q4_hc_down_quant_launch(q, d_xq_ref, d_asa_ref, d_dw8, d_dwsc, d_lo_ref, hc_dim, lowr, inv_hc,
+                                        d_dwsct);
+        q.wait();
+        if (!down_ok) {
+            fail(tag, "reference down launcher declined geometry");
+            return;
+        }
+        q4_hc_up_mix_inject_launch(q, d_uw8, d_uwsc, d_lo_ref, d_gate_ref, iw, type, d_xn_ref, ixs, d_inj_ref, hc,
+                                   iK, iN, d_xn_ref, d_mix_ref, n_embd, hc, iw_f32)
+                .wait();
+        std::vector<float> r_ref, xn_ref, lo_ref, mix_ref, gate_ref, inj_ref;
+        r_ref.resize(res0.size());
+        xn_ref.resize(hc_dim);
+        lo_ref.resize(lowr);
+        mix_ref.resize(n_embd);
+        gate_ref.resize(NUP);
+        inj_ref.resize(iN);
+        down(q, r_ref, d_res_ref);
+        down(q, xn_ref, d_xn_ref);
+        down(q, lo_ref, d_lo_ref);
+        down(q, mix_ref, d_mix_ref);
+        down(q, gate_ref, d_gate_ref);
+        down(q, inj_ref, d_inj_ref);
+        std::vector<int8_t> xq_ref(hc_dim);
+        std::vector<uint16_t> asa_ref(ngd);
+        down(q, xq_ref, d_xq_ref);
+        down(q, asa_ref, d_asa_ref);
+
+        // Cooperative: combine + down + up in one kernel (alias inject old/new
+        // as the forward does: phase A reads d_inj before phase C writes it).
+        up(q, d_res_got, res0);
+        up(q, d_inj_got, inj_old);
+        const bool launched = q4_hc_sublayer_coop_launch(
+                q, true, d_res_got, d_blk, d_inj_got, d_nw, d_xn_got, d_xq_got, d_asa_got, eps, d_dw8, d_dwsct,
+                d_lo_got, d_uw8, d_uwsc, d_gate_got, iw, iw_f32, type, d_xn_got, ixs, d_inj_got, iK, iN, d_mix_got,
+                hc, n_embd, lowr, inv_hc, d_bar);
+        q.wait();
+        if (!launched) {
+            fail(tag, "coop launcher declined geometry");
+            return;
+        }
+        std::vector<float> r_got(res0.size()), xn_got(hc_dim), lo_got(lowr), mix_got(n_embd), gate_got(NUP),
+                inj_got(iN);
+        down(q, r_got, d_res_got);
+        down(q, xn_got, d_xn_got);
+        down(q, lo_got, d_lo_got);
+        down(q, mix_got, d_mix_got);
+        down(q, gate_got, d_gate_got);
+        down(q, inj_got, d_inj_got);
+        std::vector<int8_t> xq_got(hc_dim);
+        std::vector<uint16_t> asa_got(ngd);
+        down(q, xq_got, d_xq_got);
+        down(q, asa_got, d_asa_got);
+        std::string pre(tag);
+        check_f32((pre + " res").c_str(), r_got, r_ref, 0.0, 0.0);
+        check_f32((pre + " xn").c_str(), xn_got, xn_ref, 0.0, 0.0);
+        check_i8((pre + " xq").c_str(), xq_got, xq_ref);
+        check_f32((pre + " lo").c_str(), lo_got, lo_ref, 0.0, 0.0);
+        check_f32((pre + " mix").c_str(), mix_got, mix_ref, 0.0, 0.0);
+        check_f32((pre + " gate").c_str(), gate_got, gate_ref, 0.0, 0.0);
+        check_f32((pre + " inj").c_str(), inj_got, inj_ref, 0.0, 0.0);
+        bool asa_ok = asa_got.size() == asa_ref.size();
+        for (size_t i = 0; asa_ok && i < asa_got.size(); i++) asa_ok = asa_got[i] == asa_ref[i];
+        std::printf("%-32s n=%-6zu %s\n", (pre + " asa").c_str(), asa_got.size(), asa_ok ? "OK" : "FAIL");
+        if (!asa_ok) g_fail++;
+
+        // Second launch on the same slot (and the down+up-only form from the
+        // already prequantized activation): exercises the monotonic barrier
+        // generation across launches and the do_combine=false phase layout.
+        up(q, d_inj_got, inj_old);
+        // d_xn_got/d_xq_got/d_asa_got already hold the reference-identical
+        // combine outputs from the first launch; use them as the prepared
+        // activation for do_combine=false.
+        const bool launched2 = q4_hc_sublayer_coop_launch(
+                q, false, nullptr, nullptr, nullptr, nullptr, d_xn_got, d_xq_got, d_asa_got, eps, d_dw8,
+                d_dwsct, d_lo_got, d_uw8, d_uwsc, d_gate_got, iw, iw_f32, type, d_xn_got, ixs, d_inj_got, iK,
+                iN, d_mix_got, hc, n_embd, lowr, inv_hc, d_bar);
+        q.wait();
+        if (!launched2) {
+            fail(tag, "coop do_combine=false declined geometry");
+            return;
+        }
+        std::vector<float> lo2(lowr), mix2(n_embd), inj2(iN);
+        down(q, lo2, d_lo_got);
+        down(q, mix2, d_mix_got);
+        down(q, inj2, d_inj_got);
+        check_f32((pre + " d2 lo").c_str(), lo2, lo_ref, 0.0, 0.0);
+        check_f32((pre + " d2 mix").c_str(), mix2, mix_ref, 0.0, 0.0);
+        check_f32((pre + " d2 inj").c_str(), inj2, inj_ref, 0.0, 0.0);
+    };
+
+    // Q8_0 with the exact-order preconverted F32 store (the A770 default).
+    run_case("q4_coop_q8_f32", d_wq, d_wf, 8, hc_dim);
+    // Raw Q8_0 inject (PF_Q4_HC_INJ_F32=0) and a second launch on the same slot.
+    run_case("q4_coop_q8_raw", d_wq, nullptr, 8, hc_dim);
+    // F32 inject: float4 path (aligned x/weights, ixs multiple of 4) and scalar.
+    run_case("q4_coop_f32v4", d_wi, nullptr, 0, hc_dim);
+    run_case("q4_coop_f32s", d_wi, nullptr, 0, 1);
+
+    unsetenv("PF_Q4_HC_COOP_WGS");
+    unsetenv("PF_Q4_HC_COOP");
+    unsetenv("PF_Q4_HCDN_DIST");
+    unsetenv("PF_Q4_HCN_FAST");
+    unsetenv("PF_Q4_HCN_WG");
+    free(d_res0, q); free(d_res_ref, q); free(d_res_got, q); free(d_blk, q);
+    free(d_inj_old, q); free(d_inj_ref, q); free(d_inj_got, q); free(d_nw, q);
+    free(d_dw8, q); free(d_dwsc, q); free(d_dwsct, q); free(d_uw8, q); free(d_uwsc, q);
+    sycl::free(d_wq, q); free(d_wf, q); free(d_wi, q);
+    free(d_xn_ref, q); free(d_xn_got, q); free(d_lo_ref, q); free(d_lo_got, q);
+    free(d_mix_ref, q); free(d_mix_got, q); free(d_gate_ref, q); free(d_gate_got, q);
+    free(d_xq_ref, q); free(d_xq_got, q); free(d_asa_ref, q); free(d_asa_got, q); free(d_bar, q);
+}
+
+// ---------------------------------------------------------------------------
 static void test_embed_launch(queue & q) {
     // Persistent-grid embed: device-side row/partial-row limits, image-row
     // override, partial tail superblock (896 = 3 buffers of 256), and the
@@ -1472,6 +1691,7 @@ int main() {
         test_q4_hc_up_mix_inject(q);
         test_q4_hc_combine_down(q);
         test_q4_hc_prequant(q);
+        test_q4_hc_sublayer_coop(q);
         test_embed_launch(q);
         test_gdn_single(q);
         test_moe_reduce_gate_combine(q);

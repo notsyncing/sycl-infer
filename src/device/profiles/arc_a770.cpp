@@ -103,6 +103,11 @@ static const profile arc_a770 = {
         // 1024-thread card; Iris Xe caps a work-group at 512; Arc 140V
         // inherits 1024 (its work-group cap allows it, unmeasured).
         .hc_combine_wg = 1024,
+        // Round-12 cooperative HC sublayer grid: 32 one-1024-thread-WG work-
+        // groups = one per Xe core (A770 has 32, 16 EUs each), all resident
+        // across the device-scope grid barriers.  Measured on the A770
+        // (bit-identical; neutral time, 240 -> ~86 HC launches/token).
+        .hc_coop_wgs = 32,
         .embed_wgs = 128, // MEASURED on A770: 128 WGs x 256 thr (persistent embed grid)
         // Grouped-int8 warp-split row tiles per work-group: 1 = original
         // one-tile geometry.  A770 depth-512 A/B: tiles 2/4 neutral-to-slower
@@ -255,6 +260,13 @@ static const profile arc_a770 = {
         // 64-WG persistent GDN conv GEMV.
         .gemv_persist_wgs = 32,
         .gdn_conv_persist_wgs = 64,
+        // Round-12 cooperative HC sublayer (measured on the A770; see
+        // docs/PERFORMANCE.md §18): one 32x1024 persistent kernel per HC
+        // sublayer, including combine+norm+quant.  Bit-identical, time
+        // neutral (d512 direct 17.9/18.0 both; graph 17.4/17.8 vs 17.5/17.8),
+        // cuts HC launches 240 -> ~86 per token.
+        .hc_coop = 1,
+        .hc_coop_combine = 1,
     },
 };
 

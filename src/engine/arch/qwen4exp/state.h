@@ -61,6 +61,11 @@ struct qwen4exp_state {
         // store, indexed il*2 + 0/1.  Built once at setup; the distributed-
         // finalize HC down reads its two scales per lane coalesced.
         std::vector<uint16_t *> hc_down_sc_t;
+        // Per-(layer, sublayer) cooperative HC sublayer barrier slot: 64 uint32
+        // per slot, [0] arrival count and [32] monotonic generation on separate
+        // cache lines.  Zeroed once in q4_alloc; the kernel owns it across
+        // launches and graph replay.
+        uint32_t * hc_coop_bar = nullptr;
     };
     std::vector<q4_bufs> q4b_;
     float * q4_host_res_ = nullptr; // host staging for a partition handoff
@@ -142,6 +147,9 @@ struct qwen4exp_state {
     std::vector<char> q4_gs_on_, q4_info_on_, q4_gdnpre_on_, q4_hcq_on_, q4_hc_injf32_on_;
     std::vector<char> q4_mixer_fast_, q4_shfast_, q4_gdn_fuse_, q4_nsp_depth_, q4_ple_dev_, q4_down_tail_;
     std::vector<char> q4_hc_q_ready_; // scratch per forward (prequantized HC down)
+    // Per-device cooperative HC sublayer resolution (round-12).
+    std::vector<int> q4_hc_coop_wgs_;
+    std::vector<char> q4_hc_coop_on_, q4_hc_coop_comb_on_;
     std::vector<int> q4_nsp_min_, q4_nsp_pf_, q4_attn_dec_ns_;
     bool q4_dense_dnnl_dec_ = false;
     std::vector<int32_t> q4_ple_idx_; // gather hash rows [R][ple_n_heads]

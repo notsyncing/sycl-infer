@@ -1728,6 +1728,519 @@ sycl::event q4_hc_up_mix_inject_launch(queue & q, const int8_t * w8, const uint1
                                          mixed, n_embd, hc);
 }
 
+
+// ---------------------------------------------------------------------------
+// Cooperative HC sublayer: combine+norm+quant (optional), down+silu, and
+// up+mix+inject in ONE persistent kernel for the 35B decode geometry.
+//
+// The separate path launches three kernels per HC sublayer (80 sublayers per
+// token on Qwen4-35B-A3B, 240 launches): q4_hc_combine_norm_quant_launch (4
+// work-groups), q4_hc_down_quant_launch (32 x 1024) and
+// q4_hc_up_mix_inject_launch (130 x 512).  A persistent grid of 32 work-groups
+// of 1024 threads (one full Xe core each on the A770, all co-resident) runs
+// the phases in sequence with a device-scope grid barrier between them.
+//
+// Bit-exactness: every phase reproduces the arithmetic, lane mapping and
+// reduction tree of the kernel it replaces:
+//  - phase A (do_combine): hc_combine_norm_quant_fixed_impl<1024, 2048, 4>,
+//    work-groups 0..3 = streams 0..3 (in-place residual update).
+//  - phase B: hc_down_quant_dist_impl (distributed exact finalize, row-major
+//    transposed scale table, runtime N>>5 trip count to preserve the add
+//    order), one work-group per row tile of 8 rows.
+//  - phase C: hc_up_mix_inject_impl<512, KIND>.  Work-groups 0 and 1 each
+//    carry two inject rows with all 8 warps per row (16 inject warps per WG,
+//    high per-core MLP for the cold 128 KiB FP32 inject stream) plus 8 mix
+//    channels on their other 16 warps; work-groups 2..31 carry the remaining
+//    2032 mix channels (68 channels for the first 22, 67 for the last 8).
+//    Per-core bytes are balanced (~72 KiB: an inject WG reads 64 KiB of
+//    inject weights plus 8 KiB of mix/scale; a mix WG reads 67-68 KiB plus
+//    its scale stage).
+//    Each WG quantizes `lo` once (subgroups 0..7) and stages its channel
+//    scales into a bank-conflict-free sw_s[lane][cl] (stride 70 halfwords).
+//    The inject partials reduce in the WG's own shared `red[32]` with a
+//    work-group barrier and are summed in order by threads 0..1; no global
+//    scratch and no grid barrier after phase C.  (Spreading one inject warp
+//    per WG instead made each core's cold FP32 slice latency-bound and was
+//    measured ~5 us/sublayer slower.)
+//
+// Grid barrier: slot layout [0]=arrival count, [32]=monotonic generation on
+// a separate cache line (128 B apart) so 31 spinning waiters do not fight the
+// arrival fetch_adds on one line.  Both must be zeroed once at setup; the
+// kernel keeps count==0 between launches and never resets generation, so
+// graph replay and repeated launches are safe with no host involvement.
+// All 32 work-groups must be co-resident; the launcher requires the profile's
+// 32-WG/1024-thread geometry.
+static constexpr int kHcCoopNWG = 32;
+
+static inline void hc_coop_grid_barrier(sycl::nd_item<1> it, uint32_t * bar, uint32_t & gen, int lid) {
+    it.barrier(sycl::access::fence_space::global_space);
+    if (lid == 0) {
+        sycl::atomic_ref<uint32_t, sycl::memory_order::acq_rel, sycl::memory_scope::device> cnt(bar[0]);
+        sycl::atomic_ref<uint32_t, sycl::memory_order::acq_rel, sycl::memory_scope::device> g(bar[32]);
+        const uint32_t old = cnt.fetch_add(1, sycl::memory_order::acq_rel);
+        if (old == (uint32_t)kHcCoopNWG - 1) {
+            cnt.store(0, sycl::memory_order::relaxed);
+            g.store(gen + 1, sycl::memory_order::release);
+        } else {
+            uint32_t cur = g.load(sycl::memory_order::acquire);
+            while (cur == gen) {
+                // Back off the poll: 31 work-groups wait on this one L2 line
+                // through phase A (only 4 WGs work there).  A dependent
+                // multiply chain between polls keeps the line traffic low;
+                // the observable impossible branch stops DCE of the chain.
+                uint32_t v = cur + (uint32_t)lid;
+#pragma unroll 1
+                for (int i = 0; i < 64; i++) {
+                    v = v * 1664525u + 1013904223u;
+                }
+                if (v == 0xdeadbeefu) {
+                    bar[63] = v;
+                }
+                cur = g.load(sycl::memory_order::acquire);
+            }
+        }
+        gen++;
+    }
+    it.barrier(sycl::access::fence_space::global_space);
+}
+
+template <int INJ_KIND>
+static sycl::event hc_sublayer_coop_impl(queue & q, bool do_combine, float * residual, const float * block_out,
+                                        const float * inject_old, const float * norm_w, float * xn_out, int8_t * xq,
+                                        uint16_t * asa, float eps, const int8_t * down_w8,
+                                        const uint16_t * down_wsc_t, float * lo_out, const int8_t * up_w8,
+                                        const uint16_t * up_wsc, float * gate_out, const void * inj_w,
+                                        const float * ix, int iK, int iN, float * inj_out, float * mixed_out,
+                                        int hc, int n_embd, int lowr, float post_silu_scale, uint32_t * bar) {
+    constexpr int HC = 4;
+    constexpr int NEMBD = 2048;
+    constexpr int HCDIM = 8192;
+    constexpr int NUP = 8192;
+    constexpr int KUP = 256;
+    constexpr int NGUP = 8;
+    constexpr int NGD = 256;
+    constexpr int RB = 8;
+    constexpr int W = 4;
+    constexpr int NSG = 32;
+    constexpr int NWG = kHcCoopNWG;
+    const int down_n = static_cast<int>(lowr); // runtime 256: keeps the finalize loop un-unrolled
+    (void)hc;
+    (void)n_embd;
+    (void)lowr;
+    return q.submit([&](handler & h) {
+        local_accessor<float, 1> red(NSG, h);
+        local_accessor<float, 1> terms((size_t)RB * NGD * 2, h);
+        local_accessor<int, 1> xq_s((size_t)KUP / 4, h);
+        local_accessor<uint16_t, 1> asa_s((size_t)NGUP, h);
+        // 32 lanes x 64 channels, row stride 70 halfwords (140 B = 35 banks):
+        // lane*35 mod 32 is a permutation, so the 32-lane scale load is
+        // bank-conflict-free (the 64-halfword stride put all 32 lanes on one
+        // bank: measured ~5 us/sublayer in the 35B decode probe).
+        local_accessor<uint16_t, 1> sw_s((size_t)32 * 70, h);
+        h.parallel_for(nd_range<1>((size_t)NWG * 1024, 1024),
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+            const int lid = (int)it.get_local_id(0);
+            const int gid = (int)it.get_group(0);
+            const int sgid = lid / 32;
+            const int lane = lid % 32;
+            const sycl::sub_group sg = it.get_sub_group();
+            uint32_t gen = 0;
+            if (lid == 0) {
+                sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::device> g(bar[32]);
+                gen = g.load(sycl::memory_order::relaxed);
+            }
+            // ---- phase A: combine + norm + quant (optional) ----------------
+            if (do_combine) {
+                if (gid < HC) {
+                    const int s = gid;
+                    const float *br = block_out;
+                    const float wgt = 2.0f * si::kd::sigmoid_f(inject_old[s] / (float)HC);
+                    const float *g = norm_w + (size_t)s * NEMBD;
+                    float *rr = residual + (size_t)s * NEMBD;
+                    float *orow = xn_out + (size_t)s * NEMBD;
+                    float ss = 0.f;
+                    for (int k = lid; k < NEMBD; k += 1024) {
+                        const float x = rr[k] + br[k] * wgt;
+                        rr[k] = x;
+                        ss += x * x;
+                    }
+                    ss = sycl::reduce_over_group(sg, ss, sycl::plus<float>());
+                    if (lane == 0) {
+                        red[sgid] = ss;
+                    }
+                    it.barrier();
+                    float tot = (lane < NSG && lane < 32) ? red[lane] : 0.f;
+                    tot = sycl::reduce_over_group(sg, tot, sycl::plus<float>());
+                    const float scale = 1.0f / sycl::sqrt(tot / (float)NEMBD + eps);
+                    int8_t *xqr = xq + (size_t)s * NEMBD;
+                    uint16_t *asar = asa + (size_t)s * (NEMBD / 32);
+#pragma unroll
+                    for (int iter = 0; iter < NEMBD / 1024; iter++) {
+                        const int k = lid + iter * 1024;
+                        const float val = rr[k] * scale * g[k];
+                        orow[k] = val;
+                        const float mx =
+                                sycl::reduce_over_group(sg, sycl::fabs(val), sycl::maximum<float>());
+                        const float sc = mx > 0.f ? mx / 127.0f : 1.0f;
+                        const float inv = 1.0f / sc;
+                        const int qi = (int)sycl::round(val * inv);
+                        const int8_t qv = (int8_t)sycl::max(-127, sycl::min(127, qi));
+                        xqr[k] = qv;
+                        if (lane == 0) {
+                            sycl::half hsc(sc);
+                            uint16_t bits;
+                            __builtin_memcpy((void *)&bits, &hsc, sizeof(bits));
+                            asar[sgid + iter * NSG] = bits;
+                        }
+                    }
+                }
+                hc_coop_grid_barrier(it, bar, gen, lid);
+            }
+            // ---- phase B: grouped-int8 HC down, distributed finalize -------
+            {
+                const int warp = lid / 32;
+                const int rloc = warp / W;
+                const int wi = warp % W;
+                const int row = gid * RB + rloc;
+                float *tr = terms.get_pointer().get() + (size_t)rloc * (2 * NGD);
+                float *tq = tr + NGD;
+                if (row < down_n) {
+                    const int8_t *wrow = down_w8 + (size_t)row * HCDIM;
+                    const uint16_t *srow = down_wsc_t + (size_t)row * NGD;
+#pragma unroll
+                    for (int kk = 0; kk < 2; kk++) {
+                        const int k = wi + 4 * kk;
+                        const int g = lane + 32 * k;
+                        const uint4 w0 = *reinterpret_cast<const uint4 *>(wrow + (size_t)g * 32);
+                        const uint4 w1 = *reinterpret_cast<const uint4 *>(wrow + (size_t)g * 32 + 16);
+                        const int *xp = reinterpret_cast<const int *>(xq) + (size_t)g * 8;
+                        int32_t q0 = 0, q1 = 0, q2 = 0, q3 = 0;
+                        q0 = dp4a_s8s8((int32_t)xp[0], w0.x(), q0);
+                        q1 = dp4a_s8s8((int32_t)xp[1], w0.y(), q1);
+                        q2 = dp4a_s8s8((int32_t)xp[2], w0.z(), q2);
+                        q3 = dp4a_s8s8((int32_t)xp[3], w0.w(), q3);
+                        q0 = dp4a_s8s8((int32_t)xp[4], w1.x(), q0);
+                        q1 = dp4a_s8s8((int32_t)xp[5], w1.y(), q1);
+                        q2 = dp4a_s8s8((int32_t)xp[6], w1.z(), q2);
+                        q3 = dp4a_s8s8((int32_t)xp[7], w1.w(), q3);
+                        const int32_t qd = (q0 + q1) + (q2 + q3);
+                        tr[k * 32 + lane] = hc_up_h2f(asa[g]) * hc_up_h2f(srow[g]);
+                        tq[k * 32 + lane] = (float)qd;
+                    }
+                }
+                it.barrier();
+                if (row < down_n && wi == 0) {
+                    const float *tp = terms.get_pointer().get() + (size_t)rloc * (2 * NGD);
+                    const float *qp = tp + NGD;
+                    const int nk = down_n >> 5;
+                    float acc = 0.f;
+                    for (int k = 0; k < nk; k++) {
+                        acc += tp[k * 32 + lane] * qp[k * 32 + lane];
+                    }
+                    const float tot = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
+                    if (lane == 0) {
+                        lo_out[row] = si::kd::silu_f(tot * post_silu_scale);
+                    }
+                }
+            }
+            hc_coop_grid_barrier(it, bar, gen, lid);
+            // ---- phase C: up + mix + inject ---------------------------------
+            // Two work-groups carry the inject projection (16 warps each =
+            // two rows each, 8 warps per row) so its cold 128 KiB FP32 weight
+            // stream is read with high per-core MLP; their other 16 warps and
+            // the other 30 work-groups carry the remaining mix channels.  Per-core
+            // bytes: an inject WG reads ~64 KiB of inject weights + 8 KiB of
+            // mix/scale stage; a mix WG reads 67-68 channels = 67-68 KiB.  The
+            // inject reduces inside its own work-group (no global scratch and
+            // no grid barrier after phase C).
+            int cbase, cpw;
+            if (gid < 2) {
+                cbase = gid * 8;
+                cpw = 8;
+            } else {
+                const int gi = gid - 2;
+                if (gi < 22) {
+                    cbase = 16 + gi * 68;
+                    cpw = 68;
+                } else {
+                    cbase = 16 + 22 * 68 + (gi - 22) * 67;
+                    cpw = 67;
+                }
+            }
+            if (sgid < NGUP) {
+                const int g = sgid;
+                const int idx = g * 32 + lane;
+                const float v = lo_out[idx];
+                const float mx = sycl::reduce_over_group(sg, sycl::fabs(v), sycl::maximum<float>());
+                const float sc = mx > 0.f ? mx / 127.0f : 1.0f;
+                const float inv = 1.0f / sc;
+                const int qi = (int)sycl::round(v * inv);
+                const int8_t qv = (int8_t)sycl::max(-127, sycl::min(127, qi));
+                if (lane == 0) {
+                    sycl::half hsc(sc);
+                    uint16_t bits;
+                    __builtin_memcpy((void *)&bits, &hsc, sizeof(bits));
+                    asa_s[g] = bits;
+                }
+                reinterpret_cast<int8_t *>(xq_s.get_pointer().get())[idx] = qv;
+            }
+            {
+                // sw_s[channel][lane] with row stride 70 halfwords (140 B = 35
+                // banks): lane*35 mod 32 is a permutation, so the 32-lane
+                // scale load is conflict-free; staging tids vary cl mostly
+                // contiguous inside a (s,g) row.
+                const int items = NGUP * 4 * cpw;
+                for (int i = lid; i < items; i += 1024) {
+                    const int cl = i % cpw;
+                    const int q = i / cpw;
+                    const int s2 = q & 3;
+                    const int gg = q >> 2;
+                    const int row2 = s2 * NEMBD + cbase + cl;
+                    sw_s[(size_t)(s2 * 8 + gg) * 70 + (size_t)cl] =
+                            up_wsc[(size_t)gg * (size_t)NUP + (size_t)row2];
+                }
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+            if (gid < 2 && sgid < 16) {
+                // Inject warp-slice: 8 warps per row x 4 rows on two WGs.
+                const int row = gid * 2 + (sgid >> 3);
+                const int warph = sgid & 7;
+                if constexpr (INJ_KIND == 0 || INJ_KIND == 3) {
+                    float acc = 0.f;
+                    if (row < iN) {
+                        const int nb = iK / 32;
+                        const float *xr = ix;
+                        if constexpr (INJ_KIND == 0) {
+                            const char *rp = (const char *)inj_w + (size_t)row * (size_t)nb * 34;
+                            for (int b = warph; b < nb; b += 8) {
+                                const block_q8_0 *q8 = (const block_q8_0 *)(rp + (size_t)b * 34);
+                                const float d = fast_h2f(q8->d);
+                                acc += d * (float)q8->qs[lane] * xr[b * 32 + lane];
+                            }
+                        } else {
+                            const float *wr = (const float *)inj_w + (size_t)row * (size_t)iK;
+                            int b = warph;
+                            for (; b + 56 < nb; b += 64) {
+                                float wv[8], xv[8];
+#pragma unroll
+                                for (int u = 0; u < 8; u++) {
+                                    const int bb = b + u * 8;
+                                    wv[u] = wr[bb * 32 + lane];
+                                    xv[u] = xr[bb * 32 + lane];
+                                }
+#pragma unroll
+                                for (int u = 0; u < 8; u++) {
+                                    acc += wv[u] * xv[u];
+                                }
+                            }
+                            for (; b < nb; b += 8) {
+                                acc += wr[b * 32 + lane] * xr[b * 32 + lane];
+                            }
+                        }
+                        for (int off = 16; off > 0; off >>= 1) {
+                            acc += sycl::shift_group_left(sg, acc, off);
+                        }
+                        if (lane == 0) {
+                            red[row * 8 + warph] = acc;
+                        }
+                    } else if (lane == 0) {
+                        red[row * 8 + warph] = 0.f;
+                    }
+                } else {
+                    float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+                    if (row < iN) {
+                        const float *wp = (const float *)inj_w + (size_t)row * (size_t)iK;
+                        const float *xp = ix;
+                        const int tidh = warph * 32 + lane;
+                        if constexpr (INJ_KIND == 2) {
+                            const int n4 = iK >> 2;
+                            const float4 *w4 = (const float4 *)wp;
+                            const float4 *x4 = (const float4 *)xp;
+                            int i = tidh;
+                            for (; i + 3 * 256 < n4; i += 1024) {
+                                const float4 w0 = w4[i], x0 = x4[i];
+                                const float4 w1 = w4[i + 256], x1 = x4[i + 256];
+                                const float4 w2 = w4[i + 512], x2 = x4[i + 512];
+                                const float4 w3 = w4[i + 768], x3 = x4[i + 768];
+                                a0 += w0.x() * x0.x();
+                                a1 += w0.y() * x0.y();
+                                a2 += w0.z() * x0.z();
+                                a3 += w0.w() * x0.w();
+                                a0 += w1.x() * x1.x();
+                                a1 += w1.y() * x1.y();
+                                a2 += w1.z() * x1.z();
+                                a3 += w1.w() * x1.w();
+                                a0 += w2.x() * x2.x();
+                                a1 += w2.y() * x2.y();
+                                a2 += w2.z() * x2.z();
+                                a3 += w2.w() * x2.w();
+                                a0 += w3.x() * x3.x();
+                                a1 += w3.y() * x3.y();
+                                a2 += w3.z() * x3.z();
+                                a3 += w3.w() * x3.w();
+                            }
+                            for (; i < n4; i += 256) {
+                                const float4 wv = w4[i], xv = x4[i];
+                                a0 += wv.x() * xv.x();
+                                a1 += wv.y() * xv.y();
+                                a2 += wv.z() * xv.z();
+                                a3 += wv.w() * xv.w();
+                            }
+                        } else {
+                            for (int k = tidh; k < iK; k += 256) {
+                                a0 += wp[k] * xp[k];
+                            }
+                        }
+                        float v = (a0 + a1) + (a2 + a3);
+                        v = sycl::reduce_over_group(sg, v, sycl::plus<float>());
+                        if (lane == 0) {
+                            red[row * 8 + warph] = v;
+                        }
+                    } else if (lane == 0) {
+                        red[row * 8 + warph] = 0.f;
+                    }
+                }
+            } else {
+                const bool inj_wg = gid < 2;
+                const int wid = inj_wg ? sgid - 16 : sgid;
+                const int stride = inj_wg ? 16 : 32;
+                for (int t = wid; t < cpw; t += stride) {
+                    const int cl = t;
+                    const int c = cbase + cl;
+                    const int lstr = lane >> 3;
+                    const int lgrp = lane & 7;
+                    const int8_t *wrow = up_w8 + ((size_t)lstr * (size_t)n_embd + (size_t)c) * KUP;
+                    const uint4 w0 = *reinterpret_cast<const uint4 *>(wrow + (size_t)lgrp * 32);
+                    const uint4 w1 = *reinterpret_cast<const uint4 *>(wrow + (size_t)lgrp * 32 + 16);
+                    const int *xp = xq_s.get_pointer().get() + (size_t)lgrp * 8;
+                    int32_t qd = 0;
+                    qd = dp4a_s8s8((int32_t)xp[0], w0.x(), qd);
+                    qd = dp4a_s8s8((int32_t)xp[1], w0.y(), qd);
+                    qd = dp4a_s8s8((int32_t)xp[2], w0.z(), qd);
+                    qd = dp4a_s8s8((int32_t)xp[3], w0.w(), qd);
+                    qd = dp4a_s8s8((int32_t)xp[4], w1.x(), qd);
+                    qd = dp4a_s8s8((int32_t)xp[5], w1.y(), qd);
+                    qd = dp4a_s8s8((int32_t)xp[6], w1.z(), qd);
+                    qd = dp4a_s8s8((int32_t)xp[7], w1.w(), qd);
+                    const uint16_t wsv = sw_s[(size_t)lane * 70 + (size_t)cl];
+                    float acc = 0.f;
+                    acc += hc_up_h2f(asa_s[lgrp]) * hc_up_h2f(wsv) * (float)qd;
+                    float rs[4];
+#pragma unroll
+                    for (int sd = 0; sd < 4; sd++) {
+                        float v = sycl::permute_group_by_xor(sg, acc, sd * 8);
+                        if (lane >= 8) {
+                            v = 0.f;
+                        }
+                        const float r = sycl::reduce_over_group(sg, v, sycl::plus<float>());
+                        rs[sd] = r;
+                        if (lane == 0 && gate_out) {
+                            gate_out[(size_t)sd * (size_t)n_embd + (size_t)c] = r;
+                        }
+                    }
+                    if (lane == 0) {
+                        float a = 0.f;
+                        for (int ss = 0; ss < hc; ss++) {
+                            a += xn_out[(size_t)ss * (size_t)n_embd + (size_t)c] * sigmoid_f(rs[ss]);
+                        }
+                        mixed_out[(size_t)c] = a / (float)hc;
+                    }
+                }
+            }
+            if (gid < 2) {
+                it.barrier();
+                if (lid < 2) {
+                    const int row = gid * 2 + lid;
+                    float sum = red[row * 8 + 0];
+                    for (int i = 1; i < 8; i++) {
+                        sum += red[row * 8 + i];
+                    }
+                    inj_out[row] = sum;
+                }
+            }
+        });
+    });
+}
+
+bool q4_hc_sublayer_coop_launch(queue & q, bool do_combine, float * residual, const float * block_out,
+                                const float * inject_old, const float * norm_w, float * xn_out, int8_t * xq,
+                                uint16_t * asa, float eps, const int8_t * down_w8, const uint16_t * down_wsc_t,
+                                float * lo_out, const int8_t * up_w8, const uint16_t * up_wsc, float * gate_out,
+                                const void * inj_w, const float * inj_f32, uint32_t inj_type, const float * ix,
+                                int ixs, float * inj_out, int iK, int iN, float * mixed_out, int hc, int n_embd,
+                                int lowr, float post_silu_scale, uint32_t * bar, sycl::event * ev_out) {
+    const si::dev::profile & hdp = si::dev::for_queue(q);
+    if (!si::dev::profile_flag(q, "PF_Q4_HC_COOP", hdp.decode.hc_coop != 0)) {
+        return false;
+    }
+    if (si::dev::profile_int(q, "PF_Q4_HC_COOP_WGS", hdp.shape.hc_coop_wgs) != kHcCoopNWG) {
+        return false;
+    }
+    if (si::dev::wg_clamped_for_queue(q, 1024) < 1024) {
+        return false;
+    }
+    if (!si::dev::profile_flag(q, "PF_Q4_HCDN_DIST", hdp.decode.hcdn_dist != 0)) {
+        return false;
+    }
+    if (hc != 4 || n_embd != 2048 || lowr != 256 || iK != 8192 || iN != 4) {
+        return false;
+    }
+    if (!bar || !down_w8 || !down_wsc_t || !up_w8 || !up_wsc || !lo_out || !xn_out || !inj_w || !inj_out
+        || !mixed_out || !ix) {
+        return false;
+    }
+    if (!xq || !asa) {
+        return false;
+    }
+    if (do_combine && (!residual || !block_out || !inject_old || !norm_w)) {
+        return false;
+    }
+    int kind = -1;
+    if (inj_type == 8) {
+        if (inj_f32) {
+            kind = 3;
+            inj_w = inj_f32;
+        } else {
+            kind = 0;
+        }
+    } else if (inj_type != 7 && inj_type != 30) {
+        const bool v4 =
+                ((iK & 3) == 0) && ((ixs & 3) == 0) && (((uintptr_t)inj_w & 15) == 0)
+                && (((uintptr_t)ix & 15) == 0);
+        kind = v4 ? 2 : 1;
+    }
+    if (kind < 0) {
+        return false;
+    }
+    sycl::event ev;
+    switch (kind) {
+    case 0:
+        ev = hc_sublayer_coop_impl<0>(q, do_combine, residual, block_out, inject_old, norm_w, xn_out, xq, asa, eps,
+                                      down_w8, down_wsc_t, lo_out, up_w8, up_wsc, gate_out, inj_w, ix, iK, iN, inj_out,
+                                      mixed_out, hc, n_embd, lowr, post_silu_scale, bar);
+        break;
+    case 1:
+        ev = hc_sublayer_coop_impl<1>(q, do_combine, residual, block_out, inject_old, norm_w, xn_out, xq, asa, eps,
+                                      down_w8, down_wsc_t, lo_out, up_w8, up_wsc, gate_out, inj_w, ix, iK, iN, inj_out,
+                                      mixed_out, hc, n_embd, lowr, post_silu_scale, bar);
+        break;
+    case 2:
+        ev = hc_sublayer_coop_impl<2>(q, do_combine, residual, block_out, inject_old, norm_w, xn_out, xq, asa, eps,
+                                      down_w8, down_wsc_t, lo_out, up_w8, up_wsc, gate_out, inj_w, ix, iK, iN, inj_out,
+                                      mixed_out, hc, n_embd, lowr, post_silu_scale, bar);
+        break;
+    default:
+        ev = hc_sublayer_coop_impl<3>(q, do_combine, residual, block_out, inject_old, norm_w, xn_out, xq, asa, eps,
+                                      down_w8, down_wsc_t, lo_out, up_w8, up_wsc, gate_out, inj_w, ix, iK, iN, inj_out,
+                                      mixed_out, hc, n_embd, lowr, post_silu_scale, bar);
+        break;
+    }
+    if (ev_out) {
+        *ev_out = ev;
+    }
+    return true;
+}
+
 void q4_repeat_launch(queue & q, const float * emb, float * residual, int n_tok, int n_embd, int hc) {
     q.parallel_for(range<2>((size_t)n_tok * hc, (size_t)n_embd), [=](id<2> id) {
         const int j = (int)id[0];

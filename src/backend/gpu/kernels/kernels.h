@@ -616,6 +616,26 @@ sycl::event q4_hc_up_mix_inject_launch(sycl::queue & q, const int8_t * w8, const
                                        float * iout, int ios, int iK, int iN, const float * xn, float * mixed,
                                        int n_embd, int hc, const float * iw_f32 = nullptr);
 
+// Persistent cooperative HC sublayer for the 35B decode geometry (hc 4,
+// n_embd 2048, low-rank 256, K 8192): one grid of 32 co-resident 1024-thread
+// work-groups executes (optionally) combine+norm+quant, the distributed-exact
+// down GEMV + post-silu, and the fused up GEMV + mix + inject with
+// device-scope grid barriers between phases.  `bar` is a 64-uint32 slot whose
+// [0] arrival count and [32] generation (separate cache lines) are zeroed once
+// at setup and updated only by the kernel (safe for repeated launches and
+// graph replay).  `inj_w` is the raw inject pointer (Q8_0 or F32); `inj_f32`
+// is the preconverted exact-order F32 Q8_0 store when available.  Returns
+// false (launching nothing) outside the profile-enabled geometry.  Bit-
+// identical to q4_hc_combine_norm_quant_launch + q4_hc_down_quant_launch +
+// q4_hc_up_mix_inject_launch (or the down+up pair when do_combine is false).
+bool q4_hc_sublayer_coop_launch(sycl::queue & q, bool do_combine, float * residual, const float * block_out,
+                                const float * inject_old, const float * norm_w, float * xn_out, int8_t * xq,
+                                uint16_t * asa, float eps, const int8_t * down_w8, const uint16_t * down_wsc_t,
+                                float * lo_out, const int8_t * up_w8, const uint16_t * up_wsc, float * gate_out,
+                                const void * inj_w, const float * inj_f32, uint32_t inj_type, const float * ix,
+                                int ixs, float * inj_out, int iK, int iN, float * mixed_out, int hc, int n_embd,
+                                int lowr, float post_silu_scale, uint32_t * bar, sycl::event * ev_out = nullptr);
+
 // qwen4exp token-mixer decode fusion (q4_mixer.cpp): merges gated_norm_launch
 // into the activation quantization phase of the single-segment
 // i8_grp_quant_gemv_launch for ssm_out (attn = gdn attn_pre, z = gate).  It is

@@ -3225,3 +3225,110 @@ kernels unit-tested with only the pre-existing stale
 remain unrunnable with the 35B-only model (absent 0.8B model; `cpu_ref` has
 no qwen4exp HC/PLE/QSA forward); embed correctness is exercised by the
 bit-identical decode/prefill streams and `test_forward`/`test_decode_vs_prefill`.
+## 18. qwen4exp round-12 — cooperative HC sublayer mega-kernel (2026-12-20)
+
+2x Arc A770 16 GB, AOT Release `acm-g10`, oneDNN 2026.1, model
+`Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf`, layer map
+`0-19:gpu.0,20-39:gpu.1`, env `PF_PREFIX_CACHE=0 PF_HEAD_U4=0 PF_MOE_DOWN_I8=0`,
+`bench_tg <gguf> {512,1024} 32 2`, one process/cell, quiet box under
+`flock /tmp/kilo_gpu.lock`.  All cells bit-exact: depth512
+`d9dad41601e82183`, depth1024 `0d2b24dad5e83d3f` (in-process STABLE).
+
+| cell | old (`PF_Q4_HC_COOP=0`) best / mean ms/tok | new (default) best / mean | hash |
+|---|---:|---:|---|
+| depth 512 direct | 17.9 / 18.0 | 17.9 / 18.0 | `d9dad41601e82183` |
+| depth 512 graph=1 | 17.5 / 17.8 | 17.4 / 17.8 | `d9dad41601e82183` |
+| depth 1024 direct | 17.9 / 18.2 | 18.1 / 18.2 | `0d2b24dad5e83d3f` |
+| depth 1024 graph=1 | 17.5 / 18.1 | 17.6 / 18.2 | `0d2b24dad5e83d3f` |
+
+Shipped (`shape.hc_coop_wgs=32`, `decode.hc_coop=1`,
+`decode.hc_coop_combine=1` on the A770 only; `PF_Q4_HC_COOP`,
+`PF_Q4_HC_COOP_COMBINE`, `PF_Q4_HC_COOP_WGS` override; 0 on Iris Xe /
+Arc 140V / unknown profile):
+
+* **One persistent 32 x 1024 cooperative kernel per HC sublayer**
+  (`q4_hc_sublayer_coop_launch`): the old path runs three launches per
+  sublayer (combine+norm+quant 4 WGs, down+silu 32 WGs, up+mix+inject
+  130 x 512), 3 x 80 = 240 HC launches/token on the 35B.  The new kernel runs
+  all three phases in a grid of 32 work-groups of 1024 threads (one full Xe
+  core each, all resident) with device-scope grid barriers after phase A
+  (combine+norm+quant, WGs 0..3, the exact `fixed<1024,2048,4>` arithmetic)
+  and phase B (distributed-exact down, 8 rows/WG, same runtime `N>>5` trip
+  count).  Phase C (up+mix+inject) has no trailing grid barrier: two work-
+  groups carry the inject projection, 16 warps each = two rows x 8 warps per
+  row, reducing into the WG-local `red[32]` after a local barrier; their other
+  16 warps plus the other 30 WGs carry the 2048 mix channels (8 channels per
+  inject WG, then 68 channels for 22 mix WGs and 67 for 8).  The channel
+  scales stage into `sw_s[lane][cl]` with stride 70 halfwords (bank-conflict-
+  free) and `lo` is quantized once per WG.
+* **Launch/forward plumbing**: `hc_combine` defers its combine+norm+quant to
+  the following `hc_mix` (same-device, non-PLE, same phase) into one
+  `do_combine=true` kernel; the 3 boundary sublayers (sequence start, PLE,
+  device switch) keep the existing path or flush the deferred combine with the
+  old launcher.  `hc_q_ready` is cleared on consumption.  The pending state is
+  local to one `q4_forward`, and the barrier state is one 64-uint32 slot per
+  (layer, sublayer) zeroed in `q4_alloc` (80 slots = 20 KiB/card); the kernel
+  owns it across launches and graph replay (count returns to 0, generation is
+  monotonic, count/gen on separate 128-byte cache lines).
+* **Launch count**: 77 of 80 sublayers become one cooperative kernel; hctime
+  records `coop=77`, `norm=3`, `mix=3`, `comb=3` (plus the fallback down
+  kernels) versus `mix=80`, `comb=80`, `norm=3` + down in the old path; 240
+  HC launches/token drop to ~86-89.  The host CPU launch saving offsets the
+  small device overhead in direct mode; graph best/mean are neutral within
+  run noise (-0.1 ms best at d512, +0.1 ms best at d1024).
+* **Gates/fallbacks**: geometry hc=4, n_embd=2048, lowr=256, iK=8192, iN=4,
+  WG1024, `hcdn_dist` and `hc_combine_quant` (HC_PREQ) enabled, `PF_Q4_HCN_WG`
+  ==1024, mode 0 / n_tok 1 / dense_dnnl_dec, not CPU, not `PF_Q4_FUSE_HCD`
+  (that legacy fuse gets precedence), and fuse_hcn/silu/hcm/hcfuse all on.
+  `PF_Q4_HC_INJ_F32` selects the Q8 preconverted (kind 3) or raw (kind 0)
+  inject; F32 inject kinds 1/2 also implemented.  Prefill, CPU and other
+  profiles stay on the existing three-launch path.
+
+Explored/rejected in this scope:
+
+* **First version: one inject warp per WG** (warp0 of all 32 WGs computed one
+  inject slice, mix warps 1..31 looped 64 channels, global scratch + final
+  grid barrier): end-to-end depth512 direct 18.9/19.1 vs 17.8/18.0, graph
+  18.7/19.1 vs 17.4/17.8; hctime coop 77 us/call.  The cold 128 KiB FP32 +
+  32 KiB x inject stream spread as one latency-bound warp per core became the
+  phase tail (realistic lab: inject-only 14.2 us and both 20.5 us vs existing
+  up 15.5 us); the sw_s stride-64 layout also put all 32 lanes on one SLM
+  bank and was replaced by stride 70.  Concentrating inject on two WGs (16
+  warps each) with 8-12 mix channels and removing the trailing barrier fixed
+  the tail; this is the shipped form.
+* **Down+up only (`PF_Q4_HC_COOP_COMBINE=0`)**: depth512 direct 18.1/18.3,
+  graph 17.7/18.1 vs full-fusion 17.7/17.9, 17.5/17.9 in the same 12-channel
+  build; keeping the extra combine launch loses to folding it into the
+  pending hc_mix.
+* **8 vs 12 mix channels on the inject WGs**: 12 (final quiet cells
+  17.8/18.0 direct, 17.5/17.9 graph with the separated barrier lines), 8
+  (17.9/18.0, 17.4/17.8); byte balance 64 KiB inject + 8 KiB mix vs 67-68
+  KiB mix keeps 8.
+* **`grf_size<128>` kernel property** on the cooperative kernel: 43.33 vs
+  43.27 us/sublayer in the isolated lab, neutral; not shipped.
+* **Phase C ILP2** (preload two channels' weights per subgroup): 17.6-17.9
+  vs 15.2-15.3 us in the lab, register pressure; not shipped.
+* **Count/gen on one cache line vs two + `global_space` vs
+  `global_and_local` barrier fence**: both kept at the two-line/global-only
+  form (safe for global phase data; local SLM never crosses a grid barrier),
+  end-to-end cost neutral (~0.1 ms) within the box's run-to-run drift.
+* **Lab measurements of the cooperative kernel**: 3 grid barriers add
+  ~4.4 us to an otherwise empty 32 x 1024 kernel; phase C loop-of-two-channels
+  costs ~1 us vs a one-channel-per-warp two-wave grid (inherent because the
+  persistent grid cannot exceed the 32 resident WGs), and the phase A wait
+  makes 28 idle WGs spin on the generation line (backoff multiply chain
+  keeps poll traffic low).  This is why the fusion is time-neutral rather
+  than a throughput win.
+
+Tests: `test_kernel_units` all units OK including `q4_hc_sublayer_coop`
+(all four inject kinds, gate non-null, `do_combine` on/off, repeated launches
+on one slot, max|diff|=0 bit-exact); `test_dev_profile` OK (A770
+`hc_coop_wgs=32, hc_coop=1, hc_coop_combine=1`; Iris Xe/Arc 140V/unknown 0);
+`test_model_profile` OK; `test_arch_ops` OK; `test_forward` 35B OK;
+`test_q4_graph` 35B depth128 max|diff|=0, 8/8 steps; `test_decode_vs_prefill`
+35B all 8 length cases OK; `test_sched` 20/20 decode rows moved, logprobs/
+cancel/ignore_eos OK, prefill oracle 2/4 byte-identical and `same==nseq`
+FAIL identical with `PF_Q4_HC_COOP=0` (pre-existing qwen4exp scheduler
+behaviour, same as round-11); `ci/check_arch_boundaries.py` OK;
+`ci/check_kernel_coverage.py` 245/245 declared kernels unit-tested, only the
+pre-existing stale `qsa_pool_store_launch` map row failing.

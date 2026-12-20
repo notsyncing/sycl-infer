@@ -113,8 +113,10 @@ void engine::q4_alloc() {
         b.gdn_bg = F((size_t)2 * (size_t)std::max(1, hp.dt_rank));
         b.hc_xq = (int8_t *)dev_alloc_on((int)d, (size_t)hc_dim);
         b.hc_asa = (uint16_t *)dev_alloc_on((int)d, (size_t)(hc_dim / 32) * sizeof(uint16_t));
+        // One barrier/scratch slot per (layer, sublayer): 64 uint32 each.
+        b.hc_coop_bar = (uint32_t *)dev_alloc_on((int)d, (size_t)hp.n_layer * 2 * 64 * sizeof(uint32_t));
         if (!b.res || !b.res_alt || !b.xn || !b.gate || !b.segs || !b.info_dev || !b.gdn_bg || !b.hc_xq
-            || !b.hc_asa) {
+            || !b.hc_asa || !b.hc_coop_bar) {
             throw std::runtime_error("qwen4exp: q4 activation allocation failed");
         }
     }
@@ -136,6 +138,9 @@ void engine::q4_alloc() {
     q4x_.q4_attn_dec_ns_.assign((size_t)nd0, 0);
     q4x_.q4_hc_q_ready_.assign((size_t)nd0, 0);
     q4x_.q4_hc_injf32_on_.assign((size_t)nd0, 0);
+    q4x_.q4_hc_coop_wgs_.assign((size_t)nd0, 0);
+    q4x_.q4_hc_coop_on_.assign((size_t)nd0, 0);
+    q4x_.q4_hc_coop_comb_on_.assign((size_t)nd0, 0);
     for (int d = 0; d < nd0; d++) {
         sycl::queue & qs = dev_queue(d);
         const si::dev::profile & dpr = si::dev::for_queue(qs);
@@ -150,6 +155,26 @@ void engine::q4_alloc() {
                  && si::dev::wg_clamped_for_queue(qs, 1024) >= 1024) ? 1 : 0;
         q4x_.q4_hc_injf32_on_[(size_t)d] =
                 si::dev::profile_flag(qs, "PF_Q4_HC_INJ_F32", dpr.decode.hc_inj_f32 != 0) ? 1 : 0;
+        {
+            const int cwgs = si::dev::profile_int(qs, "PF_Q4_HC_COOP_WGS", dpr.shape.hc_coop_wgs);
+            const bool coop_ok =
+                    si::dev::profile_flag(qs, "PF_Q4_HC_COOP", dpr.decode.hc_coop != 0) && cwgs == 32
+                    && si::dev::wg_clamped_for_queue(qs, 1024) >= 1024
+                    && si::dev::profile_flag(qs, "PF_Q4_HCDN_DIST", dpr.decode.hcdn_dist != 0)
+                    && si::dev::profile_flag(qs, "PF_Q4_HC_PREQ", dpr.decode.hc_combine_quant != 0)
+                    && si::dev::profile_int(qs, "PF_Q4_HCN_WG", dpr.shape.hc_combine_wg) == 1024;
+            q4x_.q4_hc_coop_wgs_[(size_t)d] = cwgs;
+            q4x_.q4_hc_coop_on_[(size_t)d] = coop_ok ? 1 : 0;
+            q4x_.q4_hc_coop_comb_on_[(size_t)d] =
+                    (coop_ok
+                     && si::dev::profile_flag(qs, "PF_Q4_HC_COOP_COMBINE", dpr.decode.hc_coop_combine != 0))
+                            ? 1
+                            : 0;
+            if (q4x_.q4b_[(size_t)d].hc_coop_bar) {
+                qs.memset(q4x_.q4b_[(size_t)d].hc_coop_bar, 0, (size_t)hp.n_layer * 2 * 64 * sizeof(uint32_t))
+                        .wait();
+            }
+        }
         q4x_.q4_mixer_fast_[(size_t)d] =
                 si::dev::profile_flag(qs, "PF_MIXER_GEMV_FAST", dpr.decode.mixer_gemv_fast != 0) ? 1 : 0;
         q4x_.q4_shfast_[(size_t)d] =
@@ -2266,13 +2291,147 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
         const float * norm = nullptr;
     };
     hc_combine_pending hc_pend;
+    // Round-12 cooperative HC sublayer (PF_Q4_HC_COOP / profile decode.hc_coop):
+    // hc_combine defers the combine+norm+quant to the following hc_mix, which
+    // runs combine+norm+quant + down+silu + up+mix+inject as ONE persistent
+    // 32x1024 grid kernel (q4_hc_sublayer_coop_launch).  If the next hc_mix
+    // cannot use the cooperative kernel, the deferred combine is flushed with
+    // the existing separate launcher (same arithmetic, bit-identical).  With
+    // PF_Q4_HC_COOP_COMBINE=0 only down+silu + up+mix+inject are merged (the
+    // combine+norm+quant stays the separate launch at hc_combine).
+    struct hc_coop_pending {
+        bool pending = false;
+        int dev = 0;
+        const float * block = nullptr;
+        const float * inject = nullptr;
+        const float * norm = nullptr;
+        const wt * down = nullptr;
+    };
+    hc_coop_pending hc_cpend;
     // Per-device flag: the last hc_combine produced the prequantized activation
     // in b.hc_xq/b.hc_asa for the immediately following hc_mix down GEMV.
     std::vector<char> & hc_q_ready = q4x_.q4_hc_q_ready_;
-    auto hc_mix = [&](int d, const hc_wt & H, float *& inject, hc_ph & ph, bool xn_ready = false,
-                      const float * inj_f32 = nullptr, const uint16_t * down_sc_t = nullptr) {
+    static const bool hcfuse = si::env::i32("PF_Q4_HCFUSE", 1) != 0;
+    auto hc_mix = [&](int d, const hc_wt & H, float *& inject, hc_ph & ph, bool xn_ready,
+                      const float * inj_f32, const uint16_t * down_sc_t, int wslot) {
         qwen4exp_state::q4_bufs & b = buf(d);
         const int lowr = q4_hp(hp).hc_low_rank;
+        // Cooperative HC sublayer attempt (shared by the deferred-combine and
+        // the down+up-only arms).  All geometry/store gates live in the
+        // launcher too; this mirrors the existing fused-path predicates so a
+        // disabled component leaves the old path untouched.
+        auto hc_coop_try = [&](bool do_combine, const float * c_block, const float * c_inject, const float * c_norm,
+                               float c_eps) -> bool {
+            if (is_cpu(d) || d < 0 || d >= (int)q4x_.q4_hc_coop_on_.size()
+                || q4x_.q4_hc_coop_on_[(size_t)d] == 0 || !fuse_hcn || !fuse_silu || !fuse_hcm || !hcfuse
+                || fuse_hcd_c || mode != 0 || n_tok != 1 || !dense_dnnl_dec || abl_nogemv || hc != 4 || lowr != 256
+                || n_embd != 2048 || (hc_dim % 32) != 0 || H.down.K != hc_dim || H.down.N != lowr
+                || H.up.K != lowr || H.up.N != hc_dim || H.inject.K != hc_dim || H.inject.N != hc
+                || !b.hc_xq || !b.hc_asa || !down_sc_t || !b.hc_coop_bar || wslot < 0
+                || wslot >= hp.n_layer * 2) {
+                return false;
+            }
+            const bool inj_f32_type = H.inject.type != 8 && H.inject.type != 30 && H.inject.type != 7;
+            static const bool inj_par = si::env::i32("PF_Q4_INJECT", 1) != 0;
+            const bool inj_ok = H.inject.type == 8 || (inj_f32_type && inj_par && (n_embd % 256) == 0);
+            dnnl_gemm * DF = dnnl_for(d);
+            const void * kd = DF ? dense_weight_key(d, H.down) : nullptr;
+            const void * ku = DF ? dense_weight_key(d, H.up) : nullptr;
+            const void * iw = wptr(d, H.inject.data);
+            const int8_t * dw8 = nullptr;
+            const uint16_t * dwsc = nullptr;
+            const int8_t * uw8 = nullptr;
+            const uint16_t * uwsc = nullptr;
+            int dwk = 0, dwn = 0, uwk = 0, uwn = 0;
+            if (!inj_ok || !DF || !kd || !ku || !iw || !down_sc_t) {
+                return false;
+            }
+            if (!DF->weight_i8_group_planes(kd, &dw8, &dwsc, &dwk, &dwn) || !dw8 || !dwsc || dwk != hc_dim
+                || dwn != lowr) {
+                return false;
+            }
+            if (!DF->weight_i8_group_planes(ku, &uw8, &uwsc, &uwk, &uwn) || !uw8 || !uwsc || uwk != lowr
+                || uwn != hc_dim || (((uintptr_t)uw8 & 15) != 0)) {
+                return false;
+            }
+            const float * iw_f32 = (H.inject.type == 8 && inj_f32) ? inj_f32 : nullptr;
+            float * gate_dst = q4dbg ? b.gate : nullptr;
+            uint32_t * bar = b.hc_coop_bar + (size_t)wslot * 64;
+            const double tp = ph0(d);
+            sycl::event cev;
+            const bool ok = q4_hc_sublayer_coop_launch(
+                    DQ(d), do_combine, do_combine ? b.res : nullptr, c_block, c_inject, c_norm, b.xn, b.hc_xq,
+                    b.hc_asa, c_eps, dw8, down_sc_t, b.lo, uw8, uwsc, gate_dst, iw, iw_f32, H.inject.type, b.xn,
+                    hc_dim, b.inj, hc_dim, hc, b.mixed, hc, n_embd, lowr, inv_hc, bar,
+                    hctime ? &cev : nullptr);
+            if (!ok) {
+                return false;
+            }
+            if (hctime) {
+                hc_evs.emplace_back(4, cev);
+            }
+            if (hc_q_ready.size() > (size_t)d) {
+                hc_q_ready[(size_t)d] = 0;
+            }
+            ph1(d, tp, ph.up, ph.rest);
+            return true;
+        };
+        // A deferred combine runs first: either folded into the cooperative
+        // kernel (do_combine=true) or flushed with the existing launcher.
+        if (hc_cpend.pending) {
+            hc_coop_pending p = hc_cpend;
+            hc_cpend.pending = false;
+            if (p.dev == d && hc_coop_try(true, p.block, p.inject, p.norm, hp.rms_eps)) {
+                dbg_stats("hc_lo_pre", d, b.lo, (size_t)n_tok * lowr, 0);
+                dbg_stats("hc_gate", d, b.gate, (size_t)n_tok * hc_dim, hc);
+                dbg_stats("hc_inject", d, b.inj, (size_t)n_tok * hc, 0);
+                inject = b.inj;
+                return;
+            }
+            qwen4exp_state::q4_bufs & pb = buf(p.dev);
+            const double tc0 = ph0(p.dev);
+            bool hcq_done = false;
+            if (!is_cpu(p.dev)) {
+                if (q4_hcq_on.size() > (size_t)p.dev && q4_hcq_on[(size_t)p.dev] && p.down && mode == 0
+                    && n_tok == 1 && dense_dnnl_dec && !abl_nogemv && hc == 4 && n_embd == 2048
+                    && (hc_dim % 32) == 0 && pb.hc_xq && pb.hc_asa) {
+                    dnnl_gemm * DF = dnnl_for(p.dev);
+                    const void * kf = dense_weight_key(p.dev, *p.down);
+                    const int8_t * w8 = nullptr;
+                    const uint16_t * wsc = nullptr;
+                    int wk = 0, wn = 0;
+                    if (DF && kf && DF->weight_i8_group_planes(kf, &w8, &wsc, &wk, &wn) && wk == hc_dim
+                        && wn == lowr && w8 && wsc) {
+                        sycl::event e = q4_hc_combine_norm_quant_launch(
+                                DQ(p.dev), pb.res, p.block, p.inject, p.norm, pb.xn, pb.hc_xq, pb.hc_asa, n_tok,
+                                n_embd, hc, hp.rms_eps);
+                        if (hctime) {
+                            hc_evs.emplace_back(3, e);
+                        }
+                        if (hc_q_ready.size() > (size_t)p.dev) {
+                            hc_q_ready[(size_t)p.dev] = 1;
+                        }
+                        hcq_done = true;
+                    }
+                }
+                if (!hcq_done) {
+                    sycl::event e = q4_hc_combine_norm_launch(DQ(p.dev), pb.res, p.block, p.inject, p.norm, pb.xn,
+                                                              n_tok, n_embd, hc, hp.rms_eps);
+                    if (hctime) {
+                        hc_evs.emplace_back(3, e);
+                    }
+                    if (hc_q_ready.size() > (size_t)p.dev) {
+                        hc_q_ready[(size_t)p.dev] = 0;
+                    }
+                }
+            } else {
+                cpu_q4_hc_combine(pb.res, p.block, p.inject, nullptr, n_tok, n_embd, hc);
+            }
+            if (p.dev == d) {
+                xn_ready = true;
+                ph1(d, tc0, ph.comb, ph.rest);
+            }
+        }
         bool hcd_done = false;
         if (hc_pend.pending) {
             const hc_combine_pending p = hc_pend;
@@ -2342,10 +2501,20 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
         }
         double t0 = 0.0;
         if (!hcd_done) {
-            t0 = ph0(d);
-            bool down_silu_fused = false;
             const int dqc = (d >= 0 && d < (int)hc_q_ready.size()) ? d : 0;
             const bool hcq_armed = (d >= 0 && d < (int)hc_q_ready.size()) ? (hc_q_ready[(size_t)d] != 0) : false;
+            // Round-12 cooperative down+silu + up+mix+inject from the already
+            // prequantized activation (combine ran as a separate launch).
+            if (hcq_armed && q4_hcq_on.size() > (size_t)d && d >= 0
+                && q4_hcq_on[(size_t)d] && down_sc_t && hc_coop_try(false, nullptr, nullptr, nullptr, hp.rms_eps)) {
+                dbg_stats("hc_lo_pre", d, b.lo, (size_t)n_tok * lowr, 0);
+                dbg_stats("hc_gate", d, b.gate, (size_t)n_tok * hc_dim, hc);
+                dbg_stats("hc_inject", d, b.inj, (size_t)n_tok * hc, 0);
+                inject = b.inj;
+                return;
+            }
+            t0 = ph0(d);
+            bool down_silu_fused = false;
             if (fuse_silu && mode == 0 && n_tok == 1 && dense_dnnl_dec && !is_cpu(d) && !abl_nogemv && lowr > 0
                 && H.down.K == hc_dim && H.down.N == lowr && (hc_dim % 32) == 0) {
                 dnnl_gemm * DF = dnnl_for(d);
@@ -2407,7 +2576,6 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
         // M=1.  The old direct call ran the decode kernel at prefill M and cost
         // ~0.8 s of a 512-token prefill.
         t0 = ph0(d);
-        static const bool hcfuse = si::env::i32("PF_Q4_HCFUSE", 1) != 0;
         // PF_Q4_FUSE_HCM: one decode launch for the up GEMV + inject + mix
         // (q4_hc_up_mix_inject_launch), specialized for the 35B geometry
         // (hc 4, low-rank 256).  =0 restores the old up + inject/mix launches.
@@ -2516,6 +2684,28 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                           bool * xn_ready = nullptr, const wt * next_down = nullptr) {
         qwen4exp_state::q4_bufs & b = buf(d);
         const double t0 = ph0(d);
+        if (!is_cpu(d) && d >= 0 && d < (int)q4x_.q4_hc_coop_comb_on_.size()
+            && q4x_.q4_hc_coop_comb_on_[(size_t)d] != 0 && fuse_hcn && fuse_silu && fuse_hcm && hcfuse
+            && !fuse_hcd_c && next_norm_w && xn_ready && mode == 0 && n_tok == 1 && dense_dnnl_dec && !abl_nogemv && hc == 4
+            && q4_hp(hp).hc_low_rank == 256 && n_embd == 2048 && (hc_dim % 32) == 0 && !hc_cpend.pending) {
+            // Defer the combine+norm+quant to the following hc_mix, where its
+            // cooperative kernel folds it with down+silu and up+mix+inject.
+            // If the next sublayer cannot use the cooperative kernel (store
+            // miss, geometry, flags), hc_mix flushes the identical separate
+            // combine launcher before proceeding.
+            hc_cpend.pending = true;
+            hc_cpend.dev = d;
+            hc_cpend.block = b.block;
+            hc_cpend.inject = inject;
+            hc_cpend.norm = wf32(d, next_norm_w);
+            hc_cpend.down = next_down;
+            if (hc_q_ready.size() > (size_t)d) {
+                hc_q_ready[(size_t)d] = 0;
+            }
+            *xn_ready = true;
+            ph1(d, t0, ph.comb, ph.rest);
+            return;
+        }
         if (!is_cpu(d) && fuse_hcd_c && fuse_hcn && fuse_silu && next_norm_w && xn_ready && !cap && mode == 0
             && n_tok == 1 && dense_dnnl_dec && !abl_nogemv && hc == 4 && q4_hp(hp).hc_low_rank == 256
             && n_embd == 2048 && (hc_dim % 32) == 0
@@ -3091,7 +3281,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
         // ---- token mixer ---------------------------------------------------
         float * inj1 = nullptr;
         hc_mix(dev, q4_layer(L).hc_attn, inj1, ph_ha, carry_xn, hc_inj_f32_a,
-               b.hc_down_sc_t.size() > (size_t)il * 2 ? b.hc_down_sc_t[(size_t)il * 2] : nullptr);
+               b.hc_down_sc_t.size() > (size_t)il * 2 ? b.hc_down_sc_t[(size_t)il * 2] : nullptr, il * 2);
         carry_xn = false;
         seg_mark(2, dev); // HC attn norm/down/up/inject/mix
         dbg_stats("hc_mixed_attn", dev, b.mixed, (size_t)n_tok * n_embd, 0);
@@ -3438,7 +3628,8 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
         const double tm0 = q4time ? now_ms() : 0.0;
         float * inj2 = nullptr;
         hc_mix(dev, Hffn, inj2, ph_hf, ffn_xn_ready, hc_inj_f32_f,
-               b.hc_down_sc_t.size() > (size_t)il * 2 + 1 ? b.hc_down_sc_t[(size_t)il * 2 + 1] : nullptr);
+               b.hc_down_sc_t.size() > (size_t)il * 2 + 1 ? b.hc_down_sc_t[(size_t)il * 2 + 1] : nullptr,
+               il * 2 + 1);
         seg_mark(5, dev); // HC ffn norm/down/up/inject/mix
         dbg_stats("hc_mixed_ffn", dev, b.mixed, (size_t)n_tok * n_embd, 0);
         const double tc0 = q4time ? now_ms() : 0.0;
@@ -4931,6 +5122,15 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                                   n_tok, n_embd, hc, hp.rms_eps);
         hc_pend.pending = false;
     }
+    if (hc_cpend.pending) {
+        // Defensive: same for a cooperative deferral that never reached its
+        // hc_mix (not expected: deferral only when a next sublayer exists).
+        const hc_coop_pending p = hc_cpend;
+        hc_cpend.pending = false;
+        qwen4exp_state::q4_bufs & pb = buf(p.dev);
+        q4_hc_combine_norm_launch(DQ(p.dev), pb.res, p.block, p.inject, p.norm, pb.xn, n_tok, n_embd, hc,
+                                  hp.rms_eps);
+    }
     q4x_.q4_hotchk_done_ = true;
     if (pf_layers && si::env::flag("PF_Q4_PF_STATS")) {
         si::logf(
@@ -5313,8 +5513,8 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
     }
     print_qsa();
     if (hctime) {
-        double hc_ms[4] = {0, 0, 0, 0};
-        int hc_n[4] = {0, 0, 0, 0};
+        double hc_ms[5] = {0, 0, 0, 0, 0};
+        int hc_n[5] = {0, 0, 0, 0, 0};
         for (auto & p : hc_evs) {
             hc_ms[p.first] +=
                 (double)(p.second.get_profiling_info<sycl::info::event_profiling::command_end>()
@@ -5322,9 +5522,9 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                 / 1.0e6;
             hc_n[p.first]++;
         }
-        si::logf("[q4hc] n=%d norm=%.3f(%d) silu=%.3f(%d) mix=%.3f(%d) comb=%.3f(%d) total=%.3f ms\n", n_tok,
-                hc_ms[0], hc_n[0], hc_ms[1], hc_n[1], hc_ms[2], hc_n[2], hc_ms[3], hc_n[3],
-                hc_ms[0] + hc_ms[1] + hc_ms[2] + hc_ms[3]);
+        si::logf("[q4hc] n=%d norm=%.3f(%d) silu=%.3f(%d) mix=%.3f(%d) comb=%.3f(%d) coop=%.3f(%d) total=%.3f ms\n",
+                n_tok, hc_ms[0], hc_n[0], hc_ms[1], hc_n[1], hc_ms[2], hc_n[2], hc_ms[3], hc_n[3], hc_ms[4],
+                hc_n[4], hc_ms[0] + hc_ms[1] + hc_ms[2] + hc_ms[3] + hc_ms[4]);
     }
     if (q4phase) {
         // The phase sum covers `rest` only; print it next to the independently

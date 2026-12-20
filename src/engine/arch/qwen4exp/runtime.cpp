@@ -317,6 +317,7 @@ void arch_ops_registry::q4_destroy(engine & e) {
         fd(b.gdn_bg);
         fd(b.hc_xq);
         fd(b.hc_asa);
+        fd(b.hc_coop_bar);
         for (float * p : b.hc_inject_f32) {
             if (p) {
                 sycl::free(p, qd);

@@ -56,6 +56,12 @@ const profile & unknown_profile() {
         // it), nor the measured native-GEMM default that depends on it.
         u.hw.sub_group8 = 0;
         u.wt.nat_gemm = 0;
+        // The cooperative HC sublayer grid is a hardware-residency contract
+        // (32 co-resident 1024-thread work-groups); an unknown card must not
+        // inherit it, or a grid barrier deadlocks on a smaller GPU.
+        u.shape.hc_coop_wgs = 0;
+        u.decode.hc_coop = 0;
+        u.decode.hc_coop_combine = 0;
         return u;
     }();
     return unknown;

@@ -108,6 +108,7 @@ static const profile arc_140v = {
         // HC combine+norm width: INHERITED from the A770's 1024 (this part's
         // max work-group is 1024), not re-measured.
         .hc_combine_wg = 1024,
+        .hc_coop_wgs = 0,
         .embed_wgs = 128, // INHERITED from A770 (unmeasured on this card)
         // Grouped-int8 warp-split row tiles per work-group: 1 = original
         // one-tile geometry.  A770 depth-512 A/B: tiles 2/4 neutral-to-slower
@@ -270,6 +271,10 @@ static const profile arc_140v = {
         // are off, so these cards keep the pre-round-11 shapes until swept.
         .gemv_persist_wgs = 0,
         .gdn_conv_persist_wgs = 0,
+        // Round-12 cooperative HC sublayer: unmeasured / needs a 1024-thread
+        // work-group and the distributed HC down table (140v), so off.
+        .hc_coop = 0,
+        .hc_coop_combine = 0,
     },
 };
 
