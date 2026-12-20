@@ -251,11 +251,13 @@ static void hc_up_mix_impl(queue & q, const float * lo, const int8_t * upw8, con
                 const uint4 w0 = *reinterpret_cast<const uint4 *>(wrow + (size_t)lgrp * 32);
                 const uint4 w1 = *reinterpret_cast<const uint4 *>(wrow + (size_t)lgrp * 32 + 16);
                 const uint16_t wsv = sw_s[((size_t)lgrp * 4 + (size_t)lstr) * C_PER_WG + (size_t)cl];
+                const float wsv_f = vfy_h2f(wsv);
                 const int * xqb =
                         reinterpret_cast<const int *>(xq_s.get_multi_ptr<access::decorated::no>().get());
 #pragma unroll
                 for (int m = 0; m < M; m++) {
                     const int * xp = xqb + (size_t)m * (K / 4) + (size_t)lgrp * 8;
+                    const float asa_f = vfy_h2f(asa_s[(size_t)m * NG + lgrp]);
                     int32_t qd = 0;
                     qd = dp4a_s8s8(xp[0], (int32_t)w0.x(), qd);
                     qd = dp4a_s8s8(xp[1], (int32_t)w0.y(), qd);
@@ -265,7 +267,7 @@ static void hc_up_mix_impl(queue & q, const float * lo, const int8_t * upw8, con
                     qd = dp4a_s8s8(xp[5], (int32_t)w1.y(), qd);
                     qd = dp4a_s8s8(xp[6], (int32_t)w1.z(), qd);
                     qd = dp4a_s8s8(xp[7], (int32_t)w1.w(), qd);
-                    float r = vfy_h2f(asa_s[(size_t)m * NG + lgrp]) * vfy_h2f(wsv) * (float)qd;
+                    float r = asa_f * wsv_f * (float)qd;
                     r += sycl::permute_group_by_xor(sg, r, 1);
                     r += sycl::permute_group_by_xor(sg, r, 2);
                     r += sycl::permute_group_by_xor(sg, r, 4);

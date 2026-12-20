@@ -776,6 +776,7 @@ static void hc_down_quant_rows_impl(queue & q, const int8_t * xq, const uint16_t
 #pragma unroll
             for (int m = 0; m < M; m++) {
                 const int * xp = reinterpret_cast<const int *>(xq + (size_t)m * K + (size_t)g * 32);
+                const float aval = q4_h2f(asa[(size_t)m * NG + g]);
                 int32_t q0 = 0, q1 = 0, q2 = 0, q3 = 0;
                 q0 = dp4a_s8s8((int32_t)xp[0], w0.x(), q0);
                 q1 = dp4a_s8s8((int32_t)xp[1], w0.y(), q1);
@@ -786,7 +787,7 @@ static void hc_down_quant_rows_impl(queue & q, const int8_t * xq, const uint16_t
                 q2 = dp4a_s8s8((int32_t)xp[6], w1.z(), q2);
                 q3 = dp4a_s8s8((int32_t)xp[7], w1.w(), q3);
                 const int32_t qd = (q0 + q1) + (q2 + q3);
-                acc[m] = q4_h2f(asa[(size_t)m * NG + g]) * sw * (float)qd;
+                acc[m] = aval * sw * (float)qd;
             }
             const sub_group sg = it.get_sub_group();
 #pragma unroll

@@ -252,7 +252,7 @@ int main() {
     homogeneous("two unknown cards", {"Future GPU A", "Future GPU B"}, "unknown");
 
     printf("profile values (moe.* and the GEMV shape gates)\n");
-    profile_values("arc_a770", dev::for_name(a770), 0, 1, 0, 128, 0, 70, 64, 0, 0, 1, 1, 1, 1, 1, 4, 32);
+    profile_values("arc_a770", dev::for_name(a770), 0, 1, 0, 128, 0, 70, 64, 0, 0, 1, 1, 1, 1, 1, 8, 32);
     // The Iris profile inherits these from the A770 and SAYS SO in its
     // provenance; the values still have to be present and identical, because a
     // missing field is a zero tile, not "unmeasured".  Its caps.* are inherited

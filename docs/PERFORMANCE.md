@@ -4713,3 +4713,29 @@ kernel delta.)
 * `python3 ci/check_arch_boundaries.py`: OK; `ci/check_kernel_coverage.py`:
   259/259 declared kernels unit-tested with only the pre-existing stale
   `qsa_pool_store_launch` map row failing.
+
+## Round 4 — qwen4exp 35B MTP verify HC/shared micro-tuning (2x A770 AOT acm-g10, oneDNN 2026.1, 2026-12-21)
+
+Scope: verify HC combine/down/up and the shared expert; GDN/attention,
+routed experts/router and the draft are sibling scopes. Harness `bench_mtp2`
+external Q8_0 sidecar, map `0-19:gpu.0,20-39:gpu.1`, env
+`PF_PREFIX_CACHE=0 PF_Q4_MTP_DRAFT=1 PF_Q4_MTP_DRAFT_FILE=<sidecar> PF_Q4_MTP_K=4 PF_Q4_MTP_TIME=1`
+(default head split + dense). The box was noisy across processes (VBENCH n=5
+reps=10 drifted 29.2-31.0 ms while siblings built/ran), so kernel numbers come
+from interleaved same-process probes (`dev/probe_ab.cpp`) and full-forward
+deltas from an in-process alternating harness (`dev/bench_ab.cpp`, 30 reps per
+block, configs ABBA).
+
+Shipped (all verified against the pre-change copy in the same process):
+* **Shared verify gate/up `vfy_shared_gu_nc` A770 4 -> 8.** Same kernel, bit-identical output (new `q4_vfy_shared h8` unit case). M=5 M-row gate+up probe 20.27 -> 17.80 us (M=2 15.78 -> 14.30, M=9 22.16 -> 17.90); one WG quantizes the mixed activation once for 8 columns instead of twice for 4. Full verify `VBENCH n=5,10` 29.27 -> 29.17 ms. `PF_Q4_VFY_SHARED_GU_NC` still overrides; `shape.vfy_shared_dn_nc` A770 32 unchanged.
+* **HC down `asa` hoist** in `q4_hc_down_quant_rows_impl`: per-row half-to-float conversion before the dp4a chain (bit-identical; same reduction order). Probe M=5 15.12 -> 13.51 us/sub (`R=1` copy), M=2/M=9 also included in `q4_hc_down_rows` unit test. Expected ~0.13 ms/forward at 80 sublayers.
+* **HC up scale hoist** in `hc_up_mix_impl`: `vfy_h2f(wsv)` and the per-row `asa` conversion outside the M dp4a chain (bit-identical, probe max|diff|=0). Probe M=5 19.11 -> 18.85 us/sub; ~0.02 ms/forward.
+Total shipped ~0.25 ms of `VBENCH n=5`; every kernel output is bit-identical to HEAD a446544. Final `VBENCH n=5,10` 29.14 ms/forward (box drifted 29.2-31.0 across sibling builds). `PF_Q4_MTP_SELFTEST=1` k=4 32 tokens: first divergence idx=21 margin=0.019 (<2, near tie), rows ok=20 bad=11 (near-tie<2: 3, max|margin|=12.97); `PF_Q4_VFY_SHARED_GU_NC=4` prints the identical selftest line (the shared nc=8 change is bit-identical).
+
+Rejected (same-process probes):
+* Cooperative combine+norm+quant + down + up+mix+inject for M=2..9: a 32x1024 persistent grid needs two grid barriers; an empty 32x1024 kernel with the decode barrier measured 5.6 us + 4.1 us/barrier (two barriers = 8 us), equal to the two launches saved; decode round-12 was already neutral with the same trade.
+* Down rows per WG R=2/R=4 (same arithmetic/reduction, xq loaded once per thread): 21.8/49 us vs 16.3 us; halving the work-group/warp count loses latency hiding and R4 spills.
+* Vector `uint4` loads for `xq` in down/up: down 15.1 -> 15.1 us (JIT `vldq` 16B/lane at stride 32 B halves sector use; scalar coalesced 4 B loads hit L1), up neutral 19.2 -> 19.2 us; reverted.
+* Up `G=4` 2-channel warp mapping (lane = channel*16 + stream*4 + glane, 64 WGs x512): 3x slower (half warps, 136-reg spill) and not exact.
+* Fold inject pairs into mix WGs (128 WGs instead of 128+10): adds pair time to the slower WGs (probe +5.3 us/sub); the separate inject WGs already ride in spare occupancy.
+* Fold shared gate-add into `hc_combine_norm_quant` (new fused kernel, prefetched or all-thread parallel gate dot): fused combine+gate probe 9.46 us vs combine 7.69 us (+1.8 us), while the in-process alternating full-forward A/B was neutral (gate fusion 30.03 ms vs old 29.90 ms average; `PF_Q4_VFY_GATE_FUSE=1` slightly slower), and the parallel gate changes the dot's float order. Not shipped; `forward.cpp`/`kernels.h` reverted.

@@ -115,7 +115,7 @@ static const profile arc_a770 = {
         .i8q_w2_tiles = 1,
         .i8q_w4_tiles = 1,
         .i8q_dn_tiles = 1,
-        .vfy_shared_gu_nc = 4,
+        .vfy_shared_gu_nc = 8,
         .vfy_shared_dn_nc = 32,
     },
 

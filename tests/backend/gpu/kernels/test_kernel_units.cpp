@@ -1895,6 +1895,20 @@ static void test_q4_vfy_shared(queue & q) {
         } else {
             check_f32(name, got_h, h_ref, 2e-4, 1e-3);
         }
+        if (q.get_device().get_info<sycl::info::device::max_work_group_size>() >= 1024) {
+            float * d_h8 = dev<float>(q, (size_t)M * FF);
+            const bool gu8 = q4_shared_gateup_verify_launch(q, d_x, d_gw, d_gsc, d_uw, d_usc, d_h8, M, 8, H, FF);
+            std::vector<float> got_h8((size_t)M * FF);
+            q.wait();
+            down(q, got_h8, d_h8);
+            std::snprintf(name, sizeof(name), "q4_vfy_shared h8 M%d", M);
+            if (!gu8) {
+                fail(name, "launcher declined nc=8 geometry");
+            } else {
+                check_f32(name, got_h8, h_ref, 2e-4, 1e-3);
+            }
+            free(d_h8, q);
+        }
         // down reference from the kernel's own h (isolates the down kernel)
         std::vector<int8_t> hq;
         std::vector<uint16_t> hasa;
