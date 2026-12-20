@@ -4370,8 +4370,11 @@ map `0-19:gpu.0,20-39:gpu.1`.
   GDN pre 0.0925; GDN recurrence 0.0506 with rollback snapshots / 0.0303
   without; GDN gated-norm+ssm_out 0.0495 ms/layer.
 * Selftest `PF_Q4_MTP_SELFTEST=1` k=4 32 tokens: new and
-  `PF_Q4_VERIFY_GU_ORD=0` both first diverge at idx=19 (margin 0.401),
-  rows ok=18 bad=13 (near-tie<2: 3, max|margin| 12.82), stream 19/32.
+  `PF_Q4_VERIFY_GU_ORD=0` are identical in both runs: without STATECMP both
+  first diverge at idx=19 (margin 0.401), rows ok=18 bad=13 (near-tie<2: 3,
+  max|margin| 12.82), stream 19/32; with `PF_Q4_MTP_STATECMP=1` both print
+  statecmp `j=2: gdn=0.180912 conv=4.57589 ple=16.8538 (nhist 9 vs 9)` and
+  rows ok=25 bad=6 (near-tie<2: 4, max|margin| 15.13), stream 26/32.
 
 **Shipped:**
 
