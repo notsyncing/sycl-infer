@@ -111,17 +111,18 @@ void engine::q4_alloc() {
         // head for the single token, pre_g offset by dt_rank).  The MTP verify
         // precompute needs the same two planes for up to kMaxT consecutive
         // tokens (pre_g offset by kMaxT*dt_rank); size both layouts.
-        // The verify-only coefficient/scratch planes need at most
-        // kMaxVerifyRows (9) rows, not kMaxT (32): 0.21 MB/card on the 35B.
-        const size_t vfy_rows = (size_t)q4_mtp_gpu_state::kMaxVerifyRows;
+        // Verify-only coefficient/scratch planes need at most kMaxVerifyRows (9)
+        // rows, not kMaxT (32): 0.21 MB/card on the 35B.  Single-token decode
+        // uses row 0; prefill never arms the verify tail or hc_q_ready.
+        const size_t vfy_rows = (size_t)std::max(1, q4_mtp_gpu_state::kMaxVerifyRows);
         b.gdn_bg = F((size_t)2 * (size_t)std::max(1, hp.dt_rank) * vfy_rows);
         b.vfy_xq = (int8_t *)dev_alloc_on((int)d, vfy_rows * (size_t)std::max(1, hp.d_inner));
         b.vfy_asa = (uint16_t *)dev_alloc_on(
                 (int)d, vfy_rows * (size_t)std::max(1, hp.d_inner / 32) * sizeof(uint16_t));
-        // kMaxB rows: MTP verify (2..9 rows) runs combine_norm_quant into these
-        // for the following M-row HC down; single-token decode uses rows 0.
-        b.hc_xq = (int8_t *)dev_alloc_on((int)d, (size_t)kMaxB * hc_dim);
-        b.hc_asa = (uint16_t *)dev_alloc_on((int)d, (size_t)kMaxB * (hc_dim / 32) * sizeof(uint16_t));
+        // MTP verify (2..9 rows) runs combine_norm_quant into these for the
+        // following M-row HC down; single-token decode uses row 0.
+        b.hc_xq = (int8_t *)dev_alloc_on((int)d, vfy_rows * hc_dim);
+        b.hc_asa = (uint16_t *)dev_alloc_on((int)d, vfy_rows * (hc_dim / 32) * sizeof(uint16_t));
         // One barrier/scratch slot per (layer, sublayer): 64 uint32 each.
         b.hc_coop_bar = (uint32_t *)dev_alloc_on((int)d, (size_t)hp.n_layer * 2 * 64 * sizeof(uint32_t));
         const bool cpu_part = multi_dev ? (dev_kind_[(size_t)d] == 1) : cpu_mode;
