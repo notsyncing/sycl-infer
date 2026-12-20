@@ -2492,10 +2492,15 @@ void moe_csr_scatter_launch(queue & q, const int32_t * ids, int32_t * off, int32
 void moe_csr_build_launch(queue & q, const int32_t * ids, int n_pairs, int n_expert, int32_t * off,
                           int32_t * cur, int32_t * active, int32_t * n_active, int32_t * pair) {
     constexpr int WG = 256;
+    constexpr int NSG = WG / 32;
     q.submit([&](handler & h) {
         local_accessor<int32_t, 1> hist((size_t)n_expert, h);
-        h.parallel_for(nd_range<1>(WG, WG), [=](nd_item<1> it) {
+        local_accessor<int32_t, 1> wsum((size_t)(2 * NSG), h);
+        h.parallel_for(nd_range<1>(WG, WG), [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
             const int tid = (int)it.get_local_id(0);
+            const int lane = tid & 31;
+            const int sg = tid >> 5;
+            const sub_group sgg = it.get_sub_group();
             for (int e = tid; e < n_expert; e += WG) {
                 hist[e] = 0;
                 cur[e] = 0;
@@ -2512,7 +2517,57 @@ void moe_csr_build_launch(queue & q, const int32_t * ids, int n_pairs, int n_exp
                 }
             }
             it.barrier(sycl::access::fence_space::local_space);
-            if (tid == 0) {
+            if (n_expert <= WG) {
+                // Parallel prefix over the counts + a compacted active list
+                // (same output order as the serial scan; one WG barrier instead
+                // of the tid0 256-iteration global-store chain, which measured
+                // 35 us/call for 40 pairs on the 35B).  Histogram entries are
+                // reset in place for the scatter pass below.
+                const int e = tid;
+                const int c = e < n_expert ? hist[e] : 0;
+                const int bit = c > 0 ? 1 : 0;
+                int inc_c = c, inc_b = bit;
+#pragma unroll
+                for (int os = 1; os < 32; os <<= 1) {
+                    const int vc = (int)sycl::shift_group_right(sgg, inc_c, (uint32_t)os);
+                    const int vb = (int)sycl::shift_group_right(sgg, inc_b, (uint32_t)os);
+                    if (lane >= os) {
+                        inc_c += vc;
+                        inc_b += vb;
+                    }
+                }
+                if (lane == 31) {
+                    wsum[sg] = inc_c;
+                    wsum[NSG + sg] = inc_b;
+                }
+                it.barrier(sycl::access::fence_space::local_space);
+                int base_c = 0, base_b = 0, total_c = 0, total_b = 0;
+#pragma unroll
+                for (int s = 0; s < NSG; s++) {
+                    const int wc = wsum[s];
+                    const int wb = wsum[NSG + s];
+                    if (s < sg) {
+                        base_c += wc;
+                        base_b += wb;
+                    }
+                    total_c += wc;
+                    total_b += wb;
+                }
+                const int excl_c = base_c + (inc_c - c);
+                const int excl_b = base_b + (inc_b - bit);
+                if (e < n_expert) {
+                    off[e] = excl_c;
+                    if (bit) {
+                        active[excl_b] = e;
+                    }
+                    hist[e] = 0;
+                }
+                if (tid == 0) {
+                    off[n_expert] = total_c;
+                    active[total_b] = -1;
+                    n_active[0] = total_b;
+                }
+            } else if (tid == 0) {
                 int run = 0, na = 0;
                 for (int e = 0; e < n_expert; e++) {
                     const int c = hist[e];

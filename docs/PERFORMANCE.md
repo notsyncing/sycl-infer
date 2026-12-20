@@ -4436,3 +4436,119 @@ map `0-19:gpu.0,20-39:gpu.1`.
   concurrent-build host load on the shared box (e.g. k=4 128t 19.81 vs 16.16
   with the same mean_acc), so the VBENCH and isolated kernel numbers above are
   the attributable measurements.
+
+## Round 15 — qwen4exp 35B MTP verify router CSR (2x A770 AOT acm-g10, oneDNN 2026.1, 2026-12-20)
+
+Scope: the MTP-verify (M = k+1 = 2..9) router CSR path and the remaining
+HC/shared/PLE dense pieces of qwen4exp 35B.  Baseline merged HEAD `0eb8a6c`;
+harness `dev/bench_mtp2.cpp`, layer map `0-19:gpu.0,20-39:gpu.1`, env
+`PF_PREFIX_CACHE=0 PF_HEAD_U4=0 PF_MOE_DOWN_I8=0 PF_Q4_MTP_DRAFT=1
+PF_Q4_MTP_DRAFT_FILE=<Q8_0 sidecar> PF_Q4_MTP_K=4 PF_Q4_NOQSA=1`.
+
+### Fresh attribution (`PF_Q4_MTP_VBENCH=5,1`, wait-isolated phases)
+
+The phase timers add a host wait per stage, so the sum is inflated
+(`q4ph` sum ~18-22 ms on a 30.4 ms forward); the relative split and the
+isolated probes below are the actionable numbers.  At n=5:
+
+| piece | measurement |
+|---|---|
+| verify forward VBENCH (no waits) | **30.44 ms** baseline (30.50/30.40/30.42) |
+| router logits (isolated probe, 256 f32 experts x 2048, M=5) | 31.4 us/layer -> ~1.26 ms/forward |
+| standalone CSR build (isolated probe, 40 pairs, 256 experts) | **35.2 us/call** -> ~1.41 ms/forward |
+| router selection + activation quant | selection ~0.27 ms; `moe_actq_launch` 4.3 us/layer |
+| HC down rows (isolated probe) | 14.9-15.1 us/sublayer |
+| HC up+mix+inject (isolated probe) | 18.4 us/sublayer |
+| shared gate/up + down (round-14 isolated) | 14.7 + 7.9 us/layer |
+| wait-isolated q4ph/q4vph shares | HC gemv 4.9 (lo 2.1 / up 2.8) + comb 1.4; GDN 7.6; attention 2.5; shared 3.1; routed gu 6.35 + dn 4.65; PLE 0.5; emb+xc 0.5 |
+
+The single largest fixable residual in scope was `moe_csr_build_launch`: it
+ran a serial `tid == 0` prefix/active-compaction loop with 256 sequential
+global stores in one 256-thread WG (35 us/call, ~1.4 ms of a 30.4 ms verify
+forward).
+
+### What shipped
+
+* **Parallel CSR prefix + active compaction** in `moe_csr_build_launch`
+  (`src/backend/gpu/kernels/moe.cpp`): when `n_expert <= WG (256)` the
+  per-expert counts are scanned with warp `shift_group_right` scans, cross-warp
+  offsets through SLM, and `off`/`active`/`n_active` written in parallel
+  (`off[e]` and the ascending `active` list are bit-identical to the serial
+  loop); `hist` is reset in place for the existing atomic pair scatter.
+  `n_expert > WG` keeps the serial fallback.  This path is used by prefill
+  and multi-row verify routing (the single-token decode path already uses the
+  fused router's parallel CSR).
+
+### Engine A/B
+
+Verify forward (`PF_Q4_MTP_VBENCH=5,50`), same session, interleaved baseline vs
+new binary: baseline **30.50 / 30.40 / 30.42 ms** vs new **29.43 / 29.45 /
+29.42 ms** -> **-1.01 ms/forward (-3.3%)**, consistent across three pairs.
+
+End-to-end `bench_mtp2` k=4, 128 tokens, `PF_Q4_MTP_TIME=1`, adjacent cells:
+new **15.86 ms/token** (cycles 39, mean_acc 2.31, draft 7.49, verify 31.02,
+cyc 39.03) vs baseline **17.98 ms/token** (cycles 39, mean_acc 2.31, draft
+7.60, verify 32.08, cyc 40.18).
+
+k sweep with the new path (`PF_Q4_MTP_TIME=1`, one process per token count):
+
+| ntok | k | ms/token | cycles | mean_acc | draft | verify | cyc ms |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 32 | 1 | 47.09 | 17 | 0.88 | 3.62 | 27.10 | 32.75 |
+| 32 | 2 | 32.54 | 13 | 1.54 | 5.26 | 29.87 | 37.24 |
+| 32 | 4 | 35.06 | 10 | 2.30 | 11.60 | 34.98 | 49.90 |
+| 32 | 6 | 33.14 | 8 | 2.88 | 15.36 | 39.84 | 57.16 |
+| 32 | 8 | 36.13 | 8 | 3.12 | 20.74 | 49.53 | 72.55 |
+| 128 | 1 | 20.11 | 73 | 0.74 | 2.07 | 22.83 | 25.30 |
+| 128 | 2 | 17.51 | 56 | 1.29 | 3.86 | 26.66 | 30.98 |
+| 128 | 4 | 15.86 | 39 | 2.31 | 7.49 | 31.02 | 39.03 |
+| 128 | 6 | 18.46 | 38 | 2.37 | 11.13 | 37.09 | 48.85 |
+| 128 | 8 | 24.14 | 42 | 2.10 | 14.90 | 45.90 | 61.47 |
+
+(The 32-token cells include the cold prefill/draft inflation; the 128-token k=4
+row is the comparable cell.)
+
+### Quality
+
+`PF_Q4_MTP_SELFTEST=1 PF_Q4_MTP_STATECMP=1`, k=4, 32 tokens: first divergence
+at emitted idx=19 with margin **0.263** (<2 near-tie); rows `ok=25 bad=6`
+(near-tie<2: 4, max|margin| 14.84), stream 26/32, first_diff=19 — identical to
+the baseline cell; `statecmp` values unchanged (conv d0
+1.90735e-06, d1 0.0584047/1.23462/0.656623, j=2 gdn=0.176522
+conv=4.57589 ple=16.8538).  The CSR outputs (`off`, `cur`, `active`,
+`n_active`, pair multiset/order) are bit-identical.
+
+### Rejected / measured dead ends
+
+* **HC down 1024-thread two-column rows kernel** (halves activation L2
+  traffic, 4096 warps): warmed isolated probe neutral/slower (15.1 -> 15.1-15.3
+  us, 512-thread one-column 13.66 us is ~9% but below forward noise); full
+  forward A/B 30.42 -> 30.73/30.77 ms.  Reverted (the earlier 25.8 -> 15.9 us
+  probe was a clock-warmup artifact).
+* **Shared down + gate-add fusion**: every down WG repeats the 2048-wide gate
+  dot (64x duplicated L2 traffic); full forward 30.4-30.8 -> **32.5-33.65 ms**.
+  Reverted.
+* **Shared gate/up NC=8** (`PF_Q4_VFY_SHARED_GU_NC=8`): 30.45 vs 30.42 ms
+  neutral; NC=4 kept.
+* **HC combine WG 512 / 256** (`PF_Q4_HCN_WG`): 29.56 / 29.91 vs 29.45 ms
+  default 1024; kept 1024.
+* **Router logits tiled variants** (isolated probe, M=5, warmed): GEMV 31.4 us
+  vs MT5 EB1 34.2, MT5 EB2 35.7, token-major EB2 31.7, EB4 34.0, EB8 112.5,
+  EB16 800 us; MT5 EB4 spills (636 us).  GEMV kept.
+* **HC up prequantized lo without per-WG SLM quant**: 17.7 vs 18.4 us isolated,
+  but needs a separate quantizer launch (~4 us) -> net loss.
+* Round-14 dead ends (shared W1/W2/W8, prequant shared, HC up two-warp/column,
+  HC down chunked/SLM) were not retried.
+
+### Tests / coverage
+
+* `test_kernel_units`: all units OK, including `moe_csr_build_off/cur/active/
+  n_active/pair` and `q4_vfy_shared`, `q4_vfy_hc`, `q4_hc_down_rows M2/5/9`.
+* `test_moe_kernels`: all MoE kernel stages OK; router decode CSR+quant fused
+  bit-identical; router_fused/router_shared bit-identical.
+* `test_dev_profile`: all checks OK.
+* `python3 ci/check_arch_boundaries.py` clean; `ci/check_kernel_coverage.py`
+  257/257 declared kernels unit-tested, with only the pre-existing stale
+  `qsa_pool_store_launch` map row failing.
+* No new env/profile fields (the CSR parallel scan is unconditional for
+  `n_expert <= 256`).
