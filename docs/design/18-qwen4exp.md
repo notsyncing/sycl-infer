@@ -2583,3 +2583,34 @@ activation quantizer, while a half-empty 512-thread grid does not):
   `test_dev_profile` all OK; `check_arch_boundaries.py` clean;
   `check_kernel_coverage.py` 244/244 declared kernels unit-tested with only
   the pre-existing stale `qsa_pool_store_launch` row.
+
+## Round 13 MTP verify forward (35B, external sidecar)
+
+The verify forward `q4_forward(2, n=k+1, false)` no longer falls into oneDNN's
+small-M int8 matmul (`jit:gemm:any`): all dense grouped-int8 projections on the
+verify quantize with `do_split=true`, which lets `dnnl_gemm::gemm()` select the
+batched native `nat_gemm` fmt3 kernel (M=2..9).  GDN (`wqkv/wgate/beta/alpha`)
+and attention (`wq/wk/wv`) projections share one activation quantize through
+`gemv_many`; the shared expert does the same split view; `conv_l2` and
+`gated_norm` use `n_tok` instead of the 32-row chunk width; the verify reuses
+the decode `partials_dec` ring for attention splits
+(`max(4, ceil(keys/32))`, capped by the ring, `PF_Q4_MTP_ATTN_NSP` override);
+the router CSR is built in one launch and the full-resident per-layer host wait
+after the router is skipped; the last token's GDN state snapshot is skipped.
+
+The 35B HC down (`K=8192`, `N=256`, M=2..9) gets its own launcher,
+`q4_hc_down_quant_rows_launch` (`src/backend/gpu/kernels/q4exp.cpp`): one
+256-thread work-group per output column, one thread per 32-value group, the
+weight row shared across all M rows, the M=1 distributed kernel's dp4a term
+order and a fused post-silu epilogue.  The HC inject uses the existing exact
+F32 Q8_0 plane (`hc_inject_f32`) with the fused inject+mix kernel (mix 3.7 ->
+1.3 ms).  The verify uses the device PLE epilogue (`PF_Q4_PLE_VERIFY=0` restores
+the host path), and `q4_mtp_verify` passes `with_head=false` (the forward hands
+the split residual to device 0 first; the per-row head runs HC+LM head itself).
+
+Measured (2x A770, AOT acm-g10, oneDNN 2026.1, `bench_mtp2` external sidecar,
+depth ~40): verify `VTIME` forward 70.1 -> 36.0 ms; k=4 end-to-end 68.58 ->
+24.81 ms/token; VBENCH n=2/3/5/7 = 27.4/30.4/36.0/41.8 ms.  Selftest first
+divergence stays the same near tie at idx 19 for k=1/2/4/6.  k=8 is blocked by
+the pre-existing 8-token verify buffer allocation in `mtp.cpp` init (draft/init
+scope).  Full tables and rejected ideas: `docs/PERFORMANCE.md` round 13.

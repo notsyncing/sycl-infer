@@ -749,6 +749,91 @@ bool q4_hc_down_quant_launch(queue & q, const int8_t * xq, const uint16_t * asa,
     return hc_down_quant_impl<false>(q, xq, asa, w8, wsc, out, N, post_silu_scale);
 }
 
+// MTP-verify multi-row HC down (K = 8192, N = 256): one 256-thread work-group
+// per output column.  Thread t owns group g = t (32 int8 values) of every row's
+// activation and the weight row, so the weight stream is read once for all M
+// rows and each lane's dp4a chain matches hc_down_quant_dist_impl's
+// (q0+q1)+(q2+q3) term order.  The warp partials for all M rows are reduced in
+// SLM; a fixed order keeps the result deterministic across launches.  The
+// epilogue applies silu(scale * tot), like the M=1 launcher.
+template <int M>
+static void hc_down_quant_rows_impl(queue & q, const int8_t * xq, const uint16_t * asa, const int8_t * w8,
+                                    const uint16_t * wsc_t, float * out, int N, float post_silu_scale) {
+    constexpr int K = 8192, NG = 256, TX = 256, NW = TX / 32;
+    q.submit([&](handler & h) {
+        local_accessor<float, 1> red((size_t)M * NW, h);
+        h.parallel_for(nd_range<1>((size_t)N * TX, TX), [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+            const int n = (int)it.get_group(0);
+            const int tid = (int)it.get_local_id(0);
+            const int lane = tid & 31;
+            const int warp = tid >> 5;
+            const int g = tid; // NG == TX
+            const int8_t * wrow = w8 + (size_t)n * K;
+            const uint4 w0 = *reinterpret_cast<const uint4 *>(wrow + (size_t)g * 32);
+            const uint4 w1 = *reinterpret_cast<const uint4 *>(wrow + (size_t)g * 32 + 16);
+            const float sw = q4_h2f(wsc_t[(size_t)n * NG + g]);
+            float acc[M];
+#pragma unroll
+            for (int m = 0; m < M; m++) {
+                const int * xp = reinterpret_cast<const int *>(xq + (size_t)m * K + (size_t)g * 32);
+                int32_t q0 = 0, q1 = 0, q2 = 0, q3 = 0;
+                q0 = dp4a_s8s8((int32_t)xp[0], w0.x(), q0);
+                q1 = dp4a_s8s8((int32_t)xp[1], w0.y(), q1);
+                q2 = dp4a_s8s8((int32_t)xp[2], w0.z(), q2);
+                q3 = dp4a_s8s8((int32_t)xp[3], w0.w(), q3);
+                q0 = dp4a_s8s8((int32_t)xp[4], w1.x(), q0);
+                q1 = dp4a_s8s8((int32_t)xp[5], w1.y(), q1);
+                q2 = dp4a_s8s8((int32_t)xp[6], w1.z(), q2);
+                q3 = dp4a_s8s8((int32_t)xp[7], w1.w(), q3);
+                const int32_t qd = (q0 + q1) + (q2 + q3);
+                acc[m] = q4_h2f(asa[(size_t)m * NG + g]) * sw * (float)qd;
+            }
+            const sub_group sg = it.get_sub_group();
+#pragma unroll
+            for (int m = 0; m < M; m++) {
+                const float tot = reduce_over_group(sg, acc[m], plus<float>());
+                if (lane == 0) {
+                    red[(size_t)m * NW + warp] = tot;
+                }
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+            if (tid < M) {
+                const int m = tid;
+                float s = 0.f;
+#pragma unroll
+                for (int w = 0; w < NW; w++) {
+                    s += red[(size_t)m * NW + w];
+                }
+                out[(size_t)m * N + n] = silu_f(s * post_silu_scale);
+            }
+        });
+    });
+}
+
+bool q4_hc_down_quant_rows_launch(queue & q, const int8_t * xq, const uint16_t * asa, const int8_t * w8,
+                                  const uint16_t * wsc_t, float * out, int M, int K, int N, float post_silu_scale) {
+    if (!xq || !asa || !w8 || !wsc_t || !out || K != 8192 || N != 256 || M < 2 || M > 9) {
+        return false;
+    }
+#define HCDR(mm)                                                                                                       \
+    case mm:                                                                                                           \
+        hc_down_quant_rows_impl<mm>(q, xq, asa, w8, wsc_t, out, N, post_silu_scale);                                  \
+        return true;
+    switch (M) {
+        HCDR(2)
+        HCDR(3)
+        HCDR(4)
+        HCDR(5)
+        HCDR(6)
+        HCDR(7)
+        HCDR(8)
+        HCDR(9)
+    default:
+        return false;
+    }
+#undef HCDR
+}
+
 sycl::event q4_hc_norm_launch(queue & q, const float * x, const float * w, float * out, int n_tok, int n_embd,
                               int hc, float eps) {
     const int want = si::dev::wg_clamped_for_queue(q, 256);

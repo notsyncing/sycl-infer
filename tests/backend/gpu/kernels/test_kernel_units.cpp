@@ -785,6 +785,100 @@ static void test_q4_hc_prequant(queue & q) {
 }
 
 // ---------------------------------------------------------------------------
+static void test_q4_hc_down_rows(queue & q) {
+    // M-row (MTP verify) 35B HC down: K = 8192, N = 256, one 256-thread
+    // work-group per output column, silu epilogue.  Scalar reference: the
+    // integer dp4a tree per 32-value group, then the f16 scale product and a
+    // sequential sum (the kernel reduces the same terms through warp trees, so
+    // the tolerance is reshuffling error, not a different formula).
+    const int K = 8192, N = 256, ng = K / 32;
+    const float post_silu_scale = 0.25f;
+    std::vector<int8_t> w8((size_t)N * K);
+    std::vector<uint16_t> wsc_t((size_t)N * ng);
+    for (size_t i = 0; i < w8.size(); i++) {
+        const int v = (int)(rnd((int)i + 9100) * 96.f);
+        w8[i] = (int8_t)std::max(-127, std::min(127, v));
+    }
+    for (size_t i = 0; i < wsc_t.size(); i++) {
+        wsc_t[i] = ggml_float_to_half(0.0007f + 0.0001f * (float)(i % 11));
+    }
+    int8_t * d_w8 = dev<int8_t>(q, w8.size());
+    uint16_t * d_wsct = dev<uint16_t>(q, wsc_t.size());
+    up(q, d_w8, w8);
+    up(q, d_wsct, wsc_t);
+    for (int M : {2, 5, 9}) {
+        std::vector<int8_t> xq((size_t)M * K);
+        std::vector<uint16_t> asa((size_t)M * ng);
+        for (size_t i = 0; i < xq.size(); i++) {
+            const int v = (int)(rnd((int)i + 1234 + M * 17) * 110.f);
+            xq[i] = (int8_t)std::max(-127, std::min(127, v));
+        }
+        for (size_t i = 0; i < asa.size(); i++) {
+            asa[i] = ggml_float_to_half(0.0005f + 0.0002f * (float)(i % 7));
+        }
+        int8_t * d_xq = dev<int8_t>(q, xq.size());
+        uint16_t * d_asa = dev<uint16_t>(q, asa.size());
+        float * d_out = dev<float>(q, (size_t)M * N);
+        up(q, d_xq, xq);
+        up(q, d_asa, asa);
+        const bool launched =
+                q4_hc_down_quant_rows_launch(q, d_xq, d_asa, d_w8, d_wsct, d_out, M, K, N, post_silu_scale);
+        q.wait();
+        if (!launched) {
+            fail(M == 5 ? "q4_hc_down_rows M5" : (M == 2 ? "q4_hc_down_rows M2" : "q4_hc_down_rows M9"),
+                 "launcher declined geometry");
+            free(d_xq, q);
+            free(d_asa, q);
+            free(d_out, q);
+            continue;
+        }
+        std::vector<float> got((size_t)M * N);
+        down(q, got, d_out);
+        std::vector<float> exp((size_t)M * N);
+        for (int m = 0; m < M; m++) {
+            for (int n = 0; n < N; n++) {
+                float tot = 0.f;
+                for (int g = 0; g < ng; g++) {
+                    int32_t qd = 0;
+                    for (int i = 0; i < 32; i++) {
+                        qd += (int32_t)xq[(size_t)m * K + (size_t)g * 32 + i]
+                              * (int32_t)w8[(size_t)n * K + (size_t)g * 32 + i];
+                    }
+                    tot += ggml_half_to_float(asa[(size_t)m * ng + g])
+                           * ggml_half_to_float(wsc_t[(size_t)n * ng + g]) * (float)qd;
+                }
+                const float v = tot * post_silu_scale;
+                exp[(size_t)m * N + n] = v / (1.0f + std::exp(-v));
+            }
+        }
+        char name[32];
+        std::snprintf(name, sizeof(name), "q4_hc_down_rows M%d", M);
+        check_f32(name, got, exp, 5e-4, 1e-3);
+        free(d_xq, q);
+        free(d_asa, q);
+        free(d_out, q);
+    }
+    // Outside the fixed 35B geometry the launcher must decline (no launch).
+    int8_t * d_x = dev<int8_t>(q, (size_t)K);
+    uint16_t * d_s = dev<uint16_t>(q, (size_t)ng);
+    float * d_o = dev<float>(q, (size_t)N * 8);
+    const bool bad_geom =
+            q4_hc_down_quant_rows_launch(q, nullptr, d_s, d_w8, d_wsct, d_o, 5, K, N, post_silu_scale)
+            || q4_hc_down_quant_rows_launch(q, d_x, d_s, d_w8, d_wsct, d_o, 5, K, 128, post_silu_scale)
+            || q4_hc_down_quant_rows_launch(q, d_x, d_s, d_w8, d_wsct, d_o, 1, K, N, post_silu_scale);
+    if (bad_geom) {
+        fail("q4_hc_down_rows geom", "accepted unsupported shape");
+    } else {
+        std::printf("%-32s %s\n", "q4_hc_down_rows geom", "OK");
+    }
+    free(d_x, q);
+    free(d_s, q);
+    free(d_o, q);
+    free(d_w8, q);
+    free(d_wsct, q);
+}
+
+// ---------------------------------------------------------------------------
 static void test_q4_hc_sublayer_coop(queue & q) {
     // Round-12 cooperative HC sublayer: one 32x1024 persistent grid executes
     // combine+norm+quant (optional), down+silu and up+mix+inject with grid
@@ -1691,6 +1785,7 @@ int main() {
         test_q4_hc_up_mix_inject(q);
         test_q4_hc_combine_down(q);
         test_q4_hc_prequant(q);
+        test_q4_hc_down_rows(q);
         test_q4_hc_sublayer_coop(q);
         test_embed_launch(q);
         test_gdn_single(q);

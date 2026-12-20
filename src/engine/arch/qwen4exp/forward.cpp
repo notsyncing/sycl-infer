@@ -1466,7 +1466,9 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             d_info->pc_row_slot[i] = -1;
         }
         for (int t = 0; t < q4x_.q4_verify_n_ && t < kPcMapLen; t++) {
-            d_info->pc_row_slot[t] = t;
+            // Rollback never restores the last token's post-state (an all-accept
+            // leaves it live), so skip its per-token GDN snapshot write.
+            d_info->pc_row_slot[t] = (t + 1 < q4x_.q4_verify_n_) ? t : -1;
         }
     }
     const step_info * inf = d_info;
@@ -1685,6 +1687,8 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
     // PF_Q4_ABL_NOSH drops the shared expert (its three oneDNN GEMVs and
     // the gate add) so its per-layer cost is attributed like the routed FFN.
     static const bool abl_nosh = si::env::flag("PF_Q4_ABL_NOSH");
+    static const bool hcdn_rows = si::env::i32("PF_Q4_HCDN_ROWS", 1) != 0;
+    static const bool ple_verify = si::env::i32("PF_Q4_PLE_VERIFY", 1) != 0;
 
     // Segment-descriptor ring.  Each GEMV call writes its descriptor into a
     // pinned host slot and enqueues the 184-byte H2D copy on the same in-order
@@ -1869,7 +1873,11 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             // pointer explicitly.
             const void * key = w.data;
             if (D && D->has_weight(key)) {
-                act_view v = D->quantize(x, nullptr, xs, 0, n_tok, w.K, false);
+                // MTP verify: do_split=true makes the grouped activation view
+                // splittable so gemm() can take the batched nat_gemm kernel
+                // (M >= 2 reads the weights once; oneDNN's small-M matmul is
+                // ~2-3x slower per byte).  Prefill keeps do_split=false.
+                act_view v = D->quantize(x, nullptr, xs, 0, n_tok, w.K, q4x_.q4_verify_on_);
                 if (v.valid() && D->gemm(v, key, nullptr, 1.0f, n_tok, w.K, out, os)) {
                     return;
                 }
@@ -1946,7 +1954,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             return;
         }
         dnnl_gemm * DM = !is_cpu(d) ? dnnl_for(d) : nullptr;
-        const bool dec_dnnl = (mode == 0) && !is_cpu(d) && dense_dnnl_dec && DM;
+        const bool dec_dnnl = ((mode == 0) || q4x_.q4_verify_on_) && !is_cpu(d) && dense_dnnl_dec && DM;
         // Decode M=1: one fused kernel quantizes x and runs all eligible
         // projections sharing it (QKV, GDN qkv+gate, ...).
         if (dec_dnnl && n_tok == 1 && n >= 1 && n <= 4) {
@@ -2010,7 +2018,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                 }
                 if (kh) {
                     if (!mv.valid() || mv_k != w.K) {
-                        mv = DM->quantize(x, nullptr, xs, 0, n_tok, w.K, false);
+                        mv = DM->quantize(x, nullptr, xs, 0, n_tok, w.K, q4x_.q4_verify_on_);
                         mv_k = w.K;
                     }
                     if (mv.valid() && DM->gemm(mv, kh, nullptr, 1.0f, n_tok, w.K, it[i].out, it[i].os)) {
@@ -2531,6 +2539,28 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             }
             t0 = ph0(d);
             bool down_silu_fused = false;
+            if (hcdn_rows && q4x_.q4_verify_on_ && dense_dnnl_dec && !is_cpu(d) && !abl_nogemv && hc == 4
+                && lowr == 256 && n_embd == 2048 && hc_dim == 8192 && H.down.K == hc_dim && H.down.N == lowr
+                && down_sc_t) {
+                // MTP verify: the M-row (2..9) split over output columns gives
+                // N=256 work-groups instead of the nat M-row GEMM's 8.
+                dnnl_gemm * DF = dnnl_for(d);
+                const void * kf = dense_weight_key(d, H.down);
+                const int8_t * w8 = nullptr;
+                const uint16_t * wsc = nullptr;
+                int wk = 0, wn = 0;
+                if (DF && kf && DF->weight_i8_group_planes(kf, &w8, &wsc, &wk, &wn) && wk == hc_dim && wn == lowr
+                    && w8 && wsc) {
+                    act_view v = DF->quantize(b.xn, nullptr, hc_dim, 0, n_tok, hc_dim, false);
+                    const int8_t * xq = DF->act_grp_data(v);
+                    const uint16_t * asa = DF->act_grp_scales(v);
+                    if (xq && asa
+                        && q4_hc_down_quant_rows_launch(DQ(d), xq, asa, w8, down_sc_t, b.lo, n_tok, hc_dim, lowr,
+                                                        inv_hc)) {
+                        down_silu_fused = true;
+                    }
+                }
+            }
             if (fuse_silu && mode == 0 && n_tok == 1 && dense_dnnl_dec && !is_cpu(d) && !abl_nogemv && lowr > 0
                 && H.down.K == hc_dim && H.down.N == lowr && (hc_dim % 32) == 0) {
                 dnnl_gemm * DF = dnnl_for(d);
@@ -2667,9 +2697,12 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                 // inject's arithmetic is unchanged; see q4exp.cpp.  Attribute the
                 // fused kernel's time to `mix` (the inject phase then reads 0 under
                 // PF_Q4_PHASE; the sum is unaffected).
-                sycl::event e = q4_hc_inject_mix_launch(DQ(d), wptr(d, H.inject.data), H.inject.type, b.xn, hc_dim, b.inj,
-                                                        hc, H.inject.K, H.inject.N, b.xn, b.gate, b.mixed, n_tok,
-                                                        n_embd, hc);
+                const bool use_inj_f32 = inj_f32 && H.inject.type == 8 && H.inject.K == hc_dim
+                                         && H.inject.N == hc;
+                sycl::event e = q4_hc_inject_mix_launch(
+                        DQ(d), use_inj_f32 ? (const void *)inj_f32 : wptr(d, H.inject.data),
+                        use_inj_f32 ? 0u : H.inject.type, b.xn, hc_dim, b.inj, hc, H.inject.K, H.inject.N, b.xn,
+                        b.gate, b.mixed, n_tok, n_embd, hc);
                 if (hctime) {
                     hc_evs.emplace_back(2, e);
                 }
@@ -2960,12 +2993,13 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             // below rewrites it from scratch, so falling through is safe.
         }
         if (!ok) {
-            act_view v = D->quantize(mixed, nullptr, n_embd, 0, ntok, n_embd, false);
+            const bool vsplit = q4x_.q4_verify_on_;
+            act_view v = D->quantize(mixed, nullptr, n_embd, 0, ntok, n_embd, vsplit);
             ok = v.valid() && D->gemm(v, L.ffn_gate.data, nullptr, 1.0f, ntok, n_embd, A.sh, 2 * hp.n_ff)
                  && D->gemm(v, L.ffn_up.data, nullptr, 1.0f, ntok, n_embd, A.sh + hp.n_ff, 2 * hp.n_ff);
             if (ok) {
                 act_view vd =
-                    D->quantize(A.sh, A.sh + hp.n_ff, 2 * hp.n_ff, 2 * hp.n_ff, ntok, hp.n_ff, false);
+                    D->quantize(A.sh, A.sh + hp.n_ff, 2 * hp.n_ff, 2 * hp.n_ff, ntok, hp.n_ff, vsplit);
                 ok = vd.valid()
                      && D->gemm(vd, L.ffn_down.data, nullptr, 1.0f, ntok, hp.n_ff, A.shout, n_embd);
             }
@@ -3123,16 +3157,14 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             // PLE apply is safe here (Xe2 faults); PF_Q4_PLE_DEV overrides.
             const bool ple_adev_on = dev >= 0 && dev < (int)q4x_.q4_ple_dev_.size()
                                      && q4x_.q4_ple_dev_[(size_t)dev] != 0;
-            // The verify uses the host PLE path: the device chunk kernel's
-            // per-token window for a k+1 row differs from a single-token decode
-            // at row 0, which showed up as a QKV/conv difference at the layers
-            // after PLE.  The host path is the validated one and the verify is
-            // only k+1 tokens.
-            // Host PLE for the verify: it reproduced the plain decode exactly
-            // over 16 tokens (the device chunk kernel diverged a token later,
-            // at a near tie).  Cost is the same (the batched forward dominates).
+            // Verify uses the same device epilogue as decode/prefill (the
+            // per-token window arithmetic it shares with the host path is
+            // identical; the earlier near-tie divergence came from the
+            // projection path and is covered by PF_Q4_MTP_SELFTEST).  It skips
+            // the b.res D2H/H2D round trip (~1 ms).  PF_Q4_PLE_VERIFY=0 is the
+            // host-path A/B.
             const bool ple_adev = ple_adev_on && !is_cpu(dev) && (!inf->pc_active || inf->mtp_dt)
-                                  && !q4x_.q4_verify_on_;
+                                  && (!q4x_.q4_verify_on_ || ple_verify);
             if (!ple_adev) {
                 to_host(dev, q4x_.q4_host_res_, b.res, (size_t)n_tok * hc_dim * sizeof(float));
             }
@@ -3482,6 +3514,13 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                                        {&L.ssm_alpha, ALPHA, hp.dt_rank}};
                     gemv_many(dev, gq, 4, b.mixed, n_embd, tb, nblocks);
                 }
+            } else if (q4x_.q4_verify_on_) {
+                // Verify: one activation quantize for the whole GDN group.
+                gemv_item gq[4] = {{&L.wqkv, QKV, hp.qkv_dim()},
+                                   {&L.wgate, Z, hp.d_inner},
+                                   {&L.ssm_beta, BETA, hp.dt_rank},
+                                   {&L.ssm_alpha, ALPHA, hp.dt_rank}};
+                gemv_many(dev, gq, 4, b.mixed, n_embd, tb, nblocks);
             } else {
                 gemv(dev, L.wqkv, b.mixed, n_embd, QKV, hp.qkv_dim(), tb, nblocks);
                 gemv(dev, L.wgate, b.mixed, n_embd, Z, hp.d_inner, tb, nblocks);
@@ -3512,7 +3551,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             if (mode == 2) {
                 const int NCH = (n_tok + kMaxT - 1) / kMaxT;
                 be.conv_l2(QKV, cs, wf32(dev, L.ssm_conv1d), CONVOUT, ginf(dev), hp.qkv_dim(), hp.conv_k, hp.d_state,
-                           hp.n_group, hp.rms_eps, NCH, kMaxT, 0, kMaxT, true);
+                           hp.n_group, hp.rms_eps, NCH, q4x_.q4_verify_on_ ? n_tok : kMaxT, 0, kMaxT, true);
                 be.conv_state_update(QKV, cs, ginf(dev), hp.qkv_dim(), hp.conv_k, NCH, 0, kMaxT, kMaxT, true, snap);
                 be.gdn(CONVOUT, ALPHA, wf32(dev, L.ssm_dt), wf32(dev, L.ssm_a), BETA, gs, ATTNPRE, ginf(dev), hp.d_state,
                        hp.n_group, hp.dt_rank, hp.qkv_dim(), 1.0f / std::sqrt((float)hp.d_state), state_slots_, 1, 0,
@@ -3590,7 +3629,9 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             }
             if (!gn_fused) {
                 be.gated_norm(ATTNPRE, Z, wf32(dev, L.ssm_norm), ATTMERGED, ginf(dev), hp.dt_rank, hp.d_state, hp.rms_eps,
-                              inf->n_rows, mode == 2 ? kMaxT : ((mode == 1) ? n_tok : 1), 0, true);
+                              inf->n_rows,
+                              mode == 2 ? (q4x_.q4_verify_on_ ? n_tok : kMaxT) : ((mode == 1) ? n_tok : 1),
+                              0, true);
             }
             ph1(dev, ph_t, t_gn, true);
             if (!gn_fused) {
@@ -3616,7 +3657,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             float * PART = multi ? as_[(size_t)dev].partials : d_partials;
             float * PARTD = multi ? as_[(size_t)dev].partials_dec : d_partials_dec;
             double ph_t = ph0(dev);
-            if (mode == 0) {
+            if (mode == 0 || q4x_.q4_verify_on_) {
                 gemv_item ga[3] = {{&L.wq, QBUF, hp.n_head * 2 * hp.head_dim},
                                    {&L.wk, KBUF, hp.n_head_kv * hp.head_dim},
                                    {&L.wv, VBUF, hp.n_head_kv * hp.head_dim}};
@@ -3700,6 +3741,27 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             if (mode != 0 && mp_ && mp_->policy.prefill_attn_splits > 0) {
                 ns_cap = std::min(ns_cap, mp_->policy.prefill_attn_splits);
             }
+            const bool vfy_parts = q4x_.q4_verify_on_ && mp_ && mp_->policy.prefill_attn_splits > 0;
+            if (vfy_parts) {
+                // Verify reuses the decode partials ring (partials_dec has
+                // pdec_rows * dec_splits slices, enough for n_tok * nsp when nsp
+                // <= pdec_rows * dec_splits / n_tok), so a k+1-row chunk is not
+                // capped at the 2-split prefill ceiling.
+                const int pdec_rows = std::max(state_slots_, 8);
+                if (dec_splits > 0) {
+                    const int cap_rows = pdec_rows * dec_splits / std::max(1, n_tok);
+                    ns_cap = std::min(std::max(1, cap_rows), std::max(1, dec_splits));
+                }
+                const int ensp = si::env::i32("PF_Q4_MTP_ATTN_NSP", 0);
+                if (ensp > 0) {
+                    nsp = ensp;
+                } else {
+                    // One split per 32 keys, floor 4 so the 5-row batch fills
+                    // the card at short depth (measured 41.9 -> 36.2 ms at
+                    // depth 520, 0.4 ms at depth 40).
+                    nsp = std::max(nsp, std::max(4, (max_nkv + 31) / 32));
+                }
+            }
             if (mode == 0 && !is_cpu(dev)) {
                 if (dec_splits > 0) {
                     ns_cap = std::max(1, dec_splits);
@@ -3711,7 +3773,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                 }
             }
             nsp = std::min(std::max(nsp, 1), ns_cap);
-            float * part = (mode == 0) ? PARTD : PART;
+            float * part = (mode == 0 || vfy_parts) ? PARTD : PART;
             be.attn(QBUF, QBUF, kp, vp, part, d_tables, hp.n_head, hp.n_head_kv, hp.head_dim, nsp, ginf(dev), hp.attn_scale,
                     max_blocks, inf->n_rows, nreal_call, nullptr, -1, ksc, vsc);
             be.attn_combine(part, QBUF, ATTN_OUT, ginf(dev), hp.n_head, hp.head_dim, nsp, inf->n_rows, nreal_call);
@@ -3944,7 +4006,8 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                 si::logf("[q4rt] il=%d router=%.3f sub=%.3f drain=%.3f", il, t - trt, ts - trt, t - ts);
                 trt = t;
             }
-            if (hist_on || (q4x_.q4_hot_ && mode != 0)) {
+            const bool layer_full_h = (size_t)il < q4x_.q4_full_.size() && q4x_.q4_full_[(size_t)il];
+            if (hist_on || hot_cal || (q4x_.q4_hot_ && mode != 0 && !layer_full_h)) {
                 if (!host_router_flag) {
                     if (ids_host) {
                         // The ids are written straight to host USM; the queue
@@ -4466,7 +4529,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                     thl = t;
                 }
             }
-            if (mode == 0 && n_tok == 1) {
+            if ((mode == 0 && n_tok == 1) || q4x_.q4_verify_on_) {
                 if (!router_fused) {
                     moe_csr_build_launch(qd, ids_out, np, hp.n_expert, A.off, A.cur, A.active, A.nact, A.pair);
                 }
@@ -5313,6 +5376,15 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                 q4x_.q4_up_calls_ - up_n0, mib, cms, q4x_.q4_up_enq_ms_ - up_e0, q4x_.q4_up_wait_ms_ - up_w0, dma, rate);
     }
     if (!with_head) {
+        // The per-row MTP verify head reads device 0's residual stream, so a
+        // split map must hand the final layer's residual over even when the
+        // forward's own last-row head is skipped.  A recorded phase leaves the
+        // handoff to q4_handoff_res between graphs (cap).
+        if (!cap && cur_dev != d0) {
+            to_host(cur_dev, q4x_.q4_host_res_, buf(cur_dev).res, (size_t)n_tok * hc_dim * sizeof(float));
+            from_host(d0, buf(d0).res, q4x_.q4_host_res_, (size_t)n_tok * hc_dim * sizeof(float));
+            cur_dev = d0;
+        }
         // A recorded phase must contain only the kernels to replay: the QSA
         // flush is host work and the drain would wait on recorded (not
         // executing) commands, so both are skipped here and run per step.

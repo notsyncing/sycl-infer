@@ -999,7 +999,9 @@ void q4_mtp_verify(engine & e, q4_mtp_gpu_state & st, const std::vector<int> & t
     const auto tv1 = std::chrono::steady_clock::now();
     e.q4x_.q4_verify_n_ = n;
     e.q4x_.q4_verify_on_ = true;
-    e.q4_forward(2, n, true);
+    // with_head=false: the per-row head below runs the HC head + LM head for
+    // all n rows itself; the forward's final last-row head was dead work.
+    e.q4_forward(2, n, false);
     e.sync_all();
     const auto tv2 = std::chrono::steady_clock::now();
     if (si::env::flag("PF_Q4_MTP_STATECMP") && n >= 3) {

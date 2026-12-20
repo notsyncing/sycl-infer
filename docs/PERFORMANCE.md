@@ -3534,3 +3534,81 @@ depth128 `max|diff|=0 mismatches=0 top1=8/8` (3 graph phases);
 2/4 four-sequence prefill-oracle result as round-11; boundaries clean;
 coverage 245/245 declared kernels unit-tested with only the pre-existing stale
 `qsa_pool_store_launch` row.
+
+## Round 13 — qwen4exp 35B MTP verify forward (2x A770 AOT acm-g10, oneDNN 2026.1, 2026-12-20)
+
+Harness: `dev/bench_mtp2` (prompt ~40 tokens, `ntok 128`, max_seq 4096, max_slots 1,
+engram_ram_mb 65536, prefix_cache 0), layer map `0-19:gpu.0,20-39:gpu.1`,
+external sidecar `mtp-Qwen4-35B-A3B-Q8_0.gguf`, standard env
+`PF_PREFIX_CACHE=0 PF_HEAD_U4=0 PF_MOE_DOWN_I8=0 PF_Q4_MTP_DRAFT=1
+PF_Q4_MTP_DRAFT_FILE=<sidecar> PF_Q4_MTP_K=4 PF_Q4_NOQSA=1`.
+The verify is dense, 5-token (`k=4`) `q4_forward(2, 5, false)` per cycle; the
+head loop (`q4_mtp_verify`) is the sibling's scope and still measures ~7.2 ms.
+
+**Before -> after (same prompt/config):** plain `generate_plain` 19.27 -> 19.18
+ms/token (hash `b81255ce6aac3cc4`); MTP k=4 68.58 -> **24.81 ms/token**
+(cycles 39, mean_acc 2.36, hash `ac94f1c42d3e564e`); `[q4mtp] VTIME` verify
+forward 70.1 -> **36.0 ms** (steady 36.0-39.1; depth~40), **36.3 ms** at depth
+520 (`BENCH_REP=13`).  Verify forward vs n (`PF_Q4_MTP_VBENCH`):
+n=2 27.43, n=3 30.39, n=5 36.00, n=7 41.79 ms (n=9 fails in the pre-existing
+8-token verify buffer allocation in `mtp.cpp` init, not in the forward).
+End-to-end MTP k=1/2/4/6: 27.64/26.65/24.81/30.17 ms/token, cycles 74/58/39/40,
+mean_acc 0.72/1.21/2.36/2.17; hashes `0bf954dc068e8bda`/`7b0e701d3d0d3638`/
+`ac94f1c42d3e564e`/`b9044ebd5f806883`.  Selftest (`PF_Q4_MTP_SELFTEST=1`, 32
+tokens) first diverges at the same near tie for all k: idx 19, margins
+0.307/0.374/0.418/0.440 (< 2; near-tie allowed), stream 19/19/26/19/32.
+
+**Where the 70 ms went and what changed**
+
+`PF_Q4_PHASE` breakdown at n=5 before (ms across 40 layers; phase waits add
+~4 ms): HC lo 6.9, HC up 2.3, HC mix 3.7, HC silu 0.7, HC comb 1.2, GDN 9.9
+(gemv 4.2, core 3.6, gn 0.6, out 1.7), attention 3.0, PLE 1.4, FFN routed +
+router + shared ~19 (oneDNN `jit:gemm:any` M=5 penalty + expert pair reads).
+After: HC lo 2.4, HC up 2.3, HC mix 1.3, HC silu 0, GDN ~9.8, attention ~2.9
+(depth 520: split schedule saves ~5.7 ms vs nsp=1), PLE ~0.5, FFN routed
+gu+dn ~10.8 (HOT_TIME quiet box; shared ~4).
+
+* Verify dense GEMVs quantize with `do_split=true`, so `gemm()` takes the
+  batched native `nat_gemm` fmt3 kernel (weights read once for all M rows;
+  weights/activations same grouped-int8 store).  GDN and attention projections
+  use `gemv_many` (one activation quantize for the group); shared gate/up/down
+  do the same split view.
+* New `q4_hc_down_quant_rows_launch` (K=8192, N=256, M=2..9): one 256-thread
+  work-group per output column, one thread per 32-value group, weight row read
+  once for all M, dp4a tree identical to the M=1 distributed kernel, fused
+  post-silu.  Saved ~6.5 ms of the 70 (HC lo+kernel), unit-tested M2/M5/M9
+  (`max|diff|` 1.3-1.7e-5 vs scalar, size checked) plus geometry decline.
+* HC inject uses the preconverted exact F32 Q8_0 plane (`hc_inject_f32`,
+  already built for decode) with the existing fused inject+mix kernel; HC mix
+  3.7 -> 1.3 ms.  PLE uses the existing device epilogue (no b.res D2H/H2D);
+  1.4 -> ~0.5 ms.
+* Attention verify allocates from the decode `partials_dec` ring and is no
+  longer capped at the 2-split prefill ceiling: splits = max(4, ceil(keys/32)),
+  capped by `pdec_rows*dec_splits/n_tok` (env `PF_Q4_MTP_ATTN_NSP`).  Depth
+  520 VBENCH: nsp1 41.88, nsp4 37.35, nsp8 36.61, nsp16 36.32, nsp32 36.40,
+  auto 36.20 ms.
+* Router: single-work-group CSR build for verify (was 4 launches), and the
+  per-layer host `qd.wait()` after the router is skipped for full-resident
+  layers unless `hist_on`/`hot_cal` actually read ids on the host.
+* `q4_mtp_verify` calls `q4_forward(2, n, false)`: the per-row head below runs
+  HC norm/down/up/mix + LM head itself, so the forward's final last-row head
+  was dead work (~2 ms).  The forward now performs the split-map residual
+  handoff to device 0 before the `!with_head` return (the verify head reads
+  device 0's residual), guarded out of recorded phases.
+* GDN/conv/gated_norm verify grids use the actual n tokens instead of
+  `kMaxT=32` rows (conv_l2, gated_norm); the last token's per-token GDN state
+  snapshot is skipped (rollback never restores an all-accept state).
+
+**Rejected (measured, removed):** `i8_grp_gemv_rows_multi_launch` (one warp per
+output row) for narrow verify GEMMs: N=256 HC-down regressed ~2.4 ms (5x
+activation L2 traffic) and N=512 was neutral within noise; shared-down grouped
+rows_multi neutral; `PF_Q4_INJECT4` for the 5-token inject slower; attention
+nsp16 fixed changed the end-to-end stream/acceptance so only the depth schedule
+is default.
+
+Tests: `test_kernel_units` all OK including `q4_hc_down_rows M2/M5/M9` and
+`geom`; `ci/check_kernel_coverage.py` 249/249 declared kernels unit-tested with
+only the pre-existing stale `qsa_pool_store_launch` row; `check_arch_boundaries`
+clean; `PF_Q4_MTP_SELFTEST` k=1/2/4/6 as above; `PF_Q4_MTP_STATECMP` values identical
+across `PF_Q4_PLE_VERIFY=0`, `PF_Q4_MTP_ATTN_NSP=1` and `PF_NAT=0` (the nonzero
+mode2-vs-mode0 state diff is pre-existing, not affected by these knobs).

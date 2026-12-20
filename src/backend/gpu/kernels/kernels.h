@@ -563,6 +563,15 @@ sycl::event q4_hc_combine_norm_quant_launch(sycl::queue & q, float * residual, c
 bool q4_hc_down_quant_launch(sycl::queue & q, const int8_t * xq, const uint16_t * asa, const int8_t * w8,
                              const uint16_t * wsc, float * out, int K, int N, float post_silu_scale,
                              const uint16_t * wsc_t = nullptr);
+// MTP-verify HC down: M rows (2..9) of the 35B geometry (K = 8192, N = 256) with
+// one 256-thread work-group per output column, a thread per 32-value group and
+// the row-major transposed f16 scale plane `wsc_t` ([N][K/32]).  One WG per
+// column gives N = 256 work-groups (32 with the M=1 dist mapping), so the M-row
+// case is not occupancy-bound; the per-group dp4a tree and the silu epilogue
+// match q4_hc_down_quant_launch.  M >= 2 only; returns false outside the
+// geometry.
+bool q4_hc_down_quant_rows_launch(sycl::queue & q, const int8_t * xq, const uint16_t * asa, const int8_t * w8,
+                                  const uint16_t * wsc_t, float * out, int M, int K, int N, float post_silu_scale);
 sycl::event q4_silu_scale_launch(sycl::queue & q, float * x, int n, float scale);
 // K is not a multiple of 256 (the HC up projection's 320): the ordinary GEMV
 // works in 256-value superblocks and would drop the tail.
