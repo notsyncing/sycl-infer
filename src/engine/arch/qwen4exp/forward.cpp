@@ -4173,6 +4173,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                 trt = now_ms();
             }
             bool router_fused = false;
+            bool quant_done = false;
             bool sgate_ready = false;
             bool down_tail_fused = false;
             bool sh_gateup_done = false;
@@ -4237,6 +4238,14 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                             want_rd ? A.shout : nullptr, want_rd ? A.sh : nullptr,
                             want_rd ? (A.sh + hp.n_ff) : nullptr, want_rd ? n_embd : 0, want_rd ? hp.n_ff : 0,
                             &sh_down_done);
+                    // The verify's multi-token logits GEMV quantizes all token
+                    // rows in the same launch (PF_Q4_VERIFY_RTQ, default on):
+                    // skip the separate moe_actq_launch.  A decode keeps the
+                    // original rule (router_fused means its row was quantized).
+                    quant_done = (n_tok == 1)
+                                         ? router_fused
+                                         : (n_tok > 1 && n_tok < 16 && A.xq && A.asa && A.xs &&
+                                            si::env::i32("PF_Q4_VERIFY_RTQ", 1) != 0);
                 } else {
                     moe_router_launch(qd, wptr(dev, L.moe.gate_inp), L.moe.gate_inp_type, b.mixed, n_embd, n_tok,
                                       n_embd, hp.n_expert, k, A.logits, ids_out, A.wts, nullptr, 0, nullptr, nullptr,
@@ -4860,7 +4869,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                 static const bool ktime = si::env::flag("PF_Q4_KTIME");
                 sycl::event kt[4];
                 const double tcg0 = cmiss_time ? now_ms() : 0.0;
-                if (!router_fused) {
+                if (!quant_done) {
                     quant_x();
                 }
                 if (htt) {

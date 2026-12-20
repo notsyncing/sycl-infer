@@ -256,9 +256,16 @@ static sycl::event moe_router_logits(queue & q, const void * gate_inp, int esize
     const int n_sb = n_embd / 256;
     const size_t n_work = (size_t) n_tok * (size_t) n_expert;
     const bool have_gate = shexp_gate != nullptr && sgate != nullptr && n_tok == 1;
-    const bool have_quant = qxq != nullptr && qasa != nullptr && qxs != nullptr && n_tok == 1;
+    // PF_Q4_VERIFY_RTQ (default on): the logits GEMV also quantizes all token
+    // rows (not just a decode's one row), so the verify's separate
+    // moe_actq_launch is folded into the router launch.  Each extra work-group
+    // is one (token, 32-value group), with exact moe_actq_launch arithmetic.
+    static const bool rtq_mt = si::env::i32("PF_Q4_VERIFY_RTQ", 1) != 0;
+    const bool have_quant =
+            qxq != nullptr && qasa != nullptr && qxs != nullptr && (n_tok == 1 || (n_tok >= 1 && rtq_mt));
     const int q_ng = have_quant ? n_embd / 32 : 0;
-    const size_t n_groups = n_work + (have_gate ? 1 : 0) + (have_quant ? (size_t)q_ng : 0);
+    const size_t n_groups =
+            n_work + (have_gate ? 1 : 0) + (have_quant ? (size_t)n_tok * (size_t)q_ng : 0);
     return q.parallel_for(nd_range<1>(n_groups * 32, 32), [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
         const int lane = (int) it.get_local_id(0);
         const sub_group sgg = it.get_sub_group();
@@ -310,31 +317,43 @@ static sycl::event moe_router_logits(queue & q, const void * gate_inp, int esize
             }
             if (have_quant) {
                 const size_t n_gate = have_gate ? 1 : 0;
-                const size_t qg = w - n_work - n_gate;
-                if (qg < (size_t)q_ng) {
-                    const float v = x[qg * 32 + lane];
+                const size_t qid = w - n_work - n_gate;
+                if (qid < (size_t)n_tok * (size_t)q_ng) {
+                    const int qr = (int)(qid / (size_t)q_ng);
+                    const int qg = (int)(qid - (size_t)qr * (size_t)q_ng);
+                    const float v = x[(size_t)qr * (size_t)x_stride + (size_t)qg * 32 + lane];
                     const float mx = sycl::reduce_over_group(sgg, sycl::fabs(v), sycl::maximum<float>());
                     const float sc = mx > 0.f ? mx / 127.0f : 0.f;
                     const float inv = (sc > 0.f) ? (127.0f / mx) : 0.f;
                     const int qi = (int)sycl::round(v * inv);
                     const int8_t q8 = (int8_t)sycl::max(-127, sycl::min(127, qi));
-                    qxq[qg * 32 + lane] = q8;
+                    qxq[qid * 32 + lane] = q8;
                     if (lane == 0) {
                         sycl::half hh(sc);
                         uint16_t bits;
                         __builtin_memcpy((void *)&bits, &hh, sizeof(bits));
-                        qasa[qg] = bits;
+                        qasa[qid] = bits;
                     }
                     const int s = sycl::reduce_over_group(sgg, (int)q8, sycl::plus<int>());
                     if (lane == 0) {
-                        qxs[qg] = (float)s;
+                        qxs[qid] = (float)s;
                     }
                 }
             }
             return;
         }
-        const int t = (int) (w / (size_t) n_expert);
-        const int e = (int) (w % (size_t) n_expert);
+        // Multi-token verify: expert-major grid so the n_tok warps that read
+        // the same expert row are scheduled together (measured ~15% faster
+        // logits at n_tok=5; bit-identical per token, same loop order).  A
+        // decode's single token keeps the original mapping.
+        int t, e;
+        if (n_tok > 1) {
+            e = (int) (w / (size_t) n_tok);
+            t = (int) (w - (size_t) e * (size_t) n_tok);
+        } else {
+            t = (int) (w / (size_t) n_expert);
+            e = (int) (w % (size_t) n_expert);
+        }
         // gate_inp is [n_expert][n_embd] row-major, so expert e's row starts at
         // e*n_embd ELEMENTS.  Indexing that in bytes (e*n_embd) reads four
         // experts per stride and yields a plausible, entirely wrong logit

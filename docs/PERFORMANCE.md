@@ -4741,3 +4741,89 @@ Rejected (same-process probes):
 * Up `G=4` 2-channel warp mapping (lane = channel*16 + stream*4 + glane, 64 WGs x512): 3x slower (half warps, 136-reg spill) and not exact.
 * Fold inject pairs into mix WGs (128 WGs instead of 128+10): adds pair time to the slower WGs (probe +5.3 us/sub); the separate inject WGs already ride in spare occupancy.
 * Fold shared gate-add into `hc_combine_norm_quant` (new fused kernel, prefetched or all-thread parallel gate dot): fused combine+gate probe 9.46 us vs combine 7.69 us (+1.8 us), while the in-process alternating full-forward A/B was neutral (gate fusion 30.03 ms vs old 29.90 ms average; `PF_Q4_VFY_GATE_FUSE=1` slightly slower), and the parallel gate changes the dot's float order. Not shipped; `forward.cpp`/`kernels.h` reverted.
+
+## MTP round 4 — qwen4exp 35B verify router quant fusion + expert-major logits (2x A770 AOT acm-g10, oneDNN 2026.1, 2026-12-21)
+
+Scope: MTP-verify (n_tok = k+1 = 2..9) routed experts and router in
+`src/backend/gpu/kernels/moe.cpp` + `src/engine/arch/qwen4exp/forward.cpp`.
+Baseline merged HEAD `a446544`; harness `dev/bench_mtp2.cpp`, external Q8_0
+sidecar, model `Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf`, layer map
+`0-19:gpu.0,20-39:gpu.1`, env `PF_PREFIX_CACHE=0 PF_Q4_MTP_DRAFT=1
+PF_Q4_MTP_DRAFT_FILE=<sidecar> PF_Q4_MTP_K=4` (plus `PF_Q4_MTP_VBENCH=5,10`
+or `PF_Q4_MTP_TIME=1` for the cells below).  One process per cell, adjacent
+cells in the same session.
+
+### What shipped
+
+* **Verify token-row quantization folded into the router logits GEMV**
+  (`PF_Q4_VERIFY_RTQ`, default on).  `moe_router_logits` previously quantized
+  only a decode's single row (`n_tok == 1`); the verify ran a separate
+  `moe_actq_launch` (`quant_x()`) every layer.  The GEMV now appends
+  `n_tok * (n_embd/32)` one-warp work-groups that reproduce
+  `moe_actq_launch`'s exact arithmetic (same f16 scale rounding and `xs`
+  sum), and `forward.cpp` skips `quant_x()` when the router did it.  A decode
+  keeps the old `router_fused` rule; `PF_Q4_VERIFY_RTQ=0` restores the
+  separate launch for A/B.
+* **Expert-major router-logits grid for multi-token rows**
+  (`moe_router_logits`, `n_tok > 1`): work-groups are ordered `e * n_tok + t`
+  instead of `t * n_expert + e`, so the n_tok warps reading the same 8 KB
+  expert row are scheduled together.  Each warp still owns the same (t, e)
+  and the same ascending-K lane order / `sg_sum` butterfly, so logits are
+  bit-identical.  Isolated probe (256 f32 experts x 2048, M=5, 500 launches):
+  token-major **21.48 / 25.64 us** vs expert-major **18.13 / 21.37 us**
+  (~15% faster).
+
+### Engine A/B
+
+Verify forward (`PF_Q4_MTP_VBENCH=5,10`): baseline **29.42 / 29.43 ms** vs new
+**29.14 / 29.16 ms** -> **-0.27 / -0.28 ms/forward (-0.9%)** across two
+interleaved pairs.  New with `PF_Q4_VERIFY_RTQ=0` (expert-major logits only):
+**29.33 ms** (-0.10 ms); the quant fusion contributes ~-0.18 ms and the
+logits ordering ~-0.10 ms.  End-to-end `bench_mtp2` k=4 with
+`PF_Q4_MTP_TIME=1`: 128 tokens **15.63 -> 15.60 ms/token**; 512 tokens
+**12.36 -> 12.27 ms/token** (-0.09 ms/token, -0.7%).
+
+### Quality
+
+`PF_Q4_MTP_SELFTEST=1 PF_Q4_MTP_STATECMP=1`, k=4, 32 tokens: baseline and new
+are **identical** — first divergence emitted idx=22 margin **0.131** (<2
+near-tie), rows `ok=30 bad=1 (near-tie<2: 1, max|margin|=0.13)`, stream 31/32;
+statecmp conv d0 `1.90735e-06`, d1 `0.118846 / 1.43883 / 0.925874`, j=2
+`gdn=0.17393 conv=4.5263 ple=12.5876`.  The logits mapping and the folded
+quantizer are bit-identical arithmetic.
+
+### Rejected / measured dead ends
+
+* **Grouped M=2 u4/cb4 verify gate/up** (one WG per active expert tile, two
+  CSR pairs sharing the 1.3 MiB expert plane): every variant with two dot
+  chains in one loop spilled under IGC's 128-GRF/SIMD32 limit —
+  22.3 KB SLM + tile loop spill 356 B -> VBENCH **59.98 / 61.84 ms**; 20 KB
+  SLM + activation-reuse + straight-line even-slot grid spill 356 B (cb4
+  60-92 B) -> **57.32 ms**; separate per-row loops (no spill, metadata shared)
+  probe **0.1144 vs 0.1021 ms/layer (+12%)**.  A 16-lane-half split (one dot
+  per lane, weight broadcast across halves, XOR-permuted row-1 SLM for
+  conflict-free banks, no spill) probed **0.121-0.123 vs old 0.102-0.123
+  ms/layer** (neutral to 18% slower): the routed kernel is issue/occupancy
+  bound, not weight-bandwidth bound, so sharing the plane did not pay.
+  Reverted (the `moe_router_logits` A/B and all kernel unit tests are back to
+  the merged kernels).
+* **One-warp-per-expert multi-token logits GEMV** (bit-identical, 5x less
+  weight traffic): full verify 31.81 vs 30.31/29.24 ms — only 256 warps
+  under-fill the 512-EU card; 2-token/warp probe 22.9/26.4 us vs 21.5/25.6 us
+  token-major.  Removed.
+* **Down tile overrides** on the verify: default 29.42/29.26 vs
+  `PF_MOE_CFG_DEC=61` 29.80, `=62` 30.91, `PF_MOE_CFG_DEC_MULTI=59` 31.94 ms;
+  current case-62 default kept.
+
+### Tests / coverage
+
+* `test_kernel_units_moe2` (`PF_SKIP_DPAS=1`, Level Zero, AOT): all units OK
+  (grouped down hoist M=2 types 13/14 bit-exact, row GEMVs within tolerance,
+  `test_kernel_units_moe2: all units OK`).
+* `test_moe_kernels`: all MoE kernel stages OK; `router_fused` bit-identical,
+  `router_shared` n=32 bit-identical.
+* `test_dev_profile`: all checks OK (no profile fields changed; the two
+  round-4 changes are algorithm/env only: `PF_Q4_VERIFY_RTQ` default on).
+* `python3 ci/check_arch_boundaries.py` clean; `ci/check_kernel_coverage.py`
+  259/259 declared kernels unit-tested, failing only on the pre-existing
+  stale `qsa_pool_store_launch` map row (no new launcher).
