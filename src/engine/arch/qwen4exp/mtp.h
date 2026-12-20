@@ -71,6 +71,18 @@ struct q4_mtp_state {
 // GEMMs and the shared expert), with a private f16 KV ring, and reads the shared
 // LM head on the primary device.  The draft block's tensors are uploaded once
 // (they live outside `model::layers`, so the generic upload never sees them).
+//
+// Dense Q8_0 weights can be uploaded as the grouped-int8 planes the shared
+// `i8_grp_*` GEMV kernels consume (`w8` row-major int8, `wsc` the g-major f16
+// per-32-group scales): the Q8_0 bytes are copied losslessly, only the
+// activation is quantized per 32-group exactly as the trunk decode does
+// (PF_Q4_MTP_I8GEMV).  The routed experts stay in their raw Q8_0 block layout.
+struct q4_mtp_i8w {
+    const int8_t * w8 = nullptr;
+    const uint16_t * wsc = nullptr;
+    int K = 0, N = 0;
+};
+
 struct q4_mtp_gpu_state {
     int dev = 1; // backend the draft block runs on (the LM head stays on 0)
     int cap = 0, max_blocks = 0;
@@ -87,6 +99,7 @@ struct q4_mtp_gpu_state {
     // device scratch (one row)
     float * cat = nullptr;    // [hc][2*n_embd]
     float * res = nullptr;    // [hc*n_embd]
+    float * res2 = nullptr;   // [hc*n_embd] second residual buffer (fused combine+down)
     float * xn = nullptr;     // [hc*n_embd]
     float * lo = nullptr;     // [low_rank]
     float * gate = nullptr;   // [hc*n_embd]
@@ -156,6 +169,24 @@ struct q4_mtp_gpu_state {
     const void *gate_inp = nullptr, *gate_inp_shexp = nullptr;
     uint32_t gate_inp_type = 0, gate_inp_shexp_type = 0;
     wt hca_inject_wt{}, hcf_inject_wt{}, eh_proj_wt{};
+    // Deinterleaved grouped-int8 dense weight planes (PF_Q4_MTP_I8GEMV).
+    bool i8_dense = false;
+    q4_mtp_i8w i8_wq, i8_wk, i8_wv, i8_wo;
+    q4_mtp_i8w i8_ffn_gate, i8_ffn_up, i8_ffn_down;
+    q4_mtp_i8w i8_hca_down, i8_hca_up, i8_hcf_down, i8_hcf_up;
+    q4_mtp_i8w i8_hc_head_down, i8_hc_head_up;
+    q4_mtp_i8w i8_eh;
+    int8_t * eh_xq = nullptr;   // [hc][2*n_embd] quantized NextN input tile
+    uint16_t * eh_asa = nullptr; // [hc][2*n_embd/32]
+    float * eh_xs = nullptr;    // [hc][2*n_embd/32]
+    // Pipelined prompt staging (PF_Q4_MTP_COMMIT_PIPE): ping-pong pinned cat
+    // and step_info slots so commits can enqueue without a per-token drain.
+    float * commit_cat_dev[2] = {nullptr, nullptr};
+    float * commit_cat_host[2] = {nullptr, nullptr};
+    step_info * commit_info[2] = {nullptr, nullptr};
+    sycl::event commit_ev[2];
+    bool commit_ev_v[2] = {false, false};
+    int commit_slot = 0;
 
     // gemv segment rings (the draft device and the primary device)
     gemv_seg * segs = nullptr, *hsegs = nullptr;

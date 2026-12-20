@@ -4841,3 +4841,52 @@ quantizer are bit-identical arithmetic.
 * `python3 ci/check_arch_boundaries.py` clean; `ci/check_kernel_coverage.py`
   259/259 declared kernels unit-tested, failing only on the pre-existing
   stale `qsa_pool_store_launch` map row (no new launcher).
+
+## MTP round 4 — draft block grouped-int8 dense path (2026-12-21)
+
+2x A770, AOT acm-g10, oneDNN 2026.1, `bench_mtp2`, external sidecar
+`mtp-Qwen4-35B-A3B-Q8_0.gguf`, map `0-19:gpu.0,20-39:gpu.1`, env
+`PF_PREFIX_CACHE=0 PF_Q4_MTP_DRAFT=1 PF_Q4_MTP_DRAFT_FILE=<sidecar> PF_Q4_MTP_K=4 PF_Q4_MTP_TIME=1`.
+
+**What changed (draft scope).** Dense Q8_0 sidecar tensors (`wq/wk/wv/wo`, shared gate/up/down,
+HC down/up for hca/hcf/hc_head, `eh_proj`, `hc_head` down/up) are uploaded as grouped-int8
+planes (`w8` row-major int8, `wsc` g-major f16 per-32 scales; lossless Q8_0 bytes, activation
+quantized per 32-group as the trunk decode does). Routed experts stay raw Q8_0. With the planes:
+`eh_proj` = `moe_actq_launch` + `i8_grp_gemv_rows_multi_launch` M=4 (weight read once), q/k/v one
+3-segment fast launch, shared gate+up one 2-segment launch; `PF_Q4_MTP_ROUTER_FUSE` folds router
+logits+quant+shared gate/up and selection+CSR+shared down into `moe_router_launch`'s two A770
+launches; `PF_Q4_MTP_HC_FUSE` (35B geometry) uses `q4_hc_combine_down_launch` (res/res2 ping-pong)
+and `q4_hc_up_mix_inject_launch`; `PF_Q4_MTP_COMMIT_PIPE` ping-pongs pinned cat/step_info slots for
+prompt staging with no per-token `q.wait()`. `PF_Q4_MTP_I8GEMV=0` restores the old raw path.
+
+**Measured (quiet box, interleaved).**
+
+| cell | old | new | note |
+|---|---|---|---|
+| k=4 draft ms/cycle | 7.30-8.30 | 6.57-7.71 | -7 to -10% |
+| k=4 cycle ms/cycle | 38.74-39.93 | 37.97-39.29 | verify 31.0-31.3 unchanged |
+| 29-token stage ms | 11.6-11.7 | 7.3-7.6 | -37% (commit 0.33 -> 0.18 ms/step host) |
+| 128 tokens total ms | 2002.6 (cyc 1588.2, acc 2.10) | 1964.2 (cyc 1518.7, acc 2.25) | same stream hash `a2466828d6e0942b` |
+| 512 tokens total ms | 6286.5 -> 12.28 ms/tok (cyc 39.93, acc 2.50, hash `e5f250b4718b899f`) | 7012.4 -> 13.70 ms/tok (cyc 39.29, acc 2.04, hash `b5e80ceb4ab992d7`) | draft 8.30 -> 7.71, stage 11.6 -> 7.3; 512 greedy branch is a near tie (see below) |
+| k=1/2/6/8 128 ms/cycle (new) | — | 30.1 / 37.1 / 47.9 / 60.0 | k=4 38.0-38.4 best; k8 `CACHE=0` ok (21.4 ms/tok) |
+
+**Quality.** Teacher-forced sidecar (`test_q4exp_mtp_accept`, GPU): 137/239 = 57.3% both at
+ctx 256; ctx 560 old 462/543 = 85.1% vs new 461/543 = 84.9% (identical text, step0 123/136 both,
+step1 118 vs 117, step2 same, step3 same). Selftest k=4 32 tokens: new first diff idx22 margin
+0.131 (<2), rows ok=30 bad=1 near-tie 1; old first diff idx21 margin 0.019, rows ok=20 bad=11
+near-tie 3 max margin 12.97. Draft-vs-target differs by activation quantization only; emitted
+streams match through 128 tokens, then the 512-token greedy stream branches at a pre-existing
+near tie (hash changes e5f2 -> b5e8, mean_acc 2.50 -> 2.04). Per-cycle work is faster on both
+branches; the 512 wall difference is the branch, not draft speed.
+
+**Graph seed race (fixed).** `q4_mtp_generate` copies device-0 `b.res[j]` -> pinned ->
+`st.res` on device 1 and then replays the draft command graph; the graph replay did not inherit
+the prior queue H2D copy as a dependency, so graph and direct launches diverged after ~300
+tokens (400 tokens: graph `ec225f45...` vs direct `eca1b0e1...`; after waiting the seed copy
+both `eca1b0e1...`; 512 both `b5e80ceb...`). The seed copy is now waited (`ev1.wait()`), as is the
+pre-loop seed copy. The residual staging stays at 0.1 ms/cycle.
+
+**Rejected.** `i8_grp_gemv_rows_fast_launch` (RB=32 work-group, M activation rows staged in SLM,
+R=1/2/4 output rows per warp) was implemented and unit-tested bit-identical to
+`i8_grp_gemv_rows_multi_launch`, but `VHEAD gemm` at n=5 measured 1.13 -> 1.25 ms (R=1) and
+6.1 ms (R=2, register pressure), and draft eh was neutral; reverted with no new kernel.
