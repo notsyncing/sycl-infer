@@ -2240,6 +2240,359 @@ static void test_q4_gdn_mega(queue & q) {
     free(st_rg, q); free(att_rg, q); free(out_rg, q);
 }
 
+
+// ---------------------------------------------------------------------------
+// qwen4exp MTP verify (M = 2..9 rows) fused kernels.
+//
+// q4_verify_i8_gemv_launch / q4_gdn_norm_quant_gemv_rows_launch are compared
+// against act_quant_grp_run + nat_gemm (fmt 3) and gated_norm_launch +
+// act_quant_grp_run + nat_gemm respectively (the round-13 verify path); the
+// reduction tree differs (SG=32 warp vs SG=8 subgroup), so the check is a
+// value tolerance.  q4_gdn_verify_pre_launch + gdn_verify_recur_launch are
+// compared against the per-row fast GEMV + conv_l2/conv_state_update +
+// gdn_launch reference path, including the MTP rollback snapshots.
+static void test_q4_verify_gemv(queue & q) {
+    const int K = 256, ng = K / 32, M = 5;
+    const int Ns[3] = {128, 64, 32};
+    const int total = Ns[0] + Ns[1] + Ns[2];
+    std::vector<int8_t> w[3];
+    std::vector<uint16_t> sc[3];
+    std::vector<float> x((size_t)M * K);
+    for (int i = 0; i < M * K; i++) x[i] = rnd(i + 6100);
+    for (int s = 0; s < 3; s++) {
+        w[s].resize((size_t)Ns[s] * K);
+        sc[s].resize((size_t)ng * Ns[s]);
+        for (size_t i = 0; i < w[s].size(); i++) w[s][i] = (int8_t)((int)((i * 29 + s * 17) % 251) - 125);
+        for (int g = 0; g < ng; g++)
+            for (int n = 0; n < Ns[s]; n++)
+                sc[s][(size_t)g * Ns[s] + n] = ggml_float_to_half(0.003f * (float)((g + n + s) % 7 + 1));
+    }
+    int8_t * dw[3];
+    uint16_t * dsc[3];
+    float * dout[3];
+    for (int s = 0; s < 3; s++) {
+        dw[s] = dev<int8_t>(q, w[s].size());
+        dsc[s] = dev<uint16_t>(q, sc[s].size());
+        dout[s] = dev<float>(q, (size_t)M * Ns[s]);
+        up(q, dw[s], w[s]);
+        up(q, dsc[s], sc[s]);
+    }
+    float * dx = dev<float>(q, x.size());
+    up(q, dx, x);
+    std::vector<int8_t> xq((size_t)M * K);
+    std::vector<uint16_t> asa((size_t)M * ng);
+    std::vector<float> xs((size_t)M * ng);
+    int8_t * dxq = dev<int8_t>(q, xq.size());
+    uint16_t * dasa = dev<uint16_t>(q, asa.size());
+    float * dxs = dev<float>(q, xs.size());
+    act_quant_grp_run(q, dx, K, M, K, dxq, dasa, dxs);
+    std::vector<float> ref[3], got[3];
+    for (int s = 0; s < 3; s++) {
+        float * ro = dev<float>(q, (size_t)M * Ns[s]);
+        nat_gemm_launch(q, 3, nullptr, nullptr, dw[s], dsc[s], nullptr, nullptr, nullptr, nullptr, nullptr, dxq,
+                        dasa, dxs, ro, Ns[s], nullptr, 1.0f, M, K, Ns[s]);
+        ref[s].resize((size_t)M * Ns[s]);
+        got[s].resize((size_t)M * Ns[s]);
+        q.memcpy(ref[s].data(), ro, ref[s].size() * sizeof(float)).wait();
+        free(ro, q);
+    }
+    i8_grp_seg seg[3];
+    for (int s = 0; s < 3; s++) seg[s] = {dw[s], dsc[s], Ns[s], dout[s], Ns[s], 1.0f, nullptr};
+    // Both dispatch arms: C2 (SG=8, 2 columns) and the SG=32 persistent form.
+    for (int arm = 0; arm < 2; arm++) {
+        setenv("PF_Q4_VERIFY_C2_MIN_ROWS", arm == 0 ? "1" : "900000", 1);
+        setenv("PF_Q4_VERIFY_GEMV_SLOTS", "3", 1);
+        const bool ok = q4_verify_i8_gemv_launch(q, seg, 3, total, dx, K, M, K);
+        unsetenv("PF_Q4_VERIFY_GEMV_SLOTS");
+        unsetenv("PF_Q4_VERIFY_C2_MIN_ROWS");
+        for (int s = 0; s < 3; s++) q.memcpy(got[s].data(), dout[s], got[s].size() * sizeof(float)).wait();
+        if (!ok) {
+            std::printf("%-40s FAIL (arm%d declined)\n", "q4_verify_gemv M5 3seg", arm);
+            g_fail++;
+        } else {
+            for (int s = 0; s < 3; s++) {
+                char nm[48];
+                std::snprintf(nm, sizeof(nm), "q4_verify_gemv M5 arm%d seg%d", arm, s);
+                check_f32(nm, got[s], ref[s], 5e-4, 1.0);
+            }
+        }
+    }
+    const bool dec1 = !q4_verify_i8_gemv_launch(q, seg, 3, total, dx, K, 1, K);
+    const bool dec2 = !q4_verify_i8_gemv_launch(q, seg, 3, total + 1, dx, K, M, K);
+    std::printf("%-40s %s\n", "q4_verify_gemv decline", (dec1 && dec2) ? "OK" : "FAIL");
+    if (!(dec1 && dec2)) g_fail++;
+    for (int s = 0; s < 3; s++) {
+        free(dw[s], q);
+        free(dsc[s], q);
+        free(dout[s], q);
+    }
+    free(dx, q);
+    free(dxq, q);
+    free(dasa, q);
+    free(dxs, q);
+}
+
+static void verify_gdn_run(queue & q, int M, const char * tag) {
+    const int hd = 128, n_kv = 1, n_heads = 2, conv_dim = 2 * n_kv * hd + n_heads * hd;
+    const int gate_rows = n_heads * hd, K = 256, ng = K / 32, tpb = 32, slot = 1, n_slots = 2;
+    const float eps = 1e-6f, scale = 1.0f / std::sqrt((float)hd);
+    const int dt_rows = n_heads;
+    auto make_w = [&](int N, int tag, std::vector<int8_t> & w, std::vector<uint16_t> & sc) {
+        w.resize((size_t)N * K);
+        for (size_t i = 0; i < w.size(); i++) w[i] = (int8_t)((int)((i * 41 + (i >> 3) * 13 + 7 + tag * 11) % 255) - 127);
+        sc.resize((size_t)ng * N);
+        for (int g = 0; g < ng; g++)
+            for (int n = 0; n < N; n++) sc[(size_t)g * N + n] = ggml_float_to_half(0.0025f * (float)((g + n + tag) % 5 + 1));
+    };
+    std::vector<int8_t> w0, w1, w2, w3;
+    std::vector<uint16_t> sc0, sc1, sc2, sc3;
+    make_w(conv_dim, 0, w0, sc0);
+    make_w(gate_rows, 1, w1, sc1);
+    make_w(dt_rows, 2, w2, sc2);
+    make_w(dt_rows, 3, w3, sc3);
+    const size_t xsz = (size_t)M * K;
+    std::vector<float> x(xsz), cw((size_t)4 * conv_dim), cst0((size_t)n_slots * 3 * conv_dim);
+    for (size_t i = 0; i < xsz; i++) x[i] = rnd((int)i + 6200);
+    for (size_t i = 0; i < cw.size(); i++) cw[i] = rnd((int)i + 6300) * 0.1f;
+    for (size_t i = 0; i < cst0.size(); i++) cst0[i] = rnd((int)i + 6400) * 0.1f;
+    std::vector<float> dtb(n_heads), ssm_a(n_heads);
+    for (int h = 0; h < n_heads; h++) {
+        dtb[h] = rnd(6500 + h) * 0.1f;
+        ssm_a[h] = -0.15f - 0.05f * h;
+    }
+    const size_t gdn_per = (size_t)n_heads * hd * hd;
+    const size_t conv_per = (size_t)3 * conv_dim;
+    const size_t per = gdn_per + conv_per;
+    std::vector<float> st0((size_t)n_slots * gdn_per), hist0((size_t)M * per, -77.f);
+    for (size_t i = 0; i < st0.size(); i++) st0[i] = rnd((int)i + 6600) * 0.01f;
+    step_info info{};
+    info.n_rows = 1;
+    info.n_real = M;
+    info.tpb = tpb;
+    info.pos[0] = 11;
+    info.slot[0] = slot;
+    info.active[0] = 1;
+    info.n_real_row[0] = M;
+    info.pc_active = 1;
+    info.mtp_dt = 1;
+    info.mtp_dry = 0;
+    for (int i = 0; i < kPcMapLen; i++) info.pc_row_slot[i] = -1;
+    for (int t = 0; t < M - 1; t++) info.pc_row_slot[t] = t;
+
+    int8_t * dw0 = dev<int8_t>(q, w0.size()), *dw1 = dev<int8_t>(q, w1.size());
+    int8_t * dw2 = dev<int8_t>(q, w2.size()), *dw3 = dev<int8_t>(q, w3.size());
+    uint16_t * dsc0 = dev<uint16_t>(q, sc0.size()), *dsc1 = dev<uint16_t>(q, sc1.size());
+    uint16_t * dsc2 = dev<uint16_t>(q, sc2.size()), *dsc3 = dev<uint16_t>(q, sc3.size());
+    float * dx = dev<float>(q, x.size());
+    float * dcw = dev<float>(q, cw.size());
+    float * dd = dev<float>(q, dtb.size()), * da = dev<float>(q, ssm_a.size());
+    up(q, dw0, w0); up(q, dw1, w1); up(q, dw2, w2); up(q, dw3, w3);
+    up(q, dsc0, sc0); up(q, dsc1, sc1); up(q, dsc2, sc2); up(q, dsc3, sc3);
+    up(q, dx, x); up(q, dcw, cw); up(q, dd, dtb); up(q, da, ssm_a);
+    step_info * dinfo = dev<step_info>(q, 1);
+    up(q, dinfo, {info});
+
+    const size_t qkv_sz = (size_t)M * conv_dim, z_sz = (size_t)M * gate_rows, ab_sz = (size_t)M * dt_rows;
+    const size_t att_sz = (size_t)M * n_heads * hd;
+    struct out {
+        float * qkv, * z, * b, * a, * co, * cs, * pbt, * pgn, * qs, * st, * att, * hist;
+    };
+    auto mk = [&](out & o) {
+        o.qkv = dev<float>(q, qkv_sz);
+        o.z = dev<float>(q, z_sz);
+        o.b = dev<float>(q, ab_sz);
+        o.a = dev<float>(q, ab_sz);
+        o.co = dev<float>(q, qkv_sz);
+        o.cs = dev<float>(q, cst0.size());
+        o.pbt = dev<float>(q, ab_sz);
+        o.pgn = dev<float>(q, ab_sz);
+        o.qs = dev<float>(q, qkv_sz);
+        o.st = dev<float>(q, st0.size());
+        o.att = dev<float>(q, att_sz);
+        o.hist = dev<float>(q, hist0.size());
+        up(q, o.cs, cst0);
+        up(q, o.st, st0);
+        up(q, o.hist, hist0);
+    };
+    out rf{}, gt{};
+    mk(rf); mk(gt);
+
+    // ---- reference path -------------------------------------------------
+    for (int r = 0; r < M; r++) {
+        i8_grp_seg rs[4] = {{dw0, dsc0, conv_dim, rf.qkv + (size_t)r * conv_dim, conv_dim, 1.f, nullptr},
+                            {dw1, dsc1, gate_rows, rf.z + (size_t)r * gate_rows, gate_rows, 1.f, nullptr},
+                            {dw2, dsc2, dt_rows, rf.b + (size_t)r * dt_rows, dt_rows, 1.f, nullptr},
+                            {dw3, dsc3, dt_rows, rf.a + (size_t)r * dt_rows, dt_rows, 1.f, nullptr}};
+        i8_grp_quant_gemv_fast_launch(q, rs, 4, conv_dim + gate_rows + 2 * dt_rows, dx + (size_t)r * K, nullptr, K);
+    }
+    float * rco_norm = dev<float>(q, qkv_sz);
+    float * rco_pre = dev<float>(q, qkv_sz);
+    float * rcs_pre = dev<float>(q, cst0.size());
+    up(q, rcs_pre, cst0);
+    gdn_conv_launch(q, rf.qkv, rcs_pre, dcw, rco_norm, dinfo, conv_dim, 4, hd, n_kv, eps, 1, M, 0, tpb, true, false,
+                    {}, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+    gdn_conv_launch(q, rf.qkv, rcs_pre, dcw, rco_pre, dinfo, conv_dim, 4, hd, 0, eps, 1, M, 0, tpb, true, false,
+                    {}, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+    conv_state_update_launch(q, rf.qkv, rf.cs, dinfo, conv_dim, 4, 1, 0, tpb, M, true, {});
+    pc_snap sp_ref{};
+    sp_ref.base = rf.hist;
+    sp_ref.stride = (int64_t)per;
+    sp_ref.layer_off = 0;
+    sp_ref.gdn_per = (int32_t)gdn_per;
+    sp_ref.conv_per = (int32_t)conv_per;
+    sp_ref.cap_floats = (int64_t)M * (int64_t)per;
+    up(q, rf.st, st0);
+    up(q, rf.hist, hist0);
+    gdn_launch(q, rco_norm, rf.a, dd, da, rf.b, rf.st, rf.att, dinfo, hd, n_kv, n_heads, conv_dim, scale, n_slots,
+               1, 0, tpb, M, sp_ref, nullptr, nullptr, false, eps);
+    // Reference coefficient precompute: the pre kernel computes bt/g from the
+    // same formulas (gdn_head_coeffs); compare against a tiny recurrence result
+    // rather than a separate kernel (the state/attn equality already pins it).
+
+    // ---- fused path -----------------------------------------------------
+    i8_grp_seg fs[4] = {{dw0, dsc0, conv_dim, gt.qkv, conv_dim, 1.f, nullptr},
+                        {dw1, dsc1, gate_rows, gt.z, gate_rows, 1.f, nullptr},
+                        {dw2, dsc2, dt_rows, gt.b, dt_rows, 1.f, nullptr},
+                        {dw3, dsc3, dt_rows, gt.a, dt_rows, 1.f, nullptr}};
+    pc_snap sp_got{};
+    sp_got.base = gt.hist;
+    sp_got.stride = (int64_t)per;
+    sp_got.layer_off = 0;
+    sp_got.gdn_per = (int32_t)gdn_per;
+    sp_got.conv_per = (int32_t)conv_per;
+    sp_got.cap_floats = (int64_t)M * (int64_t)per;
+    setenv("PF_Q4_GDN_VERIFY_SLOTS", "4", 1);
+    const bool pre_ok = q4_gdn_verify_pre_launch(q, fs, dx, M, K, dinfo, gt.cs, dcw, gt.co, conv_dim, sp_got, dd, da,
+                                                 gt.pbt, gt.pgn, gt.qs, n_kv, eps);
+    unsetenv("PF_Q4_GDN_VERIFY_SLOTS");
+    const bool rec_ok = gdn_verify_recur_launch(q, gt.co, gt.pbt, gt.pgn, gt.st, gt.att, dinfo, hd, n_kv, n_heads,
+                                                conv_dim, scale, 1, tpb, sp_got, false, eps, M);
+    q.wait();
+
+    auto fetch = [&](std::vector<float> & h, const float * d, size_t n) {
+        h.resize(n);
+        q.memcpy(h.data(), d, n * sizeof(float)).wait();
+    };
+    auto cmp = [&](const char * nm, std::vector<float> & a, std::vector<float> & b, double tol) {
+        if (!pre_ok || !rec_ok) {
+            std::printf("%-40s FAIL (pre=%d rec=%d)\n", nm, (int)pre_ok, (int)rec_ok);
+            g_fail++;
+            return;
+        }
+        double maxd = 0, maxv = 0;
+        for (size_t i = 0; i < a.size(); i++) {
+            maxd = std::max(maxd, (double)std::fabs(a[i] - b[i]));
+            maxv = std::max(maxv, (double)std::fabs(b[i]));
+        }
+        const bool ok = maxd <= tol * std::max(1.0, maxv);
+        std::printf("%-40s n=%-6zu max|exp|=%.4f max|diff|=%.3e %s\n", nm, a.size(), maxv, maxd, ok ? "OK" : "FAIL");
+        if (!ok) g_fail++;
+    };
+    std::vector<float> hr, hg;
+    fetch(hr, rf.qkv, qkv_sz); fetch(hg, gt.qkv, qkv_sz);
+    {
+        char nm[64]; std::snprintf(nm, sizeof(nm), "verify_gdn M%d qkv", M); cmp(nm, hg, hr, 5e-4);
+    }
+    fetch(hr, rf.z, z_sz); fetch(hg, gt.z, z_sz);
+    { char nm[64]; std::snprintf(nm, sizeof(nm), "verify_gdn M%d gate", M); cmp(nm, hg, hr, 5e-4); }
+    fetch(hr, rf.b, ab_sz); fetch(hg, gt.b, ab_sz);
+    { char nm[64]; std::snprintf(nm, sizeof(nm), "verify_gdn M%d beta", M); cmp(nm, hg, hr, 5e-4); }
+    fetch(hr, rf.a, ab_sz); fetch(hg, gt.a, ab_sz);
+    { char nm[64]; std::snprintf(nm, sizeof(nm), "verify_gdn M%d alpha", M); cmp(nm, hg, hr, 5e-4); }
+    fetch(hr, rco_norm, qkv_sz); fetch(hg, gt.co, qkv_sz);
+    { char nm[64]; std::snprintf(nm, sizeof(nm), "verify_gdn M%d convout", M); cmp(nm, hg, hr, 5e-4); }
+    fetch(hr, rf.cs, cst0.size()); fetch(hg, gt.cs, cst0.size());
+    { char nm[64]; std::snprintf(nm, sizeof(nm), "verify_gdn M%d conv_state", M); cmp(nm, hg, hr, 5e-4); }
+    fetch(hr, rf.st, st0.size()); fetch(hg, gt.st, st0.size());
+    { char nm[64]; std::snprintf(nm, sizeof(nm), "verify_gdn M%d recur state", M); cmp(nm, hg, hr, 5e-4); }
+    fetch(hr, rf.att, att_sz); fetch(hg, gt.att, att_sz);
+    { char nm[64]; std::snprintf(nm, sizeof(nm), "verify_gdn M%d recur attn", M); cmp(nm, hg, hr, 5e-4); }
+    fetch(hr, rf.hist, hist0.size()); fetch(hg, gt.hist, hist0.size());
+    { char nm[64]; std::snprintf(nm, sizeof(nm), "verify_gdn M%d snapshots", M); cmp(nm, hg, hr, 5e-4); }
+    fetch(hr, gt.qkv, qkv_sz); fetch(hg, gt.qs, qkv_sz);
+    { char nm[64]; std::snprintf(nm, sizeof(nm), "verify_gdn M%d qsave", M); cmp(nm, hg, hr, 0.0); }
+    // The rollback snapshot is written for t < M-1 only: its last token slot
+    // stays at the sentinel.
+    if (M >= 2) {
+        std::vector<float> hh;
+        fetch(hh, gt.hist, hist0.size());
+        bool sentinel_ok = true;
+        for (size_t i = (size_t)(M - 1) * per; i < (size_t)M * per; i++) {
+            if (hh[i] != -77.f) sentinel_ok = false;
+        }
+        std::printf("%-40s %s\n", "verify_gdn last snapshot skipped", sentinel_ok ? "OK" : "FAIL");
+        if (!sentinel_ok) g_fail++;
+    }
+    free(dw0, q); free(dw1, q); free(dw2, q); free(dw3, q);
+    free(dsc0, q); free(dsc1, q); free(dsc2, q); free(dsc3, q);
+    free(dx, q); free(dcw, q); free(dd, q); free(da, q); free(dinfo, q);
+    free(rco_norm, q); free(rco_pre, q); free(rcs_pre, q);
+    for (out * o : {&rf, &gt}) {
+        free(o->qkv, q); free(o->z, q); free(o->b, q); free(o->a, q); free(o->co, q); free(o->cs, q);
+        free(o->pbt, q); free(o->pgn, q); free(o->qs, q); free(o->st, q); free(o->att, q); free(o->hist, q);
+    }
+    (void)tag;
+}
+
+static void test_q4_gdn_verify(queue & q) {
+    verify_gdn_run(q, 5, "M5");
+    verify_gdn_run(q, 2, "M2");
+}
+
+static void test_q4_gdn_norm_rows(queue & q) {
+    const int n_heads = 2, head_dim = 64, K = n_heads * head_dim, ng = K / 32, M = 5, N = 64;
+    const float eps = 1e-6f;
+    std::vector<float> attn((size_t)M * K), z((size_t)M * K), wnorm(head_dim), merged((size_t)M * K);
+    std::vector<int8_t> w((size_t)N * K);
+    std::vector<uint16_t> sc((size_t)ng * N);
+    for (int i = 0; i < M * K; i++) { attn[i] = rnd(i + 6700); z[i] = rnd(i + 6800); }
+    for (int i = 0; i < head_dim; i++) wnorm[i] = 0.5f + 0.25f * (float)(i % 3);
+    for (size_t i = 0; i < w.size(); i++) w[i] = (int8_t)((int)((i * 31 + 5) % 253) - 126);
+    for (int g = 0; g < ng; g++)
+        for (int n = 0; n < N; n++) sc[(size_t)g * N + n] = ggml_float_to_half(0.003f * (float)((g + n) % 4 + 1));
+    float * da = dev<float>(q, attn.size()), *dz = dev<float>(q, z.size());
+    float * dwn = dev<float>(q, wnorm.size()), *dm = dev<float>(q, merged.size());
+    int8_t * dw = dev<int8_t>(q, w.size());
+    uint16_t * dsc = dev<uint16_t>(q, sc.size());
+    up(q, da, attn); up(q, dz, z); up(q, dwn, wnorm); up(q, dw, w); up(q, dsc, sc);
+    step_info info{};
+    info.n_rows = 1; info.n_real = M; info.tpb = 32; info.pos[0] = 0; info.active[0] = 1; info.n_real_row[0] = M;
+    step_info * dinfo = dev<step_info>(q, 1);
+    up(q, dinfo, {info});
+    gated_norm_launch(q, da, dz, dwn, dm, dinfo, n_heads, head_dim, eps, 1, M, 0, true);
+    int8_t * dxq = dev<int8_t>(q, (size_t)M * K);
+    uint16_t * dasa = dev<uint16_t>(q, (size_t)M * ng);
+    float * dxs = dev<float>(q, (size_t)M * ng);
+    act_quant_grp_run(q, dm, K, M, K, dxq, dasa, dxs);
+    float * dref = dev<float>(q, (size_t)M * N);
+    nat_gemm_launch(q, 3, nullptr, nullptr, dw, dsc, nullptr, nullptr, nullptr, nullptr, nullptr, dxq, dasa, dxs,
+                    dref, N, nullptr, 1.0f, M, K, N);
+    float * dgot = dev<float>(q, (size_t)M * N);
+    int8_t * dxq_tmp = dev<int8_t>(q, (size_t)M * K);
+    uint16_t * dasa_tmp = dev<uint16_t>(q, (size_t)M * ng);
+    i8_grp_seg seg{dw, dsc, N, dgot, N, 1.0f, nullptr};
+    std::vector<float> hr, hg;
+    hr.resize((size_t)M * N); hg.resize((size_t)M * N);
+    q.memcpy(hr.data(), dref, hr.size() * sizeof(float)).wait();
+    for (int arm = 0; arm < 2; arm++) {
+        const bool ok = q4_gdn_norm_quant_gemv_rows_launch(q, seg, da, dz, dwn, n_heads, head_dim, eps, true, M, K,
+                                                           arm == 0 ? nullptr : dxq_tmp,
+                                                           arm == 0 ? nullptr : dasa_tmp);
+        q.memcpy(hg.data(), dgot, hg.size() * sizeof(float)).wait();
+        if (!ok) {
+            std::printf("%-40s FAIL (arm%d declined)\n", "q4_gdn_norm_rows M5", arm);
+            g_fail++;
+        } else {
+            char nm[48];
+            std::snprintf(nm, sizeof(nm), "q4_gdn_norm_rows M5 arm%d", arm);
+            check_f32(nm, hg, hr, 5e-4, 1.0);
+        }
+    }
+    free(da, q); free(dz, q); free(dwn, q); free(dm, q); free(dw, q); free(dsc, q);
+    free(dinfo, q); free(dxq, q); free(dasa, q); free(dxs, q); free(dref, q); free(dgot, q);
+    free(dxq_tmp, q); free(dasa_tmp, q);
+}
+
 int main() {
     try {
         queue q{sycl::gpu_selector_v, sycl::property::queue::in_order()};
@@ -2258,6 +2611,9 @@ int main() {
         test_q4_mixer_gdn(q);
         test_q4_gdn_conv_gemv(q);
         test_q4_gdn_mega(q);
+        test_q4_verify_gemv(q);
+        test_q4_gdn_verify(q);
+        test_q4_gdn_norm_rows(q);
         test_qk_norm_split(q);
         test_attn_combine_fast(q);
         test_gdn_shared_qk(q);

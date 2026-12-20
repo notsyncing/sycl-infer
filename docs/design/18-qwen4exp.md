@@ -2627,3 +2627,40 @@ depth ~40): verify `VTIME` forward 70.1 -> 36.0 ms; k=4 end-to-end 68.58 ->
 divergence stays the same near tie at idx 19 for k=1/2/4/6.  k=8 is blocked by
 the pre-existing 8-token verify buffer allocation in `mtp.cpp` init (draft/init
 scope).  Full tables and rejected ideas: `docs/PERFORMANCE.md` round 13.
+
+## Round 14 MTP verify GDN + attention (round-2, 35B external sidecar)
+
+The verify forward's GDN and attention kernels are now fused for the M = k+1
+row shape (`src/backend/gpu/kernels/q4_verify.cpp`, default on
+`PF_Q4_VERIFY_FUSE=1; =0` keeps the round-13 `gemv_many`/`nat_gemm` + generic
+GDN/attention path):
+
+* `q4_verify_i8_gemv_launch`: multi-segment SG=8/C=2/TX=512 grouped-int8 GEMV
+  (128 columns per work-group; activation broadcast across the warp's four
+  subgroups and reused for two columns; signed dp4a, same per-column fp order
+  as nat_gemm; M rows quantized once, weight row read once for all M). The SG=32
+  persistent warp-per-row form is kept behind `PF_Q4_VERIFY_C2=0` /
+  `PF_Q4_VERIFY_C2_MIN_ROWS`, for narrow shapes.
+* `q4_gdn_verify_pre_launch`: the four GDN projections (`wqkv/wgate/beta/alpha`)
+  with the causal-conv epilogue, q/k-group L2 norm, conv-window shift and
+  32-boundary snapshot, `qsave` raw-QKV write and beta/alpha `pre_bt`/`pre_g`
+  precompute in the same 128-row work-groups (conv_k=4; qkv/gate rows multiples
+  of 128; beta/alpha in the trailing work-group).
+* `gdn_verify_recur_launch`: M-step recurrence reading the precomputed
+  coefficients (no per-warp transcendentals), unchanged state snapshot layout
+  (C=1 warp-per-state-row, SG=32); also fixes the two-token conv-state window
+  fallback in `conv_state_update_launch` (oldest tap read state row 2).
+* `q4_gdn_norm_quant_gemv_rows_launch`: per-head norm/quantize kernel writing
+  `vfy_xq`/`vfy_asa` scratch, then a 64x1024 grouped-int8 `ssm_out` kernel that
+  stages the padded tile into SLM and reads each weight row once.
+
+Measured (2x A770, AOT acm-g10, oneDNN 2026.1, `bench_mtp2` external sidecar,
+config as round 13, depth ~40): verify `VBENCH n=5` 35.78 -> **33.36 ms**
+(-2.42 ms / -6.8%; `PF_Q4_VERIFY_FUSE=0/1` same binary); k=4 128 tokens
+17.81 -> **17.46 ms/token**, verify cycle 37.26 -> **35.06 ms** (k=1 23.41 ->
+21.19, k=2 19.82 -> 18.71, k=6 22.20 -> 21.08). Selftest first divergence stays
+the same near tie at idx 19 for k=1/2/4/6 (margins 0.310-0.370), same k=4
+stream as fuse=0; rollback/state snapshots unchanged (`test_kernel_units_native`
+new M=5/M=2 cases, C2 GEMV bit-exact vs nat_gemm, norm+ssm_out bit-exact).
+Full tables, phase split and rejected ideas (SG=32 wide shapes, C2 for N=2048
+ssm_out, NSP override) are in `docs/PERFORMANCE.md` round 14.

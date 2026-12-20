@@ -316,6 +316,8 @@ void arch_ops_registry::q4_destroy(engine & e) {
         fd(b.router_wts);
         fd(b.info_dev);
         fd(b.gdn_bg);
+        fd(b.vfy_xq);
+        fd(b.vfy_asa);
         fd(b.gdn_bar);
         fd(b.hc_xq);
         fd(b.hc_asa);

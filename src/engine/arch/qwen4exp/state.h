@@ -48,6 +48,11 @@ struct qwen4exp_state {
         // host-USM pointer costs a PCIe read per work-group.
         step_info * info_dev = nullptr;
         float * gdn_bg = nullptr; // [2][R][n_heads] precomputed GDN beta*sigmoid and gate
+        // MTP verify gated_norm+quantize scratch: [kMaxT][d_inner] int8 values
+        // and [kMaxT][d_inner/32] f16 scales, filled once per layer and staged
+        // into SLM by each ssm_out work-group (replaces per-WG norm/silu/quant).
+        int8_t * vfy_xq = nullptr;
+        uint16_t * vfy_asa = nullptr;
         // Persistent {count, generation} grid-barrier word for the GDN decode
         // mega-kernel (q4_gdn_mega_launch / q4_gdn_recur_gn_launch).  Self-
         // resetting across launches and command-graph replays; zeroed at alloc.

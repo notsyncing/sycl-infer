@@ -107,10 +107,14 @@ void engine::q4_alloc() {
         b.router_ids = nullptr;
         b.router_wts = nullptr;
         b.info_dev = (step_info *)dev_alloc_on((int)d, sizeof(step_info));
-        // Only the decode conv/gdn precompute writes and reads pre_bt/pre_g,
-        // one per dt_rank head for the single token; the offset below separates
-        // the two halves.  Sizing 2*R*dt_rank was R-times too large.
-        b.gdn_bg = F((size_t)2 * (size_t)std::max(1, hp.dt_rank));
+        // The decode conv/gdn precompute writes pre_bt/pre_g (one per dt_rank
+        // head for the single token, pre_g offset by dt_rank).  The MTP verify
+        // precompute needs the same two planes for up to kMaxT consecutive
+        // tokens (pre_g offset by kMaxT*dt_rank); size both layouts.
+        b.gdn_bg = F((size_t)2 * (size_t)std::max(1, hp.dt_rank) * (size_t)std::max(1, kMaxT));
+        b.vfy_xq = (int8_t *)dev_alloc_on((int)d, (size_t)kMaxT * (size_t)std::max(1, hp.d_inner));
+        b.vfy_asa = (uint16_t *)dev_alloc_on(
+                (int)d, (size_t)kMaxT * (size_t)std::max(1, hp.d_inner / 32) * sizeof(uint16_t));
         // kMaxB rows: MTP verify (2..9 rows) runs combine_norm_quant into these
         // for the following M-row HC down; single-token decode uses rows 0.
         b.hc_xq = (int8_t *)dev_alloc_on((int)d, (size_t)kMaxB * hc_dim);
@@ -127,7 +131,7 @@ void engine::q4_alloc() {
             }
         }
         if (!b.res || !b.res_alt || !b.xn || !b.gate || !b.segs || !b.info_dev || !b.gdn_bg || !b.hc_xq
-            || !b.hc_asa || !b.hc_coop_bar) {
+            || !b.hc_asa || !b.hc_coop_bar || !b.vfy_xq || !b.vfy_asa) {
             throw std::runtime_error("qwen4exp: q4 activation allocation failed");
         }
     }
@@ -3123,6 +3127,10 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
     // 0 = disabled.  The per-card on/off and grid default live in the device
     // profile (decode.gdn_mega / decode.gdn_mega_wgs) and PF_Q4_GDN_MEGA.
     static const int gdn_mega_mode = si::env::i32("PF_Q4_GDN_MEGA_MODE", 1);
+    // MTP verify fused kernels (q4_verify.cpp): M-row grouped-int8 GEMVs,
+    // fused GDN pre/conv/coeffs, verify recurrence and gated_norm+ssm_out.
+    // 0 restores the round-13 gemv_many/nat_gemm + generic GDN/attention path.
+    static const bool vfy_fuse_on = si::env::i32("PF_Q4_VERIFY_FUSE", 1) != 0;
     static const bool nople_flag = si::env::flag("PF_Q4_NOPLE");
     static const bool no_shgpu_flag = si::env::flag("PF_Q4_NO_SHGPU");
     static const bool host_router_flag = si::env::flag("PF_Q4_HOSTROUTER");
@@ -3500,7 +3508,17 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             const size_t gdn_bg_rows = (size_t)std::max(1, hp.dt_rank);
             float * pre_bt = gdn_pre ? buf(dev).gdn_bg : nullptr;
             float * pre_g = gdn_pre ? pre_bt + gdn_bg_rows : nullptr;
+            // Verify coefficient buffers: [M][dt_rank] each, pre_g after the
+            // full kMaxT-row pre_bt region so the decode two-row layout above
+            // stays untouched.
+            float * pre_bt_v = nullptr;
+            float * pre_g_v = nullptr;
+            if (q4x_.q4_verify_on_ && mode == 2 && buf(dev).gdn_bg != nullptr && hp.dt_rank > 0) {
+                pre_bt_v = buf(dev).gdn_bg;
+                pre_g_v = pre_bt_v + (size_t)kMaxT * (size_t)hp.dt_rank;
+            }
             bool conv_gemv_fused = false;
+            bool gdn_vfy_pre_done = false;
             bool gdn_mega_done = false;
             bool gdn_recur_gn_done = false;
             const bool mega_dev_ok = !is_cpu(dev) && dev >= 0 && dev < (int)q4x_.q4_gdn_mega_.size()
@@ -3606,12 +3624,60 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                     gemv_many(dev, gq, 4, b.mixed, n_embd, tb, nblocks);
                 }
             } else if (q4x_.q4_verify_on_) {
-                // Verify: one activation quantize for the whole GDN group.
-                gemv_item gq[4] = {{&L.wqkv, QKV, hp.qkv_dim()},
-                                   {&L.wgate, Z, hp.d_inner},
-                                   {&L.ssm_beta, BETA, hp.dt_rank},
-                                   {&L.ssm_alpha, ALPHA, hp.dt_rank}};
-                gemv_many(dev, gq, 4, b.mixed, n_embd, tb, nblocks);
+                // Verify: fused M-row GEMV + conv/state/qsave/coeffs (one
+                // persistent launch) when enabled; else the shared gemv_many.
+                if (vfy_fuse_on && mode == 2 && !is_cpu(dev) && !abl_nomix && !abl_nogemv && dense_dnnl_dec
+                    && inf->n_rows == 1 && n_tok >= 2 && n_tok <= 9 && hp.conv_k == 4 && hp.d_state == 128
+                    && inf->active[0] && pre_bt_v && pre_g_v && hp.qkv_dim() == hp.n_embd * 4) {
+                    dnnl_gemm * DMF = dnnl_for(dev);
+                    const wt * ws4[4] = {&L.wqkv, &L.wgate, &L.ssm_beta, &L.ssm_alpha};
+                    const int nr4[4] = {hp.qkv_dim(), hp.d_inner, hp.dt_rank, hp.dt_rank};
+                    float * const outs4[4] = {QKV, Z, BETA, ALPHA};
+                    const void * keys4[4] = {nullptr, nullptr, nullptr, nullptr};
+                    bool ok4 = DMF != nullptr && n_embd == 2048 && hp.d_inner == 4096 && hp.dt_rank == 32;
+                    for (int qi = 0; qi < 4 && ok4; qi++) {
+                        const wt & w = *ws4[qi];
+                        if (!w.data || w.K != n_embd || (w.K % 32) != 0 || w.N != nr4[qi] || w.N <= 0) {
+                            ok4 = false;
+                            break;
+                        }
+                        keys4[qi] = dense_weight_key(dev, w);
+                        if (!keys4[qi]) {
+                            ok4 = false;
+                        }
+                    }
+                    i8_grp_seg fs[4];
+                    for (int qi = 0; qi < 4 && ok4; qi++) {
+                        const int8_t * p8 = nullptr;
+                        const uint16_t * psc = nullptr;
+                        int pK = 0, pN = 0;
+                        if (!DMF->weight_i8_group_planes(keys4[qi], &p8, &psc, &pK, &pN) || pK != n_embd
+                            || pN != nr4[qi]) {
+                            ok4 = false;
+                            break;
+                        }
+                        fs[qi] = {p8, psc, nr4[qi], outs4[qi], nr4[qi], 1.0f, nullptr};
+                    }
+                    if (ok4) {
+                        float * qs = nullptr;
+                        if ((int)dev < (int)q4x_.q4_verify_qsave_.size()
+                            && q4x_.q4_verify_qsave_[(size_t)dev] != nullptr) {
+                            qs = q4x_.q4_verify_qsave_[(size_t)dev]
+                                 + (size_t)gl * (size_t)q4x_.q4_verify_n_ * (size_t)hp.qkv_dim();
+                        }
+                        gdn_vfy_pre_done = q4_gdn_verify_pre_launch(
+                                DQ(dev), fs, b.mixed, n_tok, n_embd, ginf(dev), cs, wf32(dev, L.ssm_conv1d),
+                                CONVOUT, hp.qkv_dim(), snap, wf32(dev, L.ssm_dt), wf32(dev, L.ssm_a), pre_bt_v,
+                                pre_g_v, qs, hp.n_group, hp.rms_eps);
+                    }
+                }
+                if (!gdn_vfy_pre_done) {
+                    gemv_item gq[4] = {{&L.wqkv, QKV, hp.qkv_dim()},
+                                       {&L.wgate, Z, hp.d_inner},
+                                       {&L.ssm_beta, BETA, hp.dt_rank},
+                                       {&L.ssm_alpha, ALPHA, hp.dt_rank}};
+                    gemv_many(dev, gq, 4, b.mixed, n_embd, tb, nblocks);
+                }
             } else {
                 gemv(dev, L.wqkv, b.mixed, n_embd, QKV, hp.qkv_dim(), tb, nblocks);
                 gemv(dev, L.wgate, b.mixed, n_embd, Z, hp.d_inner, tb, nblocks);
@@ -3627,7 +3693,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             dbg_stats("z", dev, Z, (size_t)n_tok * hp.d_inner, 0);
             // MTP verify: keep this layer's raw conv taps for the k+1 rows so a
             // partial accept can rebuild the 3-token conv window exactly.
-            if (q4x_.q4_verify_on_ && (int)dev < (int)q4x_.q4_verify_qsave_.size()
+            if (!gdn_vfy_pre_done && q4x_.q4_verify_on_ && (int)dev < (int)q4x_.q4_verify_qsave_.size()
                 && q4x_.q4_verify_qsave_[(size_t)dev] != nullptr) {
                 const int cdim = hp.qkv_dim();
                 float * dst = q4x_.q4_verify_qsave_[(size_t)dev]
@@ -3640,13 +3706,29 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             }
             ph_t = ph0(dev);
             if (mode == 2) {
-                const int NCH = (n_tok + kMaxT - 1) / kMaxT;
-                be.conv_l2(QKV, cs, wf32(dev, L.ssm_conv1d), CONVOUT, ginf(dev), hp.qkv_dim(), hp.conv_k, hp.d_state,
-                           hp.n_group, hp.rms_eps, NCH, q4x_.q4_verify_on_ ? n_tok : kMaxT, 0, kMaxT, true);
-                be.conv_state_update(QKV, cs, ginf(dev), hp.qkv_dim(), hp.conv_k, NCH, 0, kMaxT, kMaxT, true, snap);
-                be.gdn(CONVOUT, ALPHA, wf32(dev, L.ssm_dt), wf32(dev, L.ssm_a), BETA, gs, ATTNPRE, ginf(dev), hp.d_state,
-                       hp.n_group, hp.dt_rank, hp.qkv_dim(), 1.0f / std::sqrt((float)hp.d_state), state_slots_, 1, 0,
-                       n_tok, n_tok, snap);
+                if (gdn_vfy_pre_done) {
+                    // The fused pre kernel already wrote the q/k-normalized
+                    // conv_out, updated the conv window and precomputed bt/g;
+                    // the recurrence only reads them (no deferred norm).
+                    const float gdn_scale = 1.0f / std::sqrt((float)hp.d_state);
+                    const bool rec_ok = gdn_verify_recur_launch(
+                            DQ(dev), CONVOUT, pre_bt_v, pre_g_v, gs, ATTNPRE, ginf(dev), hp.d_state, hp.n_group,
+                            hp.dt_rank, hp.qkv_dim(), gdn_scale, 1, 0, snap, false, hp.rms_eps, n_tok);
+                    if (!rec_ok) {
+                        gdn_launch(DQ(dev), CONVOUT, ALPHA, wf32(dev, L.ssm_dt), wf32(dev, L.ssm_a), BETA, gs,
+                                   ATTNPRE, ginf(dev), hp.d_state, hp.n_group, hp.dt_rank, hp.qkv_dim(), gdn_scale,
+                                   state_slots_, 1, 0, kMaxT, n_tok, snap, nullptr, nullptr, false, hp.rms_eps);
+                    }
+                } else {
+                    const int NCH = (n_tok + kMaxT - 1) / kMaxT;
+                    be.conv_l2(QKV, cs, wf32(dev, L.ssm_conv1d), CONVOUT, ginf(dev), hp.qkv_dim(), hp.conv_k,
+                               hp.d_state, hp.n_group, hp.rms_eps, NCH, q4x_.q4_verify_on_ ? n_tok : kMaxT, 0, kMaxT,
+                               true);
+                    be.conv_state_update(QKV, cs, ginf(dev), hp.qkv_dim(), hp.conv_k, NCH, 0, kMaxT, kMaxT, true, snap);
+                    be.gdn(CONVOUT, ALPHA, wf32(dev, L.ssm_dt), wf32(dev, L.ssm_a), BETA, gs, ATTNPRE, ginf(dev),
+                           hp.d_state, hp.n_group, hp.dt_rank, hp.qkv_dim(), 1.0f / std::sqrt((float)hp.d_state),
+                           state_slots_, 1, 0, n_tok, n_tok, snap);
+                }
             } else if (!abl_nomix && !gdn_mega_done) {
                 if (!conv_gemv_fused) {
                     if (fast_conv) {
@@ -3704,6 +3786,22 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             dbg_stats("attn_pre_gdn", dev, ATTNPRE, (size_t)n_tok * hp.d_inner, 0);
             ph_t = ph0(dev);
             bool gn_fused = gdn_mega_done || gdn_recur_gn_done;
+            if (!gn_fused && vfy_fuse_on && q4x_.q4_verify_on_ && mode == 2 && !is_cpu(dev) && dense_dnnl_dec
+                && !abl_nogemv && !abl_nomix && n_tok >= 2 && n_tok <= 9 && inf->n_rows == 1 && inf->active[0]
+                && hp.d_inner == hp.dt_rank * hp.d_state) {
+                dnnl_gemm * DGV = dnnl_for(dev);
+                const void * kgv = dense_weight_key(dev, L.ssm_out);
+                const int8_t * w8 = nullptr;
+                const uint16_t * wsc = nullptr;
+                int wk = 0, wn = 0;
+                if (DGV && kgv && DGV->weight_i8_group_planes(kgv, &w8, &wsc, &wk, &wn) && wk == hp.d_inner
+                    && wn == hp.n_embd) {
+                    i8_grp_seg sgv{w8, wsc, wn, b.block, wn, 1.0f, nullptr};
+                    gn_fused = q4_gdn_norm_quant_gemv_rows_launch(
+                            DQ(dev), sgv, ATTNPRE, Z, wf32(dev, L.ssm_norm), hp.dt_rank, hp.d_state, hp.rms_eps,
+                            true, n_tok, hp.d_inner, buf(dev).vfy_xq, buf(dev).vfy_asa);
+                }
+            }
             if (!gn_fused && fuse_gn_c && mode == 0 && n_tok == 1 && !is_cpu(dev) && dense_dnnl_dec && !abl_nogemv
                 && inf->n_rows == 1 && inf->active[0] && hp.d_inner == hp.dt_rank * hp.d_state) {
                 dnnl_gemm * DG = dnnl_for(dev);
@@ -3749,10 +3847,46 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             float * PARTD = multi ? as_[(size_t)dev].partials_dec : d_partials_dec;
             double ph_t = ph0(dev);
             if (mode == 0 || q4x_.q4_verify_on_) {
-                gemv_item ga[3] = {{&L.wq, QBUF, hp.n_head * 2 * hp.head_dim},
-                                   {&L.wk, KBUF, hp.n_head_kv * hp.head_dim},
-                                   {&L.wv, VBUF, hp.n_head_kv * hp.head_dim}};
-                gemv_many(dev, ga, 3, b.mixed, n_embd, tb, nblocks);
+                bool attn_gemv_done = false;
+                if (vfy_fuse_on && q4x_.q4_verify_on_ && mode == 2 && !is_cpu(dev) && !abl_nomix && !abl_nogemv
+                    && dense_dnnl_dec && inf->n_rows == 1 && n_tok >= 2 && n_tok <= 9 && inf->active[0]) {
+                    dnnl_gemm * DA = dnnl_for(dev);
+                    const wt * ws3[3] = {&L.wq, &L.wk, &L.wv};
+                    float * outs3[3] = {QBUF, KBUF, VBUF};
+                    const int os3[3] = {hp.n_head * 2 * hp.head_dim, hp.n_head_kv * hp.head_dim,
+                                        hp.n_head_kv * hp.head_dim};
+                    bool ok3 = DA != nullptr;
+                    i8_grp_seg as3[3];
+                    int total3 = 0;
+                    for (int i = 0; i < 3 && ok3; i++) {
+                        const wt & w = *ws3[i];
+                        if (!w.data || w.K != n_embd || (w.K % 32) != 0 || w.N != os3[i] || w.N <= 0) {
+                            ok3 = false;
+                            break;
+                        }
+                        const void * kk = dense_weight_key(dev, w);
+                        const int8_t * p8 = nullptr;
+                        const uint16_t * psc = nullptr;
+                        int pK = 0, pN = 0;
+                        if (!kk || !DA->weight_i8_group_planes(kk, &p8, &psc, &pK, &pN) || pK != n_embd
+                            || pN != w.N) {
+                            ok3 = false;
+                            break;
+                        }
+                        as3[i] = {p8, psc, w.N, outs3[i], w.N, 1.0f, nullptr};
+                        total3 += w.N;
+                    }
+                    if (ok3) {
+                        attn_gemv_done =
+                                q4_verify_i8_gemv_launch(DQ(dev), as3, 3, total3, b.mixed, n_embd, n_tok, n_embd);
+                    }
+                }
+                if (!attn_gemv_done) {
+                    gemv_item ga[3] = {{&L.wq, QBUF, hp.n_head * 2 * hp.head_dim},
+                                       {&L.wk, KBUF, hp.n_head_kv * hp.head_dim},
+                                       {&L.wv, VBUF, hp.n_head_kv * hp.head_dim}};
+                    gemv_many(dev, ga, 3, b.mixed, n_embd, tb, nblocks);
+                }
             } else {
                 gemv(dev, L.wq, b.mixed, n_embd, QBUF, hp.n_head * 2 * hp.head_dim, tb, nblocks);
                 gemv(dev, L.wk, b.mixed, n_embd, KBUF, hp.n_head_kv * hp.head_dim, tb, nblocks);
@@ -3872,7 +4006,24 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             dbg_stats("attn_gated", dev, ATTN_OUT, (size_t)n_tok * hp.n_head * hp.head_dim, 0);
             }
             ph_t = ph0(dev);
-            gemv(dev, L.wo, ATTN_OUT, hp.n_head * hp.head_dim, b.block, n_embd, tb, nblocks, true);
+            bool wo_done = false;
+            if (vfy_fuse_on && q4x_.q4_verify_on_ && mode == 2 && !is_cpu(dev) && !abl_nogemv && dense_dnnl_dec
+                && inf->n_rows == 1 && n_tok >= 2 && n_tok <= 9 && inf->active[0] && L.wo.data
+                && L.wo.K == hp.n_head * hp.head_dim && (L.wo.K % 32) == 0 && L.wo.N == n_embd) {
+                dnnl_gemm * DW = dnnl_for(dev);
+                const void * kk = dense_weight_key(dev, L.wo);
+                const int8_t * p8 = nullptr;
+                const uint16_t * psc = nullptr;
+                int pK = 0, pN = 0;
+                if (DW && kk && DW->weight_i8_group_planes(kk, &p8, &psc, &pK, &pN) && pK == L.wo.K
+                    && pN == L.wo.N) {
+                    i8_grp_seg sw{p8, psc, L.wo.N, b.block, L.wo.N, 1.0f, nullptr};
+                    wo_done = q4_verify_i8_gemv_launch(DQ(dev), &sw, 1, L.wo.N, ATTN_OUT, L.wo.K, n_tok, L.wo.K);
+                }
+            }
+            if (!wo_done) {
+                gemv(dev, L.wo, ATTN_OUT, hp.n_head * hp.head_dim, b.block, n_embd, tb, nblocks, true);
+            }
             ph1(dev, ph_t, t_ao, true);
             if (qsa_attn_dump) {
                 static const int dl = si::env::i32("PF_QSA_ATTN_LAYER", 0);
@@ -5466,6 +5617,35 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                 "[q4up] n=%d calls=%zu bytes=%.1f MiB copy=%.2f enq=%.2f wait=%.2f dma=%.2f ms (%.2f GB/s)\n", n_tok,
                 q4x_.q4_up_calls_ - up_n0, mib, cms, q4x_.q4_up_enq_ms_ - up_e0, q4x_.q4_up_wait_ms_ - up_w0, dma, rate);
     }
+    auto report_q4ph = [&]() {
+        if (!q4phase) {
+            return;
+        }
+        // The phase sum covers `rest` only; print it next to the independently
+        // measured total - t_moe so a mis-differenced timer cannot look
+        // authoritative (see the DFlash2 devspan note in AGENTS.md).
+        const double total = now_ms() - t_start;
+        const double ha = ph_ha.norm + ph_ha.lo + ph_ha.silu + ph_ha.up + ph_ha.inj + ph_ha.mix + ph_ha.comb;
+        const double hf = ph_hf.norm + ph_hf.lo + ph_hf.silu + ph_hf.up + ph_hf.inj + ph_hf.mix + ph_hf.comb;
+        const double sum = t_emb + t_ple + t_xc + t_head + ha + hf + t_gg + t_gc + t_gn + t_go + t_ag + t_ar + t_ac
+                           + t_ao;
+        const double nl = std::max(1, hp.n_layer);
+        si::logf(
+                "[q4ph] n=%d total=%.1f rest=%.1f sum=%.1f | emb=%.1f ple=%.1f xc=%.1f head=%.1f cpurest=%.1f"
+                " | hact norm=%.1f(%.2f) gemv=%.1f(%.2f) [lo=%.1f up=%.1f inj=%.1f] silu=%.1f mix=%.1f comb=%.1f"
+                " | hffn norm=%.1f(%.2f) gemv=%.1f(%.2f) [lo=%.1f up=%.1f inj=%.1f] silu=%.1f mix=%.1f comb=%.1f"
+                " | gdn%d g=%.1f(%.2f) core=%.1f(%.2f) gn=%.1f(%.2f) o=%.1f(%.2f)"
+                " | attn%d g=%.1f(%.2f) rope=%.1f(%.2f) core=%.1f(%.2f) o=%.1f(%.2f)"
+                " | gemv%d segcopy=%.1f kern=%.1f ms\n",
+                n_tok, total, total - t_moe, sum, t_emb, t_ple, t_xc, t_head, t_cpu_rest, ph_ha.norm,
+                ph_ha.norm / nl, ph_ha.lo + ph_ha.up + ph_ha.inj, (ph_ha.lo + ph_ha.up + ph_ha.inj) / nl, ph_ha.lo,
+                ph_ha.up, ph_ha.inj, ph_ha.silu, ph_ha.mix, ph_ha.comb, ph_hf.norm, ph_hf.norm / nl,
+                ph_hf.lo + ph_hf.up + ph_hf.inj, (ph_hf.lo + ph_hf.up + ph_hf.inj) / nl, ph_hf.lo, ph_hf.up, ph_hf.inj,
+                ph_hf.silu, ph_hf.mix, ph_hf.comb, n_gdn_l, t_gg, t_gg / std::max(1, n_gdn_l), t_gc,
+                t_gc / std::max(1, n_gdn_l), t_gn, t_gn / std::max(1, n_gdn_l), t_go, t_go / std::max(1, n_gdn_l),
+                n_attn_l, t_ag, t_ag / std::max(1, n_attn_l), t_ar, t_ar / std::max(1, n_attn_l), t_ac,
+                t_ac / std::max(1, n_attn_l), t_ao, t_ao / std::max(1, n_attn_l), n_gemv_calls, t_segc, t_gemvk);
+    };
     if (!with_head) {
         // The per-row MTP verify head reads device 0's residual stream, so a
         // split map must hand the final layer's residual over even when the
@@ -5499,6 +5679,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                 be_of(0).synchronize();
             }
         }
+        report_q4ph();
         print_qsa();
         restore_res_ptrs();
         return;
@@ -5822,32 +6003,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                 n_tok, hc_ms[0], hc_n[0], hc_ms[1], hc_n[1], hc_ms[2], hc_n[2], hc_ms[3], hc_n[3], hc_ms[4],
                 hc_n[4], hc_ms[0] + hc_ms[1] + hc_ms[2] + hc_ms[3] + hc_ms[4]);
     }
-    if (q4phase) {
-        // The phase sum covers `rest` only; print it next to the independently
-        // measured total - t_moe so a mis-differenced timer cannot look
-        // authoritative (see the DFlash2 devspan note in AGENTS.md).
-        const double total = now_ms() - t_start;
-        const double ha = ph_ha.norm + ph_ha.lo + ph_ha.silu + ph_ha.up + ph_ha.inj + ph_ha.mix + ph_ha.comb;
-        const double hf = ph_hf.norm + ph_hf.lo + ph_hf.silu + ph_hf.up + ph_hf.inj + ph_hf.mix + ph_hf.comb;
-        const double sum = t_emb + t_ple + t_xc + t_head + ha + hf + t_gg + t_gc + t_gn + t_go + t_ag + t_ar + t_ac
-                           + t_ao;
-        const double nl = std::max(1, hp.n_layer);
-        si::logf(
-                "[q4ph] n=%d total=%.1f rest=%.1f sum=%.1f | emb=%.1f ple=%.1f xc=%.1f head=%.1f cpurest=%.1f"
-                " | hact norm=%.1f(%.2f) gemv=%.1f(%.2f) [lo=%.1f up=%.1f inj=%.1f] silu=%.1f mix=%.1f comb=%.1f"
-                " | hffn norm=%.1f(%.2f) gemv=%.1f(%.2f) [lo=%.1f up=%.1f inj=%.1f] silu=%.1f mix=%.1f comb=%.1f"
-                " | gdn%d g=%.1f(%.2f) core=%.1f(%.2f) gn=%.1f(%.2f) o=%.1f(%.2f)"
-                " | attn%d g=%.1f(%.2f) rope=%.1f(%.2f) core=%.1f(%.2f) o=%.1f(%.2f)"
-                " | gemv%d segcopy=%.1f kern=%.1f ms\n",
-                n_tok, total, total - t_moe, sum, t_emb, t_ple, t_xc, t_head, t_cpu_rest, ph_ha.norm,
-                ph_ha.norm / nl, ph_ha.lo + ph_ha.up + ph_ha.inj, (ph_ha.lo + ph_ha.up + ph_ha.inj) / nl, ph_ha.lo,
-                ph_ha.up, ph_ha.inj, ph_ha.silu, ph_ha.mix, ph_ha.comb, ph_hf.norm, ph_hf.norm / nl,
-                ph_hf.lo + ph_hf.up + ph_hf.inj, (ph_hf.lo + ph_hf.up + ph_hf.inj) / nl, ph_hf.lo, ph_hf.up, ph_hf.inj,
-                ph_hf.silu, ph_hf.mix, ph_hf.comb, n_gdn_l, t_gg, t_gg / std::max(1, n_gdn_l), t_gc,
-                t_gc / std::max(1, n_gdn_l), t_gn, t_gn / std::max(1, n_gdn_l), t_go, t_go / std::max(1, n_gdn_l),
-                n_attn_l, t_ag, t_ag / std::max(1, n_attn_l), t_ar, t_ar / std::max(1, n_attn_l), t_ac,
-                t_ac / std::max(1, n_attn_l), t_ao, t_ao / std::max(1, n_attn_l), n_gemv_calls, t_segc, t_gemvk);
-    }
+    report_q4ph();
     restore_res_ptrs();
 }
 

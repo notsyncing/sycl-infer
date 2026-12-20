@@ -95,22 +95,27 @@ void conv_state_update_launch(queue & q, const float * qkv_raw, float * conv_sta
             return;
         }
         float * cstate = conv_state + (size_t)info->slot[rr] * 3 * conv_dim;
-        const float old1 = cstate[(size_t)1 * conv_dim + i];
-        const float old2 = cstate[(size_t)2 * conv_dim + i];
         // Absolute token index of the newest value; the two older taps come from
         // this forward's qkv_raw when it holds contiguous rows (mode 2, i.e.
         // last_row_only), which is also what makes a *partial* last row correct:
         // a row shorter than conv_k-1 must reach back into the previous row
-        // instead of the (not yet updated) state.
+        // instead of the (not yet updated) state.  The state row holding a
+        // relative tap p < 0 is (p + 3); the old code always read row 1 for the
+        // v0 fallback, which was right only for a one-token row (p = -2) and
+        // corrupted the window for a two-token MTP verify (p = -1 -> row 2).
         const int base = rr * tpb;
-        const int a = base + n - 1;
-        const float v2 = qkv_raw[(size_t)a * conv_dim + i];
-        const int a1 = a - 1;
-        const float v1 = (a1 >= base) ? qkv_raw[(size_t)a1 * conv_dim + i]
-                                      : ((last_row_only && a1 >= 0) ? qkv_raw[(size_t)a1 * conv_dim + i] : old2);
-        const int a0 = a - 2;
-        const float v0 = (a0 >= base) ? qkv_raw[(size_t)a0 * conv_dim + i]
-                                      : ((last_row_only && a0 >= 0) ? qkv_raw[(size_t)a0 * conv_dim + i] : old1);
+        auto tap = [&](int rel) -> float {
+            if (rel >= 0) {
+                return qkv_raw[(size_t)(base + rel) * conv_dim + i];
+            }
+            if (last_row_only && base + rel >= 0) {
+                return qkv_raw[(size_t)(base + rel) * conv_dim + i];
+            }
+            return cstate[(size_t)(rel + 3) * conv_dim + i];
+        };
+        const float v0 = tap(n - 3);
+        const float v1 = tap(n - 2);
+        const float v2 = tap(n - 1);
         if ((!last_row_only || is_last) && !info->mtp_dry) {
             cstate[(size_t)0 * conv_dim + i] = v0;
             cstate[(size_t)1 * conv_dim + i] = v1;

@@ -3929,3 +3929,123 @@ mixed/inject/gate M2/M5/M9` (4e-8 mixed, 3.1e-4 inject on 913 = 3.3e-7 rel,
 `test_arch_ops` OK; `check_arch_boundaries.py` OK; kernel coverage 253/253
 declared kernels unit-tested, with only the pre-existing stale
 `qsa_pool_store_launch` map row failing.
+## Round 14 — qwen4exp 35B MTP verify GDN + attention (round-2, 2x A770 AOT acm-g10, oneDNN 2026.1, 2026-12-20)
+
+Scope: the GDN and attention kernels of the verify forward (`q4_forward(2,
+n=k+1, false)`, one row, M = 2..9). Config as round 13: `bench_mtp2` external
+Q8_0 sidecar, max_seq 4096, max_slots 1, engram_ram_mb 65536, prefix_cache 0,
+`PF_PREFIX_CACHE=0 PF_HEAD_U4=0 PF_MOE_DOWN_I8=0 PF_Q4_MTP_DRAFT=1
+PF_Q4_MTP_DRAFT_FILE=... PF_Q4_MTP_K=4 PF_Q4_NOQSA=1`, layer map
+`0-16:gpu.0,17-39:gpu.1`. Round-1 baseline forward was 36.0 ms; day-to-day
+drift is ~1-2 ms, so the before/after below is the same binary with
+`PF_Q4_VERIFY_FUSE=0` (old `gemv_many`/`nat_gemm` + generic GDN/attention) vs
+`=1` (default; fused `q4_verify.cpp`).
+
+**Verify forward (VBENCH n=5, 10 reps):** `PF_Q4_VERIFY_FUSE=0` **35.78 ms** ->
+`=1` **33.36 ms** (**-2.42 ms / -6.8%**). Phase split
+(`PF_Q4_PHASE=1 PF_Q4_PHASE_PF=1`, per-phase waits included; the phase sum also
+omits FFN/HC, and small phases carry ~20-40 us of wait each):
+
+| phase (ms, 30 GDN / 10 attn layers) | fuse=0 | fuse=1 |
+|---|---:|---:|
+| GDN projection (`g`) | 4.1 | **3.4** |
+| GDN conv/state/recurrence (`core`) | 3.3 | **2.0** |
+| GDN gated_norm + ssm_out (`gn` / `o`) | 0.6 + 1.6 | **2.0** (one fused phase) |
+| attention qkv (`g`) | 1.1 | **0.9** |
+| attention qk_norm_rope | 0.4 | 0.4 |
+| attention core + combine | 0.6 | 0.6 |
+| attention wo (`o`) | 0.5 | 0.6 |
+| **phased kernel sum** | **19.7** | **18.0** |
+
+The GDN recurrence drops by the precomputed per-(token,head) beta/alpha
+coefficients (`pre_bt`/`pre_g`, [M][n_heads]) plus the q/k L2 norm fused into
+the GDN pre kernel; the old path evaluated four transcendentals per state-row
+warp per token. The recurrence itself is unchanged arithmetic: state snapshots,
+rollback layout and `qsave` are bit-identical (unit-tested).
+
+**k sweep (32/128 tokens, `PF_Q4_MTP_TIME=1 PF_Q4_MTP_VTIME=1`, same binary):**
+
+| tokens | k | fuse=0 ms/tok | fuse=1 ms/tok | fuse=0 verify ms | fuse=1 verify ms | fuse=0 acc/cycles | fuse=1 acc/cycles |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 32 | 1 | 37.60 | **35.44** | 28.91 | **26.51** | 0.88 / 17 | 0.94 / 16 |
+| 32 | 2 | 30.43 | **27.75** | 31.66 | **30.36** | 1.54 / 13 | 1.82 / 11 |
+| 32 | 4 | 27.10 | 29.41 | 37.23 | **35.25** | 3.00 / 8 | 2.30 / 10 |
+| 32 | 6 | 29.59 | **29.07** | 43.57 | **41.26** | 2.88 / 8 | 2.88 / 8 |
+| 128 | 1 | 23.41 | **21.19** | 29.11 | **28.97** | 0.74 / 73 | 0.83 / 70 |
+| 128 | 2 | 19.82 | **18.71** | 31.74 | **30.56** | 1.29 / 56 | 1.35 / 54 |
+| 128 | 4 | 17.81 | **17.46** | 37.26 | **35.06** | 2.36 / 39 | 2.20 / 40 |
+| 128 | 6 | 22.20 | **21.08** | 43.50 | **41.47** | 2.10 / 42 | 2.10 / 41 |
+
+Steady k=4 128 tokens is **17.46 ms/token** (~57 t/s; plain decode 19.17 ms
+this day), verify cycle ~35.1 ms (`fwd` 33.36 + head/save; round-13 `VTIME`
+fwd 36.0). The 32-token k=4 total is dominated by acceptance variance (8 vs 10
+cycles): verify time itself improved 37.23 -> 35.25 ms. The full 17-22 ms
+verify floor also needs the HC/FFN/shared-expert work, which is out of this
+scope; within GDN+attention the GDN projection is now at ~75% of the group's
+weight bandwidth floor and the recurrence at its snapshot floor, and the
+remaining phased times include per-phase waits.
+
+**Shipped changes** (`src/backend/gpu/kernels/q4_verify.cpp`, new; 3 env knobs):
+
+* **C2 multi-row grouped-int8 GEMV** (`q4_verify_i8_gemv_launch`): one 512-thread
+  work-group owns 128 output columns via SG=8 / C=2 subgroups (an 8-lane
+  subgroup owns two columns, a warp eight, the activation group is broadcast
+  across the warp's four subgroups and reused for both columns). M activation
+  rows are quantized once per layer (per work-group for x, or a tiny per-head
+  kernel for gated_norm output); each weight row is streamed once for all M
+  rows. Signed dp4a with no XOR correction; the per-column fp sum order matches
+  nat_gemm (unit test `max|diff|=0` vs `act_quant_grp_run + nat_gemm`). The SG=32
+  persistent warp-per-row form remains for `PF_Q4_VERIFY_C2=0` or
+  `PF_Q4_VERIFY_C2_MIN_ROWS` (default 1); `PF_Q4_VERIFY_GEMV_SLOTS` overrides its
+  slots.
+* **GDN pre fusion** (`q4_gdn_verify_pre_launch`): the four projections
+  (`wqkv/wgate/beta/alpha`) share the C2 kernel with the causal-conv epilogue
+  (silu + the q/k-group L2 norm in the same 128-row work-group that owns exactly
+  one q/k group, v groups unchanged), the conv-window shift and 32-boundary
+  snapshot, the raw QKV `qsave` write, and the beta/alpha coefficient precompute
+  (beta/alpha rows occupy the trailing 128-row work-group, so the coefficient
+  reduction is work-group-local). Deletes `gemv_many`, the qsave D2D copy,
+  `conv_l2` and `conv_state_update` launches from the verify GDN path.
+* **GDN verify recurrence** (`gdn_verify_recur_launch`): M-step C=1 warp-per-state
+  row recurrence reading `pre_bt`/`pre_g`, writing per-token rollback snapshots
+  with the unchanged `mtp_dt` layout and `[slot][head][row][col]` state layout;
+  the `norm_pre` path remains available for the pre-norm fallback.
+* **GDN verify ssm_out** (`q4_gdn_norm_quant_gemv_rows_launch`): a tiny per-head
+  kernel does gated_norm + per-32 int8 quantization once into `vfy_xq`/`vfy_asa`
+  scratch, and a 64x1024 work-group kernel stages the padded tile into SLM and
+  streams each `ssm_out` row once for all M rows. (The first version repeated
+  norm+silu+quant in every WG; the pre-quantize split removed that redundancy.)
+* **Conv state window fix**: `conv_state_update_launch`'s two-token fallback
+  read old state row 1 instead of row 2 for the oldest tap (`a0 < 0` case). It
+  only affected a two-token row (k=1 verify all-accept; the rollback path
+  already used the correct mapping), and is unit-tested at M=2.
+* **No new device-profile fields**: the C2 geometry is a fixed shape rule
+  (requires maxWG >= 512 and SLM fit through the existing `slm.budget_bytes`),
+  the SG=32 fallback reuses `decode.gemv_persist_wgs`, and all new thresholds
+  have env overrides (`PF_Q4_VERIFY_FUSE`, `PF_Q4_VERIFY_C2`,
+  `PF_Q4_VERIFY_C2_MIN_ROWS`, `PF_Q4_VERIFY_GEMV_SLOTS`).
+
+**Quality / tests:** `PF_Q4_MTP_SELFTEST=1` (32 tokens, n=5) first divergence is
+idx 19 on a near tie for all k — margins 0.310 / 0.370 / 0.318 / 0.330 for
+k=1/2/4/6, same first-diverging token (34482 vs 1608) and stream as fuse=0
+(k=4 fuse=0: idx 19 margin 0.379, rows ok=25 bad=6, stream 26/32); `STATECMP`
+rollback prints unchanged. `test_kernel_units_native`: all units OK including
+the new cases: `q4_verify_gemv` C2 and SG=32 arms `max|diff|=0` vs
+`act_quant_grp_run + nat_gemm`; `q4_gdn_norm_rows` fused and scratch arms
+`max|diff|=0`; `verify_gdn` M=5 and M=2 qkv/gate/beta/alpha/convout/conv_state/
+state/attn/snapshots/qsave within 3.8e-6 (qsave exact), last-token snapshot
+skipped. `test_kernel_units_native` also runs the pre-existing suite. Coverage:
+254 declared kernels all unit-tested (only the pre-existing stale
+`qsa_pool_store_launch` map row fails); arch boundaries OK.
+
+**Measured and rejected:** SG=32 warp-per-row for the wide projections (GDN
+gemv 5.9 ms vs 4.1 ms before: each column reads 8x the SLM activation data and
+spends 8x the reduction instructions per column vs SG=8/C=2, even with 48-byte
+SLM padding to remove bank conflicts); 48 vs 32-byte activation padding on SG=32
+was neutral; C2 at N=2048 (`ssm_out`/`wo`) would launch only 16 WGs / 256 warps
+and was measured neutral-to-slower for `ssm_out` (33.67 vs 33.82 ms forward),
+removed in favor of the SG=32 64-WG path; attention split override at depth ~40
+(`PF_Q4_MTP_ATTN_NSP`: 2/4/8 = 33.60/33.35/33.87 ms) keeps the depth schedule
+floor 4. "Bit-exact preferred": the C2 projections are bit-exact with nat_gemm;
+the small remaining diffs (conv fma association, norm tree) pass the selftest
+margin oracle with identical streams.

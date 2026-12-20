@@ -701,6 +701,53 @@ bool q4_gdn_norm_quant_gemv_launch(sycl::queue & q, const i8_grp_seg & seg, cons
                                    const float * weight, int n_heads, int head_dim, float eps, bool sigmoid_gate,
                                    int K);
 
+// ---- qwen4exp MTP verify (M = 2..9 rows) fused kernels (q4_verify.cpp) ----
+// Multi-row form of the fast grouped-int8 GEMV: quantizes the M activation
+// rows once and streams each weight row once for all M outputs.  One launch
+// covers up to four segments sharing K (attention q/w/k/v; wo is a single
+// segment).  Default: SG=8/C=2/TX=512 (same per-column fp order as nat_gemm,
+// signed dp4a without XOR correction); a SG=32 persistent warp-per-row form is
+// kept for PF_Q4_VERIFY_C2=0 or rows below PF_Q4_VERIFY_C2_MIN_ROWS.  Returns
+// false without launching when M is outside 2..9, a segment is invalid, or the
+// SLM tile does not fit the card (caller keeps the gemv_many/nat_gemm path).
+bool q4_verify_i8_gemv_launch(sycl::queue & q, const i8_grp_seg * segs, int n_segs, int total_rows, const float * x,
+                              int x_stride, int M, int K);
+// GDN verify pre-token-mixer fusion: SG=8/C=2 grid (128 rows per 512-thread
+// work-group; qkv and gate rows must be multiples of 128 and the beta/alpha
+// rows fit in the trailing work-group) for the four-segment grouped-int8 GEMV
+// (wqkv, wgate, ssm_beta, ssm_alpha) with the causal-conv epilogue (silu, then
+// the q/k-group L2 norm using n_k_heads/norm_eps; v groups unchanged), the
+// conv-window shift/checkpoint snapshot, the raw QKV qsave copy and the
+// per-(token,head) beta/alpha coefficient precompute folded in.  conv_k must be
+// 4; conv_dim == segs[0].n_rows.  Returns false outside that geometry.  The
+// conv_out it writes is already normalized: gdn_verify_recur_launch must be
+// called with norm_pre=false.
+bool q4_gdn_verify_pre_launch(sycl::queue & q, const i8_grp_seg * segs, const float * x, int M, int K,
+                              const step_info * info, float * conv_state, const float * conv_w, float * conv_out,
+                              int conv_dim, pc_snap snap, const float * dt_bias, const float * ssm_a, float * pre_bt,
+                              float * pre_g, float * qsave, int n_k_heads, float norm_eps);
+// GDN verify recurrence for M consecutive positions (M = 2..9) at the 35B
+// geometry (head_dim 128).  Reads precomputed bt/g from pre_bt/pre_g laid out
+// [m][n_heads], applies the deferred q/k L2 norm when norm_pre (the
+// association tree of gdn_conv_launch/gdn_kernel), writes the per-token state
+// snapshots for rollback (mtp_dt layout) and the per-token attn output.
+// Bit-identical to gdn_launch with the same inputs.
+bool gdn_verify_recur_launch(sycl::queue & q, const float * conv_out, const float * pre_bt, const float * pre_g,
+                             float * state, float * attn_out, const step_info * info, int head_dim, int n_k_heads,
+                             int n_heads, int conv_dim, float scale, int n_rows, int tpb_arg, pc_snap snap,
+                             bool norm_pre, float norm_eps, int M);
+// GDN verify gated-norm + activation quantize + grouped-int8 ssm_out GEMV for
+// M rows: one 1024-thread work-group per 32 output rows, phase 1 computes the
+// per-head RMSNorm + sigmoid(z) gate and the per-32 int8 quantization into SLM
+// (bit-identical to gated_norm_launch + act_quant_grp_launch), phase 2 streams
+// the ssm_out weight row once for all M rows.  When xq_tmp/asa_tmp scratch is
+// supplied, a tiny per-head kernel does the norm/quant once per layer and each
+// work-group stages the padded SLM tile from it.  M = 2..9; returns false when
+// the geometry/SLM tile is out of scope.
+bool q4_gdn_norm_quant_gemv_rows_launch(sycl::queue & q, const i8_grp_seg & seg, const float * attn, const float * z,
+                                        const float * weight, int n_heads, int head_dim, float eps, bool sigmoid_gate,
+                                        int M, int K, int8_t * xq_tmp = nullptr, uint16_t * asa_tmp = nullptr);
+
 void q4_repeat_launch(sycl::queue & q, const float * emb, float * residual, int n_tok, int n_embd, int hc);
 
 // ---------------------------------------------------------------------------
