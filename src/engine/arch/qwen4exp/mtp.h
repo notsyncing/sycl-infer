@@ -174,6 +174,22 @@ struct q4_mtp_gpu_state {
     std::string cache_key;
 
     std::vector<float> h_emb, h_enorm, h_cat, h_hprev;
+    // Device-resident draft chain: the draft's NextN input is assembled on
+    // `dev` from a pinned enorm(emb(tok)) row and hprev = the previous draft
+    // residual already resident in `res` (no per-step residual D2H/H2D and no
+    // host cat copy).  What the captured draft command graph reads at replay:
+    // info_dev (pos/tokens updated through pinned h_fields), emb_norm_dev and
+    // the dedicated stable descriptor ring gsegs/hgsegs.
+    step_info * info_dev = nullptr;
+    int32_t * h_fields = nullptr;    // pinned host: [0]=pos, [1]=token id
+    float * emb_norm_dev = nullptr;  // [n_embd] on `dev`
+    float * h_emb_norm = nullptr;    // pinned host [n_embd]
+    float * h_prev_stage = nullptr;  // pinned host [hc_dim] residual crossing
+    gemv_seg * gsegs = nullptr;      // device descriptor array for the chain
+    gemv_seg * hgsegs = nullptr;     // pinned host mirror (stable after capture)
+    int gseg_cap = 0, gseg_used = 0;
+    void * graphs = nullptr;         // opaque q4_mtp_draft_graphs
+    bool chain_ok = false;
     // same-state reference snapshots (selftest / proofs)
     std::vector<std::vector<float>> sv_gdn, sv_conv;
     std::vector<float> sv_ple_hist;

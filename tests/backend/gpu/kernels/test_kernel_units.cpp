@@ -334,6 +334,37 @@ static void test_q4_hc(queue & q) {
     free(d_r, q); free(d_s, q); free(d_e, q); free(d_rep, q);
 }
 
+static void test_q4_mtp_cat(queue & q) {
+    const int hc = 4, n_embd = 65; // tail width, not a multiple of 256
+    const float eps = 1e-6f;
+    std::vector<float> emb((size_t)n_embd), hn((size_t)hc * n_embd), hp((size_t)hc * n_embd);
+    for (int i = 0; i < n_embd; i++) emb[(size_t)i] = rnd(i + 1);
+    for (size_t i = 0; i < hn.size(); i++) hn[i] = 0.5f + 0.1f * (float)(i % 7);
+    for (size_t i = 0; i < hp.size(); i++) hp[i] = rnd((int)i + 900);
+    float * d_emb = dev<float>(q, emb.size()), *d_hn = dev<float>(q, hn.size()), *d_hp = dev<float>(q, hp.size());
+    float * d_cat = dev<float>(q, (size_t)hc * 2 * n_embd);
+    up(q, d_emb, emb);
+    up(q, d_hn, hn);
+    up(q, d_hp, hp);
+    q4_mtp_cat_launch(q, d_emb, d_hp, d_hn, d_cat, hc, n_embd, eps);
+    std::vector<float> got((size_t)hc * 2 * n_embd, -7.f);
+    down(q, got, d_cat);
+    double ss = 0.0;
+    for (float v : hp) ss += (double)v * v;
+    const float rms = (float)(1.0 / std::sqrt(ss / (double)(hc * n_embd) + (double)eps));
+    std::vector<float> exp(got.size(), 0.f);
+    for (int s = 0; s < hc; s++) {
+        for (int i = 0; i < n_embd; i++) {
+            const size_t base = (size_t)s * 2 * (size_t)n_embd;
+            exp[base + (size_t)i] = emb[(size_t)i];
+            exp[base + (size_t)n_embd + (size_t)i] = hp[(size_t)s * n_embd + (size_t)i] * rms *
+                                                      hn[(size_t)s * n_embd + (size_t)i];
+        }
+    }
+    check_f32("q4_mtp_cat_launch", got, exp, 1e-4, 1e-3);
+    free(d_emb, q); free(d_hn, q); free(d_hp, q); free(d_cat, q);
+}
+
 // ---------------------------------------------------------------------------
 static void test_q4_gemv(queue & q) {
     const int K = 40, N = 3, n_tok = 2;
@@ -2017,6 +2048,7 @@ int main() {
         test_copy_row(q);
         test_gated_norm(q);
         test_q4_hc(q);
+        test_q4_mtp_cat(q);
         test_q4_gemv(q);
         test_q4_hc_fused(q);
         test_q4_hc_up_mix_inject(q);

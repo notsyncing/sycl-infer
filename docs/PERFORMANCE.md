@@ -4170,3 +4170,176 @@ OOM in `mtp.cpp` init) at 24.52 ms/token and is not competitive.
 * `python3 ci/check_arch_boundaries.py` clean; `ci/check_kernel_coverage.py`
   250/250 declared kernels unit-tested, with only the pre-existing stale
   `qsa_pool_store_launch` row (not declared) failing as recorded.
+
+## Round 3 — qwen4exp 35B MTP orchestration, draft chain and prompt staging (2x A770 AOT acm-g10, oneDNN 2026.1, 2026-12-20)
+
+Scope: the MTP request path rather than the verify kernels — prompt prefill and
+draft prefix staging, the draft's residual/step chain and command graph, the
+verify split-head/readout overlap, and the per-cycle residual/argmax handling.
+Measured on 2x Arc A770 16 GB, AOT Release `acm-g10`, oneDNN 2026.1, external
+Q8_0 sidecar `mtp-Qwen4-35B-A3B-Q8_0.gguf`, model
+`Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf`, map
+`0-16:gpu.0,17-39:gpu.1`, `max_seq=4096 max_slots=1 engram_ram_mb=65536
+prefix_cache=0`, env `PF_PREFIX_CACHE=0 PF_HEAD_U4=0 PF_MOE_DOWN_I8=0
+PF_Q4_MTP_DRAFT=1 PF_Q4_MTP_DRAFT_FILE=<sidecar> PF_Q4_MTP_K=4 PF_Q4_NOQSA=1
+PF_Q4_MTP_TIME=1`, harness `dev/bench_mtp2.cpp` and a same-process A/B harness
+`dev/bench_mtp_ab.cpp`.  The box was shared with sibling builds during the
+sweeps (load average 2-25), so the steady per-cycle numbers and the paired A/B
+are the load-independent figures; 1 ms class host overheads were visibly
+inflated under CPU load (which is also where the command-graph path wins most).
+
+**Same-map before/after (k=4, 128 tokens, one process per cell; our map's
+prompt stream has cycles 46, mean_acc 1.85; the parent baseline's 17.60 ms/token
+cell uses the `0-19` map's cycles-39/mean_acc-2.31 stream).**
+
+| phase (ms, k=4 128 tok) | before | after |
+|---|---:|---:|
+| total | 2592.2 (20.25 ms/tok) | **2158.3 (16.86 ms/tok)** |
+| prompt prefill (29 tok) | ~518 (29 single-token decode forwards) | **142.2** (29 tok chunked prefill, warm; ~215 cold first request) |
+| prompt draft staging (29 commits) | 28.0 | **11.6** (0.40 ms/token; trimmed KV producer) |
+| draft init (cold sidecar upload) | ~175 | **169.1** (warm cache 0.3) |
+| first-token head fetch | 0.6 | 0.6 (device greedy argmax; avoids 993 KB D2H) |
+| steady cycle | 40.51 | **39.89** |
+| - draft (k=4, 4 steps) | 7.77 (1.94/step) | **7.55 (1.89/step)** |
+| - verify (save+fwd+head) | 32.20 | **32.01** |
+| - rollback enqueue | 0.30 | **0.26** |
+| - residual stage | 0.33 | **0.06** |
+
+The warm/cold prefill difference (~142 vs ~215 ms) is the first forward after
+load warming page/weight caches; the chunked path itself is identical.  On the
+same cell the parent's merged-HEAD baseline (2253 ms, 17.60 ms/token, cycles 39)
+loses the same ~434 ms of prompt/staging/residual overhead plus the smaller
+cycle gains: the savings are independent of the acceptance-dependent cycle count.
+`PF_Q4_MTP_TIME=1` now prints the end-to-end split
+(`prompt=.. prefill=.. (fwd=.. cap=..) head=.. init=.. stage=.. cycles=.. total=..`).
+
+**What changed**
+
+* **Chunked prompt prefill by default** (`PF_Q4_MTP_CHUNKED_PREFILL`, now
+  default 1; `=0` restores the token-by-token decode capture): capture each
+  position's trunk HC residual from the model's own prefill — mode-2 rows in
+  `kMaxT=32` multiples (internal chunk 1024), then a mode-1 tail — instead of
+  running `nprompt` single-token decode forwards (~18-20 ms each).  The captured
+  rows come from `q4b_[0].res` on device 0 after the chunk's handoff; long
+  prompts loop over the internal 1024 chunk and the tail with the full prompt
+  vector and the correct `start` offset.  Prompt 29 tok: 518 -> 142 ms warm
+  (~215 ms cold/cache-miss first request); 98-token prompt: 312 ms; 898-token
+  prompt: 1010 ms (890 tok/s) with all 898 residuals captured.  The chunked
+  state matches the plain `generate` prefill (the old token-by-token path
+  differed at near-ties from plain prefill), so the emitted stream changes only
+  at near-ties relative to the old MTP capture; `PF_Q4_MTP_SELFTEST=1` stays a
+  near-tie (idx 19) and `PF_Q4_MTP_CHAIN=0/1` outputs are hash-identical.
+* **Draft prefix commit runs only the KV-producing prefix** (`q4_mtp_gpu_commit`):
+  a commit only needs the draft attention K/V at `pos`, which depend on
+  `eh_proj([enorm(emb(tok)); hnorm(h_prev)])`, the HC attention mixer and
+  q/k/v + `qk_norm_rope`; the attention output, FFN/MoE, HC head and draft head
+  are dead for a commit.  Staging drops from 28.0 -> 11.6 ms on a 29-token
+  prompt and 0.96 -> 0.32 ms/token on the 898-token prompt (288 ms), with
+  acceptance unchanged (`test_q4exp_mtp_accept`: 71.2% overall, commit
+  0.34 ms/step over 124 commits).
+* **Device-resident draft chain + SYCL command graph**
+  (`PF_Q4_MTP_CHAIN`, default 1; `PF_Q4_MTP_CHAIN_GRAPH`, default 1): each
+  draft step's h_prev is the previous draft residual already in `st.res` (no
+  per-step 32 KB residual D2H/H2D and no host `cat` copy).  A new kernel
+  `q4_mtp_cat_launch` (unit-tested, `test_kernel_units` max|diff| 1.19e-7)
+  assembles `cat` on the draft device from the pinned `enorm(emb(tok))` row and
+  `st.res`.  The fixed-shape draft block (input prep -> eh_proj -> HC
+  attn/attention -> HC ffn/MoE -> nextn hc_head) is recorded once per attention
+  split count (`nsp` from the depth schedule) as a command graph whose copy
+  nodes read pinned step fields (`pos`, `tok`) and the 8 KiB norm row; the
+  descriptor ring `gsegs/hgsegs` is dedicated and stable.  A capture failure
+  disables only the graph and falls back to direct device-input launches
+  (tested `PF_Q4_MTP_CHAIN_GRAPH=0`).  Captured graphs persist in the cached
+  draft state; capture is a one-time ~3-5 ms on the first request of a cold
+  state.  The split LM head readout stays direct (both cards' half stores);
+  its `hout` staging overlaps the upper-half head and uses event waits instead
+  of queue drains.  Under the loaded box A/B, chain graph 8.53 ms/cycle vs
+  legacy 11.27 ms/cycle for k=4 (host launch contention); on a quiet box the
+  chain is ~0.2-0.5 ms/cycle faster and identical in output hash.
+* **Cycle residual staging and verify split-head overlap**: the next cycle's
+  `h_prev` is copied from device 0's `b.res[j]` through a pinned buffer into
+  device 1's `st.res` (0.33 -> 0.06 ms/cycle); rollback/statecmp are untouched.
+  The verify split head now queues device 0's stage copy, quantize,
+  `rows_multi` and argmax immediately, overlaps them with the device-1 hout
+  copy, and waits only the two 4-byte argmax copies (VTIME head 1.55 -> 1.45 ms
+  quiet).  The first greedy token uses `engine::fetch_greedy_argmax(0)` instead
+  of the 993 KB `run_head` D2H (callers asking for `first_logits` or
+  `PF_DUMP_Q4LOG` keep `run_head`).
+* **No new device-profile fields**: all knobs are runtime/run switches
+  (`PF_Q4_MTP_CHAIN`, `PF_Q4_MTP_CHAIN_GRAPH`, `PF_Q4_MTP_CHAIN_TIME`,
+  `PF_Q4_MTP_CHUNKED_PREFILL`); `test_dev_profile`/`test_model_profile`/
+  `test_arch_ops` pass unchanged.
+
+**k sweep (separate process per cell, `PF_Q4_MTP_TIME=1`, `bench_mtp2`; k=4
+cell runs plain first so its prefill is warm 142 ms while the others pay the
+cold ~210 ms first prefill — compare cycles/steady cycle rather than total at
+32 tokens):**
+
+| tokens | k | ms/tok | cycles | mean_acc | draft/cyc | verify/cyc | roll/cyc | resid/cyc | cyc ms |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 32 | 1 | 25.94 | 16 | 0.94 | 2.01 | 23.91 | 0.03 | 0.06 | 26.01 |
+| 32 | 2 | 25.78 | 13 | 1.54 | 3.86 | 27.91 | 0.13 | 0.06 | 31.95 |
+| 32 | 4 | 22.38 | 10 | 2.30 | 7.32 | 32.18 | 0.23 | 0.06 | 39.79 |
+| 32 | 6 | 25.41 | 8 | 2.88 | 11.05 | 38.70 | 0.26 | 0.10 | 50.11 |
+| 32 | 8 | 22.64 | 5 | 5.20 | 14.71 | 47.94 | 0.19 | 0.08 | 62.91 |
+| 128 | 1 | 17.59 | 71 | 0.79 | 1.94 | 23.93 | 0.09 | 0.06 | 26.02 |
+| 128 | 2 | 16.35 | 53 | 1.40 | 3.80 | 27.71 | 0.16 | 0.06 | 31.73 |
+| 128 | 4 | 16.86 | 46 | 1.85 | 7.55 | 32.01 | 0.26 | 0.06 | 39.89 |
+| 128 | 6 | 19.04 | 41 | 2.12 | 11.26 | 38.45 | 0.31 | 0.09 | 50.12 |
+| 128 | 8 | 24.21 | 42 | 2.05 | 15.11 | 48.56 | 0.35 | 0.08 | 64.10 |
+| 512 | 1 | 15.30 | 280 | 0.82 | 2.21 | 24.18 | 0.07 | 0.06 | 26.52 |
+| 512 | 2 | 15.23 | 223 | 1.30 | 4.44 | 28.43 | 0.20 | 0.06 | 33.14 |
+| 512 | 4 | 13.75 | 161 | 2.19 | 8.73 | 32.68 | 0.24 | 0.06 | 41.72 |
+| 512 | 6 | 17.36 | 160 | 2.21 | 13.26 | 39.26 | 0.33 | 0.08 | 52.93 |
+| 512 | 8 | 22.02 | 164 | 2.13 | 17.60 | 48.32 | 0.36 | 0.08 | 66.35 |
+
+Plain k=4 128 tokens on this map was 2451.9 ms (19.16 ms/token, prefill
+included); 512 tokens plain 9389.3 ms (18.34 ms/token), k=4 7039.0 ms
+(13.75 ms/token) -> 1.33x.  k=8 runs with the kMaxVerifyRows=9 buffers and no
+regression at k=1..6; its draft/cycle grows with the 8 draft steps and its
+verification rows.  Draft cost grows mildly with depth (7.55 -> 8.73 ms/cycle
+at 128 -> 512 tokens) as the draft attention scans more keys; the draft
+attention split schedule was left unchanged (forcing nsp 4/8 at 256 tokens was
+within noise, and the graph is keyed per nsp so a future schedule change needs
+no extra state).
+
+**Quality / tests**
+
+* `PF_Q4_MTP_SELFTEST=1` k=4 32 tokens (final build): first divergence at
+  emitted idx 19, margin 0.236 (a near tie, < 2; baseline 0.268-0.301);
+  `rows ok=25 bad=6 (near-tie<2: 4, max|margin|=9.12) | stream 26/32`.  k=8 32
+  tokens: idx 19 margin 0.295, ok=25 bad=6, near-tie 4, max|margin|=10.07,
+  stream 26/32.  `PF_Q4_MTP_STATECMP=1` j=2: gdn=0.171242 conv=4.53669
+  ple=12.5876, conv d0 row 1.90735e-06 (rollback path unchanged; values shift
+  with the chunked-prefill state, conv d0 unchanged).
+* `PF_Q4_MTP_CHAIN=0` vs `1` and long prompts (98 and 898 tokens) produce
+  hash-identical outputs; `PF_Q4_MTP_CHUNKED_PREFILL=0` keeps the old capture
+  path; `PF_Q4_MTP_CACHE=0` k=8 selftest passes and frees the draft state/graph.
+* `test_kernel_units`: all units OK (new `q4_mtp_cat_launch` n=520,
+  max|diff| 1.192e-7); `test_q4exp_mtp_accept` (128 tok, sidecar, GPU draft):
+  79/111 = 71.2% (step 0/1/2/3 = 71.4/78.6/60.7/74.1%), GPU commit 0.34 ms/step;
+  `test_gpu_stages`, `test_gpu_vs_ref`, `test_forward`,
+  `test_decode_vs_prefill`, `test_sched` all OK on the 0.8B model;
+  `test_dev_profile`, `test_model_profile`, `test_arch_ops` OK;
+  `ci/check_arch_boundaries.py` clean; `ci/check_kernel_coverage.py` 258/258
+  declared kernels covered (only the pre-existing stale `qsa_pool_store_launch`
+  row fails).
+
+**Rejected / risks (measured or structural):**
+
+* Direct chain launches without the command graph (`PF_Q4_MTP_CHAIN_GRAPH=0`)
+  were slower under host CPU contention (11.4 vs 8.5 ms draft/cycle at k=4)
+  and equal when quiet; kept as the fallback, not the default.  The graph
+  capture costs ~3-5 ms once per cold state and is cached with the sidecar state.
+* Fixed draft attention split counts (4/8) at 256 tokens showed no draft gain
+  outside noise; the depth schedule is unchanged.
+* First-token device argmax is ~neutral in ms (the one-WG argmax kernel vs the
+  pinned-logits D2H + host scan) but removes the 993 KB transfer and the host
+  scan under CPU load; callers needing logits keep `run_head`.
+* Prompt staging is trimmed to the KV producer, not batched into multi-token
+  draft commits: the remaining 0.32-0.40 ms/token is the serial draft block on
+  one device; batching would need a multi-token draft block/attention path.
+* `PF_Q4_MTP_CHUNKED_PREFILL=0` restores the old single-token capture, which is
+  only for A/B: it pays ~18-20 ms per prompt token and differs from the plain
+  prefill at near-ties.
+

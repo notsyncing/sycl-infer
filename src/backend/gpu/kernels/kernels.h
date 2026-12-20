@@ -522,6 +522,12 @@ void gdn_head_launch(sycl::queue & q, const float * qkv_raw, float * conv_state,
 // mixer's output is one n_embd-wide token vector.
 sycl::event q4_hc_norm_launch(sycl::queue & q, const float * x, const float * w, float * out, int n_tok, int n_embd,
                               int hc, float eps);
+// MTP draft (qwen4exp) NextN input assembly: cat[s] = [emb_norm;
+// hprev_s * rms_global(hprev) * hnorm_s] for every stream s, with one RMS
+// statistic over the whole hc*n_embd hprev residual (the same formula as the
+// host draft path's hnorm).  One work-group.
+void q4_mtp_cat_launch(sycl::queue & q, const float * emb_norm, const float * hprev, const float * hnorm, float * cat,
+                       int hc, int n_embd, float eps);
 sycl::event q4_hc_mix_launch(sycl::queue & q, const float * xn, const float * gate, float * mixed, int n_tok,
                              int n_embd, int hc);
 sycl::event q4_hc_combine_launch(sycl::queue & q, float * residual, const float * block_out, const float * inject,

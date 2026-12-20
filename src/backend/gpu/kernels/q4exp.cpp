@@ -843,6 +843,41 @@ sycl::event q4_hc_norm_launch(queue & q, const float * x, const float * w, float
     return hc_norm_impl<256>(q, x, w, out, n_tok, n_embd, hc, eps);
 }
 
+void q4_mtp_cat_launch(queue & q, const float * emb_norm, const float * hprev, const float * hnorm, float * cat,
+                       int hc, int n_embd, float eps) {
+    const int hc_dim = hc * n_embd;
+    constexpr int kWG = 256;
+    q.submit([&](handler & h) {
+        local_accessor<float, 1> red((size_t)kWG, h);
+        h.parallel_for(nd_range<1>((size_t)kWG, (size_t)kWG), [=](nd_item<1> it) {
+            const int tid = (int)it.get_local_id(0);
+            float ss = 0.f;
+            for (int i = tid; i < hc_dim; i += kWG) {
+                const float v = hprev[i];
+                ss += v * v;
+            }
+            red[(size_t)tid] = ss;
+            it.barrier();
+            for (int off = kWG / 2; off > 0; off >>= 1) {
+                if (tid < off) {
+                    red[(size_t)tid] += red[(size_t)(tid + off)];
+                }
+                it.barrier();
+            }
+            const float rms = 1.0f / sycl::sqrt(red[0] / (float)hc_dim + eps);
+            for (int i = tid; i < n_embd; i += kWG) {
+                for (int s = 0; s < hc; s++) {
+                    const size_t base = (size_t)s * 2 * (size_t)n_embd;
+                    cat[base + (size_t)i] = emb_norm[i];
+                    cat[base + (size_t)n_embd + (size_t)i] =
+                        hprev[(size_t)s * (size_t)n_embd + (size_t)i] * rms *
+                        hnorm[(size_t)s * (size_t)n_embd + (size_t)i];
+                }
+            }
+        });
+    });
+}
+
 sycl::event q4_hc_mix_launch(queue & q, const float * xn, const float * gate, float * mixed, int n_tok, int n_embd,
                              int hc) {
     return q.parallel_for(range<2>((size_t)n_tok, (size_t)n_embd), [=](id<2> id) {
