@@ -111,8 +111,10 @@ void engine::q4_alloc() {
         // one per dt_rank head for the single token; the offset below separates
         // the two halves.  Sizing 2*R*dt_rank was R-times too large.
         b.gdn_bg = F((size_t)2 * (size_t)std::max(1, hp.dt_rank));
-        b.hc_xq = (int8_t *)dev_alloc_on((int)d, (size_t)hc_dim);
-        b.hc_asa = (uint16_t *)dev_alloc_on((int)d, (size_t)(hc_dim / 32) * sizeof(uint16_t));
+        // kMaxB rows: MTP verify (2..9 rows) runs combine_norm_quant into these
+        // for the following M-row HC down; single-token decode uses rows 0.
+        b.hc_xq = (int8_t *)dev_alloc_on((int)d, (size_t)kMaxB * hc_dim);
+        b.hc_asa = (uint16_t *)dev_alloc_on((int)d, (size_t)kMaxB * (hc_dim / 32) * sizeof(uint16_t));
         // One barrier/scratch slot per (layer, sublayer): 64 uint32 each.
         b.hc_coop_bar = (uint32_t *)dev_alloc_on((int)d, (size_t)hp.n_layer * 2 * 64 * sizeof(uint32_t));
         const bool cpu_part = multi_dev ? (dev_kind_[(size_t)d] == 1) : cpu_mode;
@@ -152,6 +154,9 @@ void engine::q4_alloc() {
     q4x_.q4_hc_coop_wgs_.assign((size_t)nd0, 0);
     q4x_.q4_hc_coop_on_.assign((size_t)nd0, 0);
     q4x_.q4_hc_coop_comb_on_.assign((size_t)nd0, 0);
+    q4x_.q4_vfy_hc_up_.assign((size_t)nd0, 0);
+    q4x_.q4_vfy_shared_gu_nc_.assign((size_t)nd0, 0);
+    q4x_.q4_vfy_shared_dn_nc_.assign((size_t)nd0, 0);
     for (int d = 0; d < nd0; d++) {
         sycl::queue & qs = dev_queue(d);
         const si::dev::profile & dpr = si::dev::for_queue(qs);
@@ -207,6 +212,16 @@ void engine::q4_alloc() {
         q4x_.q4_nsp_min_[(size_t)d] = si::env::i32("PF_Q4_ATTN_NSP_MIN", dpr.attn.dec_nsp_min);
         q4x_.q4_nsp_pf_[(size_t)d] = si::env::i32("PF_Q4_ATTN_NSP_PF", 1);
         q4x_.q4_attn_dec_ns_[(size_t)d] = si::env::i32("PF_Q4_ATTN_DEC_NS", 0);
+        {
+            const char * egu = si::env::str("PF_Q4_VFY_SHARED_GU_NC");
+            const char * edn = si::env::str("PF_Q4_VFY_SHARED_DN_NC");
+            q4x_.q4_vfy_shared_gu_nc_[(size_t)d] =
+                    egu ? std::atoi(egu) : dpr.shape.vfy_shared_gu_nc;
+            q4x_.q4_vfy_shared_dn_nc_[(size_t)d] =
+                    edn ? std::atoi(edn) : dpr.shape.vfy_shared_dn_nc;
+            q4x_.q4_vfy_hc_up_[(size_t)d] =
+                    si::dev::profile_flag(qs, "PF_Q4_VFY_HC_UP", dpr.decode.vfy_hc_up != 0) ? 1 : 0;
+        }
     }
     // Preconvert each Q8_0 HC inject weight ([hc][hc_dim], 4x8192 on the 35B)
     // to an F32 device store once.  The decode fused HC tail then runs the
@@ -2551,9 +2566,19 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                 int wk = 0, wn = 0;
                 if (DF && kf && DF->weight_i8_group_planes(kf, &w8, &wsc, &wk, &wn) && wk == hc_dim && wn == lowr
                     && w8 && wsc) {
-                    act_view v = DF->quantize(b.xn, nullptr, hc_dim, 0, n_tok, hc_dim, false);
-                    const int8_t * xq = DF->act_grp_data(v);
-                    const uint16_t * asa = DF->act_grp_scales(v);
+                    const int8_t * xq = nullptr;
+                    const uint16_t * asa = nullptr;
+                    if (hcq_armed && b.hc_xq && b.hc_asa) {
+                        // combine_norm_quant already produced this sublayer's
+                        // activation in b.hc_xq/asa (M rows contiguous).
+                        xq = b.hc_xq;
+                        asa = b.hc_asa;
+                        if (d < (int)hc_q_ready.size()) hc_q_ready[(size_t)d] = 0;
+                    } else {
+                        act_view v = DF->quantize(b.xn, nullptr, hc_dim, 0, n_tok, hc_dim, false);
+                        xq = DF->act_grp_data(v);
+                        asa = DF->act_grp_scales(v);
+                    }
                     if (xq && asa
                         && q4_hc_down_quant_rows_launch(DQ(d), xq, asa, w8, down_sc_t, b.lo, n_tok, hc_dim, lowr,
                                                         inv_hc)) {
@@ -2595,6 +2620,11 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             } else if (hcq_armed && d >= 0 && d < (int)hc_q_ready.size()) {
                 hc_q_ready[(size_t)d] = 0;
             }
+            if (q4x_.q4_verify_on_ && mode != 0 && d >= 0 && d < (int)hc_q_ready.size()) {
+                // The prequantized activation (if any) belongs to this sublayer
+                // only; a fallback down must not leave it armed for the next.
+                hc_q_ready[(size_t)d] = 0;
+            }
             if (!down_silu_fused) {
                 gemv(d, H.down, b.xn, hc_dim, b.lo, lowr, tb, nblocks);
             }
@@ -2626,7 +2656,26 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
         // (q4_hc_up_mix_inject_launch), specialized for the 35B geometry
         // (hc 4, low-rank 256).  =0 restores the old up + inject/mix launches.
         bool hc_up_fused = false;
-        if (!is_cpu(d) && fuse_hcm && mode == 0 && n_tok == 1 && dense_dnnl_dec && !abl_nogemv && hcfuse
+        if (!is_cpu(d) && q4x_.q4_verify_on_ && mode != 0 && n_tok >= 2 && n_tok <= 9 && hcfuse && dense_dnnl_dec
+            && !abl_nogemv && hc == 4 && lowr == 256 && n_embd == 2048 && hc_dim == 8192 && H.up.K == lowr
+            && H.up.N == hc_dim && H.inject.type == 8 && H.inject.K == hc_dim && H.inject.N == hc && inj_f32
+            && d >= 0 && d < (int)q4x_.q4_vfy_hc_up_.size() && q4x_.q4_vfy_hc_up_[(size_t)d] != 0) {
+            // M-row verify tail: quantize lo + up + mix + inject in one launch
+            // (the 4-stream up weight is read once for all M rows).
+            dnnl_gemm * DF = dnnl_for(d);
+            const void * key = dense_weight_key(d, H.up);
+            const int8_t * w8 = nullptr;
+            const uint16_t * wsc = nullptr;
+            int wk = 0, wn = 0;
+            float * gate_dst = q4dbg ? b.gate : nullptr;
+            if (DF && key && (((uintptr_t)inj_f32 & 15) == 0) && (((uintptr_t)b.xn & 15) == 0)
+                && DF->weight_i8_group_planes(key, &w8, &wsc, &wk, &wn) && wk == lowr && wn == hc_dim && w8 && wsc
+                && q4_hc_up_mix_verify_launch(DQ(d), b.lo, w8, wsc, hc_dim, inj_f32, H.inject.K, H.inject.N, b.xn,
+                                              b.inj, b.mixed, gate_dst, n_tok, n_embd, hc)) {
+                hc_up_fused = true;
+            }
+        }
+        if (!hc_up_fused && !is_cpu(d) && fuse_hcm && mode == 0 && n_tok == 1 && dense_dnnl_dec && !abl_nogemv && hcfuse
             && hc == 4 && lowr == 256 && (n_embd % 16) == 0 && H.up.K == lowr && H.up.N == hc_dim
             && H.inject.K == hc_dim && H.inject.N == hc
             && si::dev::wg_clamped_for_queue(DQ(d), 512) >= 512) {
@@ -2776,6 +2825,23 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             cpu_q4_hc_combine(b.res, b.block, inject, nullptr, n_tok, n_embd, hc);
         } else if (fuse_hcn && next_norm_w && xn_ready) {
             bool hcq_done = false;
+            // MTP verify: produce both the normalized xn and its per-32 group
+            // quantization in one launch for the M-row HC down that follows
+            // (same output as the later D->quantize of b.xn, one launch less).
+            if (!is_cpu(d) && q4x_.q4_verify_on_ && mode != 0 && n_tok >= 2 && n_tok <= 9 && hc == 4 && n_embd == 2048
+                && (hc_dim % 32) == 0 && b.hc_xq && b.hc_asa && d >= 0 && d < (int)q4x_.q4_vfy_hc_up_.size()
+                && q4x_.q4_vfy_hc_up_[(size_t)d] != 0) {
+                sycl::event e = q4_hc_combine_norm_quant_launch(DQ(d), b.res, b.block, inject, wf32(d, next_norm_w),
+                                                                b.xn, b.hc_xq, b.hc_asa, n_tok, n_embd, hc,
+                                                                hp.rms_eps);
+                if (hctime) {
+                    hc_evs.emplace_back(3, e);
+                }
+                if (hc_q_ready.size() > (size_t)d) {
+                    hc_q_ready[(size_t)d] = 1;
+                }
+                hcq_done = true;
+            }
             if (q4_hcq_on.size() > (size_t)d && q4_hcq_on[(size_t)d] && next_down && mode == 0 && n_tok == 1
                 && dense_dnnl_dec && !abl_nogemv && hc == 4 && n_embd == 2048 && (hc_dim % 32) == 0 && b.hc_xq
                 && b.hc_asa) {
@@ -2949,6 +3015,31 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                            && !D->has_weight_k5(L.ffn_up.data) && !D->has_weight_cb4(L.ffn_up.data)
                            && !D->has_weight_w4(L.ffn_down.data) && !D->has_weight_k5(L.ffn_down.data)
                            && !D->has_weight_cb4(L.ffn_down.data);
+        // MTP verify (M = 2..9 rows): the M-row fused shared kernels quantize
+        // the activation once, run gate+up (silu*up -> compact h) and down in
+        // two launches instead of 3 nat GEMMs + 2 quantizers.  Disabled per
+        // card by shape.vfy_shared_gu_nc/dn_nc (0) or PF_Q4_VFY_SHARED_*_NC=0.
+        if (!ok && !gateup_done && q4x_.q4_verify_on_ && ntok >= 2 && ntok <= 9 && plain && !i8_nogemv_c && d >= 0
+            && d < (int)q4x_.q4_vfy_shared_gu_nc_.size() && q4x_.q4_vfy_shared_gu_nc_[(size_t)d] > 0
+            && q4x_.q4_vfy_shared_dn_nc_[(size_t)d] > 0 && hp.n_embd == 2048 && hp.n_ff == 512) {
+            const int8_t * gw8 = nullptr;
+            const uint16_t * gwsc = nullptr;
+            const int8_t * uw8 = nullptr;
+            const uint16_t * uwsc = nullptr;
+            const int8_t * dw8 = nullptr;
+            const uint16_t * dwsc = nullptr;
+            int gK = 0, gN = 0, uK = 0, uN = 0, dK = 0, dN = 0;
+            if (D->weight_i8_group_planes(L.ffn_gate.data, &gw8, &gwsc, &gK, &gN)
+                && D->weight_i8_group_planes(L.ffn_up.data, &uw8, &uwsc, &uK, &uN)
+                && D->weight_i8_group_planes(L.ffn_down.data, &dw8, &dwsc, &dK, &dN) && gw8 && gwsc && uw8
+                && uwsc && dw8 && dwsc && gK == 2048 && uK == 2048 && dK == 512 && gN == 512 && uN == 512
+                && dN == 2048
+                && q4_shared_gateup_verify_launch(DQ(d), mixed, gw8, gwsc, uw8, uwsc, A.sh, ntok,
+                                                  q4x_.q4_vfy_shared_gu_nc_[(size_t)d], hp.n_embd, hp.n_ff)) {
+                ok = q4_shared_down_verify_launch(DQ(d), A.sh, dw8, dwsc, A.shout, ntok,
+                                                  q4x_.q4_vfy_shared_dn_nc_[(size_t)d], hp.n_ff, hp.n_embd);
+            }
+        }
         if (shfuse && ntok == 1 && plain && !i8_nogemv_c) {            bool gu_ok = gateup_done;
             if (!gu_ok) {
                 const void * k2[2] = {L.ffn_gate.data, L.ffn_up.data};

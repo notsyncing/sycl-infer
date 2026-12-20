@@ -222,6 +222,7 @@ add_library(sycl_infer_core STATIC
     src/backend/gpu/kernels/ds41_ops.cpp
     src/backend/gpu/kernels/at.cpp
     src/backend/gpu/kernels/q4exp.cpp
+    src/backend/gpu/kernels/q4_verify.cpp
     src/backend/gpu/kernels/q4_ple.cpp
     src/backend/gpu/kernels/q4_mixer.cpp
     # model: GGUF loading, weights, tokenizer

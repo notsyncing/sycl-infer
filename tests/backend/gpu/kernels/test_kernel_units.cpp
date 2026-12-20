@@ -1773,6 +1773,243 @@ static void test_gdn_single(queue & q) {
     free(d_st, q); free(d_out, q);
 }
 
+
+// ---------------------------------------------------------------------------
+static void host_quant_grp(const std::vector<float> & x, int M, int K, std::vector<int8_t> & xq,
+                           std::vector<uint16_t> & asa) {
+    const int ng = K / 32;
+    xq.assign((size_t)M * K, 0);
+    asa.assign((size_t)M * ng, 0);
+    for (int m = 0; m < M; m++) {
+        for (int g = 0; g < ng; g++) {
+            float mx = 0.f;
+            for (int i = 0; i < 32; i++) {
+                mx = std::fmax(mx, std::fabs(x[(size_t)m * K + (size_t)g * 32 + i]));
+            }
+            const float sc = mx > 0.f ? mx / 127.0f : 1.0f;
+            for (int i = 0; i < 32; i++) {
+                const int qi = (int)std::round(x[(size_t)m * K + (size_t)g * 32 + i] / sc);
+                xq[(size_t)m * K + (size_t)g * 32 + i] =
+                        (int8_t)std::max(-127, std::min(127, qi));
+            }
+            sycl::half hsc(sc);
+            uint16_t bits;
+            std::memcpy(&bits, &hsc, sizeof(bits));
+            asa[(size_t)m * ng + g] = bits;
+        }
+    }
+}
+
+static void test_q4_vfy_shared(queue & q) {
+    // MTP-verify M-row shared expert (35B: gate/up K=2048,N=512; down K=512,
+    // N=2048): fused per-32 activation quantization + signed-dp4a GEMMs.
+    const int Mlist[3] = {2, 5, 9};
+    const int H = 2048, FF = 512;
+    std::vector<int8_t> gw((size_t)FF * H), uw((size_t)FF * H), dw((size_t)H * FF);
+    std::vector<uint16_t> gsc((size_t)(H / 32) * FF), usc((size_t)(H / 32) * FF), dsc((size_t)(FF / 32) * H);
+    for (size_t i = 0; i < gw.size(); i++) gw[i] = (int8_t)(int)(rnd((int)i + 11, 96.f));
+    for (size_t i = 0; i < uw.size(); i++) uw[i] = (int8_t)(int)(rnd((int)i + 1011, 96.f));
+    for (size_t i = 0; i < dw.size(); i++) dw[i] = (int8_t)(int)(rnd((int)i + 2011, 96.f));
+    for (size_t i = 0; i < gsc.size(); i++) gsc[i] = ggml_float_to_half(0.0010f + 0.0002f * (float)(i % 7));
+    for (size_t i = 0; i < usc.size(); i++) usc[i] = ggml_float_to_half(0.0010f + 0.0002f * (float)(i % 5));
+    for (size_t i = 0; i < dsc.size(); i++) dsc[i] = ggml_float_to_half(0.0010f + 0.0002f * (float)(i % 9));
+    int8_t * d_gw = dev<int8_t>(q, gw.size());
+    int8_t * d_uw = dev<int8_t>(q, uw.size());
+    int8_t * d_dw = dev<int8_t>(q, dw.size());
+    uint16_t * d_gsc = dev<uint16_t>(q, gsc.size());
+    uint16_t * d_usc = dev<uint16_t>(q, usc.size());
+    uint16_t * d_dsc = dev<uint16_t>(q, dsc.size());
+    up(q, d_gw, gw); up(q, d_uw, uw); up(q, d_dw, dw);
+    up(q, d_gsc, gsc); up(q, d_usc, usc); up(q, d_dsc, dsc);
+    const int dnc = q.get_device().get_info<sycl::info::device::max_work_group_size>() >= 1024 ? 32 : 16;
+    for (int mi = 0; mi < 3; mi++) {
+        const int M = Mlist[mi];
+        std::vector<float> x((size_t)M * H);
+        for (size_t i = 0; i < x.size(); i++) x[i] = rnd((int)i + 700 + M * 13, 1.0f);
+        std::vector<int8_t> xq_h;
+        std::vector<uint16_t> asa_h;
+        host_quant_grp(x, M, H, xq_h, asa_h);
+        // reference gate/up from the same quantized activation
+        std::vector<float> h_ref((size_t)M * FF);
+        for (int m = 0; m < M; m++) {
+            for (int n = 0; n < FF; n++) {
+                float tg = 0.f, tu = 0.f;
+                for (int g = 0; g < H / 32; g++) {
+                    int32_t qg = 0, qu = 0;
+                    for (int i = 0; i < 32; i++) {
+                        const int k = g * 32 + i;
+                        const int32_t xv = xq_h[(size_t)m * H + k];
+                        qg += xv * (int32_t)gw[(size_t)n * H + k];
+                        qu += xv * (int32_t)uw[(size_t)n * H + k];
+                    }
+                    const float asa = ggml_half_to_float(asa_h[(size_t)m * (H / 32) + g]);
+                    tg += asa * ggml_half_to_float(gsc[(size_t)g * FF + n]) * (float)qg;
+                    tu += asa * ggml_half_to_float(usc[(size_t)g * FF + n]) * (float)qu;
+                }
+                h_ref[(size_t)m * FF + n] = silu_(tg) * tu;
+            }
+        }
+        float * d_x = dev<float>(q, x.size());
+        float * d_h = dev<float>(q, (size_t)M * FF);
+        float * d_out = dev<float>(q, (size_t)M * H);
+        up(q, d_x, x);
+        const bool gu = q4_shared_gateup_verify_launch(q, d_x, d_gw, d_gsc, d_uw, d_usc, d_h, M, 4, H, FF);
+        std::vector<float> got_h((size_t)M * FF);
+        q.wait();
+        down(q, got_h, d_h);
+        char name[48];
+        std::snprintf(name, sizeof(name), "q4_vfy_shared h M%d", M);
+        if (!gu) {
+            fail(name, "launcher declined geometry");
+        } else {
+            check_f32(name, got_h, h_ref, 2e-4, 1e-3);
+        }
+        // down reference from the kernel's own h (isolates the down kernel)
+        std::vector<int8_t> hq;
+        std::vector<uint16_t> hasa;
+        host_quant_grp(got_h, M, FF, hq, hasa);
+        std::vector<float> out_ref((size_t)M * H);
+        for (int m = 0; m < M; m++) {
+            for (int n = 0; n < H; n++) {
+                float tot = 0.f;
+                for (int g = 0; g < FF / 32; g++) {
+                    int32_t qd = 0;
+                    for (int i = 0; i < 32; i++) {
+                        const int k = g * 32 + i;
+                        qd += (int32_t)hq[(size_t)m * FF + k] * (int32_t)dw[(size_t)n * FF + k];
+                    }
+                    tot += ggml_half_to_float(hasa[(size_t)m * (FF / 32) + g])
+                           * ggml_half_to_float(dsc[(size_t)g * H + n]) * (float)qd;
+                }
+                out_ref[(size_t)m * H + n] = tot;
+            }
+        }
+        const bool dn = q4_shared_down_verify_launch(q, d_h, d_dw, d_dsc, d_out, M, dnc, FF, H);
+        std::vector<float> got_out((size_t)M * H);
+        q.wait();
+        down(q, got_out, d_out);
+        std::snprintf(name, sizeof(name), "q4_vfy_shared down M%d", M);
+        if (!dn) {
+            fail(name, "launcher declined geometry");
+        } else {
+            check_f32(name, got_out, out_ref, 2e-4, 1e-3);
+        }
+        free(d_x, q); free(d_h, q); free(d_out, q);
+    }
+    // outside the geometry the launchers decline (no launch)
+    float * d_f = dev<float>(q, (size_t)9 * H);
+    bool bad = q4_shared_gateup_verify_launch(q, d_f, d_gw, d_gsc, d_uw, d_usc, d_f, 1, 4, H, FF)
+               || q4_shared_gateup_verify_launch(q, d_f, d_gw, d_gsc, d_uw, d_usc, d_f, 5, 3, H, FF)
+               || q4_shared_gateup_verify_launch(q, d_f, d_gw, d_gsc, d_uw, d_usc, d_f, 5, 4, 2560, FF)
+               || q4_shared_down_verify_launch(q, d_f, d_dw, d_dsc, d_f, 10, dnc, FF, H)
+               || q4_shared_down_verify_launch(q, d_f, d_dw, d_dsc, d_f, 5, 0, FF, H)
+               || q4_shared_down_verify_launch(q, d_f, d_dw, d_dsc, d_f, 5, 8, 256, 512);
+    if (bad) {
+        fail("q4_vfy_shared geom", "accepted unsupported shape");
+    } else {
+        std::printf("%-32s %s\n", "q4_vfy_shared geom", "OK");
+    }
+    free(d_f, q);
+    free(d_gw, q); free(d_uw, q); free(d_dw, q);
+    free(d_gsc, q); free(d_usc, q); free(d_dsc, q);
+}
+
+static void test_q4_vfy_hc(queue & q) {
+    // MTP-verify M-row HC tail: quantize lo (K=256) + 4-stream up (N=8192) +
+    // stream mix + F32 inject (K=8192,N=4).
+    const int Mlist[3] = {2, 5, 9};
+    const int H = 2048, HC = 4, K = 256, D = H * HC;
+    std::vector<int8_t> upw((size_t)D * K);
+    std::vector<uint16_t> upsc((size_t)(K / 32) * D);
+    for (size_t i = 0; i < upw.size(); i++) upw[i] = (int8_t)(int)(rnd((int)i + 31, 96.f));
+    for (size_t i = 0; i < upsc.size(); i++) upsc[i] = ggml_float_to_half(0.0015f + 0.0002f * (float)(i % 7));
+    std::vector<float> iw((size_t)HC * D), xn((size_t)9 * D);
+    for (size_t i = 0; i < iw.size(); i++) iw[i] = rnd((int)i + 91, 0.5f);
+    for (auto & v : xn) v = rnd((int)(&v - xn.data()) + 501, 1.0f);
+    int8_t * d_upw = dev<int8_t>(q, upw.size());
+    uint16_t * d_upsc = dev<uint16_t>(q, upsc.size());
+    float * d_iw = dev<float>(q, iw.size());
+    float * d_xn = dev<float>(q, xn.size());
+    up(q, d_upw, upw); up(q, d_upsc, upsc); up(q, d_iw, iw); up(q, d_xn, xn);
+    for (int mi = 0; mi < 3; mi++) {
+        const int M = Mlist[mi];
+        std::vector<float> lo((size_t)M * K);
+        for (size_t i = 0; i < lo.size(); i++) lo[i] = rnd((int)i + 61 + M * 17, 1.0f);
+        std::vector<int8_t> loq;
+        std::vector<uint16_t> loasa;
+        host_quant_grp(lo, M, K, loq, loasa);
+        std::vector<float> mixed_ref((size_t)M * H), inj_ref((size_t)M * HC), gate_ref((size_t)M * D);
+        for (int m = 0; m < M; m++) {
+            for (int s = 0; s < HC; s++) {
+                for (int c = 0; c < H; c++) {
+                    const int row = s * H + c;
+                    float tot = 0.f;
+                    for (int g = 0; g < K / 32; g++) {
+                        int32_t qd = 0;
+                        for (int i = 0; i < 32; i++) {
+                            qd += (int32_t)loq[(size_t)m * K + g * 32 + i]
+                                  * (int32_t)upw[(size_t)row * K + g * 32 + i];
+                        }
+                        tot += ggml_half_to_float(loasa[(size_t)m * (K / 32) + g])
+                               * ggml_half_to_float(upsc[(size_t)g * D + row]) * (float)qd;
+                    }
+                    gate_ref[((size_t)m * HC + s) * H + c] = tot;
+                }
+            }
+            for (int c = 0; c < H; c++) {
+                float a = 0.f;
+                for (int s = 0; s < HC; s++) {
+                    a += xn[((size_t)m * HC + s) * H + c]
+                         * sigmoid_(gate_ref[((size_t)m * HC + s) * H + c]);
+                }
+                mixed_ref[(size_t)m * H + c] = a / (float)HC;
+            }
+            for (int r = 0; r < HC; r++) {
+                float a = 0.f;
+                for (int k = 0; k < D; k++) a += iw[(size_t)r * D + k] * xn[(size_t)m * D + k];
+                inj_ref[(size_t)m * HC + r] = a;
+            }
+        }
+        float * d_lo = dev<float>(q, lo.size());
+        float * d_mixed = dev<float>(q, (size_t)M * H);
+        float * d_inj = dev<float>(q, (size_t)M * HC);
+        float * d_gate = dev<float>(q, (size_t)M * D);
+        up(q, d_lo, lo);
+        const bool ok = q4_hc_up_mix_verify_launch(q, d_lo, d_upw, d_upsc, D, d_iw, D, HC, d_xn, d_inj, d_mixed,
+                                                   d_gate, M, H, HC);
+        std::vector<float> got_mixed((size_t)M * H), got_inj((size_t)M * HC), got_gate((size_t)M * D);
+        q.wait();
+        down(q, got_mixed, d_mixed);
+        down(q, got_inj, d_inj);
+        down(q, got_gate, d_gate);
+        char name[48];
+        std::snprintf(name, sizeof(name), "q4_vfy_hc mixed M%d", M);
+        if (!ok) {
+            fail(name, "launcher declined geometry");
+        } else {
+            check_f32(name, got_mixed, mixed_ref, 3e-4, 1e-3);
+            std::snprintf(name, sizeof(name), "q4_vfy_hc inject M%d", M);
+            check_f32(name, got_inj, inj_ref, 2e-4, 1e-3);
+            std::snprintf(name, sizeof(name), "q4_vfy_hc gate M%d", M);
+            check_f32(name, got_gate, gate_ref, 2e-4, 1e-3);
+        }
+        free(d_lo, q); free(d_mixed, q); free(d_inj, q); free(d_gate, q);
+    }
+    bool bad = q4_hc_up_mix_verify_launch(q, d_iw, d_upw, d_upsc, D, d_iw, D, HC, d_xn, d_xn, d_xn, nullptr, 1, H, HC)
+               || q4_hc_up_mix_verify_launch(q, d_iw, d_upw, d_upsc, D, d_iw, D, HC, d_xn, d_xn, d_xn, nullptr, 5,
+                                             2560, HC)
+               || q4_hc_up_mix_verify_launch(q, d_iw, d_upw, d_upsc, D, d_iw, 1024, HC, d_xn, d_xn, d_xn, nullptr, 5,
+                                             H, HC)
+               || q4_hc_up_mix_verify_launch(q, d_iw, nullptr, d_upsc, D, d_iw, D, HC, d_xn, d_xn, d_xn, nullptr, 5,
+                                             H, HC);
+    if (bad) {
+        fail("q4_vfy_hc geom", "accepted unsupported shape");
+    } else {
+        std::printf("%-32s %s\n", "q4_vfy_hc geom", "OK");
+    }
+    free(d_upw, q); free(d_upsc, q); free(d_iw, q); free(d_xn, q);
+}
+
 int main() {
     try {
         queue q{sycl::gpu_selector_v, sycl::property::queue::in_order()};
@@ -1786,6 +2023,8 @@ int main() {
         test_q4_hc_combine_down(q);
         test_q4_hc_prequant(q);
         test_q4_hc_down_rows(q);
+        test_q4_vfy_shared(q);
+        test_q4_vfy_hc(q);
         test_q4_hc_sublayer_coop(q);
         test_embed_launch(q);
         test_gdn_single(q);

@@ -73,7 +73,8 @@ static void expect_int(const char * what, int got, int want) {
 static void profile_values(const char * who, const dev::profile & p, int row_gemv = 0, int tiled = 0,
                            int gu_tile = 0, int dn_tile = 128, int qfuse = 0, int vit_tile = 70,
                            int grp_bn = 64, int dpas_expert = 0, int tiled_wide = 0, int ple_device = 1,
-                           int desc_ring = 1, int trust_free_mem = 1, int u4_bank = 1) {
+                           int desc_ring = 1, int trust_free_mem = 1, int u4_bank = 1, int vfy_hc = 0,
+                           int vfy_gu = 0, int vfy_dn = 0) {
     expect_int((std::string(who) + " moe.cfg_gate").c_str(), p.moe.cfg_gate, 43);
     expect_int((std::string(who) + " moe.cfg_down").c_str(), p.moe.cfg_down, 43);
     // 0 is the measured value: "auto" picks one row per expert for a
@@ -120,8 +121,10 @@ static void profile_values(const char * who, const dev::profile & p, int row_gem
                 p.moe.upload_ring, p.moe.pf_wmin);
         g_fail++;
     }
+    expect_int((std::string(who) + " decode.vfy_hc_up").c_str(), p.decode.vfy_hc_up, vfy_hc);
+    expect_int((std::string(who) + " shape.vfy_shared_gu_nc").c_str(), p.shape.vfy_shared_gu_nc, vfy_gu);
+    expect_int((std::string(who) + " shape.vfy_shared_dn_nc").c_str(), p.shape.vfy_shared_dn_nc, vfy_dn);
 }
-
 
 // Round-6 decode profile fields: geometry is per-card (Iris has 512-thread WGs)
 // while the measured feature defaults are pinned for every card.
@@ -243,7 +246,7 @@ int main() {
     homogeneous("two unknown cards", {"Future GPU A", "Future GPU B"}, "unknown");
 
     printf("profile values (moe.* and the GEMV shape gates)\n");
-    profile_values("arc_a770", dev::for_name(a770), 0, 1, 0, 128, 0, 70, 64, 0, 0, 1, 1, 1, 1);
+    profile_values("arc_a770", dev::for_name(a770), 0, 1, 0, 128, 0, 70, 64, 0, 0, 1, 1, 1, 1, 1, 4, 32);
     // The Iris profile inherits these from the A770 and SAYS SO in its
     // provenance; the values still have to be present and identical, because a
     // missing field is a zero tile, not "unmeasured".  Its caps.* are inherited

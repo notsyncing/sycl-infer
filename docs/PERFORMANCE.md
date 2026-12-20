@@ -3811,3 +3811,121 @@ old float draft (margin/hash verified, switched off by `PF_Q4_MTP_Q8MOE=0`);
 a per-draft-step device command-graph chain (removing the host argmax
 roundtrip) was not implemented; head/attn/MoE are now near bandwidth/launch
 limits on the two cards.
+
+## Round 14 — qwen4exp 35B MTP verify shared-expert + HC M-row kernels (2x A770 AOT acm-g10, oneDNN 2026.1, 2026-12-20)
+
+Scope: the MTP-verify (M = k+1 = 2..9 rows) shared expert and hyper-connection
+kernels of qwen4exp 35B.  Baseline is merged HEAD `095d371`; harness
+`dev/bench_mtp2.cpp`, layer map `0-19:gpu.0,20-39:gpu.1`, env
+`PF_PREFIX_CACHE=0 PF_HEAD_U4=0 PF_MOE_DOWN_I8=0 PF_Q4_MTP_DRAFT=1
+PF_Q4_MTP_DRAFT_FILE=<Q8_0 sidecar> PF_Q4_MTP_K=4 PF_Q4_NOQSA=1`.
+
+### What shipped
+
+* **`q4_shared_gateup_verify_launch`** (`src/backend/gpu/kernels/q4_verify.cpp`):
+  one launch fuses the per-32-group quantization of the mixed activation into
+  SLM, the gate and up int8 grouped GEMMs (the activation is shared between
+  them, signed dp4a, weights read once for all M rows) and `silu(gate)*up`,
+  writing the compact hidden `h [M][512]` into `A.sh`.  Four warps per output
+  column, `nc` columns per work-group (TX = nc*128; A770 default nc=4 from
+  `shape.vfy_shared_gu_nc`).  Replaces two nat_gemm calls + one activation
+  quantizer.
+* **`q4_shared_down_verify_launch`**: one launch quantizes `h` into SLM and
+  runs the down int8 grouped GEMM to `A.shout`; one warp per output column,
+  `nc = 32` columns per 1024-thread WG (`shape.vfy_shared_dn_nc`).  Replaces
+  one nat_gemm call + the second activation quantizer.
+* **`q4_hc_up_mix_verify_launch`**: one launch for the M-row HC sublayer tail:
+  quantize the post-silu low-rank vector into SLM, the four-stream up GEMV
+  (2 MB weight read once for all M rows), the stream mix and the F32 inject
+  projection.  Replaces `gemv`(up) + `q4_hc_inject_mix_launch` + the lo
+  quantizer.  In the same verify path `hc_combine` now calls the existing
+  `q4_hc_combine_norm_quant_launch` so the following `hc_down` (`hcdr`, kept
+  unchanged) consumes the prequantized `b.hc_xq/b.hc_asa` (enlarged to kMaxB
+  rows) instead of re-quantizing `b.xn`.
+* Device profile fields: `shape.vfy_shared_gu_nc` (A770 4; others 0),
+  `shape.vfy_shared_dn_nc` (A770 32; others 0), `decode.vfy_hc_up` (A770 1;
+  others 0), zeroed in `unknown_profile`, pinned in `test_dev_profile`.
+  Env overrides: `PF_Q4_VFY_SHARED_GU_NC`, `PF_Q4_VFY_SHARED_DN_NC` (raw
+  atoi, 0 disables — profile_int would fold 0 into unset),
+  `PF_Q4_VFY_HC_UP` (profile_flag).  The launchers decline other geometries
+  and return false so the existing oneDNN/nat path runs.
+
+### Isolated kernel probes (A770, M=5, one queue, batched wall; includes ~3-4 us dispatch floor)
+
+Calibration (`dev/probe_bw.cpp`, same box): empty kernel 3.1-4.5 us; pure
+contiguous read 1 MB 6.7-7.5 us, 2 MB 9.4-10.6 us (~200-223 GB/s including
+dispatch; slope ~330 GB/s).
+
+| kernel (M=5) | before (wall) | after (wall) | floor / note |
+|---|---:|---:|---|
+| shared gate+up (2 MB weights) | nat_gemm x2 **40.9 us** + quantize | **14.7 us** (W4 NC4; 15.4 NC8) | 2 MB read 9.5-10 us; fused quantizer inside |
+| shared down (1 MB) | nat_gemm **8.9 us** + quantize | **7.9 us** (W1 NC32) | 1 MB read 7.0 us |
+| HC tail up+mix+inject (2 MB up + 0.16 MB xn) | nat up **12.6** + inject_mix **6.8** = 19.4 us + lo quantizer | **15.8-19.0 us** | inject marginal 0.0 us (mix-only 19.03 vs 19.05); ~10-11 us read floor + quant/mix |
+| HC down rows (2 MB, K=8192 N=256) | **14.1 us** (existing `hcdr`) | kept | 2 MB read 9.5-10 us + 10 MB activation L2 traffic |
+
+Shared total per layer drops from 3 GEMMs + 2 quantizers to 2 launches
+(~3 MB per layer; 120 MB/token across 40 layers, 0.32 ms pure HBM floor at
+376 GB/s).  HC per sublayer drops from ~6 launches to 3 (`combine_norm_quant`,
+`hcdr`, tail); HC weights are 4.1 MB/sublayer (2 MB down + 2 MB up + 0.125 MB
+inject), 330 MB/forward, 0.88 ms pure HBM floor.  The integer dp4a dots are
+exact signed dots; activation scale/round/clamp follows `act_quant_grp_launch`
+(bit-identical quantized activation), only the float group-term accumulation
+order moves (verified max|diff| 1.5e-3 on |h|~2.6e3, 8e-7 on mixed, inject
+exact).
+
+### Engine A/B (`PF_Q4_MTP_VBENCH=5,40`, same-sidecar interleaved off/on)
+
+Verify forward, n=5: off **36.05 / 37.96** ms vs on **34.41 / 34.71** ms
+(~1.3-1.5 ms per forward; paired best 37.96 -> 34.41).  Isolation of the two
+groups at reps=40: shared-only **35.12**, HC-only **35.62**, both **35.11**
+vs off ~36.0-37.9.  (The box was shared with other agents' compiles/benches;
+paired cells in one run are the comparison.)
+
+Quality (`PF_Q4_MTP_SELFTEST=1`, k=4, 32 tokens): first divergence at emitted
+idx=19 with margin **0.457** (baseline 0.418, near-tie <2); rows `ok=25 bad=6`
+(near-tie<2: 3, max|margin| 8.88 vs 8.39), stream 26/32, first_diff=19 —
+identical to the pre-existing verify-target baseline; state rollback code is
+unchanged.
+
+End-to-end `bench_mtp2` k=4 128 tokens (`PF_Q4_MTP_TIME=1`, plain=1), clean
+cell with plain p0 at 19.19 ms/token: **on 18.87 ms/token** (2415.3 ms,
+cycles 39, mean_acc 2.31, draft 7.67, verify 36.05, cyc 44.23 ms) against the
+merged-HEAD baseline 19.15 ms/token (verify 37.40, cyc 45.56, acc 2.36,
+fwd ~36.0).  The same-day off/on pairs were taken while the box load drifted
+(plain p0 19.2-22.9 ms/token across processes, draft 7.7-13.3 ms); normalised
+to the paired off cells (verify 38.61/42.72 at plain 19.60/22.88) on is
+36.05/40.58 at plain 19.19/22.31, i.e. ~1.3-2 ms per verify forward.  The
+k=1,2,4,6 sweep at 32 tokens (17/13/8/8 cycles) and 128 tokens (73/58/39/39
+cycles) was also measured with the paths on; the 128-token verify cells were
+30.49/33.39/39.51/47.70 ms (k=1/2/4/6) under the same shared-load draft
+inflation (draft 3.6/6.1/11.3/17.2 ms), so only the cycle counts and the
+load-paired k=4 clean cell are quoted as throughput.
+
+### Rejected / measured dead ends
+
+* **Shared gate/up W1 (one warp/column, two groups/lane, prequantized global
+  xq):** 51 us — 512 warps cannot hide latency (1 warp/EU).  W8 NC4 18-23 us,
+  W2 NC16 23-24 us, all slower than W4.
+* **Prequantized shared gate/up without SLM/barrier (`gu_direct`):** 13.0 us
+  (plus its finalize) vs 14.7 fused, but needs a separate quantizer launch
+  (~5 us) -> net loss; keeping the per-WG SLM quantizer wins.
+* **Shared down direct global xq / W2 / W4:** 8.7 / 8.8-8.9 / 10.5 us vs
+  7.9 us for the SLM-staged W1 NC32 kernel.
+* **HC up+mix v2 (two warps/channel, 4096 warps, fully coalesced 16 B weight
+  loads):** 21.2 us vs 19.0 us v1 — more warps and a second WG barrier cost
+  more than the load-pattern gain; outputs within 3e-5 (different sum order).
+* **HC down chunked SLM variants (W4/W8/W16):** 15.2-17.7 us vs 14.1 us
+  existing; **2 columns/512-thread WG:** 14.06 us, bit-identical, neutral.
+  Existing `hcdr` is at the 2 MB read floor plus activation L2 traffic.
+* **Mix parallel xn/contrib rewrite:** within noise (bit-identical); kept the
+  simpler form.
+
+### Tests
+
+`test_kernel_units` all pass including `q4_vfy_shared h/down M2/M5/M9`
+(max|diff| 4.9e-4-1.5e-3 on |exp|~2e3; geometry declines) and `q4_vfy_hc
+mixed/inject/gate M2/M5/M9` (4e-8 mixed, 3.1e-4 inject on 913 = 3.3e-7 rel,
+3.8e-6 gate) plus geom; `test_dev_profile`, `test_model_profile`,
+`test_arch_ops` OK; `check_arch_boundaries.py` OK; kernel coverage 253/253
+declared kernels unit-tested, with only the pre-existing stale
+`qsa_pool_store_launch` map row failing.

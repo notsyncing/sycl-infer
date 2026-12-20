@@ -66,6 +66,11 @@ const profile & unknown_profile() {
         // an unmeasured card keeps the three-launch GDN path.
         u.decode.gdn_mega = 0;
         u.decode.gdn_mega_wgs = 0;
+        // MTP-verify M-row fast paths are measured on the A770 geometry only;
+        // an unmeasured card keeps the generic nat_gemm/oneDNN route.
+        u.shape.vfy_shared_gu_nc = 0;
+        u.shape.vfy_shared_dn_nc = 0;
+        u.decode.vfy_hc_up = 0;
         return u;
     }();
     return unknown;

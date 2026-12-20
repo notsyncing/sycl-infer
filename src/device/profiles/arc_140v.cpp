@@ -116,6 +116,8 @@ static const profile arc_140v = {
         .i8q_w2_tiles = 1,
         .i8q_w4_tiles = 1,
         .i8q_dn_tiles = 1,
+        .vfy_shared_gu_nc = 0,
+        .vfy_shared_dn_nc = 0,
     },
 
     // INHERITED.  attn.xmx is oneDNN's int8 prefill attention and needs
@@ -282,6 +284,7 @@ static const profile arc_140v = {
         .router_fuse = 0,
         .ple_fuse = 0,
         .ple_gemv_wgs = 0,
+        .vfy_hc_up = 0, // unmeasured / requires the 1024-thread down geometry
     },
 };
 

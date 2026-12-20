@@ -115,6 +115,8 @@ static const profile arc_a770 = {
         .i8q_w2_tiles = 1,
         .i8q_w4_tiles = 1,
         .i8q_dn_tiles = 1,
+        .vfy_shared_gu_nc = 4,
+        .vfy_shared_dn_nc = 32,
     },
 
     // MEASURED: a single work-group over the whole key block cost 18.1 ms of the
@@ -281,6 +283,7 @@ static const profile arc_a770 = {
         .router_fuse = 1,
         .ple_fuse = 1,
         .ple_gemv_wgs = 512,
+        .vfy_hc_up = 1,
     },
 };
 

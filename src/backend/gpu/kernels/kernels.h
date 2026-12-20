@@ -572,6 +572,24 @@ bool q4_hc_down_quant_launch(sycl::queue & q, const int8_t * xq, const uint16_t 
 // geometry.
 bool q4_hc_down_quant_rows_launch(sycl::queue & q, const int8_t * xq, const uint16_t * asa, const int8_t * w8,
                                   const uint16_t * wsc_t, float * out, int M, int K, int N, float post_silu_scale);
+// MTP-verify M-row shared expert (35B geometry: n_embd 2048, n_ff 512):
+// gate/up with fused per-32 activation quantization and silu(gate)*up output
+// h [M][n_ff]; down with fused quantization of h.  `nc` columns per work-group
+// (gate/up: 4 warps/column, TX=nc*128; down: 1 warp/column, TX=nc*32).  M is
+// 2..9.  Returns false outside the geometry or when the work-group limit
+// rejects TX.
+bool q4_shared_gateup_verify_launch(sycl::queue & q, const float * x, const int8_t * gw, const uint16_t * gsc,
+                                    const int8_t * uw, const uint16_t * usc, float * hout, int M, int nc, int n_embd,
+                                    int n_ff);
+bool q4_shared_down_verify_launch(sycl::queue & q, const float * h, const int8_t * dw, const uint16_t * dsc,
+                                  float * out, int M, int nc, int K, int N);
+// MTP-verify M-row HC sublayer tail: quantize lo, up GEMV (4 streams x n_embd),
+// stream mix and the F32 inject projection in one launch (35B geometry: hc 4,
+// n_embd 2048, K 256, up rows 8192).  `iw_f32` is the preconverted inject plane
+// [4][8192]; `gate_out` may be null.  Returns false outside the geometry.
+bool q4_hc_up_mix_verify_launch(sycl::queue & q, const float * lo, const int8_t * upw8, const uint16_t * upwsc,
+                                int n_up_rows, const float * iw_f32, int iK, int iN, const float * xn,
+                                float * inj_out, float * mixed, float * gate_out, int M, int n_embd, int hc);
 sycl::event q4_silu_scale_launch(sycl::queue & q, float * x, int n, float scale);
 // K is not a multiple of 256 (the HC up projection's 320): the ordinary GEMV
 // works in 256-value superblocks and would drop the tail.

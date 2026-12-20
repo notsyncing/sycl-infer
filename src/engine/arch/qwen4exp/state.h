@@ -157,6 +157,8 @@ struct qwen4exp_state {
     // Per-device cooperative HC sublayer resolution (round-12).
     std::vector<int> q4_hc_coop_wgs_;
     std::vector<char> q4_hc_coop_on_, q4_hc_coop_comb_on_;
+    std::vector<char> q4_vfy_hc_up_;
+    std::vector<int> q4_vfy_shared_gu_nc_, q4_vfy_shared_dn_nc_;
     std::vector<int> q4_nsp_min_, q4_nsp_pf_, q4_attn_dec_ns_;
     bool q4_dense_dnnl_dec_ = false;
     std::vector<int32_t> q4_ple_idx_; // gather hash rows [R][ple_n_heads]

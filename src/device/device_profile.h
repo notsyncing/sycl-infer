@@ -234,6 +234,18 @@ struct profile {
         int i8q_w2_tiles;
         int i8q_w4_tiles;
         int i8q_dn_tiles;
+        // MTP-verify M-row shared expert geometry (35B: n_embd 2048, n_ff 512):
+        // columns per work-group for the fused gate/up kernel (4 warps/column
+        // -> TX = nc*128, nc <= 8) and the fused down kernel (1 warp/column ->
+        // TX = nc*32, nc <= 32).  0 disables the M-row path (oneDNN/nat_gemm
+        // fallback).  MEASURED on A770 (2MB gate+up floor 10.6 us; M=5):
+        // gate/up NC=4 14.9 us vs NC=8 16-19 us; down NC=32 7.9 us vs NC=16
+        // 8.4 us and NC=8 10.5 us; the two-kernel path replaces 3 oneDNN/nat
+        // GEMMs plus 2 activation quantizers per layer (~50 us -> ~23 us
+        // isolated).  Env: PF_Q4_VFY_SHARED_GU_NC / PF_Q4_VFY_SHARED_DN_NC
+        // (0 disables).
+        int vfy_shared_gu_nc;
+        int vfy_shared_dn_nc;
     } shape;
 
     // The gather's stage-1 max reduction is a latency fix for running ONE
@@ -526,6 +538,13 @@ struct profile {
         // grid loops row tiles; A770 512 WGs (probe 0.240 ->0.201 ms, 42 MB),
         // 0 keeps the original one-tile-per-WG grid.
         int ple_gemv_wgs;
+        // MTP-verify M-row HC tail: quantize lo + up GEMV (4 streams) + stream
+        // mix + F32 inject in one launch, plus the prequantized combine+norm+
+        // quant prologue for hc_down.  MEASURED on A770 (M=5, per sublayer):
+        // fused tail 15.8 us vs up 12.6 + inject_mix 6.9 + lo quantizer;
+        // quantized activation arithmetic is identical, only float group-sum
+        // order moves.  0 keeps the per-launch path.  Env PF_Q4_VFY_HC_UP.
+        int vfy_hc_up;
     } decode;
 };
 
