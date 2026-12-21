@@ -851,6 +851,18 @@ void engine::q4_moe_gate_up(const q4_expert_ctx & c, const q4_moe_plan & p, cons
                                                  A.off, A.pair, A.active, A.nact, n_act, A.xq,
                                                  A.asa, A.h, n_ff_exp, n_embd, n_ff_exp, np, k);
     }
+    // Raw Q5_K gate/up through the 256-GRF OpenCL/L0 DPAS module: both raw
+    // Q5_K planes are read directly and silu-scattered like the u4 bank path.
+    // Only when the profile/env enables PF_Q4_DPAS_OCL and the module accepts
+    // the shape; otherwise the existing Q5_K DPAS/DP4A paths below run.
+    if (!ok && !dec && p.q5_gate_up && bank->g && bank->u && bank->sg && bank->su && A.gu &&
+        A.h && A.xq && A.asa && A.xs && A.off && A.pair &&
+        si::dev::profile_flag(qd, "PF_Q4_DPAS_OCL", si::dev::for_queue(qd).moe.dpas_ocl != 0)) {
+        ok = moe_dpas_ocl_gate_up_q5_layer_launch(
+                qd, (const uint8_t *)bank->g, bank->sg, (const uint8_t *)bank->u, bank->su, smap,
+                A.off, n_expert, A.pair, A.xq, A.asa, A.xs, A.gu, A.h, n_ff_exp, np + 512,
+                n_embd, n_ff_exp, np, k);
+    }
     // Q5_K gate/up: the tiled BM-row GEMM reads the raw Q5_K plane
     // directly (no repack, no extra VRAM) and is ~23% faster than
     // the raw grouped dp4a.  Prefill only (the tiled kernel is a
@@ -995,6 +1007,22 @@ bool engine::q4_moe_down(const q4_expert_ctx & c, const q4_moe_plan & p, const i
                              n_expert, np, A.xq, A.asa, A.xs, A.acc, n_embd, n_embd, n_ff_exp);
         okd = true;
     } else if (!p.grp_off) {
+        // Raw Q5_K/Q6_K down through the 256-GRF OpenCL/L0 DPAS module: the
+        // CSR pair plan/AP pack is built on device, weights stay raw, and the
+        // output goes straight to acc[pair][N] (top_k=0).
+        if (!okd && !dec && bank->d && bank->sd && smap && A.xq && A.asa && A.xs && A.acc &&
+            A.off && A.pair &&
+            si::dev::profile_flag(qd, "PF_Q4_DPAS_OCL", si::dev::for_queue(qd).moe.dpas_ocl != 0)) {
+            if (p.down_type == 13) {
+                okd = moe_dpas_ocl_down_q5_layer_launch(
+                        qd, (const uint8_t *)bank->d, bank->sd, smap, A.off, n_expert, A.pair,
+                        A.xq, A.asa, A.xs, A.acc, n_embd, np + 512, n_ff_exp, n_embd, np);
+            } else if (p.down_type == 14) {
+                okd = moe_dpas_ocl_down_q6_layer_launch(
+                        qd, (const uint8_t *)bank->d, bank->sd, smap, A.off, n_expert, A.pair,
+                        A.xq, A.asa, A.xs, A.acc, n_embd, np + 512, n_ff_exp, n_embd, np);
+            }
+        }
         // Tiled down for Q5_K/Q4_K (N=n_embd, K=n_ff_exp, top_k=0).
         // The down is K=512 (2 superblocks) x N=2048 - the wide-N
         // shape the tiled BM-row GEMM amortizes best.

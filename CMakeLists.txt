@@ -191,6 +191,46 @@ foreach(v IN ITEMS ${DPAS_OCL_NAMES})
             "#pragma once\n#include <cstddef>\nnamespace si { namespace moe_dpas_ocl_zebin_${v} { static const unsigned char kZebin[] = {0}; static const size_t kZebinSize = 0; } }\n")
     endif()
 endforeach()
+# Raw Q5_K/Q6_K routed-expert DPAS variants (same ocloc/embed path): q5 gate/up
+# and down (MT2 cold/MT4 hot) and q6 down (MT2/MT4).
+set(DPAS_RAW_OCL_SRC "${CMAKE_SOURCE_DIR}/src/backend/gpu/kernels/moe_dpas_raw_ocl.cl")
+set(DPAS_RAW_OCL_NAMES q5_mt2 q5_mt8 q6_mt2 q6_mt8)
+foreach(v IN ITEMS ${DPAS_RAW_OCL_NAMES})
+    if(v STREQUAL "q5_mt2")
+        set(DPAS_RAW_QTYPE 5)
+        set(DPAS_RAW_MT 2)
+        set(DPAS_RAW_NT 4)
+    elseif(v STREQUAL "q5_mt8")
+        set(DPAS_RAW_QTYPE 5)
+        set(DPAS_RAW_MT 8)
+        set(DPAS_RAW_NT 2)
+    elseif(v STREQUAL "q6_mt2")
+        set(DPAS_RAW_QTYPE 6)
+        set(DPAS_RAW_MT 2)
+        set(DPAS_RAW_NT 2)
+    else()
+        set(DPAS_RAW_QTYPE 6)
+        set(DPAS_RAW_MT 8)
+        set(DPAS_RAW_NT 2)
+    endif()
+    set(DPAS_RAW_OCL_HDR "${CMAKE_CURRENT_BINARY_DIR}/moe_dpas_raw_ocl_zebin_${v}.h")
+    list(APPEND DPAS_OCL_HEADERS "${DPAS_RAW_OCL_HDR}")
+    if(OCLOC_EXECUTABLE AND EXISTS "${DPAS_RAW_OCL_SRC}")
+        set(DPAS_RAW_OCL_DIR "${CMAKE_CURRENT_BINARY_DIR}/moe_dpas_raw_ocl_bin_${v}")
+        add_custom_command(OUTPUT "${DPAS_RAW_OCL_HDR}"
+            COMMAND ${CMAKE_COMMAND} -E make_directory "${DPAS_RAW_OCL_DIR}"
+            COMMAND "${OCLOC_EXECUTABLE}" compile -file "${DPAS_RAW_OCL_SRC}" -device acm-g10
+                    -options "-cl-intel-256-GRF-per-thread -cl-mad-enable -DMT=${DPAS_RAW_MT} -DNT=${DPAS_RAW_NT} -DQTYPE=${DPAS_RAW_QTYPE}"
+                    -out_dir "${DPAS_RAW_OCL_DIR}"
+            COMMAND ${CMAKE_COMMAND} "-DIN=${DPAS_RAW_OCL_DIR}/moe_dpas_raw_ocl_dg2.bin"
+                    "-DOUT=${DPAS_RAW_OCL_HDR}" "-DNS=moe_dpas_raw_ocl_zebin_${v}" "-P" "${DPAS_OCL_EMBED}"
+            DEPENDS "${DPAS_RAW_OCL_SRC}" "${DPAS_OCL_EMBED}"
+            VERBATIM)
+    else()
+        file(WRITE "${DPAS_RAW_OCL_HDR}"
+            "#pragma once\n#include <cstddef>\nnamespace si { namespace moe_dpas_raw_ocl_zebin_${v} { static const unsigned char kZebin[] = {0}; static const size_t kZebinSize = 0; } }\n")
+    endif()
+endforeach()
 add_custom_target(moe_dpas_ocl_zebin DEPENDS ${DPAS_OCL_HEADERS})
 
 add_library(sycl_infer_core STATIC

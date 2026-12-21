@@ -25,6 +25,10 @@
 #include "moe_dpas_ocl_zebin_cb4_mt4.h"
 #include "moe_dpas_ocl_zebin_mt2.h"
 #include "moe_dpas_ocl_zebin_mt4.h"
+#include "moe_dpas_raw_ocl_zebin_q5_mt2.h"
+#include "moe_dpas_raw_ocl_zebin_q5_mt8.h"
+#include "moe_dpas_raw_ocl_zebin_q6_mt2.h"
+#include "moe_dpas_raw_ocl_zebin_q6_mt8.h"
 
 #ifdef SI_HAVE_DPAS_OCL
 #include <level_zero/ze_api.h>
@@ -39,6 +43,8 @@ struct kernel_slot {
     ze_kernel_handle_t zk = nullptr;
     std::unique_ptr<sycl::kernel> sk;
     int w_threads = 0;
+    int mt = 4;
+    int nt = 4;
     bool loaded = false;
 };
 
@@ -49,6 +55,7 @@ struct plan_buf {
 
 struct ocl_queue_state {
     kernel_slot k[4]; // 0 mt2-u4, 1 mt4-u4, 2 mt2-cb4, 3 mt4-cb4
+    kernel_slot kr[4]; // 0 q5 mt2, 1 q5 mt4, 2 q6 mt2, 3 q6 mt4
     uint8_t *ap = nullptr;
     size_t ap_cap = 0;
     float *asaT = nullptr, *axT = nullptr;
@@ -82,7 +89,7 @@ bool ensure_dev(sycl::queue &q, T *&p, size_t &cap, size_t need) {
 }
 
 bool load_kernel(sycl::queue &q, kernel_slot &slot, const unsigned char *bin, size_t bsz,
-                 int w_threads, const char *tag) {
+                 int w_threads, int mt, int nt, const char *kname, const char *tag) {
     if (bsz == 0) return false;
     ze_module_handle_t mod = nullptr;
     ze_kernel_handle_t zk = nullptr;
@@ -106,7 +113,7 @@ bool load_kernel(sycl::queue &q, kernel_slot &slot, const unsigned char *bin, si
         ze_kernel_desc_t kd{};
         kd.stype = ZE_STRUCTURE_TYPE_KERNEL_DESC;
         kd.pNext = nullptr;
-        kd.pKernelName = "gemm_gu_u4";
+        kd.pKernelName = kname;
         mr = zeKernelCreate(mod, &kd, &zk);
         if (mr != ZE_RESULT_SUCCESS) {
             si::logf("[dpas-ocl] %s zeKernelCreate 0x%x - variant unavailable\n", tag, (unsigned)mr);
@@ -128,6 +135,8 @@ bool load_kernel(sycl::queue &q, kernel_slot &slot, const unsigned char *bin, si
         slot.zk = zk;
         slot.sk = std::make_unique<sycl::kernel>(std::move(sk));
         slot.w_threads = w_threads;
+        slot.mt = mt;
+        slot.nt = nt;
         slot.loaded = true;
         return true;
     } catch (const std::exception &e) {
@@ -159,13 +168,27 @@ ocl_queue_state *get_state(sycl::queue &q) {
         return raw->failed ? nullptr : raw;
     }
     load_kernel(q, st->k[0], moe_dpas_ocl_zebin_mt2::kZebin, moe_dpas_ocl_zebin_mt2::kZebinSize,
-                32, "mt2-u4");
+                32, 2, 4, "gemm_gu_u4", "mt2-u4");
     load_kernel(q, st->k[1], moe_dpas_ocl_zebin_mt4::kZebin, moe_dpas_ocl_zebin_mt4::kZebinSize,
-                128, "mt4-u4");
+                128, 4, 4, "gemm_gu_u4", "mt4-u4");
     load_kernel(q, st->k[2], moe_dpas_ocl_zebin_cb4_mt2::kZebin,
-                moe_dpas_ocl_zebin_cb4_mt2::kZebinSize, 32, "mt2-cb4");
+                moe_dpas_ocl_zebin_cb4_mt2::kZebinSize, 32, 2, 4, "gemm_gu_u4", "mt2-cb4");
     load_kernel(q, st->k[3], moe_dpas_ocl_zebin_cb4_mt4::kZebin,
-                moe_dpas_ocl_zebin_cb4_mt4::kZebinSize, 128, "mt4-cb4");
+                moe_dpas_ocl_zebin_cb4_mt4::kZebinSize, 128, 4, 4, "gemm_gu_u4", "mt4-cb4");
+    // Raw variants: cold MT2/NT4 at W32, hot MT8/NT2 at W64 (PF_Q4_DPAS_OCL_RAW_W2/W8
+    // are A/B overrides; PF_Q4_DPAS_OCL_HOT_MIN tunes the 17-row hot cutover).
+    const char *w2e = si::env::str("PF_Q4_DPAS_OCL_RAW_W2");
+    const char *w8e = si::env::str("PF_Q4_DPAS_OCL_RAW_W8");
+    const int w2 = (w2e && std::atoi(w2e) > 0) ? std::atoi(w2e) : 32;
+    const int w8 = (w8e && std::atoi(w8e) > 0) ? std::atoi(w8e) : 64;
+    load_kernel(q, st->kr[0], moe_dpas_raw_ocl_zebin_q5_mt2::kZebin,
+                moe_dpas_raw_ocl_zebin_q5_mt2::kZebinSize, w2, 2, 4, "gemm_raw_kq", "q5-mt2");
+    load_kernel(q, st->kr[1], moe_dpas_raw_ocl_zebin_q5_mt8::kZebin,
+                moe_dpas_raw_ocl_zebin_q5_mt8::kZebinSize, w8, 8, 2, "gemm_raw_kq", "q5-mt8");
+    load_kernel(q, st->kr[2], moe_dpas_raw_ocl_zebin_q6_mt2::kZebin,
+                moe_dpas_raw_ocl_zebin_q6_mt2::kZebinSize, w2, 2, 2, "gemm_raw_kq", "q6-mt2");
+    load_kernel(q, st->kr[3], moe_dpas_raw_ocl_zebin_q6_mt8::kZebin,
+                moe_dpas_raw_ocl_zebin_q6_mt8::kZebinSize, w8, 8, 2, "gemm_raw_kq", "q6-mt8");
     auto *raw = st.get();
     g_states.emplace(&q, std::move(st));
     return raw;
@@ -231,6 +254,332 @@ void submit_plan(sycl::queue &q, const kernel_slot &slot, const plan_buf &db, in
     });
 }
 
+void submit_raw_plan(sycl::queue &q, const kernel_slot &slot, const plan_buf &db, int32_t *cfg,
+                     int max_tiles, int nx, const void *bank, uint64_t pstride,
+                     const void *bank_b, uint64_t pstride_b, void *ap, void *asa, void *ax,
+                     void *c, const void *pair, int K, int N, int N2, int ng, int direct,
+                     int out_stride) {
+    if (max_tiles <= 0) return;
+    const int w = slot.w_threads;
+    const int nsub = w / 8;
+    const int nwg = (max_tiles * nx + nsub - 1) / nsub;
+    void *p_bank = (void *)bank, *p_bank_b = (void *)bank_b;
+    void *p_ap = ap, *p_asa = asa, *p_ax = ax, *p_c = c;
+    void *p_pair = (void *)pair;
+    void *p_te = db.te, *p_tap = db.tap, *p_tor = db.tor, *p_tv = db.tv, *p_cfg = cfg;
+    uint64_t p0 = pstride, p1 = pstride_b;
+    int32_t iK = K, iN = N, iN2 = N2, ing = ng, inx = nx, idir = direct ? 1 : 0, ios = out_stride;
+    const sycl::kernel &sk = *slot.sk;
+    q.submit([&](sycl::handler &hd) {
+        int idx = 0;
+        auto reg = [&](const void *p, size_t sz) {
+            hd.set_arg(idx++, sycl::ext::oneapi::experimental::raw_kernel_arg(p, sz));
+        };
+        reg(&p_bank, sizeof(p_bank));
+        reg(&p_bank_b, sizeof(p_bank_b));
+        reg(&p0, sizeof(p0));
+        reg(&p1, sizeof(p1));
+        reg(&p_ap, sizeof(p_ap));
+        reg(&p_asa, sizeof(p_asa));
+        reg(&p_ax, sizeof(p_ax));
+        reg(&p_te, sizeof(p_te));
+        reg(&p_tap, sizeof(p_tap));
+        reg(&p_tor, sizeof(p_tor));
+        reg(&p_tv, sizeof(p_tv));
+        reg(&p_c, sizeof(p_c));
+        reg(&p_pair, sizeof(p_pair));
+        reg(&p_cfg, sizeof(p_cfg));
+        reg(&iK, sizeof(iK));
+        reg(&iN, sizeof(iN));
+        reg(&iN2, sizeof(iN2));
+        reg(&ing, sizeof(ing));
+        reg(&inx, sizeof(inx));
+        reg(&idir, sizeof(idir));
+        reg(&ios, sizeof(ios));
+        hd.parallel_for(sycl::nd_range<1>((size_t)nwg * (size_t)w, (size_t)w), sk);
+    });
+}
+
+bool raw_layer_launch_locked(sycl::queue &q, int qtype, const uint8_t *bank, size_t pstride,
+                             const uint8_t *bank_b, size_t pstride_b, const int32_t *smap,
+                             const int32_t *off_dev, int n_expert, const int32_t *pair_dev,
+                             const int8_t *tok_xq, const uint16_t *tok_asa, const float *tok_xs,
+                             float *C, int out_stride, float *h, int h_stride, int K, int N, int np,
+                             int top_k, bool direct) {
+    const int N2 = direct ? N : 2 * N;
+    if (qtype != 5 && qtype != 6) return false;
+    if (!direct) {
+        const char *e = si::env::str("PF_Q4_DPAS_OCL_Q5GU");
+        if (e && std::atoi(e) == 0) return false;
+    } else {
+        // Raw Q5_K/Q6_K down: default on (measured 992-token prefill 1892 -> 1938
+        // tok/s); PF_Q4_DPAS_OCL_DN=0 restores the q5/q6 dp4a down paths.
+        const char *e = si::env::str("PF_Q4_DPAS_OCL_DN");
+        if (e && std::atoi(e) == 0) return false;
+    }
+    if (!bank || !pstride || !smap || !off_dev || n_expert <= 0 || n_expert > 256 || !pair_dev ||
+        !tok_xq || !tok_asa || !tok_xs || !C || np <= 0 || K <= 0 || N <= 0 || (K % 256) != 0 ||
+        (N % 16) != 0 || (N2 % 32) != 0 || top_k < 0)
+        return false;
+    if (direct) {
+        if (top_k != 0 || out_stride < N) return false;
+        bank_b = bank;
+        pstride_b = pstride;
+    } else {
+        if (top_k <= 0 || !bank_b || !pstride_b || !h || h_stride < N) return false;
+    }
+    const int ng = K / 32;
+    const int nE = n_expert;
+    ocl_queue_state *st = get_state(q);
+    if (!st) return false;
+    const int base = (qtype == 6) ? 2 : 0;
+    const kernel_slot *cold = &st->kr[base], *hot = &st->kr[base + 1];
+    const bool have_cold = cold->loaded, have_hot = hot->loaded;
+    if (!have_cold && !have_hot) return false;
+    const char *mix_env = si::env::str("PF_Q4_DPAS_OCL_MIX");
+    const bool mix_on = !(mix_env && std::atoi(mix_env) == 0);
+    int mode = (have_cold && have_hot) ? 0 : (have_cold ? 1 : 2);
+    if (!mix_on && have_cold) mode = 1;
+
+    const int cold_tile = cold->mt * 8, hot_tile = hot->mt * 8;
+    const int cap_rows = np + 7 * nE + 32;
+    const int max_tc = np / cold_tile + nE + 2;
+    const int max_th = np / hot_tile + nE + 2;
+    if (!ensure_dev(q, st->ap, st->ap_cap, (size_t)K * (size_t)cap_rows)) return false;
+    const size_t asa_need = (size_t)ng * (size_t)cap_rows;
+    if (st->asa_cap < asa_need) {
+        if (st->asaT || st->axT) {
+            q.wait();
+            if (st->asaT) sycl::free(st->asaT, q);
+            if (st->axT) sycl::free(st->axT, q);
+            st->asaT = st->axT = nullptr;
+            st->asa_cap = 0;
+        }
+        st->asaT = (float *)sycl::malloc_device(asa_need * sizeof(float), q);
+        st->axT = (float *)sycl::malloc_device(asa_need * sizeof(float), q);
+        if (!st->asaT || !st->axT) return false;
+        st->asa_cap = asa_need;
+    }
+    if (!ensure_dev(q, st->src_row, st->src_row_cap, (size_t)cap_rows)) return false;
+    if (st->cfg_cap < 2) {
+        if (st->cfg_c) { q.wait(); sycl::free(st->cfg_c, q); }
+        if (st->cfg_h) { q.wait(); sycl::free(st->cfg_h, q); }
+        st->cfg_c = (int32_t *)sycl::malloc_device(2 * sizeof(int32_t), q);
+        st->cfg_h = (int32_t *)sycl::malloc_device(2 * sizeof(int32_t), q);
+        st->cfg_cap = (st->cfg_c && st->cfg_h) ? 2 : 0;
+        if (!st->cfg_cap) return false;
+    }
+    if (mode != 2 && !ensure_plan(q, st->p2, (size_t)max_tc)) return false;
+    if (mode != 1 && !ensure_plan(q, st->p4, (size_t)max_th)) return false;
+
+    int32_t *src_row = st->src_row;
+    int32_t *cfg_c = st->cfg_c, *cfg_h = st->cfg_h;
+    int32_t *c_te = st->p2.te, *c_tap = st->p2.tap, *c_tor = st->p2.tor, *c_tv = st->p2.tv;
+    int32_t *h_te = st->p4.te, *h_tap = st->p4.tap, *h_tor = st->p4.tor, *h_tv = st->p4.tv;
+    const int32_t *offd = off_dev, *paird = pair_dev, *smapd = smap;
+    const int topk = top_k, npx = np, mode_ = mode, nE_ = nE;
+    const int ctile = cold_tile, htile = hot_tile;
+    const int hotmin = si::env::i32("PF_Q4_DPAS_OCL_HOT_MIN", 17);
+
+    q.submit([&](sycl::handler &hd) {
+        sycl::local_accessor<int32_t, 1> lpe(sycl::range<1>(256), hd);
+        sycl::local_accessor<int32_t, 1> lpad(sycl::range<1>(256), hd);
+        sycl::local_accessor<int32_t, 1> lap0(sycl::range<1>(256), hd);
+        sycl::local_accessor<int32_t, 1> lntc(sycl::range<1>(256), hd);
+        sycl::local_accessor<int32_t, 1> lnth(sycl::range<1>(256), hd);
+        sycl::local_accessor<int32_t, 1> lcoff(sycl::range<1>(256), hd);
+        sycl::local_accessor<int32_t, 1> lhoff(sycl::range<1>(256), hd);
+        hd.parallel_for(sycl::nd_range<1>(256, 256), [=](sycl::nd_item<1> it) {
+            const int tid = (int)it.get_local_id(0);
+            int pe = 0, pad = 0, nc = 0, nh = 0;
+            if (tid < nE_) {
+                int p0 = offd[tid], p1 = offd[tid + 1];
+                p0 = std::max(0, std::min(npx, p0));
+                p1 = std::max(p0, std::min(npx, p1));
+                pe = p1 - p0;
+                pad = (pe + 7) & ~7;
+                const int slot = smapd[tid];
+                if (pe > 0 && slot >= 0) {
+                    if (mode_ == 1) nc = (pe + ctile - 1) / ctile;
+                    else if (mode_ == 2) nh = (pe + htile - 1) / htile;
+                    else if (pe >= hotmin) nh = (pe + htile - 1) / htile;
+                    else nc = (pe + ctile - 1) / ctile;
+                }
+            }
+            lpe[tid] = pe;
+            lpad[tid] = pad;
+            lntc[tid] = nc;
+            lnth[tid] = nh;
+            sycl::group_barrier(it.get_group());
+            if (tid == 0) {
+                int ap = 0, tc = 0, th = 0;
+                for (int e = 0; e < nE_; e++) {
+                    lap0[e] = ap;
+                    lcoff[e] = tc;
+                    lhoff[e] = th;
+                    ap += lpad[e];
+                    tc += lntc[e];
+                    th += lnth[e];
+                }
+                const int Ms = ap + 32;
+                cfg_c[0] = Ms;
+                cfg_c[1] = tc;
+                cfg_h[0] = Ms;
+                cfg_h[1] = th;
+                for (int r = ap; r < Ms; r++) src_row[r] = -1;
+            }
+            sycl::group_barrier(it.get_group());
+            if (tid < nE_) {
+                pe = lpe[tid];
+                if (pe <= 0) return;
+                int p0 = offd[tid], p1 = offd[tid + 1];
+                p0 = std::max(0, std::min(npx, p0));
+                p1 = std::max(p0, std::min(npx, p1));
+                pad = lpad[tid];
+                const int ap0 = lap0[tid];
+                for (int r = 0; r < pad; r++) {
+                    int s = -1;
+                    if (r < pe) {
+                        s = paird[p0 + r];
+                        if (topk > 0) s /= topk;
+                    }
+                    src_row[ap0 + r] = s;
+                }
+                const int slot = smapd[tid];
+                if (slot < 0) return;
+                if (lnth[tid] > 0) {
+                    const int ntl = lnth[tid];
+                    int t = lhoff[tid];
+                    for (int rt = 0; rt < ntl; rt++, t++) {
+                        h_te[t] = slot;
+                        h_tap[t] = ap0 + rt * htile;
+                        h_tor[t] = p0 + rt * htile;
+                        h_tv[t] = std::min(htile, pe - rt * htile);
+                    }
+                } else if (lntc[tid] > 0) {
+                    const int ntl = lntc[tid];
+                    int t = lcoff[tid];
+                    for (int rt = 0; rt < ntl; rt++, t++) {
+                        c_te[t] = slot;
+                        c_tap[t] = ap0 + rt * ctile;
+                        c_tor[t] = p0 + rt * ctile;
+                        c_tv[t] = std::min(ctile, pe - rt * ctile);
+                    }
+                }
+            }
+        });
+    });
+    if (!q.is_in_order()) q.wait();
+
+    const int8_t *src_xq = tok_xq;
+    const uint16_t *src_asa = tok_asa;
+    const float *src_xs = tok_xs;
+    uint8_t *ap_d = st->ap;
+    float *asa_d = st->asaT;
+    float *ax_d = st->axT;
+    const int K_ = K, ng_ = ng, MsMax = cap_rows;
+    q.parallel_for(sycl::range<2>((size_t)((MsMax + 3) / 4), (size_t)(K_ / 4)), [=](sycl::id<2> id) {
+        const int Ms = cfg_c[0];
+        const int ap0 = (int)id[0] * 4;
+        if (ap0 >= Ms) return;
+        const int k4 = (int)id[1];
+        int srow[4];
+#pragma unroll
+        for (int r = 0; r < 4; r++) {
+            const int ap = ap0 + r;
+            srow[r] = (ap < Ms) ? src_row[ap] : -1;
+        }
+        uint32_t v[4];
+#pragma unroll
+        for (int r = 0; r < 4; r++) {
+            uint32_t val = 0;
+            if (srow[r] >= 0)
+                val = *reinterpret_cast<const uint32_t *>(
+                    src_xq + (size_t)srow[r] * (size_t)K_ + (size_t)k4 * 4);
+            v[r] = val;
+        }
+        if (ap0 + 4 <= Ms) {
+            *reinterpret_cast<sycl::uint4 *>(
+                ap_d + ((size_t)k4 * (size_t)Ms + (size_t)ap0) * 4) =
+                sycl::uint4(v[0], v[1], v[2], v[3]);
+        } else {
+            for (int r = 0; r < 4; r++) {
+                const int ap = ap0 + r;
+                if (ap < Ms)
+                    *reinterpret_cast<uint32_t *>(
+                        ap_d + ((size_t)k4 * (size_t)Ms + (size_t)ap) * 4) = v[r];
+            }
+        }
+        if (k4 < ng_) {
+            float av[4], xv[4];
+#pragma unroll
+            for (int r = 0; r < 4; r++) {
+                float a = 0.f, x = 0.f;
+                if (srow[r] >= 0) {
+                    a = (float)(reinterpret_cast<const sycl::half *>(src_asa)[
+                        (size_t)srow[r] * ng_ + k4]);
+                    x = a * src_xs[(size_t)srow[r] * ng_ + k4];
+                }
+                av[r] = a;
+                xv[r] = x;
+            }
+            if (ap0 + 4 <= Ms) {
+                *reinterpret_cast<sycl::float4 *>(asa_d + (size_t)k4 * (size_t)Ms + (size_t)ap0) =
+                    sycl::float4(av[0], av[1], av[2], av[3]);
+                *reinterpret_cast<sycl::float4 *>(ax_d + (size_t)k4 * (size_t)Ms + (size_t)ap0) =
+                    sycl::float4(xv[0], xv[1], xv[2], xv[3]);
+            } else {
+                for (int r = 0; r < 4; r++) {
+                    const int ap = ap0 + r;
+                    if (ap < Ms) {
+                        asa_d[(size_t)k4 * (size_t)Ms + (size_t)ap] = av[r];
+                        ax_d[(size_t)k4 * (size_t)Ms + (size_t)ap] = xv[r];
+                    }
+                }
+            }
+        }
+    });
+    if (!q.is_in_order()) q.wait();
+
+    const int nx_cold = N2 / (cold->nt * 8), nx_hot = N2 / (hot->nt * 8);
+    if ((mode != 2 && (N2 % (cold->nt * 8)) != 0) || (mode != 1 && (N2 % (hot->nt * 8)) != 0))
+        return false;
+    try {
+        if (mode != 2)
+            submit_raw_plan(q, *cold, st->p2, cfg_c, max_tc, nx_cold, bank, (uint64_t)pstride, bank_b,
+                            (uint64_t)pstride_b, st->ap, st->asaT, st->axT, C, pair_dev, K, N, N2,
+                            ng, direct ? 1 : 0, out_stride);
+        if (mode != 1)
+            submit_raw_plan(q, *hot, st->p4, cfg_h, max_th, nx_hot, bank, (uint64_t)pstride, bank_b,
+                            (uint64_t)pstride_b, st->ap, st->asaT, st->axT, C, pair_dev, K, N, N2,
+                            ng, direct ? 1 : 0, out_stride);
+    } catch (const std::exception &e) {
+        si::logf("[dpas-ocl-raw] launch failed: %s - fallback\n", e.what());
+        return false;
+    }
+    if (direct) return true;
+    if (!q.is_in_order()) q.wait();
+
+    const float *gu_d = C;
+    const int32_t *pair_d = pair_dev;
+    const int N_ = N, N2_ = N2, hs = h_stride;
+    const int rgroups = (np + 7) / 8;
+    q.parallel_for(sycl::range<2>((size_t)rgroups, (size_t)N_), [=](sycl::id<2> id) {
+        const int r0 = (int)id[0] * 8;
+        const int c = (int)id[1];
+#pragma unroll
+        for (int r = 0; r < 8; r++) {
+            const int row = r0 + r;
+            if (row >= np) break;
+            const int pid = pair_d[row];
+            const float gv = gu_d[(size_t)row * (size_t)N2_ + c];
+            const float uv = gu_d[(size_t)row * (size_t)N2_ + N_ + c];
+            h[(size_t)pid * (size_t)hs + c] = (gv / (1.f + sycl::exp(-gv))) * uv;
+        }
+    });
+    return true;
+}
+
 } // namespace
 
 void moe_dpas_ocl_release(sycl::queue &q) {
@@ -240,6 +589,7 @@ void moe_dpas_ocl_release(sycl::queue &q) {
     ocl_queue_state &st = *it->second;
     q.wait();
     for (auto &slot : st.k) destroy_slot(slot);
+    for (auto &slot : st.kr) destroy_slot(slot);
     auto fr = [&](auto *p) { if (p) sycl::free(p, q); };
     fr(st.ap); fr(st.asaT); fr(st.axT); fr(st.src_row); fr(st.cfg_c); fr(st.cfg_h);
     for (plan_buf *pb : {&st.p2, &st.p4}) {
@@ -506,12 +856,66 @@ bool moe_dpas_ocl_gate_up_layer_launch(sycl::queue &q, const uint8_t *bank_g, si
     return true;
 }
 
+bool moe_dpas_ocl_gate_up_q5_layer_launch(
+        sycl::queue &q, const uint8_t *bank_g, size_t gp, const uint8_t *bank_u, size_t gu_p,
+        const int32_t *smap, const int32_t *off_dev, int n_expert, const int32_t *pair_dev,
+        const int8_t *tok_xq, const uint16_t *tok_asa, const float *tok_xs, float *gu, float *h,
+        int h_stride, int rows_total, int K, int N, int np, int top_k) {
+    (void)rows_total;
+    std::lock_guard<std::mutex> lk(g_mu);
+    return raw_layer_launch_locked(q, 5, bank_g, gp, bank_u, gu_p, smap, off_dev, n_expert,
+                                   pair_dev, tok_xq, tok_asa, tok_xs, gu, 2 * N, h, h_stride, K, N,
+                                   np, top_k, false);
+}
+
+bool moe_dpas_ocl_down_q5_layer_launch(
+        sycl::queue &q, const uint8_t *bank_d, size_t pd, const int32_t *smap,
+        const int32_t *off_dev, int n_expert, const int32_t *pair_dev, const int8_t *tok_xq,
+        const uint16_t *tok_asa, const float *tok_xs, float *acc, int out_stride, int rows_total,
+        int K, int N, int np) {
+    (void)rows_total;
+    std::lock_guard<std::mutex> lk(g_mu);
+    return raw_layer_launch_locked(q, 5, bank_d, pd, bank_d, pd, smap, off_dev, n_expert, pair_dev,
+                                   tok_xq, tok_asa, tok_xs, acc, out_stride, nullptr, 0, K, N, np,
+                                   0, true);
+}
+
+bool moe_dpas_ocl_down_q6_layer_launch(
+        sycl::queue &q, const uint8_t *bank_d, size_t pd, const int32_t *smap,
+        const int32_t *off_dev, int n_expert, const int32_t *pair_dev, const int8_t *tok_xq,
+        const uint16_t *tok_asa, const float *tok_xs, float *acc, int out_stride, int rows_total,
+        int K, int N, int np) {
+    (void)rows_total;
+    std::lock_guard<std::mutex> lk(g_mu);
+    return raw_layer_launch_locked(q, 6, bank_d, pd, bank_d, pd, smap, off_dev, n_expert, pair_dev,
+                                   tok_xq, tok_asa, tok_xs, acc, out_stride, nullptr, 0, K, N, np,
+                                   0, true);
+}
+
 #else
 void moe_dpas_ocl_release(sycl::queue &) {}
 bool moe_dpas_ocl_gate_up_layer_launch(sycl::queue &, const uint8_t *, size_t, const int32_t *,
                                        int, const int32_t *, const int8_t *, const uint16_t *,
                                        const float *, float *, float *, int, int, int, int, int,
                                        int, bool) {
+    return false;
+}
+bool moe_dpas_ocl_gate_up_q5_layer_launch(
+        sycl::queue &, const uint8_t *, size_t, const uint8_t *, size_t, const int32_t *,
+        const int32_t *, int, const int32_t *, const int8_t *, const uint16_t *, const float *,
+        float *, float *, int, int, int, int, int, int) {
+    return false;
+}
+bool moe_dpas_ocl_down_q5_layer_launch(
+        sycl::queue &, const uint8_t *, size_t, const int32_t *, const int32_t *, int,
+        const int32_t *, const int8_t *, const uint16_t *, const float *, float *, int, int, int,
+        int, int) {
+    return false;
+}
+bool moe_dpas_ocl_down_q6_layer_launch(
+        sycl::queue &, const uint8_t *, size_t, const int32_t *, const int32_t *, int,
+        const int32_t *, const int8_t *, const uint16_t *, const float *, float *, int, int, int,
+        int, int) {
     return false;
 }
 #endif

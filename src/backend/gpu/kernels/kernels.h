@@ -1404,6 +1404,26 @@ bool moe_dpas_ocl_gate_up_layer_launch(sycl::queue & q, const uint8_t * bank_g, 
                                        const float * tok_xs, float * gu, float * h, int h_stride,
                                        int rows_total, int K, int N, int np, int top_k, bool cb4);
 void moe_dpas_ocl_release(sycl::queue & q);
+// Raw Q5_K/Q6_K QCL DPAS projection kernels.  Q5_K gate/up reads two raw
+// banks (gate then up, N columns each) and silu-scatters into h; down reads
+// the raw down bank and writes directly to acc[pair][N] (rows are pair ids,
+// top_k=0 input layout).  smap is the layer's expert->slot map (skipped
+// experts must fall through to the grouped path).
+bool moe_dpas_ocl_gate_up_q5_layer_launch(
+        sycl::queue & q, const uint8_t * bank_g, size_t gp, const uint8_t * bank_u, size_t gu_p,
+        const int32_t * smap, const int32_t * off_dev, int n_expert, const int32_t * pair_dev,
+        const int8_t * tok_xq, const uint16_t * tok_asa, const float * tok_xs, float * gu,
+        float * h, int h_stride, int rows_total, int K, int N, int np, int top_k);
+bool moe_dpas_ocl_down_q5_layer_launch(
+        sycl::queue & q, const uint8_t * bank_d, size_t pd, const int32_t * smap,
+        const int32_t * off_dev, int n_expert, const int32_t * pair_dev, const int8_t * tok_xq,
+        const uint16_t * tok_asa, const float * tok_xs, float * acc, int out_stride,
+        int rows_total, int K, int N, int np);
+bool moe_dpas_ocl_down_q6_layer_launch(
+        sycl::queue & q, const uint8_t * bank_d, size_t pd, const int32_t * smap,
+        const int32_t * off_dev, int n_expert, const int32_t * pair_dev, const int8_t * tok_xq,
+        const uint16_t * tok_asa, const float * tok_xs, float * acc, int out_stride,
+        int rows_total, int K, int N, int np);
 bool moe_dpas_gate_up_cb4_layer_launch(sycl::queue & q, const uint8_t * bank_g, size_t gp,
                                        const int32_t * active_h, const int32_t * off_h, int nact_h,
                                        const int32_t * pair_dev, const int8_t * tok_xq,
