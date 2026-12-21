@@ -6375,8 +6375,19 @@ void engine::q4_dec_prologue(int n_tok) {
     }
     // The deferred QSA update captured each layer's `mixed` D2H; refresh its
     // host-side pos/slot (the graph cannot) and clear the record-time event.
+    // A recorded dense decode graph does not contain the host indexer update:
+    // qsa_flush() applies it once and clears `active`, so reactivate the
+    // record-time pending entries on every dense replay.  Without this the
+    // pool stops advancing after the first token and the selector sees a stale
+    // ring/pool when a short prompt later crosses idx_top_k.
     if (q4x_.qsa.on) {
+        const bool dense_replay = q4_dec_ready_ && !q4_dec_sparse_;
         for (auto & p : q4x_.qsa.pending) {
+            if (dense_replay && p.L && !p.active) {
+                p.active = true;
+                p.n_tok = n_tok;
+                p.inf = inf;
+            }
             if (p.active) {
                 p.pos[0] = inf->pos[0];
                 p.slot[0] = inf->slot[0];
