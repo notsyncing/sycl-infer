@@ -689,15 +689,27 @@ void engine::qsa_devattn_run_dev(int a, int dev, int slot, int pos, int nsel, co
     const qsa_dyn_info * dy = dyn_mode ? d.dyn : nullptr;
     const int nsel_arg = dyn_mode ? d.cap_keys : nsel;
     const int nq = hd / kI8Q;
-    qsa_gather_launch(q, kp, vp, src_tab, d.dsel, nsel_arg, nkv, hd, kBlockSize, d.ck,
-                      d.cv, ksc, vsc, d.cks, d.cvs, (int)kv_dtype_row_bytes(kv_k_dtype(), hd),
-                      (int)kv_dtype_row_bytes(kv_v_dtype(), hd), nq, dy, x.sinfo);
     float * part = multi_dev ? as_[(size_t)dev].partials_dec : d_partials_dec;
     const int nsp = qsa_decode_nsp(q, dec_splits);
     compute_backend & cbe = multi_dev ? *backends_[(size_t)dev] : *be;
-    const int mb = dyn_mode ? d.cap_blocks : nblk;
-    cbe.attn(qbuf, qbuf, d.ck, d.cv, part, d.tab, nh, nkv, hd, nsp, x.sinfo, hp.attn_scale, mb, 1, 1, nullptr, 0,
-             d.cks, d.cvs);
+    const bool direct_ok = si::env::i32("PF_QSA_DIRECT", 1) != 0 && hd == 256
+                           && kv_k_dtype() == kv_v_dtype()
+                           && (kv_k_dtype() == kv_dtype_t::f16 || kv_k_dtype() == kv_dtype_t::i8);
+    if (direct_ok
+        && qsa_attn_direct_launch(q, qbuf, kp, vp, ksc, vsc, part, src_tab, d.dsel, nullptr, d.cap_keys, nh, nkv, hd,
+                                  nsp, 1, hp.attn_scale, dy, x.sinfo, nsel)) {
+        // Direct sparse decode: the attention warps read the selected paged KV
+        // rows through src_tab and write the scratch step_info (same values the
+        // gather used to fuse).  No compact-pool copy.
+    } else {
+        qsa_compact_ensure(dev);
+        qsa_gather_launch(q, kp, vp, src_tab, d.dsel, nsel_arg, nkv, hd, kBlockSize, d.ck,
+                          d.cv, ksc, vsc, d.cks, d.cvs, (int)kv_dtype_row_bytes(kv_k_dtype(), hd),
+                          (int)kv_dtype_row_bytes(kv_v_dtype(), hd), nq, dy, x.sinfo);
+        const int mb = dyn_mode ? d.cap_blocks : nblk;
+        cbe.attn(qbuf, qbuf, d.ck, d.cv, part, d.tab, nh, nkv, hd, nsp, x.sinfo, hp.attn_scale, mb, 1, 1, nullptr, 0,
+                 d.cks, d.cvs);
+    }
     cbe.attn_combine(part, qbuf, attn_out, x.sinfo, nh, hd, nsp, 1, 1);
 }
 
@@ -1110,27 +1122,10 @@ void engine::qsa_devattn_ensure(int dev) {
     const int wave = std::max(1, std::min(kMaxB, q4x_.qsa.pf_wave));
     const size_t pool_blocks = (size_t)wave * (size_t)blocks;
     sycl::queue & q = dev_queue(dev);
-    // Native dtype bytes: i8/i4 are half/quarter of f16, and at 128k the card
-    // has no room to waste the difference.  The gather writes one row of
-    // `krow`/`vrow` bytes and the attention kernel indexes with the dtype.
-    const size_t krow = kv_dtype_row_bytes(kv_k_dtype(), hp.head_dim);
-    const size_t vrow = kv_dtype_row_bytes(kv_v_dtype(), hp.head_dim);
-    d.ck = (sycl::half *)dev_alloc_on(dev, pool_blocks * (size_t)hp.n_head_kv * kBlockSize * krow);
-    d.cv = (sycl::half *)dev_alloc_on(dev, pool_blocks * (size_t)hp.n_head_kv * kBlockSize * vrow);
-    // i8/i4: the compact pool carries the same per-32 fp16 scale plane as the
-    // source paged pool, so the ordinary scale-aware attention kernel reads it
-    // with an identity block table.  The value buffers above are sized for f16
-    // (twice the i8 bytes), so reinterpreting them as i8 fits without a
-    // separate allocation.
-    const bool kscales = kv_dtype_has_scales(kv_k_dtype());
-    const bool vscales = kv_dtype_has_scales(kv_v_dtype());
-    const size_t scale_halves = pool_blocks * (size_t)hp.n_head_kv * kBlockSize * (size_t)(hp.head_dim / kI8Q);
-    if (kscales) {
-        d.cks = (sycl::half *)dev_alloc_on(dev, scale_halves * sizeof(sycl::half));
-    }
-    if (vscales) {
-        d.cvs = (sycl::half *)dev_alloc_on(dev, scale_halves * sizeof(sycl::half));
-    }
+    // The compact-pool buffers (d.ck/d.cv/cks/cvs) are allocated lazily by
+    // qsa_compact_ensure() only when a caller actually takes the gather path
+    // (direct sparse attention covers the shipped f16/i8 path for both decode
+    // and prefill, so the compact pool is dead device scratch there).
     // The staged selector/attention is tiled at kQsaSelRows rows (one tile of
     // ids live); the per-layer path runs the whole chunk at once, as e757018.
     const int id_rows = q4x_.qsa.pf_staged ? kQsaSelRows : ntok_max;
@@ -1157,9 +1152,9 @@ void engine::qsa_devattn_ensure(int dev) {
     }
     const int npool_scratch = kMaxB * kMaxT / per + 2;
     d.poolf = (float *)dev_alloc_on(dev, (size_t)npool_scratch * (size_t)q4_hp(hp).idx_head_dim * sizeof(float));
-    if (!d.ck || !d.cv || !d.dsel || !d.dcounts || !d.tab || !d.htab || !d.scores || !d.dpools || !d.poolf
+    if (!d.dsel || !d.dcounts || !d.tab || !d.htab || !d.scores || !d.dpools || !d.poolf
         || !d.thist || !d.tpref || !d.trem || !d.tcnt || !d.dyn
-        || (need_stage_pool && !d.pool_stage) || (kscales && !d.cks) || (vscales && !d.cvs)) {
+        || (need_stage_pool && !d.pool_stage)) {
         throw std::runtime_error("qwen4exp: QSA Stage 2 scratch allocation failed");
     }
     for (size_t i = 0; i < pool_blocks; i++) {
@@ -1176,11 +1171,67 @@ void engine::qsa_devattn_ensure(int dev) {
     }
 }
 
+// Allocate the compact gather pool on first use.  The direct sparse-attention
+// path reads the paged KV rows through the block table and never needs it; on
+// the shipped f16/i8 models it is only reached for i4/mixed-KV or when
+// PF_QSA_DIRECT=0 requests the gather fallback.
+void engine::qsa_compact_ensure(int dev) {
+    qsa_devattn_ensure(dev);
+    const hparams & hp = m.hp;
+    qsa_state::dev_buf & d = q4x_.qsa.dev[(size_t)dev];
+    if (d.ck && d.cv) {
+        return;
+    }
+    sycl::queue & q = dev_queue(dev);
+    const size_t pool_blocks = (size_t)d.cap_wave * (size_t)d.cap_blocks;
+    const size_t krow = kv_dtype_row_bytes(kv_k_dtype(), hp.head_dim);
+    const size_t vrow = kv_dtype_row_bytes(kv_v_dtype(), hp.head_dim);
+    d.ck = (sycl::half *)dev_alloc_on(dev, pool_blocks * (size_t)hp.n_head_kv * kBlockSize * krow);
+    d.cv = (sycl::half *)dev_alloc_on(dev, pool_blocks * (size_t)hp.n_head_kv * kBlockSize * vrow);
+    const bool kscales = kv_dtype_has_scales(kv_k_dtype());
+    const bool vscales = kv_dtype_has_scales(kv_v_dtype());
+    const size_t scale_halves = pool_blocks * (size_t)hp.n_head_kv * kBlockSize * (size_t)(hp.head_dim / kI8Q);
+    if (kscales && !d.cks) {
+        d.cks = (sycl::half *)dev_alloc_on(dev, scale_halves * sizeof(sycl::half));
+    }
+    if (vscales && !d.cvs) {
+        d.cvs = (sycl::half *)dev_alloc_on(dev, scale_halves * sizeof(sycl::half));
+    }
+    if (!d.ck || !d.cv || (kscales && !d.cks) || (vscales && !d.cvs)) {
+        throw std::runtime_error("qwen4exp: QSA compact-pool allocation failed");
+    }
+    if (si::env::flag("PF_Q4_QSADBG")) {
+        si::logf("[qsa] compact pool dev=%d blocks=%zu bytes=%.1f MiB\n", dev, pool_blocks,
+                (double)(pool_blocks * (size_t)hp.n_head_kv * kBlockSize * (krow + vrow)) / 1048576.0);
+    }
+}
+
 void engine::qsa_devattn_aux(int a, int dev) {
     qsa_devattn_ensure(dev);
     if ((int)q4x_.qsa.aux.size() <= a) {
         q4x_.qsa.aux.resize((size_t)a + 1);
     }
+    qsa_state::dev_aux & x = q4x_.qsa.aux[(size_t)a];
+    if (x.sinfo) {
+        return;
+    }
+    qsa_state::dev_buf & d = q4x_.qsa.dev[(size_t)dev];
+    sycl::queue & q = dev_queue(dev);
+    // The decode `sel` staging is one row, so two buffers of cap_keys are tiny;
+    // the multi-row prefill staging (hsel/hcnt) is allocated lazily by
+    // qsa_devattn_hsel_ensure() only on the host-selector prefill fallback - the
+    // default device-selector prefill and every decode path never use it.
+    x.dsel_stage[0] = (int32_t *)sycl::malloc_host((size_t)d.cap_keys * sizeof(int32_t), q);
+    x.dsel_stage[1] = (int32_t *)sycl::malloc_host((size_t)d.cap_keys * sizeof(int32_t), q);
+    x.sinfo = (step_info *)dev_alloc_on(dev, sizeof(step_info));
+    if (!x.sinfo || !x.dsel_stage[0] || !x.dsel_stage[1]) {
+        throw std::runtime_error("qwen4exp: QSA Stage 2 aux allocation failed");
+    }
+    x.dev = dev;
+}
+
+void engine::qsa_devattn_hsel_ensure(int a, int dev) {
+    qsa_devattn_aux(a, dev);
     qsa_state::dev_aux & x = q4x_.qsa.aux[(size_t)a];
     if (x.hsel) {
         return;
@@ -1190,15 +1241,9 @@ void engine::qsa_devattn_aux(int a, int dev) {
     const size_t ntok_max = (size_t)kMaxB * kMaxT;
     x.hsel = (int32_t *)sycl::malloc_host(ntok_max * (size_t)d.cap_keys * sizeof(int32_t), q);
     x.hcnt = (int32_t *)sycl::malloc_host(ntok_max * sizeof(int32_t), q);
-    // The decode `sel` staging is one row, so two buffers of cap_keys are tiny
-    // next to the prefill staging above.
-    x.dsel_stage[0] = (int32_t *)sycl::malloc_host((size_t)d.cap_keys * sizeof(int32_t), q);
-    x.dsel_stage[1] = (int32_t *)sycl::malloc_host((size_t)d.cap_keys * sizeof(int32_t), q);
-    x.sinfo = (step_info *)dev_alloc_on(dev, sizeof(step_info));
-    if (!x.hsel || !x.hcnt || !x.sinfo || !x.dsel_stage[0] || !x.dsel_stage[1]) {
-        throw std::runtime_error("qwen4exp: QSA Stage 2 aux allocation failed");
+    if (!x.hsel || !x.hcnt) {
+        throw std::runtime_error("qwen4exp: QSA Stage 2 prefill staging allocation failed");
     }
-    x.dev = dev;
 }
 
 void engine::qsa_devattn_run(int a, int dev, int slot, int pos, const std::vector<int> & sel, const float * qbuf,
@@ -1238,8 +1283,8 @@ void engine::qsa_devattn_run(int a, int dev, int slot, int pos, const std::vecto
     } else {
         // The pinned staging is per layer, but it is reused by the next token;
         // wait for the (small) copy so the host write cannot race it.
-        std::memcpy(x.hsel, sel.data(), (size_t)nsel * sizeof(int32_t));
-        sycl::event e = q.memcpy(d.dsel, x.hsel, (size_t)nsel * sizeof(int32_t));
+        std::memcpy(x.dsel_stage[0], sel.data(), (size_t)nsel * sizeof(int32_t));
+        sycl::event e = q.memcpy(d.dsel, x.dsel_stage[0], (size_t)nsel * sizeof(int32_t));
         e.wait();
     }
     const void * kp = nullptr;
@@ -1261,18 +1306,27 @@ void engine::qsa_devattn_run(int a, int dev, int slot, int pos, const std::vecto
         src_tab = d_tables + (size_t)slot * max_blocks;
     }
     const int nq = hd / kI8Q;
-    qsa_gather_launch(q, kp, vp, src_tab, d.dsel, nsel, nkv, hd, kBlockSize, d.ck,
-                      d.cv, ksc, vsc, d.cks, d.cvs, (int)kv_dtype_row_bytes(kv_k_dtype(), hd),
-                      (int)kv_dtype_row_bytes(kv_v_dtype(), hd), nq, nullptr, x.sinfo);
     float * part = multi_dev ? as_[(size_t)dev].partials_dec : d_partials_dec;
     const int nsp = qsa_decode_nsp(q, dec_splits);
     compute_backend & cbe = multi_dev ? *backends_[(size_t)dev] : *be;
-    // The fused form (out != null, n_splits == 1) would gate and write in one
-    // kernel; the split form is much wider and attn_combine applies the same
-    // QBUF gate once.  group=0 keeps the classic split kernel (the grouped one
-    // assumes the paged geometry and is not needed here).
-    cbe.attn(qbuf, qbuf, d.ck, d.cv, part, d.tab, nh, nkv, hd, nsp, x.sinfo, hp.attn_scale, nblk, 1, 1, nullptr, 0,
-             d.cks, d.cvs);
+    const bool direct_ok = si::env::i32("PF_QSA_DIRECT", 1) != 0 && hd == 256
+                           && kv_k_dtype() == kv_v_dtype()
+                           && (kv_k_dtype() == kv_dtype_t::f16 || kv_k_dtype() == kv_dtype_t::i8);
+    if (direct_ok
+        && qsa_attn_direct_launch(q, qbuf, kp, vp, ksc, vsc, part, src_tab, d.dsel, nullptr, nsel, nh, nkv, hd, nsp,
+                                  1, hp.attn_scale, nullptr, x.sinfo, nsel)) {
+        // Direct sparse decode: read the selected paged rows inside the
+        // attention warp (no compact-pool gather) and write the scratch
+        // step_info the combine reads; partials are bit-identical to
+        // gather + classic attn_launch.
+    } else {
+        qsa_compact_ensure(dev);
+        qsa_gather_launch(q, kp, vp, src_tab, d.dsel, nsel, nkv, hd, kBlockSize, d.ck,
+                          d.cv, ksc, vsc, d.cks, d.cvs, (int)kv_dtype_row_bytes(kv_k_dtype(), hd),
+                          (int)kv_dtype_row_bytes(kv_v_dtype(), hd), nq, nullptr, x.sinfo);
+        cbe.attn(qbuf, qbuf, d.ck, d.cv, part, d.tab, nh, nkv, hd, nsp, x.sinfo, hp.attn_scale, nblk, 1, 1, nullptr, 0,
+                 d.cks, d.cvs);
+    }
     cbe.attn_combine(part, qbuf, attn_out, x.sinfo, nh, hd, nsp, 1, 1);
     if (si::env::flag("PF_Q4_QSADBG")) {
         si::logf("[qsa] devattn a=%d slot=%d nsel=%d nblk=%d nsp=%d\n", a, slot, nsel, nblk, nsp);
@@ -1352,7 +1406,7 @@ void engine::qsa_devattn_prefill_run(int a, int dev, int n_tok, int slot, const 
     if (n_tok > kMaxB * kMaxT) {
         throw std::runtime_error("qwen4exp: QSA prefill chunk exceeds the device-path row capacity");
     }
-    qsa_devattn_aux(a, dev);
+    qsa_devattn_hsel_ensure(a, dev);
     qsa_state::dev_buf & d = q4x_.qsa.dev[(size_t)dev];
     qsa_state::dev_aux & x = q4x_.qsa.aux[(size_t)a];
     if (slot < 0) {
@@ -1416,6 +1470,7 @@ void engine::qsa_devattn_prefill_run(int a, int dev, int n_tok, int slot, const 
                              nsp, T, 1);
             continue;
         }
+        qsa_compact_ensure(dev);
         qsa_gather_rows_launch(q, kp, vp, src, d.dsel + (size_t)w * d.cap_keys, d.dcounts + w, d.cap_keys,
                                d.cap_blocks, T, nkv, hd, kBlockSize, d.ck, d.cv, ksc, vsc, d.cks, d.cvs,
                                (int)kv_dtype_row_bytes(kv_k_dtype(), hd), (int)kv_dtype_row_bytes(kv_v_dtype(), hd),
@@ -1491,6 +1546,7 @@ void engine::qsa_devattn_prefill_run_dev(int a, int dev, int n_tok, int slot, co
                              T, 1);
             continue;
         }
+        qsa_compact_ensure(dev);
         qsa_gather_rows_launch(q, kp, vp, src, d.dsel + (size_t)w * d.cap_keys, d.dcounts + w, d.cap_keys,
                                d.cap_blocks, T, nkv, hd, kBlockSize, d.ck, d.cv, ksc, vsc, d.cks, d.cvs,
                                (int)kv_dtype_row_bytes(kv_k_dtype(), hd), (int)kv_dtype_row_bytes(kv_v_dtype(), hd),
@@ -2326,7 +2382,7 @@ bool engine::qsa_attention(int a, const layer_t & L, int dev, int n_tok, const s
         std::memset(hs->out, 0, (size_t)n_tok * (size_t)nh * (size_t)hd * sizeof(float));
     }
     if (dev_pf) {
-        qsa_devattn_aux(a, dev);
+        qsa_devattn_hsel_ensure(a, dev);
         qsa_state::dev_buf & d = q4x_.qsa.dev[(size_t)dev];
         qsa_state::dev_aux & x = q4x_.qsa.aux[(size_t)a];
         const double q_sel0 = qtime ? qsa_now_ms() : 0.0;

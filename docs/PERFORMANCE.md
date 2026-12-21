@@ -5374,3 +5374,114 @@ bit-exact against the verify GEMV on materialized cat rows (T=16 `M=64`, 1024 ou
 with the Q8_0 sidecar: **137/239 = 57.3%** (step0/1/2/3 30/59 50.8%, tail 83.3/62.5/29.2/56.5%, all
 57.9%), identical to round 5.  `test_model_profile`: all checks OK; `test_arch_ops`: all checks
 OK; `ci/check_arch_boundaries.py` OK; `ci/check_kernel_coverage.py` 264/264.
+
+## Long-context decode round 2 — direct sparse attention, parallel indexer norm/RoPE, fused per-warp top-k, lazy QSA scratch (2026-12-21)
+
+2x A770, AOT acm-g10, oneDNN 2026.1, `Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf`,
+map `0-19:gpu.0,20-39:gpu.1`, sidecar not used, env
+`PF_PREFIX_CACHE=0 PF_MOE_DOWN_I8=0`, harness `dev/bench_long.cpp` (32 decode tokens,
+1 rep, depth starts at the prompt length).  All model hashes are byte-identical to round 1:
+512 `d9dad41601e82183`, 4k `f51a32ada66089e0`, 16k `c75a31cc051bd711`,
+64k `4675731e8260d98c`, 128k `aba17f1f25f76374`.
+
+The round-1 phase/probe attribution said the remaining depth residual is the QSA decode
+selector chain plus the gather/attention pair, not the dense/MoE part: per attention layer at
+16k, indexer projection ~0.070 ms, update ~0.007, score ~0.016, single-WG top-k ~0.085,
+gather 0.072 (f16) / 0.042 (i8), classical paged attention 0.058/0.077, combine 0.025.  This
+round targets exactly those kernels and the scratch they hold.
+
+**What changed.**
+
+* **Direct sparse decode attention.**  `qsa_attn_direct_launch` (already the prefill
+  sparse path) now serves both decode branches (`qsa_devattn_run` host selector and
+  `qsa_devattn_run_dev` device-selector/graph).  It takes the key count from the device
+  `qsa_dyn_info` (sparse graph), a scalar fixed count (host selector), or the existing row
+  `counts` (prefill), and fills the scratch `step_info` that `attn_combine` reads from the
+  first warp, replacing both `qsa_gather_launch` and its fused `sinfo` write.  Partials are
+  bit-identical to gather + classic `attn_launch` (unit `max|diff|=0` for f16/i8, including
+  the single-row decode form and `info` fields).  Probe per layer f16: gather 0.072 + attn
+  0.058 + combine 0.025 = 0.156 -> direct 0.058 + combine 0.025 = **0.083 ms**; i8:
+  0.042+0.077+0.025 = 0.144 -> 0.074+0.025 = **0.099 ms**.  `PF_QSA_DIRECT=0` restores
+  gather+attn.  This also removes the 4 MB/layer compact-pool write+read traffic.
+* **Parallel indexer `q_norm` + RoPE.**  The second kernel of `qsa_indexer_launch` ran one
+  work-item per head (32 serial sin/cos pairs on four threads) and was ~50 us of the ~70 us
+  call.  It is now one work-group per head, one thread per dimension: the RMS sum stays in
+  the host's serial j order on lane 0 (bit-identical) and every RoPE pair is computed in
+  parallel (same per-pair arithmetic, bit-identical).  Probe indexer call, 4k/16k/64k:
+  **0.0695/0.0703/0.0718 -> 0.0399/0.0398/0.0393 ms/layer** (-0.31 ms/token over 10
+  attention layers).
+* **Single-WG top-k rewrite.**  `qsa_topk_launch` now uses per-warp 256-bin histograms
+  (`nwarp x 256` words, <= 32 KiB at WG 1024; one shared 256-bin histogram serialised the
+  whole work-group on one local atomic when most scores land in one exponent bucket),
+  stops a pass whenever the cutoff bucket's cumulative count equals the remaining rank
+  (all keys in that bucket are needed, so low cutoff bits stay zero and `key >= cutoff`
+  still yields exactly `n_top`; this strictly subsumes the old singleton test), and fuses
+  gather (into local SLM), the 512-element bitonic sort and the `sel` expansion into the
+  same kernel (the old separate `sort_expand` launch read the pool ids back from global and
+  cost a second launch per layer; identity selection `n_top >= n_pool` is a single-kernel
+  fill).  Same selected set/pool order, byte-identical outputs (unit and dyn tests OK).
+  Probe on the real 4k score distribution (1024/4096/16384/32768 pools), old shared-hist
+  single WG vs new: 0.0648/0.0609/0.0929/0.1606 -> 0.0689/**0.0540**/**0.0672**/**0.0868**
+  ms/layer (shared is ~4 us faster at <=1024 pools, which is the host-selector 4k region;
+  device selector uses the new form from 8k).  The parallel `qsa_topk_par_launch` path and
+  `PF_QSA_TOPK_WG` / `PF_QSA_TOPK_PAR` / `PF_QSA_TOPK_SINGLE_MAX` overrides are unchanged.
+* **Lazy QSA scratch.**  With direct f16/i8 attention covering decode and prefill,
+  `qsa_devattn_ensure` no longer allocates the compact gather pool; a new
+  `qsa_compact_ensure` allocates it on first fallback use (i4/mixed KV/bf16/f32 or
+  `PF_QSA_DIRECT=0`).  The per-layer pinned prefill staging (`hsel`/`hcnt`, 8.13 MiB per
+  attention layer = 81.3 MiB for the 35B's 10 attention layers) is likewise allocated by
+  `qsa_devattn_hsel_ensure` only on the host-selector prefill fallback; the decode non-early
+  `sel` path uses the existing `dsel_stage` buffer.  `PF_MEM_REPORT=1` at 512:
+  dev0 own **12404 -> 12371 MB**, dev1 own **12275 -> 12242 MB** (-33 MB/card, -66 MB total;
+  the f16 compact pool formula is 32.5 MiB/card = 65.0 MiB, i8 at 128k is 17.3 MiB + 1.0 MiB
+  scales per card).  Perf-neutral.
+
+**Final cells (same box window; box prefill ran 3-7% slower than the round-1 quiet
+window, so 64k/128k are single NEW runs against the round-1 baseline and 512/4k/16k are
+paired).**
+
+| depth | prefill t/s (baseline -> new) | decode ms/tok baseline (round 1) | new | paired same-session old -> new | hash |
+|---|---|---|---|---|---|
+| 512 | 572.3 (noisy 537-572) | 17.9 | **18.0-18.1** | 18.1-18.5 -> 18.0-18.1 | `d9dad41601e82183` |
+| 4096 | 827.7 (noisy 770-815) | 20.8 | **~20.0-21.0** | quiet earlier A/B 21.1-21.8 -> 19.8-20.4 | `f51a32ada66089e0` |
+| 16384 | 817.9 (795 vs 804-815 old) | 20.9 | **20.3-20.4** | 21.4 (old run 2) -> 20.3-20.4 | `c75a31cc051bd711` |
+| 65536 | 740.8 (new 687.8, box slow) | 21.5 | **21.4** | single new | `4675731e8260d98c` |
+| 131072 | 586.4 (new 548.8, box slow) | 22.0 | **21.9** | single new | `aba17f1f25f76374` |
+
+The paired 16k delta is **-1.0 to -1.1 ms/token (-5%)**, matching the kernel probe
+(indexer -0.31, direct attention -0.72, topk -0.07..-0.15 at 4k/16k pools = ~1.1 ms).
+Prefill is unchanged within the box drift: none of the new code is on the prefill direct
+path (prefill already used `qsa_attn_direct_launch`; the indexer change is the decode
+single-token launch, and the single-WG top-k is decode-only).  At 4k the final window was
+CPU-contended (the host-selector path is not graphable and ran 26-29 ms), so the clean
+numbers are the earlier same-session paired run and the quiet `NEW2` cell (21.0).  Lowering
+`qsa_sel_dev_depth` 8192 -> 4096 was measured in that window (device selector + sparse
+graph): 19.9-20.0 vs host 19.8-20.4 quiet, i.e. within noise; the profile threshold stays
+8192 (host path is cheaper below 8k when the box is quiet, but is visibly CPU-load
+sensitive).
+
+**Residual.**  At 16k the sparse decode per-layer cost is now selector chain
+(indexer 0.039 + update 0.007 + score 0.016 + topk 0.054 = 0.116) + attention/combine
+0.083 (f16) / 0.099 (i8); 10 layers = ~2.0 ms/token (f16), of which the depth-growing part
+is only top-k (0.054 at 4k pools -> 0.067 at 16k -> 0.087 at 32k) and score (0.016 ->
+0.027), so the 16k->128k residual is <= ~0.5 ms plus the i8 attention read.  `qsa_score`
+(bit-exact pool-once), `attn_combine` (SLM staged, 0.025 ms/layer) and `qsa_dec_nsp=96` were
+left as-is.
+
+**Risk found (pre-existing, not changed).**  The dense decode graph's deferred-QSA update
+only runs on the first replay token: `qsa_flush` sets `pending[a].active=false`, and
+`q4_dec_prologue` only refreshes `pos/slot` for active entries while graph replay does not
+re-enter `qsa_attention`.  A prompt shorter than 2048 that generates past 2048 in graph mode
+therefore reaches sparse host selection with the host QSA pool stale for positions after
+the first decode token.  The bench depths here prefill >=4k (or stay below 2048 at 512), and
+`test_decode_vs_prefill` prefill lengths build the pool during prefill, so both pass; fixing
+it needs either a host update per replay (~0.6 ms at 512) or a device dense update kernel.
+
+**Tests/gates.**  `test_kernel_units_moe_qsa` all OK (new direct single-row `fixed_count` +
+`info` cases for f16/i8 max|diff|=0, top-k single/dyn/par, indexer, dyn), `test_kernel_units`
+all OK, `test_kernel_units_attn2` all OK, `test_dev_profile`/`test_model_profile`/
+`test_arch_ops` all OK; `test_decode_vs_prefill` 8/8 with `PF_Q4_DEC_GRAPH=0` and sparse
+graph case 2064 with `PF_QSA_SEL_DEV=1 PF_Q4_DEC_GRAPH=1` OK (direct decode + dyn graph).
+`check_arch_boundaries.py` OK; kernel coverage 260/260 (no new kernel entry points; the
+existing direct/topk/indexer rows cover the changed launchers; the new test assertions cover
+the new direct decode branches).

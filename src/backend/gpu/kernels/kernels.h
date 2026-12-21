@@ -396,12 +396,17 @@ void qsa_gather_rows_launch(sycl::queue & q, const void * kpool, const void * vp
 // read those rows directly instead of gathering them into a compact pool.
 // Bit-identical to qsa_gather_rows_launch + attn_launch on the compact pool;
 // supports equal f16 and i8 K/V (returns false otherwise, so i4 keeps the
-// gather path).  `sel` is [n_rows][row_stride], `counts` is [n_rows].
+// gather path).  `sel` is [n_rows][row_stride], `counts` is [n_rows].  For the
+// single-row decode path (`dyn != nullptr`, or `counts == nullptr` with
+// `fixed_count > 0`) the key count comes from device geometry / a scalar, and
+// `info` (when non-null) is filled with the compact step_info the combine
+// kernel reads - replacing both the gather and its fused sinfo write.
 bool qsa_attn_direct_launch(sycl::queue & q, const float * qbuf, const void * kpool, const void * vpool,
                             const void * kscales, const void * vscales, float * partials,
                             const int32_t * src_table, const int32_t * sel, const int32_t * counts,
                             int row_stride, int n_head, int n_head_kv, int head_dim, int n_splits, int n_rows,
-                            float scale);
+                            float scale, const qsa_dyn_info * dyn = nullptr, step_info * info = nullptr,
+                            int fixed_count = 0);
 // QSA device indexer (PF_QSA_IDX_DEV): a BF16 GEMV of the two indexer
 // projections over one token, then q_norm + RoPE on the q rows.  `x` is the
 // live `mixed` activation (device USM), `qw`/`kw` are the uploaded BF16

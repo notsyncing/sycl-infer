@@ -154,9 +154,10 @@ bool qsa_attn_direct_launch(queue & q, const float * qbuf, const void * kpool, c
                             const void * kscales, const void * vscales, float * partials,
                             const int32_t * src_table, const int32_t * sel, const int32_t * counts,
                             int row_stride, int n_head, int n_head_kv, int head_dim, int n_splits, int n_rows,
-                            float scale) {
+                            float scale, const qsa_dyn_info * dyn, step_info * info, int fixed_count) {
     if (n_rows <= 0 || n_head <= 0 || n_head_kv <= 0 || n_head % n_head_kv != 0 || head_dim != 256
-        || n_splits <= 0 || row_stride <= 0 || !kpool || !vpool || !partials || !src_table || !sel || !counts) {
+        || n_splits <= 0 || row_stride <= 0 || !kpool || !vpool || !partials || !src_table || !sel
+        || (!counts && !dyn && fixed_count <= 0) || (!counts && !dyn && n_rows != 1)) {
         return false;
     }
     const kv_dtype_t dk = kv_k_dtype(), dv = kv_v_dtype();
@@ -188,7 +189,16 @@ bool qsa_attn_direct_launch(queue & q, const float * qbuf, const void * kpool, c
             const int lane = (int)it.get_local_id(0);
             const sub_group sgg = it.get_sub_group();
             float * part = partials + ((size_t)r * n_head + h) * n_splits * pstride + (size_t)s * pstride;
-            const int n_kv = counts[r];
+            const int n_kv = dyn != nullptr ? dyn->n_sel : (counts != nullptr ? counts[r] : fixed_count);
+            if (info != nullptr && r == 0 && h == 0 && s == 0 && lane == 0) {
+                info->n_rows = 1;
+                info->tpb = 1;
+                info->n_real = 1;
+                info->n_real_row[0] = 1;
+                info->active[0] = 1;
+                info->pos[0] = n_kv - 1;
+                info->slot[0] = 0;
+            }
             const int chunk = (n_kv + n_splits - 1) / n_splits;
             const int t0 = s * chunk;
             const int t1 = sycl::min(t0 + chunk, n_kv);
@@ -330,8 +340,48 @@ void qsa_indexer_launch(queue & q, const float * x, const void * qw, const void 
             }
         }
     });
-    // q_norm (RMS over the indexer head) + RoPE, both per head, in the host's
-    // order.  id is 128 and inh is 4, so one work-item per head is ample.
+    // q_norm (RMS over the indexer head) + RoPE.  The old form ran one
+    // work-item per head: the serial sin/cos chain (n_rot/2 pairs) on four
+    // threads was ~50 us of the indexer call's ~70 us.  One work-group per
+    // head, one thread per dimension: the RMS sum stays in the host's serial
+    // j order on lane 0 (bit-identical), then every RoPE pair is computed in
+    // parallel (each pair's arithmetic is independent, so the output is
+    // bit-identical too).  Dimensions past n_rot keep the normed value.
+    if (id <= 256) {
+        q.submit([&](handler & ch) {
+            local_accessor<float, 1> lsc(1, ch);
+            ch.parallel_for(nd_range<1>((size_t)inh * (size_t)id, (size_t)id), [=](nd_item<1> it) {
+                const int h = (int)it.get_group(0);
+                const int d = (int)it.get_local_id(0);
+                float * p = qout + (size_t)h * id;
+                if (d == 0) {
+                    float ss = 0.f;
+                    for (int i = 0; i < id; i++) {
+                        ss += p[i] * p[i];
+                    }
+                    lsc[0] = 1.f / sycl::sqrt(ss / (float)id + eps);
+                }
+                it.barrier(sycl::access::fence_space::local_space);
+                const float s = lsc[0];
+                const int half = n_rot / 2;
+                const float log2_base = sycl::log2(rope_base);
+                const int rpos = dyn != nullptr ? dyn->pos : pos;
+                if (d < half) {
+                    const float x0 = p[d] * s * q_norm[d];
+                    const float x1 = p[d + half] * s * q_norm[d + half];
+                    const float ang = (float)rpos * sycl::exp2(-2.0f * d / (float)n_rot * log2_base);
+                    const float c = sycl::cos(ang), sn = sycl::sin(ang);
+                    p[d] = x0 * c - x1 * sn;
+                    p[d + half] = x0 * sn + x1 * c;
+                } else if (d >= (half > 0 ? n_rot : 0)) {
+                    p[d] = p[d] * s * q_norm[d];
+                }
+            });
+        });
+        return;
+    }
+    // Fallback for an indexer wider than a work-group allows (not the shipped
+    // geometry: id is 128).
     q.parallel_for(range<1>((size_t)inh), [=](sycl::id<1> h) {
         float * p = qout + (size_t)h * id;
         float ss = 0.f;
@@ -595,189 +645,169 @@ void qsa_topk_launch(queue & q, const float * scores, int n_pool, int n_top, int
     const int max_wg = si::dev::for_queue(q).hw.max_work_group_size;
     const int WG = wg_env > 0 ? std::min(wg_env, max_wg > 0 ? max_wg : 1024)
                               : std::min(1024, max_wg > 0 ? max_wg : 256);
-    if (dyn != nullptr) {
-        // Sparse decode graph: one fixed work-group, counts from device memory.
-        // The grid is independent of the live pool count; the dense-equivalent
-        // boundary (n_top >= n_pool) is also decided on the device.  The default
-        // WG is the card's widest (1024 on A770) so the single Xe core the
-        // work-group occupies is filled; 256 left three quarters of it idle.
-        q.submit([&](handler & h) {
-            local_accessor<uint32_t, 1> hist(256, h);
-            local_accessor<uint64_t, 1> lprefix(1, h);
-            local_accessor<int, 1> lrem(1, h);
-            local_accessor<int, 1> lpos(1, h);
-            local_accessor<int, 1> ldone(1, h);
-            h.parallel_for(nd_range<1>((size_t)WG, WG), [=](nd_item<1> it) {
-                const int lane = (int)it.get_local_id(0);
-                const int np = dyn->n_pool;
-                const int nt = dyn->n_top;
-                if (nt >= np) {
-                    for (int i = lane; i < np; i += WG) {
-                        pools[i] = (int32_t)i;
+    const int nwarp = (WG + 31) / 32;
+    // One work-group.  The radix pass is the ONNX TopK's: 8 key bytes, a 256-bin
+    // histogram, keep the bucket that holds the n_top-th key.  The histogram is
+    // per-warp (nwarp x 256 words, <= 32 KiB at WG 1024): the single shared
+    // 256-bin histogram serialised every lane of the work-group on the same
+    // local atomic when the score exponent buckets were few (probe at 32768
+    // pools: 0.053 vs 0.021 ms for the first pass).  The keys are unique; a
+    // pass can stop early whenever the cutoff bucket's cumulative count is
+    // exactly the remaining rank (all keys in the bucket are selected, so the
+    // cutoff has low bits zero and `key >= cutoff` still yields exactly n_top).
+    // The selected pool ids are then bitonic-sorted and expanded into `sel`
+    // in the same kernel (the old separate sort+expand launch read the pool
+    // ids back from global and cost a second launch per layer).
+    q.submit([&](handler & h) {
+        local_accessor<uint32_t, 1> hist((size_t)nwarp * 256, h);
+        local_accessor<uint64_t, 1> lprefix(1, h);
+        local_accessor<int, 1> lrem(1, h);
+        local_accessor<int, 1> lpos(1, h);
+        local_accessor<int, 1> ldone(1, h);
+        local_accessor<int32_t, 1> lsk(512, h);
+        h.parallel_for(nd_range<1>((size_t)WG, WG), [=](nd_item<1> it) {
+            const int tid = (int)it.get_local_id(0);
+            const int warp = tid / 32;
+            const int np = dyn != nullptr ? dyn->n_pool : n_pool;
+            const int nt = dyn != nullptr ? dyn->n_top : n_top;
+            const int nvis = dyn != nullptr ? dyn->n_vis : n_vis;
+            // Dense-equivalent selection: every visible pool is selected.  The
+            // pool ids and the expansion are the identity.
+            if (nt >= np) {
+                for (int i = tid; i < np; i += WG) {
+                    pools[i] = (int32_t)i;
+                }
+                const int npool = nvis / kp;
+                if (!expand_tokens) {
+                    for (int i = tid; i < nt; i += WG) {
+                        sel[i] = i;
                     }
                     return;
                 }
-                if (lane == 0) {
-                    lprefix[0] = 0;
-                    lrem[0] = nt;
-                    ldone[0] = 0;
+                const int nsel = nt * kp + (nvis - npool * kp);
+                for (int j = tid; j < nsel; j += WG) {
+                    sel[j] = j < nt * kp ? (j / kp) * kp + (j % kp) : npool * kp + (j - nt * kp);
+                }
+                return;
+            }
+            if (tid == 0) {
+                lprefix[0] = 0;
+                lrem[0] = nt;
+                ldone[0] = 0;
+                lpos[0] = 0;
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+            for (int shift = 56; shift >= 0; shift -= 8) {
+                for (int i = tid; i < nwarp * 256; i += WG) {
+                    hist[i] = 0;
                 }
                 it.barrier(sycl::access::fence_space::local_space);
-                for (int shift = 56; shift >= 0; shift -= 8) {
-                    for (int i = lane; i < 256; i += WG) {
-                        hist[i] = 0;
-                    }
-                    it.barrier(sycl::access::fence_space::local_space);
-                    const uint64_t mask = shift == 56 ? 0ULL : (~0ULL << (shift + 8));
-                    const uint64_t pref = lprefix[0];
-                    for (int c = lane; c < np; c += WG) {
-                        const uint64_t key = qsa_rank_key(scores[c], c);
-                        if ((key & mask) != pref) {
-                            continue;
-                        }
-                        const uint32_t b = (uint32_t)((key >> shift) & 0xff);
-                        sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
-                                         sycl::access::address_space::local_space>
-                            a(hist[b]);
-                        a.fetch_add(1);
-                    }
-                    it.barrier(sycl::access::fence_space::local_space);
-                    if (lane == 0) {
-                        const int rem = lrem[0];
-                        int acc = 0, b = -1;
-                        for (int xb = 255; xb >= 0; --xb) {
-                            acc += (int)hist[xb];
-                            if (acc >= rem) {
-                                b = xb;
-                                break;
-                            }
-                        }
-                        if (b >= 0) {
-                            lprefix[0] |= (uint64_t)(uint32_t)b << shift;
-                            lrem[0] = rem - (acc - (int)hist[b]);
-                            // A bucket holding exactly the remaining rank-1 key
-                            // pins the cutoff with its low bits zero: every key
-                            // with a larger prefix is above it and the bucket
-                            // has no other key, so gather key >= cutoff is exact.
-                            if ((int)hist[b] == 1) {
-                                ldone[0] = 1;
-                            }
-                        }
-                    }
-                    it.barrier(sycl::access::fence_space::local_space);
-                    if (ldone[0] != 0) {
-                        break;
-                    }
-                }
-                const uint64_t cutoff = lprefix[0];
-                if (lane == 0) {
-                    lpos[0] = 0;
-                }
-                it.barrier(sycl::access::fence_space::local_space);
-                for (int c = lane; c < np; c += WG) {
+                const uint64_t mask = shift == 56 ? 0ULL : (~0ULL << (shift + 8));
+                const uint64_t pref = lprefix[0];
+                for (int c = tid; c < np; c += WG) {
                     const uint64_t key = qsa_rank_key(scores[c], c);
-                    if (key < cutoff) {
+                    if ((key & mask) != pref) {
                         continue;
                     }
-                    sycl::atomic_ref<int, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
+                    const uint32_t b = (uint32_t)((key >> shift) & 0xff);
+                    sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
                                      sycl::access::address_space::local_space>
-                        a(lpos[0]);
-                    const int slot = a.fetch_add(1);
-                    if (slot < nt) {
-                        pools[slot] = (int32_t)c;
-                    }
-                }
-            });
-        });
-        qsa_topk_sort_expand(q, pools, sel, n_top, kp, n_vis, expand_tokens, dyn);
-        return;
-    }
-    if (n_top >= n_pool) {
-        q.parallel_for(range<1>((size_t)n_pool), [=](sycl::id<1> i) { pools[i] = (int32_t)i; });
-    } else {
-        q.submit([&](handler & h) {
-            local_accessor<uint32_t, 1> hist(256, h);
-            local_accessor<uint64_t, 1> lprefix(1, h);
-            local_accessor<int, 1> lrem(1, h);
-            local_accessor<int, 1> lpos(1, h);
-            local_accessor<int, 1> ldone(1, h);
-            h.parallel_for(nd_range<1>((size_t)WG, WG), [=](nd_item<1> it) {
-                const int lane = (int)it.get_local_id(0);
-                if (lane == 0) {
-                    lprefix[0] = 0;
-                    lrem[0] = n_top;
-                    ldone[0] = 0;
+                        a(hist[(size_t)warp * 256 + b]);
+                    a.fetch_add(1);
                 }
                 it.barrier(sycl::access::fence_space::local_space);
-                for (int shift = 56; shift >= 0; shift -= 8) {
-                    for (int i = lane; i < 256; i += WG) {
-                        hist[i] = 0;
+                // Reduce the per-warp histograms into hist[0..255].  Each bin
+                // b is read only by thread b, so writing hist[b] in place is
+                // race-free behind the barrier.
+                for (int b = tid; b < 256; b += WG) {
+                    uint32_t tot = 0;
+                    for (int w = 0; w < nwarp; w++) {
+                        tot += hist[(size_t)w * 256 + b];
                     }
-                    it.barrier(sycl::access::fence_space::local_space);
-                    const uint64_t mask = shift == 56 ? 0ULL : (~0ULL << (shift + 8));
-                    const uint64_t pref = lprefix[0];
-                    for (int c = lane; c < n_pool; c += WG) {
-                        const uint64_t key = qsa_rank_key(scores[c], c);
-                        if ((key & mask) != pref) {
-                            continue;
-                        }
-                        const uint32_t b = (uint32_t)((key >> shift) & 0xff);
-                        sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
-                                         sycl::access::address_space::local_space>
-                            a(hist[b]);
-                        a.fetch_add(1);
-                    }
-                    it.barrier(sycl::access::fence_space::local_space);
-                    if (lane == 0) {
-                        const int rem = lrem[0];
-                        int acc = 0, b = -1;
-                        for (int xb = 255; xb >= 0; --xb) {
-                            acc += (int)hist[xb];
-                            if (acc >= rem) {
-                                b = xb;
-                                break;
-                            }
-                        }
-                        if (b >= 0) {
-                            lprefix[0] |= (uint64_t)(uint32_t)b << shift;
-                            lrem[0] = rem - (acc - (int)hist[b]);
-                            // A bucket holding exactly the remaining rank-1 key
-                            // pins the cutoff with its low bits zero: every key
-                            // with a larger prefix is above it and the bucket
-                            // has no other key, so gather key >= cutoff is exact.
-                            if ((int)hist[b] == 1) {
-                                ldone[0] = 1;
-                            }
-                        }
-                    }
-                    it.barrier(sycl::access::fence_space::local_space);
-                    if (ldone[0] != 0) {
-                        break;
-                    }
-                }
-                const uint64_t cutoff = lprefix[0];
-                if (lane == 0) {
-                    lpos[0] = 0;
+                    hist[b] = tot;
                 }
                 it.barrier(sycl::access::fence_space::local_space);
-                for (int c = lane; c < n_pool; c += WG) {
-                    const uint64_t key = qsa_rank_key(scores[c], c);
-                    if (key < cutoff) {
-                        continue;
+                if (tid == 0) {
+                    const int rem = lrem[0];
+                    int acc = 0, b = -1;
+                    for (int xb = 255; xb >= 0; --xb) {
+                        acc += (int)hist[xb];
+                        if (acc >= rem) {
+                            b = xb;
+                            break;
+                        }
                     }
-                    sycl::atomic_ref<int, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
-                                     sycl::access::address_space::local_space>
-                        a(lpos[0]);
-                    const int slot = a.fetch_add(1);
-                    if (slot < n_top) {
-                        pools[slot] = (int32_t)c;
+                    if (b >= 0) {
+                        const int hb = (int)hist[b];
+                        lprefix[0] |= (uint64_t)(uint32_t)b << shift;
+                        lrem[0] = rem - (acc - hb);
+                        // The bucket holding the rank-th key is fully selected
+                        // when the cumulative count lands exactly on `rem` (a
+                        // singleton bucket is the special case hb == 1): its
+                        // keys are all needed, so the cutoff low bits stay zero.
+                        if (acc == rem) {
+                            ldone[0] = 1;
+                        }
                     }
                 }
-            });
+                it.barrier(sycl::access::fence_space::local_space);
+                if (ldone[0] != 0) {
+                    break;
+                }
+            }
+            const uint64_t cutoff = lprefix[0];
+            for (int i = tid; i < 512; i += WG) {
+                lsk[i] = INT_MAX;
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+            for (int c = tid; c < np; c += WG) {
+                const uint64_t key = qsa_rank_key(scores[c], c);
+                if (key < cutoff) {
+                    continue;
+                }
+                sycl::atomic_ref<int, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
+                                 sycl::access::address_space::local_space>
+                    a(lpos[0]);
+                const int slot = a.fetch_add(1);
+                if (slot < nt) {
+                    lsk[slot] = (int32_t)c;
+                }
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+            // Bitonic sort of the <=512 selected pool ids by index, in SLM.
+            for (int k = 2; k <= 512; k <<= 1) {
+                for (int j = k >> 1; j > 0; j >>= 1) {
+                    for (int i = tid; i < 512; i += WG) {
+                        const int partner = i ^ j;
+                        if (partner > i) {
+                            const bool asc = ((i & k) == 0);
+                            const int32_t a = lsk[i], b = lsk[partner];
+                            if (asc ? (a > b) : (a < b)) {
+                                lsk[i] = b;
+                                lsk[partner] = a;
+                            }
+                        }
+                    }
+                    it.barrier(sycl::access::fence_space::local_space);
+                }
+            }
+            const int npool = nvis / kp;
+            if (!expand_tokens) {
+                for (int i = tid; i < nt; i += WG) {
+                    sel[i] = lsk[i];
+                    pools[i] = lsk[i];
+                }
+                return;
+            }
+            const int nsel = nt * kp + (nvis - npool * kp);
+            for (int j = tid; j < nsel; j += WG) {
+                sel[j] = j < nt * kp ? lsk[j / kp] * kp + (j % kp) : npool * kp + (j - nt * kp);
+            }
+            for (int i = tid; i < nt; i += WG) {
+                pools[i] = lsk[i];
+            }
         });
-    }
-    // Sort by index and expand.
-    qsa_topk_sort_expand(q, pools, sel, n_top, kp, n_vis, expand_tokens, nullptr);
+    });
 }
 
 // Multi-work-group exact radix select.  Same cutoff and same selected set as

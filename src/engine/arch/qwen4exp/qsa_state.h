@@ -244,8 +244,12 @@ struct qsa_state {
     std::vector<dev_buf> dev;
     struct dev_aux {
         int dev = -1;
-        int32_t * hsel = nullptr; // pinned staging, [kMaxB*kMaxT][cap_keys]
-        int32_t * hcnt = nullptr; // pinned staging, [kMaxB*kMaxT]
+        // Multi-row prefill staging, [kMaxB*kMaxT][cap_keys]; allocated lazily
+        // by qsa_devattn_hsel_ensure() only on the host-selector prefill
+        // fallback (the default device-selector prefill and every decode path
+        // never use it, saving ~80 MiB of pinned host memory on the 35B).
+        int32_t * hsel = nullptr;
+        int32_t * hcnt = nullptr;
         step_info * sinfo = nullptr; // device, one wave of rows
         // PF_QSA_EARLY decode path: the `sel` H2D is issued without waiting, so
         // its pinned source must not be overwritten while the copy is in

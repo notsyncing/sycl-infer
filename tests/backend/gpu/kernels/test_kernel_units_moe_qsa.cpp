@@ -1076,6 +1076,28 @@ static void test_qsa_direct(queue & q) {
         const bool pass = ok && mx == 0.0;
         std::printf("%-32s %s (max|diff|=%.3g)\n", name, pass ? "OK" : "FAIL", mx);
         if (!pass) g_fail++;
+        // Single-row decode form: scalar key count + fill of the scratch
+        // step_info, which the qwen4exp decode path uses instead of gather
+        // (and its fused sinfo write).  Row 0 of the reference partials is
+        // the same slice.
+        step_info * d_sd = dev<step_info>(q, 1);
+        const int nsel0 = counts[0];
+        const bool ok_dec = qsa_attn_direct_launch(q, d_q, d_k, d_v, d_ks, d_vs, d_part_dir, d_tab, d_sel, nullptr,
+                                                   row_stride, nh, nkv, hd, nsp, 1, 1.0f / std::sqrt((float)hd),
+                                                   nullptr, d_sd, nsel0);
+        step_info sd{};
+        q.memcpy(&sd, d_sd, sizeof(sd)).wait();
+        const size_t dec_n = (size_t)nh * nsp * pstride;
+        std::vector<float> dec(dec_n);
+        q.memcpy(dec.data(), d_part_dir, dec_n * 4).wait();
+        double mxd = 0;
+        for (size_t i = 0; i < dec_n; i++) mxd = std::max(mxd, (double)std::fabs(ref[i] - dec[i]));
+        const bool info_ok = sd.n_rows == 1 && sd.tpb == 1 && sd.n_real == 1 && sd.n_real_row[0] == 1
+                             && sd.active[0] == 1 && sd.pos[0] == nsel0 - 1 && sd.slot[0] == 0;
+        const bool pass_dec = ok_dec && mxd == 0.0 && info_ok;
+        std::printf("%-32s %s (max|diff|=%.3g info=%d)\n", name, pass_dec ? "OK" : "FAIL", mxd, (int)info_ok);
+        if (!pass_dec) g_fail++;
+        free(d_sd, q);
         free(d_k, q); free(d_v, q); free(d_ck, q); free(d_cv, q);
         if (d_ks) free(d_ks, q); if (d_vs) free(d_vs, q);
         if (d_cks) free(d_cks, q); if (d_cvs) free(d_cvs, q);

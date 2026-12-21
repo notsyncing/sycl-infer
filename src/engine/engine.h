@@ -665,7 +665,9 @@ struct engine {
     void qsa_stage_ensure(int a, int n_tok, bool need_q, bool need_out, int dev);
     void qsa_idx_stage_ensure(int a, int n_tok, int dev);
     void qsa_devattn_ensure(int dev);
+    void qsa_compact_ensure(int dev);
     void qsa_devattn_aux(int a, int dev);
+    void qsa_devattn_hsel_ensure(int a, int dev);
     void qsa_devattn_run(int a, int dev, int slot, int pos, const std::vector<int> & sel, const float * qbuf,
                          float * attn_out);
     // Sparse prefill: the host selector has filled `hsel`/`hcnt` for the whole
