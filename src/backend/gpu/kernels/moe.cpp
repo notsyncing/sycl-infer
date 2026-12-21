@@ -198,6 +198,47 @@ inline float moe_rd(const char * p, int k) {
     }
 }
 
+// Shared-expert gate dot for one token, lane k = lane + 32*r in ascending r
+// (the same per-lane order and butterfly as moe_gate_add/prefetch path).  The
+// tiled router runs one of these per token as extra sub-groups, so the prefill
+// tail reducer can read the scalar instead of a low-occupancy one-warp-per-token
+// launch.
+template <uint32_t QT>
+inline float moe_gate_dot_lane(const char * gate, const float * xr, int n_embd, int lane) {
+    float a = 0.f;
+    int k = lane;
+    for (; k + 7 * 32 < n_embd; k += 8 * 32) {
+        const float g0 = moe_rd<QT>(gate, k);
+        const float g1 = moe_rd<QT>(gate, k + 32);
+        const float g2 = moe_rd<QT>(gate, k + 64);
+        const float g3 = moe_rd<QT>(gate, k + 96);
+        const float g4 = moe_rd<QT>(gate, k + 128);
+        const float g5 = moe_rd<QT>(gate, k + 160);
+        const float g6 = moe_rd<QT>(gate, k + 192);
+        const float g7 = moe_rd<QT>(gate, k + 224);
+        const float x0 = xr[k];
+        const float x1 = xr[k + 32];
+        const float x2 = xr[k + 64];
+        const float x3 = xr[k + 96];
+        const float x4 = xr[k + 128];
+        const float x5 = xr[k + 160];
+        const float x6 = xr[k + 192];
+        const float x7 = xr[k + 224];
+        a += g0 * x0;
+        a += g1 * x1;
+        a += g2 * x2;
+        a += g3 * x3;
+        a += g4 * x4;
+        a += g5 * x5;
+        a += g6 * x6;
+        a += g7 * x7;
+    }
+    for (; k < n_embd; k += 32) {
+        a += moe_rd<QT>(gate, k) * xr[k];
+    }
+    return a;
+}
+
 // One quantized row dot.  `wrow` points at row `n`'s first superblock and `xr`
 // at the activation row; the 32-lane x 8 split is the dense fp32 GEMV's.
 template <uint32_t QT>
@@ -421,7 +462,9 @@ static sycl::event moe_router_logits(queue & q, const void * gate_inp, int esize
 // both kernels over the same input and compares the raw logits.
 template <uint32_t RT, int EB>
 static sycl::event moe_router_logits_tiled(queue & q, const void * gate_inp, int esize, const float * x,
-                                           int x_stride, int n_tok, int n_embd, int n_expert, float * logits) {
+                                           int x_stride, int n_tok, int n_embd, int n_expert, float * logits,
+                                           const void * shexp_gate = nullptr, uint32_t shexp_type = 0,
+                                           float * sgate = nullptr) {
     // BT is 1: a tile is one token x EB experts, so every k of the token's row
     // is read once and reused by EB FMAs.  Requires n_expert % EB == 0, which
     // the launcher guarantees - with the tile always full there is no per-load
@@ -430,13 +473,15 @@ static sycl::event moe_router_logits_tiled(queue & q, const void * gate_inp, int
     // measures 4.7x slower (5.4 ms against 1.13 at 803 tokens).
     const int n_et = n_expert / EB;
     const int n_tiles = n_tok * n_et;
+    const bool have_gate = shexp_gate != nullptr && sgate != nullptr;
+    const int n_sg = n_tiles + (have_gate ? n_tok : 0);
     // Sub-groups per work-group.  Tiles are laid out expert-tile-fastest, so a
     // work-group's four sub-groups are four expert tiles of the SAME token -
     // the token row they share is one L1/L2 hit, not four - while consecutive
     // work-groups walk the token axis for a fixed expert block, which keeps
     // those EB weight rows (EB*8 KB = 128 KB) L1-resident.
     constexpr int GW = 4;
-    const size_t n_wg = ((size_t)n_tiles + GW - 1) / GW;
+    const size_t n_wg = ((size_t)n_sg + GW - 1) / GW;
     const size_t rowb = (size_t)n_embd * (size_t)esize;
     return q.parallel_for(nd_range<1>(n_wg * (GW * 32), GW * 32),
                           [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
@@ -444,8 +489,26 @@ static sycl::event moe_router_logits_tiled(queue & q, const void * gate_inp, int
         const int sgi = (int)(it.get_local_id(0) >> 5);
         const sub_group sgg = it.get_sub_group();
         const size_t tile = it.get_group(0) * GW + (size_t)sgi;
-        if (tile >= (size_t)n_tiles) {
+        if (tile >= (size_t)n_sg) {
             return; // sub-group-uniform: every lane of this sub-group exits
+        }
+        if (have_gate && tile >= (size_t)n_tiles) {
+            const int t = (int)(tile - (size_t)n_tiles);
+            const char * gp = (const char *)shexp_gate;
+            const float * xr = x + (size_t)t * x_stride;
+            float a = 0.f;
+            if (shexp_type == GGML_TYPE_F32) {
+                a = moe_gate_dot_lane<GGML_TYPE_F32>(gp, xr, n_embd, lane);
+            } else if (shexp_type == GGML_TYPE_BF16) {
+                a = moe_gate_dot_lane<GGML_TYPE_BF16>(gp, xr, n_embd, lane);
+            } else {
+                a = moe_gate_dot_lane<GGML_TYPE_F16>(gp, xr, n_embd, lane);
+            }
+            a = sycl::reduce_over_group(sgg, a, sycl::plus<float>());
+            if (lane == 0) {
+                sgate[t] = a;
+            }
+            return;
         }
         const int t = (int)(tile % (size_t)n_tok); // expert-major
         const int e0 = (int)(tile / (size_t)n_tok) * EB;
@@ -491,12 +554,16 @@ static sycl::event moe_router_logits_tiled(queue & q, const void * gate_inp, int
 // tokens instead of once per token.
 template <uint32_t RT, int MT, int EB>
 static sycl::event moe_router_logits_tiled_mt(queue & q, const void * gate_inp, int esize, const float * x,
-                                              int x_stride, int n_tok, int n_embd, int n_expert, float * logits) {
+                                              int x_stride, int n_tok, int n_embd, int n_expert, float * logits,
+                                              const void * shexp_gate = nullptr, uint32_t shexp_type = 0,
+                                              float * sgate = nullptr) {
     const int n_et = n_expert / EB;
     const int n_tt = n_tok / MT;
     const int n_tiles = n_tt * n_et;
+    const bool have_gate = shexp_gate != nullptr && sgate != nullptr;
+    const int n_sg = n_tiles + (have_gate ? n_tok : 0);
     constexpr int GW = 4;
-    const size_t n_wg = ((size_t)n_tiles + GW - 1) / GW;
+    const size_t n_wg = ((size_t)n_sg + GW - 1) / GW;
     const size_t rowb = (size_t)n_embd * (size_t)esize;
     return q.parallel_for(nd_range<1>(n_wg * (GW * 32), GW * 32),
                           [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
@@ -504,7 +571,23 @@ static sycl::event moe_router_logits_tiled_mt(queue & q, const void * gate_inp, 
         const int sgi = (int)(it.get_local_id(0) >> 5);
         const sub_group sgg = it.get_sub_group();
         const size_t tile = it.get_group(0) * GW + (size_t)sgi;
-        if (tile >= (size_t)n_tiles) return;
+        if (tile >= (size_t)n_sg) return;
+        if (have_gate && tile >= (size_t)n_tiles) {
+            const int t = (int)(tile - (size_t)n_tiles);
+            const char * gp = (const char *)shexp_gate;
+            const float * xr = x + (size_t)t * x_stride;
+            float a = 0.f;
+            if (shexp_type == GGML_TYPE_F32) {
+                a = moe_gate_dot_lane<GGML_TYPE_F32>(gp, xr, n_embd, lane);
+            } else if (shexp_type == GGML_TYPE_BF16) {
+                a = moe_gate_dot_lane<GGML_TYPE_BF16>(gp, xr, n_embd, lane);
+            } else {
+                a = moe_gate_dot_lane<GGML_TYPE_F16>(gp, xr, n_embd, lane);
+            }
+            a = sycl::reduce_over_group(sgg, a, sycl::plus<float>());
+            if (lane == 0) sgate[t] = a;
+            return;
+        }
         const int tb = (int)(tile % (size_t)n_tt);
         const int e0 = (int)(tile / (size_t)n_tt) * EB;
         const int t0 = tb * MT;
@@ -552,23 +635,30 @@ static sycl::event moe_router_logits_tiled_mt(queue & q, const void * gate_inp, 
 template <uint32_t RT>
 static sycl::event moe_router_logits_tiled_dispatch(queue & q, const void * gate_inp, int esize, const float * x,
                                                     int x_stride, int n_tok, int n_embd, int n_expert, int eb,
-                                                    float * logits) {
-    static const int rt_mt = si::env::i32("PF_MOE_ROUTER_MT", 4);
+                                                    float * logits, const void * shexp_gate = nullptr,
+                                                    uint32_t shexp_type = 0, float * sgate = nullptr) {
+    // PF_MOE_ROUTER_MT=1 (default): the 1xEB tile.  With eb=8 (default) this is
+    // the 1x8 kernel, measured faster than 4x4/2x8 on the 35B prefill; =4/=2
+    // keep the older multi-token tiles for A/B.
+    static const int rt_mt = si::env::i32("PF_MOE_ROUTER_MT", 1);
     if (rt_mt == 4 && eb >= 4 && (n_tok % 4) == 0 && (n_expert % 4) == 0) {
         return moe_router_logits_tiled_mt<RT, 4, 4>(q, gate_inp, esize, x, x_stride, n_tok, n_embd, n_expert,
-                                                    logits);
+                                                    logits, shexp_gate, shexp_type, sgate);
     }
     if (rt_mt == 2 && eb >= 8 && (n_tok % 2) == 0 && (n_expert % 8) == 0) {
         return moe_router_logits_tiled_mt<RT, 2, 8>(q, gate_inp, esize, x, x_stride, n_tok, n_embd, n_expert,
-                                                    logits);
+                                                    logits, shexp_gate, shexp_type, sgate);
     }
     if (eb >= 16) {
-        return moe_router_logits_tiled<RT, 16>(q, gate_inp, esize, x, x_stride, n_tok, n_embd, n_expert, logits);
+        return moe_router_logits_tiled<RT, 16>(q, gate_inp, esize, x, x_stride, n_tok, n_embd, n_expert, logits,
+                                               shexp_gate, shexp_type, sgate);
     }
     if (eb >= 8) {
-        return moe_router_logits_tiled<RT, 8>(q, gate_inp, esize, x, x_stride, n_tok, n_embd, n_expert, logits);
+        return moe_router_logits_tiled<RT, 8>(q, gate_inp, esize, x, x_stride, n_tok, n_embd, n_expert, logits,
+                                              shexp_gate, shexp_type, sgate);
     }
-    return moe_router_logits_tiled<RT, 4>(q, gate_inp, esize, x, x_stride, n_tok, n_embd, n_expert, logits);
+    return moe_router_logits_tiled<RT, 4>(q, gate_inp, esize, x, x_stride, n_tok, n_embd, n_expert, logits,
+                                          shexp_gate, shexp_type, sgate);
 }
 
 // One entry point for both logits forms, so the exactness check can run the one
@@ -583,7 +673,8 @@ static sycl::event moe_router_logits_any(queue & q, bool gemv, int eb, const voi
         return moe_router_logits<RT>(q, gate_inp, esize, x, x_stride, n_tok, n_embd, n_expert, logits, shexp_gate,
                                      shexp_type, sgate, qxq, qasa, qxs);
     }
-    return moe_router_logits_tiled_dispatch<RT>(q, gate_inp, esize, x, x_stride, n_tok, n_embd, n_expert, eb, logits);
+    return moe_router_logits_tiled_dispatch<RT>(q, gate_inp, esize, x, x_stride, n_tok, n_embd, n_expert, eb, logits,
+                                                shexp_gate, shexp_type, sgate);
 }
 
 // The register-blocked tiling of the above (one 32-lane sub-group per
@@ -3562,6 +3653,69 @@ static void moe_grp_impl(queue & q, const char * w0, const char * w1, size_t pla
 void moe_actq_launch(queue & q, const float * x, int x_stride, int n_rows, int K, int8_t * xq, uint16_t * asa,
                      float * xs) {
     const int ng = K / 32;
+    static const bool fast = si::env::i32("PF_Q4_FAST_ACTQ", 1) != 0;
+    if (fast && x && xq && asa && xs && n_rows >= 16 && K > 0 && (K % 128) == 0 && (x_stride % 4) == 0
+        && (((uintptr_t)x & 15) == 0) && (((uintptr_t)xq & 3) == 0)) {
+        const int ng4 = ng / 4;
+        const int nwarps = n_rows * ng4;
+        const int nwg = (nwarps + 7) / 8;
+        q.parallel_for(nd_range<1>((size_t)nwg * 256, 256),
+                       [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+            const int lid = (int)it.get_local_id(0);
+            const int lane = lid & 31;
+            const int sub = lane >> 3;
+            const int t = lane & 7;
+            const int warp = (int)(it.get_group(0) * 8 + (size_t)(lid / 32));
+            if (warp >= nwarps) {
+                return;
+            }
+            const int m = warp / ng4;
+            const int gb = (warp - m * ng4) * 4;
+            const int g = gb + sub;
+            const int k0 = g * 32 + t * 4;
+            const float * xr = x + (size_t)m * (size_t)x_stride + (size_t)k0;
+            const float v0 = xr[0], v1 = xr[1], v2 = xr[2], v3 = xr[3];
+            float mx = sycl::fmax(sycl::fmax(sycl::fabs(v0), sycl::fabs(v1)),
+                                  sycl::fmax(sycl::fabs(v2), sycl::fabs(v3)));
+            const sub_group sgg = it.get_sub_group();
+#pragma unroll
+            for (int d = 1; d < 8; d <<= 1) {
+                const float l = sycl::shift_group_left(sgg, mx, (uint32_t)d);
+                const float r = sycl::shift_group_right(sgg, mx, (uint32_t)d);
+                mx = sycl::fmax(mx, ((t & d) == 0) ? l : r);
+            }
+            const float sc = mx > 0.f ? mx / 127.0f : 0.f;
+            const float inv = (sc > 0.f) ? (127.0f / mx) : 0.f;
+            int q0 = (int)sycl::round(v0 * inv);
+            int q1 = (int)sycl::round(v1 * inv);
+            int q2 = (int)sycl::round(v2 * inv);
+            int q3 = (int)sycl::round(v3 * inv);
+            q0 = sycl::max(-127, sycl::min(127, q0));
+            q1 = sycl::max(-127, sycl::min(127, q1));
+            q2 = sycl::max(-127, sycl::min(127, q2));
+            q3 = sycl::max(-127, sycl::min(127, q3));
+            const uint32_t pk = (uint32_t)(uint8_t)(int8_t)q0 | ((uint32_t)(uint8_t)(int8_t)q1 << 8)
+                                | ((uint32_t)(uint8_t)(int8_t)q2 << 16) | ((uint32_t)(uint8_t)(int8_t)q3 << 24);
+            *reinterpret_cast<uint32_t *>(xq + (size_t)m * (size_t)K + k0) = pk;
+            if (t == 0) {
+                sycl::half h(sc);
+                uint16_t bits;
+                __builtin_memcpy((void *)&bits, &h, sizeof(h));
+                asa[(size_t)m * ng + g] = bits;
+            }
+            int sm = q0 + q1 + q2 + q3;
+#pragma unroll
+            for (int d = 1; d < 8; d <<= 1) {
+                const int l = sycl::shift_group_left(sgg, sm, (uint32_t)d);
+                const int r = sycl::shift_group_right(sgg, sm, (uint32_t)d);
+                sm += ((t & d) == 0) ? l : r;
+            }
+            if (t == 0) {
+                xs[(size_t)m * ng + g] = (float)sm;
+            }
+        });
+        return;
+    }
     q.parallel_for(nd_range<1>((size_t)n_rows * (size_t)ng * 32, 32), [=](nd_item<1> it) {
         const int gid = (int)it.get_group(0);
         const int m = gid / ng, g = gid - m * ng;
@@ -5812,8 +5966,49 @@ void moe_down_launch(queue & q, const void * dbank, const int32_t * slot_map, si
 // ceil(n_embd/256) >= 256 blocks per row, and SYCL rejects a local range larger
 // than the global one ("Non-uniform work-groups are not supported").
 void moe_reduce_launch(queue & q, const float * acc, const float * wts, int top_k, int n_tok, int n_embd,
-                       int acc_stride, float * out, int out_stride) {
+                       int acc_stride, float * out, int out_stride, const float * sgate, const float * shared,
+                       int sh_stride) {
     const int n_eb = (n_embd + 255) / 256;
+    if (shared) {
+        q.submit([&](handler & h) {
+            local_accessor<float, 1> red(1, h);
+            h.parallel_for(nd_range<1>((size_t)n_tok * n_eb * 256, 256), [=](nd_item<1> it) {
+                const int g = (int)it.get_group(0);
+                const int t = g / n_eb;
+                const int e = (g - t * n_eb) * 256 + (int)it.get_local_id(0);
+                if (sgate) {
+                    if (it.get_local_id(0) == 0) {
+                        red[0] = sigmoid_f(sgate[t]);
+                    }
+                    it.barrier(sycl::access::fence_space::local_space);
+                }
+                if (e >= n_embd) {
+                    return;
+                }
+                float a = 0.f;
+                if (top_k == 8) {
+                    float v[8];
+                    const size_t base = (size_t)t * 8;
+#pragma unroll
+                    for (int j = 0; j < 8; j++) {
+                        v[j] = acc[(base + (size_t)j) * (size_t)acc_stride + e];
+                    }
+#pragma unroll
+                    for (int j = 0; j < 8; j++) {
+                        a += wts[base + (size_t)j] * v[j];
+                    }
+                } else {
+                    for (int j = 0; j < top_k; j++) {
+                        const size_t pr = (size_t)t * top_k + j;
+                        a += wts[pr] * acc[pr * (size_t)acc_stride + e];
+                    }
+                }
+                const float gsc = sgate ? red[0] : 1.f;
+                out[(size_t)t * out_stride + e] = a + gsc * shared[(size_t)t * (size_t)sh_stride + e];
+            });
+        });
+        return;
+    }
     q.parallel_for(nd_range<1>((size_t)n_tok * n_eb * 256, 256), [=](nd_item<1> it) {
         const int g = (int)it.get_group(0);
         const int t = g / n_eb;

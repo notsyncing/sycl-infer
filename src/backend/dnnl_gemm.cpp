@@ -97,11 +97,105 @@ void act_quant_launch(sycl::queue & q, const float * x, const float * up, int x_
 // call can mix u4 and int8 segments, and int8's oneDNN matmul only takes one
 // scale per row.  This is what removes the dominant quantization error: with a
 // per-row scale the activation error (~0.9%) swamped the 4-bit weight error.
+
+// Fast per-32-group activation quantizer for prefill shapes (K % 128 == 0,
+// no even/odd k split): one warp handles four 32-value groups at once, each
+// lane a float4 of one group (8 lanes x 4 values per group), so the grouped
+// max and integer sum reductions use an 8-lane XOR ladder instead of a 32-lane
+// cross-group collective.  Bit-identical to the scalar-group kernel above
+// (same per-element round/clamp, same stored f16 scale, same group sum); only
+// the memory/instruction shape changes.  PF_Q4_FAST_ACTQ=0 restores the old
+// kernel.
+static void act_quant_grp_fast_launch(sycl::queue & q, const float * x, const float * up, int x_stride, int up_stride,
+                                      int8_t * xq, uint16_t * sasc, float * xs, uint16_t * xsr, int M, int K) {
+    const int ng = K / kW4Group;
+    const int ng4 = ng / 4;
+    const int nwarps = M * ng4;
+    const int nwg = (nwarps + 7) / 8;
+    q.parallel_for(sycl::nd_range<1>((size_t)nwg * 256, 256),
+                   [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+        const int lid = (int)it.get_local_id(0);
+        const int lane = lid & 31;
+        const int sub = lane >> 3;
+        const int t = lane & 7;
+        const int warp = (int)(it.get_group(0) * 8 + (size_t)(lid / 32));
+        if (warp >= nwarps) {
+            return;
+        }
+        const int m = warp / ng4;
+        const int gb = (warp - m * ng4) * 4;
+        const int g = gb + sub;
+        const int k0 = g * kW4Group + t * 4;
+        const float * xr = x + (size_t)m * (size_t)x_stride;
+        const float * ur = up ? up + (size_t)m * (size_t)up_stride : nullptr;
+        float v0 = xr[k0], v1 = xr[k0 + 1], v2 = xr[k0 + 2], v3 = xr[k0 + 3];
+        if (ur) {
+            v0 = silu_act(v0) * ur[k0];
+            v1 = silu_act(v1) * ur[k0 + 1];
+            v2 = silu_act(v2) * ur[k0 + 2];
+            v3 = silu_act(v3) * ur[k0 + 3];
+        }
+        float mx = sycl::fmax(sycl::fmax(sycl::fabs(v0), sycl::fabs(v1)),
+                              sycl::fmax(sycl::fabs(v2), sycl::fabs(v3)));
+        const sycl::sub_group sgg = it.get_sub_group();
+#pragma unroll
+        for (int d = 1; d < 8; d <<= 1) {
+            const float l = sycl::shift_group_left(sgg, mx, (uint32_t)d);
+            const float r = sycl::shift_group_right(sgg, mx, (uint32_t)d);
+            mx = sycl::fmax(mx, ((t & d) == 0) ? l : r);
+        }
+        const float sc = mx > 0.f ? mx / 127.0f : 1.0f;
+        const float inv = 1.0f / sc;
+        int q0 = (int)sycl::round(v0 * inv);
+        int q1 = (int)sycl::round(v1 * inv);
+        int q2 = (int)sycl::round(v2 * inv);
+        int q3 = (int)sycl::round(v3 * inv);
+        q0 = sycl::max(-127, sycl::min(127, q0));
+        q1 = sycl::max(-127, sycl::min(127, q1));
+        q2 = sycl::max(-127, sycl::min(127, q2));
+        q3 = sycl::max(-127, sycl::min(127, q3));
+        const uint32_t pk = (uint32_t)(uint8_t)(int8_t)q0 | ((uint32_t)(uint8_t)(int8_t)q1 << 8)
+                            | ((uint32_t)(uint8_t)(int8_t)q2 << 16) | ((uint32_t)(uint8_t)(int8_t)q3 << 24);
+        *reinterpret_cast<uint32_t *>(xq + (size_t)m * (size_t)K + k0) = pk;
+        if (t == 0) {
+            sycl::half h(sc);
+            uint16_t bits;
+            __builtin_memcpy((void *)&bits, &h, sizeof(h));
+            sasc[(size_t)m * ng + g] = bits;
+        }
+        if (xs || xsr) {
+            int sm = q0 + q1 + q2 + q3;
+#pragma unroll
+            for (int d = 1; d < 8; d <<= 1) {
+                const int l = sycl::shift_group_left(sgg, sm, (uint32_t)d);
+                const int r = sycl::shift_group_right(sgg, sm, (uint32_t)d);
+                sm += ((t & d) == 0) ? l : r;
+            }
+            if (t == 0) {
+                if (xs) {
+                    xs[(size_t)m * ng + g] = (float)sm;
+                }
+                if (xsr) {
+                    const float scf = (float)sycl::half(sc);
+                    xsr[(size_t)m * ng + g] = sycl::bit_cast<uint16_t>(sycl::half((float)sm * scf));
+                }
+            }
+        }
+    });
+}
+
 void act_quant_grp_launch(sycl::queue & q, const float * x, const float * up, int x_stride, int up_stride, int8_t * xq,
                           uint16_t * sasc, float * xs, uint16_t * xsr, int8_t * axe, int8_t * axo, bool do_split,
                           int M, int K, int64_t * sumq, int64_t * sums, int slot) {
     const int ng = K / kW4Group;
     const size_t kh = (size_t)K / 2;
+    static const bool fast_actq = si::env::i32("PF_Q4_FAST_ACTQ", 1) != 0;
+    if (fast_actq && !do_split && sumq == nullptr && x != nullptr && M >= 8 && (K % 128) == 0 && (x_stride % 4) == 0
+        && (up == nullptr || (up_stride % 4) == 0) && (((uintptr_t)x & 15) == 0)
+        && (up == nullptr || ((uintptr_t)up & 15) == 0) && (((uintptr_t)xq & 3) == 0)) {
+        act_quant_grp_fast_launch(q, x, up, x_stride, up_stride, xq, sasc, xs, xsr, M, K);
+        return;
+    }
     // One 32-lane workgroup per (row, group): each lane owns exactly one value,
     // so the row max is a sub-group reduction and the value never leaves a
     // register between the max pass and the store.  The previous form was one

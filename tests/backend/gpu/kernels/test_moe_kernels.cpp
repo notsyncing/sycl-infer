@@ -1109,6 +1109,33 @@ int main(int argc, char ** argv) {
         }
         chk("reduce", got, want, 2e-3f);
     }
+    // ---- fused reduce + shared-gate add: overwrite out with a + sigmoid(sgate)*shared
+    {
+        std::vector<float> sg(n_tok), sh((size_t)n_tok * n_embd);
+        for (int t = 0; t < n_tok; t++) {
+            sg[t] = -0.4f + 0.13f * (float)t;
+            for (int n = 0; n < n_embd; n++) sh[(size_t)t * n_embd + n] = std::sin(0.07f * (float)(t * 31 + n));
+        }
+        float * d_sg = F((size_t)n_tok);
+        float * d_sh = F((size_t)n_tok * n_embd);
+        q.memcpy(d_sg, sg.data(), sg.size() * sizeof(float));
+        q.memcpy(d_sh, sh.data(), sh.size() * sizeof(float)).wait();
+        moe_reduce_launch(q, d_acc, d_wts, top_k, n_tok, n_embd, n_embd, d_out, n_embd, d_sg, d_sh, n_embd);
+        std::vector<float> got((size_t)n_tok * n_embd);
+        q.memcpy(got.data(), d_out, got.size() * sizeof(float)).wait();
+        std::vector<float> want((size_t)n_tok * n_embd, 0.f);
+        for (int p = 0; p < n_pairs; p++) {
+            const int t = p / top_k;
+            for (int n = 0; n < n_embd; n++) want[(size_t)t * n_embd + n] += wts[p] * got_acc[(size_t)p * n_embd + n];
+        }
+        for (int t = 0; t < n_tok; t++) {
+            const float g = 1.f / (1.f + std::exp(-sg[t]));
+            for (int n = 0; n < n_embd; n++) want[(size_t)t * n_embd + n] += g * sh[(size_t)t * n_embd + n];
+        }
+        chk("reduce+gate", got, want, 2e-3f);
+        sycl::free(d_sg, q);
+        sycl::free(d_sh, q);
+    }
 
     // ---- a non-resident expert must contribute nothing on the GPU
     {

@@ -1369,8 +1369,12 @@ void moe_gate_up_q8_0_launch(sycl::queue & q, const void * gbank, const void * u
                              size_t slot_gb, size_t slot_ub, const int32_t * off, const int32_t * pair,
                              const int32_t * active, const int32_t * n_active, int n_act_max, const int8_t * xq,
                              const uint16_t * asa, float * h, int h_stride, int n_embd, int n_ff_exp, int top_k);
+// Optional prefill tail form: when `shared` is non-null, overwrite out with
+// sum_j wts*acc + g*shared, with g = sigmoid(sgate[t]) (or 1 when sgate is
+// null) - one high-occupancy launch replacing reduce + gate_add.
 void moe_reduce_launch(sycl::queue & q, const float * acc, const float * wts, int top_k, int n_tok, int n_embd,
-                       int acc_stride, float * out, int out_stride);
+                       int acc_stride, float * out, int out_stride, const float * sgate = nullptr,
+                       const float * shared = nullptr, int sh_stride = 0);
 // MoE epilogue: out[t] += sigmoid(gate . x[t]) * shared[t].  A null `gate`
 // skips the factor (a model whose shared expert is ungated).
 void moe_gate_add_launch(sycl::queue & q, const void * gate, uint32_t gtype, const float * x, int x_stride, int n_tok,
