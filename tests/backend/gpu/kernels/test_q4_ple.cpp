@@ -352,6 +352,56 @@ static void test_ple_apply_fused(queue & q) {
     free(norm_ref, q); free(norm_new, q);
 }
 
+static void test_ple_fixed_geometry(queue & q) {
+    // 35B prefill geometry: n_embd 2048, hc 4, n_tok >= 8 exercises the fixed
+    // gate, G=2 grouped gated_norm and the fixed 4-tap conv kernel.
+    const int n_tok = 12, n_embd = 2048, hc = 4, ngram = 2, kern = 4;
+    const int hc_dim = hc * n_embd;
+    const int hist_rows = (kern - 1) * ngram;
+    const float eps = 1e-6f;
+    auto sh = [&](size_t n) { return malloc_shared<float>(n, q); };
+    auto si32 = [&](size_t n) { return malloc_shared<int32_t>(n, q); };
+    float * key = sh((size_t)n_tok * hc * n_embd), * hid = sh((size_t)n_tok * hc * n_embd);
+    float * wk = sh((size_t)hc * n_embd), * wq = sh((size_t)hc * n_embd);
+    float * value = sh((size_t)n_tok * n_embd), * gate = sh((size_t)n_tok * hc);
+    float * wconv = sh((size_t)hc * n_embd), * cw = sh((size_t)kern * hc_dim);
+    for (int i = 0; i < n_tok * hc * n_embd; i++) { key[i] = rnd(i + 11); hid[i] = rnd(i + 21000); }
+    for (int i = 0; i < hc * n_embd; i++) { wk[i] = 0.5f + rnd(i + 7) * 0.1f; wq[i] = 0.5f + rnd(i + 70) * 0.1f; }
+    for (int i = 0; i < n_tok * n_embd; i++) value[i] = rnd(i + 300);
+    for (int i = 0; i < hc * n_embd; i++) wconv[i] = 0.5f + rnd(i + 600) * 0.2f;
+    for (int i = 0; i < kern * hc_dim; i++) cw[i] = rnd(i + 700) * 0.5f;
+    float * dgate = sh((size_t)n_tok * hc), * rgate = sh((size_t)n_tok * hc);
+    si::cpu_q4_ple_gate(key, hid, wk, wq, rgate, nullptr, n_tok, n_embd, hc, eps);
+    si::q4_ple_gate_launch(q, key, hid, wk, wq, dgate, nullptr, n_tok, n_embd, hc, eps);
+    q.wait();
+    chk("ple_fixed gate", dgate, rgate, n_tok * hc, 1e-4);
+    for (int i = 0; i < n_tok * hc; i++) gate[i] = 0.3f + std::fabs(rgate[i]) * 0.6f;
+    float * rres = sh((size_t)n_tok * hc_dim), * dres = sh((size_t)n_tok * hc_dim);
+    float * rged = sh((size_t)n_tok * hc_dim), * dged = sh((size_t)n_tok * hc_dim);
+    float * rnorm = sh((size_t)n_tok * hc_dim), * dnorm = sh((size_t)n_tok * hc_dim);
+    float * rhist = sh((size_t)hist_rows * hc_dim), * dhist = sh((size_t)hist_rows * hc_dim);
+    for (int i = 0; i < n_tok * hc_dim; i++) { const float v = rnd(i + 800) * 0.1f; rres[i] = v; dres[i] = v; }
+    for (int i = 0; i < hist_rows * hc_dim; i++) { const float v = rnd(i + 1000) * 0.2f; rhist[i] = v; dhist[i] = v; }
+    int32_t * rn = si32(1), * dn = si32(1);
+    int32_t * slots = si32(n_tok), * poss = si32(n_tok), * basepos = si32(n_tok);
+    rn[0] = 4; dn[0] = 4;
+    int prev = 0;
+    for (int i = 0; i < n_tok; i++) { slots[i] = 0; poss[i] = i; basepos[i] = i - prev; prev++; }
+    si::cpu_q4_ple_apply(value, gate, wconv, cw, rres, rged, rnorm, rhist, rn, nullptr, slots, poss, n_tok, n_embd,
+                         hc, ngram, kern, eps);
+    si::q4_ple_gated_norm_launch(q, value, gate, wconv, dged, dnorm, nullptr, n_tok, n_embd, hc, eps);
+    si::q4_ple_conv_residual_launch(q, dged, dnorm, cw, dres, dhist, dn, nullptr, slots, poss, basepos, n_tok,
+                                    n_embd, hc, ngram, kern, hist_rows);
+    q.wait();
+    chk("ple_fixed gated", dged, rged, n_tok * hc_dim, 1e-4);
+    chk("ple_fixed normed", dnorm, rnorm, n_tok * hc_dim, 1e-4);
+    chk("ple_fixed conv_residual", dres, rres, n_tok * hc_dim, 1e-4);
+    free(key, q); free(hid, q); free(wk, q); free(wq, q); free(value, q); free(gate, q);
+    free(wconv, q); free(cw, q); free(dgate, q); free(rgate, q); free(rres, q); free(dres, q);
+    free(rged, q); free(dged, q); free(rnorm, q); free(dnorm, q); free(rhist, q); free(dhist, q);
+    free(rn, q); free(dn, q); free(slots, q); free(poss, q); free(basepos, q);
+}
+
 int main() {
     queue q{gpu_selector_v, property::queue::in_order()};
     const int n_tok = 4, n_embd = 16, hc = 2, ngram = 2, kern = 4;
@@ -403,6 +453,7 @@ int main() {
     chk("q4_ple_conv_residual", dres, rres, n_tok * hc_dim, 1e-4);
 
     test_ple_apply_fused(q);
+    test_ple_fixed_geometry(q);
     test_tail_shdn_bit_exact(q);
     test_ple_bf16_gemv(q);
 

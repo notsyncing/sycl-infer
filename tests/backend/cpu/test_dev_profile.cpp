@@ -178,6 +178,10 @@ static void decode_profile_values(const char * who, const dev::profile & p, int 
     expect_int((std::string(who) + " decode.argmax_unroll_n").c_str(), p.decode.argmax_unroll_n, 8);
     expect_int((std::string(who) + " decode.gdn_conv_wg4").c_str(), p.decode.gdn_conv_wg4, 1);
     expect_int((std::string(who) + " decode.gdn_shared_qk").c_str(), p.decode.gdn_shared_qk, 1);
+    expect_int((std::string(who) + " decode.gdn_pf_shared").c_str(), p.decode.gdn_pf_shared,
+               std::string(who) == "arc_a770" ? 1 : 0);
+    expect_int((std::string(who) + " decode.attn_g8_pf").c_str(), p.decode.attn_g8_pf,
+               std::string(who) == "iris_xe" ? 1 : 0);
     expect_int((std::string(who) + " decode.attn_combine_fast").c_str(), p.decode.attn_combine_fast, 1);
     expect_int((std::string(who) + " decode.qk_norm_split").c_str(), p.decode.qk_norm_split, 1);
     expect_int((std::string(who) + " decode.attn_nsp_depth").c_str(), p.decode.attn_nsp_depth, 1);

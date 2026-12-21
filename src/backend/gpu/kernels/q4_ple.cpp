@@ -27,6 +27,12 @@ inline float ple_sigmoid(float x) { return 1.0f / (1.0f + sycl::exp(-x)); }
 inline float ple_silu(float x) { return x / (1.0f + sycl::exp(-x)); }
 inline int ple_row(const int32_t * rows, int i) { return rows ? rows[i] : i; }
 
+// PF_Q4_PLE_FAST=0 restores the original dynamic-loop kernels below for A/B.
+static bool ple_fast_on() {
+    static const bool on = si::env::i32("PF_Q4_PLE_FAST", 1) != 0;
+    return on;
+}
+
 // One workgroup per (token, stream): rmsnorm key and hidden, dot with
 // w_key/w_query, sqrt-magnitude gate.  hidden is the residual (device); key,
 // w_key, w_query and the gate output are host USM.
@@ -99,6 +105,81 @@ static sycl::event ple_gate_impl(queue & q, const float * key, const float * hid
     });
 }
 
+// Fixed-geometry PLE gate (35B n_embd 2048, 104 GiB n_embd 2560): the per-thread
+// key/hidden values stay in registers across the reduction instead of being
+// re-read in the dot pass.  For n_embd 2048 that removes a second 32 KB
+// host-USM key row read per (token, stream), i.e. ~32 MB of PCIe traffic on a
+// 992-token prefill.  The reduction tree is the same as ple_gate_impl (every
+// subgroup reduces the same partial panel), with one barrier per reduction
+// instead of two.
+template <int WG, int NEMBD>
+static sycl::event ple_gate_fixed_impl(queue & q, const float * key, const float * hidden, const float * w_key,
+                                       const float * w_query, float * gate, const int32_t * rows, int n_tok,
+                                       int hc, float eps) {
+    constexpr int NSG = WG / 32;
+    constexpr int ITERS = NEMBD / WG;
+    static_assert(NEMBD % WG == 0, "PLE fixed gate needs n_embd divisible by WG");
+    const float inv_sqrt = 1.0f / sycl::sqrt((float)NEMBD);
+    return q.submit([&](handler & h) {
+        local_accessor<float, 1> red((size_t)3 * NSG, h);
+        h.parallel_for(nd_range<1>((size_t)n_tok * hc * WG, WG), [=](nd_item<1> it) {
+            const int j = it.get_group(0);
+            const int i = j / hc;
+            const int s = j % hc;
+            const int tid = it.get_local_id(0);
+            const sub_group sg = it.get_sub_group();
+            const int vr = ple_row(rows, i);
+            const size_t base = (size_t)vr * hc * NEMBD + (size_t)s * NEMBD;
+            const float * k = key + base;
+            const float * qq = hidden + base;
+            const float * wk = w_key + (size_t)s * NEMBD;
+            const float * wq = w_query + (size_t)s * NEMBD;
+            float kr[ITERS], qr[ITERS];
+            float sk = 0.f, sq = 0.f;
+#pragma unroll
+            for (int ix = 0; ix < ITERS; ix++) {
+                const int d = tid + ix * WG;
+                const float kv = k[d];
+                const float qv = qq[d];
+                kr[ix] = kv;
+                qr[ix] = qv;
+                sk += kv * kv;
+                sq += qv * qv;
+            }
+            sk = reduce_over_group(sg, sk, plus<float>());
+            sq = reduce_over_group(sg, sq, plus<float>());
+            const int sgl = (int)sg.get_local_linear_id();
+            const int sgi = (int)sg.get_group_linear_id();
+            if (sgl == 0) {
+                red[sgi] = sk;
+                red[NSG + sgi] = sq;
+            }
+            sycl::group_barrier(it.get_group());
+            const float vk = reduce_over_group(sg, (sgl < NSG) ? red[sgl] : 0.f, plus<float>());
+            const float vq = reduce_over_group(sg, (sgl < NSG) ? red[NSG + sgl] : 0.f, plus<float>());
+            const float ik = 1.0f / sycl::sqrt(vk / (float)NEMBD + eps);
+            const float iq = 1.0f / sycl::sqrt(vq / (float)NEMBD + eps);
+            float acc = 0.f;
+#pragma unroll
+            for (int ix = 0; ix < ITERS; ix++) {
+                const int d = tid + ix * WG;
+                acc += kr[ix] * wk[d] * ik * qr[ix] * wq[d] * iq;
+            }
+            acc = reduce_over_group(sg, acc, plus<float>());
+            if (sgl == 0) {
+                red[2 * NSG + sgi] = acc;
+            }
+            sycl::group_barrier(it.get_group());
+            const float v = reduce_over_group(sg, (sgl < NSG) ? red[2 * NSG + sgl] : 0.f, plus<float>());
+            if (sgi == 0 && sgl == 0) {
+                const float sval = v * inv_sqrt;
+                const float mag = sycl::sqrt(sycl::fmax(1e-6f, sycl::fabs(sval)));
+                gate[(size_t)vr * hc + s] = ple_sigmoid(sval < 0.0f ? -mag : mag);
+            }
+        });
+    });
+}
+
 // Loop 1+2: gated = value * gate, then a grouped RMSNorm of the gated value.
 // One workgroup per (token, stream); gated_v is kept in registers so the
 // rmsnorm pass does not re-read `value`.
@@ -151,6 +232,85 @@ static sycl::event ple_gated_norm_impl(queue & q, const float * value, const flo
     });
 }
 
+// Fixed-geometry gated norm with G streams per work-group (G=1 is the plain
+// per-(token, stream) form; G=2 shares the value row across two streams).
+// The gated values stay in registers instead of being re-read from the host
+// `gated` buffer in the norm pass, and a G=2 group reads `value` once instead
+// of twice (a 992-token prefill saves ~24 MB of PCIe reads for hc 4).  The
+// per-stream arithmetic order and reduction tree match ple_gated_norm_impl.
+template <int WG, int NEMBD, int G>
+static sycl::event ple_gated_norm_fixed_impl(queue & q, const float * value, const float * gate,
+                                             const float * w_conv, float * gated, float * normed,
+                                             const int32_t * rows, int n_tok, int hc, float eps) {
+    constexpr int NSG = WG / 32;
+    constexpr int ITERS = NEMBD / WG;
+    static_assert(NEMBD % WG == 0, "PLE fixed gated_norm needs n_embd divisible by WG");
+    const int hc_dim = hc * NEMBD;
+    const int ngroups = hc / G;
+    return q.submit([&](handler & h) {
+        local_accessor<float, 1> red((size_t)G * NSG, h);
+        h.parallel_for(nd_range<1>((size_t)n_tok * ngroups * WG, WG), [=](nd_item<1> it) {
+            const int j = it.get_group(0);
+            const int i = j / ngroups;
+            const int s0 = (j % ngroups) * G;
+            const int tid = it.get_local_id(0);
+            const sub_group sg = it.get_sub_group();
+            const int vr = ple_row(rows, i);
+            const float * vp = value + (size_t)vr * NEMBD;
+            float gval[G], ss[G];
+            float gvw[G][ITERS];
+#pragma unroll
+            for (int g = 0; g < G; g++) {
+                gval[g] = gate[(size_t)vr * hc + s0 + g];
+                ss[g] = 0.f;
+            }
+#pragma unroll
+            for (int ix = 0; ix < ITERS; ix++) {
+                const int d = tid + ix * WG;
+                const float vv = vp[d];
+#pragma unroll
+                for (int g = 0; g < G; g++) {
+                    const float gv = vv * gval[g];
+                    gvw[g][ix] = gv;
+                    ss[g] += gv * gv;
+                }
+            }
+#pragma unroll
+            for (int g = 0; g < G; g++) {
+                float * gp = gated + (size_t)vr * hc_dim + (size_t)(s0 + g) * NEMBD;
+#pragma unroll
+                for (int ix = 0; ix < ITERS; ix++) {
+                    gp[tid + ix * WG] = gvw[g][ix];
+                }
+            }
+            const int sgl = (int)sg.get_local_linear_id();
+            const int sgi = (int)sg.get_group_linear_id();
+#pragma unroll
+            for (int g = 0; g < G; g++) {
+                const float part = reduce_over_group(sg, ss[g], plus<float>());
+                if (sgl == 0) {
+                    red[(size_t)g * NSG + sgi] = part;
+                }
+            }
+            sycl::group_barrier(it.get_group());
+#pragma unroll
+            for (int g = 0; g < G; g++) {
+                const float tot = reduce_over_group(sg, (sgl < NSG) ? red[(size_t)g * NSG + sgl] : 0.f,
+                                                    plus<float>());
+                const float scale = 1.0f / sycl::sqrt(tot / (float)NEMBD + eps);
+                const int s = s0 + g;
+                const float * wc = w_conv + (size_t)s * NEMBD;
+                float * np = normed + (size_t)vr * hc_dim + (size_t)s * NEMBD;
+#pragma unroll
+                for (int ix = 0; ix < ITERS; ix++) {
+                    const int d = tid + ix * WG;
+                    np[d] = gvw[g][ix] * scale * wc[d];
+                }
+            }
+        });
+    });
+}
+
 // Loop 3: 4-tap causal conv over `normed` (within the chunk) + `hist` (before
 // it), silu, add `gated`, accumulate into the residual IN PLACE (device b.res).
 // One work-item per (token, channel).  base_pos[i] is the position of token i's
@@ -191,14 +351,111 @@ static sycl::event ple_conv_residual_impl(queue & q, const float * gated, const 
     });
 }
 
+// Fixed 4-tap conv+residual for prefill: one work-group owns a contiguous
+// channel tile of one token and loops the tile (ch_per_wg channels, chosen so
+// a 992-token chunk still launches 3968 256-thread groups).  Thread 0 resolves
+// the token's slot/history metadata and the four tap source rows once into
+// SLM, so the per-channel loop no longer repeats the division/modulo, host
+// scalar loads or tap/history addressing for every element (the old kernel
+// ran that per (token, channel) = 8.1M times).  Values, conv tap order and
+// silu expression are unchanged, so each channel's result is identical.
+template <int WG, int KERN>
+static sycl::event ple_conv_residual_k4_impl(queue & q, const float * gated, const float * normed,
+                                             const float * conv_w, float * residual, const float * hist,
+                                             const int32_t * n_hist, const int32_t * rows, const int32_t * slots,
+                                             const int32_t * poss, const int32_t * base_pos, int n_tok, int n_embd,
+                                             int hc, int ngram, int hist_rows, int nblk, int ch_per_wg) {
+    const int hc_dim = hc * n_embd;
+    return q.submit([&](handler & h) {
+        local_accessor<int, 1> meta((size_t)(4 + KERN), h);
+        local_accessor<int, 1> toff((size_t)KERN, h);
+        h.parallel_for(nd_range<1>((size_t)n_tok * (size_t)nblk * WG, WG), [=](nd_item<1> it) {
+            const int j = (int)it.get_group(0);
+            const int i = j / nblk;
+            const int blk = j - i * nblk;
+            const int c0 = blk * ch_per_wg;
+            if (c0 >= hc_dim) {
+                return;
+            }
+            const int tid = (int)it.get_local_id(0);
+            if (tid == 0) {
+                const int slot = slots[i];
+                const int base = base_pos[i];
+                const int pi = poss[i];
+                const int vr = ple_row(rows, i);
+                meta[0] = slot;
+                meta[1] = base;
+                meta[2] = pi;
+                meta[3] = vr;
+                const int nh = n_hist ? n_hist[slot] : 0;
+#pragma unroll
+                for (int kk = 0; kk < KERN; kk++) {
+                    const int d = (KERN - 1 - kk) * ngram;
+                    const int tp = pi - d;
+                    if (tp >= base) {
+                        const int gi = i - (pi - tp);
+                        const int gr = ple_row(rows, gi);
+                        meta[4 + kk] = 0;
+                        toff[kk] = gr * hc_dim;
+                    } else {
+                        const int hi = hist_rows + (tp - base);
+                        if (hi >= 0 && hi < hist_rows && nh > hi) {
+                            meta[4 + kk] = 1;
+                            toff[kk] = (slot * hist_rows + hi) * hc_dim;
+                        } else {
+                            meta[4 + kk] = 2;
+                            toff[kk] = 0;
+                        }
+                    }
+                }
+            }
+            sycl::group_barrier(it.get_group(), sycl::memory_scope::work_group);
+            const int c1 = (c0 + ch_per_wg < hc_dim) ? (c0 + ch_per_wg) : hc_dim;
+            const size_t row = (size_t)meta[3] * (size_t)hc_dim;
+            const float * src[KERN];
+#pragma unroll
+            for (int kk = 0; kk < KERN; kk++) {
+                const int kind = meta[4 + kk];
+                const int of = toff[kk];
+                src[kk] = kind == 0 ? (normed + (size_t)of)
+                                    : (kind == 1 ? (hist + (size_t)of) : nullptr);
+            }
+            for (int c = c0 + tid; c < c1; c += WG) {
+                float acc = 0.f;
+#pragma unroll
+                for (int kk = 0; kk < KERN; kk++) {
+                    const float xv = src[kk] ? src[kk][c] : 0.0f;
+                    acc += conv_w[(size_t)kk + (size_t)KERN * (size_t)c] * xv;
+                }
+                residual[row + c] += gated[row + c] + ple_silu(acc);
+            }
+        });
+    });
+}
+
 } // namespace
 
 sycl::event q4_ple_gate_launch(queue & q, const float * key, const float * hidden, const float * w_key,
                                const float * w_query, float * gate, const int32_t * rows, int n_tok, int n_embd,
                                int hc, float eps) {
     const int want = si::dev::wg_clamped_for_queue(q, 256);
+    const bool fast = ple_fast_on();
     if (want >= 512) {
+        if (fast && n_embd == 2048) {
+            return ple_gate_fixed_impl<512, 2048>(q, key, hidden, w_key, w_query, gate, rows, n_tok, hc, eps);
+        }
+        if (fast && n_embd == 2560) {
+            return ple_gate_fixed_impl<512, 2560>(q, key, hidden, w_key, w_query, gate, rows, n_tok, hc, eps);
+        }
         return ple_gate_impl<512>(q, key, hidden, w_key, w_query, gate, rows, n_tok, n_embd, hc, eps);
+    }
+    if (fast && want >= 256) {
+        if (n_embd == 2048) {
+            return ple_gate_fixed_impl<256, 2048>(q, key, hidden, w_key, w_query, gate, rows, n_tok, hc, eps);
+        }
+        if (n_embd == 2560) {
+            return ple_gate_fixed_impl<256, 2560>(q, key, hidden, w_key, w_query, gate, rows, n_tok, hc, eps);
+        }
     }
     return ple_gate_impl<256>(q, key, hidden, w_key, w_query, gate, rows, n_tok, n_embd, hc, eps);
 }
@@ -207,8 +464,45 @@ sycl::event q4_ple_gated_norm_launch(queue & q, const float * value, const float
                                      float * gated, float * normed, const int32_t * rows, int n_tok, int n_embd,
                                      int hc, float eps) {
     const int want = si::dev::wg_clamped_for_queue(q, 256);
+    const bool fast = ple_fast_on();
     if (want >= 512) {
+        if (fast && n_embd == 2048) {
+            if (hc >= 2 && (hc & 1) == 0 && n_tok >= 8) {
+                return ple_gated_norm_fixed_impl<512, 2048, 2>(q, value, gate, w_conv, gated, normed, rows, n_tok,
+                                                               hc, eps);
+            }
+            return ple_gated_norm_fixed_impl<512, 2048, 1>(q, value, gate, w_conv, gated, normed, rows, n_tok, hc,
+                                                           eps);
+        }
+        if (fast && n_embd == 2560) {
+            if (hc >= 2 && (hc & 1) == 0 && n_tok >= 8) {
+                return ple_gated_norm_fixed_impl<512, 2560, 2>(q, value, gate, w_conv, gated, normed, rows, n_tok,
+                                                               hc, eps);
+            }
+            return ple_gated_norm_fixed_impl<512, 2560, 1>(q, value, gate, w_conv, gated, normed, rows, n_tok, hc,
+                                                           eps);
+        }
         return ple_gated_norm_impl<512>(q, value, gate, w_conv, gated, normed, rows, n_tok, n_embd, hc, eps);
+    }
+    if (fast && want >= 256) {
+        // Prefill (n_tok large, hc even) shares each value row across two
+        // streams; small batches and odd hc keep one stream per group.
+        if (n_embd == 2048) {
+            if (hc >= 2 && (hc & 1) == 0 && n_tok >= 8) {
+                return ple_gated_norm_fixed_impl<256, 2048, 2>(q, value, gate, w_conv, gated, normed, rows, n_tok,
+                                                               hc, eps);
+            }
+            return ple_gated_norm_fixed_impl<256, 2048, 1>(q, value, gate, w_conv, gated, normed, rows, n_tok, hc,
+                                                           eps);
+        }
+        if (n_embd == 2560) {
+            if (hc >= 2 && (hc & 1) == 0 && n_tok >= 8) {
+                return ple_gated_norm_fixed_impl<256, 2560, 2>(q, value, gate, w_conv, gated, normed, rows, n_tok,
+                                                               hc, eps);
+            }
+            return ple_gated_norm_fixed_impl<256, 2560, 1>(q, value, gate, w_conv, gated, normed, rows, n_tok, hc,
+                                                           eps);
+        }
     }
     return ple_gated_norm_impl<256>(q, value, gate, w_conv, gated, normed, rows, n_tok, n_embd, hc, eps);
 }
@@ -218,6 +512,22 @@ sycl::event q4_ple_conv_residual_launch(queue & q, const float * gated, const fl
                                         const int32_t * rows, const int32_t * slots, const int32_t * poss,
                                         const int32_t * base_pos, int n_tok, int n_embd, int hc, int ngram, int kern,
                                         int hist_rows) {
+    const int want = si::dev::wg_clamped_for_queue(q, 256);
+    const int hc_dim = hc * n_embd;
+    if (ple_fast_on() && want >= 256 && kern == 4 && n_tok > 0 && hc_dim > 0) {
+        int iters = 1;
+        if (n_tok >= 512) {
+            iters = 8;
+        } else if (n_tok >= 128) {
+            iters = 4;
+        } else if (n_tok >= 16) {
+            iters = 2;
+        }
+        const int ch_per_wg = iters * 256;
+        const int nblk = (hc_dim + ch_per_wg - 1) / ch_per_wg;
+        return ple_conv_residual_k4_impl<256, 4>(q, gated, normed, conv_w, residual, hist, n_hist, rows, slots, poss,
+                                                 base_pos, n_tok, n_embd, hc, ngram, hist_rows, nblk, ch_per_wg);
+    }
     return ple_conv_residual_impl(q, gated, normed, conv_w, residual, hist, n_hist, rows, slots, poss, base_pos,
                                   n_tok, n_embd, hc, ngram, kern, hist_rows);
 }
@@ -307,7 +617,6 @@ void q4_ple_bf16_gemv_launch(queue & q, const void * w_key, const void * w_val, 
         });
         return;
     }
-    const size_t row_bytes = (size_t)K * 2;
     // 16 rows per 256-thread workgroup: 8 subgroups x 2 rows (each 32-lane
     // subgroup has two 16-lane halves, one row each).
     const int kRowsPerWg = 16;

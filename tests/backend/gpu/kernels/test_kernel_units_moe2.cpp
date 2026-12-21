@@ -2466,8 +2466,9 @@ static void test_fused_gu_grouped(queue & q) {
         up(q, d_bank, bank);
         float * d_ref = dalloc<float>(q, (size_t)np * N);
         float * d_fus = dalloc<float>(q, (size_t)np * N);
+        float * d_seq = dalloc<float>(q, (size_t)np * N);
         std::vector<float> sent((size_t)np * N, -777.f);
-        up(q, d_ref, sent); up(q, d_fus, sent);
+        up(q, d_ref, sent); up(q, d_fus, sent); up(q, d_seq, sent);
         bool ok = cb4
                       ? moe_grp_cb4_launch(q, d_bank, plane, d_off, d_pair, d_active, d_nact, 3, d_xq, d_asa, d_xs,
                                            d_ref, N, K, N, top_k, nullptr, 0, false)
@@ -2482,25 +2483,33 @@ static void test_fused_gu_grouped(queue & q) {
         }
         const bool fus = ok && moe_grp_u4_fused_launch(q, d_bank, plane, d_off, d_pair, d_active, d_nact, 3,
                                                       d_xq, d_asa, d_xs, d_fus, N, K, N, top_k, cb4, nullptr);
+        setenv("PF_MOE_U4_FUSE_SEQ", "1", 1);
+        const bool seq = ok && moe_grp_u4_fused_launch(q, d_bank, plane, d_off, d_pair, d_active, d_nact, 3,
+                                                      d_xq, d_asa, d_xs, d_seq, N, K, N, top_k, cb4, nullptr);
+        unsetenv("PF_MOE_U4_FUSE_SEQ");
         q.wait();
-        std::vector<float> ref((size_t)np * N), got((size_t)np * N);
-        dn(q, ref, d_ref); dn(q, got, d_fus);
-        if (!ok || !fus) {
-            fail(label, !ok ? "two-launch declined" : "fused declined");
+        std::vector<float> ref((size_t)np * N), got((size_t)np * N), seqgot((size_t)np * N);
+        dn(q, ref, d_ref); dn(q, got, d_fus); dn(q, seqgot, d_seq);
+        if (!ok || !fus || !seq) {
+            fail(label, !ok ? "two-launch declined" : (!fus ? "fused declined" : "fused-seq declined"));
         } else {
-            double maxd = 0, maxv = 0;
-            int diff = 0;
-            for (size_t i = 0; i < ref.size(); i++) {
-                maxd = std::max(maxd, (double)std::fabs(got[i] - ref[i]));
-                maxv = std::max(maxv, (double)std::fabs(ref[i]));
-                diff += got[i] != ref[i];
-            }
-            const bool same = maxd <= 1e-6 * std::max(1.0, maxv);
-            std::printf("%-34s n=%zu max|d|=%.3e (%d elem-diff) %s\n", label, ref.size(), maxd, diff,
-                        same ? (diff ? "OK" : "OK (bit-exact)") : "FAIL");
-            if (!same) g_fail++;
+            auto cmp = [&](const char * tag, const std::vector<float> & val) {
+                double maxd = 0, maxv = 0;
+                int diff = 0;
+                for (size_t i = 0; i < ref.size(); i++) {
+                    maxd = std::max(maxd, (double)std::fabs(val[i] - ref[i]));
+                    maxv = std::max(maxv, (double)std::fabs(ref[i]));
+                    diff += val[i] != ref[i];
+                }
+                const bool same = maxd <= 1e-6 * std::max(1.0, maxv);
+                std::printf("%-34s %-4s n=%zu max|d|=%.3e (%d elem-diff) %s\n", label, tag, ref.size(), maxd,
+                            diff, same ? (diff ? "OK" : "OK (bit-exact)") : "FAIL");
+                if (!same) g_fail++;
+            };
+            cmp("fused", got);
+            cmp("fused-seq", seqgot);
         }
-        free(d_bank, q); free(d_ref, q); free(d_fus, q);
+        free(d_bank, q); free(d_ref, q); free(d_fus, q); free(d_seq, q);
     };
 
     {

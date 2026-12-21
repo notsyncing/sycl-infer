@@ -490,6 +490,145 @@ static void test_attn_xmx(queue & q) {
     dnnl_register_queue(q, nullptr);
 }
 
+// ---------------------------------------------------------------------------
+// f16 8:1 GQA prefill path (key-per-lane, head-grouped) vs the classic kernel.
+// Covers paged tables that are not identity, non-multiple-of-32 key ranges
+// (block tails), partial rows (n_real_row < n_real), empty splits (n_splits >
+// n_kv), an inactive row, and gate-less (qgate=1) qbuffers.
+static void test_attn_gqa8(queue & q) {
+    const int n_head = 16, n_kv = 2, hd = 256, tpb = 32;
+    const int max_blocks = 4, n_slots = 4, n_rows = 4, n_real = 7;
+    const int qgate = 2;
+    const float scale = 1.0f / std::sqrt((float)hd);
+    // Force the auto path on for this check even if the caller's A/B env is 0.
+    setenv("PF_Q4_ATTN_G8", "1", 1);
+    kv_dtype_set_kv(kv_dtype_t::f16, kv_dtype_t::f16);
+    // Paged f16 pool: [block][kv head][token][head_dim].
+    const size_t pool = (size_t)max_blocks * n_kv * kBlockSize * hd;
+    std::vector<sycl::half> kh(pool), vh(pool);
+    for (size_t i = 0; i < pool; i++) {
+        kh[i] = sycl::half(rnd((int)i) * 0.25f);
+        vh[i] = sycl::half(rnd((int)i + 5000) * 0.25f);
+    }
+    std::vector<float> qh((size_t)n_rows * tpb * n_head * qgate * hd);
+    for (size_t i = 0; i < qh.size(); i++) qh[i] = rnd((int)i + 90000) * 1.5f;
+    // Non-identity block maps per slot (also proves table[slot] is honoured).
+    const int32_t perms[4][4] = {{2, 0, 3, 1}, {1, 3, 0, 2}, {3, 2, 1, 0}, {0, 1, 2, 3}};
+    std::vector<int32_t> tab((size_t)n_slots * max_blocks);
+    for (int sl = 0; sl < n_slots; sl++) {
+        for (int b = 0; b < max_blocks; b++) tab[(size_t)sl * max_blocks + b] = perms[sl][b];
+    }
+    step_info info{};
+    info.n_rows = n_rows;
+    info.n_real = n_real;
+    info.tpb = tpb;
+    for (int r = 0; r < n_rows; r++) {
+        info.slot[r] = r;
+        info.active[r] = r < 3 ? 1 : 0;
+        info.n_real_row[r] = r == 0 ? n_real : (r == 1 ? 5 : (r == 2 ? 3 : n_real));
+        info.pos[r] = r == 0 ? 70 : (r == 1 ? 33 : (r == 2 ? 0 : 5));
+    }
+    sycl::half * d_kp = dev<sycl::half>(q, pool), *d_vp = dev<sycl::half>(q, pool);
+    float * d_q = dev<float>(q, qh.size());
+    int32_t * d_tab = dev<int32_t>(q, tab.size());
+    step_info * d_info = dev<step_info>(q, 1);
+    q.memcpy(d_kp, kh.data(), pool * sizeof(sycl::half));
+    q.memcpy(d_vp, vh.data(), pool * sizeof(sycl::half));
+    q.memcpy(d_q, qh.data(), qh.size() * sizeof(float));
+    q.memcpy(d_tab, tab.data(), tab.size() * sizeof(int32_t));
+    q.memcpy(d_info, &info, sizeof(info)).wait();
+    const size_t out_elems = (size_t)n_rows * tpb * n_head * hd;
+
+    auto run_pair = [&](const char * label, int nsp, bool use_gate) {
+        const size_t part_elems = (size_t)n_rows * tpb * n_head * nsp * (2 + hd);
+        float * p0 = dev<float>(q, part_elems), *p1 = dev<float>(q, part_elems);
+        float * o0 = dev<float>(q, out_elems), *o1 = dev<float>(q, out_elems);
+        q.memset(p0, 0, part_elems * 4); q.memset(p1, 0, part_elems * 4);
+        q.memset(o0, 0, out_elems * 4); q.memset(o1, 0, out_elems * 4);
+        const float * gate = use_gate ? d_q : nullptr;
+        attn_launch(q, d_q, gate, d_kp, d_vp, p0, d_tab, n_head, n_kv, hd, nsp, d_info, scale, max_blocks, n_rows,
+                    n_real, nullptr, 0);
+        attn_launch(q, d_q, gate, d_kp, d_vp, p1, d_tab, n_head, n_kv, hd, nsp, d_info, scale, max_blocks, n_rows,
+                    n_real, nullptr, -1);
+        attn_combine_launch(q, p0, gate, o0, d_info, n_head, hd, nsp, n_rows, n_real);
+        attn_combine_launch(q, p1, gate, o1, d_info, n_head, hd, nsp, n_rows, n_real);
+        std::vector<float> h0(part_elems), h1(part_elems), y0(out_elems), y1(out_elems);
+        q.memcpy(h0.data(), p0, part_elems * 4);
+        q.memcpy(h1.data(), p1, part_elems * 4);
+        q.memcpy(y0.data(), o0, out_elems * 4);
+        q.memcpy(y1.data(), o1, out_elems * 4).wait();
+        // nsp=1 has the same per-token key range, so the partials must agree
+        // within f32 association rounding. For nsp>1 the WG-uniform split
+        // boundary is a different partition of the same causal keys (combine
+        // is exact); the output comparison below covers it.
+        double maxd = 0, maxrel = 0;
+        bool bad = false;
+        for (int r = 0; r < n_rows; r++) {
+            if (!info.active[r] || nsp != 1) {
+                continue;
+            }
+            for (int t = 0; t < info.n_real_row[r]; t++) {
+                const size_t row = (size_t)r * tpb + t;
+                for (int h = 0; h < n_head; h++) {
+                    for (int s = 0; s < nsp; s++) {
+                        const size_t base = ((row * n_head + h) * nsp + s) * (size_t)(2 + hd);
+                        for (int i = 0; i < 2 + hd; i++) {
+                            const float a = h0[base + i], b = h1[base + i];
+                            if (a == b) continue;
+                            if (std::isinf(a) || std::isinf(b) || std::isnan(a) || std::isnan(b)) {
+                                bad = true;
+                                continue;
+                            }
+                            const double d = std::fabs((double)a - (double)b);
+                            maxd = std::max(maxd, d);
+                            maxrel = std::max(maxrel, d / std::max(1.0, (double)std::fabs(a)));
+                            if (d > 2e-4 * std::max(1.0, (double)std::fabs(a))) bad = true;
+                        }
+                    }
+                }
+            }
+        }
+        double ymax = 0;
+        for (int r = 0; r < 3; r++) {
+            for (int t = 0; t < info.n_real_row[r]; t++) {
+                const size_t row = (size_t)r * tpb + t;
+                for (int h = 0; h < n_head; h++) {
+                    for (int d = 0; d < hd; d++) {
+                        const size_t i = (row * n_head + h) * hd + d;
+                        const double dd = std::fabs((double)y0[i] - (double)y1[i]);
+                        ymax = std::max(ymax, dd);
+                        if (dd > 2e-4 * std::max(1.0, (double)std::fabs(y0[i]))) bad = true;
+                    }
+                }
+            }
+        }
+        // Inactive row partials: m=-inf, l=0, acc=0 (classic invalid branch).
+        for (int t = 0; t < n_real; t++) {
+            const size_t row = (size_t)3 * tpb + t;
+            for (int h = 0; h < n_head; h++) {
+                for (int s = 0; s < nsp; s++) {
+                    const size_t base = ((row * n_head + h) * nsp + s) * (size_t)(2 + hd);
+                    if (!std::isinf(h1[base]) || h1[base] > 0.f || h1[base + 1] != 0.f) bad = true;
+                    for (int i = 2; i < 2 + hd; i++) {
+                        if (h1[base + i] != 0.f) bad = true;
+                    }
+                }
+            }
+        }
+        std::printf("%-34s part max|diff|=%.3e rel=%.3e out max|diff|=%.3e %s\n", label, maxd, maxrel, ymax,
+                    bad ? "FAIL" : "OK");
+        if (bad) g_fail++;
+        free(p0, q); free(p1, q); free(o0, q); free(o1, q);
+    };
+    run_pair("attn_gqa8 nsp1 gate", 1, true);
+    run_pair("attn_gqa8 nsp2 gate", 2, true);
+    run_pair("attn_gqa8 nsp3 gate", 3, true);
+    run_pair("attn_gqa8 nsp2 nogate", 2, false);
+
+    free(d_kp, q); free(d_vp, q); free(d_q, q); free(d_tab, q); free(d_info, q);
+    kv_dtype_set_kv(kv_dtype_t::i8, kv_dtype_t::i8);
+}
+
 int main() {
     setenv("PF_GDN_COLS", "8", 1);
     setenv("PF_GDN_COLS_MIN", "1", 1);
@@ -504,6 +643,7 @@ int main() {
         test_df_attn(q);
         test_df_sel(q);
         test_attn_xmx(q);
+        test_attn_gqa8(q);
     } catch (const sycl::exception & e) {
         std::printf("SYCL exception: %s\n", e.what());
         return 1;

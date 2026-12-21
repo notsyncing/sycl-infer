@@ -467,6 +467,22 @@ struct profile {
         int argmax_unroll_n;
         int gdn_conv_wg4;
         int gdn_shared_qk;
+        // Chunked prefill (n_real >= 8): use the shared-SLM float4 recurrence
+        // with the conv launch's precomputed beta/alpha coefficients instead of
+        // the row/warp mapping.  MEASURED on A770 35B A3B (992-token chunk):
+        // 512 row-kernel warps over 512 EUs left one warp/EU and cost 216 ms of
+        // a 965 ms forward; the shared form's 2048 warps (4/EU) plus shared q/k
+        // and precomputed coeffs cuts the GDN core to ~113 ms (PF_GDN_ROWK=0),
+        // and the shared form cuts further (PF_GDN_PF_SHARED A/B).  Bit-order:
+        // same f32 float4 arithmetic as the decode recurrence.  0 on cards not
+        // measured (the row/warp path stays for them).
+        int gdn_pf_shared;
+        // f16 8:1 GQA prefill attention (attn.cpp attn_gqa_f16_kernel): measured
+        // on Iris Xe 96 EU 1.45x faster than classic, but on A770 512 EU the
+        // classic kernel's redundant-K/V parallel warps win (65 vs 59 ms for
+        // the 10 attention layers of a 992-token chunk), so A770 defaults off.
+        // PF_Q4_ATTN_G8 overrides either way.
+        int attn_g8_pf;
         int attn_combine_fast;
         int qk_norm_split;
         int attn_nsp_depth;

@@ -983,7 +983,7 @@ void qsa_topk_par_launch(queue & q, const float * scores, int n_pool, int n_top,
 void qsa_indexer_batch_launch(queue & q, const float * x, const void * qw, const void * kw, int K, int inh, int id,
                               int n_rot, float rope_base, int pos0, const float * q_norm, float * qout,
                               float * kout, float eps, int n_tok) {
-    if (K <= 0 || inh <= 0 || id <= 0 || n_tok <= 0) {
+    if (K <= 0 || inh < 0 || id <= 0 || n_tok <= 0) {
         return;
     }
     const int qrows = inh * id;
@@ -1032,6 +1032,7 @@ void qsa_indexer_batch_launch(queue & q, const float * x, const void * qw, const
             }
         });
     });
+    if (inh > 0) {
     q.parallel_for(range<1>((size_t)n_tok * (size_t)inh), [=](sycl::id<1> gi) {
         const int t = (int)gi / inh;
         const int h = (int)gi % inh;
@@ -1055,6 +1056,7 @@ void qsa_indexer_batch_launch(queue & q, const float * x, const void * qw, const
             p[i + half] = x0 * sn + x1 * c;
         }
     });
+    }
 }
 
 // Batched ring/pool update.  One work-group walks the chunk's tokens in order

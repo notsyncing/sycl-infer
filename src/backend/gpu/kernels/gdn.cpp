@@ -443,11 +443,18 @@ static void gdn_f4_shared_kernel(queue & q, const float * conv_out, const float 
     const int n_wg = (total_warps * n_rows + WPW - 1) / WPW;
     const int k_off = n_k_heads * head_dim;
     const int v_off = 2 * n_k_heads * head_dim;
+    // Chunked prefill stages a block of tokens per barrier: the recurrence is
+    // sequential over tokens in registers, but q/k come from global conv_out.
+    // TB=8 (8 KB SLM) measured 91 ms GDN core vs 96 ms at TB=4 on A770 (992
+    // tokens, 30 layers): fewer barriers beat the extra occupancy; decode
+    // keeps TB=1.
+    constexpr int TB = SINGLE ? 1 : 8;
     q.submit([&](handler & h) {
-        local_accessor<float, 1> qk((size_t)2 * head_dim, h);
+        local_accessor<float, 1> qk_acc((size_t)TB * 2 * head_dim, h);
         h.parallel_for(nd_range<1>((size_t)n_wg * WPW * 32, WPW * 32),
                        [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
             const int tid = (int)it.get_local_id(0);
+            float *qk = qk_acc.get_multi_ptr<sycl::access::decorated::no>().get();
             const int gid = (int)it.get_group(0) * WPW + tid / 32;
             const int r = SINGLE ? 0 : gid / total_warps;
             const int rr = row0 + r;
@@ -480,30 +487,44 @@ static void gdn_f4_shared_kernel(queue & q, const float * conv_out, const float 
             const float * cor = conv_out + (size_t)rr * tpb * conv_dim;
             const float * alr = alpha + (size_t)rr * tpb * n_heads;
             const float * ber = beta + (size_t)rr * tpb * n_heads;
-            for (int t = 0; t < n_real; t++) {
-                if (t > 0) {
-                    it.barrier(sycl::access::fence_space::local_space);
-                }
-                for (int i = tid; i < 2 * head_dim; i += WPW * 32) {
-                    const size_t src = (size_t)(rr * tpb + t) * conv_dim + qk_head * head_dim
-                                    + (i < head_dim ? i : (k_off + i - head_dim));
-                    qk[i] = conv_out[src];
+            constexpr int hd4 = head_dim / 4;
+            const int nblk = (n_real + TB - 1) / TB;
+            for (int tb = 0; tb < nblk; tb++) {
+                const int t0 = tb * TB;
+                const int tcnt = sycl::min(TB, n_real - t0);
+                for (int u = tid; u < tcnt * 2 * hd4; u += WPW * 32) {
+                    const int b = u / (2 * hd4);
+                    const int i = u - b * (2 * hd4);
+                    const size_t tok_base = (size_t)(rr * tpb + t0 + b) * conv_dim + (size_t)qk_head * head_dim;
+                    const int dst = b * 2 * head_dim;
+                    if (i < hd4) {
+                        const float4 v = *reinterpret_cast<const float4 *>(conv_out + tok_base + 4 * i);
+                        *reinterpret_cast<float4 *>(&qk[dst + 4 * i]) = v;
+                    } else {
+                        const int w = i - hd4;
+                        const float4 v = *reinterpret_cast<const float4 *>(conv_out + tok_base + k_off + 4 * w);
+                        *reinterpret_cast<float4 *>(&qk[dst + head_dim + 4 * w]) = v;
+                    }
                 }
                 it.barrier(sycl::access::fence_space::local_space);
-                float4 q4{qk[j0], qk[j0 + 1], qk[j0 + 2], qk[j0 + 3]};
-                float4 k4{qk[head_dim + j0], qk[head_dim + j0 + 1], qk[head_dim + j0 + 2],
-                          qk[head_dim + j0 + 3]};
+                for (int bi = 0; bi < tcnt; bi++) {
+                const int t = t0 + bi;
+                const int qbase = bi * (2 * head_dim);
+                float4 q4{qk[qbase + j0], qk[qbase + j0 + 1], qk[qbase + j0 + 2], qk[qbase + j0 + 3]};
+                float4 k4{qk[qbase + head_dim + j0], qk[qbase + head_dim + j0 + 1],
+                          qk[qbase + head_dim + j0 + 2], qk[qbase + head_dim + j0 + 3]};
                 auto apply_norm = [&]() {
                     // deferred q/k L2 norm: conv_out carries pre-norm silu; the
                     // exact 128-tree association ((v0^2+v2^2)+(v1^2+v3^2)) ->
                     // sg_sum is computed from the staged SLM values (read-only
                     // after the staging barrier, so no extra barrier is needed).
-                    const float q0 = qk[lane], q1 = qk[lane + 32], q2 = qk[lane + 64], q3 = qk[lane + 96];
+                    const float q0 = qk[qbase + lane], q1 = qk[qbase + lane + 32];
+                    const float q2 = qk[qbase + lane + 64], q3 = qk[qbase + lane + 96];
                     const float aq = q0 * q0 + q2 * q2;
                     const float bq = q1 * q1 + q3 * q3;
                     const float invq = 1.0f / sycl::fmax(sycl::sqrt(sg_sum(aq + bq, sgg)), norm_eps);
-                    const float k0 = qk[head_dim + lane], k1 = qk[head_dim + lane + 32];
-                    const float k2 = qk[head_dim + lane + 64], k3 = qk[head_dim + lane + 96];
+                    const float k0 = qk[qbase + head_dim + lane], k1 = qk[qbase + head_dim + lane + 32];
+                    const float k2 = qk[qbase + head_dim + lane + 64], k3 = qk[qbase + head_dim + lane + 96];
                     const float ak = k0 * k0 + k2 * k2;
                     const float bk = k1 * k1 + k3 * k3;
                     const float invk = 1.0f / sycl::fmax(sycl::sqrt(sg_sum(ak + bk, sgg)), norm_eps);
@@ -555,6 +576,10 @@ static void gdn_f4_shared_kernel(queue & q, const float * conv_out, const float 
                             *(float4 *)(dst + (size_t)c * head_dim + j0) = s[c];
                         }
                     }
+                }
+                }
+                if (tb + 1 < nblk) {
+                    it.barrier(sycl::access::fence_space::local_space);
                 }
             }
             if (!info->mtp_dry) {
@@ -962,6 +987,7 @@ void gdn_conv_launch(queue & q, const float * qkv_raw, float * conv_state, const
     }
     const int n_groups = conv_dim / head_k_dim;
     const int n_norm_groups = 2 * n_k_heads;
+    const int pre_heads = pre_bt ? (n_groups - n_norm_groups) : 0;
     const int tpb = tpb_arg > 0 ? tpb_arg : info->tpb;
     q.parallel_for(
         nd_range<1>((size_t)n_rows * n_real * n_groups * 32, 32),
@@ -1014,6 +1040,14 @@ void gdn_conv_launch(queue & q, const float * qkv_raw, float * conv_state, const
 #pragma unroll
             for (int k = 0; k < 4; k++) {
                 conv_out[(size_t)row * conv_dim + cb + lane + 32 * k] = v[k];
+            }
+            if (pre_heads > 0 && grp >= n_norm_groups && grp < n_norm_groups + pre_heads && lane == 0) {
+                const int h = grp - n_norm_groups;
+                const size_t bi = (size_t)row * (size_t)pre_heads + (size_t)h;
+                float bt, g;
+                gdn_head_coeffs(alpha_raw[bi], beta_raw[bi], dt_bias[h], ssm_a[h], bt, g);
+                pre_bt[bi] = bt;
+                pre_g[bi] = g;
             }
             if (update_state && !cross_row && n_real == 1) {
                 // the only token of this row: shift the window in place
@@ -1236,6 +1270,63 @@ void gdn_launch(queue & q, const float * conv_out, const float * alpha, const fl
                 gdn_f4_shared_sel<4, 8, false>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out, info,
                                                   head_dim, n_k_heads, n_heads, conv_dim, scale, n_rows, row0, tpb_arg,
                                                   nreal_arg, snap, nullptr, nullptr, qk_norm_pre, norm_eps, norm_mode);
+                return;
+            }
+        }
+    }
+    // Chunked prefill (n_real > 1): the shared-SLM float4 recurrence uses the
+    // same q/k staging as the decode path.  The work-group's WPW warps all own
+    // column groups of one head (cg % WPW == 0), so the 256 floats of that
+    // head's q/k are loaded once per token instead of by every column group,
+    // and the beta/alpha coefficients are read from the conv kernel's
+    // precomputed planes when available.  The row kernel below is replaced for
+    // high-EU cards (A770: 512 warps for n_heads*head_dim/8 = 512 EU is one
+    // warp/EU; this form has n_heads*head_dim/C warps and full occupancy).
+    const bool pf_shared_env =
+            si::dev::profile_flag(q, "PF_GDN_PF_SHARED", dp.decode.gdn_pf_shared != 0);
+    if (pf_shared_env && !f4 && n_real >= cols_min && head_dim == 128 && wpw == 8) {
+        const int cc = (c == 1) ? 1 : (c == 2 ? 2 : 4);
+        const int cg = head_dim / cc;
+        if (cg >= wpw && cg % wpw == 0) {
+            const bool norm_spec = si::dev::profile_flag(q, "PF_GDN_NORM_SPEC", dp.decode.gdn_norm_spec != 0);
+            const int norm_mode = !norm_spec ? 2 : (qk_norm_pre ? 1 : 0);
+            if (pre_bt && pre_g) {
+                switch (cc) {
+                case 1:
+                    gdn_f4_shared_sel<1, 8, true>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out, info,
+                                                  head_dim, n_k_heads, n_heads, conv_dim, scale, n_rows, row0,
+                                                  tpb_arg, nreal_arg, snap, pre_bt, pre_g, qk_norm_pre, norm_eps,
+                                                  norm_mode);
+                    return;
+                case 2:
+                    gdn_f4_shared_sel<2, 8, true>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out, info,
+                                                  head_dim, n_k_heads, n_heads, conv_dim, scale, n_rows, row0,
+                                                  tpb_arg, nreal_arg, snap, pre_bt, pre_g, qk_norm_pre, norm_eps,
+                                                  norm_mode);
+                    return;
+                default:
+                    gdn_f4_shared_sel<4, 8, true>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out, info,
+                                                  head_dim, n_k_heads, n_heads, conv_dim, scale, n_rows, row0,
+                                                  tpb_arg, nreal_arg, snap, pre_bt, pre_g, qk_norm_pre, norm_eps,
+                                                  norm_mode);
+                    return;
+                }
+            }
+            switch (cc) {
+            case 1:
+                gdn_f4_shared_sel<1, 8, false>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out, info,
+                                               head_dim, n_k_heads, n_heads, conv_dim, scale, n_rows, row0, tpb_arg,
+                                               nreal_arg, snap, nullptr, nullptr, qk_norm_pre, norm_eps, norm_mode);
+                return;
+            case 2:
+                gdn_f4_shared_sel<2, 8, false>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out, info,
+                                               head_dim, n_k_heads, n_heads, conv_dim, scale, n_rows, row0, tpb_arg,
+                                               nreal_arg, snap, nullptr, nullptr, qk_norm_pre, norm_eps, norm_mode);
+                return;
+            default:
+                gdn_f4_shared_sel<4, 8, false>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out, info,
+                                               head_dim, n_k_heads, n_heads, conv_dim, scale, n_rows, row0, tpb_arg,
+                                               nreal_arg, snap, nullptr, nullptr, qk_norm_pre, norm_eps, norm_mode);
                 return;
             }
         }

@@ -291,7 +291,7 @@ float silu_ref(float x) { return x / (1.0f + std::exp(-x)); }
 // reference in double, every row it does not own against the pre-launch
 // buffer, and every guard row against the sentinel.
 void run_projection(const char * what, queue & q, const bank & b, const csr & c, const activation & act,
-                    float * d_out_base, int out_stride, float * d_gate, int kind = 0) {
+                    float * d_out_base, int out_stride, float * d_gate, int kind = 0, int bm_env = 0) {
     const size_t rows = (size_t)c.n_pairs + 2 * kGuard;
     const size_t nfloat = rows * (size_t)out_stride;
     std::vector<float> before(nfloat), after(nfloat);
@@ -302,11 +302,11 @@ void run_projection(const char * what, queue & q, const bank & b, const csr & c,
     const bool ok = kind == 1
                         ? moe_q5_dp4a_launch(q, b.dev, b.slot_stride, d.slot, d.off, d.pair, d.active, d.nact,
                                              c.n_act_max, act.d_xq, act.d_asa, act.d_xs, out, out_stride, b.K,
-                                             b.N, c.top_k, d_gate, 0)
+                                             b.N, c.top_k, d_gate, bm_env)
                         : kind == 2
                               ? moe_q6_dp4a_launch(q, b.dev, b.slot_stride, d.slot, d.off, d.pair, d.active,
                                                    d.nact, c.n_act_max, act.d_xq, act.d_asa, out, out_stride,
-                                                   b.K, b.N, 0)
+                                                   b.K, b.N, bm_env)
                               : moe_tiled_gemm_launch(q, b.dev, b.slot_stride, d.slot, d.off, d.pair,
                                                       d.active, d.nact, c.n_act_max, act.d_xq, act.d_asa, out,
                                                       out_stride, b.K, b.N, c.top_k, b.type, d_gate);
@@ -626,6 +626,14 @@ int main(int argc, char ** argv) {
         run_projection("down Q6_K top_k=0", q, bank_dn6, c_down, act_dn, d_dn, N_dn, nullptr);
         reset_dn();
         run_projection("down Q6_K dp4a top_k=0", q, bank_dn6, c_down, act_dn, d_dn, N_dn, nullptr, 2);
+        // BM=32 instantiations (env PF_MOE_Q5_DP4A_BM=32 / PF_MOE_Q6_DP4A_BM=32
+        // on A770): the 40-pair expert also covers the two-tile tail.
+        reset_gu();
+        run_projection("gate Q5_K dp4a BM32", q, bank_gate5, c_main, act_gu, d_gu, N_gu, nullptr, 1, 32);
+        reset_dn();
+        run_projection("down Q5_K dp4a BM32", q, bank_dn5, c_down, act_dn, d_dn, N_dn, nullptr, 1, 32);
+        reset_dn();
+        run_projection("down Q6_K dp4a BM32", q, bank_dn6, c_down, act_dn, d_dn, N_dn, nullptr, 2, 32);
 
         // A zero-pair expert (33 / 0 / 15: expert 0 is 32+1, expert 2 is a
         // 15-pair tail).  Expert 1 is still in `active[]`, so the kernel's

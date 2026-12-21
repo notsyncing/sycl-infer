@@ -72,7 +72,7 @@ static const profile arc_a770 = {
     .shape = {
         .gemv_rows_per_wg = 8,
         .rmsnorm_wg = 1024,
-        .gdn_cols = 2,
+        .gdn_cols = 1,     // shared-SLM prefill: C=1 gives 4096 warps (full occupancy; measured core 108 vs 115 ms at C=2 on 992 tokens); the scalar/row fallback uses cols_min=8
         .gdn_warps_per_wg = 8,
         .gdn_vec_max_rows = 2,
         // MEASURED: 16 rows per work-group is the native-weight GEMV's default
@@ -247,6 +247,8 @@ static const profile arc_a770 = {
         .argmax_unroll_n = 8,
         .gdn_conv_wg4 = 1,
         .gdn_shared_qk = 1,
+        .gdn_pf_shared = 1,
+        .attn_g8_pf = 0,
         .attn_combine_fast = 1,
         .qk_norm_split = 1,
         .attn_nsp_depth = 1,

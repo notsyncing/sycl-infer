@@ -66,6 +66,10 @@ const profile & unknown_profile() {
         // an unmeasured card keeps the three-launch GDN path.
         u.decode.gdn_mega = 0;
         u.decode.gdn_mega_wgs = 0;
+        // A770-specific prefill kernels (shared-SLM GDN and the GQA8 tiled
+        // attention variant) are not measured on an unknown card.
+        u.decode.gdn_pf_shared = 0;
+        u.decode.attn_g8_pf = 0;
         // MTP-verify M-row fast paths are measured on the A770 geometry only;
         // an unmeasured card keeps the generic nat_gemm/oneDNN route.
         u.shape.vfy_shared_gu_nc = 0;

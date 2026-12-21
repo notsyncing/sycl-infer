@@ -838,7 +838,8 @@ bool q4_hc_down_quant_rows_launch(queue & q, const int8_t * xq, const uint16_t *
 
 sycl::event q4_hc_norm_launch(queue & q, const float * x, const float * w, float * out, int n_tok, int n_embd,
                               int hc, float eps) {
-    const int want = si::dev::wg_clamped_for_queue(q, 256);
+    static const int norm_wg = si::env::i32("PF_Q4_HCNORM_WG", 256);
+    const int want = si::dev::wg_clamped_for_queue(q, norm_wg);
     if (want >= 512) {
         return hc_norm_impl<512>(q, x, w, out, n_tok, n_embd, hc, eps);
     }
@@ -1334,6 +1335,124 @@ static sycl::event hc_inject_mix4_impl(queue & q, const float * iw, const float 
     });
 }
 
+template <int WG, bool V4>
+static sycl::event hc_inject_mix4_fused_impl(queue & q, const float * iw, const float * ix, int ixs, float * iout,
+                                             int ios, int iK, int iN, const float * xn, const float * gate,
+                                             float * mixed, int n_tok, int n_embd, int hc) {
+    constexpr int NSG = WG / 32;
+    const int n4 = iK >> 2;
+    return q.submit([&](handler & h) {
+        local_accessor<float, 1> red((size_t)NSG * 4, h);
+        h.parallel_for(nd_range<1>((size_t)n_tok * WG, WG),
+                       [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+                           const int tok = (int)it.get_group(0);
+                           const int tid = (int)it.get_local_id(0);
+                           const sub_group sg = it.get_sub_group();
+                           const float * xp = ix + (size_t)tok * (size_t)ixs;
+                           float a[4][4];
+#pragma unroll
+                           for (int r = 0; r < 4; r++)
+#pragma unroll
+                               for (int j = 0; j < 4; j++) a[r][j] = 0.f;
+                           if constexpr (V4) {
+                               const float4 * x4 = (const float4 *)xp;
+                               int i = tid;
+                               for (; i + 3 * WG < n4; i += 4 * WG) {
+                                   const float4 x0 = x4[i], x1 = x4[i + WG], x2 = x4[i + 2 * WG],
+                                                x3 = x4[i + 3 * WG];
+#pragma unroll
+                                   for (int r = 0; r < 4; r++) {
+                                       const float4 * w4 = (const float4 *)(iw + (size_t)r * (size_t)iK);
+                                       const float4 w0 = w4[i], w1 = w4[i + WG], w2 = w4[i + 2 * WG],
+                                                    w3 = w4[i + 3 * WG];
+                                       a[r][0] += w0.x() * x0.x();
+                                       a[r][1] += w0.y() * x0.y();
+                                       a[r][2] += w0.z() * x0.z();
+                                       a[r][3] += w0.w() * x0.w();
+                                       a[r][0] += w1.x() * x1.x();
+                                       a[r][1] += w1.y() * x1.y();
+                                       a[r][2] += w1.z() * x1.z();
+                                       a[r][3] += w1.w() * x1.w();
+                                       a[r][0] += w2.x() * x2.x();
+                                       a[r][1] += w2.y() * x2.y();
+                                       a[r][2] += w2.z() * x2.z();
+                                       a[r][3] += w2.w() * x2.w();
+                                       a[r][0] += w3.x() * x3.x();
+                                       a[r][1] += w3.y() * x3.y();
+                                       a[r][2] += w3.z() * x3.z();
+                                       a[r][3] += w3.w() * x3.w();
+                                   }
+                               }
+                               for (; i < n4; i += WG) {
+                                   const float4 xv = x4[i];
+#pragma unroll
+                                   for (int r = 0; r < 4; r++) {
+                                       const float4 wv = ((const float4 *)(iw + (size_t)r * (size_t)iK))[i];
+                                       a[r][0] += wv.x() * xv.x();
+                                       a[r][1] += wv.y() * xv.y();
+                                       a[r][2] += wv.z() * xv.z();
+                                       a[r][3] += wv.w() * xv.w();
+                                   }
+                               }
+                           } else {
+                               for (int k = tid; k < iK; k += WG) {
+                                   const float xv = xp[k];
+#pragma unroll
+                                   for (int r = 0; r < 4; r++) a[r][0] += iw[(size_t)r * (size_t)iK + k] * xv;
+                               }
+                           }
+                           const int sgl = (int)sg.get_local_linear_id();
+                           const int sgi = (int)sg.get_group_linear_id();
+#pragma unroll
+                           for (int r = 0; r < 4; r++) {
+                               float v = (a[r][0] + a[r][1]) + (a[r][2] + a[r][3]);
+                               v = reduce_over_group(sg, v, plus<float>());
+                               if (sgl == 0) red[(size_t)sgi * 4 + r] = v;
+                           }
+                           it.barrier();
+                           if (tid < 4) {
+                               float s = red[tid];
+                               for (int i = 1; i < NSG; i++) s += red[(size_t)i * 4 + tid];
+                               iout[(size_t)tok * (size_t)ios + tid] = s;
+                           }
+                           if constexpr (V4) {
+                               const int nv = n_embd >> 2;
+                               const float4 * x4 = (const float4 *)xn;
+                               const float4 * g4 = (const float4 *)gate;
+                               float4 * m4 = (float4 *)mixed + (size_t)tok * (size_t)nv;
+                               for (int qv = tid; qv < nv; qv += WG) {
+                                   const size_t row = (size_t)tok * (size_t)hc * (size_t)nv + (size_t)qv;
+                                   float4 acc = float4(0.f, 0.f, 0.f, 0.f);
+                                   for (int s = 0; s < hc; s++) {
+                                       const size_t o = row + (size_t)s * (size_t)nv;
+                                       const float4 xv = x4[o];
+                                       const float4 gv = g4[o];
+                                       acc.x() += xv.x() * sigmoid_f(gv.x());
+                                       acc.y() += xv.y() * sigmoid_f(gv.y());
+                                       acc.z() += xv.z() * sigmoid_f(gv.z());
+                                       acc.w() += xv.w() * sigmoid_f(gv.w());
+                                   }
+                                   const float fc = (float)hc;
+                                   acc.x() /= fc;
+                                   acc.y() /= fc;
+                                   acc.z() /= fc;
+                                   acc.w() /= fc;
+                                   m4[qv] = acc;
+                               }
+                           } else {
+                               for (int c = tid; c < n_embd; c += WG) {
+                                   float acc = 0.f;
+                                   for (int s = 0; s < hc; s++) {
+                                       const size_t o = ((size_t)tok * hc + s) * n_embd + c;
+                                       acc += xn[o] * sigmoid_f(gate[o]);
+                                   }
+                                   mixed[(size_t)tok * n_embd + c] = acc / (float)hc;
+                               }
+                           }
+                       });
+    });
+}
+
 // f16 bits -> f32, the same conversion i8_grp_quant_gemv_impl uses.
 static inline float hc_up_h2f(uint16_t h) {
     sycl::half x;
@@ -1808,6 +1927,18 @@ sycl::event q4_hc_inject_mix_launch(queue & q, const void * iw, uint32_t type, c
         const bool v4 =
             ((iK & 3) == 0) && ((ixs & 3) == 0) && (((uintptr_t)iw & 15) == 0) && (((uintptr_t)ix & 15) == 0);
         if (iN == 4 && si::env::i32("PF_Q4_INJECT4", 0) != 0) {
+            const bool mix_v4 = v4 && (n_embd & 3) == 0 && (((uintptr_t)xn & 15) == 0)
+                                && (((uintptr_t)gate & 15) == 0) && (((uintptr_t)mixed & 15) == 0);
+            const bool fuse_on = si::env::i32("PF_Q4_INJECT4_FUSE", 1) != 0;
+            const int fuse_min = si::env::i32("PF_Q4_INJECT4_FUSE_MIN", 256);
+            if (fuse_on && n_tok >= fuse_min) {
+                if (mix_v4) {
+                    return hc_inject_mix4_fused_impl<WG, true>(q, (const float *)iw, ix, ixs, iout, ios, iK, iN, xn,
+                                                               gate, mixed, n_tok, n_embd, hc);
+                }
+                return hc_inject_mix4_fused_impl<WG, false>(q, (const float *)iw, ix, ixs, iout, ios, iK, iN, xn,
+                                                            gate, mixed, n_tok, n_embd, hc);
+            }
             if (v4) {
                 return hc_inject_mix4_impl<WG, true>(q, (const float *)iw, ix, ixs, iout, ios, iK, iN, xn, gate,
                                                      mixed, n_tok, n_embd, hc);

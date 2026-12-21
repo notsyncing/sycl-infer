@@ -50,6 +50,10 @@ struct qsa_state {
         // (the deferred update runs after the head, inside the same forward).
         const step_info * inf = nullptr;
         float * mixed = nullptr; // per-layer pinned staging
+        // Dense-equivalent prefill with BF16 indexer weights: `mixed` holds the
+        // device k-only projection's raw keys (n_tok*id floats) and qsa_flush
+        // passes it as ik_pre, skipping the host BF16 GEMV.
+        bool ik_ready = false;
     };
     std::vector<pending_t> pending;
     // PF_QSA_EARLY (default on): enqueue the per-layer `mixed` D2H right after

@@ -99,6 +99,7 @@ void moe_q6_dp4a_impl(queue & q, const char * bank, size_t slot_stride, const in
             for (int pt = 0; pt * BM < np; pt++) {
                 const int pbase = pt * BM;
                 const int nv = (np - pbase < BM) ? (np - pbase) : BM;
+                const int active_rows = ((nv + TM - 1) / TM) * TM;
                 if (tid < BM) {
                     S->rows[tid] = (tid < nv) ? pair[p_first + pbase + tid] : -1;
                 }
@@ -150,7 +151,7 @@ void moe_q6_dp4a_impl(queue & q, const char * bank, size_t slot_stride, const in
                     const int8_t sc = *reinterpret_cast<const int8_t *>(wrow + b + 192 + sc_i);
                     S->step[khalf * BN + scol] = d * (float)sc;
 
-                    for (int i = tid; i < BM * 8; i += kNT) {
+                    for (int i = tid; i < active_rows * 8; i += kNT) {
                         const int m = i >> 3;
                         const int j = i & 7;
                         const int row = S->rows[m];
@@ -160,16 +161,24 @@ void moe_q6_dp4a_impl(queue & q, const char * bank, size_t slot_stride, const in
                         }
                         S->a[j * BM + m] = word;
                     }
-                    if (tid < BM) {
+                    if (tid < active_rows) {
                         const int row = S->rows[tid];
                         S->asc[tid] = (row >= 0) ? fast_h2f(asa[(size_t)row * (size_t)ng + (size_t)kt]) : 0.f;
                     }
                     it.barrier(access::fence_space::local_space);
 
-                    for (int h = 0; h < 2; h++) {
-                        float stv[kTN];
+                    if (m0 < nv) {
+                    float ascv[TM];
 #pragma unroll
-                        for (int c = 0; c < kTN; c++) stv[c] = S->step[h * BN + c0 + c];
+                    for (int q4 = 0; q4 < TM / 4; q4++) {
+                        const sycl::float4 a4 = vload<sycl::float4, float>(&S->asc[m0 + q4 * 4]);
+                        ascv[q4 * 4 + 0] = a4.x(); ascv[q4 * 4 + 1] = a4.y();
+                        ascv[q4 * 4 + 2] = a4.z(); ascv[q4 * 4 + 3] = a4.w();
+                    }
+                    for (int h = 0; h < 2; h++) {
+                        const float4 st4 = vload<sycl::float4, float>(&S->step[h * BN + c0]);
+                        float stv[kTN];
+                        stv[0] = st4.x(); stv[1] = st4.y(); stv[2] = st4.z(); stv[3] = st4.w();
                         int32_t dot[TM][kTN];
 #pragma unroll
                         for (int i = 0; i < TM; i++)
@@ -180,7 +189,13 @@ void moe_q6_dp4a_impl(queue & q, const char * bank, size_t slot_stride, const in
                             const int jj = h * 4 + j;
                             uint32_t av[TM];
 #pragma unroll
-                            for (int i = 0; i < TM; i++) av[i] = S->a[jj * BM + m0 + i];
+                            for (int q4 = 0; q4 < TM / 4; q4++) {
+                                const uint4 a4 = vload<uint4, uint32_t>(&S->a[jj * BM + m0 + q4 * 4]);
+                                av[q4 * 4 + 0] = a4.x();
+                                av[q4 * 4 + 1] = a4.y();
+                                av[q4 * 4 + 2] = a4.z();
+                                av[q4 * 4 + 3] = a4.w();
+                            }
                             const uint4 wv = vload<uint4>(&S->w[jj * BN + c0]);
                             const uint32_t wt[4] = {wv.x(), wv.y(), wv.z(), wv.w()};
 #pragma unroll
@@ -191,11 +206,12 @@ void moe_q6_dp4a_impl(queue & q, const char * bank, size_t slot_stride, const in
                         }
 #pragma unroll
                         for (int i = 0; i < TM; i++) {
-                            const float sa = S->asc[m0 + i];
+                            const float sa = ascv[i];
 #pragma unroll
                             for (int c = 0; c < kTN; c++)
                                 acc[i][c] = sycl::fma(sa, stv[c] * (float)dot[i][c], acc[i][c]);
                         }
+                    }
                     }
                     it.barrier(access::fence_space::local_space);
                 }

@@ -43,16 +43,24 @@ static void attn_group_kernel(queue & q, const float * qbuf, const KV * kp_base,
     constexpr int HD = 256;
     const int qstride = n_head * 2 * head_dim;
     const int pstride = 2 + head_dim;
-    const int n_wg = n_rows * n_real * n_head_kv * n_splits;
+    // A query-head group owns HPG of the hpg_all = n_head/n_head_kv query
+    // heads sharing one kv head; n_groups tiles the shared K/V stream when
+    // hpg_all > HPG (qwen4exp is 8:1: HPG 2/4 lets a group keep the classic
+    // per-head op sequence bit-identically while reusing each K/V load).
+    const int hpg_all = (n_head_kv > 0 && n_head % n_head_kv == 0) ? n_head / n_head_kv : 0;
+    const int n_groups = hpg_all > HPG ? hpg_all / HPG : 1;
+    const int n_wg = n_rows * n_real * n_head_kv * n_groups * n_splits;
     q.parallel_for(nd_range<1>((size_t)n_wg * 32, 32), [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
         const int gid = it.get_group(0);
-        const int r = gid / (n_real * n_head_kv * n_splits);
-        const int rem0 = gid % (n_real * n_head_kv * n_splits);
-        const int t = rem0 / (n_head_kv * n_splits);
-        const int rem = rem0 % (n_head_kv * n_splits);
-        const int kvh = rem / n_splits;
-        const int s = rem % n_splits;
-        const int h0 = kvh * HPG;
+        const int s = gid % n_splits;
+        int rem = gid / n_splits;
+        const int g = rem % n_groups;
+        rem /= n_groups;
+        const int kvh = rem % n_head_kv;
+        rem /= n_head_kv;
+        const int t = rem % n_real;
+        const int r = rem / n_real;
+        const int h0 = (kvh * n_groups + g) * HPG;
         const int lane = it.get_local_id(0);
         const sub_group sgg = it.get_sub_group();
         float * part0 =
@@ -274,6 +282,224 @@ static void attn_flash_kernel(queue & q, const float * qbuf, const KV * kp_base,
     });
 }
 
+// ---------------------------------------------------------------------------
+// f16 GQA prefill attention: key-per-lane QK, head-grouped K reuse in SLM.
+//
+// The classic kernel maps one warp to one (query token, query head, split):
+// each key is dotted with a 32-lane reduction and exp'd per head, and every
+// key's K/V is re-read once per query head.  For the f16 8:1 GQA geometry
+// (qwen4exp: 16 heads / 2 kv heads, head_dim 256) the KV working set at a
+// 1k chunk fits L2, so the classic call is bound by that redundant L2 traffic
+// and by per-key subgroup reductions/exp.  This kernel keeps the f16 KV loads
+// and every accumulation in f32 (no quantization), but changes the mapping:
+//   * a work-group owns BQ=16 consecutive query tokens of one row, one kv head,
+//     one query-head group (HG=2 heads of the 8 sharing that kv head) and one
+//     split.  Its threads cooperatively convert each 32-key K block to f32 in
+//     SLM in KD=64-dim passes (coalesced 16-byte half loads, padded 68-float
+//     rows so the per-lane 16-byte reads are bank-conflict-free), so one K
+//     conversion serves 16 tokens and HG heads; a warp owns one token and all
+//     HG heads;
+//   * each lane owns one key of the staged block.  QK accumulates the full
+//     256-dim f32 dot sequentially per lane (four independent f32 partial sums
+//     per head for FMA ILP), with no 32-lane reduction per key/head; the f32
+//     block-online softmax needs one subgroup max/sum reduction + one exp per
+//     (lane key, head) per 32-key block instead of per key;
+//   * PV keeps the classic dim-per-lane output layout (lane owns 8 output
+//     dims) so V rows are still coalesced 16-byte global loads; the per-key
+//     weights are broadcast from the owning lane with select_from_group.
+// Partials layout and the combine contract are unchanged.  The split key range
+// is the WG's uniform partition of [0, max_nkv_tile) intersected with each
+// token's causal range (a superset of that token's keys); this keeps all warps
+// in the WG in lockstep for the K-stage barriers while attn_combine_launch
+// merges the disjoint split ranges exactly as for the classic kernel.  Per-key
+// arithmetic differs from classic only in fp32 association (4-way partial-sum
+// dot followed by a pairwise add, 32-key block online softmax, tile-wide split
+// boundaries); f16 KV values are unchanged and there is no quantized
+// intermediate.
+template <int HG>
+static void attn_gqa_f16_kernel(queue & q, const float * qbuf, const sycl::half * kp_base, const sycl::half * vp_base,
+                                float * partials, const int32_t * tables, int n_head, int n_head_kv, int n_splits,
+                                const step_info * info, float scale, int max_blocks, int n_rows, int n_real, int qgate,
+                                int n_grp) {
+    constexpr int HD = 256;
+    constexpr int BQ = 16;          // query tokens (warps) per work-group
+    constexpr int D0 = 8;           // output dims per lane
+    constexpr int BK = 32;          // keys per staged block (one per lane)
+    constexpr int KD = 64;          // K dims staged per SLM pass (four passes per key block)
+    constexpr int KSTRIDE = KD + 4; // 68 floats: 16B-aligned rows; 16B reads conflict-free
+    const int qstride = n_head * qgate * HD;
+    const int pstride = 2 + HD;
+    const int n_qt = (n_real + BQ - 1) / BQ;
+    const int n_wg = n_rows * n_qt * n_head_kv * n_grp * n_splits;
+    const int wg = BQ * 32;
+    q.submit([&](sycl::handler & h) {
+        sycl::local_accessor<float, 1> s_k((size_t)BK * KSTRIDE, h);
+        h.parallel_for(nd_range<1>((size_t)n_wg * wg, wg), [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+            const int gid = (int)it.get_group(0);
+            const int tid = (int)it.get_local_id(0);
+            const int warp = tid / 32;
+            const int lane = tid % 32;
+            const sub_group sgg = it.get_sub_group();
+            const int s = gid % n_splits;
+            int rem = gid / n_splits;
+            const int g = rem % n_grp;
+            rem /= n_grp;
+            const int kvh = rem % n_head_kv;
+            rem /= n_head_kv;
+            const int qt = rem % n_qt;
+            const int r = rem / n_qt;
+            const int tt = qt * BQ + warp;
+            const int row = r * info->tpb + tt;
+            const int h0 = (kvh * n_grp + g) * HG;
+            const bool in_range = tt < n_real;
+            const bool row_ok = r < info->n_rows && info->active[r];
+            const int rnr = row_ok ? row_nr(info, r) : 0;
+            const int t_lo = qt * BQ;
+            const int t_lim = sycl::min(rnr, n_real);
+            const int t_hi = sycl::min(t_lo + BQ, t_lim);
+            const bool wg_has = row_ok && t_hi > t_lo;
+            const bool tokin = in_range && row_ok && tt < rnr;
+
+            float m[HG], l[HG], acc[HG][D0];
+#pragma unroll
+            for (int h = 0; h < HG; h++) {
+                m[h] = -INFINITY;
+                l[h] = 0.f;
+#pragma unroll
+                for (int j = 0; j < D0; j++) {
+                    acc[h][j] = 0.f;
+                }
+            }
+            if (wg_has) {
+                // WG-uniform key range: the partition of the tile's max causal
+                // length; each token intersects it with its own causal prefix.
+                const int max_nkv = info->pos[r] + t_hi;
+                const int chunk = (max_nkv + n_splits - 1) / n_splits;
+                const int t0 = s * chunk;
+                const int t1 = sycl::min(t0 + chunk, max_nkv);
+                const int pos_t = info->pos[r] + tt;
+                const int lim = tokin ? sycl::min(t1, pos_t + 1) : t0;
+                const int32_t * table = tables + (size_t)info->slot[r] * max_blocks;
+                const float * qrow = qbuf + (size_t)(tokin ? row : 0) * qstride;
+                for (int k0 = t0; k0 < t1; k0 += BK) {
+                    const int nk = sycl::min(BK, t1 - k0);
+                    const bool do_tok = tokin && lim > k0;
+                    const bool key_valid = (k0 + lane) < lim;
+                    float dot[HG][4];
+#pragma unroll
+                    for (int h = 0; h < HG; h++) {
+#pragma unroll
+                        for (int q = 0; q < 4; q++) {
+                            dot[h][q] = 0.f;
+                        }
+                    }
+                    for (int half = 0; half < HD / KD; half++) {
+                        const int db = half * KD;
+                        for (int c = tid; c < nk * (KD / 8); c += wg) {
+                            const int rowk = c / (KD / 8);
+                            const int ch = c % (KD / 8);
+                            const int kk = k0 + rowk;
+                            const int kb = table[kk / kBlockSize];
+                            const int ko = kk % kBlockSize;
+                            const sycl::half * src = kp_base +
+                                (((size_t)kb * n_head_kv + kvh) * kBlockSize + ko) * HD + db + ch * 8;
+                            const sycl::vec<sycl::half, 8> hv = vload<sycl::vec<sycl::half, 8>, sycl::half>(src);
+                            float *dst = &s_k[rowk * KSTRIDE + ch * 8];
+#pragma unroll
+                            for (int j = 0; j < 8; j++) {
+                                dst[j] = (float)hv[j];
+                            }
+                        }
+                        sycl::group_barrier(it.get_group());
+                        if (do_tok) {
+                            const float * krow = &s_k[lane * KSTRIDE];
+                            for (int d0 = 0; d0 < KD; d0 += D0) {
+                                const sycl::float4 ka = vload<sycl::float4, float>(krow + d0);
+                                const sycl::float4 kb = vload<sycl::float4, float>(krow + d0 + 4);
+                                const float kvf[D0] = {ka.x(), ka.y(), ka.z(), ka.w(),
+                                                       kb.x(), kb.y(), kb.z(), kb.w()};
+#pragma unroll
+                                for (int h = 0; h < HG; h++) {
+                                    const float * qp = qrow + (size_t)(h0 + h) * qgate * HD + db + d0;
+                                    const sycl::float4 qa = vload<sycl::float4, float>(qp);
+                                    const sycl::float4 qb = vload<sycl::float4, float>(qp + 4);
+                                    const float qv[8] = {qa.x(), qa.y(), qa.z(), qa.w(), qb.x(), qb.y(), qb.z(), qb.w()};
+#pragma unroll
+                                    for (int j = 0; j < D0; j++) {
+                                        dot[h][j & 3] = sycl::fma(qv[j], kvf[j], dot[h][j & 3]);
+                                    }
+                                }
+                            }
+                        }
+                        sycl::group_barrier(it.get_group());
+                    }
+                    if (do_tok) {
+                        float e[HG];
+#pragma unroll
+                        for (int h = 0; h < HG; h++) {
+                            const float dsum = (dot[h][0] + dot[h][1]) + (dot[h][2] + dot[h][3]);
+                            const float dv = key_valid ? dsum * scale : -INFINITY;
+                            const float mx = sg_max(dv, sgg);
+                            const float mn = sycl::fmax(m[h], mx);
+                            const float corr = sycl::exp(m[h] - mn);
+                            const float ev = key_valid ? sycl::exp(dv - mn) : 0.f;
+                            e[h] = ev;
+                            l[h] = l[h] * corr + sg_sum(ev, sgg);
+                            m[h] = mn;
+#pragma unroll
+                            for (int j = 0; j < D0; j++) {
+                                acc[h][j] *= corr;
+                            }
+                        }
+                        const int cnt = sycl::min(32, lim - k0);
+                        for (int src = 0; src < cnt; src++) {
+                            const int kk = k0 + src;
+                            const int kb = table[kk / kBlockSize];
+                            const int ko = kk % kBlockSize;
+                            const sycl::half * vp =
+                                vp_base + (((size_t)kb * n_head_kv + kvh) * kBlockSize + ko) * HD + (size_t)lane * D0;
+                            const sycl::vec<sycl::half, 8> vh = vload<sycl::vec<sycl::half, 8>, sycl::half>(vp);
+                            const sycl::id<1> si{(size_t)src};
+                            float wv[HG];
+#pragma unroll
+                            for (int h = 0; h < HG; h++) {
+                                wv[h] = sycl::select_from_group(sgg, e[h], si);
+                            }
+                            float vf[D0];
+#pragma unroll
+                            for (int j = 0; j < D0; j++) {
+                                vf[j] = (float)vh[j];
+                            }
+#pragma unroll
+                            for (int h = 0; h < HG; h++) {
+#pragma unroll
+                                for (int j = 0; j < D0; j++) {
+                                    acc[h][j] = sycl::fma(wv[h], vf[j], acc[h][j]);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (in_range) {
+#pragma unroll
+                for (int h = 0; h < HG; h++) {
+                    float * part =
+                        partials + (((size_t)row * n_head + (size_t)(h0 + h)) * n_splits + (size_t)s) * pstride;
+                    if (lane == 0) {
+                        part[0] = m[h];
+                        part[1] = l[h];
+                    }
+#pragma unroll
+                    for (int j = 0; j < D0; j++) {
+                        part[2 + lane * D0 + j] = acc[h][j];
+                    }
+                }
+            }
+        });
+    });
+}
+
 // PF_ATTN_FLASH=1 enables the flash tiled prefill attention.  It is opt-in
 // (default off): the prototype stages K/V in SLM and does FA-2 sub-blocks, but
 // measured on 2x A770 it is *not* faster than the classic kernel (96 vs 140
@@ -356,6 +582,23 @@ void attn_launch(queue & q, const float * qbuf, const float * gate, const void *
             fk((const uint8_t *)kpool, (const uint8_t *)vpool);
         }
         return;
+    }
+    // f16 8:1 GQA prefill (key-per-lane, head-grouped; see attn_gqa_f16_kernel).
+    // Auto-only (group < 0): group=0 keeps the classic path for A/B and
+    // group=1 keeps the existing grouped-kernel contract for the stage test.
+    // PF_Q4_ATTN_G8=0 restores the classic kernel for an A/B.
+    const int hpg = (n_head_kv > 0 && n_head % n_head_kv == 0) ? n_head / n_head_kv : 0;
+    if (group < 0 && !fuse && n_real > 1 && n_real <= kMaxT && n_rows > 0 && n_rows <= kMaxB && head_dim == HD
+        && hpg == 8 && n_splits > 0 && n_splits <= kMaxSplits && kv_k_dtype() == kv_dtype_t::f16
+        && kv_v_dtype() == kv_dtype_t::f16) {
+        const si::dev::profile & dp = si::dev::for_queue(q);
+        const bool g8 = si::dev::profile_flag(q, "PF_Q4_ATTN_G8", dp.decode.attn_g8_pf != 0);
+        if (g8 && dp.hw.max_work_group_size >= 512 && dp.hw.local_mem_size >= 32 * (64 + 4) * 4) {
+            const int qgate = gate ? 2 : 1;
+            attn_gqa_f16_kernel<2>(q, qbuf, (const sycl::half *)kpool, (const sycl::half *)vpool, partials, tables,
+                                   n_head, n_head_kv, n_splits, info, scale, max_blocks, n_rows, n_real, qgate, 4);
+            return;
+        }
     }
     const int grp = group >= 0 ? group : dec_group_env(q);
     // the grouped kernel has no int8/int4 path (it reuses kv_ld4 on a full row)

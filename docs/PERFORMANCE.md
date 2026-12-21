@@ -677,10 +677,47 @@ SB128 loads).  The full campaign log is in the history archive.
 
 Current gates: `test_kernel_units_moe_qsa` (direct f16/i8 decode/prefill, top-k, indexer,
 dyn), `test_kernel_units_native`, `test_kernel_units_attn2`, `test_kernel_units`,
-`test_kernel_units_moe2` (`PF_SKIP_DPAS=1`), `test_moe_tiled`, `test_cpu_q4_units`,
+`test_kernel_units_moe2` (`PF_SKIP_DPAS=1`), `test_moe_tiled`, `test_q4_ple`, `test_cpu_q4_units`,
 `test_dev_profile` / `test_model_profile` / `test_arch_ops`, `test_q4_graph`
 (`max|diff|=0`, 8/8), `test_decode_vs_prefill` and the mandatory 0.8B suite;
 `ci/check_kernel_coverage.py` 267/267 and `ci/check_arch_boundaries.py` clean.
+
+### 5.6 A770 single-stream prefill round (2026-12-21, supersedes §5.1 prefill column)
+
+Conditions: 2 × Arc A770 16 GB, AOT Release (`acm-g10`), oneDNN 2026.1, same model and
+`--layer-map 0-19:gpu.0,20-39:gpu.1`, **ctx 4096**, `--max-slots 1 --engram-ram-mb 65536`,
+f16 KV, `PF_PREFIX_CACHE=0`, a fixed **992-token** repeated-sentence prompt, warm repeat after
+the first (cold calibration) run, one process per configuration.  This is a single-stream
+prefill cell (not the depth-512/4096 decode table above).  The measured wall fell from
+**1.057 s → 0.712 s** for 992 tokens (**~950 → ~1417 tok/s**, prefill-progress 1406–1417 tok/s,
+best repeat); 24-token greedy output is byte-identical across the round
+(`cff6985f071802d346ca24e550a14278`), and a 2114-token prompt crossing the 2048 QSA boundary
+matches the host-indexer path exactly.
+
+Per-phase (with `PF_Q4_PHASE=1` waits; ms, 992 tokens, ctx 4096; indicative not absolute):
+
+| phase | before | after | note |
+|---|---:|---:|---|
+| PLE (layer 1) | 43.7 | **4.8** | PLE buffers kept on device (`PF_Q4_PLE_DEVBUF=1`): device projections + epilogue, only small history/normed D2H; multi-chunk output identical to `PF_Q4_PLE_DEVBUF=0` |
+| GDN 30 layers | g 41 core 216 gn 8 o 14 | g 38 **core 92** gn 4 o 12 | `gdn_row_kernel` left 1 warp/EU on 512 EUs; A770 profile `gdn_pf_shared=1` + `gdn_cols=1` uses the shared-SLM float4 recurrence (4096 warps) with 8-token q/k staging (`TB=8`, 91.2 ms) and precomputed beta/g in `gdn_conv_launch`; `TB=4` measured 96.4 ms (more barriers), C=2 115 ms |
+| attention 10 layers | g 10.6 core 74.5 rope 2.5 o 6.6 | g 9.8 **core 68.9** rope 1.9 o 4.0 | classic f16 vectorized kernel kept: the 512-EU card wins from its 31k warps; the 16-token tiled f16 GQA8 kernel measured 65.1 ms core vs 59.0 classic at ctx 2048 (10 % slower; `attn_g8_pf=0` on A770, 1 on Iris Xe where it measured 1.45x), HPG-grouped 2/4-head variants measured 807/531 tok/s vs 1337 (env `PF_Q4_ATTN_HPG`, rejected), 2-key unroll 77.8 ms (register pressure, reverted) |
+| HC 80 sublayers | ~117–140 | ~96 | status quo after A/B: vectorized `q4_hc_mix_launch` and `PF_Q4_INJECT4=1` were both slower on A770 (mix 13→20 ms, total 0.730→0.715 s when reverted); left opt-in (`PF_Q4_HCNORM_WG=256` default) |
+| QSA deferred k-proj | 40.1 (copy .3, gemv 33.1, upd 6.7) | **6.7** | dense-equivalent prefill stages `mixed` 8 MB/layer to host and runs a host BF16 GEMV; now device k-only `qsa_indexer_batch_launch` (`inh=0`, per-device `b.k`) → D2H 0.5 MB/layer into staging, host ring/pool update order unchanged; `PF_QSA_DEV_KPF=0` restores host path |
+| final HC + LM head | head phase ~69–73 (incl. qsa flush) | **6.3** | final HC head runs only the last token row with raw Q8_0 f32 GEMV (`q4_up_gemv_launch`); prefill LM head uses the existing lossless Q8_0→int8 grouped GEMV (`i8_grp_quant_gemv_fast_launch`, 1.3 ms); 24-token stream identical |
+| routed experts (incl. other FFN) | ~350 | ~300 (residual) | Q5_K/Q6_K DP4A active-row skip + vector loads; fused u4 gate/up kept (`PF_MOE_U4_FUSE=1`); `PF_MOE_U4_FUSE_SEQ=1` (one weight tile, 14.3 KB SLM, 4 WGs/core, bit-exact) was **slower** (0.746 vs 0.712 s) from extra barriers/staging; `PF_MOE_GRP_BN=32` neutral/slower; `PF_MOE_Q5_DP4A_BM=32`/`PF_MOE_Q6_DP4A_BM=32` slower on A770 (keep 64) |
+
+Hardware context measured on the same card: DP4A peak ~8.5 T-MAC/s, pure-read bandwidth
+320–380 GB/s (D2D copy 433 GB/s), `bench_dp4a_peak` macro-op peak 7.6–8.7 T-MAC/s, ESIMD DPAS
+probe 8.2 T-MAC/s; the oneDNN per-expert u4 path is dominated by ~50 µs fixed cost per call
+(M=32: 33.5 ms/layer; M=128: 37.5 ms/layer) and the repo's DPAS expert path stalled >400 s on
+A770.  The two-card layer map is strictly serial for a single stream (one card active at a
+time), so these cells are per-active-card; real double-card scaling would need tensor
+parallelism/pipelined requests.  The current 1417 tok/s is roughly 2.85 GMAC/token × 1417 =
+4.05 T-MAC/s aggregate on the active card (about 48 % of the measured DP4A peak, ~10 % of
+oneDNN's large-shape XMX capability, and ~17 % of the 1024-token weight-stream bandwidth
+ceiling).  `PF_GDN_PF_SHARED`, `PF_GDN_ROWK`, `PF_QSA_DEV_KPF`, `PF_Q4_PLE_DEVBUF` and
+`PF_MOE_U4_FUSE_SEQ` are the A/B switches; `gdn_pf_shared=1/gdn_cols=1` and
+`attn_g8_pf=0` are pinned in the `arc_a770` profile and `test_dev_profile`.
 
 ### History
 

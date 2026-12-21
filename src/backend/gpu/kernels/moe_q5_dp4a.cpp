@@ -118,6 +118,7 @@ void moe_q5_dp4a_impl(queue & q, const char * bank, size_t slot_stride, const in
             for (int pt = 0; pt * BM < np; pt++) {
                 const int pbase = pt * BM;
                 const int nv = (np - pbase < BM) ? (np - pbase) : BM;
+                const int active_rows = ((nv + TM - 1) / TM) * TM;
                 if (tid < BM) {
                     const int pr = (tid < nv) ? pair[p_first + pbase + tid] : -1;
                     S->rows[BM + tid] = pr;
@@ -182,8 +183,9 @@ void moe_q5_dp4a_impl(queue & q, const char * bank, size_t slot_stride, const in
                         S->step[scol] = d * (float)sc8;
                         S->off[scol] = -(dm * (float)mi8);
                     }
-                    // Activation: BM rows x 8 words for this 32-value group.
-                    for (int i = tid; i < BM * 8; i += kNT) {
+                    // Activation: active groups' rows x 8 words for this
+                    // 32-value group.
+                    for (int i = tid; i < active_rows * 8; i += kNT) {
                         const int m = i >> 3;
                         const int j = i & 7;
                         const int row = S->rows[m];
@@ -193,7 +195,7 @@ void moe_q5_dp4a_impl(queue & q, const char * bank, size_t slot_stride, const in
                         }
                         S->a[j * BM + m] = word;
                     }
-                    if (tid < BM) {
+                    if (tid < active_rows) {
                         const int row = S->rows[tid];
                         if (row >= 0) {
                             S->asc[tid] = fast_h2f(asa[(size_t)row * (size_t)ng + (size_t)kt]);
@@ -205,12 +207,14 @@ void moe_q5_dp4a_impl(queue & q, const char * bank, size_t slot_stride, const in
                     }
                     it.barrier(access::fence_space::local_space);
 
+                    // A lane whose whole TM-row group is padding writes no
+                    // output; skip its dp4a/fma chain (barriers stay uniform).
+                    if (m0 < nv) {
+                    const float4 st4 = vload<sycl::float4, float>(&S->step[c0]);
+                    const float4 of4 = vload<sycl::float4, float>(&S->off[c0]);
                     float stv[kTN], ofv[kTN];
-#pragma unroll
-                    for (int c = 0; c < kTN; c++) {
-                        stv[c] = S->step[c0 + c];
-                        ofv[c] = S->off[c0 + c];
-                    }
+                    stv[0] = st4.x(); stv[1] = st4.y(); stv[2] = st4.z(); stv[3] = st4.w();
+                    ofv[0] = of4.x(); ofv[1] = of4.y(); ofv[2] = of4.z(); ofv[3] = of4.w();
                     int32_t dot[TM][kTN];
 #pragma unroll
                     for (int i = 0; i < TM; i++)
@@ -220,7 +224,13 @@ void moe_q5_dp4a_impl(queue & q, const char * bank, size_t slot_stride, const in
                     for (int j = 0; j < 8; j++) {
                         uint32_t av[TM];
 #pragma unroll
-                        for (int i = 0; i < TM; i++) av[i] = S->a[j * BM + m0 + i];
+                        for (int q4 = 0; q4 < TM / 4; q4++) {
+                            const uint4 a4 = vload<uint4, uint32_t>(&S->a[j * BM + m0 + q4 * 4]);
+                            av[q4 * 4 + 0] = a4.x();
+                            av[q4 * 4 + 1] = a4.y();
+                            av[q4 * 4 + 2] = a4.z();
+                            av[q4 * 4 + 3] = a4.w();
+                        }
                         const uint4 wv = vload<uint4>(&S->w[j * BN + c0]);
                         const uint32_t wt[4] = {wv.x(), wv.y(), wv.z(), wv.w()};
 #pragma unroll
@@ -229,13 +239,24 @@ void moe_q5_dp4a_impl(queue & q, const char * bank, size_t slot_stride, const in
                             for (int c = 0; c < kTN; c++)
                                 dot[i][c] = dp4a_s8u8((int32_t)av[i], wt[c], dot[i][c]);
                     }
+                    float asv[TM], xsv[TM];
+#pragma unroll
+                    for (int q4 = 0; q4 < TM / 4; q4++) {
+                        const sycl::float4 a4 = vload<sycl::float4, float>(&S->asc[m0 + q4 * 4]);
+                        const sycl::float4 x4 = vload<sycl::float4, float>(&S->xsum[m0 + q4 * 4]);
+                        asv[q4 * 4 + 0] = a4.x(); asv[q4 * 4 + 1] = a4.y();
+                        asv[q4 * 4 + 2] = a4.z(); asv[q4 * 4 + 3] = a4.w();
+                        xsv[q4 * 4 + 0] = x4.x(); xsv[q4 * 4 + 1] = x4.y();
+                        xsv[q4 * 4 + 2] = x4.z(); xsv[q4 * 4 + 3] = x4.w();
+                    }
 #pragma unroll
                     for (int i = 0; i < TM; i++) {
-                        const float sa = S->asc[m0 + i];
-                        const float xr = S->xsum[m0 + i];
+                        const float sa = asv[i];
+                        const float xr = xsv[i];
 #pragma unroll
                         for (int c = 0; c < kTN; c++)
                             acc[i][c] = sycl::fma(sa, stv[c] * (float)dot[i][c] + ofv[c] * xr, acc[i][c]);
+                    }
                     }
                     it.barrier(access::fence_space::local_space);
                 }

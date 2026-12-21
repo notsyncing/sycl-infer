@@ -879,6 +879,7 @@ void engine::qsa_reset_slot(int slot) {
         }
         p.active = false;
         p.has_ev = false;
+        p.ik_ready = false;
         p.mixed = nullptr;
         p.pos.clear();
         p.slot.clear();
@@ -1091,9 +1092,10 @@ double engine::qsa_flush() {
         if (!p.active) {
             continue;
         }
-        qsa_apply_update(p.a, *p.L, p.n_tok, p.pos.data(), p.slot.data(), p.mixed, nullptr, false, nullptr, nullptr,
-                         p.inf);
+        qsa_apply_update(p.a, *p.L, p.n_tok, p.pos.data(), p.slot.data(), p.mixed, nullptr, false, nullptr,
+                         p.ik_ready ? p.mixed : nullptr, p.inf);
         p.active = false;
+        p.ik_ready = false;
     }
     return qtime ? qsa_now_ms() - t0 : 0.0;
 }
@@ -1957,10 +1959,37 @@ bool engine::qsa_attention(int a, const layer_t & L, int dev, int n_tok, const s
         p.slot.assign(slotv.begin(), slotv.end());
         p.inf = inf;
         p.mixed = st.mixed;
+        p.ik_ready = false;
         const size_t mb = (size_t)n_tok * (size_t)n_embd * sizeof(float);
         if (is_cpu(dev)) {
             std::memcpy(p.mixed, mixed, mb);
             p.has_ev = false;
+        } else if (n_tok > 1 && q4_layer(L).idx.k_proj.type == 30
+                   && si::env::i32("PF_QSA_DEV_KPF", 1) != 0) {
+            // Dense-equivalent prefill: the host BF16 k_proj GEMV reads the
+            // 0.5 MB weight matrix once per token (5 MB/layer; ~33 ms for a
+            // 992-token chunk) and the 8 MB mixed D2H adds ~20 ms of PCIe
+            // time.  Project only the raw key on the device (the selector's
+            // q_proj is never read below idx_top_k) into the per-device b.k
+            // scratch, then copy n_tok*id floats (0.5 MB) into this layer's
+            // staging: the host ring/pool update still runs in the exact
+            // per-token order and the raw keys are f16-rounded there, so this
+            // matches the host path.
+            const void * kw = wptr(dev, q4_layer(L).idx.k_proj.data);
+            if (kw) {
+                qsa_idx_dev_ensure(dev, n_tok);
+                qsa_state::idx_dev_buf_t & b = q4x_.qsa.idx_dev_buf[(size_t)dev];
+                sycl::queue & qd = dev_queue(dev);
+                const int id = q4_hp(m.hp).idx_head_dim;
+                qsa_indexer_batch_launch(qd, mixed, nullptr, kw, n_embd, 0, id, 0, 0.f, 0, nullptr, nullptr, b.k,
+                                         m.hp.rms_eps, n_tok);
+                p.ev = qd.memcpy(p.mixed, b.k, (size_t)n_tok * (size_t)id * sizeof(float));
+                p.has_ev = true;
+                p.ik_ready = true;
+            } else {
+                p.ev = dev_queue(dev).memcpy(p.mixed, mixed, mb);
+                p.has_ev = true;
+            }
         } else {
             p.ev = dev_queue(dev).memcpy(p.mixed, mixed, mb);
             p.has_ev = true;
