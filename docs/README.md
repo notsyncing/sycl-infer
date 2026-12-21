@@ -3,9 +3,11 @@
 本目录是 `sycl-infer` 的架构设计与各功能设计文档。文档以源码为准，关键结论标注对应的源文件与
 符号（部分带行号；行号在同一次全量同步中更新）；遇到与注释冲突时，以代码实现为准。
 
-**正文只描述当前代码。** 已被替换的设计、旧的测量数字和一次性诊断结论放在每篇文档末尾的
-“历史记录 / History”节（`PERFORMANCE.md` 是 §11），不混进当前状态的叙述里。最近一次全量同步：
-2026-11-20（同步最近 5 个提交：embedding / NPU / ONNX stream 顺序 / FFN research C API）。
+**正文只描述当前代码，历史在 `docs/history/`。** 已被替换的设计、旧的测量数字和一次性诊断结论归档在
+[`history/qwen4exp-performance.md`](history/qwen4exp-performance.md)、
+[`history/qwen4exp-design.md`](history/qwen4exp-design.md) 以及各文档末尾的“历史记录 / History”节
+（`PERFORMANCE.md` 是 §11），不混进当前状态的叙述里。最近一次全量同步：
+2026-12-21（qwen4exp/MTP/长上下文优化后的文档重写与历史归档：PERFORMANCE §5、design/18、design/03–04、hardware/arc-a770）。
 
 ## 阅读顺序
 
@@ -39,6 +41,7 @@
 | 26 | [design/25-embeddings.md](design/25-embeddings.md) | **Embedding 模型（GGUF BERT / BGE-M3）**：独立的 SentencePiece tokenizer、GGUF→ONNX 图构建、CPU/GPU/NPU 三后端执行、CLS/mean 池化与 L2 归一化；`/v1/embeddings`、`embed` CLI、`syi_model_embed`，以及 NPU 的 opset1 限制与不变量 |
 | 27 | [design/26-research.md](design/26-research.md) | **Research-only FFN C API**：`sycl_infer_research.h` 与 `research/` 的激活捕获 / top-K pattern / 0-1 相似度三层接口；刻意独立于推理 ABI |
 | 28 | [PERFORMANCE.md](PERFORMANCE.md) | **实测性能表**：prefill / decode 按上下文深度与 batch size 的吞吐，按模型、按投机解码路径；每个数字都带硬件、构建、harness 与复现命令 |
+| 29 | [hardware/arc-a770.md](hardware/arc-a770.md) | **Intel Arc A770（DG2 / Xe-HPG）硬件与调优指南**：架构、缓存/带宽、双卡拓扑、LLM roofline、qwen4exp/MTP/长上下文实测经验、死胡同与 checklist（区分文章事实与仓库实测） |
 
 面向使用者的说明：
 
@@ -50,7 +53,8 @@
 
 * 想新增一个模型架构 → [design/24-arch-modules.md](design/24-arch-modules.md)、[design/01-model-loading.md](design/01-model-loading.md)、[design/11-qwen35-model.md](design/11-qwen35-model.md)
 * 想新增一个 kernel（GPU 或 CPU）→ [design/03-kernels.md](design/03-kernels.md)、[design/12-build-and-testing.md](design/12-build-and-testing.md)
-* 想新增一张 GPU 卡的调优，或改 launch 形状 → [architecture.md §11](architecture.md)、[design/03-kernels.md §1.3](design/03-kernels.md)
+* 想新增一张 GPU 卡的调优，或改 launch 形状 → [architecture.md §11](architecture.md)、[design/03-kernels.md §1.3](design/03-kernels.md)、[hardware/arc-a770.md](hardware/arc-a770.md)
+* 想在 Arc A770 上调 kernel / 改 occupancy、load 宽度、融合、command graph 或长上下文路径 → [hardware/arc-a770.md](hardware/arc-a770.md)、[design/03-kernels.md](design/03-kernels.md)、[PERFORMANCE.md](PERFORMANCE.md)
 * 想加图像/视频/音频输入 → [design/10-multimodal.md](design/10-multimodal.md)、[design/13-audio-video.md](design/13-audio-video.md)
 * 想动视觉塔（`vit_attn` 形状、紧凑上传、oneDNN 线性层）→ [design/10-multimodal.md](design/10-multimodal.md)、[design/03-kernels.md §12](design/03-kernels.md)
 * 想跑 MinerU 的两步抽取 → [design/21-mineru-qwen2vl.md](design/21-mineru-qwen2vl.md)、`tools/mineru/`（[design/22-pipelines.md](design/22-pipelines.md) 说明为什么它不是 pipeline）
@@ -78,6 +82,8 @@
 * 想跑 embedding 模型（BGE-M3：`embed` CLI、`/v1/embeddings`、`syi_model_embed`）→ [design/25-embeddings.md](design/25-embeddings.md)
 * 想用 research-only 的 FFN 捕获与相似度 C API（不进 README）→ [design/26-research.md](design/26-research.md)
 * 想看实测吞吐（按深度 / batch / 投机路径）→ [PERFORMANCE.md](PERFORMANCE.md)
+* 想看硬件特性与调优经验 → [hardware/arc-a770.md](hardware/arc-a770.md)
+* 想看已归档的 qwen4exp 优化过程 → [history/qwen4exp-performance.md](history/qwen4exp-performance.md)、[history/qwen4exp-design.md](history/qwen4exp-design.md)
 * 环境变量总表 → [AGENTS.md](../AGENTS.md#environment-variables)
 * 排查"模型输出不正常"（decode/prefill 不一致、量化路径差异、参考实现不可信等）→ [design/12-build-and-testing.md §7](design/12-build-and-testing.md)
 

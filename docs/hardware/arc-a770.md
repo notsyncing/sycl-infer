@@ -1,0 +1,743 @@
+# Intel Arc A770 (DG2 / Xe-HPG) — hardware guide and measured tuning lessons
+
+This is the working engineering guide for the Intel Arc A770 16 GB in **sycl-infer**.
+It separates two kinds of claims:
+
+* **Article fact** — published in Chips and Cheese, "Microbenchmarking Intel's Arc A770"
+  (2022-10-20), <https://chipsandcheese.com/p/microbenchmarking-intels-arc-a770>.
+* **Project measurement** — measured in this repository on the 2× Arc A770 16 GB
+  benchmark box (AOT Release, `-DSYCL_INFER_AOT_DEVICE=acm-g10`, oneDNN 2026.1 unless
+  stated; one process per cell, `PF_PREFIX_CACHE=0`, layer split and `PF_*` env as
+  cited).  Full tables and per-round conditions are in
+  [PERFORMANCE.md](../PERFORMANCE.md); the qwen4exp history is archived in
+  [qwen4exp-performance.md](../history/qwen4exp-performance.md) and
+  [qwen4exp-design.md](../history/qwen4exp-design.md).
+
+The card's defaults are the implementation in
+[`src/device/profiles/arc_a770.cpp`](../../src/device/profiles/arc_a770.cpp), not a
+list of literals spread through kernels.  Read
+[design/03-kernels.md](../design/03-kernels.md) for how kernels are structured and
+[design/18-qwen4exp.md](../design/18-qwen4exp.md) for the current qwen4exp forward.
+
+---
+
+## 1. Hardware profile (A770 16 GB, DG2-512)
+
+### 1.1 Compute organization
+
+| property | value | source |
+|---|---|---|
+| Xe Cores | 32 | Article fact |
+| Vector Engines / EUs | 512 (`hw.compute_units = 512`) | Article fact; profile |
+| FP32 lanes | 4096 (512 EUs × 8 lanes; Xe Core = 16 EUs = 128 lanes) | Article fact |
+| Xe Core internal | 16 Vector Engines, organized as 8 pairs | Article fact |
+| Send port / L1 arbitration | each pair shares one Send port → 8 Send ports per Xe Core; the L1 arbitrates between them round-robin (Intel oneAPI GPU Optimization Guide, quoted by the article) | Article fact |
+| Threads in flight | up to 8 threads per Vector Engine → **8-warps/EU occupancy ceiling** | Article fact; profile stores the measured effective 7.5 as `occ.warps_per_eu_x2 = 15` |
+| Work-group limit | 1024 threads in the SYCL profile (`hw.max_work_group_size = 1024`); the article's 2022 OpenCL tests were capped at 512 threads.  Iris Xe is 512, so every width is a profile-selected template parameter | Profile; article note |
+| SLM | 64 KiB per work-group hardware limit (`hw.local_mem_size = 65536`); the engine reserves a **48 KiB budget** (`slm.budget_bytes = 48*1024`) | Profile |
+| XMX / DPAS | present on Xe-HPG (the article notes Xe-HPG adds matrix units); `hw.has_dpas = 1`, queried per device at runtime | Article fact; profile |
+| Sub-group sizes | `{8, 16, 32}` (`hw.sub_group8 = 1`) | Profile |
+| FP64 | not supported on A770 | Article fact |
+| FP8 / TF32 | no tensor FP8/TF32 path in this stack; int8 and packed u4 are the relevant formats | Project fact |
+
+**Execution latency.**  The article measures Arc's FP32 add/FMA and integer
+latency as generally higher than contemporary AMD/Nvidia parts (FMA latency around
+11–12 cycles) and concludes that Xe-HPG needs **higher occupancy** than Vega-class
+hardware to hide its own execution latency.  The project sees the same practical
+effect: kernel changes that reduce resident warps or add register spills lose even
+when they remove instructions (see §4.1 and §7).  The article's aggregate FP32
+FMA test also showed Arc achieving a lower fraction of theoretical FMA throughput
+than competing architectures; in project microbenchmarks FP32 FMA peaks near
+~5 T-FMA/s on one A770.
+
+**DPAS vs DP4A.**  The DPAS unit exists, but its usable role is specific:
+oneDNN's int8 GEMM selects `jit:xe_hp:gemm:any` on oneDNN 3.13.2 and measures
+**41–44 T-MAC/s** for plain s8 at M=512 (22–30 T-MAC/s with grouped scales).
+DP4A is the shipped vector path: a register-resident `dp4a` probe measures ~4.9
+T-MAC/s with u4 nibble decode, the real u4 weight-stream replay reaches 7.1–7.6
+T-MAC/s, and the card's measured DP4A arithmetic peak is on the order of
+**~8.5 T-MAC/s/card**.  Hand-written ESIMD DPAS is not competitive on the A770
+(0.18–0.21 T-MAC/s in a real GEMM; `wt.dpas_in_gemm = 0`, measured 37× slower
+than DP4A in a real GEMM).  The rule is therefore: **large dense int8 matmuls go
+through oneDNN so the XMX path can select; everything else that must stream
+native quantized weights through DP4A does so deliberately.**  Older notes found no
+XMX kernel at all — that was true of oneDNN 3.11.4 only.
+
+### 1.2 Cache, memory and host link
+
+| property | value | source |
+|---|---|---|
+| L1 | **at least 192 KiB**, shared with SLM/local memory | Article fact |
+| L2 | **16 MiB**, larger than the competing 2–8 MiB parts, with competitive L2 latency | Article fact |
+| VRAM | 16 GB GDDR6, 256-bit bus, nominal ~560 GB/s | Article/standard product spec |
+| VRAM latency | higher than contemporary AMD/Nvidia cards; a single work-group has very low memory-level parallelism (the article measures ~8 GB/s from one Xe Core) | Article fact |
+| Occupancy requirement | Arc scales badly at low parallelism and needs a large amount of work in flight to approach its cache and VRAM bandwidth | Article fact; confirmed by project curves |
+| PCIe/host link | the article tested PCIe 3.0 with ReBAR enabled; the host link is distinctly slower than iGPU shared memory | Article fact |
+| Project measured streaming read (one A770) | **220 GB/s pure read**, **310 GB/s vectorized read**, **393 GB/s device-to-device copy** (`dev/bench_bw`); kernel probes quote a **376 GB/s** practical streaming ceiling (and ~405 GB/s for the tightest int8 stream loop) | Project measurement |
+| Project measured host H2D on the two-card box | a 64 MiB pinned H2D probe measured **5.13 GB/s on gpu.0** and **9.74–9.89 GB/s on gpu.1** (ratio ~1.90–1.92×) | Project measurement (`docs/PERFORMANCE.md` §5, link-aware bank) |
+| Occupancy cliff | 27B decode attention at 64k depth: split count 160 (8 warps/EU) → 176 (8.25 warps/EU) makes that layer **~1.58× slower** | Project measurement (profile `occ.warps_per_eu_x2`) |
+
+The idle Linux `sysfs` PCIe width/speed is not used for the link fact: an A770
+can report `x1 / 2.5 GT/s` even when the link is faster.  The engine measures the
+actual pinned H2D rate at startup instead (one warm-up + best of three copies).
+
+**What the memory hierarchy means in practice.**  The large L1/L2 help regular
+re-reads and SLM staging, but the card does not have a huge GDDR bandwidth budget
+(220 GB/s measured sustained read is well below the nominal ~560 GB/s) and low
+occupancy exposes both VRAM latency and the high execution latency.  Kernels must
+therefore be designed for **many resident warps and wide, coalesced weight
+loads simultaneously**.  This single point explains most of the wins and dead
+ends in §4 and §7.
+
+---
+
+## 2. Two-card topology
+
+The reference box has two A770 16 GB cards and the 35B qwen4exp model uses a
+pipeline-parallel split such as `--layer-map 0-19:gpu.0,20-39:gpu.1`.
+
+* **Each card owns the paged KV of the attention layers it computes**, plus its
+  recurrent state, QSA indexer state, expert slots/banks and per-device scratch.
+  A card never reads the other card's KV for its own layers; a full forward
+  crosses the link at the layer boundary with the residual/activation handoff.
+* **A single sequence is a serial chain across the cards.**  Even though the two
+  cards can overlap independent copies in a few places, the next layer on card 1
+  needs the residual written by card 0.  This is pipeline parallelism for
+  capacity and weight placement, not tensor parallelism; it does not make one
+  sequence faster for free.  Multiple sequences get throughput through the
+  scheduler/continuous-batching path, subject to each model's declared policy.
+  For qwen4exp the profile sets `policy.max_decode_rows = 1` and serialises
+  decode sequences; other architectures can batch multiple rows on the scheduler
+  path.
+* **Link asymmetry is real and large.**  The measured H2D rates above differ by
+  ~1.9× between the two cards.  The link-aware expert bank measures each card
+  with a 64 MiB pinned copy and gives the slower-link card more layers and a
+  proportionally larger expert slot budget per layer in the auto map
+  (on the box, 24/24 → **17/31** layers with `R = 232/121` slots/layer, ~1.92×,
+  22.5 GiB total).  `--no-expert-link-skew` disables the probe and tilt; the
+  sysfs width is never trusted.
+* **Splitting the LM head across cards doubles head bandwidth.**  The decode head
+  is a 124160-row-per-card half store (each card keeps half the rows and runs a
+  local partial argmax; host merges the two results).  A half head is ~254 MB
+  and streams at **~339 GB/s of the 376 GB/s measured streaming peak**.  The
+  draft readout reuses the same split stores and is about **1.8–1.9× faster
+  than the single-card head**, bit-identical.  The split costs ~258 MiB of
+  extra device memory on gpu.1 for the upper head rows.
+* **Host staging is a first-class cost.**  Full-residency expert banks exist
+  because decode reads ~3.59 GB/token on the 35B while the host link is only
+  ~5–10 GB/s.  Transient tensors use a 32-slot pinned upload ring; the MTP draft
+  sidecar uses two 8 MiB pinned staging slots and one wait (cold init 173–186 ms
+  vs 0.40–0.95 s warm-cache / 4.2 s cold serialized copies; warm request init
+  0.04–0.05 ms once the draft state is cached).  Small per-step metadata such as
+  `step_info` is mirrored to device memory rather than read over PCIe per
+  work-group, and staged residual/activation handoffs use pinned host buffers
+  with event waits rather than pageable synchronous copies.  Sequence-level
+  round trips stay asynchronous; never add a per-token host sync on the hot path.
+
+---
+
+## 3. What the limits mean for LLM kernels (roofline)
+
+### 3.1 Decode is a weight-stream problem at small M
+
+For qwen4exp 35B the decoded weights total **23.6 GB** (20.7 GB experts + 2.05 GB
+dense + 0.89 GB head).  One decode token reads **3.59 GB** (0.65 GB top-8
+experts + 2.94 GB dense/head), 1.79 GB per card.  At the measured 220 GB/s
+sustained read the pure memory floor is **~125–167 tok/s** (3.59 GB/token at
+the measured read ceiling); current single-stream cells measure **56.5 / 49.8 /
+49.5 / 47.6 / 46.9 tok/s** at 512 / 4k / 16k / 64k / 128k depth, so a
+substantial gap to the floor remains and it is dominated by
+launch/occupancy/SLM overhead rather than achieved bandwidth.  (Older
+`bench_conc` cells sit lower, at ~22–26 tok/s; see `PERFORMANCE.md` §5 for the
+exact shapes and the withdrawn graph-bug cell.)
+The useful mental model is:
+
+* **Make each weight byte count.**  Native stores reduce bytes per weight: u4
+  0.625 B/w, k5 0.75 B/w, cb4 codebook; int8 is 1 B/w plus scales.  Use the
+  `w4`/`k5`/`cb4`/DP4A paths selected by the profile rather than an fp32
+  dequantization fallback.
+* **Read in full cache lines/superblocks.**  Raw Q4_K grouped DP4A reads 32 B per
+  8-lane group, effective ~43 GB/s on the prefill expert set; `PF_MOE_SB128`
+  reads a whole 128-byte Q4_K superblock per 8-lane slice (16 B/lane) on a
+  decode and is worth ~3% on the all-raw path (neutral on the banked config).
+* **One split head half is near the practical ceiling:** ~254 MB at ~339 GB/s
+  of ~376 GB/s measured peak.  Do not expect large gains from reshuffling a
+  kernel already at that floor; the win is removing extra bytes or extra
+  passes.
+* **At M=1/2 decode the expert tile shape matters:** the M=8 prefill tile is
+  7/8 empty on a decode.  The decode tile is its own one/two-row geometry; the
+  profile's `moe.cfg_dec`, `cfg_dec_multi`, `row_gemv` and `cfg_*` fields are
+  card/shape choices.
+
+### 3.2 Prefill is compute/issue bound, with a routed-expert core
+
+* **Large dense matmuls:** oneDNN int8 with XMX reaches 41–44 T-MAC/s
+  (`jit:xe_hp:gemm:any`, oneDNN 3.13.2) — far above vector DP4A.  Use oneDNN
+  for dense projections at large M; at small M and batched native-store shapes
+  use `nat_gemm` (measured 11× faster than oneDNN's grouped-scale matmul at
+  M=512 and ~1.4× faster at the verify's M on A770, because DG2 oneDNN 3.11 had
+  no XMX GEMM kernel; the profile keeps `nat_gemm=1` on Xe-LP/Xe-HPG).
+* **Routed experts:** grouped DP4A is the default.  At the 16k QSA-prefill chunk
+  the routed experts were ~32% of prefill; raw Q5_K/Q6_K tiled DP4A and fused
+  u4/cb4 gate+up moved the fused u4/cb4 gate+up to **3.83 T-MAC/s** and cut
+  combined expert kernel time **~26% (1.35× faster)** by 2026-12-21.  Dense
+  prefill attention uses oneDNN int8 matmuls; the gather's block-max reduction
+  must be spread over ~64 work-groups (one work-group over a 64k key block was
+  about half the layer's time).
+
+### 3.3 Attention is occupancy-bound on decode and sparse at long context
+
+Decode attention launches `n_head × n_splits` warps; on the A770 the ceiling is
+8 warps/EU.  The split count is a hardware occupancy schedule, not an accuracy
+knob (though changing split order changes fp accumulation order and is subject
+to the near-tie contract).  At long context the full per-token KV attend is
+replaced by QSA: select pools of indexer keys (top 2048, pool 4) and attend
+the selected cells with exact per-token KV, directly from the paged store for
+f16/i8 (`qsa_attn_direct_launch`; i4 keeps gather).
+
+* Direct sparse prefill at the 16k shape cuts f16 attention time **~2.45×** and
+  i8 **~1.6×** (gather+classic+combine → direct+combine); partials are
+  bit-identical.
+* Direct sparse decode cuts f16 attention time **~1.9×** and i8 **~1.45×**
+  (including combine), also removing the 4 MB/layer compact-pool write/read
+  traffic.
+* QSA selector pieces: parallel indexer norm/RoPE is **~1.8× faster**;
+  parallel indexer update is **~7× faster**; single-WG 1024-thread top-k with
+  early exit is faster than the parallel form through 32768 pools (**~3× faster
+  at 4k pools, ~1.2× at 32k**, while the parallel form leads ~2.2× at 131k)
+  and saves 17 launches/layer; the single/per-layer top-k decision is
+  `attn.qsa_topk_single_max_pools = 32768`.
+* The device decode selector is used at depth ≥ `policy.qsa_sel_dev_depth = 8192`
+  (measured crossover; below it the host selector is ~4–5% faster at 4k on a
+  quiet CPU but visibly CPU-load sensitive).  The sparse device-selector path
+  is captured as a command graph (`PF_Q4_DEC_GRAPH_SPARSE`, default on).
+* KV precision auto-scales with context: for qwen4exp by `n_embd` tier, f16 at
+  ≤64k, i8 above 64k, i4 above 256k (1M uses i4, ~5.1 GiB KV total).  The i4 K
+  path uses the Hadamard rotation (`attn.kv_rot = 1`) to spread outliers; i4 is
+  a capacity choice, not a correctness guarantee, so keep i8 for greedy fact
+  extraction when precision matters.  The 35B's depth curve is flat only on f16
+  KV; the ungraphed i8 path historically dequantized per key and degraded badly.
+
+### 3.4 Host launch and graph cost
+
+The direct 35B decode path issued **~705 kernel launches/token** before the
+latest fusions (HC 248, routed experts 200, shared 80, GDN 120, attention 50,
+head 1, PLE 4, embed/repeat 2).  Host submission and one queue ordering are
+therefore a real cost even when device spans are small.  Recorded command
+graphs remove host launch cost and reduce process CPU cost by **~17%** in the
+measured dense graph; they do **not** make oneDNN matmuls or host decisions
+graphable (see §4.4).
+
+---
+
+## 4. Optimization playbook (measured lessons)
+
+These are the lessons from the recent qwen4exp / MTP / long-context campaigns,
+written as current rules.  Numeric detail lives in `PERFORMANCE.md` and the
+history archive.
+
+### 4.1 Occupancy first
+
+* **Prefer 1024-thread work-groups on A770 when the shape has enough warps to
+  fill the machine.**  The fused u4/cb4 decode gate/up kernel at 512 threads
+  held 2048 warps (50% of the 4096-warp card model); the 1024-thread form
+  doubles resident warps to 4096 and halves each warp's serial row chain:
+  bit-exact; graph decode moves **~55.6/54.6 → ~56.8/55.6 tok/s at depth 512**
+  and **~55.6/53.5 → ~56.5/55.2 tok/s at depth 1024** (`moe.gu_siluq_wg =
+  1024`).  The same width change is neutral or worse on shapes that already
+  fill or where rows/warp barely drops (router softmax, PLE gate/norm), so
+  this is a measured shape trade, not a universal "use 1024".
+* **Respect the 8-warps/EU cliff.**  The decode attention split schedule is
+  derived from EU count and warps/EU (`occ.warps_per_eu_x2 = 15`, measured
+  7.5 effective).  Past 8.25 warps/EU, time steps up sharply (~1.58× slower at
+  176 vs 160 splits).  Never add warps without checking the resident-warp
+  total.
+* **Persistent grids save launch overhead and can improve occupancy, but only
+  within the resident ceiling.**  A770 wins: persistent embed grid (128 WGs ×
+  256; exact row limit for decode cuts the launch from 8192 to 8 WGs),
+  persistent GDN conv+GEMV grid (64 × 1024, **~4.5% faster per layer**),
+  persistent attention QKV fast GEMV (32 × 1024, **~13% faster per layer**),
+  HC combine width 1024 (**~1.3× / ~2.1× faster per call** than 512 / 256).
+  Device-wide grid barriers need all participating WGs co-resident: the
+  32×1024 HC cooperative grid and optionally 64×1024 GDN mega-kernel are
+  A770-only and fall back on unmeasured cards; above ~128 resident WGs a
+  device-scope barrier can deadlock.
+* **Persistent work stealing and extra partial reduction usually lose**
+  (§7).  A wave/launch reduction only wins when it does not lower resident
+  occupancy.
+
+### 4.2 Memory load width, layout and alignment
+
+* **Use the native layout's full width.**  u4/cb4/k5 stores cut bytes/weight
+  and are the reason A770 prefers native u4 over fp32 dequant for quantized
+  dense/MoE weights; SB128 reads a full 128 B superblock on a decode.  The
+  width choice is in `wt.*` / `moe.sb128` profile fields.
+* **Watch row alignment, not just row size.**  Q6_K blocks are 210 bytes, so
+  row starts are only 2-byte aligned: a `vload<uint4>` assume-aligned load
+  silently reads the wrong bytes.  `moe_q6_dp4a.cpp` assembles 16-value loads
+  from 2-byte loads (`q6_load16`); the Q6_K DP4A oracle test catches a
+  regression.  Q5_1 nibbles are interleaved halves, not consecutive pairs.
+* **Stage scales/metadata in the order the lanes read them.**  HC-down f16
+  scales stored g-major in SLM, signed-dp4a direct reads, hoisting per-row
+  `asa` half→float conversion and `wsv` conversion out of the M loop were
+  bit-exact micro-wins (**~1% off a verify forward**).  If a vectorized
+  `uint4` load halves sector utilization or the lane layout is strided,
+  scalar coalesced loads can win (measured on `xq` in the HC down/up kernels).
+* **Don't transpose weights on these cards.**  Transposing costs +18 GiB and
+  measured 2.6× slower overall; a transposed superblock layout also hit
+  `DEVICE_LOST` at setup.
+* **Scratch right-sizing matters as much as store size.**  Lazy QSA scratch
+  saved 33 MB/card (12404 → 12371 MB dev0, 12275 → 12242 MB dev1); verify
+  snapshot rows 9 → 8 saved 65.86 MB total on the 35B split; sizing verify
+  buffers to the request's `k+1` rows saved **261 MiB** on the MTP draft state
+  (1470.2 → 1209.2 MiB).  Reserve memory only where the request can actually
+  use it.
+
+### 4.3 Fusion trade-offs: what won and what did not
+
+**Fusion is a host-launch and memory-traffic trade, not automatically a device
+win.**  A fused kernel that lowers occupancy, adds a grid barrier, or serialises
+independent work can lose even when it removes launches.
+
+Wins (most bit-identical):
+
+* **Router + shared expert**: folding the shared expert's gate/up GEMV into
+  the router-logits launch, and shared down into the selection launch, cut
+  596 → 554 launches/token and moved depth-512 decode from
+  **~56.2/55.9 → ~57.5/57.1 tok/s direct** and **~57.5/56.2 → ~58.1/57.1 tok/s
+  graphed** (A770 profile `decode.router_fuse`).
+* **Router CSR build** as one launch with a parallel warp/SLM prefix scan
+  (n_expert ≤ 256): removed the serial `tid == 0` prefix scan; the verify
+  forward became **~3.4% faster** and the k=4 128-token decode moved from
+  ~55.6 to ~63.1 tok/s at that stage (later cells reach 64.35 tok/s).
+* **Routed down + weighted reduce + shared-gate tail**, **GDN conv/window
+  folded into the QKV grouped-int8 GEMV**, **GDN gated-norm folded into the
+  ssm_out GEMV**, **HC combine+norm+down** (default off where slower), and
+  **HC combine+norm quant → prequantized HC down** (`decode.hc_combine_quant`:
+  the combine+down pair was **~17% faster per call** and full decode **~1.5%
+  faster at depth 512**).
+* **HC Q8_0 inject preconverted to exact-order F32**: **~1.74× faster per
+  call** and **~5% faster decode at depth 512/1024**, bit-identical; the F32
+  plane is 10 MiB extra total.
+* **MTP verify shared/HC M-row kernels** (gate+up and down fused kernels,
+  HC up+mix+inject in one launch) cut verify forward **~4.6%** (VBENCH n=5),
+  while keeping quantization arithmetic identical; the fused shared gate/up
+  `nc=8` and HC scale hoists trimmed another **~1%**.
+* **MTP verify head batching + split**: one LM-head read for all k+1 rows,
+  two-card half head, one batched argmax launch/copy: head readout is
+  **~5.4× faster split / ~3.3× faster single-card**; rollback merge reduces
+  copies and drops the trailing sync.
+* **Verify router quant folded into router logits** (exact arithmetic) and
+  expert-major logits grid: **~1% faster verify forward**.
+* **PLE persistent-grid and epilogue fusions**: the persistent BF16 PLE
+  projection grid (`decode.ple_gemv_wgs = 512`, 42 MB) is **~1.2× faster per
+  layer**; the PLE gate+norm+conv one-launch epilogue (`decode.ple_fuse`,
+  three launches → one) is kept for launch count even though its device time
+  is neutral/slightly higher (~11% slower in the probe).
+* **MTP draft**: grouped-int8 dense draft weights, Q8_0 native-block DP4A
+  experts (gate/up **~3.3–3.8× faster per step**), CSR in one launch,
+  `eh_proj` streams as one grouped launch, draft state cached across requests
+  (**warm init 0.04–0.05 ms**), fixed-shape draft block as a command graph
+  (**~1.32× faster draft cycle under CPU load; ~2–6% faster quiet**).  The
+  draft step rate rose from ~317 to **~515–538 tok/s**.
+
+Neutral / negative (keep off unless a new measurement overrides):
+
+* **32×1024 cooperative HC sublayer** (combine+norm+quant, down, up+mix+inject
+  with two device-scope grid barriers): launches 240 → ~86/token and
+  bit-identical, but decode tok/s is **unchanged within noise** in direct and
+  graph cells — the barrier cost cancels the launch saving.  It is the
+  precedent for not calling launch-count reductions device wins.
+* **GDN three-stage mega-kernel** (64×1024 resident grid, one barrier): bit-exact
+  but **~0.5% slower per layer**; default off (`PF_Q4_GDN_MEGA=1` opts in).
+* **Fusing gate+up per warp** in verify spills registers and is **~25% slower**;
+  a fused gate+up ILP2 variant loses **~2 tok/s at depth 512**; fused HC
+  combine+down (`PF_Q4_FUSE_HCD`) loses **~0.3–0.6 tok/s**; shared-down+gate
+  fusion is **~7–11% slower verify**; HC register caching was neutral and not
+  bit-exact; PLE WG512/1024, PLE x-SLM and persistent LM head are
+  neutral/reverted.
+* **Packed BF16 router rows** were bit-identical but **~1 tok/s slower** at
+  depth 512 (256 warps, 2-byte lane loads + bf16→f32 shift cost more than the
+  bytes saved).
+* **MTP verify row_gemv** (a Xe2 shape) measured **~1.7× slower** on A770.
+
+### 4.4 Command graphs
+
+* **Use graphs to remove host submission, not as a correctness shortcut.**
+  The dense decode graph records three phases — dev0 embed + layers 0..19,
+  dev1 layers 20..39, dev0 head — and moves host enqueue+handoff off the
+  critical path; it also reduces process CPU cost by **~17%**.
+* **Capture freezes host values.**  Every per-step scalar (position, slot,
+  row count, QSA counts) must either be read from a host-USM `step_info`
+  inside the kernel or arrive as a graph H2D copy node.  The engine records a
+  per-phase `step_info` device mirror; kernels that need host-side decisions
+  must not dereference the device pointer — pass an explicit host copy
+  (`attn_xmx_launch(..., info_host)`; commit 4663adb fixed an i8-KV long-prefill
+  crash caused by host-side decisions reading the device mirror).
+* **A partial recorded forward starts its call cursor at the phase's first
+  layer** (`seg_plan::layer_c0`), and phase-local indices must be seeded across
+  the layer map.  The historical constant-stream phase-1 bug was a phase-local
+  `attn_idx` reset that made dev1 attention layers read dev0 KV pointers;
+  `test_q4_graph` is the regression check.
+* **Graph input copies race with the replay seed if not waited.**  The MTP
+  cycle's residual H2D copy must be waited before graph replay; otherwise a
+  near-tie divergence appeared after ~300 tokens.  The engine waits the event
+  before replay now.
+* **oneDNN matmuls cannot be recorded** into a SYCL command graph.  Dense
+  decode is graphed per contiguous device run only for `n_rows == 1`; verify /
+  batched mode-2 paths use direct launches or nat_gemm.  Plan for this when
+  choosing oneDNN for small-M shapes.
+* **Sparse-QSA decode graph.**  `PF_Q4_DEC_GRAPH_SPARSE` (default on) records
+  the device-selector sparse path with a device `qsa_dyn_info` carried by an
+  H2D copy node; grids are fixed to `n_pool + max(n_pool/16, 64)` and the graph
+  is dropped/re-recorded on slot change, sparse/dense regime change, pool-cap
+  growth or reset.  A recorded dense graph must also keep the QSA indexer
+  update pending across dense replays (HEAD 207a925 fixed a stale pool at the
+  2048-token QSA boundary).
+* **OneDNN path is lazy and staged:** int8 weight conversion uses a
+  vectorized round, two pinned staging slots overlap the next tensor's H2D
+  with dequantization, and the tied-embedding copy stays on CPU.  Memory
+  accounting counts those staging buffers; do not assume oneDNN allocation is
+  free when sizing an expert bank or QSA scratch.
+
+### 4.5 MTP / speculative decoding lessons
+
+* **Default draft length is k=4** (`model_profile::policy.mtp_k = 4`, CLI
+  `--mtp N` overrides).  k=4 is the measured best shape at 512–2048 context;
+  k=5 adds cost without acceptance.  Acceptance is prompt-dependent; judge the
+  path with the margin oracle, not by expected acceptance alone.
+* **Verify is a batched forward and needs M-row kernels**, not the M=8 prefill
+  tile or one-launch-per-row fallback.  M-row shared/HC kernels, SG=16
+  verify GEMV geometry (bit-identical to SG=8; gdn_pre **~1.09×** and wo
+  **~1.21×** faster, ~1% off the verify forward), batched head/argmax, and
+  router CSR parallelism improved the verify forward **~2–2.4× over the
+  campaign**; on the 128-token sidecar cell k=4 measures **64.35 tok/s** and
+  at 512 tokens **80.31 tok/s** (current `PERFORMANCE.md` cells; acceptance is
+  prompt-dependent).
+* **Head split across both cards** is mandatory for the verify readout when
+  the decode head split is ready; local partial argmaxes are merged on the
+  host with the lowest-index tie rule.  `PF_Q4_MTP_HEAD_SPLIT=0` keeps the
+  single-card fallback for A/B.
+* **Prompt staging must be batched and exact.**  `PF_Q4_MTP_COMMIT_BATCH = 16`
+  stages 16 prompt positions through the M-row verify kernels;
+  `PF_Q4_MTP_EH_SHARED=1` passes only `[T][n_embd]` enorm plus
+  `[T*hc][n_embd]` hnorm*hprev (40 KB/token vs 64) and
+  `q4_mtp_eh_quant_launch` + `q4_mtp_eh_batch_launch` reproduce the SG16/C=2
+  verify accumulation order; draft KV is bit-identical to the old 2-token
+  path.  Stage speedups: 512 tokens **1.25×**, 4k **~1.07–1.10×**, 64k
+  **~1.19×**.  The non-exact compact variant was **~1.82× faster at 512** but
+  changed draft rounding/acceptance and was rejected.
+* **Draft KV ring is dynamic by default.**  `PF_Q4_MTP_CAP` default 0 grows the
+  draft f16 KV ring on demand while cached weights stay resident (~2 KB/position,
+  ~256 MiB at 128k); allocation failure logs once and falls back to plain decode.
+  Cached sidecar state is ~1400.3 MiB, accounted in `dev_used_bytes_`; only the
+  ring/metadata reset per request.  Cache key covers sidecar path/geometry/device;
+  key change or init failure frees partial state.
+* **Long-context MTP uses QSA**, dense attention only below the
+  `idx_top_k = 2048` dense-equivalence budget.  The verify must run the device
+  selector same as decode; snapshot the per-layer indexer ring and replay only
+  accepted rows on partial accept (`qsa_mtp_verify_rollback`), otherwise
+  rejected speculative keys poison the next pool completion.  At 16k this cut
+  verify time **~1.87×**; the k=4 cycle yields **~56.5 tok/s vs plain ~42.4
+  tok/s (~1.33× on cycles)**.  Staging is linear in prompt depth: total MTP
+  decode is slower than plain for short generations at long prompts;
+  break-even is ~150 tokens at 16k and ~500 at 64k on the measured shape.
+* **Correctness gate is the margin oracle.**  The target's top1−top2 logit gap
+  is recorded at emitted tokens (`PF_SPEC_MARGIN=1`); any difference from the
+  plain greedy stream must lie on a step with gap <2 and keep the continuation
+  coherent/decisive.  `PF_Q4_MTP_SELFTEST=1` compares against a same-state
+  plain reference and reports the first divergence and margin (measured
+  divergences are near ties, e.g. idx 19/22, margins ~0.13–0.46);
+  `PF_Q4_MTP_STATECMP=1` checks component-wise GDN/conv/PLE rollback diffs.
+  Do not gate a speculative path on token-hash equality alone, and never
+  accept a confident flip (margin ≥2) as a near-tie.
+
+### 4.6 Long context and sparse attention
+
+* **KV tiering is automatic for qwen4exp** (`policy.kv_tiers` by `n_embd`):
+  f16 ≤64k, i8 >64k, i4 >256k.  Explicit `--kv-type` wins.  At 1M, i4 KV is
+  ~5.1 GiB total; the full-resident raw expert bank leaves room, the u4 bank
+  is declined because its ~1 GiB extra does not fit, and `--max-slots 1` is
+  required.  Measured 1M: a 1,032,505-token prefill completes at 106.6 tok/s
+  average (~2.6 h), a 301k prompt at 222 tok/s, a 98k prompt at 381 tok/s.
+* **QSA selector must be on device at depth.**  `policy.qsa_sel_dev_depth =
+  8192` is the measured crossover; the host selector is O(depth) and on a
+  loaded CPU can invert the ranking.  The parallel single-WG 1024-thread
+  top-k has an exact early exit when a radix bucket holds the remaining rank-1
+  key (low cutoff bits stay zero; `key >= cutoff` stays exact), and per-warp
+  256-bin histograms + fused SLM gather + 512-element bitonic sort + `sel`
+  expansion remove the separate sort/expand launch.  Outputs are byte-identical
+  to the parallel form and to scalar.
+* **Direct sparse attention removed the compact gather** for f16/i8 in prefill
+  and decode.  Keep `PF_QSA_DIRECT=0` only as the A/B fallback; i4/mixed/fallback
+  paths still use the compact pool.  Lazy allocation means the compact pool and
+  per-layer host prefill staging are only allocated on the fallback path.
+* **Staged-prefill pool handoff:** at 128k/1M the last staged prefill chunk
+  already wrote the full pool into the slot's f16 device pool; the first decode
+  `qsa_idx_handoff` reuses it and sends only the kp-token ring, removing 84 MB
+  H2D and 42M host float→f16 conversions at 128k and moving the 128k bench
+  decode from **~39 to ~45 tok/s**.
+* **Never resurrect the pooled main KV approximation.**  Keeping only one
+  main K/V per 8 tokens lost the request's own facts on long prompts (18k
+  prompt + long system/tools kept 0–2 of 7 facts vs 6 of 7 with exact KV, and
+  the reference implementation also kept 6/7).  QSA selects pools of indexer
+  keys; the attended main K/V remains exact per token.
+* **Host metadata for device-selected kernels.**  `attn_xmx` runs on the host
+  path for i8/f16 long prefill and must read host `step_info` for `max_nkv`,
+  slot table and `Mtot`; the engine's device mirror is for kernels.  Passing
+  `info_host` explicitly fixed a long i8-KV prefill crash (4663adb).
+
+### 4.7 Memory and resource budget
+
+* **Full-residency banks beat streaming.**  With `policy.auto_capacity = true`
+  and no `--moe-vram-mb`, the expert bank fills to each card's free memory;
+  a full-residency bank uses a static identity slot map uploaded once, so
+  prefill/decode skip per-chunk expert re-uploads (7 GB/chunk, `enq` 2.4 s +
+  `dma` 1.4 s) and per-layer id D2H.  The 32-slot pinned upload ring handles
+  misses.  At 1M the raw bank still holds 40/40 × 256/256 experts; the u4
+  bank is declined.
+* **`--moe-vram-mb` is a ceiling, not a guarantee.**  The KV pool and
+  activation sets are allocated before the bank is sized; `q4_alloc_banks`
+  clamps each card to actually free memory (`PF_Q4_BANK_CLAMP=0` restores the
+  unclamped budget for A/B).  Never plan on an over-commit; the clamp prints
+  a `[q4] hot bank ... clamping` line.  `PF_Q4_BANK_RESERVE_MB` (default
+  128 MiB) leaves room for the driver/primitives.
+* **The fused u4 gate/up bank is capacity-gated per device.**  It needs the
+  whole expert set's packed planes plus KV/QSA scratch: the 104 GiB model's
+  full set needs 19–28 GiB/device and does not fit on 2×16 GB (it skips and
+  logs `[moe] u4 gate/up bank ... keeping the raw routed experts`); the 35B
+  packs (~5.4 + 4.8 GiB) and is the shipped prefill path.  This is deliberately
+  not a profile size tier — fit depends on card count and KV pool.
+* **Account bytes in the component that allocates them.**  `PF_MEM_REPORT=1`
+  prints deterministic engine accounting (`dev_used_bytes_`); the Level Zero
+  driver `free_memory` aspect ignores or misreports SYCL allocations and is
+  not an oracle (`caps.trust_free_mem`).  The link-aware bank uses measured
+  H2D, not sysfs.  Scratch/state freed at teardown must be counted and released;
+  the round-9 audit released 18.8 GiB of pinned source, skipped unneeded host
+  store, cut peak RSS by 3.89 GiB and fixed teardown leaks.  A stale server
+  holding the cards is the usual silent OOM/`DEVICE_LOST` cause — free it
+  first.
+
+### 4.8 Precision and quality contract
+
+* **A numeric change is judged by semantic quality and the near-tie contract,
+  not token-hash equality.**  Changing reduction order, split counts, native
+  DP4A order or fusion can move fp accumulation; near ties (top1−top2 logit gap
+  below ~2) may flip and branch.  A confident flip (margin ≥ ~2), degraded
+  meaning/coherence, or a dequantizer/CPU-oracle mismatch is a defect.  Record
+  KL/`max|dlogit|` where available, run `test_decode_vs_prefill` (it classifies
+  near-tie vs hard fail), and read the stream.
+* **Bit-exactness is still the default where the arithmetic is integer or the
+  order is preserved.**  Most shipped A770 kernel changes are bit-exact
+  (reduction trees, signed DP4A, same group order); unit tests assert
+  `max|diff|=0` or bit equality and `test_dev_profile` pins the profile field.
+  When an order changes (Q5_K/Q6_K DP4A prefill, PLE device path, DP4A split
+  sums), state the measured logit drift (e.g. 4k prefill cos 0.9937 / RMS 0.38
+  vs fp32-SLM, top-1 and stream unchanged on the measured prompts) and rely on
+  the near-tie oracle.
+* **Rollback tests must compare state as well as tokens.**  MTP uses
+  `PF_Q4_MTP_SELFTEST` (same-state plain reference) and `PF_Q4_MTP_STATECMP`
+  (component-wise GDN/conv/PLE diffs) after a forced/partial reject; a test
+  that only checks emitted tokens will miss stale recurrent/indexer state.
+  The verify SG=16 change was accepted only because unit assertions showed
+  SG16 == SG8 bit-for-bit and the model stream hash was identical at 32/128/512
+  tokens.
+* **Run a forced-token cross-check as well as free-running streams.**  Feed a
+  fixed/teacher-forced token sequence into both the reference and the candidate
+  path and compare per-step logits/ids; this localises a divergence to the
+  exact step and margin (used for the deepseek41 store comparison and the MTP
+  selftest).  A free-running stream can hide the first divergence behind a
+  branch, while a forced stream shows whether the step was a genuine confident
+  flip or a near tie.
+* **KV precision is a capacity setting, not a correctness guarantee.**  Keep
+  i8 for greedy extraction; i4 uses Hadamard rotation (`attn.kv_rot = 1`) and
+  is for capacity (1M).  TurboQuant/QJL at 3–4 bits measured 13.5× worse than
+  i8 and are not implemented.
+
+### 4.9 Measurement discipline
+
+The box drifts between runs and days (commonly 5–8%, up to ~13% over hours;
+thermal/load state changes).  Follow these rules when claiming a number:
+
+* **Measure with an AOT build** (`-DSYCL_INFER_AOT=ON -DSYCL_INFER_AOT_DEVICE=acm-g10`).
+  A JIT binary re-lowers device images and compiles oneDNN primitives at first
+  use; short runs include those costs and can differ by orders of magnitude
+  (a stale JIT image measured 492 s against 1.48 s AOT for a 4-token Inkling-2
+  run).  Rebuild after every kernel change; `touch` synced sources so `make`
+  does not skip.
+* **One process per cell, one heavy job at a time.**  A prefix-cache hit inside
+  one process changes acceptance/throughput; two GPU jobs on the box can drop
+  a card with `UR_RESULT_ERROR_DEVICE_LOST` that looks like a code regression.
+  Use `setsid` for background servers.  Compare alternating/interleaved A/B
+  pairs or same-session cells, report best-of/median and conditions (model,
+  layer map, depth/prompt, KV type, `PF_*` env, build, oneDNN version, harness).
+  `PF_PREFIX_CACHE=0` is the benchmark convention.
+* **Know the oneDNN version.**  Numbers before oneDNN 3.13.2 (2026.1) are stale:
+  3.11.4 had no XMX GEMM kernel; 3.13.2 selects `jit:xe_hp:gemm:any` and
+  reaches 41–44 T-MAC/s at M=512.  The 2026.2 runtime makes `enable_profiling`
+  cost ~24× per launch; `PF_QUEUE_PROF` is opt-in/off by default and a
+  profiling-enabled queue is not a throughput configuration.
+* **Host timers inside a recorded graph attribute the capture, not the step.**
+  A phase timer callback runs only during `record_forward`; replay does not
+  call it.  Use `PF_NOGRAPH=1` for a relative phase split, or check a breakdown
+  against an independent total (`steps × per-step time`, device timeline
+  `devspan`).
+  Do not treat A/B subtraction as attribution on an in-order queue; the device
+  timeline's `sum ≈ devspan` is the cross-check.
+* **Do not merge diagnostics into the generated text** (e.g. `2>&1` interleaves
+  timing lines and breaks byte comparison).  Keep stream hashes as a diagnostic,
+  not as the sole quality gate.
+* **`PF_*` switches are part of the measurement.**  Every quoted number must
+  name the env switches that select its kernel variant, because defaults and
+  profile fields decide between materially different paths.  Conversely, a
+  hardware constant measured on A770 belongs in the device profile, not in a
+  source literal or a generic-file `if (model == ...)`.
+
+---
+
+## 5. Rejected / dead-end patterns (quick list)
+
+Full measurements and reasons are in [PERFORMANCE.md](../PERFORMANCE.md) and the
+history archive; do not re-try without a new measurement that changes the
+conditions.
+
+* **Hand-written DPAS GEMM** — 37× slower than DP4A in a real GEMM; ESIMD DPAS
+  0.18–0.21 T-MAC/s.  Use oneDNN int8 (XMX) for large dense matmuls, not a
+  hand-rolled DPAS kernel.  DPAS for MoE is a Xe2 path, not A770 (`moe.dpas_expert = 0`).
+* **One GEMM/dispatch per expert** — dispatch overhead exceeds the layer's
+  compute.  Group over pairs/experts in one kernel.
+* **Fusing gate+up per warp** — register spills; **~25% slower verify**.
+* **Transposing weights** — 2.6× worse and +18 GiB; transposed superblock layout
+  hit `DEVICE_LOST` at setup.
+* **Persistent work-stealing** — exact but ~3% slower; pair-tiling >8 loses.
+* **row_gemv (warp-per-row) on A770** — a Xe2 shape; **~1.7× slower verify**.
+* **Sharing K/V loads across query heads in decode attention** — ~5× slower;
+  unrolling the key loop or widening a lane to 16 dims spills registers;
+  `PF_ATTN_STREAM=1` is a data race, not a speedup.
+* **Decode-only tweaks applied broadly** — SB128 on prefill/down regresses, and
+  its benefit is only on the all-raw decode path; Q5/Q6 DP4A fusion BN128
+  regresses; `PF_MOE_GRP_BN=128` loses to 64.
+* **QSA pooled main K/V** — lost request facts (0–2/7 vs 6/7); the main KV
+  must stay exact per token.
+* **Cooperative HC/GDN mega-kernels** — bit-identical and fewer launches, but
+  grid-barrier cost makes them neutral/slower on this card; leave the GDN
+  mega-kernel off.
+* **Pinned residual D2H capture** — **~2.9× slower capture** at 4k; rejected.
+* **2-bit draft/head, candidate-restricted heads, merging commit/rollback
+  barriers** — measured losses in MTP; do not retry.
+* **Vision M-bucket padding** — bit-exact but regresses end-to-end; delay/memory
+  tradeoffs are documented in the vision history.
+* **oneDNN expansion cache on 27B/2x A770** — additional per-card weight bytes
+  exceed free memory and trigger `DEVICE_LOST`; keep off.
+* **2-card single-sequence overlap** — structurally prevented by the layer
+  chain; use the scheduler for concurrent sequences, not hacks around the
+  residual dependency.
+
+---
+
+## 6. Practical checklist for new A770 kernels / tuning
+
+1. **Resolve the card through the profile, not literals.**
+   * Use `si::dev::for_queue(q)` (or the per-queue profile accessor) in every
+     launcher; never `active()` / `wg_clamped()` inside a kernel/launcher —
+     `--layer-map` may mix devices and querying the device can cost ms.
+   * Hardware facts (`compute_units`, `max_work_group_size`, `local_mem_size`,
+     `sub_group8`, `has_dpas`) live in `hw.*`; tuned shapes/thresholds live in
+     `shape.*`, `attn.*`, `moe.*`, `decode.*`, `wt.*`, `occ`, `slm`, `split`;
+     capabilities are `caps.*`.
+   * Work-group widths that vary by card must be template parameters; clamp
+     against the device limit (`wg_clamped_for_queue`) and fall back to the
+     512-thread form on Iris Xe/Arc 140V where needed.  An uncached profile or
+     device query in a launcher is a real cost (a uncached `get_devices()` was
+     3.2 ms/call; an UNCACHED env/profile read in `rmsnorm` cost 210 ms in a
+     verify).
+   * `profile_int` folds env `0` into "unset"; a field whose `0` is a real value
+     (`moe.cfg_dec`, `vfy_*_nc`) must read the raw env with a `-1` sentinel.
+2. **Check occupancy before writing code.**
+   * Compute resident warps = WGs × threads/32 against the card's warp model
+     and the **8-warps/EU ceiling**; the profile stores measured
+     `occ.warps_per_eu_x2 = 15` (7.5 effective).  Above the cliff, adding warps
+     loses.
+   * Prefer 1024-thread WGs only when the shape has enough independent rows/
+     columns to fill 4096 warps; verify on a decode-shaped and a prefill-shaped
+     cell.
+   * Persistent grids must fit the resident set; grid barriers need all WGs
+     co-resident (A770 32×1024 HC grid; ≤~128 WGs for a device barrier).  If
+     unmeasured, gate the path off and keep the multi-launch fallback.
+3. **Respect SLM, registers and boundaries.**
+   * The hardware limit is 64 KiB/WG; the engine's budget is 48 KiB
+     (`slm.budget_bytes`), with exact fit checks (e.g. `nat_gemm` APAD 32/48,
+     `w4` rows/WG 8/16/32, MTP verify SLM paths).  Do not assume the whole 64 KiB.
+   * Keep accumulator/register pressure under the 128-register pressure point;
+     vector lanes wider than 16 dims or extra preload often spill (measured).
+   * Handle tails, partial tiles, inactive rows/slots and partial work-groups
+     with fixed seeds; a tail bug in a wide kernel can be invisible on aligned
+     shapes.
+4. **Get load width and alignment right.**
+   * Prefer native 0.625/0.75 B/w stores and 128-byte superblock loads where
+     the card profile enables them; check that each row starts at the required
+     alignment (Q6_K 210-byte blocks are 2-byte aligned — assemble from 2-byte
+     loads, never assume-aligned `uint4`).
+   * Per-32-group scales must be staged in the lane order the dot consumes;
+     hoist conversions out of M loops; test both scalar-coalesced and vector
+     loads on the real stride.
+   * For decode, choose the M=1/M=2 decode tile; never use the M=8 prefill tile
+     for 1–2 rows.
+5. **Decide fusion with measurement.**
+   * Fuse only when it removes a launch, a D2H/H2D copy or redundant
+     activation quantization without lowering occupancy or adding a grid
+     barrier.  Prefer loop-level/launch-level fusions inside one WG; keep the
+     old two-launch path behind a `PF_*` A/B until proven.
+   * Verify arithmetic order: bit-exact where integer, or document the fp
+     order change and run the near-tie oracle.
+6. **Respect graph capture rules.**
+   * No host callbacks, host loops or host `step_info` dereferences on the
+     recorded path.  Carry per-step state through host-USM `step_info` or a
+     graph H2D copy node.  No oneDNN matmul in the graph; n_rows must be 1 for
+     the recorded decode path.  Wait input copies before replay; re-record when
+     capacity/regime/slot changes.
+7. **Precision and test gates.**
+   * Add a model-free unit test for every kernel entry point and a row in
+     `ci/kernel_test_map.txt`; run `python3 ci/check_kernel_coverage.py`.
+   * Pin the new profile defaults in `test_dev_profile` and, if a profile
+     capability changed, `test_model_profile`/`test_arch_ops`; keep
+     `ci/check_arch_boundaries.py` clean.
+   * Run the mandatory model tests touched by the change (`test_gpu_stages`,
+     `test_gpu_vs_ref` where applicable, `test_forward`,
+     `test_decode_vs_prefill`, `test_sched`; for MTP/DFlash2/Inkling use
+     `test_spec`/`test_inkling2_spec` with the margin oracle).  The single
+     decisive test for any single-token change is `test_decode_vs_prefill`.
+   * Use an AOT build; A/B with one process per cell; state the `PF_*` env and
+     conditions; check stream hashes, selftest/statecmp, and (for speculative
+     paths) the margin oracle.
+8. **Check memory accounting.**  Count allocations in `dev_used_bytes_`/the
+   engine's own report, free them in order at teardown, and do not rely on the
+   driver's free-memory query.  Leave headroom for driver/primitives (default
+   128 MiB reserve); remember that `--moe-vram-mb` is clamped to actual free.
+
+---
+
+## 7. References / further reading
+
+* **External:** Chips and Cheese, "Microbenchmarking Intel's Arc A770",
+  Chester Lam and George Cozma, 2022-10-20,
+  <https://chipsandcheese.com/p/microbenchmarking-intels-arc-a770>.
+  Used for: 32 Xe Cores / 512 EUs / 4096 FP32 lanes, Xe Core 16 EUs in 8 pairs
+  sharing Send ports with round-robin L1 arbitration, 8 threads/EU, ≥192 KiB
+  L1 / 16 MiB L2, 256-bit GDDR6, high VRAM and execution latency, single-WG
+  low bandwidth and high-occupancy requirement, no FP64, Xe-HPG matrix units.
+* **In-repo hardware/profile:** [`src/device/profiles/arc_a770.cpp`](../../src/device/profiles/arc_a770.cpp),
+  [`src/device/device_profile.h`](../../src/device/device_profile.h),
+  [`docs/architecture.md`](../architecture.md),
+  [`docs/design/03-kernels.md`](../design/03-kernels.md).
+* **Measurements and model path:**
+  [`docs/PERFORMANCE.md`](../PERFORMANCE.md) (current tables and conditions) and the history archives,
+  [`docs/design/18-qwen4exp.md`](../design/18-qwen4exp.md),
+  [`docs/design/23-deepseek41.md`](../design/23-deepseek41.md),
+  [`docs/design/12-build-and-testing.md`](../design/12-build-and-testing.md).
+* **Project rules / development guide:** [`AGENTS.md`](../../AGENTS.md)
+  (conventions, environment variables, invariants, mandatory tests and the
+  "How to measure here" rules).
+* **History archive (current narrative stays current-state only):**
+  [`docs/history/qwen4exp-performance.md`](../history/qwen4exp-performance.md)
+  and [`docs/history/qwen4exp-design.md`](../history/qwen4exp-design.md).

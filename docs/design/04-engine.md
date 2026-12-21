@@ -74,16 +74,21 @@ model-owned `model_profile::fwd_kind` 或 `arch/...` include；新行为进 `arc
    `--layer-map` 直接解析成 CPU**，否则主队列是 GPU 队列而所有层都在 CPU 后端上，prefill 侥幸
    存活、单 token decode 静默出错。
 2. **MTP 装配**（`engine.cpp:289-457`，细节见 §12）：`mtp_k` 取 `--mtp N`，`PF_MTP` 覆盖；
-   GGUF 没有 `blk.<n_layer>.nextn.*` 就打印一行 `[mtp] model has no NextN ... - MTP disabled`
-   并回落；`mtp_k` clamp 到 12（`n = k+1 <= kMaxB`，`d_logits` / `step_info` 的上限）；`PF_MTP_SPLITS`
-   覆盖 `mtp_splits`（默认 `kMaxDecSplits`）；`PF_MTP_FORCE_INT8` 把 `PF_CB4`/`PF_K5` 强置 0。
+   profile 的 `spec.mtp_owned`（qwen4exp 35B）由 `--mtp` 显式 opt-in，通用 `spec.mtp`（27B
+   NextN）还要求 GGUF 有 `blk.<n_layer>.nextn.*`，否则打印一行
+   `[mtp] model has no NextN ... - MTP disabled` 并回落；通用路径 `mtp_k` clip 到 12（qwen4exp
+   模型自有路径后续再 clip 1..8，`n = k+1 <= kMaxVerifyRows=9`）；`PF_MTP_SPLITS` 覆盖
+   `mtp_splits`（默认 `kMaxDecSplits`）；`PF_MTP_FORCE_INT8` 把 `PF_CB4`/`PF_K5` 强置 0。
 3. **多设备装配**：若给了 `--layer-map`，`setup_multi_device`（`engine.cpp:3510-3842`）建多个
    后端、填 `layer_dev_` / `layer_attn_local_` / `layer_gdn_local_`、解析 prefill 流水线相位、
    决定 `md_xmx` / `md_int8`、逐设备上传权重（见 §11）。未给 `--layer-map` 时
    `be = cpu_mode ? make_cpu_backend() : make_gpu_backend(q)`（`engine.cpp:409-411`）。
-4. **MTP 第二个门控**（`engine.cpp:412-419`）：`mtp_on` 需要 `multi_dev && md_xmx`，否则打印
+4. **MTP 第二个门控**（`engine.cpp:606-613`）：引擎的 `mtp_on` 需要 `multi_dev && md_xmx`
+   （qwen4exp 35B 的目标配置也是 2x A770 多设备 oneDNN 分区），否则打印
    `[mtp] MTP needs a multi-device oneDNN int8 partition (...) - disabled` 并回落普通 decode。
-   再校验 `--mtp-device` 在范围内（越界退回 0）。
+   模型自有 `spec.mtp_owned` 另由 `q4_mtp_enabled`（架构 `has_draft` + `PF_Q4_MTP_DRAFT`）与
+   自己的 draft/verify 状态门控（§12.10；CLI `gen` 直接调用 `q4_mtp_generate`，server direct 需
+   `mtp_on`）；`--mtp-device` 在范围内校验（越界退回 0）。
 5. **split 策略**（`engine.cpp` 里定 `n_splits`/`dec_splits` 的那段）：`cpu_mode` 强制 `n_splits = dec_splits = 1`；`multi_dev`
    默认也钉成 1，`PF_MD_SPLITS=1` 才选回 split 路径（MTP 草稿**不**受此门控，它有自己的
    `mtp_splits`）。
@@ -457,8 +462,8 @@ attn/gdn/norm/other 分组计时，并打印每 call 的 top-8 表。
 > **为什么行数必须精确。** 旧实现只有 `tb ∈ {1,2,4,8,16}` 五个桶，并**向上取整**（取最小的
 > `tb >= n_rows`）。两个后果：
 >
-> 1. 九个并发序列跑的是 **16 行**的前向——7 行是纯死活。35B A3B / 2×A770 上 N=9 每步多 38 ms
->    （125.60 vs 87.62 ms/step），而且浪费随批量增长。
+> 1. 九个并发序列跑的是 **16 行**的前向——7 行是纯死活。35B A3B / 2×A770 上 N=9 的批量 decode
+>    吞吐从 **102.7 降到 71.7 tok/s**（每步耗时增加约 43%），而且浪费随批量增长。
 > 2. **超过 16 个序列根本没被计算。** `buckets_.back()` 是 tb=16，20 行的批量跑 16 行前向，
 >    `d_logits[16..]` 从未被写、留着上一轮的值，采样器照读。**没有报错、没有 NaN，只是看起来
 >    合理的文本**，而 AGENTS.md 里的并发表就是在那个引擎上测的。
@@ -482,6 +487,7 @@ attn/gdn/norm/other 分组计时，并打印每 call 的 top-8 表。
 
 `cpu_mode || multi_dev` 时 `build_graphs` 只 `build_plans()`（不录任何图）；多设备另外走
 `build_md_dec_graphs()`（§9.1），MTP 开启时再走 `build_md_verify_graphs()`（§12.5）。
+qwen4exp 的模型自有 forward 不经过这些路径；它的 decode 图由架构自己录制，见 §6.5。
 
 ### 6.4 图冻结与 `step_info` 不变量
 
@@ -497,6 +503,63 @@ command graph 记录的是 kernel 命令列表；录制时按值传入的主机�
    `attn_xmx_launch` 同理是按 key 数在主机侧选的，所以 verify 的图在超过 `xmx_min_keys` 后就被弃用
    （§12.5）。
 4. 通过函数内 `static` 读取的 env 开关在首次使用时锁定，不会每次重放重读。
+
+### 6.5 qwen4exp 的模型自有 decode 图（`q4_build_decode_graphs` / `q4_replay_decode_graphs`）
+
+`qwen4exp` 的 `q4_forward` 不构建通用 `seg_plan`，因此它的 decode 图由
+`src/engine/arch/qwen4exp/forward.cpp` 自己管理：`PF_Q4_DEC_GRAPH`（默认值来自 profile `policy.decode_graph` = 1；显式 `=0` 关闭）下，`q4_decode_graph_usable` 判定可用后
+`q4_build_decode_graphs` 用 `split_md_phases()` 把层循环切成连续设备段（35B 两卡是
+`[dev0 embed+0..19]`、`[dev1 20..39]`、`[dev0 head]`），每段在各卡 queue 上录一张
+`command_graph`；`q4_replay_decode_graphs` 逐段 `ext_oneapi_graph`，段间用 `q4_handoff_res`
+的 host staging 传 `hc_dim` 残差。可用前提：单行、非 CPU、**全驻留专家 bank**（`q4_full_` +
+静态 slot map，因此没有 router-ids D2H/LRU/upload）、所有分区 GPU、未开主机诊断
+（`PF_Q4_HOSTROUTER`/`PF_Q4_CPU_MISS`/`PF_Q4_HIST`/`PF_Q4_NO_SHGPU`/`PF_Q4_FFCMP`/
+`PF_QSA_ATTN_DUMP`/`PF_Q4_PHASE`），以及 QSA 区域满足下面的稠密/稀疏条件。录制失败会打印一行
+并回落直接 `q4_forward`。
+
+每步真正的宿主工作在图的 prologue/epilogue 中：`q4_dec_prologue` 做 16-gram PLE gather
+（device PLE 投影已在图内时不再重复 host hgemv2）、PLE 历史与 conv 槽位刷新、QSA 状态
+刷新；`q4_dec_epilogue` 做 PLE 历史提交与 `qsa_flush`。`step_info` 仍以每相位一个 H2D copy node
+进入图（源是 host-USM `d_info`，回放时读当前内容），因此录制期的 `pos`/slot/n_real 不冻结。
+
+**稠密 QSA 区域**（`pos + 1 <= idx_top_k`，`PF_QSA_DEFER` 开）：QSA 的 dense-equivalent 更新
+不在图内逐层执行，而是由 `q4_dec_prologue`/`q4_dec_epilogue` 在图外刷新 pending 记录。
+`qsa_flush()` 在第一次回放后会把 pending 的 `active` 清掉，而图回放不会重新进入
+`qsa_attention`；因此 **`q4_dec_prologue` 在每次稠密图回放时把录制期记录且当前 inactive 的
+pending entries 重新 `active = true`，并刷新 `n_tok`/`inf` 与 `pos[0]`/`slot[0]`**
+（`dense_replay = q4_dec_ready_ && !q4_dec_sparse_`）。没有这一步时 host QSA pool 只推进第一个
+decode token，短 prompt 在图里生成跨过 2048 后会拿 stale ring/pool 做 sparse selector，是已修复的
+静默 stale-pool 缺陷；`q4_dec_state` 与直接路径共享 `q4x_.qsa`，直接路径不受影响。
+
+**稀疏 QSA 区域**（`pos + 1 > idx_top_k`，`PF_Q4_DEC_GRAPH_SPARSE` 默认开）：要求
+`devattn && sel_dev && idx_dev`、`pos >= policy.qsa_sel_dev_depth`（qwen4exp 8192）、`kp > 1`
+且 `idx_top_k % kp == 0`、`head_dim == 256`、K/V dtype 相同且为 f16/i8/i4、未开
+`PF_QSA_SEL_TIME`。录制前 `q4_prepare_sparse_decode` 分配设备 selector/attention scratch 并对每个
+attention 层把 host pool/ring 交给设备（`qsa_idx_handoff`，含 host 侧同步）；若是 staged
+prefill（`pf_staged`，128k 级），prefill 已把同一份 f16 设备 pool 写进 slot 的
+`idx_slot_dev::pool_synced`，handoff 只复制 kp ring 并跳过整池 H2D/float→f16 转换
+（`pool_synced` 在 `sync_host`/释放时清除）。逐 token 二进制几何放在每设备 `qsa_dyn_info`
+（`pos/n_vis/n_pool/n_top/n_sel/kp`）：`qsa_dyn_fill` 在 prologue 填 host 结构，图中记录一个
+H2D copy node 把它送到各设备；kernel 网格固定到容量（pool 上限带余量，如
+`max(1024, n_pool + max(n_pool/16, 64))` 并受设备 cap 限制），实际计数由设备 `dyn` 读取。
+稀疏图的 `qsa_dyn_info` 只在 pool 容量、`slot0`、sparse/dense regime 或 `qsa_reset_slot` 变化时
+失效：`q4_decode_graph_usable` 检测到
+`(pos0 + 1) / kp > q4_dec_pool_cap_`、slot 不同或 regime 切换即 `q4_drop_decode_graphs()` 并回退
+直接 forward，下一步按新状态重录（`q4_replay_decode_graphs` 也会在重录前重新握手并重设 cap）。
+直接路径与图共享同一套 `qsa_dyn_info`/设备态语义。
+
+**head split 在图外**：`policy.head_split` 就绪且单行非 verify 时，LM head 的两卡半 store 不在
+录制图内——录制的 head 相位只含 HC mixer；`q4_replay_decode_graphs` 在相位图之后
+（直接路径在 mixer 之后）调用 `q4_head_split_submit(n_tok)`、同步、`q4_head_split_finish()`
+合并每行部分 argmax（greedy；非 greedy 写回 in-place logits）。`PF_Q4_HEAD_SPLIT=0` 或不可分
+（单卡、CPU、native u4 head store）时走单卡 head。
+
+**一致性**：直接路径与图路径逐 logit **bit-exact**——`tests/engine/test_q4_graph.cpp` 在同一
+engine 里回放图 vs 直接路径比较 teacher-forced 8 步（`PF_HEAD_U4=0` 时覆盖 head split，
+`max|diff| = 0`、mismatches 0、top1 8/8）；稀疏图路径由 `test_decode_vs_prefill` 的
+`PF_QSA_SEL_DEV=1 PF_Q4_DEC_GRAPH=1` 场景验证。graph/direct 共享同一批设备指针与算术，但图捕获
+仍冻结主机标量，所以任何新的逐 token 主机值都必须走 `step_info`、`qsa_dyn_info` 或 prologue
+刷新，不能在图内主机读取。
 
 ---
 
@@ -555,9 +618,11 @@ decode-vs-prefill 不匹配即由此而来）。`PF_NO_PFB_PARTIAL=1` / `PF_PFB_
 * `generate(prompt, gp, cb, first_logits)` / `generate_mm(p, gp, cb, first_logits)`：加锁后调
   `generate_impl`。
 * `generate_impl`（`engine.cpp:4710-4964`）：
-  0. **MTP 分流**：`mtp_on && mm == nullptr && (temperature <= 0 || top_k == 1)` → 直接
-     `generate_mtp`（§12）。只对 greedy 成立：接受判据是"目标自己的下一个 token"的相等比较，
-     采样目标需要 rejection sampling 才精确；多模态 prompt 也不走。
+  0. **MTP 分流**：通用 `spec.mtp` 在 `mtp_on && mp_->spec.mtp && mm == nullptr &&
+     gp.speculative_greedy()` 时走 `generate_mtp`（§12.2–§12.8）。模型自有 `spec.mtp_owned`
+     不走这个分支：CLI `gen` 直接调 `q4_mtp_generate`（`mtp_len > 0 && q4_mtp_enabled`），
+     server direct 走 `engine::generate_spec`，调度器不 draft（§12.10）。投机接受都只对 greedy
+     成立（接受判据是目标下一个 token 相等），多模态也不走。
   1. `reset_single`；seed `mt19937_64`（`gp.seed` 或 `random_device`）。
   2. 多模态：校验 `embd` 行数 ≤ `kMaxImgTokens`；若无设备指针则拷贝到 `d_img_embd`。
   3. 分配 prompt 的块并 `set_table(0, blocks)`。
@@ -625,7 +690,7 @@ phase 必须从它首层的 call 下标开始——用 `seg_plan::layer_c0`（�
 K）而执行自己的 segment：`dnnl_call` 变假、整组退回 fp32 `gemv_group`、层静默不写（一个重复
 token，慢 6 倍）。
 
-实测收益只有 ~1-2 ms/token，说明**逐 kernel 提交开销不是层 GEMV 效率差距的主因**。
+实测吞吐收益只有个位数百分比，说明**逐 kernel 提交开销不是层 GEMV 效率差距的主因**。
 
 > **这些图只服务 `n_rows == 1`。** 批式 decode（`n_rows > 1`）走的是桶 plan 的**直放**，没有图：
 > oneDNN 的 `prim.execute` 不能被录进 SYCL command graph（`dnnl_capture_guard` 会在录制期间从每次
@@ -639,6 +704,12 @@ token，慢 6 倍）。
 > 宿主也不是瓶颈：`PF_HOSTPROF` 在 N=16 量到宿主 111.48 ms、设备 122.89 ms，所以给批式 decode
 > 录图最多只能拿回 profile 总数与 wall clock 之间的那点差，而那点差里大部分是 harness 自己的
 > logits 取回与宿主 argmax（每行 ~0.45 ms）。
+
+**模型自有路径**：qwen4exp 不走这里的 `build_md_dec_graphs`。它的多设备 decode 图由
+`q4_build_decode_graphs` 按 `split_md_phases` 为每个连续设备段录一张，仍要求所有相位为 GPU 且
+单行；`q4_replay_decode_graphs` 逐相位重放、用 `q4_handoff_res` 串残差，稠密 QSA pending 在每次
+回放由 prologue 重新激活，稀疏 QSA 用 `qsa_dyn_info` H2D copy node + 固定网格并在 slot/regime/
+cap 改变时重录，head split 作为图外步骤运行；图与直接路径逐 logit bit-exact。细节见 §6.5。
 
 ## 9.2 LM head 与 oneDNN（`wkey` / `dnnl_call`）
 
@@ -654,7 +725,7 @@ head 是固定在 backend 0 的全局张量，按 **untied / tied** 两条路走
 `xq` 描述（§4.2），且 `gemv_at` 的 oneDNN 分支覆盖 single-token call。`record_forward` 末尾还要把
 `cur_dev` 重置为 0（`graph.cpp:1225`）——层循环之后 `cur_dev` 是**最后一层**的设备，它的
 oneDNN 表没有 primary 的 head 条目，会把 head 静默降级到 fp32 反量化 GEMV。漏掉任一项就是
-**12.3 vs 3.4 ms/token**（27B、2x A770 实测）。
+**81.3 vs 294.1 tok/s**（27B、2x A770 实测）。
 
 `run_head()` 也优先走 oneDNN（§7.3），因此 prefill head 与 decode head 数值一致
 （pp512 1420 → ~1520 t/s）。
@@ -771,12 +842,19 @@ forward，求和次序不同，末位会差；判据是 §12.7 的 **margin orac
 `mtp_concat`/`mtp_capture`、`mtp_argmax.cpp` 的 `mtp_argmax`/`mtp_cand`/`mtp_gather`、以及
 `nat_gemm_launch` 的批量原生精度 GEMM）见 [03-kernels.md](03-kernels.md)，本文不重复。
 
+**两条路径。** §12.1–§12.9 描述通用 `spec.mtp` 路径（27B / NextN on `seg_plan`，
+`generate_mtp`）。qwen4exp 35B 使用**模型自有**的 `spec.mtp_owned`（`arch_ops::mtp_generate` →
+`q4_mtp_generate`），它共享 margin oracle 与"draft → verify → 接受 → 回滚"语义，但
+draft/verify/head/staging 都在模型 forward 内部，见 §12.10。二者互斥：qwen4exp profile 声明
+`spec.mtp=false, spec.mtp_owned=true`，通用 `generate_mtp` 只在 `spec.mtp` 为真时进入，
+模型自有 forward 不会误入通用循环。
+
 > **DFlash2**（`--spec-type dflash2`）复用本节描述的 verify/rollback/accept
 > （`mtp_verify`），只有 draft 那一半是新的：它一次非因果前向产出整块候选，由 selector
 > lattice 在主机侧走出一条路径。引擎侧在 `src/engine/spec/dflash.cpp`，见
 > [设计 14](14-dflash2.md)。
 
-### 12.1 两个硬门控
+### 12.1 两个硬门控（通用 `spec.mtp` 路径）
 
 MTP 需要 GGUF 里有一个额外的**全注意力块** `blk.<n_layer>.*`（由
 `qwen35.nextn_predict_layers > 0` 触发并置 `m.has_mtp`，`src/model/arch/qwen35/load.cpp:96-118`）：attention + FFN 线性、
@@ -792,7 +870,12 @@ MTP 需要 GGUF 里有一个额外的**全注意力块** `blk.<n_layer>.*`（由
    同一条），其它任何形状都会掉进慢得多的逐 call GEMM 链。
 
 所以单设备的 `--mtp 4` 在 0.8B 上（无头）和在一张卡放得下的 27B 上（单设备）**都是静默 no-op**，
-只有一行 stderr 说明原因。
+只有一行 stderr 说明原因。以上通用 `spec.mtp` 的 NextN 头门控之外，qwen4exp 的 `spec.mtp_owned`
+允许从 bundled `blk.<n_layer>.nextn.*` 或 `PF_Q4_MTP_DRAFT_FILE` sidecar 取 draft，不要求
+`qwen35.nextn_predict_layers` 路径置 `has_mtp` 的同一条件；引擎 `mtp_on` 仍经过 `multi_dev &&
+md_xmx` 门控（35B 的目标是 2x A770），CLI `gen` 的 `q4_mtp_generate` 由 `q4_mtp_enabled`
+（`spec.mtp_owned && has_draft && PF_Q4_MTP_DRAFT`）直接门控。它不自动开启（`policy.auto_mtp`
+只作用于 `spec.mtp`）；k 限制在 1..8（n=k+1<=9），详见 §12.10。
 
 * draft 长度 clamp 到 **12**（`engine.cpp:309-311`）：`n = mtp_k+1 ≤ kMaxB = 32`，这是 `d_logits`
   行数与 `step_info` 的上限。
@@ -839,8 +922,8 @@ commit 能把递归状态精确推进 `j+1` 个 token 的前提。副作用是�
 
 接受测试只要每行的 argmax，所以它在**设备**上做（`backend().mtp_argmax`，一次 256-lane work-group
 per row + SLM 树归约，平票取**最小**下标，与主机的 `v[i] > v[best]` 逐位一致），只回传 `k+1` 个
-int 而不是 `(k+1)*n_vocab` 个 float（k=6 时约 7 MB/cycle）。旧的纯主机扫描实测 **33.7 ms/cycle**
-（整个 cycle 的 24%，`mtp_argmax.cpp:1-12`），设备化后 **1.2 ms/cycle（28x）**。
+int 而不是 `(k+1)*n_vocab` 个 float（k=6 时约 7 MB/cycle）。旧的纯主机扫描占整个 cycle 的 24%
+（`mtp_argmax.cpp:1-12`），设备化后快 **28x**。
 `PF_MTP_AMCHK` 打印设备/主机 argmax 的不一致行（实测 0 条）。注意：这一步**不带来整体加速**——
 2000 token 生成实测 200.2/199.8 s（主机扫描）对 199.8/200.1 s（设备），user+sys CPU 时间两路都是
 约 150 s（`spec/mtp.cpp` 的 `mtp_rollback`）：拷贝从来不在关键路径上（verify 自己的 sync 主导，拷贝与下一个
@@ -855,12 +938,12 @@ MTP 层的 plan 是手工构造的 5 个 call（`build_mtp_plan`，`spec/mtp.cpp
 
 | 开关 | 默认 | 作用与实测 |
 |---|---|---|
-| `PF_MTP_LAYER_W4` | **开** | MTP 层的线性（Q6_K/Q8_0，338 MB）也拿一份**原生 per-32 u4** 存储，`add_weight_w4(..., any_type=true, gemv_only=true)`。**叠加**在 int8 存储之上而不是替代它（1229-1247）：MTP 自己的 prefill（M 可到 `kMaxT`）与任何 `M=1` 之外仍读 int8，只有草稿的单行走原生平面。实测 acceptance 完全不变（int8 / u4 / 精确 fp32 三者 acc 都是 2.14），草稿 14.2 → 12.8 ms/cycle |
+| `PF_MTP_LAYER_W4` | **开** | MTP 层的线性（Q6_K/Q8_0，338 MB）也拿一份**原生 per-32 u4** 存储，`add_weight_w4(..., any_type=true, gemv_only=true)`。**叠加**在 int8 存储之上而不是替代它（1229-1247）：MTP 自己的 prefill（M 可到 `kMaxT`）与任何 `M=1` 之外仍读 int8，只有草稿的单行走原生平面。实测 acceptance 完全不变（int8 / u4 / 精确 fp32 三者 acc 都是 2.14），草稿 cycle 耗时降低约 10% |
 | `PF_MTP_LAYER_EXACT` | 关 | 让草稿层的 GEMV 走**精确 fp32 反量化参考**（`gemv_group` 读 `seg.w_raw`，需要 `build_mtp_plan` 在多设备下自建 7 份原始 GGUF 设备拷贝，约 290 MB，只为测量）。acceptance 与 int8 **完全相同**（2.14），所以**草稿精度不是约束，草稿的字节才是** |
-| `PF_MTP_LAYER_W2` | 关 | 2-bit（0.375 B/w）草稿层存储：acc 2.14 → 1.75，只换 0.5 ms/cycle。**否决**：有损在读出端免费，在**递归**里会复利 |
-| `PF_MTP_HEAD_W4` | **开** | 给草稿一份**独立的有损 u4** LM head 副本，key 是私有单字节 key `mtp_head_w4_key_`——注册在 head 的 key 下会把**目标**的 decode 也切到 u4。每起草一个 token 读一次 head（int8 下每次 1.35 GB），0.625 vs 1.0625 B/weight 把 k=6 的草稿从 38.4 降到 30.4 ms/cycle，而所有试过的 prompt 上 acceptance 到小数点后两位不变 |
-| `PF_MTP_HEAD_W2` | 关 | 2-bit 草稿 head：精确算术、head 字节少 40%（k=4 草稿 18.9 → 17.4 ms/cycle），但这个 Q6_K head 的 2-bit 拟合代价是 **39.8% 相对 L2**，吃掉约 2% acceptance，端到端打平（32.4 vs 32.0 ms/token）。默认关 |
-| `PF_MTP_HEAD_SPLIT` | **关** | 把 795 MB 的 head 读出摊到两张卡：device 1 取上半行、写进 device 0 的**同一行** logits（`out[n] = w[n].h` 按行独立），argmax 仍在 device 0 上一次扫完。草稿 17.2 → 13.1 ms/cycle 确定性变快，端到端打平：u4 GEMV 的分解依赖 N，N 减半会在近平票上翻掉草稿的 argmax（p1 128 token 逐位相同，p0 acceptance −6%、p2 −8%；三个 prompt 净 −0.3%） |
+| `PF_MTP_LAYER_W2` | 关 | 2-bit（0.375 B/w）草稿层存储：acc 2.14 → 1.75，只换来约 4% 的 cycle 改善。**否决**：有损在读出端免费，在**递归**里会复利 |
+| `PF_MTP_HEAD_W4` | **开** | 给草稿一份**独立的有损 u4** LM head 副本，key 是私有单字节 key `mtp_head_w4_key_`——注册在 head 的 key 下会把**目标**的 decode 也切到 u4。每起草一个 token 读一次 head（int8 下每次 1.35 GB），0.625 vs 1.0625 B/weight 把 k=6 的草稿 cycle 耗时降低约 21%，而所有试过的 prompt 上 acceptance 到小数点后两位不变 |
+| `PF_MTP_HEAD_W2` | 关 | 2-bit 草稿 head：精确算术、head 字节少 40%（k=4 草稿 cycle 耗时降低约 8%），但这个 Q6_K head 的 2-bit 拟合代价是 **39.8% 相对 L2**，吃掉约 2% acceptance，端到端打平（30.86 vs 31.25 tok/s）。默认关 |
+| `PF_MTP_HEAD_SPLIT` | **关** | 把 795 MB 的 head 读出摊到两张卡：device 1 取上半行、写进 device 0 的**同一行** logits（`out[n] = w[n].h` 按行独立），argmax 仍在 device 0 上一次扫完。草稿 cycle 耗时降低约 24% 且结果确定，端到端打平：u4 GEMV 的分解依赖 N，N 减半会在近平票上翻掉草稿的 argmax（p1 128 token 逐位相同，p0 acceptance −6%、p2 −8%；三个 prompt 净 −0.3%） |
 | `PF_MTP_FORCE_INT8` | 关 | 强置 `PF_CB4=0 PF_K5=0`（A/B 用；历史上原生存储会在 verify 里每次都把张量展开回 int8，现在 `nat_gemm` 直接吃 k5/cb4/u4 平面；u4/int8 到 M=32，k5/cb4 到 M=13） |
 
 ⚠️ **`do_split` 规则：任何喂给原生存储 GEMV 的激活都必须用 `do_split=true` 量化。** u4/k5 GEMV 读的是
@@ -875,24 +958,24 @@ MTP 层的 plan 是手工构造的 5 个 call（`build_mtp_plan`，`spec/mtp.cpp
 
 ⚠️ **早期把 MTP 层整体降到 4 bit 的那个负结果**：这些张量是 Q6_K/Q8_0，通用 per-32 u4 打包在 Q6_K
 上要 2.6% 相对 L2（cos 0.9949、max|diff| 0.031 on `blk.64.nextn.eh_proj`，是 `PF_W4_ALL` 记录的 8
-倍误差），草稿便宜 3 倍（5.4 vs 16.9 ms）但 acceptance 崩到 0.11，净 83 vs 36 ms/token
+倍误差），草稿 cycle 耗时约为原来的 1/3，但 acceptance 崩到 0.11，净 **12.0 vs 27.8 tok/s**
 （`engine.cpp:3206-3214`）。原因不是精度而是**一次错草稿要赔掉整个 verify**。
 
 ### 12.4 草稿链
 
 * **MTP 的 attention split 是 `PF_MTP_SPLITS`，与 `PF_MD_SPLITS` 无关**。`--layer-map` 路径把
   `n_splits`/`dec_splits` 钉成 1（它的 split 路径是 opt-in），而草稿是单 token decode，正是 1-split
-  网格最糟的形状：`n_head` 个 workgroup 各循环整条 KV，128k 深度下 **2451 ms/cycle vs 183 ms**
-  `spec/mtp_state.h` 的 `mtp_splits`）。所以 `mtp_forward` 自己按 KV 长度推 split 数
+  网格最糟的形状：`n_head` 个 workgroup 各循环整条 KV，128k 深度下单 split 比正确 split 慢约 13x
+  （`spec/mtp_state.h` 的 `mtp_splits`）。所以 `mtp_forward` 自己按 KV 长度推 split 数
   （`min(max(ceil((pos0+n)/512), 1), mtp_splits)`，`spec/mtp.cpp:418-429`，即 prefill 用的
   ~512 键/split，上限 `mtp_splits`，默认 `kMaxDecSplits`），并自己分配几百 KB 的 partials
   （`max(mtp_splits, kMaxT*n_head) * (2+head_dim)`，只够这两种形状）。**短上下文与旧的单 split
   行为逐位一致**：固定 256-split 网格实测会降草稿的 acceptance（320-token prompt 上 1.27 vs 2.29
   per cycle），而没有 acceptance 可损失的普通 decode 用满上限正好。
-  128k 深度下草稿相位 2451 → **35.7 ms/cycle（68x）**。
+  128k 深度下草稿 cycle 耗时降低到约 **1/68（68x）**。
 * **设备常驻的草稿链**（`mtp_dev == 0`，默认）：head 的 argmax 直接落到 `d_mtp_tok_[step]`，下一步
   的 `mtp_concat` 通过新增的 `tok_dev` 参数从设备内存读它，于是一个 cycle 连续发出 k 个草稿，
-  省掉 k 次 sync + k 次 n_vocab float 的 D2H + k 次对 248320 个值的扫描，实测 **−1.2 ms/cycle**，
+  省掉 k 次 sync + k 次 n_vocab float 的 D2H + k 次对 248320 个值的扫描，实测 cycle 更短且
   输出逐字节相同（`spec/mtp.cpp:1155-1161`、`mtp.cpp:28-35`）。跨设备 `--mtp-device` 保留主机
   往返。
 * **`PF_MTP_ADAPT`（默认开）**：一个 cycle 接受 ≤1 个草稿（`j <= 1`）就把 draft 长度减 1，全接受
@@ -900,20 +983,19 @@ MTP 层的 plan 是手工构造的 5 个 call（`build_mtp_plan`，`spec/mtp.cpp
   无关）。**但它的收益符号随 prompt 变，所以两种设置都要测**（2026-10-09，三个 prompt，
   每格独立进程，`PF_PREFIX_CACHE=0`）：
 
-  | prompt | adapt | acc | cycle ms | ms/token |
-  |---|---|---:|---:|---:|
-  | code continuation | on | 2.08 | 99.0 | 36.4 |
-  | technical explanation | on | 1.84 | 100.5 | 39.2 |
-  | story opener | on | 0.84 | **88.8** | 52.5 |
-  | code continuation | off | 2.50 | 106.0 | 34.3 |
-  | technical explanation | off | 2.33 | 105.8 | 35.4 |
-  | story opener | off | 1.18 | 105.7 | 53.2 |
+  | prompt | adapt | acc | 吞吐 (tok/s) |
+  |---|---|---:|---:|
+  | code continuation | on | 2.08 | 27.47 |
+  | technical explanation | on | 1.84 | 25.51 |
+  | story opener | on | 0.84 | **19.05** |
+  | code continuation | off | 2.50 | 29.15 |
+  | technical explanation | off | 2.33 | 28.25 |
+  | story opener | off | 1.18 | 18.80 |
 
-  关掉时 cycle 在三个 prompt 上**恒定 ~106 ms**（`draft` 17.5、`verify` 87.0-87.2、
-  `commit`+`rollback` 1.2），而加速比横跨 1.33x-1.96x——**引擎没有任何差异，差的只是
-  NextN 头猜对几个 token**。开着时 acceptance 塌掉的 story prompt 得到更便宜的 cycle
-  （88.8 ms，因为要 verify 的行更少），但两个高 acceptance prompt 净亏 5-6 ms/token，
-  第三个打平。此前文档把它记成无条件获益（42.0 → 38.7 / 27.5 ms/token），那是**从一对
+  关掉时 cycle 在三个 prompt 上几乎恒定（`draft`、`verify`、`commit`+`rollback` 的占比相同），
+  而加速比横跨 1.33x-1.96x——**引擎没有任何差异，差的只是 NextN 头猜对几个 token**。开着时
+  acceptance 塌掉的 story prompt 得到更便宜的 cycle（因为要 verify 的行更少），但两个高
+  acceptance prompt 的吞吐净降约 6-10%，第三个打平。此前文档把它记成无条件获益，那是**从一对
   prompt 过度推广**的。
 * **`PF_MTP_LAYER_EXACT` 的一个陷阱**：`exact` 判定**不能**做成函数内 `static`，否则它会锁住第一次
   调用（MTP prefill 的 `n = 13`）的 `ci`/`M`，之后每次都错——这个探针就是这样一度读到 acc = 0
@@ -928,7 +1010,7 @@ MTP 层的 plan 是手工构造的 5 个 call（`build_mtp_plan`，`spec/mtp.cpp
 * verify 现在是**录制的 command graph**（`build_md_verify_graphs`，`graph.cpp:1550-1661`），
   相位切分与 decode 完全相同（`md_dec_` 的同一段代码）：形状固定（`k+1` 行）、每个 cycle 变化的
   东西（token、位置、slot、`n_real`、KV page 表、递归状态快照槽表）全在 kernel 内从 USM 读，所以
-  它是"形状固定"而不是"状态固定"的载荷。k=6 时 −3.7 ms/cycle，输出逐字节相同。
+  它是"形状固定"而不是"状态固定"的载荷。k=6 时 cycle 耗时降低约 4%，输出逐字节相同。
   直接重放是每 cycle 约 **810** 次 SYCL 提交（`PF_MTP_SUBMIT`：86 ms 的 pass 里 82 ms 花在主机
   提交上）。
 * 两个必须**检查而不是假设**的可录性守卫：
@@ -989,62 +1071,62 @@ MTP 层的 plan 是手工构造的 5 个 call（`build_mtp_plan`，`spec/mtp.cpp
 "有链无状态"（`pc_admit` 只恢复到**有状态**的最深边界，所以这种节点下次根本接不上）变成带递归状态
 检查点的可续接命中。改动前那两个节点是既不可续接、又是在 KV 写完之前发布的。
 
-普通 `gen` 的 `generate_impl` 直接分配 KV 块，不用前缀缓存；若贪心请求被分流到
+普通 `gen` 的 `generate_impl` 直接分配 KV 块，不用前缀缓存；若贪心请求被分流到通用
 `generate_mtp`，CLI 与启用了 `PF_MTP_SERVER=1` 的服务端 MTP 路径都会准入、逐批提交，
 并在退出时用 `pc_retire` 归还已缓存块的 pin。服务端的 MTP 分支走 `engine::generate_spec`：
 架构声明了 `mtp_generate` 钩子（`spec.mtp_owned`，qwen4exp 的 NextN）就调用架构自己的
 draft/verify 循环，否则回落 `generate()`；通用 `generate_mtp` 现在只在 `spec.mtp` 为真时进入，
-模型自有 forward 不会误入。DFlash 不准入目标的前缀缓存，
-因为其草稿环尚无对应的已恢复状态。
+模型自有 forward 不会误入。模型自有 `q4_mtp_generate`（§12.10）走自己的 chunked prompt
+prefill/residual capture 与 draft staging，不复用这里的 `pc_admit`/`pc_commit` 前缀缓存流程。
+DFlash 不准入目标的前缀缓存，因为其草稿环尚无对应的已恢复状态。
 
 ### 12.7 cycle 的时间分解，以及 2x 是 acceptance 决定的
 
 27B / 2x A770、`--layer-map 0-31:gpu.0,32-63:gpu.1`、`k=4`（`PF_MTP_TIME` 的相计时）：
 
-| 相 | ms/cycle | 说明 |
+| 相 | 占 cycle | 说明 |
 |---|---:|---|
-| draft | 19.0 | 4 步 × 1.25 GB @ 263-297 GB/s —— 就是它的字节下限 |
-| verify | 85.0 | 70.7（M=1 等价的那一遍）+ 4.2 / 额外行 |
-| commit + rollback + emit | 1.2 | |
-| **普通 decode** | **69.1** | 在自身结构下限（17.5 GB @ 325 GB/s + ~13 ms 非 GEMV）的 3% 以内 |
+| draft | 18% | 4 步 × 1.25 GB @ 263-297 GB/s —— 就是它的字节下限 |
+| verify | 81% | M=1 等价的那一遍 + 额外行 |
+| commit + rollback + emit | 1% | |
+| **普通 decode** | **约为 cycle 的 66%** | 在自身结构下限（17.5 GB @ 325 GB/s + 非 GEMV 部分）的 3% 以内 |
 
-所以 `X = cycle - plain = 36 ms` 的一半是草稿字节、一半是 verify 的额外行，而两个大额固定成本在比
-值里互相抵消。
+所以 `cycle - plain` 的一半是草稿字节、一半是 verify 的额外行，而两个大额固定成本在比值里互相抵消。
 
 **加速比由 acceptance 上限**：`speedup = n * T_plain / (T_plain + X)`，`n = 1 + 接受的草稿数`。
 `PF_MTP_STEPS=1` 给出的 `reach[j] = 75/53/37/28/15/6 %`（k=6）是一条干净的几何衰减
 **p ≈ 0.70**，**没有 step-0 崩塌**——说明草稿的隐状态是对的，衰减来自 MTP 层自身的精度，而精度又已
 被 `PF_MTP_LAYER_EXACT` 证明不是可动的杠杆。
 
-**2026-10-09 重测**（每格独立进程，`PF_PREFIX_CACHE=0`，普通 decode **67-70 ms/token**，
-用两次生成长度相减抵消 27B 加载——直接计 wall clock 会把 ~80 s 加载摊进 128 token
-得到 690 ms/token 的 10 倍错误）：
+**2026-10-09 重测**（每格独立进程，`PF_PREFIX_CACHE=0`，普通 decode **14.3-14.9 tok/s**，
+用两次生成长度相减抵消 27B 加载——直接计 wall clock 会把 ~80 s 加载摊进 128 token，
+使每 token 成本高估约 10 倍）：
 
-| prompt | acc | cycle ms | ms/token | 加速比 |
-|---|---:|---:|---:|---:|
-| code continuation | 2.50 | 106.0 | 34.3 | 1.96x |
-| technical explanation | 2.33 | 105.8 | 35.4 | 1.90x |
-| story opener | 1.18 | 105.7 | 53.2 | 1.33x |
+| prompt | acc | 吞吐 (tok/s) | 加速比 |
+|---|---:|---:|---:|
+| code continuation | 2.50 | 29.15 | 1.96x |
+| technical explanation | 2.33 | 28.25 | 1.90x |
+| story opener | 1.18 | 18.80 | 1.33x |
 
-（`PF_MTP_ADAPT=0` 口径；默认开启时见 §12.4 的对照表。）**cycle 恒定而加速比不恒定**
+（`PF_MTP_ADAPT=0` 口径；默认开启时见 §12.4 的对照表。）**cycle 成本恒定而加速比不恒定**
 ——见 `AGENTS.md` *MTP* 段。注意这批 acceptance **低于**本节此前记录的
 2.16x/1.97x/1.35x 那一组，因为那一组是 `PF_MTP_ADAPT=0` 下更早的一次运行，且 acc
 2.50/2.33/1.18 与当时记录的 2.78/2.25/1.18 同量级——**差异来自 prompt 与 k 的选择，
-不是回归**：cycle 成本（verify 87 ms、draft 17.5 ms）与历史记录一致。故事开头的天花板
+不是回归**：cycle 成本结构（verify 占主导、draft 次之）与历史记录一致。故事开头的天花板
 就是 `n = 1 + acc = 2.18`。k 的扫描（`main.cpp:253-259`，带 u4 草稿头，两个 prompt）给出
-k=2/3/4/5/6/8 → 40.2/38.1/38.1/39.0/40.6/47.6 与 k=3/4/6/8 → 41.1/40.8/43.1/52.7 ms/token，
-每个多一个草稿约 5.4 ms、每多一个 verify 行约 5.7 ms，而 k>4 的边际 acceptance 只有 0.1-0.2 ——
-所以裸 `--mtp` 的默认值是 k=4。
+k=2/3/4/5/6/8 → **24.9/26.2/26.2/25.6/24.6/21.0 tok/s** 与 k=3/4/6/8 →
+**24.3/24.5/23.2/19.0 tok/s**，每个多一个草稿或 verify 行都有固定的 cycle 开销，而 k>4 的
+边际 acceptance 只有 0.1-0.2 ——所以裸 `--mtp` 的默认值是 k=4。
 
-**MTP 不与批处理复合**，所以 server 默认走调度器：一个批式 decode step 实测
-`59.0 + 10.7 ms/行`（N=1/2/4/8 → 70.0/81.6/99.7/145.5 ms 拟合），而 MTP 每个
-（`1+acc`）个输出 token 付 `k+1` 行（实测 acc 1.49 时是 **2.0 行/token**，普通 decode 是 1.0），
-两条路付的是同样的每行成本，于是模型化地 `S=1/2/4/8` 时 plain 是 69.7/40.2/25.5/18.1 ms/token 而
-MTP 是 50.4/36.0/28.8/25.1：`S<=2` 赢、`S>=4` 输（`server.cpp:282-304`）。`server.cpp` 的
+**MTP 不与批处理复合**，所以 server 默认走调度器：一个批式 decode step 的吞吐随 N 拟合为
+N=1/2/4/8 → **14.3/24.5/40.1/55.0 tok/s**，而 MTP 每个（`1+acc`）个输出 token 付 `k+1` 行
+（实测 acc 1.49 时是 **2.0 行/token**，普通 decode 是 1.0），两条路付的是同样的每行成本，
+于是模型化地 `S=1/2/4/8` 时 plain 是 **14.35/24.88/39.22/55.25 tok/s** 而 MTP 是
+**19.84/27.78/34.72/39.84 tok/s**：`S<=2` 赢、`S>=4` 输（`server.cpp:282-304`）。`server.cpp` 的
 `mtp_direct` 因此默认**不**把 greedy 请求路由进单序列 MTP 循环（那样会让整个生成期占住 engine 并
 串行化一切：8 个并发 greedy 128-token 请求，MTP 17.5 tok/s vs 走调度器 55.0），
-`PF_MTP_SERVER=1` 恢复旧路由。MTP 剩下的价值是**单请求延迟**：同一 server、同一 prompt、同一
-greedy 设置，68.6 → **45.5 ms/token = 1.51x**（accept-argmax 修复前是 58.3 / 1.18x）。
+`PF_MTP_SERVER=1` 恢复旧路由。MTP 剩下的价值是**单请求吞吐**：同一 server、同一 prompt、同一
+greedy 设置，**14.58 → 21.98 tok/s = 1.51x**（accept-argmax 修复前是 **17.15 tok/s / 1.18x**）。
 
 **三个必须写下来的测量陷阱**：
 
@@ -1072,10 +1154,9 @@ greedy 设置，68.6 → **45.5 ms/token = 1.51x**（accept-argmax 修复前是 
 
 草稿只需要 head 的 argmax，却读了全部 248320 行。`mtp_cand_launch` 从目标刚产出的分布里收集候选集
 （`ids[0]` 恒为那一行的精确 argmax，所以**同一行**上的受限 argmax 与全扫逐位相同），`mtp_gather_launch`
-只在候选行上算 head，`mtp_gather_argmax_launch` 取 argmax。**数值精确，机制成立**，草稿 19.1 →
-10.9 ms/cycle。但候选集只有 **25/17/7 %** 的概率包含**下一步**的 argmax（margin 8），即便 16384 行
-（词表的 7%）也只有 81/77/83 %——分布一步之内跑得太远。净：一个 prompt 43.4 → 42.9 ms/token，另一个
-48.4 → 50.4。**默认关**；`PF_MTP_CANDSRC=1` 从草稿自己的第一步播种（默认）、`=0` 从 verify 的
+只在候选行上算 head，`mtp_gather_argmax_launch` 取 argmax。**数值精确，机制成立**，草稿 cycle 耗时降低约 43%。但候选集只有 **25/17/7 %** 的概率包含
+**下一步**的 argmax（margin 8），即便 16384 行（词表的 7%）也只有 81/77/83 %——分布一步之内跑得
+太远。净：一个 prompt **23.04 → 23.31 tok/s**，另一个 **20.66 → 19.84 tok/s**。**默认关**；`PF_MTP_CANDSRC=1` 从草稿自己的第一步播种（默认）、`=0` 从 verify 的
 bonus 行播种，`PF_MTP_CANDDBG=1` 打印逐步命中率，`PF_MTP_CANDV=1` 额外回传选中候选的 logit。
 
 ### 12.9 MTP 环境变量
@@ -1098,6 +1179,82 @@ bonus 行播种，`PF_MTP_CANDDBG=1` 打印逐步命中率，`PF_MTP_CANDV=1` �
   `PF_MTP_HDUMPS`、`PF_MTP_MEM`、`PF_MTP_EXACT_CALL`/`PF_MTP_EXACT_DEBUG`、
   `PF_MTP_AUTOTEST`/`PF_MTP_DRAFTTEST`/`PF_MTP_DIAG`、`PF_MTP_LSTAT`、以及全局的
   `PF_HOSTPROF` / `PF_LAUNCHCNT`。
+* qwen4exp 模型自有路径的 `PF_Q4_MTP_*`（K、CHAIN、COMMIT_BATCH、EH_SHARED、QSA、CAP、CACHE、
+  HEAD_SPLIT、Q8MOE、I8GEMV、SELFTEST…）、`PF_QSA_*` 与 `PF_Q4_VERIFY_*` 见 §12.10 与
+  `AGENTS.md#environment-variables`。
+
+### 12.10 qwen4exp 模型自有 MTP（`spec.mtp_owned`，`--mtp`）
+
+qwen4exp 35B 的 bundled `blk.<n_layer>.nextn.*` 块由 loader 绑到
+`qwen4exp_model_extras::draft_layer`（不在 `m.layers`，`hp.n_layer` 不变）；profile 声明
+`spec.mtp_owned=true, spec.mtp=false`，`policy.mtp_k=4` 是推荐默认。路径是
+`arch_ops::mtp_generate` → `q4_mtp_generate`（`src/engine/arch/qwen4exp/mtp.cpp`），不复用通用
+`generate_mtp`/`seg_plan`/通用 `mtp` 缓冲。`--mtp [N]` 显式选择（CLI `gen` 设置
+`PF_Q4_MTP_DRAFT=1`；有 N 时设 `PF_Q4_MTP_K=N`），`PF_Q4_MTP_DRAFT_FILE=<mtp-*.gguf>` 可选
+更锐利的 Q8_0 sidecar；`PF_Q4_MTP_K` / profile 默认 4，实际 clamp 到 1..8（n=k+1 ≤
+`kMaxVerifyRows=9`）。引擎不自动开启 `spec.mtp_owned`。`PF_MTP_SERVER=1` 且单 greedy 选择
+（`mtp_direct`，还需引擎 `mtp_on`，即通过共享的多设备 oneDNN 门控与
+`PF_Q4_MTP_DRAFT`）时 server 经 `engine::generate_spec` 进入此循环；调度器的 `prefill_text`/
+`decode_batch` 不 draft，仍走普通路径。CPU、guided、无 draft 块/`PF_Q4_MTP_DRAFT` 关或初始化
+失败时打印原因并回退 `engine::generate`（模型 profile 的 `spec.why` 记录该 opt-in 与测量边界）。
+
+**prompt prefill 与 draft KV staging。** `q4_mtp_generate` 先跑模型自己的 chunked prefill 并
+捕获每个 prompt 位置的 trunk HC residual（`PF_Q4_MTP_CHUNKED_PREFILL=1` 默认；mode-2 的
+`kMaxT` 倍数、内部 1024 chunk，末尾 `<kMaxT` 走 mode-1；`=0` 恢复旧的逐 token decode capture，
+在 near-tie 上与 plain prefill 不同且慢）。随后初始化或复用 draft 权重，并把 prompt 的 draft KV
+批量写入私有 f16 ring：`PF_Q4_MTP_COMMIT_BATCH` 默认 16（`PF_Q4_MTP_BIG_BATCH=0` 限制 8，
+几何不满足回退 8/2/逐 token，`0/1` 回退逐 token），批量直接走 M 行 verify 核
+（`q4_verify_i8_gemv_launch` 等，M=16 arm）。`PF_Q4_MTP_EH_SHARED=1`（默认）只跨 PCIe 传紧凑
+`[T][n_embd] enorm + [T*hc][n_embd] hnorm*hprev`（40 KB/token 对 64），
+`q4_mtp_eh_quant_launch` 按 verify GEMV 的精确量化（`lmax/127`、零组 scale=1、`inv=1/sc`）量化，
+`q4_mtp_eh_batch_launch` 复刻 SG16/C=2 的累加/归约顺序，使 draft KV 与旧 2-token 路径**逐位相同**；
+`=0` 回到重复 cat 的路径。commit 使用 ping-pong pinned cat/info 槽
+（`PF_Q4_MTP_COMMIT_PIPE=1`）避免逐 token 等队列，`PF_Q4_MTP_STAGE_PROF=1/2` 可拆 host/enq 阶段。
+
+**draft step 与 head。** draft 块在 draft 设备（`PF_Q4_MTP_GPU_DEV`，默认 1）上用
+`q4_mtp_cat_launch` 从设备端 `st.res` 与 pinned 的 `enorm(emb(tok))` 行组装 cat（不再每步做
+residual D2H/H2D + host cat）；固定形状 draft block 按 attention split 数 `nsp` 录成 SYCL
+command graph（`PF_Q4_MTP_CHAIN`/`PF_Q4_MTP_CHAIN_GRAPH`，默认开；捕获失败退回直接 device-input
+launch），回放前以 graph copy node 读 pinned pos/token/8 KiB enorm 行。权重与 scratch 缓存在
+`qwen4exp_state::q4_mtp_gpu` 跨请求复用（key：sidecar 路径/几何/device/i8 设置，
+`PF_Q4_MTP_CACHE=0` 禁缓存；cap 不在 key 里），下一次请求只重置可变 KV ring/step 元数据。
+draft 的 LM head 复用 `policy.head_split` 的两卡半 store + 各卡本地 `mtp_argmax_launch`，host
+按严格 `>`/最小下标合并（`PF_Q4_MTP_HEAD_SPLIT=0` 单卡）；Q8_0 sidecar 路由专家走量化激活 +
+native-block dp4a（`PF_Q4_MTP_Q8MOE`），dense draft 可上传 grouped-int8 平面
+（`PF_Q4_MTP_I8GEMV`）。draft 私有 f16 KV ring 默认无上限、由 `mtp_ring_ensure` 按需增长
+（显式 `PF_Q4_MTP_CAP>0` 是硬上限，超限打印并回退 plain）：只重分配 ring+identity table、
+保留缓存权重、清掉 draft graph 并更新显存记账；分配失败同样回退 plain decode。
+
+**verify 与接受/回滚。** 每 cycle draft k 个候选后，`q4_mtp_verify` 调
+`q4_forward(mode=2, n=k+1, with_head=false)`：`q4_verify_on_` 令专家与稠密投影走 decode 形状的
+M 行核、GDN/attention 走 `PF_Q4_VERIFY_FUSE` 融合核（03 §15.4），forward 先把最终残差交回
+device 0，再由 verify head 用 `i8_grp_gemv_rows_multi_launch` 一次读共享 int8 LM head 算全部行
+（可两卡按 `policy.head_split` 分半，host 合并每行部分 argmax），一次 `mtp_argmax_launch` 批量求
+n 行 argmax 并一次 D2H（`PF_Q4_MTP_HEAD_BATCH`/`_HEAD_SPLIT`/`_ARGMAX_BATCH` 可 A/B）。
+接受判据是 `target_argmax(row j) == cand[j+1]` 的连续前缀；部分接受时 `q4_mtp_rollback(j)`
+恢复 GDN slot、合并连续 conv 窗口并重建 PLE host history，`qsa_mtp_verify_rollback(j+1)` 恢复每层
+QSA pre-ring 并重放 accepted 行的 raw keys。verify 前保存每层 GDN/conv 快照、conv 窗口与 PLE
+history；`PF_Q4_MTP_FORCE_REJECT` / `SELFTEST` / `STATECMP` 是对拍与质量门。
+
+**QSA：2048 以下 dense，以上 sparse。** `q4_mtp_generate` 以
+`nprompt + max_tokens + k + 4 <= idx_top_k (2048)` 判定：满足时关闭 QSA（dense 与 selector
+数学等价且无 indexer 状态），超过时打开 QSA（设备 selector/indexer；verify 的
+`pc_active=1 + mtp_dt=1` 允许 `pf_sel_dev` 路径，需求为 false 时仍走 update-only 保持 indexer
+状态）。`PF_Q4_MTP_QSA=1` 强制 QSA，`=0` 或 `PF_Q4_NOQSA=1` 强制 dense。部分接受回滚 indexer
+ring；`PF_Q4_MTP_SELFTEST` 额外保存/恢复整个 QSA slot 状态。若 QSA 设备 selector 不可用
+（`PF_QSA_PF_SEL_DEV=0`、`pf_staged` staged pool、`head_dim != 256`、不支持的 KV dtype），打印
+原因并回退 `engine::generate`。因此旧的"qwen4exp MTP 默认 dense"不再成立：默认是**按 2048
+预算切换**。
+
+**缓冲与失败回退。** verify/rollback 缓冲由 `mtp_verify_ensure(rows)` 按本次请求的 `k+1` 行
+惰性分配（`qsave` n 行、GDN 快照 n-1 行；ceiling `kMaxVerifyRows=9`，k=4 只分配 5 行相关缓冲，
+M=16 仅用于 staging）。扩容只重分配 verify 区并保留权重/KV ring。初始化阶段（draft/ring/verify
+缓冲）失败、QSA device selector 不可用或 prompt residual 非有限时打印一行并回退普通
+`engine::generate`，不留下半启用状态。只有 35B 文件带 bundled `blk.40` NextN（或提供
+sidecar）；104 GiB 文件没有可绑定的 draft 块（`has_draft=false`），`--mtp` 仍回退 plain。
+引擎侧通用 MTP 缓冲只在 `spec.mtp` 或 DFlash 时分配，模型自有路径不占那部分显存。完整实测/
+分阶段数字与历史取舍见 [18-qwen4exp.md §7](18-qwen4exp.md) 与 [PERFORMANCE.md](../PERFORMANCE.md)；
+kernel 细节见 [03-kernels.md §15.4](03-kernels.md)。
 
 ---
 
@@ -1139,9 +1296,18 @@ bonus 行播种，`PF_MTP_CANDDBG=1` 打印逐步命中率，`PF_MTP_CANDV=1` �
 * **decode 的 plan 桶**：旧集合是 `{1,2,4,8,16}` 且向上取整（9 行算 16 行，>16 行不算）；
   现在 `tb ∈ 1..kMaxB` 每个行数一个桶，恰好算 `n_rows` 行。
 * **`d_segs_dec`**：曾分配 1024 个 segment 但没有任何读写点，已删除。
-* **MTP 的 `PF_MTP_ARGMAX_CPU`**：主机扫描曾是 verify 的 24%（33.7 ms/cycle），设备
-  `mtp_argmax_launch` 取代它（1.2 ms/cycle）；该环境变量已不存在。
+* **MTP 的 `PF_MTP_ARGMAX_CPU`**：主机扫描曾占 verify 的 24%，设备 `mtp_argmax_launch`
+  取代它（快 28x）；该环境变量已不存在。
 * **`nat_gemm_launch` 的 M<=13**：默认 `PF_NAT_BIG_ALL=1` 时 u4/k5/cb4/int8 都有 M=14..32 的 big 路径（`=0` 恢复旧集合，k5/cb4 停在 13）。
 * **`PF_MTP_DEV` 的旧分配**：MTP 缓冲的 `[layer][slot]` stride 曾用 `kMaxB` 而不是
   `state_slots_`，在 ceiling 从 16 提到 32 后越界（USM copy 在 enqueue 处 SIGSEGV）；
   现在所有 stride 都用 `state_slots_`（§13 不变量）。
+* **qwen4exp MTP 曾记为"dense by default"**：早期 2048 键预算内/外都按 dense 描述；现在按
+  `prompt + max_tokens + k + 4 <= idx_top_k` 自动切 dense/QSA（上方 §12.10），超过 2048 用设备
+  selector，部分接受回滚 indexer ring；draft ring 也从默认 65536 上限改为无上限按需增长，
+  staging 从逐 token/8 位扩到默认 16 位 + 精确 compact eh_proj，verify 缓冲按请求 k+1 行惰性
+  分配。
+* **qwen4exp 稠密 decode 图的 QSA pending 只刷新一次**：旧图路径在 `qsa_flush` 清 active 后
+  不再重新进入 `qsa_attention`，短 prompt 生成跨过 2048 时 host pool 停在第一个 decode token；
+  现在 `q4_dec_prologue` 每次稠密回放重新激活 pending（§6.5）。稀疏 QSA decode 图也从回退直接
+  路径变为 `qsa_dyn_info` copy node + 固定网格录制（`PF_Q4_DEC_GRAPH_SPARSE` 默认开）。

@@ -103,6 +103,15 @@ fp32 scale，M=1 解码直接读，见 §5.2）、`w_raw`（原始 GGUF 字节�
 | | `gu_tile` / `dn_tile` | banked prefill expert GEMM | 每卡实测的 gate/up 与 down M（0 = 代价模型） |
 | | `w4_qfuse` | 窄 dense GEMV | 把 M=1 的激活量化融进 u4 GEMV（Arc 140V 默认开） |
 | | `sb128` | `moe.cpp` 的 `moe_grp_go`（decode） | 分组 dp4a expert GEMM 用 128-byte superblock 读取（Q4_K decode；默认关，`PF_MOE_SB128` 是 A/B） |
+| | `cfg_dec_multi` | `moe.cpp` 的 `moe_grp_go`（multi-pair decode） | 多对路由的 decode tile（A770 62 = 两行 HLOAD；0/其它回落单行；`PF_MOE_CFG_DEC_MULTI`） |
+| | `guq5_hload` | `moe.cpp` 的 Q5_K gate/up FUSE 分支 | raw Q5_K gate/up 将 superblock 提到寄存器（FUSE=2 HLOAD；A770 1，`PF_Q4_GUQ5_HLOAD`） |
+| | `q5_dp4a` / `q5_dp4a_bm` / `q5_dp4a_bn` | `moe_q5_dp4a.cpp` | raw Q5_K gate/up+down 的 DP4A 分块 prefill（A770 1/64/128；Iris/140V 0/32/256；env `PF_MOE_Q5_DP4A[_BM|_BN]`） |
+| | `q6_dp4a` | `moe_q6_dp4a.cpp` | raw Q6_K down 的 DP4A 分块 prefill（A770 1；行 BM/BN 复用 `q5_dp4a_*`；env `PF_MOE_Q6_DP4A`） |
+| | `u4_fuse` | `moe_grp_u4_fused_launch` | 融合 u4/cb4 gate+up prefill（A770 1；env `PF_MOE_U4_FUSE`，逐位等同两次发射） |
+| | `gu_siluq_wg` | fused u4/cb4 decode gate/up+silu+quant | 工作组宽度（A770 1024，Iris/140V 512；`PF_Q4_GUQ_WG`） |
+| | `vfy_gu_ord` | `expert.cpp` 的 CSR 对序 u4 gate/up | MTP verify 按 pair-major CSR 网格发射（A770 1；`PF_Q4_VERIFY_GU_ORD`） |
+| | `vfy_shared_gu_nc` / `vfy_shared_dn_nc` | `q4_verify.cpp` | verify shared gate/up 与 down 的每工作组列数（A770 8/32，其它 0 = 不启用；`PF_Q4_VFY_SHARED_GU_NC`/`_DN_NC`） |
+| `decode.*` | `verify_sg` / `vfy_hc_up` | `q4_verify.cpp` / `forward.cpp` | MTP verify grouped-int8 子组宽（A770 16，Iris/140V/未知 8；SG16 与 SG8 逐位相同；`PF_Q4_VERIFY_SG`）/ verify HC up+mix+inject 融合（A770 1；`PF_Q4_VFY_HC_UP`） |
 | `attn.*` | `vec` / `dec_group` | `gpu/kernels/attn.cpp` | 向量化经典 kernel / 分组 decode kernel 的默认（后者两卡都是 off，但理由相反，见 §7.4） |
 | | `xmx` / `xmx_min_keys` | `attn_xmx.cpp` | oneDNN prefill attention 开关与键数门槛 |
 | | `xmx_gather_red` / `xmx_gather_red_max` | `attn_xmx.cpp` | gather 一级 max 归约的工作组数与上限 |
@@ -110,6 +119,7 @@ fp32 scale，M=1 解码直接读，见 §5.2）、`w_raw`（原始 GGUF 字节�
 | | `vit_tile` | `vit.cpp` 的 `vit_attn_launch` | 视觉塔 attention tile（70 = ILP 48/32/1024 SG16；0 = 512 线程回退） |
 | | `dflash_slices` | `dflash.cpp` 的 `df_topk_launch` | DFlash2 top-k 每行 slice 数（默认 8） |
 | | `split_keys` | `graph.cpp`（`PF_ATTN_SPLIT_KEYS` 的默认值来源） | prefill attention 每个 split 的键数 |
+| | `qsa_dec_nsp` / `qsa_topk_single_max_pools` | `qsa.cpp` 与 `engine/arch/qwen4exp/qsa.cpp` | QSA 稀疏 decode split 数（A770 96；0 = 旧 `dec_splits` 推导；`PF_QSA_DEC_NSP`）/ 单工作组 top-k 的 pool 数上限（A770 32768 = 128k 深度；`PF_QSA_TOPK_SINGLE_MAX`） |
 | `wt.*` | `w4` / `k5` / `cb4` | `engine.cpp` | 原生 u4 / 5-bit / codebook 存储的默认 |
 | | `dp4a` / `gemm_dnnl` / `nat_gemm` | `engine.cpp` / `dnnl_gemm.cpp` | int8 GEMM、oneDNN prefill GEMM、批量原生 GEMM 的每卡默认 |
 | | `dpas_in_gemm` | `dnnl_gemm.cpp` | 手写 ESIMD DPAS GEMM 的开关（实测 37x 慢，默认关） |
@@ -173,6 +183,10 @@ nsp 64/128/144/160/168/176 → 3.05/2.18/1.75/1.70/1.74/2.68 ms 等）。`iris_x
 | `PF_MOE_CFG` / `PF_MOE_CFG_DOWN` / `PF_MOE_CFG_DEC` | profile `moe.cfg_gate`/`cfg_down`/`cfg_dec` (43/43/0) | 分组 expert GEMM 的 tile case；`_DEC` 的 0 = auto |
 | `PF_MOE_FLAT` / `PF_MOE_FLAT_DEC` | profile `moe.flat`/`flat_dec` (1/0) | 行 tile 放进 grid（prefill / decode） |
 | `PF_MOE_DP4A` / `PF_MOE_DP4A_DEC` | profile `moe.dp4a`/`dp4a_dec` (1/1) | 分组 dp4a expert GEMM（prefill / decode） |
+| `PF_MOE_CFG_DEC_MULTI` / `PF_Q4_GUQ5_HLOAD` | profile `moe.cfg_dec_multi` (62) / `moe.guq5_hload` (1) | 多对 decode 的两行 HLOAD tile / Q5_K gate/up FUSE2 superblock hoist |
+| `PF_MOE_Q5_DP4A` / `_BM` / `_BN` / `PF_MOE_Q6_DP4A` / `PF_MOE_U4_FUSE` | profile `moe.q5_dp4a*` / `q6_dp4a` / `u4_fuse`（A770 1/64/128、1、1） | raw Q5_K/Q6_K 分块 DP4A prefill 与融合 u4/cb4 gate+up（§5.11） |
+| `PF_Q4_VERIFY_GU_ORD` / `PF_Q4_VERIFY_RTQ` / `PF_Q4_VERIFY_FUSE` / `PF_Q4_VERIFY_SG` | profile `moe.vfy_gu_ord` (1) / 1 / 1 / `decode.verify_sg` (16) | MTP verify 的 CSR 对序、router logits 量化折叠、GDN/attention M 行融合与 SG16 几何（§5.11、§15） |
+| `PF_QSA_DIRECT` / `PF_QSA_SEL_DEV` / `PF_QSA_PF_SEL_DEV` / `PF_QSA_TOPK_PAR` | 1 / 自动（`sel_dev_depth`） / 1 / 1 | QSA 直接稀疏 attention、设备 decode/prefill 选择器与 top-k 形式（§5.11、§7.5） |
 | `PF_Q4_PF_WMIN` | profile `moe.pf_wmin` (24)；`-1` = profile | qwen4exp 两遍 prefill 的最小 workspace |
 | `PF_W4_GEMM_MAXM` / `PF_W4_GEMM_U` / `PF_W4_GEMM_TN` | 1 / 1 / 0 | 旧版 `w4_gemm_launch` 的 A/B（§5.8 末尾） |
 | `PF_NAT` | on | 关掉 `nat_gemm_launch`（§5.8） |
@@ -383,8 +397,8 @@ launch。** GDN 的 `ssm_alpha` / `ssm_beta` 是两个同 K、同量化激活的
   们放在主机栈上，设备侧解引用读到的是零——一个看起来完全正常、**静默为空**的 GEMV，实测还"快"了
   1.9 ms。按值拷贝才会进 kernel 参数 blob。
 * 默认开（`graph.cpp:708` 的 `PF_NOFUSE` 关掉、`PF_FUSEDBG=1` 打 trace）。它用的是 M=1 GEMV 的
-  累加顺序而非 `nat_gemm` 的，所以会重排 emit 流的接受率：一个 prompt 上 1.64 → 1.53，另两个不变
-  （`-1.1 … +0.9 ms/token`）。
+  累加顺序而非 `nat_gemm` 的，所以会重排 emit 流的接受率：一个 prompt 上 1.64 → 1.53，另两个不变；
+  端到端吞吐影响很小。
 
 **`i8_grp_quant_gemv_launch`（`w4_gemv.cpp`）—— M=1 decode 的“量化 + 整组 GEMV”一次 launch。**
 Qwen2-VL 这类窄 decoder 的每 call 成本主要是 kernel **数量**而不是字节：`n_embd=896` 时多数投影
@@ -480,7 +494,7 @@ residual 的 epilogue 在同一个 kernel 内完成，`M <= 13` 时取代 `gemm_
 > 原生路径的率**随 M 单调下降**，而 oneDNN 的 int8 matmul 在 LM head 的形状（M=16，508 MB）
 > 上稳在 ~110 GB/s——**两者正好在 M=13 附近交叉**。这条交叉线是**通用** dense 路径的边界：把每个
 > 格式都扩到 32 被实现过、逐位精确（每个 M、每个格式都 `ok=1 maxdiff=0.0000`），但**每字节慢
-> 2-6 倍**，N=32 的 decode 步从 191.96 变成 210.34 ms/step，所以那个通用扩展被撤回。
+> 2-6 倍**，N=32 批量 decode 的吞吐从 **166.7 降到 152.1 tok/s**，所以那个通用扩展被撤回。
 >
 > **现在的例外是窄的、有明确形状的**：`nat_gemm_big` 覆盖 14/16/20/24/28/32，`C=1`、`APAD=32`，默认（`PF_NAT_BIG_ALL=1`）u4/k5/cb4/grouped int8 四种存储都实例化；`=0` 时只有 u4/int8（旧路径），k5/cb4 在 `M>13` 回落 oneDNN 的 expand + int8 primitive。它服务 banked 路由专家的 32-row prefill tile（`graph.cpp:2874-2884` 的 `gemm_w4` M=32）与当前默认的密集 batched decode 大 M 段，不是“所有格式都能扩到 32”的通用开关。逐位精确但更慢的通用开关仍然是不该存在的开关。
 
@@ -587,10 +601,12 @@ tile：单 token 用 M=1、批量用 M=2（`PF_MOE_CFG_DEC`，0 = auto）。
 设计讨论、其余 MoE kernel（router / CSR / reduce）、ncmoe 切分与三级专家缓存见
 [design/15-moe-ncmoe.md §3.4](15-moe-ncmoe.md)。
 
-### 5.11 qwen4exp：HC / PLE / 专家 down / Q8_0 / router
+### 5.11 qwen4exp：HC / PLE / 路由专家 / QSA / MTP kernel
 
-qwen4exp 新增的逐层 kernel 很少：GDN、attention 和原生权重 GEMV 全部复用上面的 launcher；
-新代码集中在 `src/backend/gpu/kernels/q4exp.cpp` 与 `src/backend/cpu/kernels/q4exp.cpp`。
+qwen4exp 的 GDN、attention 与原生权重 GEMV 复用上面的共享 launcher；模型自有 kernel 分布在
+`q4exp.cpp` / `q4_mixer.cpp` / `q4_verify.cpp`（HC、PLE、decode/verify 混合与 M 行核）、
+`moe.cpp` / `moe_grp_u4.cpp` / `moe_q5_dp4a.cpp` / `moe_q6_dp4a.cpp`（路由专家与共享专家）、
+`qsa.cpp`（索引器、selector、直接稀疏 attention）以及主机侧 `cpu/kernels/q4exp.cpp`。
 
 **Hyper-connections（`q4exp.cpp`）**
 
@@ -605,7 +621,7 @@ qwen4exp 新增的逐层 kernel 很少：GDN、attention 和原生权重 GEMV �
   按 32 值组直接反量化；`q4_inject_launch` 的 F32 分支是 HC scatter 投影（K = `hc_dim` = 10240，
   N = `hc` = 4，通用 GEMV 的 tiling 不接受 N=4）。它是**一个 256 线程 work-group 处理一个
   `(token, stream)`**：每 lane 拥有 strided float4 块、四个独立累加器，先发四对 float4 再 FMA，
-  最后 warp `reduce_over_group` + 每子组一个 SLM 槽。实测 **1.93 ms/token**（96 次调用），
+  最后 warp `reduce_over_group` + 每子组一个 SLM 槽。实测单次 decode 的 96 次调用共 **1.93 ms**，
   取代了原来的单 work-item 串行点积；**求和顺序会变**（L0/L1 相对差 ≤4.4e-6，后面逐层到 ulp），
   所以它用 token 流和 27B decode-vs-prefill 判据验证，而不是假设位相等。`PF_Q4_INJECT=0` 回退旧
   kernel。
@@ -629,8 +645,8 @@ engine 的 engram 缓存（直接映射、`row & (cap-1)`）缓存，见
 每个 job 处理一段连续 flat `(token,row)` 索引，每行仍调用同一个 `gemv_row`、参数不变，所以
 **逐位相同**；PLE 的 key+value 还合成一次两 segment 调用。`cpu_q4_ple_apply` 的两个
 per-element `% n_embd` / `/ hc_dim` 改成嵌套 `(i,s)`/`(i,c)` 循环，算术和 4-tap 卷积顺序不变。
-实测（2x A770）decode **88.90 -> 88.20 ms/step**（proj 1.619 -> 1.168、apply 0.447 ->
-0.281），其构建上 4k prefill **70.1 -> 67.9 s**；当前 warm 3,660-token prefill 是 **65.4 s (55.9 tok/s)**。`PF_Q4_PLE_CHUNK` / `PF_Q4_PLE_APPLY_IDIV` 是 A/B。
+`PF_Q4_PLE_CHUNK` / `PF_Q4_PLE_APPLY_IDIV` 是 A/B；host PLE 的历史实测见
+[PERFORMANCE.md](../PERFORMANCE.md)。
 
 **Q5_1 down（`moe_down_q5_1_launch`，`moe.cpp`）**
 
@@ -670,12 +686,45 @@ qwen4exp 的 K=640 时后者是 2（384 字节），而一行实际是 480 字�
 
 **Q8_0 GEMV（`gemv_dec_q8_kernel` / `gemv_dec_q8_split_kernel<WPR=8>`，`gemv.cpp`）**
 
-通用 lane=k 映射每个 8 值要做 8 次 scale、8 次 byte load 和 8 次标量 x load。新 kernel 每 lane
+通用 lane=k 映射每个 8 值要做 8 次 scale、8 次 byte load 和 8 次标量 x load。该 kernel 每 lane
 一次处理 4 个 int8：**两个 uint16 load**（payload 的 2-mod-8 对齐）+ 两个 float4 激活 load；
-窄形状（rows ≤ 512，例如 320 行的 HC down）用 `WPR=8` 的 K-split + SLM reduce。单次调用：
-HC down 0.21-0.32 → **0.042-0.046 ms**，ssm_out/wo 0.27 → **0.099 ms**，LM head 7.89 → **2.6 ms**。
+窄形状（rows ≤ 512，例如 320 行的 HC down）用 `WPR=8` 的 K-split + SLM reduce。
 **不要改成 8 字节 uint2 load**：JIT 下对齐没问题，但 AOT `acm-g10` 会把访问加宽，prefill logits
 去相关（max|diff| 15.4 / 18.6）；四个 uint16 才是正确形式。`PF_Q4_GEMV8=0` 回退通用路径。
+
+**路由专家 prefill / decode（`moe.cpp`、`moe_grp_u4.cpp`、`moe_q5_dp4a.cpp`、`moe_q6_dp4a.cpp`）**
+
+* **分组 DP4A** 仍是 prefill / decode 的主路径（`PF_MOE_DP4A`/`_DEC`，来自 profile）。decode
+  的 `dec` 判定是 `mode == 0`（不是 `n_tok <= 1`）；M=1 单行、M=2 批式由 `moe.cfg_dec` 选择。
+  多对路由的 decode（verify 的 ~40 pair 映射到 ~20 个唯一专家）使用两行 HLOAD tile
+  `moe.cfg_dec_multi`（A770 62）：一个工作组一次读一对权重行，仍有精确的 active-row 分支，
+  尾部单 pair 走 M=1 body，不补零做 dp4a；`PF_MOE_CFG_DEC_MULTI` 覆盖。raw Q5_K gate/up 的
+  FUSE=2 分支把 superblock 的 words/scales 提到寄存器（`moe.guq5_hload`，A770 1，
+  `PF_Q4_GUQ5_HLOAD`），与通用路径逐位一致。
+* **raw Q5_K / Q6_K prefill DP4A**（`moe_q5_dp4a.cpp` / `moe_q6_dp4a.cpp`，profile
+  `moe.q5_dp4a` / `q6_dp4a`，A770 1；BM/BN 为 `q5_dp4a_bm=64` / `q5_dp4a_bn=128`，其它卡
+  0/32/256，`PF_MOE_Q5_DP4A[_BM|_BN]` / `PF_MOE_Q6_DP4A[_BM|_BN]` 覆盖）：Q5_K 把 5-bit 值展开成
+  无符号 int8 做 `dp4a_s8u8`，再按每个 32 值组施加 u4-bank 的仿射项
+  `sa*(step*dot+off*xs)`；Q6_K down 的块内值是 `v-32` 的有符号 8-bit，每 **16 值**一个 fp16
+  scale（先 `dp4a_s8s8` 再按 16 值子块缩放）。**Q6_K 的行跨距是 210 字节，行起始只有 2 字节
+  对齐**：禁止对该行直接用 assume-aligned `vload<uint4>`，`q6_load16` 必须用 2 字节 load 拼装；
+  否则整行静默读错。这两条路径把 fp32-SLM 的逐元素 FMA 改成逐组整数点积，累加顺序变化，
+  属于 near-tie 契约（top-1/输出流以 `test_moe_tiled` / `test_kernel_units_moe2` 和 margin
+  oracle 判定，不要求逐位相同）。
+* **融合 u4/cb4 gate+up prefill**（`moe_grp_u4_fused_launch`，`moe.u4_fuse`，A770 1，
+  `PF_MOE_U4_FUSE`）：仅窄形状 BM32/BN64/TC2；一次 launch 把激活与两个权重平面各 staged 一次，
+  先算 gate 再算 up，沿用两次调用的相同逐组算术，直接写 `silu(gate)*up`，与两次发射**逐位相同**。
+* **decode fused gate/up+silu+quant**（`moe_u4_gateup_siluq_launch` / cb4 变体，以及 verify 用的
+  pair 序 `moe_u4_gateup_siluq_ord_launch`，`moe.vfy_gu_ord` A770 1，`PF_Q4_VERIFY_GU_ORD`）：
+  u4/cb4 decode 在一个 kernel 里完成 gate/up、silu 与按 32 组量化；工作组宽度取
+  `moe.gu_siluq_wg`（A770 1024 = 每 warp 一个通道，其它卡 512 = 每 warp 两通道，`PF_Q4_GUQ_WG`）。
+  verify 的有序版按 router 的 CSR pair 序发射（每 pair 的权重块仍连续流，重复专家 pair 在网格中
+  相邻共享 L2 读），逐 pair 与原来的 token-major 路径逐位一致。
+* **router CSR / reduce**：`moe_csr_build_launch` 在 `n_expert <= 256` 时用 warp/SLM 前缀和 +
+  active 压缩做并行 CSR 构建（更大的专家表回落串行路径），输出的 `off`/`active`/pair 逐位相同。
+  `moe_reduce_launch` 的 `top_k == 8` 路径预先装载 8 个 rank 行，保持原累加顺序。verify 的
+  `PF_Q4_VERIFY_RTQ`（默认 1）把全部 token 行的激活量化折进 `moe_router_logits`，且多 token
+  logits 网格采用 expert-major `e*n_tok+t`（逐位相同，少一次独立量化 launch）。
 
 **fused router（`moe_router_softmax_topk`，`moe.cpp`）**
 
@@ -683,6 +732,27 @@ HC down 0.21-0.32 → **0.042-0.046 ms**，ssm_out/wo 0.27 → **0.099 ms**，LM
 现在一个 work-group 处理一个 token（256 或 512 lane），softmax 的和仍在 lane 0 上按索引顺序串行，
 top-k 的 rank/tie 规则不变，因此与四趟**逐位相同**（`PF_MOE_RT_CHK`；qwen4exp 与 35B A3B 的
 ids/wts/logits 都是 `bad=0`）。实测 router **0.43 → 0.07 ms/layer**；`PF_MOE_RT_OLD=1` 回退四趟。
+
+**MTP verify / draft 的模型自有 kernel（`q4_verify.cpp`、`q4exp.cpp`、`q4_mixer.cpp`、`mtp.cpp`）**
+
+qwen4exp 的 `spec.mtp_owned` 路径使用一套 M 行 verify 与 draft 核，而不是上面的通用
+`mtp_concat`/verify plan。核心入口（细节与不变量见 §15.4 与
+[04-engine.md §12.10](04-engine.md)）：
+
+* `q4_verify_i8_gemv_launch`（M=2..9 或 M=16，1..4 段共享 K；SG=16 由 `decode.verify_sg` 选择，
+  A770 16，与 SG=8 **逐位相同**）、`q4_gdn_verify_pre_launch` / `gdn_verify_recur_launch` /
+  `q4_gdn_norm_quant_gemv_rows_launch`（`PF_Q4_VERIFY_FUSE` 融合 GDN pre/recur/gn+out）与
+  attention 的 `partials_dec` 深度调度 split（`PF_Q4_MTP_ATTN_NSP`）。
+* verify shared/HC：`q4_shared_gateup_verify_launch` / `q4_shared_down_verify_launch`
+  （`shape.vfy_shared_gu_nc=8` / `shape.vfy_shared_dn_nc=32` A770）、
+  `q4_hc_combine_norm_quant_launch`、`q4_hc_down_quant_rows_launch`、
+  `q4_hc_up_mix_verify_launch`（`decode.vfy_hc_up` A770 1）；激活量化与
+  `act_quant_grp_launch` 逐位相同，signed dp4a 精确，只有 float group 项累加顺序变化（near-tie
+  契约）；M 行核越界几何返回 `false` 交给旧 `gemv_many`/`nat_gemm` 路径。
+* verify 状态快照/回滚（`step_info::pc_active/mtp_dt`、每 token GDN/conv 快照、`qsave`、conv 窗口
+  与 PLE history；`conv_state_update_launch` 修正两 token 的最旧 tap）与 draft
+  （`q4_mtp_cat_launch`、`q4_mtp_eh_quant_launch` / `q4_mtp_eh_batch_launch` 精确 compact eh_proj、
+  draft command graph、split head）在 §15.4 列出。
 
 **QSA 主机 kernel（`cpu/kernels/qsa.cpp`）**
 
@@ -692,42 +762,78 @@ ids/wts/logits 都是 `bad=0`）。实测 router **0.43 → 0.07 ms/layer**；`P
 做 V；softmax 的 exp 是 6 次多项式 + `scalef`（|r|≤0.347，相对误差 ~1e-7），V 归约与 gate 同样
 向量化。selector 的 512 个 pool 仍串行（~2.7 us/层，低于一次线程池唤醒）。BF16 GEMV 每 job 处理
 8 行（一行一个 job 是 dispatch-bound：640 行/层 × 12 层）。实测 2 055 token：sparse attention
-39.3 → 19.2（AVX2）→ 16.0 ms/token（AVX-512），选区 512/512 相同、score cosine 1.000000、
+按单 token 折算 **25.4 → 52.1（AVX2）→ 62.5 tok/s**（AVX-512），选区 512/512 相同、score cosine 1.000000、
 layer-0 `mixed` 逐位相同；96-token decode 的三档 ISA 端到端相同（`[q4]` 和 97.3-97.5，
 真机 wall 约 101 ms，±0.2 的跑间差异），因为主机工作被 LM head 盖住。详见 [18-qwen4exp.md §4](18-qwen4exp.md) 与
 [PERFORMANCE.md §4.4](../PERFORMANCE.md)。
 
-**QSA 设备 kernel（`gpu/kernels/qsa.cpp`）**
+**QSA 设备 kernel（`gpu/kernels/qsa.cpp` 与 `engine/arch/qwen4exp/qsa.cpp`）**
 
-* Stage 2（`PF_QSA_DEVATTN`，默认开）：`qsa_sinfo_launch` 写一个 scratch `step_info`，把选中 key
-  的紧凑池表示成一行 `nsel`-position 序列；`qsa_gather_launch` 把选中的 paged f16 行压进紧凑池
-  （布局与 paged 池相同），再交给普通 `attn`/`attn_combine`。两者都是设备 kernel，因为 host-USM
-  的 `step_info` 会在下一个 token 被覆写。
-* Stage 3（`PF_QSA_PF_DEV`，默认开）：`qsa_sinfo_multi_launch` 为一个 prefill 波次写 `step_info`，
-  行 `r` 的 `pos[r] = counts[r]-1`、`slot[r] = r`，于是紧凑池对 `attn` 是一段 `counts[r]` 个
-  key 的序列；`qsa_gather_rows_launch` 让行 `r` 拥有 block `[r*cap_blocks, (r+1)*cap_blocks)`
-  （identity block table），把每行选中的 paged 行压进自己的 slice。
-* Stage 4 indexer（`PF_QSA_IDX_DEV`，默认开）：`qsa_indexer_launch` 对 live `mixed` 跑两个 BF16
-  indexer 投影（每 32-lane 子组一行，四个累加器；BF16→f32 用位移拼接），再对 q 行做 per-head
-  RMSNorm + RoPE，只写回 `iq`（512 float）与 raw `ik`（128）。它取代了 10 KB `mixed` D2H + host
-  GEMV，实测 -3.34 ms/token at 3.6k、-3.76 at 14.6k。
-* Stage 4 selector（`PF_QSA_SEL_DEV`，默认关）：`qsa_idx_update_launch` 写 raw-key ring，并在
-  `pos%kp == kp-1` 时按 host 顺序求平均、`k_norm`+RoPE、f16 舍入写 pool；`qsa_score_launch` 是
-  每个 pool 的 `sum_h max(dot,0)`；`qsa_topk_launch` 用一个 work-group 的 8 字节 rank-key radix
-  select（score 降序、pool 索引升序）选出 top pools，再按索引排序并展开成 host selector 的 `sel`
-  顺序。它与 host selector 选同一集合（512/512），但设备工作与 routed experts 竞争，实测比 host
-  selector **慢 +3.1 ms/token at 3.6k**，所以默认关。
+* **直接稀疏 attention（`PF_QSA_DIRECT`，默认开）**：`qsa_attn_direct_launch` 让 attention warp
+  通过 `src_table` + `sel` 直接按页读 `kpool`/`vpool` 的选中行，不再先把它们 gather 到 compact
+  pool。支持 KV dtype 相同且为 **f16 或 i8**、`head_dim == 256`；i4 / 混合 K:V / 其它几何返回
+  `false` 并回落到 gather+经典 `attn`。逐 key 的 dot、online softmax 与 split 累加顺序与
+  `qsa_gather_rows_launch + attn_launch` 相同，partials **逐位相同**，因此 prefill、decode、MTP
+  verify 的稀疏 attention 都默认走它；`PF_QSA_DIRECT=0` 恢复 gather。它同时服务三种 key 计数来源：
+  host decode（`fixed_count`）、设备 selector / 稀疏命令图（`dyn->n_sel`）和 prefill 波次
+  （`counts`）；`info != nullptr` 时由 warp 0 顺带写 scratch `step_info`（替代 gather 的 fused
+  `sinfo` 写入）。
+* **gather / compact 回退**：`qsa_sinfo_launch` / `qsa_gather_launch`（单行）与
+  `qsa_sinfo_multi_launch` / `qsa_gather_rows_launch`（prefill 波次）把选中行按 paged 布局复制进
+  compact pool；后者 dtype-agnostic（按 `krow_bytes`/`vrow_bytes` 字节搬，附带 i8/i4 的每 32
+  值 fp16 scale 平面复制），由 `qsa_compact_ensure` 在需要回退时才分配。host selector 的
+  `qsa_apply_update` 仍在主机侧维护 cache。
+* **indexer（`PF_QSA_IDX_DEV`，默认开）**：`qsa_indexer_launch` 对 live `mixed` 做两个 BF16
+  indexer 投影（每 32-lane 子组一行、四个累加器），随后对每个 indexer 头做 RMSNorm + RoPE：
+  **每个头一个工作组、一线程一维**，RMS 的求和仍在 lane 0 上按 host 的 `j` 顺序串行
+  （逐位相同），RoPE 的每一对独立并行计算。`qsa_indexer_batch_launch` 是 prefill chunk 的
+  批量形式（逐 token 顺序一致）。`qsa_idx_update_launch` 写 raw-key ring，并在
+  `pos % kp == kp-1` 时完成 pool 平均、norm+RoPE 与 f16 舍入；`PF_QSA_UPD_PAR`（默认开）把
+  pool 边界更新并行化（每 `(pool, dim)` 一项按原 `kp` 顺序求和、norm/RoPE 逐维独立），
+  `PF_QSA_UPD_PAR=0` 回到 lane-0 串行；`qsa_idx_update_batch_launch` 是 prefill 批量的等价形式
+  （每个完整 pool 的成员按位置顺序平均，然后 norm/RoPE；replay host 的逐 token 顺序）。
+* **score / top-k**：`qsa_score_launch` 对每个 pool 的 f16 行只读一次、四头共用
+  （half8 load，`k` 升序的逐头 fp 累加顺序不变，逐位相同）；`qsa_score_rows_launch` 是
+  prefill 的行版本。`qsa_topk_launch` 用单工作组（取卡上最大 WG，上限 1024；`PF_QSA_TOPK_WG`
+  覆盖）跑 8 字节 rank-key 的 256-bin 基数选择：直方图**按 warp 私有**（WG1024 时
+  `nwarp*256*4 <= 32 KiB` SLM，避免单直方图的同地址原子串行），当 cutoff bucket 的累计数
+  正好等于剩余 rank（`acc == rem`，含单 key bucket）时提前结束（cutoff 低位为 0，选出的
+  `key >= cutoff` 精确为 `n_top` 个）；选中的 pool id 在同一 kernel 内做 512-bitonic 排序并
+  展开为 `sel` 顺序（`nt >= np` 时直接 identity 填充）。`qsa_topk_par_launch` 是精确的
+  多工作组并行基数选择（相同 cutoff / pool / `sel` 输出，`byte-identical`），通过
+  `qsa_state::dev_buf` 的两个 256-bin 直方图、prefix/rem/counter scratch 运行，供 pool 数超过
+  `attn.qsa_topk_single_max_pools`（A770 32768 = 128k 深度；`PF_QSA_TOPK_SINGLE_MAX=0` 强制并行）
+  时使用；`PF_QSA_TOPK_PAR=0` 强制单工作组形式。
+* **设备 selector**：`PF_QSA_SEL_DEV` 未设时按 profile 的 `policy.qsa_sel_dev_depth` 自动切换
+  （qwen4exp 8192：8k 以下 host selector 更省，8k 及以上设备链 + 稀疏 decode 图更省；
+  `=1`/`=0` 强制），设备 ring/pool 按 `(attention layer, slot)` 惰性分配并首次握手
+  （`qsa_idx_handoff`，staged prefill 的 `pool_synced` 可跳过整池传输）。稀疏 decode 图用
+  `qsa_dyn_info`（pos/n_vis/n_pool/n_top/n_sel/kp）经 H2D copy node 驱动固定网格，见
+  [04-engine.md §6.5](04-engine.md)。MTP verify 在 selector 预算以下（`need=false`）仍走
+  update-only 路径保持 indexer 状态；部分接受时由 `qsa_mtp_snap_ensure` /
+  `qsa_mtp_verify_rollback` 保存和恢复每层 pre-ring 与 verify 行 raw keys，再按 accepted 行
+  重放 `qsa_idx_update_batch_launch`。
+* **prefill 设备 selector（`PF_QSA_PF_SEL_DEV`，默认开）**：chunk 的多 token selector 整套在设备
+  上运行（`qsa_indexer_batch_launch` → `qsa_idx_update_batch_launch` → `qsa_score_rows_launch` →
+  `qsa_topk_rows_launch`），host 不再在每层 rope 与 wo 之间 drain 队列；长上下文（pool 装不下每层
+  设备池）走 `pf_staged`（每卡一个复用 staged pool，host pool 权威），否则走每层设备池。
+  选择结果写入与普通 gather/直接 attention 相同的 `dsel`/`dcounts`；MTP verify 的 `mtp_v`
+  同时保留 raw keys 快照。`PF_QSA_PF_SEL_DEV=0` 回退 host selector。
+* **稀疏命令图**：`qsa_dyn_fill` 把单 token 的 pos/n_vis/n_pool/n_top/n_sel/kp 写进 host 的
+  `qsa_dyn_info`，作为录制图里的 H2D copy node 送到每张卡；kernel 网格固定到容量（pool cap
+  带余量），实际计数由设备 `dyn` 读取。细节与重录条件见 [04-engine.md §6.5](04-engine.md)。
 
 **LRU / 两遍 prefill（engine 侧，不新增 kernel）**
 
-qwen4exp 的每专家 LRU、pinned expert source（`PF_Q4_PIN_SRC`，63.0 GiB / 47 层 69.8 GiB）、
-32-slot staging ring 回退和两遍 prefill 调度都在 `src/engine/arch/qwen4exp/forward.cpp`，不在 kernel 里：slot map
-是纯主机侧决定，kernel 仍然只判断 `slot < 0` 就返回。推荐 bank 是 121 slots × 47 层
-（16.5 GiB，含四个 Q8_0-down 层；layer 2 的 decode-only bank
-`PF_Q4_BANK_Q5K=1` 实测 107.2 ms，比 host 的 93.3 慢，保持关闭）。两遍的每一批都以
-`<= R` 个专家为界并重新量化 token 行激活（`moe_actq_launch(A.h, ...)` 会覆盖
-`A.xq/asa/xs`），所以 gate/up 读到的是本批的激活。设计和实测见
-[design/18-qwen4exp.md §6](18-qwen4exp.md) 与
+qwen4exp 的每专家 LRU、pinned expert source（`PF_Q4_PIN_SRC`）、staging ring 回退和两遍
+prefill 调度都在 `src/engine/arch/qwen4exp/forward.cpp` 与 `expert.cpp`，不在 kernel 里：
+slot map 是纯主机侧决定，kernel 仍然只判断 `slot < 0` 就返回。bank 容量由 `--moe-vram-mb`
+（ceiling，不是保证）或 profile 的 auto capacity 按每张卡实际空闲内存 clamp；`PF_Q4_BANK_Q5K`
+（默认开）让 Q5_K gate/up 层也进入 bank，`PF_Q4_DN_I8` / `PF_Q4_U4BANK` 等按卡决定是否打包
+（104 GiB 模型在 2x16GB 上装不下 u4 bank，保持 raw 专家，见 [18-qwen4exp.md §6.3](18-qwen4exp.md)）。
+两遍 prefill 的每一批都以 `<= R` 个专家为界并重新量化 token 行激活
+（`moe_actq_launch(A.h, ...)` 会覆盖 `A.xq/asa/xs`），所以 gate/up 读到的是本批的激活。
+设计、容量策略与历史实测见 [design/18-qwen4exp.md §6.3](18-qwen4exp.md) 与
 [design/15-moe-ncmoe.md §10](15-moe-ncmoe.md)。
 
 **专家 down / router 的实测补给（2026-11-01）**
@@ -747,7 +853,7 @@ qwen4exp 的每专家 LRU、pinned expert source（`PF_Q4_PIN_SRC`，63.0 GiB / 
   fused softmax+top-k：**每个 token 一个 work-group**，32 个 Xe-core 里只用 1 个（0.39%），
   **39 µs/层**（GEMV 的 2.2 倍）。它的相位拆分是 top-k 选择 28 µs / 归一化和 8 / exp 4 /
   扫描 6.5 / 归约树 6。把依赖 SLM 的加载批量提到寄存器（默认开，`PF_MOE_RT_FAST=0` 关）
-  得到 **0.0422 → 0.0377 ms/层（-10.7%）**、-0.22 ms/token，ids/weights/logits **逐位一致**。
+  得到 **0.0422 → 0.0377 ms/层（-10.7%）**，端到端有小幅吞吐收益，ids/weights/logits **逐位一致**。
   三个重构都更慢：SLM max 合并 +65%、64-bit retire mask +29%、全 lane rank scan +12%；
   N 已经切满、K-split 会翻 near-tie，所以"再切一刀"没有空间。
 
@@ -885,9 +991,9 @@ kernel 更快（它有 4× 的 warp，K/V 冗余由 L2 承担）。同一个值�
 ### 7.5 `attn_xmx_launch`：oneDNN int8 matmul 的 prefill attention（`attn_xmx.cpp`）
 
 > **名字警告（务必保留）**：这里的 “XMX” 只是“用 oneDNN 的 int8 matmul”这个名字，**与 XMX 单元无关**。
-> `ONEDNN_VERBOSE=2` 对引擎跑的每个 matmul 报的 impl 都是 `jit:gemm:any`，而这个 oneDNN 3.11.4 里
-> `strings | grep -c xmx` 为 0（全部 498 处 `dpas` 命中都是 `DUMMY_DPAS_*` JIT 生成器占位符），
-> 即**根本没有编译进任何 XMX GEMM kernel**。不要从 `PF_ATTN_XMX` 的收益推断 XMX 单元的性能。
+> 早期 oneDNN 3.11.4 里 `ONEDNN_VERBOSE=2` 报的 impl 是 `jit:gemm:any` 且没有编译进任何 XMX GEMM
+> kernel；不要从 `PF_ATTN_XMX` 的收益推断 XMX 单元性能。当前 oneDNN 版本/构建的算子实现以实际
+> `ONEDNN_VERBOSE` 输出为准。
 
 经典 prefill kernel 受限在每 score 的标量算术：每个 key 一次 32-lane 点积 + 一次子组归约 + 一次 exp，
 而且每个 K/V 行按 query head 重读一遍。这条路径把两个 attention GEMM 写成**普通的 oneDNN int8 matmul**，
@@ -940,6 +1046,11 @@ PV   : [M, blk] u8   x  [blk, 256] s8 -> [M, 256] s32
 * **per-row 索引数组 `orow`/`oh`/`olim` 由 device kernel 从 `info` 构造**，不是 host `q.memcpy`
   （`attn_xmx.cpp:875-906`）。每个 kv head 三次 host→device 拷贝会把主机钉在 GPU 上（in-order 队列
   上的 host 指针拷贝把主机与设备串行化），还会与复用的 host vector 竞争，约 2×。
+* **`info` 与 `info_host` 分开**（`attn_xmx_launch(..., info, ..., info_host)`）：引擎现在可以
+  把 device-USM 的 `step_info` 镜像传作 `info`（kernel 从设备读），此时主机侧判断
+  `active`/`pos`/`slot`/`max_nkv`/`Mtot` 与 page-table 基址**必须读显式的 `info_host`**（未传才
+  回落 `info`）。两者混用会在 i8-KV 长 prefill 里从主机解引用设备 USM 并崩溃/读错几何，这是
+  一个已修复的静默/崩溃不变量；`attn` 的 backend 接口也同步带可选的 `info_host`。
 * **softmax 是每个 query 行一个 256 线程工作组**（`xmx_softmax`，`attn_xmx.cpp:621-718`）：先一遍
   向量化的 block max，再一遍 `exp` + P 重量化（直接对 block max 归一化，`pmax = exp(blo-mb)`、
   `e2 = exp(score-blo)`、`p8 = round(255*e2)`、`ps = pmax/255`），于是不需要第二遍 exp 或 pmax 扫描；
@@ -952,15 +1063,28 @@ PV   : [M, blk] u8   x  [blk, 256] s8 -> [M, 256] s32
   GEMM 同一个排序域，所以后续 SYCL kernel 自然排在 matmul 之后，不需要显式 wait。`PF_ATTN_STREAM=1`
   才把 QK/PV 放回独立的 `st_a` —— 那是旧路径，stream 是独立的排序域，会与下一轮 gather 竞争
   （§17）；`PF_ATTN_WAIT=1` 恢复每次 matmul 都等，仅用于诊断。
-* **作用域**：i8 KV、head_dim 256、oneDNN 可用、`n_real > 1`；激活行必须共用同一张 page table
-  （模式 1 / 2 都是整个 chunk 一个 slot，decode 的每行 slot 到不了这里），否则返回 `false` 让调用方
-  回落经典 kernel。`xmx_min_keys` 以下回落（默认 2048，见 profile）。两种输出形态都支持：融合
+* **默认与作用域**：`PF_ATTN_XMX` 的默认来自每队列的设备 profile `attn.xmx`（A770/当前 profile 1，
+  即默认开；`PF_ATTN_XMX=0` 强制经典 kernel），门槛 `attn.xmx_min_keys`（默认 2048，
+  `PF_ATTN_XMX_MIN` 覆盖）。要求 i8 KV、head_dim 256、oneDNN 可用，且所有 active 行共用同一张
+  page table（模式 1 / 2 都是整个 chunk 一个 slot，decode 的每行 slot 到不了这里），否则返回
+  `false` 让调用方回落经典 kernel。两种输出形态都支持：融合
   （`out != nullptr && n_splits == 1`，直接写 gate 后的输出）与 partials（写 split 0，其余 split 填
   `(-inf, 0, 0)` 让 `attn_combine` 合并掉）。
 * **诊断**：`PF_XMX_BREAKDOWN=1` 打印块循环内各阶段的墙钟（gather / QK / softmax / PV）——**唯一能给
   模式 2 的 512-token prefill attention 归因的办法**，因为 `PF_PROF` 需要 `PF_NOGRAPH` 而那会强制走
   模式 1 的 32-token 路径；每个阶段都带 `q.wait()`，绝对值被串行化放大了，只有份额有意义。
   `PF_XMX_TIME=1` 整个 call 的墙钟，`PF_XMX_DBG` 打印 `M`、`max_nkv` 与每块宽度。
+
+**QSA 稀疏 attention 的对应实现**（`qsa.cpp`，详见 §5.11）：`qsa_attn_direct_launch` 是稀疏
+prefill / decode / MTP verify 的默认 attention，f16/i8 直接从 paged KV 的 `src_table`/`sel`
+读选中行并写出与 gather+经典 `attn` 逐位相同的 partials，i4/混合 K:V 回落 compact gather；
+host selector decode 用 `fixed_count`，录制稀疏图用设备 `qsa_dyn_info` 的 `n_sel`，prefill 波次用
+`counts`，并可融合写 scratch `step_info`。其上游是 `qsa_indexer_launch` / `qsa_indexer_batch_launch`
+（BF16 投影 + 每头一工作组、RMS 按 host 顺序串行的 norm/RoPE）、并行的
+`qsa_idx_update_launch` / `qsa_idx_update_batch_launch`、单 WG 每 warp 私有 256-bin 直方图 + 精确
+早停 + 融合排序/展开的 `qsa_topk_launch`、以及多 WG 精确 `qsa_topk_par_launch`；设备 selector 在
+`policy.qsa_sel_dev_depth`（qwen4exp 8192）以上默认开启，稀疏 decode 图的 `qsa_dyn_info` 固定
+网格/重录条件见 [04-engine.md §6.5](04-engine.md)。
 
 ### 7.6 `attn_combine_launch`（`gpu/kernels/attn.cpp` 的 `attn_combine_launch`）
 
@@ -1081,8 +1205,8 @@ out  = (S · q) * scale
     `n_real < shape.gdn_vec_max_rows`（两卡都是 2）时用，因为 float4 的状态切片占 4× 寄存器。
     27B / 2x A770 上每个 pass 的 ms：`n_real` 1/2/4/8/12/16/32 时 float4 是
     4.64/7.66/7.68/10.24/12.38/14.63/22.03，标量是 4.89/5.23/5.23/5.92/6.91/8.26/12.17——即 float4
-    在 `n_real=1`（普通 decode）赢 0.25 ms，从 2 起就输 1.46×，到 32 输 1.81×；边际成本 0.51 ms/token
-    对标量的 0.25。MTP verify 在 `n_real=5`，那里标量快 2.5 ms。`PF_GDN_VEC=0/1` 强制标量/float4。
+    在 `n_real=1`（普通 decode）赢 0.25 ms，从 2 起就输 1.46×，到 32 输 1.81×；每增加一行 token 的
+    边际耗时是 0.51 ms（标量 0.25 ms）。MTP verify 在 `n_real=5`，那里标量快 2.5 ms。`PF_GDN_VEC=0/1` 强制标量/float4。
   * 历史上曾有一个 `PF_GDN_PD`（"classic form：`at` 取更新后的状态"）的 A/B，它只剩注释、没有
     `getenv`，已删除——两种 `at` 形式不可切换，`gdn_launch` 的实际分派只看 `f4`、`c`（列数）与 `wpw`
     （每工作组 warp 数）三者。
@@ -1238,7 +1362,7 @@ out[slot] = [ rmsnorm(enorm, emb(tok_slot)) ; rmsnorm(hnorm, h_{slot-1}) ]
 * **`tok_dev` 参数是这条链留在设备上的原因**：`tok_dev` 非空时 token 从设备内存读而不是
   `step_info::tokens`——head 的 argmax 直接写进 `d_mtp_tok[step]`，下一步的 `mtp_concat` 从这里读，
   于是一个 cycle 的 k 个 draft 背靠背下发，而不是 k 次设备 sync + k × 1 MB logits 拷贝 + k 次 host 扫描
-  248320 个 float：**-1.2 ms/cycle 且输出逐字节相同**。它要求 MTP 层在主设备上（默认的
+  248320 个 float：**cycle 更短且输出逐字节相同**。它要求 MTP 层在主设备上（默认的
   `--mtp-device 0`）；跨设备仍走主机往返。prefill 与一条链的第一步传 `nullptr`。
 
 `mtp_capture_launch`（`mtp.cpp:15-26`）把主模型 `output_norm` 之后的 hidden 行整块拷进专用缓冲，
@@ -1247,19 +1371,23 @@ out[slot] = [ rmsnorm(enorm, emb(tok_slot)) ; rmsnorm(hnorm, h_{slot-1}) ]
 ### 15.2 verify 的 accept argmax：`mtp_argmax_launch`（`mtp_argmax.cpp:216-230`）
 
 对 `[M][n]` 的 logits 矩阵逐行 argmax，只把下标（可选地连值）写回——verify 每 cycle 要它做接受判定，
-而把 `M*n_vocab` 个 float（M=5、n_vocab=248320 时约 7 MB）拷回主机再单核串行比较，实测 **33.7
-ms/cycle**，占整个 MTP cycle 的 24 %。
+而把 `M*n_vocab` 个 float（M=5、n_vocab=248320 时约 7 MB）拷回主机再单核串行比较，实测占整个
+MTP cycle 的 24 %。
 
 * 现在是**每行一个 256 lane 工作组**：strided 合并访问（相邻 lane 读相邻地址），每 lane 在寄存器里
   留一对 `(value, index)`，然后 SLM 树归约。
 * **平票打破到最小下标**——per-lane 扫描用严格 `>`，树归约里 `ov > sv[lid] || (ov == sv[lid] &&
   oi < si[lid])`。这与主机 `if (v[i] > best)` 的扫描**逐位一致**，所以输出的 token 不会变。
-* 实测 **33.7 → 1.2 ms/cycle（28×）**。`PF_MTP_AMCHK` 做 device/host 对拍（0 失配）。
+* 实测 **28×** 加速。`PF_MTP_AMCHK` 做 device/host 对拍（0 失配）。
   它是唯一的入口（GPU backend 的 `mtp_argmax.cpp`，全 `cpu` 时是 `cpu_backend.cpp` 里的主机循环），
   旧的 `PF_MTP_ARGMAX_CPU` 主机扫描已删除。
-* **greedy qwen4exp decode 复用同一个 kernel**（`PF_Q4_ARGMAX_DEV`，默认开）：它取代
-  993 KB logits 的 D2H + host 扫描，平票规则与 `sample_token` 相同，所以 token 流不变；
-  logprobs/penalties/`PF_DUMP_DEC_LOGITS` 与 CPU 仍走 host 路径。`PF_Q4_ARGMAX_DEV=0` 是 A/B。
+* 单行 `M == 1` 取卡上最宽的 work-group（A770 1024；profile `decode.argmax_unroll` /
+  `argmax_unroll_n` 控制展开），多行 verify 保持每行 256 lane；平票规则始终是最小下标，与主机
+  扫描逐位一致。调度器的纯 greedy 读回（`PF_GREEDY_DEV_ARGMAX`，默认开，`fetch_greedy_argmax`）
+  复用同一 kernel 并使用独立 scratch，是否启用由 `arch_ops::device_argmax` 决定；qwen4exp 的
+  `arch_ops` 明确关掉这条 in-forward argmax（实测无收益且曾把 float 位型当 token id），普通
+  greedy 走 host 扫描；qwen4exp 的 MTP draft/verify 则直接调用 `mtp_argmax_launch`（§15.4）。
+  logprobs/penalties/`PF_DUMP_DEC_LOGITS` 与 CPU 始终走 host 路径。
 
 ### 15.3 候选受限的 draft head（默认关，`mtp_argmax.cpp:45-169`）
 
@@ -1271,10 +1399,85 @@ logits 内的 token，`ids[0]` 恒为源行的精确 argmax，所以受限 argma
 
 **数值精确，实测不赚**：候选集只有 25/17/7 % 的概率包含下一步的 argmax（margin 8），即使放宽到
 16384 行（词表的 7 %）也只有 81/77/83 %——分布一步之内跑得太远。净效果是一个 prompt 上
-43.4 → 42.9 ms/token，另一个 48.4 → 50.4。**默认关**（`PF_MTP_CAND` = 候选上限、
+**23.04 → 23.31 tok/s**，另一个 **20.66 → 19.84 tok/s**。**默认关**（`PF_MTP_CAND` = 候选上限、
 `PF_MTP_CANDM` = margin、`PF_MTP_CANDSRC` = 1 从 draft 自己的第一步取种子、0 从 verify 的 bonus 行取、
 `PF_MTP_CANDDBG` 打逐步命中率、`PF_MTP_CANDV` 顺带返回所选 logit）；这机制是给更好的候选来源
 （低秩预筛、或者更粗的 draft head）准备的。
+
+### 15.4 qwen4exp 模型自有的 MTP verify / draft kernel
+
+qwen4exp 的 `spec.mtp_owned` 路径不复用上面通用的 `mtp_concat`/通用 verify plan：kernel 在
+`q4_verify.cpp` 与 `q4exp.cpp`，调度与状态在 `src/engine/arch/qwen4exp/mtp.cpp`，引擎侧流程见
+[04-engine.md §12.10](04-engine.md)。当前要点：
+
+* **M-row grouped-int8 GEMV（`q4_verify_i8_gemv_launch`）**：1..4 个共享 K 的 segment（q/k/v、
+  wo、eh_proj、GDN/attention 投影）一次处理 `M = 2..9` 行，`M = 16` 只用于 16 位 prompt staging；
+  M 行激活只量化一次，权重行对所有 M 行只读一次。默认 C2 形式 SG=8/C=2/TX=512（128 列/WG），
+  `decode.verify_sg`（A770 16，Iris/Arc 140V/未知 8；`PF_Q4_VERIFY_SG`）可切到 SG=16：每个
+  32 值组由一对 lane 各算 16 B，列块减半、驻留 warp 翻倍，但整数 group 点积、组顺序与 8-lane
+  归约树不变，**SG16 与 SG8 逐位相同**（单元断言 + 模型流 hash 相同）。`PF_Q4_VERIFY_C2=0` 或
+  低于 `PF_Q4_VERIFY_C2_MIN_ROWS` 时回落 SG=32 persistent warp-per-row 形式。GDN 的
+  ssm_out 行 kernel 保持 SG=32（归约树不同，不要求与 SG=16 逐位相同）。
+* **verify 的 shared / HC M 行核**（`q4_verify.cpp`）：
+  * `q4_shared_gateup_verify_launch`（M 2..9）：一次把 mixed 激活按 32 组量化进 SLM，再用有符号
+    dp4a grouped GEMM 算 gate+up，直接写紧凑 `silu(gate)*up` `[M][n_ff]`；每工作组列数取
+    `shape.vfy_shared_gu_nc`（A770 8，其它 0 = 不启用；`PF_Q4_VFY_SHARED_GU_NC`）。
+    `q4_shared_down_verify_launch` 融合 h 的量化与 down，列数取 `shape.vfy_shared_dn_nc`
+    （A770 32，`PF_Q4_VFY_SHARED_DN_NC`）。
+  * `q4_hc_combine_norm_quant_launch` 把 combine+norm+激活量化写进预量化 `hc_xq/hc_asa`；
+    `q4_hc_down_quant_rows_launch` 对 M=2..9/16 用每输出列一个 256 线程工作组（一线程一个 32 值
+    组），权重行跨 M 行共享、转置 f16 scale 平面 `wsc_t`、`asa` 转换提到循环外、融合 post-silu；
+    `q4_hc_up_mix_verify_launch` 对 M=2..9/16 融合 `lo` 量化、4-stream up GEMV（所有 M 行只读一遍）、
+    stream mix 与 F32 inject（`decode.vfy_hc_up`，A770 1，`PF_Q4_VFY_HC_UP`；预转换的 F32 Q8_0
+    inject 平面 `[4][8192]`）。激活量化算术与 `act_quant_grp_launch` **逐位相同**，signed dp4a
+    精确；仅 float group 项的累加顺序移动，属于 near-tie 契约（`test_q4_vfy_shared` /
+    `test_q4_vfy_hc` 覆盖 M=2/5/9/16 与几何拒绝）。
+* **GDN / attention verify 融合（`PF_Q4_VERIFY_FUSE`，默认 1）**：
+  * `q4_gdn_verify_pre_launch`（M 2..9）把四个投影（`wqkv/wgate/beta/alpha`）与 causal-conv
+    epilogue（silu、q/k-group L2、conv 窗口移位/32 边界快照、raw QKV `qsave` 写入）及
+    beta/alpha 系数（`pre_bt`/`pre_g`）预计算合成一次发射；
+    `gdn_verify_recur_launch` 读取预计算系数做 M 步 recurrence（无每 warp 超越函数），状态快照布局
+    与普通 decode 相同，输出的 `conv_out` 已归一化时调用者必须传 `norm_pre=false`。
+    `q4_gdn_norm_quant_gemv_rows_launch` 每头做 gated-norm+量化，再由 64×1024 grouped-int8
+    kernel 让 ssm_out 权重行跨 M 行复用（并支持 `xq_tmp/asa_tmp` 预量化 scratch）。
+  * attention 的 verify 复用 decode 的 `partials_dec` ring，split 数按深度调度（floor 4、每 32
+    key 一个，`PF_Q4_MTP_ATTN_NSP` 覆盖）；它改变 fp split 累加顺序，属于 near-tie 契约，不能随便
+    改 split 数（margin oracle 判定）。
+  * 回滚状态：verify 期间 `step_info::pc_active/mtp_dt` 打开，`pc_row_slot[t]` 只给非末行
+    `t < n-1`（末行状态不被 rollback 恢复）；GDN/conv 每 token 快照、verify 前 conv 窗口与
+    PLE 主机 history 一起保存，部分接受时 `q4_mtp_rollback(j)` 恢复并以合并的连续 memcpy 重建
+    conv 窗口；`conv_state_update_launch` 的两-token 最旧 tap 回退读 state 行 1（不是 2）。
+    verify/rollback 缓冲由 `mtp_verify_ensure(rows)` 按请求实际的 `k+1` 行惰性分配
+    （`qsave` n 行、GDN 快照 n-1 行；编译期上限 `kMaxVerifyRows = 9`，M=16 只服务 staging），
+    扩行只重分配 verify 区域、保留缓存权重与 draft KV ring。
+* **draft（`q4exp.cpp`、`mtp.cpp`、`moe.cpp`）**：
+  * bundled `blk.<n_layer>.nextn.*` 绑到 `qwen4exp_model_extras::draft_layer`（不在 `m.layers`），
+    `PF_Q4_MTP_DRAFT=1` 绑定，`PF_Q4_MTP_DRAFT_FILE` 可换更锐利的 Q8_0 sidecar。
+    `q4_mtp_cat_launch` 在 draft 设备上由 pinned `enorm(emb(tok))` 与设备端 `st.res` 组装
+    `[hc][2*n_embd]` cat（含 hnorm RMS）；不再每步做 residual D2H/H2D 与 host cat。
+  * 固定形状 draft block 按 attention split 数 `nsp` 录成 SYCL command graph
+    （`PF_Q4_MTP_CHAIN` / `PF_Q4_MTP_CHAIN_GRAPH`，默认开；捕获失败或其关闭时直接 device-input
+    launch）。每个 `nsp` 一张图，回放前通过 graph copy node 读 pinned 的 pos/token/8 KiB
+    enorm 行；descriptor ring 稳定。graph 随 draft state 缓存，ring 扩容时失效重录。
+  * draft 的 LM head 复用 trunk 的 `policy.head_split` 两卡半 store（`i8_grp_quant_gemv_fast_launch`
+    + 各卡本地 `mtp_argmax_launch`，host 合并按严格 `>`/最小下标），与完整 head 逐位相同，
+    `PF_Q4_MTP_HEAD_SPLIT=0` 回落单卡。Q8_0 路由专家走量化激活 + native-block dp4a
+    （`moe_actq_launch` + `moe_gate_up_q8_0_launch` + `moe_down_q8_0_launch`，`PF_Q4_MTP_Q8MOE=0`
+    回退浮点路径）；稠密 draft 权重可上传为共享 grouped-int8 平面（`PF_Q4_MTP_I8GEMV`）；可选
+    的 `PF_Q4_MTP_HC_FUSE` / `PF_Q4_MTP_ROUTER_FUSE` 同族融合与 routing 共存。
+  * prompt draft KV staging 走 M 行 verify 核：`PF_Q4_MTP_COMMIT_BATCH` 默认 16
+    （`PF_Q4_MTP_BIG_BATCH=0` 限制 8；几何不满足回退 8/2/逐 token，`0/1` 回退逐 token），
+    16 位 arm 由 `q4_verify_i8_gemv_launch`、`q4_hc_down_quant_rows_launch`、
+    `q4_hc_up_mix_verify_launch` 的 M=16 覆盖。`PF_Q4_MTP_EH_SHARED=1`（默认）只跨 PCIe 传紧凑
+    `[T][n_embd] enorm + [T*hc][n_embd] hnorm*hprev`（40 KB/token 对 64）：
+    `q4_mtp_eh_quant_launch` 用 `qv_quant_rows_sg` 的精确量化（`lmax/127`、零组 scale=1、
+    `inv=1/sc`，不是 `moe_actq_launch` 的 `127/max`），`q4_mtp_eh_batch_launch` 复刻
+    SG16/C=2 verify GEMV 的累加顺序（8 行/2-token 行组、512 线程 WG 64 列、四个 32-group K 分块
+    进 8 KB SLM），draft KV 与旧 2-token 路径**逐位相同**。
+  * draft 私有 f16 KV ring 由 `mtp_ring_ensure` 按请求长度按需增长：默认无上限
+    （`PF_Q4_MTP_CAP` 可设硬上限，超限打印并回退普通 decode）；扩容保留权重，仅重分配 ring/表并
+    更新显存记账，失败同样回退 plain。历史实测与完整表在
+    [18-qwen4exp.md §7](18-qwen4exp.md) 与 [PERFORMANCE.md](../PERFORMANCE.md)。
 
 ---
 
@@ -1339,3 +1542,14 @@ base 张量是 **channel 最内**（`(c,t) = c + width*t`），dynamic 张量是
   u4/k5/cb4/int8；只有 `PF_NAT_BIG_ALL=0` 时 k5/cb4 在 `M > 13` 返回 `false` 并回落 oneDNN。
 * **DFlash2 top-k 的 6 个 work-group**：M=6 时一行一个 work-group 只有 6 个组，后来改为每行
   `S` 个 slice（默认 8）再合并；`PF_DFLASH_SLICES` 覆盖。
+* **QSA 设备 selector 曾默认关闭**：早期设备工作与 routed experts 竞争，实测比 host selector
+  慢，`PF_QSA_SEL_DEV` 默认关；后续 `qsa_score_launch` 池行只读一次、单 WG 每 warp 私有直方图 +
+  精确早停、并行 kp 更新、直接稀疏 attention 与稀疏 decode 图使设备链在 8k 以上胜出，现由
+  `policy.qsa_sel_dev_depth` 自动切换（qwen4exp 8192）。
+* **qwen4exp 普通 greedy 的 in-forward 设备 argmax 曾被默认开启**（`PF_Q4_ARGMAX_DEV`）：后续
+  发现其读回把 float 位型当作 token id 且无性能收益，`arch_ops::device_argmax` 对 qwen4exp 置
+  false，普通 greedy 回到 host 扫描；`mtp_argmax_launch` 仍服务 MTP draft/verify 与调度器
+  `fetch_greedy_argmax`。
+* **raw Q5_K / Q6_K prefill 曾走 fp32-SLM tiled GEMM**：现 A770 默认改走
+  `moe_q5_dp4a.cpp` / `moe_q6_dp4a.cpp` 的 DP4A 分块核（累加顺序变化，near-tie 契约）；
+  `PF_MOE_Q5_DP4A=0` / `PF_MOE_Q6_DP4A=0` 可回退。
