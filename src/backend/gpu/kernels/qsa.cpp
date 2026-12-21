@@ -164,7 +164,7 @@ static void qsa_direct_impl(queue & q, const float * qbuf, const KV * kp_base, c
                             const sycl::half * ksc_base, const sycl::half * vsc_base, float * partials,
                             const int32_t * src_table, const int32_t * sel, const int32_t * counts,
                             const qsa_dyn_info * dyn, int fixed_count, int row_stride, int n_head, int n_head_kv,
-                            int head_dim, int n_splits, int n_rows, float scale, step_info * info) {
+                            int head_dim, int n_splits, int n_rows, float scale, step_info * info, bool order) {
     constexpr int HD = 256;
     constexpr bool SC = std::is_same_v<KV, int8_t>;
     const int qstride = n_head * 2 * head_dim;
@@ -173,10 +173,21 @@ static void qsa_direct_impl(queue & q, const float * qbuf, const KV * kp_base, c
     q.parallel_for(nd_range<1>((size_t)total_warps * 32, 32),
                    [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
                        const int lw = (int)it.get_group(0);
-                       const int r = lw / (n_head * n_splits);
-                       const int rem0 = lw % (n_head * n_splits);
-                       const int h = rem0 / n_splits;
-                       const int s = rem0 % n_splits;
+                       const int hpg = (n_head_kv > 0 && n_head % n_head_kv == 0) ? n_head / n_head_kv : 0;
+                       const int per_r = n_head * n_splits;
+                       const int r = lw / per_r;
+                       const int rem0 = lw % per_r;
+                       int h, s;
+                       if (order && hpg > 0) {
+                           const int hl = rem0 % hpg;
+                           const int tmp = rem0 / hpg;
+                           s = tmp % n_splits;
+                           const int kvh_o = tmp / n_splits;
+                           h = kvh_o * hpg + hl;
+                       } else {
+                           h = rem0 / n_splits;
+                           s = rem0 % n_splits;
+                       }
                        const int kvh = (h * n_head_kv) / n_head;
                        const int lane = (int)it.get_local_id(0);
                        const sub_group sgg = it.get_sub_group();
@@ -217,8 +228,8 @@ static void qsa_direct_impl(queue & q, const float * qbuf, const KV * kp_base, c
                        float m = -INFINITY, l = 0.f;
                        for (int kk = t0; kk < t1; kk++) {
                            const int sp = selr[kk];
-                           const int kb = src_table[sp / kBlockSize];
                            const int ko = sp % kBlockSize;
+                           const int kb = src_table[sp / kBlockSize];
                            const size_t unit = (size_t)kb * n_head_kv + kvh;
                            const KV * kp = kd::kv_row_data(kp_base, unit, ko, head_dim);
                            const KV * vp = kd::kv_row_data(vp_base, unit, ko, head_dim);
@@ -300,12 +311,14 @@ static void qsa_direct_dispatch(queue & q, const float * qbuf, const void * kpoo
     const KV * vp = (const KV *)vpool;
     const sycl::half * ksc = (const sycl::half *)kscales;
     const sycl::half * vsc = (const sycl::half *)vscales;
-    if (si::env::i32("PF_QSA_DIRECT_V2", 0) > 0) {
+    const bool v2 = si::env::i32("PF_QSA_DIRECT_V2", 0) > 0;
+    const bool order = si::env::i32("PF_QSA_DIRECT_ORDER", 1) > 0;
+    if (v2) {
         qsa_direct_impl<KV, true>(q, qbuf, kp, vp, ksc, vsc, partials, src_table, sel, counts, dyn, fixed_count,
-                                  row_stride, n_head, n_head_kv, head_dim, n_splits, n_rows, scale, info);
+                                  row_stride, n_head, n_head_kv, head_dim, n_splits, n_rows, scale, info, order);
     } else {
         qsa_direct_impl<KV, false>(q, qbuf, kp, vp, ksc, vsc, partials, src_table, sel, counts, dyn, fixed_count,
-                                   row_stride, n_head, n_head_kv, head_dim, n_splits, n_rows, scale, info);
+                                   row_stride, n_head, n_head_kv, head_dim, n_splits, n_rows, scale, info, order);
     }
 }
 

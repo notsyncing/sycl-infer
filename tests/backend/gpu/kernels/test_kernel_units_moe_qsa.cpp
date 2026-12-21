@@ -1240,6 +1240,28 @@ static void test_qsa_direct(queue & q) {
         const bool pass = ok && mx == 0.0;
         std::printf("%-32s %s (max|diff|=%.3g)\n", name, pass ? "OK" : "FAIL", mx);
         if (!pass) g_fail++;
+        // PF_QSA_DIRECT_ORDER=1: the GQA-head-adjacent grid permutation is
+        // exact and must match the classic direct partials exactly.
+        {
+            setenv("PF_QSA_DIRECT_ORDER", "1", 1);
+            const bool ok_o = qsa_attn_direct_launch(q, d_q, d_k, d_v, d_ks, d_vs, d_part_dir, d_tab, d_sel,
+                                                     d_counts, row_stride, nh, nkv, hd, nsp, n_rows,
+                                                     1.0f / std::sqrt((float)hd));
+            unsetenv("PF_QSA_DIRECT_ORDER");
+            std::vector<float> diro(ref.size());
+            q.memcpy(diro.data(), d_part_dir, diro.size() * 4).wait();
+            double mxo = 0;
+            bool bado = !ok_o;
+            for (size_t i = 0; i < ref.size(); i++) {
+                if (ref[i] == diro[i]) continue;
+                mxo = std::max(mxo, (double)std::fabs(ref[i] - diro[i]));
+                bado = true;
+            }
+            char lab[64];
+            std::snprintf(lab, sizeof(lab), "qsa_attn_direct order %s", dt == kv_dtype_t::f16 ? "f16" : "i8");
+            std::printf("%-32s %s (max|diff|=%.3g)\n", lab, bado ? "FAIL" : "OK", mxo);
+            if (bado) g_fail++;
+        }
         // PF_QSA_DIRECT_V2: classic dot/scale layout with hardware exp and
         // fma new-max against the classic gather+attn oracle; near-exact only
         // (exp rounding and the fma rescale differ).

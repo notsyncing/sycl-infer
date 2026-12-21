@@ -746,6 +746,24 @@ static void test_attn_f16_v2(queue & q) {
         compare(lab, y0, y1);
         std::snprintf(lab, sizeof(lab), "%s out v2 exact", label);
         compare_exact(lab, y0, y2);
+        // PF_ATTN_ORDER=1 permutes the warp grid to make the GQA head group
+        // adjacent; the exact kernel must stay bit-identical.
+        setenv("PF_ATTN_F16V2", "2", 1);
+        setenv("PF_ATTN_ORDER", "1", 1);
+        attn_launch(q, d_q, gate, d_kp, d_vp, p1, d_tab, n_head, n_kv, hd, nsp, d_info, scale, max_blocks,
+                    n_rows, n_real, fused ? o1 : nullptr, 0);
+        if (!fused) attn_combine_launch(q, p1, gate, o1, d_info, n_head, hd, nsp, n_rows, n_real);
+        unsetenv("PF_ATTN_ORDER");
+        unsetenv("PF_ATTN_F16V2");
+        std::vector<float> ho(part_elems), yo(out_elems);
+        q.memcpy(ho.data(), p1, part_elems * 4);
+        q.memcpy(yo.data(), o1, out_elems * 4).wait();
+        if (!fused) {
+            std::snprintf(lab, sizeof(lab), "%s part order exact", label);
+            compare_exact(lab, h0, ho);
+        }
+        std::snprintf(lab, sizeof(lab), "%s out order exact", label);
+        compare_exact(lab, y0, yo);
         free(p0, q); free(p1, q); free(p2, q);
         free(o0, q); free(o1, q); free(o2, q);
     };

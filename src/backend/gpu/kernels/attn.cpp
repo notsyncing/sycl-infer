@@ -525,14 +525,30 @@ static void attn_f16_v2_launch(queue & q, const float * qbuf, const float * gate
     const int pstride = 2 + HD;
     const bool fuse = out != nullptr && n_splits == 1;
     const int n_wg = n_rows * n_real * n_head * n_splits;
+    // PF_ATTN_ORDER=1: same warp set, permuted so the hpg query heads that
+    // share one KV head are adjacent warps at the same (row, token, split) and
+    // read the same K/V rows in lockstep (L1/L2 GQA reuse).  Arithmetic and
+    // partials are unchanged (bit-identical).
+    const int hpg = (n_head_kv > 0 && n_head % n_head_kv == 0) ? n_head / n_head_kv : 0;
+    const bool order = hpg > 0 && si::env::i32("PF_ATTN_ORDER", 1) != 0;
     q.parallel_for(nd_range<1>((size_t)n_wg * 32, 32), [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
         const int gid = it.get_group(0);
-        const int r = gid / (n_real * n_head * n_splits);
-        const int rem0 = gid % (n_real * n_head * n_splits);
-        const int t = rem0 / (n_head * n_splits);
-        const int rem = rem0 % (n_head * n_splits);
-        const int h = rem / n_splits;
-        const int s = rem % n_splits;
+        const int per_r = n_head * n_splits;
+        const int r = gid / (n_real * per_r);
+        const int rem0 = gid % (n_real * per_r);
+        const int t = rem0 / per_r;
+        const int rr = rem0 % per_r;
+        int h, s;
+        if (order) {
+            const int hl = rr % hpg;
+            const int tmp = rr / hpg;
+            s = tmp % n_splits;
+            const int kvh = tmp / n_splits;
+            h = kvh * hpg + hl;
+        } else {
+            h = rr / n_splits;
+            s = rr % n_splits;
+        }
         const int lane = it.get_local_id(0);
         const sub_group sgg = it.get_sub_group();
         float * part =

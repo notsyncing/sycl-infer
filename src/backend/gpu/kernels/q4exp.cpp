@@ -919,25 +919,51 @@ sycl::event q4_silu_scale_launch(queue & q, float * x, int n, float scale) {
 bool q4_hc_prefill_siluq_launch(queue & q, const float * x, int8_t * xq, uint16_t * asa, int n_tok, int lowr,
                                 float scale) {
     constexpr int WG = 256, NG = 8;
-    if (!x || !xq || !asa || n_tok <= 0 || lowr != WG) {
+    if (!x || !xq || !asa || n_tok <= 0 || lowr != WG || (((uintptr_t)x & 15) != 0)
+        || (((uintptr_t)xq & 3) != 0)) {
         return false;
     }
+    // Float4 per lane: one warp covers four 32-value groups (8 lanes -> 4
+    // values, 8-lane XOR max ladder), two warps per token, four tokens per WG.
+    // Same silu/scale/round/clamp/f16 bits as the scalar form (max is exact
+    // and ordering-independent); only the memory/instruction shape changes.
+    const int nwg = (n_tok + 3) / 4;
     q.submit([&](handler & h) {
-        h.parallel_for(nd_range<1>((size_t)n_tok * WG, WG), [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
-            const int tok = (int)it.get_group(0);
+        h.parallel_for(nd_range<1>((size_t)nwg * WG, WG), [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+            const int wg = (int)it.get_group(0);
             const int tid = (int)it.get_local_id(0);
-            const int g = tid >> 5;
+            const int warp = tid >> 5;
             const int lane = tid & 31;
+            const int sub = lane >> 3;
+            const int t = lane & 7;
+            const int tok = wg * 4 + (warp >> 1);
+            if (tok >= n_tok) {
+                return;
+            }
+            const int g = (warp & 1) * 4 + sub;
+            const int k0 = g * 32 + t * 4;
             const sub_group sg = it.get_sub_group();
-            const size_t idx = (size_t)tok * WG + (size_t)g * 32 + (size_t)lane;
-            const float v = silu_f(x[idx] * scale);
-            const float mx = sycl::reduce_over_group(sg, sycl::fabs(v), sycl::maximum<float>());
+            const float4 xv = *reinterpret_cast<const float4 *>(x + (size_t)tok * WG + k0);
+            const float v0 = silu_f(xv.x() * scale);
+            const float v1 = silu_f(xv.y() * scale);
+            const float v2 = silu_f(xv.z() * scale);
+            const float v3 = silu_f(xv.w() * scale);
+            float mx = sycl::fmax(sycl::fmax(sycl::fabs(v0), sycl::fabs(v1)),
+                                  sycl::fmax(sycl::fabs(v2), sycl::fabs(v3)));
+#pragma unroll
+            for (int d = 1; d < 8; d <<= 1) {
+                mx = sycl::fmax(mx, sycl::permute_group_by_xor(sg, mx, d));
+            }
             const float sc = mx > 0.f ? mx / 127.0f : 1.0f;
             const float inv = 1.0f / sc;
-            const int qi = (int)sycl::round(v * inv);
-            const int8_t q8 = (int8_t)sycl::max(-127, sycl::min(127, qi));
-            xq[idx] = q8;
-            if (lane == 0) {
+            const int q0 = sycl::max(-127, sycl::min(127, (int)sycl::round(v0 * inv)));
+            const int q1 = sycl::max(-127, sycl::min(127, (int)sycl::round(v1 * inv)));
+            const int q2 = sycl::max(-127, sycl::min(127, (int)sycl::round(v2 * inv)));
+            const int q3 = sycl::max(-127, sycl::min(127, (int)sycl::round(v3 * inv)));
+            const uint32_t pk = (uint32_t)(uint8_t)(int8_t)q0 | ((uint32_t)(uint8_t)(int8_t)q1 << 8)
+                                | ((uint32_t)(uint8_t)(int8_t)q2 << 16) | ((uint32_t)(uint8_t)(int8_t)q3 << 24);
+            *reinterpret_cast<uint32_t *>(xq + (size_t)tok * WG + k0) = pk;
+            if (t == 0) {
                 sycl::half hs(sc);
                 uint16_t bits;
                 __builtin_memcpy((void *)&bits, &hs, sizeof(bits));
