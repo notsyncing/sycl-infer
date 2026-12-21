@@ -542,6 +542,17 @@ A throughput number belongs in `docs/PERFORMANCE.md`, not only here. When a chan
 
 **Long-context prefill routed experts (2026-12-21, 2x A770 AOT acm-g10, oneDNN 2026.1, 35B):** routed-expert kernels were ~32% of the 1024-token prefill chunk.  Three profile-default A770 wins: (1) raw **Q5_K gate/up and down** in a new DP4A tiled kernel (`moe_q5_dp4a.cpp`, `moe.q5_dp4a=1`, `moe.q5_dp4a_bm=64`, `moe.q5_dp4a_bn=128`; env `PF_MOE_Q5_DP4A`/`_BM`/`_BN`) replaces the fp32-SLM tiled GEMM for type 13: block metadata cached per 256/value superblock, 5-bit values expanded to unsigned int8, `dp4a_s8u8`, then the u4-bank per-32-group affine `sa*(step*dot+off*xs)`; gate+up 77.8->55.1 ms and down type13 99.2->80.1 ms per chunk. (2) raw **Q6_K down** (`moe_q6_dp4a.cpp`, `moe.q6_dp4a=1`, same BM/BN fields; env `PF_MOE_Q6_DP4A`/`_BM`/`_BN`): per-16-value signed scale, bytes are `v-32` with `dp4a_s8s8`, scaled once per 16-value sub-block; down type14 34.1->25.2 ms.  **Q6_K's 210-byte block leaves row starts only 2-byte aligned - never use `vload<uint4>` (assume-aligned) on it; `q6_load16` assembles from 2-byte loads (otherwise all rows silently read wrong bytes).** (3) **fused u4/cb4 gate+up prefill** (`moe_grp_u4_fused_launch`, `moe.u4_fuse=1`, env `PF_MOE_U4_FUSE`; narrow BM32/BN64/TC2 only): one launch stages activation once and both weight planes, runs gate then up with the same per-group arithmetic, writes `silu(gate)*up` directly; **bit-identical** to the two-launch path, u4/cb4 gate+up 198.7->142.1 ms/chunk (3.83 T-MAC/s).  Combined expert kernel time 409.8->302.5 ms/chunk (-26%); wall prefill 4k 827.7->910.2 t/s (+10.0%), 16k 817.9->891.3 (+9.0%), 64k 740.8->799.7 (+8.0%), 128k measured once in `docs/PERFORMANCE.md`; decode unchanged 20.9/21.0/21.5/22.0 ms/tok and 32-token greedy hashes identical (`f51a32ada66089e0`, `c75a31cc051bd711`, `4675731e8260d98c`).  Q5/Q6 DP4A changes fp32 accumulation order (prefill logits 4k cos 0.9937/RMS 0.38 vs fp32-SLM; top-1 and emitted stream unchanged on these prompts) - near-tie contract; oracle tests `test_moe_tiled`/`test_kernel_units_moe2`, profile pins in `test_dev_profile` (`q5_dp4a_bm=64`, `q5_dp4a_bn=128` on A770, 32/256 elsewhere; unknowns 0).  Rejected: BM32, BN64, BN256 (BN128 wins all three expert arms); u4 fusion BN128 (register/SLM); raw grouped gate/down (already slower).  `test_decode_vs_prefill` 35B single cases pass with all kernels on; its full 8-case process crashes after two cases with the kernels off too (pre-existing test-config issue).
 
+**35B A3B prefill on 2x A770 (2026-12-22, measured current code):** the 2026-12-21
+round measured ~1417 tok/s; the next round (docs/PERFORMANCE.md §5.7) reaches
+**~1805 tok/s** (0.557 s) with GDN 16-lane staged recurrence (37 ms core),
+HC prequant/siluq/inject batching (77 ms), exact f16 attention V2 + combine
+(43.5 ms core), exact QSA switches, and the **256-GRF OpenCL/L0 DPAS grouped-u4/cb4
+expert gate/up** (`arc_a770.moe.dpas_ocl=1`, 10.1 T-MAC/s uniform-32 prototype).
+The detailed 2026-12-21 list below remains valid for the previous commit.  Rejected
+second-round items: GDN double-buffer/prefetch/TB4, vectorized HC mix, custom DP4A
+HC up/down, ESIMD DPAS M>8 tiling (128-GRF spill wall), attention HPG/2-key tiling,
+bucket oneDNN experts default (opt-in `PF_MOE_BATCH_U4`).
+
 **35B A3B prefill on 2x A770 (2026-12-21, measured current code):** with
 `--ctx 4096 --max-slots 1 --engram-ram-mb 65536`, f16 KV, layer map
 `0-19:gpu.0,20-39:gpu.1`, `PF_PREFIX_CACHE=0`, a fixed 992-token prompt warms to

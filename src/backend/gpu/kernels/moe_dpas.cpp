@@ -1,4 +1,7 @@
-// Xe2 int8 DPAS (XMX) expert gate/up GEMM with Q4 per-32-group dequant epilogue.
+// Int8 DPAS (XMX) expert gate/up GEMM with Q4 per-32-group dequant epilogue.
+// Xe2 runs the 16-column DPAS + 2D-block-load/store path; Xe-HPG (DG2) uses
+// the N=8-DPAS + plain block/gather path (the 2D ops hang and N=16 DPAS is
+// unsupported there: see dpas_use_2d_ops / dpas_s8_tile_n8 below).
 //
 // Weights live in the fused u4 bank (one plane per expert: vals [2N][K/2]
 // nibbles, f16 step [ng][2N], f16 offset [ng][2N]).  The kernel expands nibbles
@@ -19,6 +22,7 @@
 #include <map>
 #include <mutex>
 #include <utility>
+#include <type_traits>
 #include <vector>
 #include "kernels.h"
 #include "kernel_utils.h"
@@ -42,6 +46,97 @@ static inline float bc_f16_to_f32(uint16_t b) {
 constexpr auto kCached = xesimd::cache_hint::cached;
 constexpr auto kWriteBack = xesimd::cache_hint::write_back;
 
+// Xe-HPG (DG2) never completes a kernel containing the experimental 2D block
+// loads/stores (`config_2d_mem_access` + lsc_load_2d/lsc_store_2d, which lower
+// to load_block2d/store_block2d): measured on an A770, an isolated kernel that
+// only does one lsc_load_2d or one lsc_store_2d hangs until timeout, while the
+// same kernel with plain block_load/block_store/lsc_gather/lsc_scatter is
+// exact.  Xe2 runs the 2D path (the measured default there).  Default follows
+// the card's moe.dpas_expert profile field; PF_DPAS_2D=1/0 overrides either
+// way (1 on an A770 deliberately reproduces the hang).
+static bool dpas_use_2d_ops(const sycl::queue &q) {
+    return si::dev::profile_flag(q, "PF_DPAS_2D", si::dev::for_queue(q).moe.dpas_expert != 0);
+}
+
+// Replace lsc_load_2d<..., 32, 8, 1> for an 8-row x 32-byte int8 activation
+// tile: eight aligned 32-byte block loads, assembled row-major (the DPAS A
+// operand order, verified against the scalar dot on the A770).
+SYCL_ESIMD_FUNCTION static inline simd<int8_t, 8 * 32> dpas_load_a_i8(const int8_t *xq, int K, int mrow,
+                                                                      int k0) {
+    simd<uint32_t, 64> d;
+#pragma unroll
+    for (int m = 0; m < 8; m++) {
+        const uint32_t *p =
+            reinterpret_cast<const uint32_t *>(xq + (size_t)(mrow + m) * (size_t)K + (size_t)k0);
+        d.template select<8, 1>(m * 8) = block_load<uint32_t, 8>(p);
+    }
+    simd<int8_t, 8 * 32> t;
+    t.template bit_cast_view<uint32_t>() = d;
+    return t;
+}
+
+// Replace lsc_load_2d<sycl::half, 16, 8, 1>: same 8 rows x 32 bytes as
+// 16-half rows, row-major for the fp16 DPAS A operand.
+SYCL_ESIMD_FUNCTION static inline simd<sycl::half, 8 * 16> dpas_load_a_half(const sycl::half *xh, int K,
+                                                                            int mrow, int k0) {
+    simd<uint32_t, 64> d;
+#pragma unroll
+    for (int m = 0; m < 8; m++) {
+        const uint32_t *p =
+            reinterpret_cast<const uint32_t *>(xh + (size_t)(mrow + m) * (size_t)K + (size_t)k0);
+        d.template select<8, 1>(m * 8) = block_load<uint32_t, 8>(p);
+    }
+    simd<sycl::half, 8 * 16> t;
+    t.template bit_cast_view<uint32_t>() = d;
+    return t;
+}
+
+template <template <bool> class K, typename... Args>
+static void dpas_launch_2d(sycl::queue &q, size_t nwk, bool use2d, Args &&...args) {
+    if (use2d) {
+        q.parallel_for(sycl::nd_range<1>(nwk, 1), K<true>{args...});
+    } else {
+        q.parallel_for(sycl::nd_range<1>(nwk, 1), K<false>{args...});
+    }
+}
+
+// Split a 16-column int8 DPAS B tile (dword layout [kblock 0..7][col 0..15],
+// the shape every raw-K unpack builds for the Xe2 N=16 dpas) into the two
+// N=8 tiles Xe-HPG requires (dword layout [kblock][col 0..7]).  DG2 does not
+// support dpas ExecutionSize=16: IGC emits a single 8-wide tile and leaves the
+// upper half of C zero, so the no-2D kernels issue two N=8 DPAS calls.
+template <int Tile>
+SYCL_ESIMD_FUNCTION static inline simd<int8_t, 8 * 32> dpas_s8_tile_n8(
+        simd<uint32_t, 128> b16) {
+    simd<uint32_t, 64> o;
+#pragma unroll
+    for (int k = 0; k < 8; k++)
+        o.template select<8, 1>(k * 8) = b16.template select<8, 1>(k * 16 + Tile * 8);
+    simd<int8_t, 8 * 32> t;
+    t.template bit_cast_view<uint32_t>() = o;
+    return t;
+}
+
+// Same split for Q6_K's fp16 B tile (dword layout [j 0..3][pair 0..1][col 0..15]).
+template <int Tile>
+SYCL_ESIMD_FUNCTION static inline simd<sycl::half, 8 * 16> dpas_half_tile_n8(
+        simd<uint32_t, 128> b16) {
+    simd<uint32_t, 64> o;
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+        o.template select<8, 1>(j * 16) = b16.template select<8, 1>(j * 32 + Tile * 8);
+        o.template select<8, 1>(j * 16 + 8) = b16.template select<8, 1>(j * 32 + 16 + Tile * 8);
+    }
+    simd<sycl::half, 8 * 16> t;
+    t.template bit_cast_view<uint32_t>() = o;
+    return t;
+}
+
+SYCL_ESIMD_FUNCTION static inline void dpas_scatter8(float *p, const simd<float, 8> &v) {
+    xesimd::lsc_scatter<float, 8, xesimd::lsc_data_size::u32, xesimd::cache_hint::none,
+        xesimd::cache_hint::none, 1, uint32_t>(p, 0u, v);
+}
+
 struct AsaToF32 {
     const uint16_t *src;
     float *dst;
@@ -53,6 +148,7 @@ struct AsaToF32 {
     }
 };
 
+template <bool Use2D>
 struct DpasLayer {
     const uint8_t *bank_g;
     const int32_t *tile_e;
@@ -65,6 +161,7 @@ struct DpasLayer {
     size_t gp, vb, sb;
     int K, N2, ng, rows_total, gu_rows_total, nblocks;
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+      if constexpr (Use2D) {
         const int gid = (int)it.get_group(0);
         const int tile = gid / nblocks, nb = gid % nblocks;
         const int e = tile_e[tile];
@@ -131,10 +228,15 @@ struct DpasLayer {
                 // group g
                 {
                     const int k0 = g * 32;
-                    xesimd::config_2d_mem_access<int8_t, 32, 8, 1> payA(
-                        xq, (uint32_t)K - 1u, (uint32_t)rows_total - 1u, (uint32_t)K - 1u, k0, mrow);
-                    simd<int8_t, 8 * 32> a_tile = xesimd::lsc_load_2d<
-                        int8_t, 32, 8, 1, false, false, kCached, kCached>(payA);
+                    simd<int8_t, 8 * 32> a_tile;
+                    if constexpr (Use2D) {
+                        xesimd::config_2d_mem_access<int8_t, 32, 8, 1> payA(
+                            xq, (uint32_t)K - 1u, (uint32_t)rows_total - 1u, (uint32_t)K - 1u, k0, mrow);
+                        a_tile = xesimd::lsc_load_2d<
+                            int8_t, 32, 8, 1, false, false, kCached, kCached>(payA);
+                    } else {
+                        a_tile = dpas_load_a_i8(xq, K, mrow, k0);
+                    }
                     simd<uint32_t, 4 * 16> wg = raw8.template select<4 * 16, 1>(0);
                     simd<uint8_t, 4 * 16 * 4> b_tile;
                     b_tile.template bit_cast_view<uint32_t>() = wg;
@@ -156,10 +258,15 @@ struct DpasLayer {
                 }
                 if (pairg) {
                     const int k0 = gp2 * 32;
-                    xesimd::config_2d_mem_access<int8_t, 32, 8, 1> payA(
-                        xq, (uint32_t)K - 1u, (uint32_t)rows_total - 1u, (uint32_t)K - 1u, k0, mrow);
-                    simd<int8_t, 8 * 32> a_tile = xesimd::lsc_load_2d<
-                        int8_t, 32, 8, 1, false, false, kCached, kCached>(payA);
+                    simd<int8_t, 8 * 32> a_tile;
+                    if constexpr (Use2D) {
+                        xesimd::config_2d_mem_access<int8_t, 32, 8, 1> payA(
+                            xq, (uint32_t)K - 1u, (uint32_t)rows_total - 1u, (uint32_t)K - 1u, k0, mrow);
+                        a_tile = xesimd::lsc_load_2d<
+                            int8_t, 32, 8, 1, false, false, kCached, kCached>(payA);
+                    } else {
+                        a_tile = dpas_load_a_i8(xq, K, mrow, k0);
+                    }
                     simd<uint32_t, 4 * 16> wg = raw8.template select<4 * 16, 1>(4 * 16);
                     simd<uint8_t, 4 * 16 * 4> b_tile;
                     b_tile.template bit_cast_view<uint32_t>() = wg;
@@ -184,14 +291,173 @@ struct DpasLayer {
         }
         #pragma unroll
         for (int t = 0; t < 2; t++) {
+            const int n0 = nbase + t * 16;
             simd<float, 8 * 16> outv;
             #pragma unroll
             for (int m = 0; m < 8; m++) outv.template select<16, 1>(m * 16) = acc[t][m];
-            const int n0 = nbase + t * 16;
             xesimd::lsc_store_2d<float, 16, 8, kWriteBack, kWriteBack>(
                 gu_pad, (uint32_t)N2 * 4u - 1u, (uint32_t)gu_rows_total - 1u, (uint32_t)N2 * 4u - 1u,
                 (uint32_t)n0, (uint32_t)yrow, outv);
         }
+      } else {
+        const int gid = (int)it.get_group(0);
+        const int tile = gid / nblocks, nb = gid % nblocks;
+        const int e = tile_e[tile];
+        const int mrow = tile_csr[tile];
+        const int yrow = tile_gu[tile];
+        const int nbase = nb * 32;
+        const uint8_t *wplane = bank_g + (size_t)e * gp;
+        const sycl::half *scp = reinterpret_cast<const sycl::half *>(wplane + vb);
+        const sycl::half *ofp = reinterpret_cast<const sycl::half *>(wplane + vb + sb);
+        simd<float, 8> acc[4][8];
+#pragma unroll
+        for (int q = 0; q < 4; q++)
+#pragma unroll
+            for (int m = 0; m < 8; m++) acc[q][m] = simd<float, 8>(0.f);
+        int g = 0;
+        for (; g + 1 < ng; g += 2) {
+            const int g0 = g, g1 = g + 1;
+            simd<int8_t, 8 * 32> a0 = dpas_load_a_i8(xq, K, mrow, g0 * 32);
+            simd<int8_t, 8 * 32> a1 = dpas_load_a_i8(xq, K, mrow, g1 * 32);
+            simd<float, 8> a8a, x8a, a8b, x8b;
+            {
+                simd<uint32_t, 8> off8;
+#pragma unroll
+                for (int m = 0; m < 8; m++)
+                    off8[m] = (uint32_t)(((size_t)(mrow + m) * (size_t)ng + (size_t)g0) * 4u);
+                simd<uint32_t, 8> ag = xesimd::lsc_gather<uint32_t, 1, xesimd::lsc_data_size::u32,
+                    kCached, kCached, 8, uint32_t>((const uint32_t *)asa, off8);
+                simd<uint32_t, 8> xg = xesimd::lsc_gather<uint32_t, 1, xesimd::lsc_data_size::u32,
+                    kCached, kCached, 8, uint32_t>((const uint32_t *)xs, off8);
+                a8a.template bit_cast_view<uint32_t>() = ag;
+                x8a.template bit_cast_view<uint32_t>() = xg;
+            }
+            {
+                simd<uint32_t, 8> off8;
+#pragma unroll
+                for (int m = 0; m < 8; m++)
+                    off8[m] = (uint32_t)(((size_t)(mrow + m) * (size_t)ng + (size_t)g1) * 4u);
+                simd<uint32_t, 8> ag = xesimd::lsc_gather<uint32_t, 1, xesimd::lsc_data_size::u32,
+                    kCached, kCached, 8, uint32_t>((const uint32_t *)asa, off8);
+                simd<uint32_t, 8> xg = xesimd::lsc_gather<uint32_t, 1, xesimd::lsc_data_size::u32,
+                    kCached, kCached, 8, uint32_t>((const uint32_t *)xs, off8);
+                a8b.template bit_cast_view<uint32_t>() = ag;
+                x8b.template bit_cast_view<uint32_t>() = xg;
+            }
+#pragma unroll
+            for (int t = 0; t < 2; t++) {
+#pragma unroll
+                for (int s = 0; s < 2; s++) {
+                    const int n0 = nbase + t * 16 + s * 8;
+                    simd<uint32_t, 8> boff;
+#pragma unroll
+                    for (int nn = 0; nn < 8; nn++)
+                        boff[nn] = (uint32_t)(((size_t)(n0 + nn) * (size_t)(K / 2)) + (size_t)g0 * 16u);
+                    simd<uint32_t, 64> raw = xesimd::lsc_gather<uint32_t, 8, xesimd::lsc_data_size::u32,
+                        kCached, kCached, 8, uint32_t>((const uint32_t *)wplane, boff);
+                    simd<uint32_t, 32> wgv = raw.template select<32, 1>(0);
+                    simd<uint32_t, 32> wnv = raw.template select<32, 1>(32);
+                    simd<uint8_t, 4 * 8 * 4> bg, bn;
+                    bg.template bit_cast_view<uint32_t>() = wgv;
+                    bn.template bit_cast_view<uint32_t>() = wnv;
+                    {
+                        simd<sycl::half, 8> sh = block_load<sycl::half, 8>(
+                            scp + (size_t)g0 * (size_t)N2 + (size_t)n0);
+                        simd<sycl::half, 8> oh = block_load<sycl::half, 8>(
+                            ofp + (size_t)g0 * (size_t)N2 + (size_t)n0);
+                        simd<float, 8> sv = convert<float>(sh);
+                        simd<float, 8> ov = convert<float>(oh);
+                        simd<int32_t, 8 * 8> dg = xmx::dpas<8, 8, int32_t, int32_t, uint8_t, int8_t,
+                            sycl::ext::intel::esimd::xmx::dpas_argument_type::u4,
+                            sycl::ext::intel::esimd::xmx::dpas_argument_type::s8>(
+                            simd<int32_t, 8 * 8>(0), bg, a0);
+#pragma unroll
+                        for (int m = 0; m < 8; m++) {
+                            simd<int32_t, 8> i0 = dg.template select<8, 1>(m * 8);
+                            simd<float, 8> term = sv * convert<float>(i0) + ov * (float)x8a[m];
+                            acc[t * 2 + s][m] += (float)a8a[m] * term;
+                        }
+                    }
+                    {
+                        simd<sycl::half, 8> sh = block_load<sycl::half, 8>(
+                            scp + (size_t)g1 * (size_t)N2 + (size_t)n0);
+                        simd<sycl::half, 8> oh = block_load<sycl::half, 8>(
+                            ofp + (size_t)g1 * (size_t)N2 + (size_t)n0);
+                        simd<float, 8> sv = convert<float>(sh);
+                        simd<float, 8> ov = convert<float>(oh);
+                        simd<int32_t, 8 * 8> dn = xmx::dpas<8, 8, int32_t, int32_t, uint8_t, int8_t,
+                            sycl::ext::intel::esimd::xmx::dpas_argument_type::u4,
+                            sycl::ext::intel::esimd::xmx::dpas_argument_type::s8>(
+                            simd<int32_t, 8 * 8>(0), bn, a1);
+#pragma unroll
+                        for (int m = 0; m < 8; m++) {
+                            simd<int32_t, 8> i1 = dn.template select<8, 1>(m * 8);
+                            simd<float, 8> term = sv * convert<float>(i1) + ov * (float)x8b[m];
+                            acc[t * 2 + s][m] += (float)a8b[m] * term;
+                        }
+                    }
+                }
+            }
+        }
+        if (g < ng) {
+            const int g0 = g;
+            simd<int8_t, 8 * 32> a0 = dpas_load_a_i8(xq, K, mrow, g0 * 32);
+            simd<float, 8> a8a, x8a;
+            {
+                simd<uint32_t, 8> off8;
+#pragma unroll
+                for (int m = 0; m < 8; m++)
+                    off8[m] = (uint32_t)(((size_t)(mrow + m) * (size_t)ng + (size_t)g0) * 4u);
+                simd<uint32_t, 8> ag = xesimd::lsc_gather<uint32_t, 1, xesimd::lsc_data_size::u32,
+                    kCached, kCached, 8, uint32_t>((const uint32_t *)asa, off8);
+                simd<uint32_t, 8> xg = xesimd::lsc_gather<uint32_t, 1, xesimd::lsc_data_size::u32,
+                    kCached, kCached, 8, uint32_t>((const uint32_t *)xs, off8);
+                a8a.template bit_cast_view<uint32_t>() = ag;
+                x8a.template bit_cast_view<uint32_t>() = xg;
+            }
+#pragma unroll
+            for (int t = 0; t < 2; t++) {
+#pragma unroll
+                for (int s = 0; s < 2; s++) {
+                    const int n0 = nbase + t * 16 + s * 8;
+                    simd<uint32_t, 8> boff;
+#pragma unroll
+                    for (int nn = 0; nn < 8; nn++)
+                        boff[nn] = (uint32_t)(((size_t)(n0 + nn) * (size_t)(K / 2)) + (size_t)g0 * 16u);
+                    simd<uint32_t, 32> wgv = xesimd::lsc_gather<uint32_t, 4, xesimd::lsc_data_size::u32,
+                        kCached, kCached, 8, uint32_t>((const uint32_t *)wplane, boff);
+                    simd<uint8_t, 4 * 8 * 4> bg;
+                    bg.template bit_cast_view<uint32_t>() = wgv;
+                    simd<sycl::half, 8> sh = block_load<sycl::half, 8>(
+                        scp + (size_t)g0 * (size_t)N2 + (size_t)n0);
+                    simd<sycl::half, 8> oh = block_load<sycl::half, 8>(
+                        ofp + (size_t)g0 * (size_t)N2 + (size_t)n0);
+                    simd<float, 8> sv = convert<float>(sh);
+                    simd<float, 8> ov = convert<float>(oh);
+                    simd<int32_t, 8 * 8> dg = xmx::dpas<8, 8, int32_t, int32_t, uint8_t, int8_t,
+                        sycl::ext::intel::esimd::xmx::dpas_argument_type::u4,
+                        sycl::ext::intel::esimd::xmx::dpas_argument_type::s8>(
+                        simd<int32_t, 8 * 8>(0), bg, a0);
+#pragma unroll
+                    for (int m = 0; m < 8; m++) {
+                        simd<int32_t, 8> i0 = dg.template select<8, 1>(m * 8);
+                        simd<float, 8> term = sv * convert<float>(i0) + ov * (float)x8a[m];
+                        acc[t * 2 + s][m] += (float)a8a[m] * term;
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < 2; t++)
+#pragma unroll
+            for (int s = 0; s < 2; s++) {
+                const int n0 = nbase + t * 16 + s * 8;
+#pragma unroll
+                for (int m = 0; m < 8; m++)
+                    block_store<float, 8>(
+                        gu_pad + (size_t)(yrow + m) * (size_t)N2 + (size_t)n0, acc[t * 2 + s][m]);
+            }
+      }
     }
 };
 
@@ -523,6 +789,7 @@ struct ExpandCb4 {
 
 // cb4 DPAS layer: weights come from the expanded s8 buffer (row stride K);
 // scale/off come from the original fused bank plane (off = 0).
+template <bool Use2D>
 struct DpasLayerCb4 {
     const uint8_t *bank_g;
     const int8_t *exp_w;
@@ -555,10 +822,15 @@ struct DpasLayerCb4 {
             for (int m = 0; m < 8; m++) acc[t][m] = simd<float, 16>(0.f);
         for (int g = 0; g < ng; g++) {
             const int k0 = g * 32;
-            xesimd::config_2d_mem_access<int8_t, 32, 8, 1> payA(
-                xq, (uint32_t)K - 1u, (uint32_t)rows_total - 1u, (uint32_t)K - 1u, k0, mrow);
-            simd<int8_t, 8 * 32> a_tile = xesimd::lsc_load_2d<
-                int8_t, 32, 8, 1, false, false, kCached, kCached>(payA);
+            simd<int8_t, 8 * 32> a_tile;
+            if constexpr (Use2D) {
+                xesimd::config_2d_mem_access<int8_t, 32, 8, 1> payA(
+                    xq, (uint32_t)K - 1u, (uint32_t)rows_total - 1u, (uint32_t)K - 1u, k0, mrow);
+                a_tile = xesimd::lsc_load_2d<
+                    int8_t, 32, 8, 1, false, false, kCached, kCached>(payA);
+            } else {
+                a_tile = dpas_load_a_i8(xq, K, mrow, k0);
+            }
             simd<uint32_t, 8> off8;
             #pragma unroll
             for (int m = 0; m < 8; m++)
@@ -599,13 +871,20 @@ struct DpasLayerCb4 {
         }
         #pragma unroll
         for (int t = 0; t < 2; t++) {
-            simd<float, 8 * 16> outv;
-            #pragma unroll
-            for (int m = 0; m < 8; m++) outv.template select<16, 1>(m * 16) = acc[t][m];
             const int n0 = nbase + t * 16;
-            xesimd::lsc_store_2d<float, 16, 8, kWriteBack, kWriteBack>(
-                gu_pad, (uint32_t)N2 * 4u - 1u, (uint32_t)gu_rows_total - 1u, (uint32_t)N2 * 4u - 1u,
-                (uint32_t)n0, (uint32_t)yrow, outv);
+            if constexpr (Use2D) {
+                simd<float, 8 * 16> outv;
+                #pragma unroll
+                for (int m = 0; m < 8; m++) outv.template select<16, 1>(m * 16) = acc[t][m];
+                xesimd::lsc_store_2d<float, 16, 8, kWriteBack, kWriteBack>(
+                    gu_pad, (uint32_t)N2 * 4u - 1u, (uint32_t)gu_rows_total - 1u, (uint32_t)N2 * 4u - 1u,
+                    (uint32_t)n0, (uint32_t)yrow, outv);
+            } else {
+                #pragma unroll
+                for (int m = 0; m < 8; m++)
+                    block_store<float, 16>(
+                        gu_pad + (size_t)(yrow + m) * (size_t)N2 + (size_t)n0, acc[t][m]);
+            }
         }
     }
 };
@@ -655,6 +934,7 @@ struct DnCqToHalf {
     }
 };
 
+template <bool Use2D>
 struct DpasQ6Down {
     const uint8_t *bank;
     const int32_t *slot_map;
@@ -692,11 +972,22 @@ struct DpasQ6Down {
         for (int pt = 0; pt * 16 < pe; pt++) {
             const int mrow = p_first + pt * 16;
             const bool has_hi = (pe - pt * 16) > 8;
-            simd<float, 16> acc0[8], acc1[8];
+            using acc_t = std::conditional_t<Use2D, simd<float, 16>, simd<float, 8>>;
+            acc_t acc0[Use2D ? 1 : 2][8], acc1[Use2D ? 1 : 2][8];
+            if constexpr (Use2D) {
 #pragma unroll
-            for (int m = 0; m < 8; m++) {
-                acc0[m] = 0.f;
-                acc1[m] = 0.f;
+                for (int m = 0; m < 8; m++) {
+                    acc0[0][m] = 0.f;
+                    acc1[0][m] = 0.f;
+                }
+            } else {
+#pragma unroll
+                for (int s = 0; s < 2; s++)
+#pragma unroll
+                    for (int m = 0; m < 8; m++) {
+                        acc0[s][m] = 0.f;
+                        acc1[s][m] = 0.f;
+                    }
             }
             for (int b = 0; b < nb; b++) {
                 const uint32_t blockoff = (uint32_t)(b * 210);
@@ -847,51 +1138,105 @@ struct DpasQ6Down {
                             simd<sycl::half, 256> bt;
                             bt.template bit_cast_view<uint32_t>() = bt32;
                             const int k0 = b * 256 + half * 128 + (int)s * 16;
-                            xesimd::config_2d_mem_access<sycl::half, 16, 8, 1> pay0(
-                                xh, (uint32_t)K * 2u - 1u, (uint32_t)rows_total - 1u, (uint32_t)K * 2u - 1u,
-                                k0, mrow);
-                            simd<sycl::half, 8 * 16> a0 = xesimd::lsc_load_2d<sycl::half, 16, 8, 1, false,
-                                false, kCached, kCached>(pay0);
-                            simd<float, 8 * 16> d0 = xmx::dpas<8, 8, float, float, sycl::half, sycl::half>(
-                                simd<float, 8 * 16>(0.f), bt, a0);
-                            simd<float, 8 * 16> d1(0.f);
-                            if (has_hi) {
-                                xesimd::config_2d_mem_access<sycl::half, 16, 8, 1> pay1(
-                                    xh, (uint32_t)K * 2u - 1u, (uint32_t)rows_total - 1u,
-                                    (uint32_t)K * 2u - 1u, k0, mrow + 8);
-                                simd<sycl::half, 8 * 16> a1 = xesimd::lsc_load_2d<sycl::half, 16, 8, 1,
-                                    false, false, kCached, kCached>(pay1);
-                                d1 = xmx::dpas<8, 8, float, float, sycl::half, sycl::half>(
-                                    simd<float, 8 * 16>(0.f), bt, a1);
-                            }
-#pragma unroll
-                            for (int m = 0; m < 8; m++) {
-                                simd<float, 16> r0 = d0.template select<16, 1>(m * 16);
-                                acc0[m] += r0 * scol;
+                            if constexpr (Use2D) {
+                                xesimd::config_2d_mem_access<sycl::half, 16, 8, 1> pay0(
+                                    xh, (uint32_t)K * 2u - 1u, (uint32_t)rows_total - 1u, (uint32_t)K * 2u - 1u,
+                                    k0, mrow);
+                                simd<sycl::half, 8 * 16> a0 = xesimd::lsc_load_2d<sycl::half, 16, 8, 1, false,
+                                    false, kCached, kCached>(pay0);
+                                simd<float, 8 * 16> d0 = xmx::dpas<8, 8, float, float, sycl::half, sycl::half>(
+                                    simd<float, 8 * 16>(0.f), bt, a0);
+                                simd<float, 8 * 16> d1(0.f);
                                 if (has_hi) {
-                                    simd<float, 16> r1 = d1.template select<16, 1>(m * 16);
-                                    acc1[m] += r1 * scol;
+                                    xesimd::config_2d_mem_access<sycl::half, 16, 8, 1> pay1(
+                                        xh, (uint32_t)K * 2u - 1u, (uint32_t)rows_total - 1u,
+                                        (uint32_t)K * 2u - 1u, k0, mrow + 8);
+                                    simd<sycl::half, 8 * 16> a1 = xesimd::lsc_load_2d<sycl::half, 16, 8, 1,
+                                        false, false, kCached, kCached>(pay1);
+                                    d1 = xmx::dpas<8, 8, float, float, sycl::half, sycl::half>(
+                                        simd<float, 8 * 16>(0.f), bt, a1);
+                                }
+#pragma unroll
+                                for (int m = 0; m < 8; m++) {
+                                    simd<float, 16> r0 = d0.template select<16, 1>(m * 16);
+                                    acc0[0][m] += r0 * scol;
+                                    if (has_hi) {
+                                        simd<float, 16> r1 = d1.template select<16, 1>(m * 16);
+                                        acc1[0][m] += r1 * scol;
+                                    }
+                                }
+                            } else {
+                                simd<sycl::half, 8 * 16> a0 = dpas_load_a_half(xh, K, mrow, k0);
+                                simd<sycl::half, 8 * 16> a1;
+                                if (has_hi) a1 = dpas_load_a_half(xh, K, mrow + 8, k0);
+                                simd<sycl::half, 8 * 16> tb0 = dpas_half_tile_n8<0>(bt32);
+                                simd<sycl::half, 8 * 16> tb1 = dpas_half_tile_n8<1>(bt32);
+                                simd<float, 64> d00 = xmx::dpas<8, 8, float, float, sycl::half, sycl::half>(
+                                    simd<float, 64>(0.f), tb0, a0);
+                                simd<float, 64> d01 = xmx::dpas<8, 8, float, float, sycl::half, sycl::half>(
+                                    simd<float, 64>(0.f), tb1, a0);
+                                simd<float, 64> d10(0.f), d11(0.f);
+                                if (has_hi) {
+                                    d10 = xmx::dpas<8, 8, float, float, sycl::half, sycl::half>(
+                                        simd<float, 64>(0.f), tb0, a1);
+                                    d11 = xmx::dpas<8, 8, float, float, sycl::half, sycl::half>(
+                                        simd<float, 64>(0.f), tb1, a1);
+                                }
+                                simd<float, 8> scol0 = scol.template select<8, 1>(0);
+                                simd<float, 8> scol1 = scol.template select<8, 1>(8);
+#pragma unroll
+                                for (int m = 0; m < 8; m++) {
+                                    simd<float, 8> r00 = d00.template select<8, 1>(m * 8);
+                                    simd<float, 8> r01 = d01.template select<8, 1>(m * 8);
+                                    acc0[0][m] += r00 * scol0;
+                                    acc0[1][m] += r01 * scol1;
+                                    if (has_hi) {
+                                        simd<float, 8> r10 = d10.template select<8, 1>(m * 8);
+                                        simd<float, 8> r11 = d11.template select<8, 1>(m * 8);
+                                        acc1[0][m] += r10 * scol0;
+                                        acc1[1][m] += r11 * scol1;
+                                    }
                                 }
                             }
                         }
                     }
                 }
             }
+            if constexpr (Use2D) {
 #pragma unroll
-            for (int m = 0; m < 8; m++) {
-                const int pos = pt * 16 + m;
-                if (pos < pe) {
-                    const int pid = pair[p_first + pos];
-                    xesimd::lsc_scatter<float, 16, xesimd::lsc_data_size::u32, xesimd::cache_hint::none,
-                        xesimd::cache_hint::none, 1, uint32_t>(
-                        out + (size_t)pid * (size_t)out_stride + (size_t)col0, 0u, acc0[m]);
+                for (int m = 0; m < 8; m++) {
+                    const int pos = pt * 16 + m;
+                    if (pos < pe) {
+                        const int pid = pair[p_first + pos];
+                        xesimd::lsc_scatter<float, 16, xesimd::lsc_data_size::u32, xesimd::cache_hint::none,
+                            xesimd::cache_hint::none, 1, uint32_t>(
+                            out + (size_t)pid * (size_t)out_stride + (size_t)col0, 0u, acc0[0][m]);
+                    }
+                    const int pos1 = pt * 16 + 8 + m;
+                    if (pos1 < pe) {
+                        const int pid = pair[p_first + pos1];
+                        xesimd::lsc_scatter<float, 16, xesimd::lsc_data_size::u32, xesimd::cache_hint::none,
+                            xesimd::cache_hint::none, 1, uint32_t>(
+                            out + (size_t)pid * (size_t)out_stride + (size_t)col0, 0u, acc1[0][m]);
+                    }
                 }
-                const int pos1 = pt * 16 + 8 + m;
-                if (pos1 < pe) {
-                    const int pid = pair[p_first + pos1];
-                    xesimd::lsc_scatter<float, 16, xesimd::lsc_data_size::u32, xesimd::cache_hint::none,
-                        xesimd::cache_hint::none, 1, uint32_t>(
-                        out + (size_t)pid * (size_t)out_stride + (size_t)col0, 0u, acc1[m]);
+            } else {
+#pragma unroll
+                for (int m = 0; m < 8; m++) {
+                    const int pos = pt * 16 + m;
+                    if (pos < pe) {
+                        const int pid = pair[p_first + pos];
+                        float *po = out + (size_t)pid * (size_t)out_stride + (size_t)col0;
+                        dpas_scatter8(po, acc0[0][m]);
+                        dpas_scatter8(po + 8, acc0[1][m]);
+                    }
+                    const int pos1 = pt * 16 + 8 + m;
+                    if (pos1 < pe) {
+                        const int pid = pair[p_first + pos1];
+                        float *po = out + (size_t)pid * (size_t)out_stride + (size_t)col0;
+                        dpas_scatter8(po, acc1[0][m]);
+                        dpas_scatter8(po + 8, acc1[1][m]);
+                    }
                 }
             }
         }
@@ -904,6 +1249,7 @@ struct DpasQ6Down {
 // k=0..15 and the high nibbles k=16..31.  The 6-bit sub-block scale
 // (ls-32) and the f16 block d apply in the epilogue: out += asa * d*(ls-32)
 // * dot(lut[idx], xq).  Keeping the raw bank leaves decode on its fast path.
+template <bool Use2D>
 struct DpasIq4Xs {
     const uint8_t *bank;
     const int32_t *slot_map;
@@ -945,11 +1291,22 @@ struct DpasIq4Xs {
         for (int pt = 0; pt * 16 < pe; pt++) {
             const int mrow = p_first + pt * 16;
             const bool has_hi = (pe - pt * 16) > 8;
-            simd<float, 16> acc0[8], acc1[8];
+            using acc_t = std::conditional_t<Use2D, simd<float, 16>, simd<float, 8>>;
+            acc_t acc0[Use2D ? 1 : 2][8], acc1[Use2D ? 1 : 2][8];
+            if constexpr (Use2D) {
 #pragma unroll
-            for (int m = 0; m < 8; m++) {
-                acc0[m] = 0.f;
-                acc1[m] = 0.f;
+                for (int m = 0; m < 8; m++) {
+                    acc0[0][m] = 0.f;
+                    acc1[0][m] = 0.f;
+                }
+            } else {
+#pragma unroll
+                for (int s = 0; s < 2; s++)
+#pragma unroll
+                    for (int m = 0; m < 8; m++) {
+                        acc0[s][m] = 0.f;
+                        acc1[s][m] = 0.f;
+                    }
             }
             for (int b = 0; b < nb; b++) {
                 const uint32_t blockoff = (uint32_t)(b * 136);
@@ -1004,51 +1361,109 @@ struct DpasIq4Xs {
                     }
                     simd<int8_t, 512> bt;
                     bt.template bit_cast_view<uint32_t>() = bt32;
-                    const int k0 = b * 256 + ib * 32;
-                    xesimd::config_2d_mem_access<int8_t, 32, 8, 1> pay0(
-                        cq, (uint32_t)K - 1u, (uint32_t)rows_total - 1u, (uint32_t)K - 1u, k0, mrow);
-                    simd<int8_t, 8 * 32> a0 = xesimd::lsc_load_2d<int8_t, 32, 8, 1, false, false,
-                        kCached, kCached>(pay0);
-                    simd<int32_t, 8 * 16> dot0 = xmx::dpas<8, 8, int32_t, int32_t, int8_t, int8_t>(
-                        simd<int32_t, 8 * 16>(0), bt, a0);
-                    simd<int32_t, 8 * 16> dot1(0);
-                    if (has_hi) {
-                        xesimd::config_2d_mem_access<int8_t, 32, 8, 1> pay1(
-                            cq, (uint32_t)K - 1u, (uint32_t)rows_total - 1u, (uint32_t)K - 1u, k0, mrow + 8);
-                        simd<int8_t, 8 * 32> a1 = xesimd::lsc_load_2d<int8_t, 32, 8, 1, false, false,
-                            kCached, kCached>(pay1);
-                        dot1 = xmx::dpas<8, 8, int32_t, int32_t, int8_t, int8_t>(
-                            simd<int32_t, 8 * 16>(0), bt, a1);
-                    }
-                    const int gidx = b * 8 + ib;
-#pragma unroll
-                    for (int m = 0; m < 8; m++) {
-                        simd<int32_t, 16> i0 = dot0.template select<16, 1>(m * 16);
-                        const float asa0 = bc_f16_to_f32(ca[(size_t)(mrow + m) * (size_t)ng + (size_t)gidx]);
-                        acc0[m] += asa0 * (step * convert<float>(i0));
+                    if constexpr (Use2D) {
+                        const int k0 = b * 256 + ib * 32;
+                        xesimd::config_2d_mem_access<int8_t, 32, 8, 1> pay0(
+                            cq, (uint32_t)K - 1u, (uint32_t)rows_total - 1u, (uint32_t)K - 1u, k0, mrow);
+                        simd<int8_t, 8 * 32> a0 = xesimd::lsc_load_2d<int8_t, 32, 8, 1, false, false,
+                            kCached, kCached>(pay0);
+                        simd<int32_t, 8 * 16> dot0 = xmx::dpas<8, 8, int32_t, int32_t, int8_t, int8_t>(
+                            simd<int32_t, 8 * 16>(0), bt, a0);
+                        simd<int32_t, 8 * 16> dot1(0);
                         if (has_hi) {
-                            simd<int32_t, 16> i1 = dot1.template select<16, 1>(m * 16);
-                            const float asa1 = bc_f16_to_f32(ca[(size_t)(mrow + 8 + m) * (size_t)ng + (size_t)gidx]);
-                            acc1[m] += asa1 * (step * convert<float>(i1));
+                            xesimd::config_2d_mem_access<int8_t, 32, 8, 1> pay1(
+                                cq, (uint32_t)K - 1u, (uint32_t)rows_total - 1u, (uint32_t)K - 1u, k0, mrow + 8);
+                            simd<int8_t, 8 * 32> a1 = xesimd::lsc_load_2d<int8_t, 32, 8, 1, false, false,
+                                kCached, kCached>(pay1);
+                            dot1 = xmx::dpas<8, 8, int32_t, int32_t, int8_t, int8_t>(
+                                simd<int32_t, 8 * 16>(0), bt, a1);
+                        }
+                        const int gidx = b * 8 + ib;
+#pragma unroll
+                        for (int m = 0; m < 8; m++) {
+                            simd<int32_t, 16> i0 = dot0.template select<16, 1>(m * 16);
+                            const float asa0 = bc_f16_to_f32(ca[(size_t)(mrow + m) * (size_t)ng + (size_t)gidx]);
+                            acc0[0][m] += asa0 * (step * convert<float>(i0));
+                            if (has_hi) {
+                                simd<int32_t, 16> i1 = dot1.template select<16, 1>(m * 16);
+                                const float asa1 = bc_f16_to_f32(ca[(size_t)(mrow + 8 + m) * (size_t)ng + (size_t)gidx]);
+                                acc1[0][m] += asa1 * (step * convert<float>(i1));
+                            }
+                        }
+                    } else {
+                        const int k0 = b * 256 + ib * 32;
+                        simd<int8_t, 8 * 32> a0 = dpas_load_a_i8(cq, K, mrow, k0);
+                        simd<int8_t, 8 * 32> a1;
+                        if (has_hi) a1 = dpas_load_a_i8(cq, K, mrow + 8, k0);
+                        simd<int8_t, 8 * 32> tb0 = dpas_s8_tile_n8<0>(bt32);
+                        simd<int8_t, 8 * 32> tb1 = dpas_s8_tile_n8<1>(bt32);
+                        simd<int32_t, 64> d00 = xmx::dpas<8, 8, int32_t, int32_t, int8_t, int8_t>(
+                            simd<int32_t, 64>(0), tb0, a0);
+                        simd<int32_t, 64> d01 = xmx::dpas<8, 8, int32_t, int32_t, int8_t, int8_t>(
+                            simd<int32_t, 64>(0), tb1, a0);
+                        simd<int32_t, 64> d10(0), d11(0);
+                        if (has_hi) {
+                            d10 = xmx::dpas<8, 8, int32_t, int32_t, int8_t, int8_t>(
+                                simd<int32_t, 64>(0), tb0, a1);
+                            d11 = xmx::dpas<8, 8, int32_t, int32_t, int8_t, int8_t>(
+                                simd<int32_t, 64>(0), tb1, a1);
+                        }
+                        const int gidx = b * 8 + ib;
+                        simd<float, 8> step0 = step.template select<8, 1>(0);
+                        simd<float, 8> step1 = step.template select<8, 1>(8);
+#pragma unroll
+                        for (int m = 0; m < 8; m++) {
+                            const float asa0 = bc_f16_to_f32(ca[(size_t)(mrow + m) * (size_t)ng + (size_t)gidx]);
+                            simd<int32_t, 8> i00 = d00.template select<8, 1>(m * 8);
+                            simd<int32_t, 8> i01 = d01.template select<8, 1>(m * 8);
+                            acc0[0][m] += asa0 * (step0 * convert<float>(i00));
+                            acc0[1][m] += asa0 * (step1 * convert<float>(i01));
+                            if (has_hi) {
+                                const float asa1 = bc_f16_to_f32(ca[(size_t)(mrow + 8 + m) * (size_t)ng + (size_t)gidx]);
+                                simd<int32_t, 8> i10 = d10.template select<8, 1>(m * 8);
+                                simd<int32_t, 8> i11 = d11.template select<8, 1>(m * 8);
+                                acc1[0][m] += asa1 * (step0 * convert<float>(i10));
+                                acc1[1][m] += asa1 * (step1 * convert<float>(i11));
+                            }
                         }
                     }
                 }
             }
+            if constexpr (Use2D) {
 #pragma unroll
-            for (int m = 0; m < 8; m++) {
-                const int pos = pt * 16 + m;
-                if (pos < pe) {
-                    const int pid = pair[p_first + pos];
-                    xesimd::lsc_scatter<float, 16, xesimd::lsc_data_size::u32, xesimd::cache_hint::none,
-                        xesimd::cache_hint::none, 1, uint32_t>(
-                        out + (size_t)pid * (size_t)out_stride + (size_t)col0, 0u, acc0[m]);
+                for (int m = 0; m < 8; m++) {
+                    const int pos = pt * 16 + m;
+                    if (pos < pe) {
+                        const int pid = pair[p_first + pos];
+                        xesimd::lsc_scatter<float, 16, xesimd::lsc_data_size::u32, xesimd::cache_hint::none,
+                            xesimd::cache_hint::none, 1, uint32_t>(
+                            out + (size_t)pid * (size_t)out_stride + (size_t)col0, 0u, acc0[0][m]);
+                    }
+                    const int pos1 = pt * 16 + 8 + m;
+                    if (pos1 < pe) {
+                        const int pid = pair[p_first + pos1];
+                        xesimd::lsc_scatter<float, 16, xesimd::lsc_data_size::u32, xesimd::cache_hint::none,
+                            xesimd::cache_hint::none, 1, uint32_t>(
+                            out + (size_t)pid * (size_t)out_stride + (size_t)col0, 0u, acc1[0][m]);
+                    }
                 }
-                const int pos1 = pt * 16 + 8 + m;
-                if (pos1 < pe) {
-                    const int pid = pair[p_first + pos1];
-                    xesimd::lsc_scatter<float, 16, xesimd::lsc_data_size::u32, xesimd::cache_hint::none,
-                        xesimd::cache_hint::none, 1, uint32_t>(
-                        out + (size_t)pid * (size_t)out_stride + (size_t)col0, 0u, acc1[m]);
+            } else {
+#pragma unroll
+                for (int m = 0; m < 8; m++) {
+                    const int pos = pt * 16 + m;
+                    if (pos < pe) {
+                        const int pid = pair[p_first + pos];
+                        float *po = out + (size_t)pid * (size_t)out_stride + (size_t)col0;
+                        dpas_scatter8(po, acc0[0][m]);
+                        dpas_scatter8(po + 8, acc0[1][m]);
+                    }
+                    const int pos1 = pt * 16 + 8 + m;
+                    if (pos1 < pe) {
+                        const int pid = pair[p_first + pos1];
+                        float *po = out + (size_t)pid * (size_t)out_stride + (size_t)col0;
+                        dpas_scatter8(po, acc1[0][m]);
+                        dpas_scatter8(po + 8, acc1[1][m]);
+                    }
                 }
             }
         }
@@ -1064,6 +1479,7 @@ struct DpasIq4Xs {
 // tiles, keeping the weight stream at the raw 0.5625 B/value.  One int8
 // DPAS K=32 per group; the epilogue applies step*dot - offn*xs, matching
 // Q4_K's d*sc*q - dmin*m dequantization.
+template <bool Use2D>
 struct DpasQ4Down {
     const uint8_t *bank;
     const int32_t *slot_map;
@@ -1103,11 +1519,22 @@ struct DpasQ4Down {
         for (int pt = 0; pt * 16 < pe; pt++) {
             const int mrow = p_first + pt * 16;
             const bool has_hi = (pe - pt * 16) > 8;
-            simd<float, 16> acc0[8], acc1[8];
+            using acc_t = std::conditional_t<Use2D, simd<float, 16>, simd<float, 8>>;
+            acc_t acc0[Use2D ? 1 : 2][8], acc1[Use2D ? 1 : 2][8];
+            if constexpr (Use2D) {
 #pragma unroll
-            for (int m = 0; m < 8; m++) {
-                acc0[m] = 0.f;
-                acc1[m] = 0.f;
+                for (int m = 0; m < 8; m++) {
+                    acc0[0][m] = 0.f;
+                    acc1[0][m] = 0.f;
+                }
+            } else {
+#pragma unroll
+                for (int s = 0; s < 2; s++)
+#pragma unroll
+                    for (int m = 0; m < 8; m++) {
+                        acc0[s][m] = 0.f;
+                        acc1[s][m] = 0.f;
+                    }
             }
             for (int b = 0; b < nb; b++) {
                 const uint32_t blockoff = (uint32_t)(b * 144);
@@ -1168,54 +1595,118 @@ struct DpasQ4Down {
                         simd<uint8_t, 512> v = (qsb >> nsh) & 0x0Fu;
                         simd<int8_t, 512> bt;
                         bt.template bit_cast_view<uint8_t>() = v;
-                        const int k0 = b * 256 + sb * 32;
-                        xesimd::config_2d_mem_access<int8_t, 32, 8, 1> pay0(
-                            cq, (uint32_t)K - 1u, (uint32_t)rows_total - 1u, (uint32_t)K - 1u, k0, mrow);
-                        simd<int8_t, 8 * 32> a0 = xesimd::lsc_load_2d<int8_t, 32, 8, 1, false, false,
-                            kCached, kCached>(pay0);
-                        simd<int32_t, 8 * 16> dot0 = xmx::dpas<8, 8, int32_t, int32_t, int8_t, int8_t>(
-                            simd<int32_t, 8 * 16>(0), bt, a0);
-                        simd<int32_t, 8 * 16> dot1(0);
-                        if (has_hi) {
-                            xesimd::config_2d_mem_access<int8_t, 32, 8, 1> pay1(
-                                cq, (uint32_t)K - 1u, (uint32_t)rows_total - 1u, (uint32_t)K - 1u, k0, mrow + 8);
-                            simd<int8_t, 8 * 32> a1 = xesimd::lsc_load_2d<int8_t, 32, 8, 1, false, false,
-                                kCached, kCached>(pay1);
-                            dot1 = xmx::dpas<8, 8, int32_t, int32_t, int8_t, int8_t>(
-                                simd<int32_t, 8 * 16>(0), bt, a1);
-                        }
-                        const int gidx = b * 8 + sb;
-#pragma unroll
-                        for (int m = 0; m < 8; m++) {
-                            simd<int32_t, 16> i0 = dot0.template select<16, 1>(m * 16);
-                            const float asa0 = bc_f16_to_f32(ca[(size_t)(mrow + m) * (size_t)ng + (size_t)gidx]);
-                            const float xs0 = cx[(size_t)(mrow + m) * (size_t)ng + (size_t)gidx];
-                            acc0[m] += asa0 * (step * convert<float>(i0) - offn * xs0);
+                        simd<uint32_t, 128> bt32;
+                        bt32.template bit_cast_view<int8_t>() = bt;
+                        if constexpr (Use2D) {
+                            const int k0 = b * 256 + sb * 32;
+                            xesimd::config_2d_mem_access<int8_t, 32, 8, 1> pay0(
+                                cq, (uint32_t)K - 1u, (uint32_t)rows_total - 1u, (uint32_t)K - 1u, k0, mrow);
+                            simd<int8_t, 8 * 32> a0 = xesimd::lsc_load_2d<int8_t, 32, 8, 1, false, false,
+                                kCached, kCached>(pay0);
+                            simd<int32_t, 8 * 16> dot0 = xmx::dpas<8, 8, int32_t, int32_t, int8_t, int8_t>(
+                                simd<int32_t, 8 * 16>(0), bt, a0);
+                            simd<int32_t, 8 * 16> dot1(0);
                             if (has_hi) {
-                                simd<int32_t, 16> i1 = dot1.template select<16, 1>(m * 16);
-                                const float asa1 = bc_f16_to_f32(ca[(size_t)(mrow + 8 + m) * (size_t)ng + (size_t)gidx]);
-                                const float xs1 = cx[(size_t)(mrow + 8 + m) * (size_t)ng + (size_t)gidx];
-                                acc1[m] += asa1 * (step * convert<float>(i1) - offn * xs1);
+                                xesimd::config_2d_mem_access<int8_t, 32, 8, 1> pay1(
+                                    cq, (uint32_t)K - 1u, (uint32_t)rows_total - 1u, (uint32_t)K - 1u, k0, mrow + 8);
+                                simd<int8_t, 8 * 32> a1 = xesimd::lsc_load_2d<int8_t, 32, 8, 1, false, false,
+                                    kCached, kCached>(pay1);
+                                dot1 = xmx::dpas<8, 8, int32_t, int32_t, int8_t, int8_t>(
+                                    simd<int32_t, 8 * 16>(0), bt, a1);
+                            }
+                            const int gidx = b * 8 + sb;
+#pragma unroll
+                            for (int m = 0; m < 8; m++) {
+                                simd<int32_t, 16> i0 = dot0.template select<16, 1>(m * 16);
+                                const float asa0 = bc_f16_to_f32(ca[(size_t)(mrow + m) * (size_t)ng + (size_t)gidx]);
+                                const float xs0 = cx[(size_t)(mrow + m) * (size_t)ng + (size_t)gidx];
+                                acc0[0][m] += asa0 * (step * convert<float>(i0) - offn * xs0);
+                                if (has_hi) {
+                                    simd<int32_t, 16> i1 = dot1.template select<16, 1>(m * 16);
+                                    const float asa1 = bc_f16_to_f32(ca[(size_t)(mrow + 8 + m) * (size_t)ng + (size_t)gidx]);
+                                    const float xs1 = cx[(size_t)(mrow + 8 + m) * (size_t)ng + (size_t)gidx];
+                                    acc1[0][m] += asa1 * (step * convert<float>(i1) - offn * xs1);
+                                }
+                            }
+                        } else {
+                            const int k0 = b * 256 + sb * 32;
+                            simd<int8_t, 8 * 32> a0 = dpas_load_a_i8(cq, K, mrow, k0);
+                            simd<int8_t, 8 * 32> a1;
+                            if (has_hi) a1 = dpas_load_a_i8(cq, K, mrow + 8, k0);
+                            simd<int8_t, 8 * 32> tb0 = dpas_s8_tile_n8<0>(bt32);
+                            simd<int8_t, 8 * 32> tb1 = dpas_s8_tile_n8<1>(bt32);
+                            simd<int32_t, 64> d00 = xmx::dpas<8, 8, int32_t, int32_t, int8_t, int8_t>(
+                                simd<int32_t, 64>(0), tb0, a0);
+                            simd<int32_t, 64> d01 = xmx::dpas<8, 8, int32_t, int32_t, int8_t, int8_t>(
+                                simd<int32_t, 64>(0), tb1, a0);
+                            simd<int32_t, 64> d10(0), d11(0);
+                            if (has_hi) {
+                                d10 = xmx::dpas<8, 8, int32_t, int32_t, int8_t, int8_t>(
+                                    simd<int32_t, 64>(0), tb0, a1);
+                                d11 = xmx::dpas<8, 8, int32_t, int32_t, int8_t, int8_t>(
+                                    simd<int32_t, 64>(0), tb1, a1);
+                            }
+                            const int gidx = b * 8 + sb;
+                            simd<float, 8> step0 = step.template select<8, 1>(0);
+                            simd<float, 8> step1 = step.template select<8, 1>(8);
+                            simd<float, 8> off0 = offn.template select<8, 1>(0);
+                            simd<float, 8> off1 = offn.template select<8, 1>(8);
+#pragma unroll
+                            for (int m = 0; m < 8; m++) {
+                                const float asa0 = bc_f16_to_f32(ca[(size_t)(mrow + m) * (size_t)ng + (size_t)gidx]);
+                                const float xs0 = cx[(size_t)(mrow + m) * (size_t)ng + (size_t)gidx];
+                                simd<int32_t, 8> i00 = d00.template select<8, 1>(m * 8);
+                                simd<int32_t, 8> i01 = d01.template select<8, 1>(m * 8);
+                                acc0[0][m] += asa0 * (step0 * convert<float>(i00) - off0 * xs0);
+                                acc0[1][m] += asa0 * (step1 * convert<float>(i01) - off1 * xs0);
+                                if (has_hi) {
+                                    const float asa1 = bc_f16_to_f32(ca[(size_t)(mrow + 8 + m) * (size_t)ng + (size_t)gidx]);
+                                    const float xs1 = cx[(size_t)(mrow + 8 + m) * (size_t)ng + (size_t)gidx];
+                                    simd<int32_t, 8> i10 = d10.template select<8, 1>(m * 8);
+                                    simd<int32_t, 8> i11 = d11.template select<8, 1>(m * 8);
+                                    acc1[0][m] += asa1 * (step0 * convert<float>(i10) - off0 * xs1);
+                                    acc1[1][m] += asa1 * (step1 * convert<float>(i11) - off1 * xs1);
+                                }
                             }
                         }
                     }
                 }
             }
+            if constexpr (Use2D) {
 #pragma unroll
-            for (int m = 0; m < 8; m++) {
-                const int pos = pt * 16 + m;
-                if (pos < pe) {
-                    const int pid = pair[p_first + pos];
-                    xesimd::lsc_scatter<float, 16, xesimd::lsc_data_size::u32, xesimd::cache_hint::none,
-                        xesimd::cache_hint::none, 1, uint32_t>(
-                        out + (size_t)pid * (size_t)out_stride + (size_t)col0, 0u, acc0[m]);
+                for (int m = 0; m < 8; m++) {
+                    const int pos = pt * 16 + m;
+                    if (pos < pe) {
+                        const int pid = pair[p_first + pos];
+                        xesimd::lsc_scatter<float, 16, xesimd::lsc_data_size::u32, xesimd::cache_hint::none,
+                            xesimd::cache_hint::none, 1, uint32_t>(
+                            out + (size_t)pid * (size_t)out_stride + (size_t)col0, 0u, acc0[0][m]);
+                    }
+                    const int pos1 = pt * 16 + 8 + m;
+                    if (pos1 < pe) {
+                        const int pid = pair[p_first + pos1];
+                        xesimd::lsc_scatter<float, 16, xesimd::lsc_data_size::u32, xesimd::cache_hint::none,
+                            xesimd::cache_hint::none, 1, uint32_t>(
+                            out + (size_t)pid * (size_t)out_stride + (size_t)col0, 0u, acc1[0][m]);
+                    }
                 }
-                const int pos1 = pt * 16 + 8 + m;
-                if (pos1 < pe) {
-                    const int pid = pair[p_first + pos1];
-                    xesimd::lsc_scatter<float, 16, xesimd::lsc_data_size::u32, xesimd::cache_hint::none,
-                        xesimd::cache_hint::none, 1, uint32_t>(
-                        out + (size_t)pid * (size_t)out_stride + (size_t)col0, 0u, acc1[m]);
+            } else {
+#pragma unroll
+                for (int m = 0; m < 8; m++) {
+                    const int pos = pt * 16 + m;
+                    if (pos < pe) {
+                        const int pid = pair[p_first + pos];
+                        float *po = out + (size_t)pid * (size_t)out_stride + (size_t)col0;
+                        dpas_scatter8(po, acc0[0][m]);
+                        dpas_scatter8(po + 8, acc0[1][m]);
+                    }
+                    const int pos1 = pt * 16 + 8 + m;
+                    if (pos1 < pe) {
+                        const int pid = pair[p_first + pos1];
+                        float *po = out + (size_t)pid * (size_t)out_stride + (size_t)col0;
+                        dpas_scatter8(po, acc1[0][m]);
+                        dpas_scatter8(po + 8, acc1[1][m]);
+                    }
                 }
             }
         }
@@ -1232,6 +1723,7 @@ struct DpasQ4Down {
 // Every weight field is 16-byte aligned (row stride (K/256)*176, block 176),
 // so a whole group loads as one 8-dword gather for qs and one for qh, and the
 // header's three scale words load as one 4-dword gather (plane 0 is d/dmin).
+template <bool Use2D>
 struct DpasQ5Down {
     const uint8_t *bank;
     const int32_t *slot_map;
@@ -1271,11 +1763,22 @@ struct DpasQ5Down {
         for (int pt = 0; pt * 16 < pe; pt++) {
             const int mrow = p_first + pt * 16;
             const bool has_hi = (pe - pt * 16) > 8;
-            simd<float, 16> acc0[8], acc1[8];
+            using acc_t = std::conditional_t<Use2D, simd<float, 16>, simd<float, 8>>;
+            acc_t acc0[Use2D ? 1 : 2][8], acc1[Use2D ? 1 : 2][8];
+            if constexpr (Use2D) {
 #pragma unroll
-            for (int m = 0; m < 8; m++) {
-                acc0[m] = 0.f;
-                acc1[m] = 0.f;
+                for (int m = 0; m < 8; m++) {
+                    acc0[0][m] = 0.f;
+                    acc1[0][m] = 0.f;
+                }
+            } else {
+#pragma unroll
+                for (int s = 0; s < 2; s++)
+#pragma unroll
+                    for (int m = 0; m < 8; m++) {
+                        acc0[s][m] = 0.f;
+                        acc1[s][m] = 0.f;
+                    }
             }
             for (int b = 0; b < nb; b++) {
                 const uint32_t blockoff = (uint32_t)(b * 176);
@@ -1343,59 +1846,124 @@ struct DpasQ5Down {
                                            (((qhb >> (uint32_t)sb) & 0x01u) << 4);
                     simd<int8_t, 512> bt;
                     bt.template bit_cast_view<uint8_t>() = v;
-                    const int k0 = b * 256 + sb * 32;
-                    xesimd::config_2d_mem_access<int8_t, 32, 8, 1> pay0(
-                        cq, (uint32_t)K - 1u, (uint32_t)rows_total - 1u, (uint32_t)K - 1u, k0, mrow);
-                    simd<int8_t, 8 * 32> a0 = xesimd::lsc_load_2d<int8_t, 32, 8, 1, false, false,
-                        kCached, kCached>(pay0);
-                    simd<int32_t, 8 * 16> dot0 = xmx::dpas<8, 8, int32_t, int32_t, int8_t, int8_t>(
-                        simd<int32_t, 8 * 16>(0), bt, a0);
-                    simd<int32_t, 8 * 16> dot1(0);
-                    if (has_hi) {
-                        xesimd::config_2d_mem_access<int8_t, 32, 8, 1> pay1(
-                            cq, (uint32_t)K - 1u, (uint32_t)rows_total - 1u, (uint32_t)K - 1u, k0, mrow + 8);
-                        simd<int8_t, 8 * 32> a1 = xesimd::lsc_load_2d<int8_t, 32, 8, 1, false, false,
-                            kCached, kCached>(pay1);
-                        dot1 = xmx::dpas<8, 8, int32_t, int32_t, int8_t, int8_t>(
-                            simd<int32_t, 8 * 16>(0), bt, a1);
-                    }
-                    const int gidx = b * 8 + sb;
-#pragma unroll
-                    for (int m = 0; m < 8; m++) {
-                        simd<int32_t, 16> i0 = dot0.template select<16, 1>(m * 16);
-                        const float asa0 = bc_f16_to_f32(ca[(size_t)(mrow + m) * (size_t)ng + (size_t)gidx]);
-                        const float xs0 = cx[(size_t)(mrow + m) * (size_t)ng + (size_t)gidx];
-                        acc0[m] += asa0 * (step * convert<float>(i0) - offn * xs0);
+                    simd<uint32_t, 128> bt32;
+                    bt32.template bit_cast_view<int8_t>() = bt;
+                    if constexpr (Use2D) {
+                        const int k0 = b * 256 + sb * 32;
+                        xesimd::config_2d_mem_access<int8_t, 32, 8, 1> pay0(
+                            cq, (uint32_t)K - 1u, (uint32_t)rows_total - 1u, (uint32_t)K - 1u, k0, mrow);
+                        simd<int8_t, 8 * 32> a0 = xesimd::lsc_load_2d<int8_t, 32, 8, 1, false, false,
+                            kCached, kCached>(pay0);
+                        simd<int32_t, 8 * 16> dot0 = xmx::dpas<8, 8, int32_t, int32_t, int8_t, int8_t>(
+                            simd<int32_t, 8 * 16>(0), bt, a0);
+                        simd<int32_t, 8 * 16> dot1(0);
                         if (has_hi) {
-                            simd<int32_t, 16> i1 = dot1.template select<16, 1>(m * 16);
-                            const float asa1 = bc_f16_to_f32(ca[(size_t)(mrow + 8 + m) * (size_t)ng + (size_t)gidx]);
-                            const float xs1 = cx[(size_t)(mrow + 8 + m) * (size_t)ng + (size_t)gidx];
-                            acc1[m] += asa1 * (step * convert<float>(i1) - offn * xs1);
+                            xesimd::config_2d_mem_access<int8_t, 32, 8, 1> pay1(
+                                cq, (uint32_t)K - 1u, (uint32_t)rows_total - 1u, (uint32_t)K - 1u, k0, mrow + 8);
+                            simd<int8_t, 8 * 32> a1 = xesimd::lsc_load_2d<int8_t, 32, 8, 1, false, false,
+                                kCached, kCached>(pay1);
+                            dot1 = xmx::dpas<8, 8, int32_t, int32_t, int8_t, int8_t>(
+                                simd<int32_t, 8 * 16>(0), bt, a1);
+                        }
+                        const int gidx = b * 8 + sb;
+#pragma unroll
+                        for (int m = 0; m < 8; m++) {
+                            simd<int32_t, 16> i0 = dot0.template select<16, 1>(m * 16);
+                            const float asa0 = bc_f16_to_f32(ca[(size_t)(mrow + m) * (size_t)ng + (size_t)gidx]);
+                            const float xs0 = cx[(size_t)(mrow + m) * (size_t)ng + (size_t)gidx];
+                            acc0[0][m] += asa0 * (step * convert<float>(i0) - offn * xs0);
+                            if (has_hi) {
+                                simd<int32_t, 16> i1 = dot1.template select<16, 1>(m * 16);
+                                const float asa1 = bc_f16_to_f32(ca[(size_t)(mrow + 8 + m) * (size_t)ng + (size_t)gidx]);
+                                const float xs1 = cx[(size_t)(mrow + 8 + m) * (size_t)ng + (size_t)gidx];
+                                acc1[0][m] += asa1 * (step * convert<float>(i1) - offn * xs1);
+                            }
+                        }
+                    } else {
+                        const int k0 = b * 256 + sb * 32;
+                        simd<int8_t, 8 * 32> a0 = dpas_load_a_i8(cq, K, mrow, k0);
+                        simd<int8_t, 8 * 32> a1;
+                        if (has_hi) a1 = dpas_load_a_i8(cq, K, mrow + 8, k0);
+                        simd<int8_t, 8 * 32> tb0 = dpas_s8_tile_n8<0>(bt32);
+                        simd<int8_t, 8 * 32> tb1 = dpas_s8_tile_n8<1>(bt32);
+                        simd<int32_t, 64> d00 = xmx::dpas<8, 8, int32_t, int32_t, int8_t, int8_t>(
+                            simd<int32_t, 64>(0), tb0, a0);
+                        simd<int32_t, 64> d01 = xmx::dpas<8, 8, int32_t, int32_t, int8_t, int8_t>(
+                            simd<int32_t, 64>(0), tb1, a0);
+                        simd<int32_t, 64> d10(0), d11(0);
+                        if (has_hi) {
+                            d10 = xmx::dpas<8, 8, int32_t, int32_t, int8_t, int8_t>(
+                                simd<int32_t, 64>(0), tb0, a1);
+                            d11 = xmx::dpas<8, 8, int32_t, int32_t, int8_t, int8_t>(
+                                simd<int32_t, 64>(0), tb1, a1);
+                        }
+                        const int gidx = b * 8 + sb;
+                        simd<float, 8> step0 = step.template select<8, 1>(0);
+                        simd<float, 8> step1 = step.template select<8, 1>(8);
+                        simd<float, 8> off0 = offn.template select<8, 1>(0);
+                        simd<float, 8> off1 = offn.template select<8, 1>(8);
+#pragma unroll
+                        for (int m = 0; m < 8; m++) {
+                            const float asa0 = bc_f16_to_f32(ca[(size_t)(mrow + m) * (size_t)ng + (size_t)gidx]);
+                            const float xs0 = cx[(size_t)(mrow + m) * (size_t)ng + (size_t)gidx];
+                            simd<int32_t, 8> i00 = d00.template select<8, 1>(m * 8);
+                            simd<int32_t, 8> i01 = d01.template select<8, 1>(m * 8);
+                            acc0[0][m] += asa0 * (step0 * convert<float>(i00) - off0 * xs0);
+                            acc0[1][m] += asa0 * (step1 * convert<float>(i01) - off1 * xs0);
+                            if (has_hi) {
+                                const float asa1 = bc_f16_to_f32(ca[(size_t)(mrow + 8 + m) * (size_t)ng + (size_t)gidx]);
+                                const float xs1 = cx[(size_t)(mrow + 8 + m) * (size_t)ng + (size_t)gidx];
+                                simd<int32_t, 8> i10 = d10.template select<8, 1>(m * 8);
+                                simd<int32_t, 8> i11 = d11.template select<8, 1>(m * 8);
+                                acc1[0][m] += asa1 * (step0 * convert<float>(i10) - off0 * xs1);
+                                acc1[1][m] += asa1 * (step1 * convert<float>(i11) - off1 * xs1);
+                            }
                         }
                     }
                 }
             }
+            if constexpr (Use2D) {
 #pragma unroll
-            for (int m = 0; m < 8; m++) {
-                const int pos = pt * 16 + m;
-                if (pos < pe) {
-                    const int pid = pair[p_first + pos];
-                    xesimd::lsc_scatter<float, 16, xesimd::lsc_data_size::u32, xesimd::cache_hint::none,
-                        xesimd::cache_hint::none, 1, uint32_t>(
-                        out + (size_t)pid * (size_t)out_stride + (size_t)col0, 0u, acc0[m]);
+                for (int m = 0; m < 8; m++) {
+                    const int pos = pt * 16 + m;
+                    if (pos < pe) {
+                        const int pid = pair[p_first + pos];
+                        xesimd::lsc_scatter<float, 16, xesimd::lsc_data_size::u32, xesimd::cache_hint::none,
+                            xesimd::cache_hint::none, 1, uint32_t>(
+                            out + (size_t)pid * (size_t)out_stride + (size_t)col0, 0u, acc0[0][m]);
+                    }
+                    const int pos1 = pt * 16 + 8 + m;
+                    if (pos1 < pe) {
+                        const int pid = pair[p_first + pos1];
+                        xesimd::lsc_scatter<float, 16, xesimd::lsc_data_size::u32, xesimd::cache_hint::none,
+                            xesimd::cache_hint::none, 1, uint32_t>(
+                            out + (size_t)pid * (size_t)out_stride + (size_t)col0, 0u, acc1[0][m]);
+                    }
                 }
-                const int pos1 = pt * 16 + 8 + m;
-                if (pos1 < pe) {
-                    const int pid = pair[p_first + pos1];
-                    xesimd::lsc_scatter<float, 16, xesimd::lsc_data_size::u32, xesimd::cache_hint::none,
-                        xesimd::cache_hint::none, 1, uint32_t>(
-                        out + (size_t)pid * (size_t)out_stride + (size_t)col0, 0u, acc1[m]);
+            } else {
+#pragma unroll
+                for (int m = 0; m < 8; m++) {
+                    const int pos = pt * 16 + m;
+                    if (pos < pe) {
+                        const int pid = pair[p_first + pos];
+                        float *po = out + (size_t)pid * (size_t)out_stride + (size_t)col0;
+                        dpas_scatter8(po, acc0[0][m]);
+                        dpas_scatter8(po + 8, acc0[1][m]);
+                    }
+                    const int pos1 = pt * 16 + 8 + m;
+                    if (pos1 < pe) {
+                        const int pid = pair[p_first + pos1];
+                        float *po = out + (size_t)pid * (size_t)out_stride + (size_t)col0;
+                        dpas_scatter8(po, acc1[0][m]);
+                        dpas_scatter8(po + 8, acc1[1][m]);
+                    }
                 }
             }
         }
     }
 };
 
+template <bool Use2D>
 struct DpasGuCb4I8 {
     const uint8_t *bank_g;
     const int32_t *tile_poff;
@@ -1419,11 +1987,22 @@ struct DpasGuCb4I8 {
         simd<int8_t, 16> lut;
 #pragma unroll
         for (int i = 0; i < 16; i++) lut[i] = kIq4Lut[i];
-        simd<float, 16> acc0[8], acc1[8];
+        using acc_t = std::conditional_t<Use2D, simd<float, 16>, simd<float, 8>>;
+        acc_t acc0[Use2D ? 1 : 2][8], acc1[Use2D ? 1 : 2][8];
+        if constexpr (Use2D) {
 #pragma unroll
-        for (int m = 0; m < 8; m++) {
-            acc0[m] = 0.f;
-            acc1[m] = 0.f;
+            for (int m = 0; m < 8; m++) {
+                acc0[0][m] = 0.f;
+                acc1[0][m] = 0.f;
+            }
+        } else {
+#pragma unroll
+            for (int s = 0; s < 2; s++)
+#pragma unroll
+                for (int m = 0; m < 8; m++) {
+                    acc0[s][m] = 0.f;
+                    acc1[s][m] = 0.f;
+                }
         }
         for (int g = 0; g < ng; g++) {
             simd<uint32_t, 16> og;
@@ -1462,42 +2041,89 @@ struct DpasGuCb4I8 {
             simd<int8_t, 512> bt;
             bt.template bit_cast_view<uint32_t>() = bt32;
             const int k0 = g * 32;
-            xesimd::config_2d_mem_access<int8_t, 32, 8, 1> pay0(
-                cq, (uint32_t)K - 1u, (uint32_t)rows_total - 1u, (uint32_t)K - 1u, k0, mrow);
-            simd<int8_t, 8 * 32> a0 = xesimd::lsc_load_2d<int8_t, 32, 8, 1, false, false,
-                kCached, kCached>(pay0);
-            xesimd::config_2d_mem_access<int8_t, 32, 8, 1> pay1(
-                cq, (uint32_t)K - 1u, (uint32_t)rows_total - 1u, (uint32_t)K - 1u, k0, mrow + 8);
-            simd<int8_t, 8 * 32> a1 = xesimd::lsc_load_2d<int8_t, 32, 8, 1, false, false,
-                kCached, kCached>(pay1);
-            simd<int32_t, 8 * 16> d0 = xmx::dpas<8, 8, int32_t, int32_t, int8_t, int8_t>(
-                simd<int32_t, 8 * 16>(0), bt, a0);
-            simd<int32_t, 8 * 16> d1 = xmx::dpas<8, 8, int32_t, int32_t, int8_t, int8_t>(
-                simd<int32_t, 8 * 16>(0), bt, a1);
-            simd<sycl::half, 16> sh = block_load<sycl::half, 16>(scp + (size_t)g * (size_t)N2 + (size_t)col0);
-            simd<float, 16> sv = convert<float>(sh);
+            if constexpr (Use2D) {
+                xesimd::config_2d_mem_access<int8_t, 32, 8, 1> pay0(
+                    cq, (uint32_t)K - 1u, (uint32_t)rows_total - 1u, (uint32_t)K - 1u, k0, mrow);
+                simd<int8_t, 8 * 32> a0 = xesimd::lsc_load_2d<int8_t, 32, 8, 1, false, false,
+                    kCached, kCached>(pay0);
+                xesimd::config_2d_mem_access<int8_t, 32, 8, 1> pay1(
+                    cq, (uint32_t)K - 1u, (uint32_t)rows_total - 1u, (uint32_t)K - 1u, k0, mrow + 8);
+                simd<int8_t, 8 * 32> a1 = xesimd::lsc_load_2d<int8_t, 32, 8, 1, false, false,
+                    kCached, kCached>(pay1);
+                simd<int32_t, 8 * 16> d0 = xmx::dpas<8, 8, int32_t, int32_t, int8_t, int8_t>(
+                    simd<int32_t, 8 * 16>(0), bt, a0);
+                simd<int32_t, 8 * 16> d1 = xmx::dpas<8, 8, int32_t, int32_t, int8_t, int8_t>(
+                    simd<int32_t, 8 * 16>(0), bt, a1);
+                simd<sycl::half, 16> sh = block_load<sycl::half, 16>(scp + (size_t)g * (size_t)N2 + (size_t)col0);
+                simd<float, 16> sv = convert<float>(sh);
 #pragma unroll
-            for (int m = 0; m < 8; m++) {
-                simd<int32_t, 16> i0 = d0.template select<16, 1>(m * 16);
-                simd<int32_t, 16> i1 = d1.template select<16, 1>(m * 16);
-                const float asa0 = bc_f16_to_f32(ca[(size_t)(mrow + m) * (size_t)ng + (size_t)g]);
-                const float asa1 = bc_f16_to_f32(ca[(size_t)(mrow + 8 + m) * (size_t)ng + (size_t)g]);
-                acc0[m] += (sv * asa0) * convert<float>(i0);
-                acc1[m] += (sv * asa1) * convert<float>(i1);
+                for (int m = 0; m < 8; m++) {
+                    simd<int32_t, 16> i0 = d0.template select<16, 1>(m * 16);
+                    simd<int32_t, 16> i1 = d1.template select<16, 1>(m * 16);
+                    const float asa0 = bc_f16_to_f32(ca[(size_t)(mrow + m) * (size_t)ng + (size_t)g]);
+                    const float asa1 = bc_f16_to_f32(ca[(size_t)(mrow + 8 + m) * (size_t)ng + (size_t)g]);
+                    acc0[0][m] += (sv * asa0) * convert<float>(i0);
+                    acc1[0][m] += (sv * asa1) * convert<float>(i1);
+                }
+            } else {
+                simd<int8_t, 8 * 32> a0 = dpas_load_a_i8(cq, K, mrow, k0);
+                simd<int8_t, 8 * 32> a1 = dpas_load_a_i8(cq, K, mrow + 8, k0);
+                simd<int8_t, 8 * 32> tb0 = dpas_s8_tile_n8<0>(bt32);
+                simd<int8_t, 8 * 32> tb1 = dpas_s8_tile_n8<1>(bt32);
+                simd<int32_t, 64> d00 = xmx::dpas<8, 8, int32_t, int32_t, int8_t, int8_t>(
+                    simd<int32_t, 64>(0), tb0, a0);
+                simd<int32_t, 64> d01 = xmx::dpas<8, 8, int32_t, int32_t, int8_t, int8_t>(
+                    simd<int32_t, 64>(0), tb1, a0);
+                simd<int32_t, 64> d10 = xmx::dpas<8, 8, int32_t, int32_t, int8_t, int8_t>(
+                    simd<int32_t, 64>(0), tb0, a1);
+                simd<int32_t, 64> d11 = xmx::dpas<8, 8, int32_t, int32_t, int8_t, int8_t>(
+                    simd<int32_t, 64>(0), tb1, a1);
+#pragma unroll
+                for (int s = 0; s < 2; s++) {
+                    const int colsub = col0 + s * 8;
+                    simd<sycl::half, 8> sh = block_load<sycl::half, 8>(
+                        scp + (size_t)g * (size_t)N2 + (size_t)colsub);
+                    simd<float, 8> sv = convert<float>(sh);
+                    simd<int32_t, 64> dt0 = s ? d01 : d00;
+                    simd<int32_t, 64> dt1 = s ? d11 : d10;
+#pragma unroll
+                    for (int m = 0; m < 8; m++) {
+                        simd<int32_t, 8> i0 = dt0.template select<8, 1>(m * 8);
+                        simd<int32_t, 8> i1 = dt1.template select<8, 1>(m * 8);
+                        const float asa0 = bc_f16_to_f32(ca[(size_t)(mrow + m) * (size_t)ng + (size_t)g]);
+                        const float asa1 = bc_f16_to_f32(ca[(size_t)(mrow + 8 + m) * (size_t)ng + (size_t)g]);
+                        acc0[s][m] += (sv * asa0) * convert<float>(i0);
+                        acc1[s][m] += (sv * asa1) * convert<float>(i1);
+                    }
+                }
             }
         }
-        simd<float, 8 * 16> outv0, outv1;
+        if constexpr (Use2D) {
+            simd<float, 8 * 16> outv0, outv1;
 #pragma unroll
-        for (int m = 0; m < 8; m++) {
-            outv0.template select<16, 1>(m * 16) = acc0[m];
-            outv1.template select<16, 1>(m * 16) = acc1[m];
+            for (int m = 0; m < 8; m++) {
+                outv0.template select<16, 1>(m * 16) = acc0[0][m];
+                outv1.template select<16, 1>(m * 16) = acc1[0][m];
+            }
+            xesimd::lsc_store_2d<float, 16, 8, kWriteBack, kWriteBack>(
+                gu_pad, (uint32_t)N2 * 4u - 1u, (uint32_t)gu_rows_total - 1u, (uint32_t)N2 * 4u - 1u,
+                (uint32_t)col0, (uint32_t)yrow, outv0);
+            xesimd::lsc_store_2d<float, 16, 8, kWriteBack, kWriteBack>(
+                gu_pad, (uint32_t)N2 * 4u - 1u, (uint32_t)gu_rows_total - 1u, (uint32_t)N2 * 4u - 1u,
+                (uint32_t)col0, (uint32_t)(yrow + 8), outv1);
+        } else {
+#pragma unroll
+            for (int s = 0; s < 2; s++) {
+                const int colsub = col0 + s * 8;
+#pragma unroll
+                for (int m = 0; m < 8; m++) {
+                    block_store<float, 8>(
+                        gu_pad + (size_t)(yrow + m) * (size_t)N2 + (size_t)colsub, acc0[s][m]);
+                    block_store<float, 8>(
+                        gu_pad + (size_t)(yrow + 8 + m) * (size_t)N2 + (size_t)colsub, acc1[s][m]);
+                }
+            }
         }
-        xesimd::lsc_store_2d<float, 16, 8, kWriteBack, kWriteBack>(
-            gu_pad, (uint32_t)N2 * 4u - 1u, (uint32_t)gu_rows_total - 1u, (uint32_t)N2 * 4u - 1u,
-            (uint32_t)col0, (uint32_t)yrow, outv0);
-        xesimd::lsc_store_2d<float, 16, 8, kWriteBack, kWriteBack>(
-            gu_pad, (uint32_t)N2 * 4u - 1u, (uint32_t)gu_rows_total - 1u, (uint32_t)N2 * 4u - 1u,
-            (uint32_t)col0, (uint32_t)(yrow + 8), outv1);
     }
 };
 
@@ -1593,9 +2219,9 @@ bool moe_dpas_gate_up_layer_launch(sycl::queue & q, const uint8_t * bank_g, size
     q.parallel_for(sycl::range<1>(asa_elems), AsaToF32{csr.ca, csr.dasa, (int)asa_elems});
     const size_t vb = (size_t)N2 * (size_t)(K / 2);
     const size_t sb = (size_t)ng * (size_t)N2 * 2;
-    q.parallel_for(sycl::nd_range<1>(nt * (size_t)nblocks, 1),
-                   DpasLayer{bank_g, tiles.dt, tiles.dt + nt, tiles.dt + 2 * nt, csr.cq, csr.dasa, csr.cx,
-                             tiles.dgu, gp, vb, sb, K, N2, ng, rows_total, gu_rows, nblocks});
+    dpas_launch_2d<DpasLayer>(q, nt * (size_t)nblocks, dpas_use_2d_ops(q), bank_g, tiles.dt,
+                              tiles.dt + nt, tiles.dt + 2 * nt, csr.cq, csr.dasa, csr.cx, tiles.dgu,
+                              gp, vb, sb, K, N2, ng, rows_total, gu_rows, nblocks);
     q.parallel_for(sycl::range<1>(ngr * (size_t)N),
                    SiluScatterPad{tiles.dgu, tiles.dt + 3 * nt, pair_dev, h, N, h_stride});
     return true;
@@ -1635,9 +2261,9 @@ bool moe_dpas_gate_up_cb4_layer_launch(sycl::queue & q, const uint8_t * bank_g, 
     dpas_upload_tile_plan(q, plan, tiles.dt);
     dpas_stage_csr_i8(q, csr, rows_total, K, ng, tok_xq, tok_asa, pair_dev, np, top_k);
     const size_t vb = (size_t)N2 * (size_t)(K / 2);
-    q.parallel_for(sycl::nd_range<1>(nt * (size_t)nblocks, 1),
-                   DpasGuCb4I8{bank_g, tiles.dt, tiles.dt + nt, tiles.dt + 2 * nt, csr.cq, csr.ca,
-                                tiles.dgu, vb, K, N2, ng, rows_total, gu_rows, nblocks});
+    dpas_launch_2d<DpasGuCb4I8>(q, nt * (size_t)nblocks, dpas_use_2d_ops(q), bank_g, tiles.dt,
+                                tiles.dt + nt, tiles.dt + 2 * nt, csr.cq, csr.ca, tiles.dgu, vb, K,
+                                N2, ng, rows_total, gu_rows, nblocks);
     q.parallel_for(sycl::range<1>(ngr * (size_t)N),
                    SiluScatterPad{tiles.dgu, tiles.dt + 3 * nt, pair_dev, h, N, h_stride});
     return true;
@@ -1669,9 +2295,9 @@ bool moe_dpas_down_q6_layer_launch(sycl::queue & q, const void * bank_d, size_t 
     }
     q.parallel_for(sycl::range<1>((size_t)rows_total * (size_t)ng),
                    DnCqToHalf{xq, asa, pair, act.xh, act.xsum, K, ng, n_pairs, 0});
-    q.parallel_for(sycl::nd_range<1>((size_t)n_act_max * (size_t)nblk, 1),
-                   DpasQ6Down{(const uint8_t *)bank_d, slot_map, off, pair, active, n_active, act.xh,
-                              out, slot_stride, K, N, out_stride, rb, nblk, rows_total});
+    dpas_launch_2d<DpasQ6Down>(q, (size_t)n_act_max * (size_t)nblk, dpas_use_2d_ops(q),
+                               (const uint8_t *)bank_d, slot_map, off, pair, active, n_active, act.xh,
+                               out, slot_stride, K, N, out_stride, rb, nblk, rows_total);
     return true;
 }
 
@@ -1700,10 +2326,10 @@ bool moe_dpas_down_q5_layer_launch(sycl::queue & q, const void * bank_d, size_t 
         return false;
     }
     dpas_stage_csr_i8(q, csr, rows_total, K, ng, xq, asa, pair, n_pairs, 0);
-    q.parallel_for(sycl::nd_range<1>((size_t)n_act_max * (size_t)nblk, 1),
-                   DpasQ5Down{(const uint8_t *)bank_d, slot_map, off, pair, active, n_active, csr.cq,
-                              csr.ca, csr.cx, out, slot_stride, K, N, ng, out_stride, rb, nblk,
-                              rows_total});
+    dpas_launch_2d<DpasQ5Down>(q, (size_t)n_act_max * (size_t)nblk, dpas_use_2d_ops(q),
+                               (const uint8_t *)bank_d, slot_map, off, pair, active, n_active, csr.cq,
+                               csr.ca, csr.cx, out, slot_stride, K, N, ng, out_stride, rb, nblk,
+                               rows_total);
     return true;
 }
 
@@ -1749,12 +2375,14 @@ bool moe_dpas_gate_up_q5_layer_launch(sycl::queue & q, const void * bank_g, size
         return false;
     }
     dpas_stage_csr_i8(q, csr, rows_total, K, ng, xq, asa, pair, n_pairs, top_k);
-    q.parallel_for(sycl::nd_range<1>((size_t)n_act_max * (size_t)nblk, 1),
-                   DpasQ5Down{(const uint8_t *)bank_g, slot_map, off, pair, active, n_active, csr.cq,
-                              csr.ca, csr.cx, gout, stride_g, K, N, ng, N, rb, nblk, rows_total});
-    q.parallel_for(sycl::nd_range<1>((size_t)n_act_max * (size_t)nblk, 1),
-                   DpasQ5Down{(const uint8_t *)bank_u, slot_map, off, pair, active, n_active, csr.cq,
-                              csr.ca, csr.cx, h, stride_u, K, N, ng, h_stride, rb, nblk, rows_total});
+    const bool use2d = dpas_use_2d_ops(q);
+    const size_t nwk = (size_t)n_act_max * (size_t)nblk;
+    dpas_launch_2d<DpasQ5Down>(q, nwk, use2d, (const uint8_t *)bank_g, slot_map, off, pair, active,
+                               n_active, csr.cq, csr.ca, csr.cx, gout, stride_g, K, N, ng, N, rb,
+                               nblk, rows_total);
+    dpas_launch_2d<DpasQ5Down>(q, nwk, use2d, (const uint8_t *)bank_u, slot_map, off, pair, active,
+                               n_active, csr.cq, csr.ca, csr.cx, h, stride_u, K, N, ng, h_stride, rb,
+                               nblk, rows_total);
     q.parallel_for(sycl::range<1>((size_t)n_pairs * (size_t)N), SiluMul{gout, h, n_pairs * N});
     return true;
 }
@@ -1787,12 +2415,14 @@ bool moe_dpas_gate_up_q4_layer_launch(sycl::queue & q, const void * bank_g, size
         return false;
     }
     dpas_stage_csr_i8(q, csr, rows_total, K, ng, xq, asa, pair, n_pairs, top_k);
-    q.parallel_for(sycl::nd_range<1>((size_t)n_act_max * (size_t)nblk, 1),
-                   DpasQ4Down{(const uint8_t *)bank_g, slot_map, off, pair, active, n_active, csr.cq,
-                              csr.ca, csr.cx, gout, stride_g, K, N, ng, N, rb, nblk, rows_total});
-    q.parallel_for(sycl::nd_range<1>((size_t)n_act_max * (size_t)nblk, 1),
-                   DpasQ4Down{(const uint8_t *)bank_u, slot_map, off, pair, active, n_active, csr.cq,
-                              csr.ca, csr.cx, h, stride_u, K, N, ng, h_stride, rb, nblk, rows_total});
+    const bool use2d = dpas_use_2d_ops(q);
+    const size_t nwk = (size_t)n_act_max * (size_t)nblk;
+    dpas_launch_2d<DpasQ4Down>(q, nwk, use2d, (const uint8_t *)bank_g, slot_map, off, pair, active,
+                               n_active, csr.cq, csr.ca, csr.cx, gout, stride_g, K, N, ng, N, rb,
+                               nblk, rows_total);
+    dpas_launch_2d<DpasQ4Down>(q, nwk, use2d, (const uint8_t *)bank_u, slot_map, off, pair, active,
+                               n_active, csr.cq, csr.ca, csr.cx, h, stride_u, K, N, ng, h_stride, rb,
+                               nblk, rows_total);
     q.parallel_for(sycl::range<1>((size_t)n_pairs * (size_t)N), SiluMul{gout, h, n_pairs * N});
     return true;
 }
@@ -1825,12 +2455,14 @@ bool moe_dpas_gate_up_iq4xs_layer_launch(sycl::queue & q, const void * bank_g, s
         return false;
     }
     dpas_stage_csr_i8(q, csr, rows_total, K, ng, xq, asa, pair, n_pairs, top_k);
-    q.parallel_for(sycl::nd_range<1>((size_t)n_act_max * (size_t)nblk, 1),
-                   DpasIq4Xs{(const uint8_t *)bank_g, slot_map, off, pair, active, n_active, csr.cq,
-                             csr.ca, gout, stride_g, K, N, ng, N, rb, nblk, rows_total});
-    q.parallel_for(sycl::nd_range<1>((size_t)n_act_max * (size_t)nblk, 1),
-                   DpasIq4Xs{(const uint8_t *)bank_u, slot_map, off, pair, active, n_active, csr.cq,
-                             csr.ca, h, stride_u, K, N, ng, h_stride, rb, nblk, rows_total});
+    const bool use2d = dpas_use_2d_ops(q);
+    const size_t nwk = (size_t)n_act_max * (size_t)nblk;
+    dpas_launch_2d<DpasIq4Xs>(q, nwk, use2d, (const uint8_t *)bank_g, slot_map, off, pair, active,
+                              n_active, csr.cq, csr.ca, gout, stride_g, K, N, ng, N, rb, nblk,
+                              rows_total);
+    dpas_launch_2d<DpasIq4Xs>(q, nwk, use2d, (const uint8_t *)bank_u, slot_map, off, pair, active,
+                              n_active, csr.cq, csr.ca, h, stride_u, K, N, ng, h_stride, rb, nblk,
+                              rows_total);
     q.parallel_for(sycl::range<1>((size_t)n_pairs * (size_t)N), SiluMul{gout, h, n_pairs * N});
     return true;
 }

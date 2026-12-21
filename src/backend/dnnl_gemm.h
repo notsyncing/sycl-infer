@@ -153,25 +153,53 @@ struct dnnl_gemm {
                    int * N) const;
 
     // ---- batched u4 expert GEMM (grouped gate+up bank) --------------------
-    // oneDNN runs one batched [B,M,K] x [B,K,2N] u4 matmul with grouped f16
-    // weight/src scales (mask 7 = per-batch scales) plus the f16 offset
-    // correction sum, instead of B per-expert calls (~50 us fixed each).
-    // src/scales/dst/weights-scaled copies live in this object's per-device
-    // scratch; the caller fills them with moe_batch_pack_launch and consumes
-    // dst with moe_batch_scatter_launch.  `bank` points at the bank's fused
-    // [2N][K/2] values + [ng][2N] scale/off planes, one `plane_bytes` slice
-    // per expert.
+    // Skew-robust bucketed dispatch: oneDNN runs one batched [B,M,K] x
+    // [B,K,2N] u4 matmul per fixed (B,M) shape with grouped f16 scales over
+    // pooled src/scale/dst buffers; the f16 offset correction and
+    // silu(gate)*up are a custom kernel reading the bank's own off plane.
+    // A direct shape reads the bank's value planes in place (w_stride =
+    // plane_bytes, B = n_expert, M = direct rows); a reordered heavy-expert
+    // shape reads copied value planes (w_stride = N2*(K/2)) and separate
+    // contiguous step scales (wsc).  The heavy bucket table and pool limits
+    // live here so the dispatcher and the pool agree.
+    struct u4_batch_bucket {
+        int M;
+        int Bcap;
+    };
+    static inline constexpr u4_batch_bucket kU4BatchHeavyBuckets[] = {
+        {16, 64}, {32, 64}, {64, 16}, {128, 8},
+        {256, 8}, {512, 4}, {1024, 2}, {2048, 1}};
+    static inline constexpr int kU4BatchHeavyBucketCount = sizeof(kU4BatchHeavyBuckets) / sizeof(kU4BatchHeavyBuckets[0]);
+    static inline constexpr int kU4BatchMaxB = 64;
+    static inline constexpr int kU4BatchMaxRows = 2048;
+    static inline constexpr int kU4BatchDirectMaxM = 128;
+
     struct u4_batch_bufs {
         int B = 0, M = 0, K = 0, N2 = 0, ng = 0;
+        size_t w_stride = 0;         // bytes between batch weight values planes
         int8_t * src = nullptr;      // [B,M,K] s8
         uint16_t * ssc = nullptr;    // [B,M,ng] f16 source scales
         uint16_t * xsr = nullptr;    // [B,M,ng] f16 correction source
-        uint16_t * wsc = nullptr;    // [B,ng,N2] f16 weight step (contiguous)
-        uint16_t * woff = nullptr;   // [B,ng,N2] f16 weight offset (contiguous)
+        uint16_t * wsc = nullptr;    // [B,ng,N2] f16 weight step planes
+        uint8_t * wvals = nullptr;   // pooled copied value planes [B, N2*(K/2)]
         float * dst = nullptr;       // [B,M,N2] f32 gate|up
+        int32_t * prow = nullptr;    // [B,M] pair id or -1
+        int32_t * meta_e = nullptr;      // [meta_cap] expert id or -1
+        int32_t * meta_start = nullptr;  // [meta_cap] CSR pair start
+        int32_t * meta_count = nullptr;  // [meta_cap] row count
+        int32_t * h_meta_e = nullptr;      // persistent host staging buffers
+        int32_t * h_meta_start = nullptr;
+        int32_t * h_meta_count = nullptr;
+        int meta_cap = 0;
     };
-    bool u4_batch_scratch(int B, int M, int K, int N2, u4_batch_bufs & out);
-    bool gemm_w4_batch(const void * bank, size_t plane_bytes, const u4_batch_bufs & b);
+    // Allocate the shared per-device pool once for geometry (K,N2) and the
+    // direct batch width n_expert; false leaves the caller on grouped DP4A.
+    bool u4_batch_prepare(int n_expert, int K, int N2);
+    // Return pooled buffer handles for one (B,M,w_stride) shape (creates and
+    // caches the oneDNN primitive lazily).
+    bool u4_batch_acquire(int B, int M, int K, int N2, size_t w_stride, u4_batch_bufs & out);
+    // Execute the cached batched matmul reading `wbase` (the bank or b.wvals).
+    bool gemm_w4_batch(const void * wbase, const u4_batch_bufs & b);
 
     // ---- 2-bit draft store (see common/w4.h) ------------------------------
     // 0.375 B/weight against the u4 draft copy's 0.625 and the int8

@@ -95,19 +95,20 @@ void engine::q4_ple_gather(int dev, int n_tok, int mode) {
                 break;
             }
         }
+        const uint32_t ptype = q4_model(m).ple_table.type;
         auto work = [&](int tid) {
             std::vector<uint8_t> rbuf(pfd >= 0 ? rb : 0);
             for (size_t e = (size_t)tid; e < total; e += (size_t)nthr) {
-                const int i = (int)(e / (size_t)n_heads);
-                const int h = (int)(e - (size_t)i * (size_t)n_heads);
-                const int32_t row = idx[(size_t)i * n_heads + h];
+                const int32_t row = idx[e];
+                const size_t ei = e / (size_t)n_heads;
+                const size_t eh = e - ei * (size_t)n_heads;
                 const char * src = base + (size_t)row * rb;
-                float * dst = q4x_.q4_ple_emb_ + (size_t)i * n_embd + (size_t)h * (size_t)hd;
+                float * dst = q4x_.q4_ple_emb_ + ei * (size_t)n_embd + eh * (size_t)hd;
                 if (pfd >= 0 &&
                     pread(pfd, rbuf.data(), rb, pbase_file + (off_t)((size_t)row * rb)) == (ssize_t)rb) {
-                    dequantize_row(q4_model(m).ple_table.type, (const char *)rbuf.data(), dst, hd);
+                    dequantize_row(ptype, (const char *)rbuf.data(), dst, hd);
                 } else {
-                    dequantize_row(q4_model(m).ple_table.type, src, dst, hd);
+                    dequantize_row(ptype, src, dst, hd);
                 }
             }
         };
@@ -145,32 +146,42 @@ void engine::q4_ple_gather(int dev, int n_tok, int mode) {
         }
         q4x_.engram_misses_ += total;
     } else {
-        for (int i = 0; i < n_tok; i++) {
-            for (int h = 0; h < n_heads; h++) {
-                const int32_t row = idx[(size_t)i * n_heads + h];
-                const size_t rb = quant_row_bytes(q4_model(m).ple_table.type, hd);
+        const uint32_t type = q4_model(m).ple_table.type;
+        const size_t rb = quant_row_bytes(type, hd);
+        const uint32_t cap_mask = (uint32_t)(q4x_.engram_cap_ - 1);
+        const size_t row_floats = (size_t)hd;
+        int * const tags = q4x_.engram_tag_.data();
+        const float * const rows = q4x_.engram_row_.data();
+        float * const dst0 = q4x_.q4_ple_emb_;
+        const int total = n_tok * n_heads;
+        const int32_t * const ip = idx.data();
+        size_t hits = 0, misses = 0;
+        for (int e = 0; e < total; e++) {
+            const int32_t row = ip[e];
+            const uint32_t slot = (uint32_t)row & cap_mask;
+            const int ei = e / n_heads;
+            const int eh = e - ei * n_heads;
+            float * dst = dst0 + (size_t)ei * (size_t)n_embd + (size_t)eh * row_floats;
+            if (tags[slot] == row) {
+                std::memcpy(dst, rows + (size_t)slot * row_floats, row_floats * sizeof(float));
+                hits++;
+            } else {
                 const char * src = base + (size_t)row * rb;
-                float * dst = q4x_.q4_ple_emb_ + (size_t)i * n_embd + (size_t)h * (size_t)hd;
-                const uint32_t slot = (uint32_t)row & (uint32_t)(q4x_.engram_cap_ - 1);
-                if (q4x_.engram_tag_[slot] == row) {
-                    std::memcpy(dst, q4x_.engram_row_.data() + (size_t)slot * (size_t)hd,
-                                (size_t)hd * sizeof(float));
-                    q4x_.engram_hits_++;
-                } else {
-                    dequantize_row(q4_model(m).ple_table.type, src, dst, hd);
-                    if (dontneed) {
-                        const size_t pg = 4096;
-                        const size_t a0 = (size_t)src & ~(pg - 1);
-                        const size_t a1 = ((size_t)src + rb + pg - 1) & ~(pg - 1);
-                        madvise((void *)a0, a1 - a0, MADV_DONTNEED);
-                    }
-                    std::memcpy(q4x_.engram_row_.data() + (size_t)slot * (size_t)hd, dst,
-                                (size_t)hd * sizeof(float));
-                    q4x_.engram_tag_[slot] = row;
-                    q4x_.engram_misses_++;
+                dequantize_row(type, src, dst, hd);
+                if (dontneed) {
+                    const size_t pg = 4096;
+                    const size_t a0 = (size_t)src & ~(pg - 1);
+                    const size_t a1 = ((size_t)src + rb + pg - 1) & ~(pg - 1);
+                    madvise((void *)a0, a1 - a0, MADV_DONTNEED);
                 }
+                std::memcpy(q4x_.engram_row_.data() + (size_t)slot * row_floats, dst,
+                            row_floats * sizeof(float));
+                tags[slot] = row;
+                misses++;
             }
         }
+        q4x_.engram_hits_ += hits;
+        q4x_.engram_misses_ += misses;
     }
 }
 

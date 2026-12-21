@@ -420,7 +420,30 @@ static inline void gdn_head_coeffs(float alpha_v, float beta_v, float dt_bias_v,
 // (stage 16), then four XOR masks (8,4,2,1) finish the bit-identical reduction.
 // 2048 warps (4/EU) with half the shuffle instructions and 2x fewer q/k staging
 // copies; the 8-lane variant (1024 warps, 2/EU) lost occupancy and regressed.
-template <int WPW, bool PRECOMP>
+//
+// STAGE copies each token block's v rows and (with PRECOMP) the beta/g
+// coefficients into the work-group's SLM with the same cooperative staging
+// pass as q/k.  The inner token loop previously issued three independent
+// global loads (v, pre_bt, pre_g) per token; with only 4 warps/EU on A770 their
+// latency was exposed on the recurrence's serial chain.  The values are
+// identical and read in the same per-token order, so the arithmetic stays
+// bit-identical.
+//
+// PC is the prefix-cache snapshot path template (the launcher passes true when
+// pc_snap::base is non-null).  Compiling it out keeps the benchmark/no-cache
+// prefill free of the snapshot pointer/branch register pressure; with PC the
+// runtime `info->pc_active` guard and store order are unchanged.
+//
+// q is loaded after the state update (not alongside k): that shortens the live
+// range of q4 across the k-dot/update and measured ~5% faster on A770 at the
+// same bit-identical arithmetic order.  WPW=32 (1024-thread WG, two
+// work-groups per head) measured best on A770.  With WPW=32 there are only two
+// WGs per Xe core, so the SLM budget allows TB=32 (40 KiB/WG: qk 32 KiB + v 8
+// KiB + beta/g 256 B) instead of TB=8 (9 KiB): four times fewer block barriers
+// and staging passes, measured 0.818 vs 0.946 ms/layer in the isolated probe
+// (TB=16 0.868, TB=48 0.825 but 60 KiB/WG).  The launcher keeps TB=8 for the
+// narrower WPW=16/8 fallbacks so a 512-thread card keeps its occupancy.
+template <int WPW, bool PRECOMP, bool STAGE, bool PC, int TB>
 static void gdn_pf_l16_kernel(queue & q, const float * conv_out, const float * alpha, const float * dt_bias,
                               const float * ssm_a, const float * beta, float * state, float * attn_out,
                               const step_info * info, int head_dim_in, int n_k_heads, int n_heads, int conv_dim,
@@ -428,20 +451,28 @@ static void gdn_pf_l16_kernel(queue & q, const float * conv_out, const float * a
                               const float * pre_bt, const float * pre_g) {
     (void)head_dim_in;
     constexpr int head_dim = 128;
-    constexpr int TB = 8;
     constexpr int rows_per_warp = 2;
+    constexpr int qk_tok = 2 * head_dim;
+    constexpr int v_tok = rows_per_warp * WPW;
+    constexpr int bg_tok = 2;
+    constexpr int hd4 = head_dim / 4;
     const int warps_per_head = head_dim / rows_per_warp;
     const int total_warps = n_heads * warps_per_head;
     const int n_wg = (total_warps * n_rows + WPW - 1) / WPW;
     const int k_off = n_k_heads * head_dim;
     const int v_off = 2 * n_k_heads * head_dim;
+    constexpr size_t kShFloats = (size_t)TB * qk_tok + (STAGE ? (size_t)TB * (v_tok + bg_tok) : 0);
     q.submit([&](handler & h) {
-        local_accessor<float, 1> qk_acc((size_t)TB * 2 * head_dim, h);
+        local_accessor<float, 1> sh_acc(kShFloats, h);
         h.parallel_for(nd_range<1>((size_t)n_wg * WPW * 32, WPW * 32),
                        [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
             const int tid = (int)it.get_local_id(0);
-            float * qk = qk_acc.get_multi_ptr<sycl::access::decorated::no>().get();
-            const int gid = (int)it.get_group(0) * WPW + tid / 32;
+            const int lw = tid / 32;
+            float * sh = sh_acc.get_multi_ptr<sycl::access::decorated::no>().get();
+            float * qk = sh;
+            float * vsh = STAGE ? sh + (size_t)TB * qk_tok : nullptr;
+            float * bgsh = STAGE ? vsh + (size_t)TB * v_tok : nullptr;
+            const int gid = (int)it.get_group(0) * WPW + lw;
             const int r = gid / total_warps;
             const int rr = row0 + r;
             const int wid = gid % total_warps;
@@ -458,8 +489,11 @@ static void gdn_pf_l16_kernel(queue & q, const float * conv_out, const float * a
             const sub_group sgg = it.get_sub_group();
             const int tpb = tpb_arg > 0 ? tpb_arg : info->tpb;
             const int n_real = nreal_arg > 0 ? nreal_arg : row_nr(info, rr);
-            const int pc_on = info->pc_active;
-            const int pbase = info->pos[rr];
+            int pc_on = 0, pbase = 0;
+            if constexpr (PC) {
+                pc_on = info->pc_active;
+                pbase = info->pos[rr];
+            }
             float * st = state + (size_t)info->slot[rr] * n_heads * head_dim * head_dim
                          + ((size_t)head * head_dim + col0) * head_dim;
             float4 s[2];
@@ -467,10 +501,19 @@ static void gdn_pf_l16_kernel(queue & q, const float * conv_out, const float * a
             for (int j = 0; j < 2; j++) {
                 s[j] = *(const float4 *)(st + 4 * i16 + 64 * j);
             }
-            const float A = ssm_a[head];
-            const float * cor = conv_out + (size_t)rr * tpb * conv_dim;
-            const float * alr = alpha + (size_t)rr * tpb * n_heads;
-            const float * ber = beta + (size_t)rr * tpb * n_heads;
+            float A = 0.f;
+            const float * cor = nullptr;
+            const float * alr = nullptr;
+            const float * ber = nullptr;
+            if constexpr (!PRECOMP) {
+                A = ssm_a[head];
+                alr = alpha + (size_t)rr * tpb * n_heads;
+                ber = beta + (size_t)rr * tpb * n_heads;
+            }
+            if constexpr (!STAGE) {
+                cor = conv_out + (size_t)rr * tpb * conv_dim;
+            }
+            const int base_row = (wp - lw) * rows_per_warp;
             auto red16 = [&](float v) {
                 v += sycl::permute_group_by_xor(sgg, v, 8);
                 v += sycl::permute_group_by_xor(sgg, v, 4);
@@ -478,65 +521,60 @@ static void gdn_pf_l16_kernel(queue & q, const float * conv_out, const float * a
                 v += sycl::permute_group_by_xor(sgg, v, 1);
                 return v;
             };
-            constexpr int hd4 = head_dim / 4;
-            const int nblk = (n_real + TB - 1) / TB;
-            for (int tb = 0; tb < nblk; tb++) {
-                const int t0 = tb * TB;
-                const int tcnt = sycl::min(TB, n_real - t0);
-                for (int u = tid; u < tcnt * 2 * hd4; u += WPW * 32) {
-                    const int b = u / (2 * hd4);
-                    const int i = u - b * (2 * hd4);
-                    const size_t tok_base = (size_t)(rr * tpb + t0 + b) * conv_dim + (size_t)qk_head * head_dim;
-                    const int dst = b * 2 * head_dim;
-                    if (i < hd4) {
-                        const float4 v = *reinterpret_cast<const float4 *>(conv_out + tok_base + 4 * i);
-                        *reinterpret_cast<float4 *>(&qk[dst + 4 * i]) = v;
-                    } else {
-                        const int w = i - hd4;
-                        const float4 v = *reinterpret_cast<const float4 *>(conv_out + tok_base + k_off + 4 * w);
-                        *reinterpret_cast<float4 *>(&qk[dst + head_dim + 4 * w]) = v;
-                    }
-                }
-                it.barrier(sycl::access::fence_space::local_space);
-                for (int bi = 0; bi < tcnt; bi++) {
-                    const int t = t0 + bi;
-                    const int qbase = bi * (2 * head_dim);
-                    float4 q4[2], k4[2];
+            auto step = [&](int t, int bi) {
+                const int qbase = bi * qk_tok;
+                float4 k4[2];
 #pragma unroll
-                    for (int j = 0; j < 2; j++) {
-                        const int off = qbase + 4 * i16 + 64 * j;
-                        q4[j] = *(const float4 *)(&qk[off]);
-                        k4[j] = *(const float4 *)(&qk[off + head_dim]);
-                    }
-                    float bt, g;
-                    if constexpr (PRECOMP) {
+                for (int j = 0; j < 2; j++) {
+                    const int off = qbase + 4 * i16 + 64 * j;
+                    k4[j] = *reinterpret_cast<const float4 *>(&qk[off + head_dim]);
+                }
+                float bt, g;
+                if constexpr (PRECOMP) {
+                    if constexpr (STAGE) {
+                        bt = bgsh[bi * bg_tok];
+                        g = bgsh[bi * bg_tok + 1];
+                    } else {
                         const size_t bg_i = (size_t)(rr * tpb + t) * (size_t)n_heads + (size_t)head;
                         bt = pre_bt[bg_i];
                         g = pre_g[bg_i];
-                    } else {
-                        gdn_head_coeffs(alr[t * n_heads + head], ber[t * n_heads + head], dt_bias[head], A, bt, g);
                     }
-                    const float vval = cor[(size_t)t * conv_dim + v_off + head * head_dim + col0];
-                    float dk[2];
+                } else {
+                    gdn_head_coeffs(alr[t * n_heads + head], ber[t * n_heads + head], dt_bias[head], A, bt, g);
+                }
+                float vval;
+                if constexpr (STAGE) {
+                    vval = vsh[bi * v_tok + lw * rows_per_warp + rowl];
+                } else {
+                    vval = cor[(size_t)t * conv_dim + v_off + head * head_dim + col0];
+                }
+                float dk[2];
 #pragma unroll
-                    for (int j = 0; j < 2; j++) {
-                        dk[j] = dot4(s[j], k4[j]);
-                    }
-                    const float kvv = red16(dk[0] + dk[1]);
-                    const float del = (vval - g * kvv) * bt;
+                for (int j = 0; j < 2; j++) {
+                    dk[j] = dot4(s[j], k4[j]);
+                }
+                const float kvv = red16(dk[0] + dk[1]);
+                const float del = (vval - g * kvv) * bt;
 #pragma unroll
-                    for (int j = 0; j < 2; j++) {
-                        s[j] = fma4(k4[j], del, mul4(s[j], g));
-                    }
-                    float dq[2];
+                for (int j = 0; j < 2; j++) {
+                    s[j] = fma4(k4[j], del, mul4(s[j], g));
+                }
+                float4 q4[2];
 #pragma unroll
-                    for (int j = 0; j < 2; j++) {
-                        dq[j] = dot4(s[j], q4[j]);
-                    }
-                    const float at = red16(dq[0] + dq[1]) * scale;
-                    if (i16 == 0) {
-                        attn_out[((size_t)rr * tpb + t) * n_heads * head_dim + head * head_dim + col0] = at;
-                    }
+                for (int j = 0; j < 2; j++) {
+                    const int off = qbase + 4 * i16 + 64 * j;
+                    q4[j] = *reinterpret_cast<const float4 *>(&qk[off]);
+                }
+                float dq[2];
+#pragma unroll
+                for (int j = 0; j < 2; j++) {
+                    dq[j] = dot4(s[j], q4[j]);
+                }
+                const float at = red16(dq[0] + dq[1]) * scale;
+                if (i16 == 0) {
+                    attn_out[((size_t)rr * tpb + t) * n_heads * head_dim + head * head_dim + col0] = at;
+                }
+                if constexpr (PC) {
                     if (pc_on && (info->mtp_dt || (pbase + t + 1) % kBlockSize == 0)) {
                         const int stt =
                             info->pc_row_slot[(info->mtp_dt ? t : (pbase + t + 1) / kBlockSize) % kPcMapLen];
@@ -548,6 +586,56 @@ static void gdn_pf_l16_kernel(queue & q, const float * conv_out, const float * a
                                 *(float4 *)(dst + 4 * i16 + 64 * j) = s[j];
                             }
                         }
+                    }
+                }
+            };
+            const int nblk = (n_real + TB - 1) / TB;
+            for (int tb = 0; tb < nblk; tb++) {
+                const int t0 = tb * TB;
+                const int tcnt = sycl::min(TB, n_real - t0);
+                for (int u = tid; u < tcnt * 2 * hd4; u += WPW * 32) {
+                    const int b = u / (2 * hd4);
+                    const int i = u - b * (2 * hd4);
+                    const size_t tok_base = (size_t)(rr * tpb + t0 + b) * conv_dim + (size_t)qk_head * head_dim;
+                    const int dst = b * qk_tok;
+                    if (i < hd4) {
+                        const float4 v = *reinterpret_cast<const float4 *>(conv_out + tok_base + 4 * i);
+                        *reinterpret_cast<float4 *>(&qk[dst + 4 * i]) = v;
+                    } else {
+                        const int w = i - hd4;
+                        const float4 v = *reinterpret_cast<const float4 *>(conv_out + tok_base + k_off + 4 * w);
+                        *reinterpret_cast<float4 *>(&qk[dst + head_dim + 4 * w]) = v;
+                    }
+                }
+                if constexpr (STAGE) {
+                    constexpr int v4pt = v_tok / 4;
+                    const int nv = tcnt * v4pt;
+                    const size_t vbase =
+                        (size_t)(rr * tpb + t0) * conv_dim + v_off + (size_t)head * head_dim + (size_t)base_row;
+                    for (int u = tid; u < nv; u += WPW * 32) {
+                        const int b = u / v4pt;
+                        const int qi = u - b * v4pt;
+                        const float4 v = *reinterpret_cast<const float4 *>(conv_out + vbase + (size_t)b * conv_dim
+                                                                             + 4 * qi);
+                        *reinterpret_cast<float4 *>(&vsh[b * v_tok + 4 * qi]) = v;
+                    }
+                    if (tid < tcnt) {
+                        if constexpr (PRECOMP) {
+                            const size_t bg_i =
+                                (size_t)(rr * tpb + t0 + tid) * (size_t)n_heads + (size_t)head;
+                            bgsh[tid * bg_tok] = pre_bt[bg_i];
+                            bgsh[tid * bg_tok + 1] = pre_g[bg_i];
+                        }
+                    }
+                }
+                it.barrier(sycl::access::fence_space::local_space);
+                if (tcnt == TB) {
+                    for (int bi = 0; bi < TB; bi++) {
+                        step(t0 + bi, bi);
+                    }
+                } else {
+                    for (int bi = 0; bi < tcnt; bi++) {
+                        step(t0 + bi, bi);
                     }
                 }
                 if (tb + 1 < nblk) {
@@ -1434,62 +1522,144 @@ void gdn_launch(queue & q, const float * conv_out, const float * alpha, const fl
     // warp/EU; this form has n_heads*head_dim/C warps and full occupancy).
     const bool pf_shared_env =
             si::dev::profile_flag(q, "PF_GDN_PF_SHARED", dp.decode.gdn_pf_shared != 0);
-    if (pf_shared_env && !f4 && n_real >= cols_min && head_dim == 128 && wpw == 8) {
+    if (pf_shared_env && !f4 && n_real >= cols_min && head_dim == 128) {
         if (!qk_norm_pre) {
-            if (pre_bt && pre_g) {
-                gdn_pf_l16_kernel<8, true>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out, info, head_dim,
-                                          n_k_heads, n_heads, conv_dim, scale, n_rows, row0, tpb_arg, nreal_arg,
-                                          snap, pre_bt, pre_g);
-            } else {
-                gdn_pf_l16_kernel<8, false>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out, info,
-                                           head_dim, n_k_heads, n_heads, conv_dim, scale, n_rows, row0, tpb_arg,
-                                           nreal_arg, snap, nullptr, nullptr);
+            // PF_GDN_PF_L16=0 restores the old shared-SLM float4 path below
+            // (91 ms GDN core vs 76.8 baseline before this round).
+            const bool l16_on = si::env::i32("PF_GDN_PF_L16", 1) != 0;
+            if (l16_on) {
+                // WPW (warps per work-group) and TB (tokens per SLM block) for
+                // the l16 recurrence.  A770 measured: WPW=32 (1024 threads,
+                // 2 WGs/head) beats 16 by 3-6% and 8 by ~15%; with WPW=32,
+                // TB=32 beats TB=8 by 13.5% and TB=16 by 6% (fewer barriers /
+                // staging passes; 40 KiB SLM/WG stays inside the 64 KiB WG
+                // limit and two WGs/Xe core).  PF_GDN_PF_WPW / PF_GDN_PF_TB
+                // pin the widths for A/B; an explicit PF_GDN_WG still pins
+                // WPW when PF_GDN_PF_WPW is unset.
+                const int pf_wpw_env = si::env::i32("PF_GDN_PF_WPW", 0);
+                int pfp = pf_wpw_env;
+                if (pfp != 8 && pfp != 16 && pfp != 32) {
+                    if (wpw_env) {
+                        pfp = wpw;
+                    } else {
+                        pfp = dp.hw.max_work_group_size >= 1024 ? 32
+                              : (dp.hw.max_work_group_size >= 512 ? 16 : 8);
+                    }
+                }
+                if (pfp * 32 > dp.hw.max_work_group_size) {
+                    pfp = dp.hw.max_work_group_size >= 512 ? 16 : 8;
+                }
+                if (pfp * 32 > dp.hw.max_work_group_size) {
+                    pfp = 8;
+                }
+                const int pf_tb_env = si::env::i32("PF_GDN_PF_TB", 0);
+                const bool stage = si::env::i32("PF_GDN_PF_STAGE", 1) != 0;
+                const bool pc_on_t = snap.base != nullptr;
+                const bool has_pre = pre_bt && pre_g;
+                int tb = 8;
+                if (pfp == 32) {
+                    tb = (pf_tb_env == 8 || pf_tb_env == 16 || pf_tb_env == 32) ? pf_tb_env : 32;
+                    if (!has_pre || !stage) {
+                        tb = 32; // only the TB=32 stage-off / no-precomp arms are instantiated
+                    }
+                    const size_t slm_bytes = (size_t)tb * (2 * 128 + 2 * pfp + 2) * sizeof(float);
+                    if (slm_bytes > (size_t)dp.hw.local_mem_size) {
+                        tb = 8;
+                    }
+                }
+#define SI_GDN_PF_CALL(WPW_, PRE_, STAGE_, PC_, TB_)                                                                   \
+    gdn_pf_l16_kernel<WPW_, PRE_, STAGE_, PC_, TB_>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out, info,   \
+                                                    head_dim, n_k_heads, n_heads, conv_dim, scale, n_rows, row0,       \
+                                                    tpb_arg, nreal_arg, snap, pre_bt, pre_g)
+#define SI_GDN_PF_PC(WPW_, PRE_, STAGE_, TB_)                                                                          \
+    do {                                                                                                               \
+        if (pc_on_t) {                                                                                                 \
+            SI_GDN_PF_CALL(WPW_, PRE_, STAGE_, true, TB_);                                                             \
+        } else {                                                                                                       \
+            SI_GDN_PF_CALL(WPW_, PRE_, STAGE_, false, TB_);                                                            \
+        }                                                                                                              \
+    } while (0)
+                if (pfp == 32) {
+                    if (!has_pre) {
+                        SI_GDN_PF_PC(32, false, true, 32);
+                    } else if (!stage) {
+                        SI_GDN_PF_PC(32, true, false, 32);
+                    } else if (tb == 32) {
+                        SI_GDN_PF_PC(32, true, true, 32);
+                    } else if (tb == 16) {
+                        SI_GDN_PF_PC(32, true, true, 16);
+                    } else {
+                        SI_GDN_PF_PC(32, true, true, 8);
+                    }
+                } else if (pfp == 16) {
+                    if (!has_pre) {
+                        SI_GDN_PF_PC(16, false, true, 8);
+                    } else if (stage) {
+                        SI_GDN_PF_PC(16, true, true, 8);
+                    } else {
+                        SI_GDN_PF_PC(16, true, false, 8);
+                    }
+                } else {
+                    if (!has_pre) {
+                        SI_GDN_PF_PC(8, false, true, 8);
+                    } else if (stage) {
+                        SI_GDN_PF_PC(8, true, true, 8);
+                    } else {
+                        SI_GDN_PF_PC(8, true, false, 8);
+                    }
+                }
+#undef SI_GDN_PF_PC
+#undef SI_GDN_PF_CALL
+                return;
             }
-            return;
         }
-        const int cc = (c == 1) ? 1 : (c == 2 ? 2 : 4);
-        const int cg = head_dim / cc;
-        if (cg >= wpw && cg % wpw == 0) {
-            const bool norm_spec = si::dev::profile_flag(q, "PF_GDN_NORM_SPEC", dp.decode.gdn_norm_spec != 0);
-            const int norm_mode = !norm_spec ? 2 : (qk_norm_pre ? 1 : 0);
-            if (pre_bt && pre_g) {
+        if (wpw == 8) {
+            // qk_norm_pre (and the PF_GDN_PF_L16=0 fallback) keeps the
+            // shared-SLM float4 kernel with its own norm/projection shapes.
+            const int cc = (c == 1) ? 1 : (c == 2 ? 2 : 4);
+            const int cg = head_dim / cc;
+            if (cg >= wpw && cg % wpw == 0) {
+                const bool norm_spec = si::dev::profile_flag(q, "PF_GDN_NORM_SPEC", dp.decode.gdn_norm_spec != 0);
+                const int norm_mode = !norm_spec ? 2 : (qk_norm_pre ? 1 : 0);
+                if (pre_bt && pre_g) {
+                    switch (cc) {
+                    case 1:
+                        gdn_f4_shared_sel<1, 8, true>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out, info,
+                                                      head_dim, n_k_heads, n_heads, conv_dim, scale, n_rows, row0,
+                                                      tpb_arg, nreal_arg, snap, pre_bt, pre_g, qk_norm_pre, norm_eps,
+                                                      norm_mode);
+                        return;
+                    case 2:
+                        gdn_f4_shared_sel<2, 8, true>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out, info,
+                                                      head_dim, n_k_heads, n_heads, conv_dim, scale, n_rows, row0,
+                                                      tpb_arg, nreal_arg, snap, pre_bt, pre_g, qk_norm_pre, norm_eps,
+                                                      norm_mode);
+                        return;
+                    default:
+                        gdn_f4_shared_sel<4, 8, true>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out, info,
+                                                      head_dim, n_k_heads, n_heads, conv_dim, scale, n_rows, row0,
+                                                      tpb_arg, nreal_arg, snap, pre_bt, pre_g, qk_norm_pre, norm_eps,
+                                                      norm_mode);
+                        return;
+                    }
+                }
                 switch (cc) {
                 case 1:
-                    gdn_f4_shared_sel<1, 8, true>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out, info,
-                                                  head_dim, n_k_heads, n_heads, conv_dim, scale, n_rows, row0,
-                                                  tpb_arg, nreal_arg, snap, pre_bt, pre_g, qk_norm_pre, norm_eps,
-                                                  norm_mode);
+                    gdn_f4_shared_sel<1, 8, false>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out, info,
+                                                   head_dim, n_k_heads, n_heads, conv_dim, scale, n_rows, row0, tpb_arg,
+                                                   nreal_arg, snap, nullptr, nullptr, qk_norm_pre, norm_eps, norm_mode);
                     return;
                 case 2:
-                    gdn_f4_shared_sel<2, 8, true>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out, info,
-                                                  head_dim, n_k_heads, n_heads, conv_dim, scale, n_rows, row0,
-                                                  tpb_arg, nreal_arg, snap, pre_bt, pre_g, qk_norm_pre, norm_eps,
-                                                  norm_mode);
+                    gdn_f4_shared_sel<2, 8, false>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out, info,
+                                                   head_dim, n_k_heads, n_heads, conv_dim, scale, n_rows, row0, tpb_arg,
+                                                   nreal_arg, snap, nullptr, nullptr, qk_norm_pre, norm_eps, norm_mode);
                     return;
                 default:
-                    gdn_f4_shared_sel<4, 8, true>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out, info,
-                                                  head_dim, n_k_heads, n_heads, conv_dim, scale, n_rows, row0,
-                                                  tpb_arg, nreal_arg, snap, pre_bt, pre_g, qk_norm_pre, norm_eps,
-                                                  norm_mode);
+                    gdn_f4_shared_sel<4, 8, false>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out, info,
+                                                   head_dim, n_k_heads, n_heads, conv_dim, scale, n_rows, row0, tpb_arg,
+                                                   nreal_arg, snap, nullptr, nullptr, qk_norm_pre, norm_eps, norm_mode);
                     return;
                 }
-            }
-            switch (cc) {
-            case 1:
-                gdn_f4_shared_sel<1, 8, false>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out, info,
-                                               head_dim, n_k_heads, n_heads, conv_dim, scale, n_rows, row0, tpb_arg,
-                                               nreal_arg, snap, nullptr, nullptr, qk_norm_pre, norm_eps, norm_mode);
-                return;
-            case 2:
-                gdn_f4_shared_sel<2, 8, false>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out, info,
-                                               head_dim, n_k_heads, n_heads, conv_dim, scale, n_rows, row0, tpb_arg,
-                                               nreal_arg, snap, nullptr, nullptr, qk_norm_pre, norm_eps, norm_mode);
-                return;
-            default:
-                gdn_f4_shared_sel<4, 8, false>(q, conv_out, alpha, dt_bias, ssm_a, beta, state, attn_out, info,
-                                               head_dim, n_k_heads, n_heads, conv_dim, scale, n_rows, row0, tpb_arg,
-                                               nreal_arg, snap, nullptr, nullptr, qk_norm_pre, norm_eps, norm_mode);
-                return;
             }
         }
     }

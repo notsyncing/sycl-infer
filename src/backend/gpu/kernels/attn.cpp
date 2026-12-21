@@ -500,6 +500,123 @@ static void attn_gqa_f16_kernel(queue & q, const float * qbuf, const sycl::half 
     });
 }
 
+// PF_ATTN_F16V2 (default 2 = bit-identical): dedicated f16 prefill kernel with
+// the classic one-warp-per-(row,token,head,split) grid (the A770's 31k warps
+// stay) and the same partials/combine contract.
+//   mode 1 (EXACT=false): classic d0/d1 dot/load layout + hardware exp
+//     (sycl::native::exp, first-key -inf guarded, clamped at -87) + single-fma
+//     new-max rescale.  Measured 76.2 -> 66.2 ms attn core; near-exact
+//     (partial max|diff| 4.8e-7) but flips MoE-routing near-ties on low-margin
+//     prompts.
+//   mode 2 (EXACT=true): exactly the classic arithmetic (sycl::exp and
+//     fma4(va, 1, mul4(aa, corr))) in the dedicated kernel, so the output is
+//     bit-identical to the classic vectorized f16 kernel.
+// f16 KV and f32 accumulation are unchanged; partial m stays in natural-log
+// units so attn_combine is unchanged.  The block-hoisted paged-table loop and
+// the 8-contiguous-dim / 16-byte half8 load variant were both slower on A770
+// and are not kept.
+template <bool EXACT>
+static void attn_f16_v2_launch(queue & q, const float * qbuf, const float * gate, const sycl::half * kp_base,
+                               const sycl::half * vp_base, float * partials, const int32_t * tables, int n_head,
+                               int n_head_kv, int n_splits, const step_info * info, float scale, int max_blocks,
+                               int n_rows, int n_real, float * out, int qgate) {
+    constexpr int HD = 256;
+    const int qstride = n_head * qgate * HD;
+    const int pstride = 2 + HD;
+    const bool fuse = out != nullptr && n_splits == 1;
+    const int n_wg = n_rows * n_real * n_head * n_splits;
+    q.parallel_for(nd_range<1>((size_t)n_wg * 32, 32), [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+        const int gid = it.get_group(0);
+        const int r = gid / (n_real * n_head * n_splits);
+        const int rem0 = gid % (n_real * n_head * n_splits);
+        const int t = rem0 / (n_head * n_splits);
+        const int rem = rem0 % (n_head * n_splits);
+        const int h = rem / n_splits;
+        const int s = rem % n_splits;
+        const int lane = it.get_local_id(0);
+        const sub_group sgg = it.get_sub_group();
+        float * part =
+            partials + (((size_t)r * info->tpb + t) * n_head + h) * n_splits * pstride + (size_t)s * pstride;
+        if (r >= info->n_rows || t >= row_nr(info, r) || !info->active[r]) {
+            if (lane == 0) {
+                part[0] = -INFINITY;
+                part[1] = 0.f;
+            }
+#pragma unroll
+            for (int i = 0; i < HD / 32; i++) {
+                part[2 + lane + 32 * i] = 0.f;
+            }
+            return;
+        }
+        const int pos = info->pos[r] + t;
+        const int row = r * info->tpb + t;
+        const int n_kv = pos + 1;
+        const int chunk = (n_kv + n_splits - 1) / n_splits;
+        const int t0 = s * chunk;
+        const int t1 = sycl::min(t0 + chunk, n_kv);
+        const float * qrow = qbuf + (size_t)row * qstride + (size_t)h * qgate * HD;
+        const int kvh = (h * n_head_kv) / n_head;
+        const int32_t * table = tables + (size_t)info->slot[r] * max_blocks;
+        const int d0 = lane * 4;
+        const int d1 = d0 + HD / 2;
+        const sycl::float4 qa = *reinterpret_cast<const sycl::float4 *>(qrow + d0);
+        const sycl::float4 qb = *reinterpret_cast<const sycl::float4 *>(qrow + d1);
+        sycl::float4 aa(0.f, 0.f, 0.f, 0.f), ab(0.f, 0.f, 0.f, 0.f);
+        float m = -INFINITY, l = 0.f;
+        for (int kk = t0; kk < t1; kk++) {
+            const int kb = table[kk / kBlockSize];
+            const int ko = kk % kBlockSize;
+            const size_t unit = (size_t)kb * n_head_kv + kvh;
+            const sycl::half * kp = kv_row_data(kp_base, unit, ko, HD);
+            const sycl::half * vp = kv_row_data(vp_base, unit, ko, HD);
+            const sycl::float4 ka = kv_ld4(kp + d0);
+            const sycl::float4 kb4 = kv_ld4(kp + d1);
+            const sycl::float4 va = kv_ld4(vp + d0);
+            const sycl::float4 vb = kv_ld4(vp + d1);
+            float dot = dot4(qa, ka) + dot4(qb, kb4);
+            dot = sg_sum(dot, sgg) * scale;
+            if (dot > m) {
+                const float corr = EXACT ? sycl::exp(m - dot)
+                                         : ((m == -INFINITY) ? 0.f
+                                                             : sycl::native::exp(sycl::fmax(m - dot, -87.f)));
+                m = dot;
+                l = l * corr + 1.0f;
+                if constexpr (EXACT) {
+                    aa = fma4(va, 1.0f, mul4(aa, corr));
+                    ab = fma4(vb, 1.0f, mul4(ab, corr));
+                } else {
+                    aa = fma4(aa, corr, va);
+                    ab = fma4(ab, corr, vb);
+                }
+            } else {
+                const float e = EXACT ? sycl::exp(dot - m)
+                                      : sycl::native::exp(sycl::fmax(dot - m, -87.f));
+                l += e;
+                aa = fma4(va, e, aa);
+                ab = fma4(vb, e, ab);
+            }
+        }
+        if (fuse) {
+            const float * gb = gate ? gate + (size_t)row * qstride + (size_t)h * qgate * HD + HD : nullptr;
+            float * ob = out + (size_t)row * n_head * HD + (size_t)h * HD;
+            sycl::float4 oa, obb;
+            for (int j = 0; j < 4; j++) {
+                oa[j] = (l > 0.f ? aa[j] / l : 0.f) * (gb ? sigmoid_f(gb[d0 + j]) : 1.f);
+                obb[j] = (l > 0.f ? ab[j] / l : 0.f) * (gb ? sigmoid_f(gb[d1 + j]) : 1.f);
+            }
+            *reinterpret_cast<sycl::float4 *>(ob + d0) = oa;
+            *reinterpret_cast<sycl::float4 *>(ob + d1) = obb;
+            return;
+        }
+        if (lane == 0) {
+            part[0] = m;
+            part[1] = l;
+        }
+        *reinterpret_cast<sycl::float4 *>(part + 2 + d0) = aa;
+        *reinterpret_cast<sycl::float4 *>(part + 2 + d1) = ab;
+    });
+}
+
 // PF_ATTN_FLASH=1 enables the flash tiled prefill attention.  It is opt-in
 // (default off): the prototype stages K/V in SLM and does FA-2 sub-blocks, but
 // measured on 2x A770 it is *not* faster than the classic kernel (96 vs 140
@@ -621,6 +738,24 @@ void attn_launch(queue & q, const float * qbuf, const float * gate, const void *
         case kv_dtype_t::i8: // quantized: no grouped path (excluded by the guard above)
         case kv_dtype_t::i4: break;
         }
+    }
+    // PF_ATTN_F16V2 (default 2 = exact; 1 = near-exact, 0 = classic): dedicated f16 prefill kernel, see
+    // attn_f16_v2_launch.  Mode 1 is the near-exact hardware-exp + fma form;
+    // mode 2 is the bit-identical classic-arithmetic form.  With the env unset
+    // the classic kernel below is unchanged.
+    const int f16v2_mode = si::env::i32("PF_ATTN_F16V2", 2);
+    if (f16v2_mode > 0 && avec && n_real > 1 && kv_k_dtype() == kv_dtype_t::f16
+        && kv_v_dtype() == kv_dtype_t::f16) {
+        if (f16v2_mode >= 2) {
+            attn_f16_v2_launch<true>(q, qbuf, gate, (const sycl::half *)kpool, (const sycl::half *)vpool, partials,
+                                     tables, n_head, n_head_kv, n_splits, info, scale, max_blocks, n_rows, n_real,
+                                     out, qgate);
+        } else {
+            attn_f16_v2_launch<false>(q, qbuf, gate, (const sycl::half *)kpool, (const sycl::half *)vpool, partials,
+                                      tables, n_head, n_head_kv, n_splits, info, scale, max_blocks, n_rows, n_real,
+                                      out, qgate);
+        }
+        return;
     }
     auto launch = [&](const auto * kp_base, const auto * vp_base, const sycl::half * ksc_base,
                       const sycl::half * vsc_base) {
@@ -898,6 +1033,7 @@ void attn_combine_launch(queue & q, const float * partials, const float * gate, 
     // 4-way load prefetch.
     const int G = (head_dim % 64 == 0) ? 64 : ((head_dim % 32 == 0) ? 32 : head_dim);
     const int max_wg = dp.hw.max_work_group_size;
+    const bool prefill_shape = (long long)n_rows * n_real > 1;
     if (fast && max_wg >= G && n_splits > 0 && n_splits <= 256 && G > 0 && head_dim % G == 0) {
         const int chunks = head_dim / G;
         const size_t tile_bytes = ((size_t)n_splits * (size_t)G + 256 + 256) * sizeof(float);
@@ -906,14 +1042,26 @@ void attn_combine_launch(queue & q, const float * partials, const float * gate, 
         // core, and the old half-budget cap sent nsp>=96 (d>=2k) to the
         // unstaged path (57.5 us combine vs 25.1 at nsp96; 134 -> 101 us layer).
         // nsp<=80 (d512/d1024 profile picks 48/80) is unchanged.
-        const bool stage = tile_bytes <= (size_t)dp.slm.budget_bytes;
+        // PF_ATTN_COMBINE_STAGE=0 (default 0) forces the unstaged fast form for prefill;
+        // PF_ATTN_COMBINE_L=N overrides the loader-role count L (default from
+        // the card profile / max work-group).  Both are A/B switches for the
+        // sparse prefill shape (nsp 32, 1024 rows in 8-row waves): the staged
+        // 1024-thread group spends 30 of its 32 warps idle during role 0's
+        // 32-split accumulation and launches 16x more threads than the
+        // unstaged G=64 form.
+        // PF_ATTN_COMBINE_STAGE=0 (default) applies the unstaged form only for prefill; decode stays staged
+        // shapes (n_rows*n_real > 1); single-row decode keeps the staged path.
+        const bool stage = tile_bytes <= (size_t)dp.slm.budget_bytes
+                           && !(prefill_shape && si::env::i32("PF_ATTN_COMBINE_STAGE", 0) == 0);
         if (stage) {
             // Loader roles per output dimension: as many as the card's max
             // work-group allows (1024 threads -> L=16 for G=64 on A770; 512 ->
             // L=8), capped at 16.  More roles stream the partial tile with
             // more parallel memory-level loaders; role 0 still owns the exact
             // sequential accumulation.
-            const int L = std::min(std::max(1, dp.attn.combine_loaders_max), std::max(1, max_wg / G));
+            const int l_env = si::env::i32("PF_ATTN_COMBINE_L", 0);
+            const int L = l_env > 0 ? std::min(l_env, std::max(1, max_wg / G))
+                                    : std::min(std::max(1, dp.attn.combine_loaders_max), std::max(1, max_wg / G));
             const int nl = n_splits;
             const size_t total = (size_t)n_rows * n_real * n_head * chunks * G * L;
             q.submit([&](handler & h) {

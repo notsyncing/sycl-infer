@@ -844,6 +844,92 @@ static void test_qsa_indexer_batch(queue & q) {
     check_f32("qsa_indexer_batch q1", std::vector<float>(qo.begin() + qrows, qo.end()), q1, 1e-5, 1e-3);
     check_f32("qsa_indexer_batch k0", std::vector<float>(ko.begin(), ko.begin() + id), k0, 1e-5, 1e-3);
     check_f32("qsa_indexer_batch k1", std::vector<float>(ko.begin() + id, ko.end()), k1, 1e-5, 1e-3);
+    // PF_QSA_IDX_PAR on the K=64 geometry (the GEMM path declines K % 128 != 0
+    // and keeps the per-token kernel; both must still match).
+    {
+        float * dqo_p = dev<float>(q, (size_t)2 * qrows), *dko_p = dev<float>(q, (size_t)2 * id);
+        setenv("PF_QSA_IDX_PAR", "1", 1);
+        setenv("PF_QSA_IDX_GEMM", "1", 1);
+        qsa_indexer_batch_launch(q, d_x, d_qw, d_kw, K, inh, id, n_rot, base, 5, d_qn, dqo_p, dko_p, eps, 2);
+        unsetenv("PF_QSA_IDX_PAR");
+        unsetenv("PF_QSA_IDX_GEMM");
+        std::vector<float> qp((size_t)2 * qrows), kp((size_t)2 * id);
+        dn(q, qp, dqo_p); dn(q, kp, dko_p);
+        check_f32("qsa_indexer_batch par K64 q", qp, qo, 1e-5, 1e-3);
+        check_f32("qsa_indexer_batch par K64 k", kp, ko, 1e-5, 1e-3);
+        free(dqo_p, q); free(dko_p, q);
+    }
+    // K=256 (K % 128 == 0): the tiled PF_QSA_IDX_GEMM kernel, with and without
+    // the parallel q_norm/RoPE, on 5 tokens (a partial TT=8 tile), plus the
+    // inh==0 k-only deferred-indexer shape (qw null, n_rot 0).
+    {
+        const int K2 = 256, n_tok2 = 5;
+        std::vector<uint16_t> qw2((size_t)qrows * K2), kw2((size_t)id * K2);
+        for (size_t i = 0; i < qw2.size(); i++) {
+            const float v = rnd((int)i + 33000) * 0.1f;
+            uint32_t b;
+            std::memcpy(&b, &v, 4);
+            qw2[i] = (uint16_t)(b >> 16);
+        }
+        for (size_t i = 0; i < kw2.size(); i++) {
+            const float v = rnd((int)i + 35000) * 0.1f;
+            uint32_t b;
+            std::memcpy(&b, &v, 4);
+            kw2[i] = (uint16_t)(b >> 16);
+        }
+        std::vector<float> x2((size_t)n_tok2 * K2);
+        for (int t = 0; t < n_tok2; t++) {
+            for (int i = 0; i < K2; i++) x2[(size_t)t * K2 + i] = rnd(i + 37000 + t * 131);
+        }
+        uint16_t * dqw2 = dev<uint16_t>(q, qw2.size()), *dkw2 = dev<uint16_t>(q, kw2.size());
+        float * dx2 = dev<float>(q, x2.size());
+        float * dqr = dev<float>(q, (size_t)n_tok2 * qrows), *dkr = dev<float>(q, (size_t)n_tok2 * id);
+        float * dqt = dev<float>(q, (size_t)n_tok2 * qrows), *dkt = dev<float>(q, (size_t)n_tok2 * id);
+        float * dkr0 = dev<float>(q, (size_t)n_tok2 * id), *dkt0 = dev<float>(q, (size_t)n_tok2 * id);
+        up(q, dqw2, qw2); up(q, dkw2, kw2); up(q, dx2, x2);
+        qsa_indexer_batch_launch(q, dx2, dqw2, dkw2, K2, inh, id, n_rot, base, 7, d_qn, dqr, dkr, eps, n_tok2);
+        setenv("PF_QSA_IDX_GEMM", "1", 1);
+        qsa_indexer_batch_launch(q, dx2, dqw2, dkw2, K2, inh, id, n_rot, base, 7, d_qn, dqt, dkt, eps, n_tok2);
+        unsetenv("PF_QSA_IDX_GEMM");
+        std::vector<float> qr((size_t)n_tok2 * qrows), kr((size_t)n_tok2 * id);
+        std::vector<float> qt(qr.size()), kt(kr.size());
+        dn(q, qr, dqr); dn(q, kr, dkr); dn(q, qt, dqt); dn(q, kt, dkt);
+        check_f32("qsa_indexer_batch gemm q", qt, qr, 1e-5, 1e-3);
+        check_f32("qsa_indexer_batch gemm k", kt, kr, 1e-5, 1e-3);
+        setenv("PF_QSA_IDX_GEMM", "1", 1);
+        setenv("PF_QSA_IDX_PAR", "1", 1);
+        qsa_indexer_batch_launch(q, dx2, dqw2, dkw2, K2, inh, id, n_rot, base, 7, d_qn, dqt, dkt, eps, n_tok2);
+        unsetenv("PF_QSA_IDX_GEMM");
+        unsetenv("PF_QSA_IDX_PAR");
+        dn(q, qt, dqt); dn(q, kt, dkt);
+        check_f32("qsa_indexer_batch gemm+par q", qt, qr, 1e-5, 1e-3);
+        check_f32("qsa_indexer_batch gemm+par k", kt, kr, 1e-5, 1e-3);
+        for (int wg_v : {512, 1024}) {
+            char v[8];
+            std::snprintf(v, sizeof(v), "%d", wg_v);
+            setenv("PF_QSA_IDX_GEMM", "1", 1);
+            setenv("PF_QSA_IDX_GEMM_WG", v, 1);
+            qsa_indexer_batch_launch(q, dx2, dqw2, dkw2, K2, inh, id, n_rot, base, 7, d_qn, dqt, dkt, eps, n_tok2);
+            unsetenv("PF_QSA_IDX_GEMM");
+            unsetenv("PF_QSA_IDX_GEMM_WG");
+            dn(q, qt, dqt); dn(q, kt, dkt);
+            char lab[48];
+            std::snprintf(lab, sizeof(lab), "qsa_indexer_batch gemm wg%d q", wg_v);
+            check_f32(lab, qt, qr, 1e-5, 1e-3);
+            std::snprintf(lab, sizeof(lab), "qsa_indexer_batch gemm wg%d k", wg_v);
+            check_f32(lab, kt, kr, 1e-5, 1e-3);
+        }
+        // k-only deferred shape: rows = id, qw unused, no normalization/RoPE.
+        qsa_indexer_batch_launch(q, dx2, nullptr, dkw2, K2, 0, id, 0, 0.f, 0, nullptr, nullptr, dkr0, eps, n_tok2);
+        setenv("PF_QSA_IDX_GEMM", "1", 1);
+        qsa_indexer_batch_launch(q, dx2, nullptr, dkw2, K2, 0, id, 0, 0.f, 0, nullptr, nullptr, dkt0, eps, n_tok2);
+        unsetenv("PF_QSA_IDX_GEMM");
+        std::vector<float> k0r((size_t)n_tok2 * id), k0t(k0r.size());
+        dn(q, k0r, dkr0); dn(q, k0t, dkt0);
+        check_f32("qsa_indexer_batch k-only gemm", k0t, k0r, 1e-5, 1e-3);
+        free(dqw2, q); free(dkw2, q); free(dx2, q); free(dqr, q); free(dkr, q); free(dqt, q);
+        free(dkt, q); free(dkr0, q); free(dkt0, q);
+    }
     free(d_qw, q); free(d_kw, q); free(d_x, q); free(d_qn, q); free(d_qo, q); free(d_ko, q);
     free(d_qo0, q); free(d_ko0, q); free(d_qo1, q); free(d_ko1, q); free(d_x0, q); free(d_x1, q);
 }
@@ -880,6 +966,21 @@ static void test_qsa_idx_update_batch(queue & q) {
     std::vector<float> ps(psh.begin(), psh.end()), pb(pbh.begin(), pbh.end());
     check_f32("qsa_idx_update_batch ring", rb, rs, 0.0);
     check_f32("qsa_idx_update_batch pool", pb, ps, 1e-5, 1e-3);
+    // PF_QSA_UPD_BATCH_PAR: parallel per-dim k_norm/RoPE must reproduce the
+    // serial pool kernel.
+    {
+        sycl::half * d_pool_p = dev<sycl::half>(q, (size_t)4 * id);
+        q.memset(d_ring_b, 0, (size_t)kp * id * sizeof(sycl::half));
+        q.memset(d_pool_p, 0, (size_t)4 * id * sizeof(sycl::half));
+        setenv("PF_QSA_UPD_BATCH_PAR", "1", 1);
+        qsa_idx_update_batch_launch(q, d_kraw, 0, d_ring_b, d_pool_p, d_poolf, d_kn, id, kp, n_rot, base, eps, n_tok);
+        unsetenv("PF_QSA_UPD_BATCH_PAR");
+        std::vector<sycl::half> pph((size_t)4 * id);
+        dn(q, pph, d_pool_p);
+        std::vector<float> pp(pph.begin(), pph.end());
+        check_f32("qsa_idx_update_batch par pool", pp, pb, 1e-6, 1e-3);
+        free(d_pool_p, q);
+    }
     free(d_kraw, q); free(d_kn, q); free(d_ring_s, q); free(d_pool_s, q); free(d_ring_b, q); free(d_pool_b, q);
     free(d_poolf, q);
 }
@@ -906,6 +1007,32 @@ static void test_qsa_score_rows(queue & q) {
     }
     check_f32("qsa_score_rows vs single", sc, exp, 1e-4, 1e-3);
     free(d_qa, q); free(d_pool, q); free(d_sc, q); free(d_one, q);
+    // PF_QSA_SCORE_TILE on the qwen4exp geometry (id 128, inh 4): compare the
+    // SLM-tiled kernel against the default at shapes with partial row/pool tiles.
+    auto tiled_case = [&](const char * label, int nt, int np) {
+        std::vector<float> qa2((size_t)nt * 4 * 128), pool2((size_t)np * 128);
+        for (size_t i = 0; i < qa2.size(); i++) qa2[i] = rnd((int)i + 400);
+        std::vector<sycl::half> ph2(pool2.size());
+        for (size_t i = 0; i < pool2.size(); i++) {
+            pool2[i] = ggml_half_to_float(ggml_float_to_half(rnd((int)i + 1400)));
+            ph2[i] = sycl::half(pool2[i]);
+        }
+        float * dqa2 = dev<float>(q, qa2.size());
+        sycl::half * dpl2 = dev<sycl::half>(q, ph2.size());
+        float * dsc0 = dev<float>(q, (size_t)nt * np), *dsc1 = dev<float>(q, (size_t)nt * np);
+        up(q, dqa2, qa2); up(q, dpl2, ph2);
+        unsetenv("PF_QSA_SCORE_TILE");
+        qsa_score_rows_launch(q, dqa2, dpl2, np, 128, 4, 0.7f, dsc0, nt);
+        setenv("PF_QSA_SCORE_TILE", "1", 1);
+        qsa_score_rows_launch(q, dqa2, dpl2, np, 128, 4, 0.7f, dsc1, nt);
+        unsetenv("PF_QSA_SCORE_TILE");
+        std::vector<float> a((size_t)nt * np), b((size_t)nt * np);
+        dn(q, a, dsc0); dn(q, b, dsc1);
+        check_f32(label, b, a, 1e-5, 1e-3);
+        free(dqa2, q); free(dpl2, q); free(dsc0, q); free(dsc1, q);
+    };
+    tiled_case("qsa_score_tile 5x7", 5, 7);
+    tiled_case("qsa_score_tile 17x130", 17, 130);
 }
 
 static void test_qsa_topk_rows(queue & q) {
@@ -942,6 +1069,43 @@ static void test_qsa_topk_rows(queue & q) {
     std::printf("%-32s %s\n", "qsa_topk_rows vs single", bad == 0 ? "OK" : "FAIL");
     if (bad) g_fail++;
     free(d_scores, q); free(d_pools, q); free(d_counts, q); free(d_sel, q);
+    // PF_QSA_TOPK_ROWS_FAST: per-warp histograms + early exit must select the
+    // same pools/sel/counts as the default single-histogram radix select,
+    // including tie-heavy scores and the dense row branch.
+    auto fast_case = [&](const char * label, int nt, int np, int ntmax, int p0, int stride_v, bool ties) {
+        std::vector<float> sv((size_t)nt * np);
+        for (size_t i = 0; i < sv.size(); i++) {
+            sv[i] = ties ? (float)(((int)(i * 37) % 64) + 1) / 64.f : rnd((int)i + 2100) * 3.f;
+        }
+        float * ds = dev<float>(q, sv.size());
+        up(q, ds, sv);
+        int32_t * pp0 = dev<int32_t>(q, (size_t)nt * 512), *cc0 = dev<int32_t>(q, nt);
+        int32_t * ss0 = dev<int32_t>(q, (size_t)nt * stride_v);
+        int32_t * pp1 = dev<int32_t>(q, (size_t)nt * 512), *cc1 = dev<int32_t>(q, nt);
+        int32_t * ss1 = dev<int32_t>(q, (size_t)nt * stride_v);
+        unsetenv("PF_QSA_TOPK_ROWS_FAST");
+        qsa_topk_rows_launch(q, ds, np, ntmax, 4, p0, stride_v, pp0, cc0, ss0, nt);
+        setenv("PF_QSA_TOPK_ROWS_FAST", "1", 1);
+        qsa_topk_rows_launch(q, ds, np, ntmax, 4, p0, stride_v, pp1, cc1, ss1, nt);
+        unsetenv("PF_QSA_TOPK_ROWS_FAST");
+        std::vector<int32_t> c0(nt), c1(nt), s0((size_t)nt * stride_v), s1((size_t)nt * stride_v);
+        dn(q, c0, cc0); dn(q, c1, cc1); dn(q, s0, ss0); dn(q, s1, ss1);
+        bool ok = c0 == c1;
+        for (int r = 0; r < nt && ok; r++) {
+            for (int j = 0; j < c0[r]; j++) {
+                if (s0[(size_t)r * stride_v + j] != s1[(size_t)r * stride_v + j]) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        std::printf("%-32s %s\n", label, ok ? "OK" : "FAIL");
+        if (!ok) g_fail++;
+        free(ds, q); free(pp0, q); free(cc0, q); free(ss0, q); free(pp1, q); free(cc1, q); free(ss1, q);
+    };
+    fast_case("qsa_topk_rows_fast small", 3, 25, 8, 100, 64, false);
+    fast_case("qsa_topk_rows_fast 300p ties", 4, 300, 64, 600, 300, true);
+    fast_case("qsa_topk_rows_fast dense", 4, 300, 64, 10, 32, true);
 }
 
 
@@ -1076,6 +1240,36 @@ static void test_qsa_direct(queue & q) {
         const bool pass = ok && mx == 0.0;
         std::printf("%-32s %s (max|diff|=%.3g)\n", name, pass ? "OK" : "FAIL", mx);
         if (!pass) g_fail++;
+        // PF_QSA_DIRECT_V2: classic dot/scale layout with hardware exp and
+        // fma new-max against the classic gather+attn oracle; near-exact only
+        // (exp rounding and the fma rescale differ).
+        {
+            setenv("PF_QSA_DIRECT_V2", "1", 1);
+            const bool ok_v2 = qsa_attn_direct_launch(q, d_q, d_k, d_v, d_ks, d_vs, d_part_dir, d_tab, d_sel, d_counts,
+                                                      row_stride, nh, nkv, hd, nsp, n_rows,
+                                                      1.0f / std::sqrt((float)hd));
+            unsetenv("PF_QSA_DIRECT_V2");
+            std::vector<float> dir2(ref.size());
+            q.memcpy(dir2.data(), d_part_dir, dir2.size() * 4).wait();
+            double mx2 = 0, mrel2 = 0;
+            bool bad2 = !ok_v2;
+            for (size_t i = 0; i < ref.size(); i++) {
+                if (ref[i] == dir2[i]) continue;
+                if (!std::isfinite(ref[i]) || !std::isfinite(dir2[i])) {
+                    bad2 = true;
+                    continue;
+                }
+                const double d = std::fabs((double)ref[i] - (double)dir2[i]);
+                const double rel = d / std::max(1.0, (double)std::fabs(ref[i]));
+                mx2 = std::max(mx2, d);
+                mrel2 = std::max(mrel2, rel);
+                if (d > 5e-4 * std::max(1.0, (double)std::fabs(ref[i]))) bad2 = true;
+            }
+            char lab[64];
+            std::snprintf(lab, sizeof(lab), "qsa_attn_direct_v2 %s", dt == kv_dtype_t::f16 ? "f16" : "i8");
+            std::printf("%-32s %s (max|diff|=%.3g rel=%.3g)\n", lab, bad2 ? "FAIL" : "OK", mx2, mrel2);
+            if (bad2) g_fail++;
+        }
         // Single-row decode form: scalar key count + fill of the scratch
         // step_info, which the qwen4exp decode path uses instead of gather
         // (and its fused sinfo write).  Row 0 of the reference partials is

@@ -206,6 +206,7 @@ static const profile iris_xe = {
         // expert path can neither build nor run here; the profile default is 0
         // and the use site also gates on has_dpas_for_queue().
         .dpas_expert = 0,
+        .dpas_ocl = 0,
         // INHERITED (unmeasured here): the wide BN=512 tile is a Xe2 shape.
         .tiled_wide = 0,
         // INHERITED from the A770, unmeasured here.

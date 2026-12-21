@@ -392,6 +392,10 @@ struct profile {
         // launch on si::dev::has_dpas_for_queue() because a card without the
         // unit cannot even build the kernel (Xe-LP).
         int dpas_expert;
+        // A770 256-GRF OpenCL/L0 DPAS grouped-u4/cb4 gate/up (embedded zebin,
+        // PF_Q4_DPAS_OCL).  Measured on 2x A770: +6-9.5% warm prefill, near-tie
+        // association vs the grouped DP4A path; 0 on other/unmeasured cards.
+        int dpas_ocl;
         // PF_MOE_TILED_WIDE: default for the BN=512 x BM=64 wide tiled
         // gate/up expert GEMM.  The kernel is compiled only under
         // SI_MOE_TILED_WIDE (a 64 KB AOT image cannot contain its 73.5 KB

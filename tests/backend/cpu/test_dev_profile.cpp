@@ -99,6 +99,8 @@ static void profile_values(const char * who, const dev::profile & p, int row_gem
     expect_int((std::string(who) + " moe.q6_dp4a").c_str(), p.moe.q6_dp4a, q6_dp4a);
     expect_int((std::string(who) + " moe.u4_fuse").c_str(), p.moe.u4_fuse, u4_fuse);
     expect_int((std::string(who) + " moe.dpas_expert").c_str(), p.moe.dpas_expert, dpas_expert);
+    expect_int((std::string(who) + " moe.dpas_ocl").c_str(), p.moe.dpas_ocl,
+               std::string(who) == "arc_a770" ? 1 : 0);
     expect_int((std::string(who) + " moe.tiled_wide").c_str(), p.moe.tiled_wide, tiled_wide);
     expect_int((std::string(who) + " caps.ple_device").c_str(), p.caps.ple_device, ple_device);
     expect_int((std::string(who) + " caps.desc_ring").c_str(), p.caps.desc_ring, desc_ring);

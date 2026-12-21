@@ -24,6 +24,11 @@
 using namespace si;
 using namespace sycl;
 
+namespace si {
+bool q4_hc_prefill_siluq_launch(sycl::queue & q, const float * x, int8_t * xq, uint16_t * asa, int n_tok, int lowr,
+                                float scale);
+}
+
 // Project env overrides are cached process-wide for the A/B benchmarks; the
 // kernel tests compare off/on arms in one process, so enable the test-only
 // reload before main (the device registry reads this gate once).
@@ -471,7 +476,7 @@ static void test_q4_gemv(queue & q) {
 
 // ---------------------------------------------------------------------------
 static void test_q4_hc_fused(queue & q) {
-    const int n_tok = 1, hc = 2, n_embd = 256, iK = 128, iN = 4;
+    const int n_tok = 3, hc = 2, n_embd = 256, iK = 128, iN = 4;
     std::vector<float> ix((size_t)n_tok * iK), iw((size_t)iN * iK);
     std::vector<float> xn((size_t)n_tok * hc * n_embd), gate(xn.size());
     for (size_t i = 0; i < ix.size(); i++) ix[i] = rnd((int)i);
@@ -856,8 +861,9 @@ static void test_q4_hc_down_rows(queue & q) {
                 q4_hc_down_quant_rows_launch(q, d_xq, d_asa, d_w8, d_wsct, d_out, M, K, N, post_silu_scale);
         q.wait();
         if (!launched) {
-            fail(M == 5 ? "q4_hc_down_rows M5" : (M == 2 ? "q4_hc_down_rows M2" : "q4_hc_down_rows M9"),
-                 "launcher declined geometry");
+            char fn[32];
+            std::snprintf(fn, sizeof(fn), "q4_hc_down_rows M%d", M);
+            fail(fn, "launcher declined geometry");
             free(d_xq, q);
             free(d_asa, q);
             free(d_out, q);
@@ -907,6 +913,59 @@ static void test_q4_hc_down_rows(queue & q) {
     free(d_o, q);
     free(d_w8, q);
     free(d_wsct, q);
+}
+
+// ---------------------------------------------------------------------------
+static void test_q4_hc_prefill_siluq(queue & q) {
+    // Fused silu(lo*scale) + per-32 grouped-int8 quant must match
+    // q4_silu_scale_launch followed by the act_quant_grp formula bit-for-bit.
+    const int n_tok = 2, lowr = 256, ng = lowr / 32;
+    const float scale = 0.25f;
+    std::vector<float> lo((size_t)n_tok * lowr);
+    for (size_t i = 0; i < lo.size(); i++) lo[i] = rnd((int)i + 36000) * 2.0f;
+    for (int i = 0; i < 32; i++) lo[(size_t)i] = 0.f;
+    float * d_ref = dev<float>(q, lo.size()), *d_lo = dev<float>(q, lo.size());
+    int8_t * d_xq = dev<int8_t>(q, lo.size());
+    uint16_t * d_asa = dev<uint16_t>(q, (size_t)n_tok * ng);
+    up(q, d_ref, lo); up(q, d_lo, lo);
+    q4_silu_scale_launch(q, d_ref, (int)lo.size(), scale);
+    const bool ok = q4_hc_prefill_siluq_launch(q, d_lo, d_xq, d_asa, n_tok, lowr, scale);
+    q.wait();
+    if (!ok) {
+        fail("q4_hc_prefill_siluq", "launcher declined geometry");
+    } else {
+        std::vector<float> sref(lo.size());
+        std::vector<int8_t> xq(lo.size());
+        std::vector<uint16_t> asa((size_t)n_tok * ng);
+        down(q, sref, d_ref); down(q, xq, d_xq); down(q, asa, d_asa);
+        int badq = 0, bada = 0;
+        for (int m = 0; m < n_tok; m++) {
+            for (int g = 0; g < ng; g++) {
+                float mx = 0.f;
+                for (int i = 0; i < 32; i++)
+                    mx = std::max(mx, std::fabs(sref[(size_t)m * lowr + g * 32 + i]));
+                const float sc = mx > 0.f ? mx / 127.0f : 1.0f;
+                const float inv = 1.0f / sc;
+                sycl::half hs(sc);
+                uint16_t bits;
+                std::memcpy(&bits, &hs, sizeof(bits));
+                bada += (asa[(size_t)m * ng + g] != bits);
+                for (int i = 0; i < 32; i++) {
+                    const float v = sref[(size_t)m * lowr + g * 32 + i];
+                    int qi = (int)std::round(v * inv);
+                    qi = std::max(-127, std::min(127, qi));
+                    badq += (xq[(size_t)m * lowr + g * 32 + i] != (int8_t)qi);
+                }
+            }
+        }
+        if (badq || bada) {
+            std::printf("%-32s FAIL badq=%d bada=%d\n", "q4_hc_prefill_siluq", badq, bada);
+            g_fail++;
+        } else {
+            std::printf("%-32s n=%d bit-identical OK\n", "q4_hc_prefill_siluq", (int)lo.size());
+        }
+    }
+    free(d_ref, q); free(d_lo, q); free(d_xq, q); free(d_asa, q);
 }
 
 // ---------------------------------------------------------------------------
@@ -2068,6 +2127,7 @@ int main() {
         test_q4_hc_up_mix_inject(q);
         test_q4_hc_combine_down(q);
         test_q4_hc_prequant(q);
+        test_q4_hc_prefill_siluq(q);
         test_q4_hc_down_rows(q);
         test_q4_vfy_shared(q);
         test_q4_vfy_hc(q);

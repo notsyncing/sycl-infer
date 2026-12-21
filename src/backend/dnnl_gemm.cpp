@@ -929,20 +929,50 @@ struct dnnl_gemm::impl {
     };
     std::unordered_map<uint64_t, prim4_entry> prims4;
 
-    // Batched u4 expert GEMM: one oneDNN primitive over B experts per call.
+    // Batched u4 expert GEMM: one oneDNN primitive per fixed (B,M,stride)
+    // shape, all shapes sharing one pooled set of activation/scale/dst buffers.
+    struct batch_u4_key {
+        int B = 0, M = 0, K = 0, N2 = 0;
+        size_t stride = 0;
+        bool operator==(const batch_u4_key & o) const {
+            return B == o.B && M == o.M && K == o.K && N2 == o.N2 && stride == o.stride;
+        }
+    };
+    struct batch_u4_key_hash {
+        size_t operator()(const batch_u4_key & k) const {
+            uint64_t h = (uint64_t)(unsigned)k.B * 1000003ull;
+            h ^= (uint64_t)(unsigned)k.M * 0x9e3779b97f4a7c15ull;
+            h ^= (uint64_t)(unsigned)k.K * 0xbf58476d1ce4e5b9ull;
+            h ^= (uint64_t)(unsigned)k.N2 * 0x94d049bb133111ebull;
+            h ^= (uint64_t)k.stride * 0x2545f4914f6cdd1dull;
+            h ^= h >> 33;
+            h *= 0xff51afd7ed558ccdull;
+            h ^= h >> 33;
+            return (size_t)h;
+        }
+    };
     struct batch_u4_entry {
         int B = 0, M = 0, K = 0, N2 = 0, ng = 0;
+        size_t w_stride = 0;
         bool ok = false;
-        matmul prim, cprim;
-        memory sm, wm, dm, wsm, ssm, csm, cwm, cdm;
-        int8_t * src = nullptr;
-        uint16_t * ssc = nullptr, * xsr = nullptr, * wsc = nullptr, * woff = nullptr;
-        float * dst = nullptr;
+        matmul prim;
+        memory sm, wm, dm, wsm, ssm;
     };
-    std::unordered_map<uint64_t, batch_u4_entry> batch_u4;
-    static uint64_t bkey(int B, int M, int K, int N2) {
-        return ((uint64_t)B << 48) | ((uint64_t)M << 32) | ((uint64_t)K << 16) | (uint64_t)N2;
-    }
+    std::unordered_map<batch_u4_key, batch_u4_entry, batch_u4_key_hash> batch_u4;
+    struct batch_pool_t {
+        bool ok = false;
+        int K = 0, N2 = 0, n_expert = 0, ng = 0;
+        size_t max_rows = 0, max_wsc_b = 0, max_wvals_b = 0, V = 0, step_bytes = 0;
+        int meta_cap = 0;
+        int8_t * src = nullptr;
+        uint16_t * ssc = nullptr, * xsr = nullptr, * wsc = nullptr;
+        uint8_t * wvals = nullptr;
+        float * dst = nullptr;
+        int32_t * prow = nullptr;
+        int32_t * meta_e = nullptr, * meta_start = nullptr, * meta_count = nullptr;
+    };
+    batch_pool_t bpool;
+    std::vector<int32_t> batch_h_meta_e, batch_h_meta_start, batch_h_meta_count;
 
     struct prim_entry {
         matmul prim;
@@ -2017,13 +2047,107 @@ bool dnnl_gemm::has_weight_w4(const void * key) const {
     return it != p->w4weights.end() && it->second.ok;
 }
 
-bool dnnl_gemm::u4_batch_scratch(int B, int M, int K, int N2, u4_batch_bufs & out) {
-    const int G = si::w4_group();
-    if (B <= 0 || M <= 0 || K <= 0 || N2 <= 0 || G <= 0 || K % G != 0) {
+bool dnnl_gemm::u4_batch_prepare(int n_expert, int K, int N2) {
+    if (n_expert <= 0 || K <= 0 || N2 <= 0 || (K % kW4Group) != 0 || si::w4_group() != kW4Group) {
         return false;
     }
+    if (p->bpool.ok) {
+        return p->bpool.K == K && p->bpool.N2 == N2 && n_expert <= p->bpool.n_expert;
+    }
+    const int G = kW4Group;
     const int ng = K / G;
-    const uint64_t key = impl::bkey(B, M, K, N2);
+    const size_t V = (size_t)N2 * (size_t)(K / 2);
+    const size_t step_bytes = (size_t)ng * (size_t)N2 * 2;
+    const size_t max_rows = std::max((size_t)n_expert * (size_t)kU4BatchDirectMaxM,
+                                     (size_t)kU4BatchMaxRows);
+    const size_t max_wsc_b = (size_t)std::max(n_expert, kU4BatchMaxB);
+    const size_t max_wvals_b = (size_t)kU4BatchMaxB;
+    const int meta_cap = n_expert + 256;
+    auto mulsz = [](size_t a, size_t b) -> size_t {
+        return (b && a > (size_t)-1 / b) ? (size_t)-1 : a * b;
+    };
+    size_t total = 0;
+    auto add = [&](size_t x) {
+        if (x == (size_t)-1 || total > (size_t)-1 - x) {
+            total = (size_t)-1;
+        } else {
+            total += x;
+        }
+    };
+    add(mulsz(max_wvals_b, V));
+    add(mulsz(max_wsc_b, step_bytes));
+    add(mulsz(max_rows, (size_t)K));
+    add(mulsz(max_rows, (size_t)ng * 2));
+    add(mulsz(max_rows, (size_t)ng * 2));
+    add(mulsz(max_rows, (size_t)N2 * 4));
+    add(mulsz(max_rows, 4));
+    add(mulsz((size_t)meta_cap, 3 * 4));
+    if (total == (size_t)-1 || total > (400ull << 20)) {
+        return false;
+    }
+    impl::batch_pool_t b;
+    b.K = K;
+    b.N2 = N2;
+    b.n_expert = n_expert;
+    b.ng = ng;
+    b.max_rows = max_rows;
+    b.max_wsc_b = max_wsc_b;
+    b.max_wvals_b = max_wvals_b;
+    b.V = V;
+    b.step_bytes = step_bytes;
+    b.meta_cap = meta_cap;
+    b.src = p->dev_alloc<int8_t>(max_rows * (size_t)K);
+    b.ssc = p->dev_alloc<uint16_t>(max_rows * (size_t)ng);
+    b.xsr = p->dev_alloc<uint16_t>(max_rows * (size_t)ng);
+    b.wsc = p->dev_alloc<uint16_t>(max_wsc_b * (size_t)ng * (size_t)N2);
+    b.wvals = p->dev_alloc<uint8_t>(max_wvals_b * V);
+    b.dst = p->dev_alloc<float>(max_rows * (size_t)N2);
+    b.prow = p->dev_alloc<int32_t>(max_rows);
+    b.meta_e = p->dev_alloc<int32_t>((size_t)meta_cap);
+    b.meta_start = p->dev_alloc<int32_t>((size_t)meta_cap);
+    b.meta_count = p->dev_alloc<int32_t>((size_t)meta_cap);
+    if (!b.src || !b.ssc || !b.xsr || !b.wsc || !b.wvals || !b.dst || !b.prow || !b.meta_e
+        || !b.meta_start || !b.meta_count) {
+        return false;
+    }
+    // Dummy batch slots leave their weights untouched: the step scales must be
+    // finite zeros there, never an uninitialised f16 (0 * NaN = NaN).
+    p->q.memset(b.wsc, 0, max_wsc_b * (size_t)ng * (size_t)N2 * 2);
+    p->q.memset(b.wvals, 0, max_wvals_b * V);
+    // Padded activation rows are no longer rewritten every call; the whole
+    // src/scale scratch starts finite-zero so a first-use dummy row cannot be NaN.
+    p->q.memset(b.src, 0, max_rows * (size_t)K);
+    p->q.memset(b.ssc, 0, max_rows * (size_t)ng * 2);
+    p->q.memset(b.xsr, 0, max_rows * (size_t)ng * 2);
+    p->q.memset(b.meta_e, 0, (size_t)meta_cap * 4);
+    p->q.memset(b.meta_start, 0, (size_t)meta_cap * 4);
+    p->q.memset(b.meta_count, 0, (size_t)meta_cap * 4);
+    p->q.wait();
+    p->batch_h_meta_e.assign((size_t)meta_cap, -1);
+    p->batch_h_meta_start.assign((size_t)meta_cap, 0);
+    p->batch_h_meta_count.assign((size_t)meta_cap, 0);
+    b.ok = true;
+    p->bpool = b;
+    return true;
+}
+
+bool dnnl_gemm::u4_batch_acquire(int B, int M, int K, int N2, size_t w_stride, u4_batch_bufs & out) {
+    impl::batch_pool_t & bp = p->bpool;
+    if (!bp.ok || K != bp.K || N2 != bp.N2 || B <= 0 || M <= 0 || w_stride == 0) {
+        return false;
+    }
+    const int ng = bp.ng;
+    if ((size_t)B * (size_t)M > bp.max_rows || (size_t)B > bp.max_wsc_b) {
+        return false;
+    }
+    if (w_stride == bp.V) {
+        if ((size_t)B > bp.max_wvals_b) {
+            return false;
+        }
+    } else if (w_stride != bp.V + 2 * bp.step_bytes) {
+        return false;
+    }
+    impl::batch_u4_key key{B, M, K, N2, w_stride};
     auto it = p->batch_u4.find(key);
     if (it == p->batch_u4.end()) {
         impl::batch_u4_entry e;
@@ -2032,54 +2156,34 @@ bool dnnl_gemm::u4_batch_scratch(int B, int M, int K, int N2, u4_batch_bufs & ou
         e.K = K;
         e.N2 = N2;
         e.ng = ng;
-        e.src = p->dev_alloc<int8_t>((size_t)B * M * K);
-        e.ssc = p->dev_alloc<uint16_t>((size_t)B * M * ng);
-        e.xsr = p->dev_alloc<uint16_t>((size_t)B * M * ng);
-        e.wsc = p->dev_alloc<uint16_t>((size_t)B * ng * N2);
-        e.woff = p->dev_alloc<uint16_t>((size_t)B * ng * N2);
-        e.dst = p->dev_alloc<float>((size_t)B * M * N2);
-        if (!e.src || !e.ssc || !e.xsr || !e.wsc || !e.woff || !e.dst) {
-            return false;
-        }
+        e.w_stride = w_stride;
         try {
             auto smd = memory::desc({B, M, K}, memory::data_type::s8, memory::format_tag::abc);
-            // values are [2N][K/2] = [N2][K/2] per expert, then scales/off;
-            // batch stride is in u4 elements (plane_bytes * 2).
-            const size_t plane_bytes = (size_t)N2 * (size_t)(K / 2) + 4u * (size_t)ng * (size_t)N2;
-            memory::dims wstr = {(memory::dim)(plane_bytes * 2), 1, (memory::dim)K};
+            // batch stride is in u4 elements (two per byte)
+            memory::dims wstr = {(memory::dim)(w_stride * 2), 1, (memory::dim)K};
             auto wmd = memory::desc({B, K, N2}, memory::data_type::u4, wstr);
             auto dmd = memory::desc({B, M, N2}, memory::data_type::f32, memory::format_tag::abc);
             primitive_attr attr;
             dnnl_fpmath(attr);
+            const int G = kW4Group;
             attr.set_scales(DNNL_ARG_WEIGHTS, 7, {G, 1}, memory::data_type::f16);
             attr.set_scales(DNNL_ARG_SRC, 7, {1, G}, memory::data_type::f16);
             e.prim = matmul(matmul::primitive_desc(p->eng, smd, wmd, dmd, attr));
-            e.sm = sycl_interop::make_memory(smd, p->eng, sycl_interop::memory_kind::usm, e.src);
-            e.wm = sycl_interop::make_memory(wmd, p->eng, sycl_interop::memory_kind::usm, e.src);
-            e.dm = sycl_interop::make_memory(dmd, p->eng, sycl_interop::memory_kind::usm, e.dst);
+            e.sm = sycl_interop::make_memory(smd, p->eng, sycl_interop::memory_kind::usm, (void *)bp.src);
+            e.wm = sycl_interop::make_memory(wmd, p->eng, sycl_interop::memory_kind::usm, (void *)bp.wvals);
+            e.dm = sycl_interop::make_memory(dmd, p->eng, sycl_interop::memory_kind::usm, (void *)bp.dst);
             e.wsm = sycl_interop::make_memory(
                 memory::desc({B, ng, N2}, memory::data_type::f16, memory::format_tag::abc), p->eng,
-                sycl_interop::memory_kind::usm, e.wsc);
+                sycl_interop::memory_kind::usm, (void *)bp.wsc);
             e.ssm = sycl_interop::make_memory(
                 memory::desc({B, M, ng}, memory::data_type::f16, memory::format_tag::abc), p->eng,
-                sycl_interop::memory_kind::usm, e.ssc);
-            // offset correction: [B,M,ng] f16 x [B,ng,N2] f16 summed into dst
-            auto csmd = memory::desc({B, M, ng}, memory::data_type::f16, memory::format_tag::abc);
-            auto cwmd = memory::desc({B, ng, N2}, memory::data_type::f16, memory::format_tag::abc);
-            primitive_attr cattr;
-            post_ops cop;
-            cop.append_sum(1.0f);
-            cattr.set_post_ops(cop);
-            e.cprim = matmul(matmul::primitive_desc(p->eng, csmd, cwmd, dmd, cattr));
-            e.csm = sycl_interop::make_memory(csmd, p->eng, sycl_interop::memory_kind::usm, e.xsr);
-            e.cwm = sycl_interop::make_memory(cwmd, p->eng, sycl_interop::memory_kind::usm, e.woff);
-            e.cdm = sycl_interop::make_memory(dmd, p->eng, sycl_interop::memory_kind::usm, e.dst);
+                sycl_interop::memory_kind::usm, (void *)bp.ssc);
             e.ok = true;
         } catch (const std::exception & ex) {
-            si::logf("[dnnl] batched u4 prim B=%d M=%d K=%d N2=%d failed: %s\n", B, M, K, N2, ex.what());
+            si::logf("[dnnl] batched u4 prim B=%d M=%d K=%d N2=%d stride=%zu failed: %s\n", B, M, K, N2,
+                     w_stride, ex.what());
         }
-        auto ins = p->batch_u4.emplace(key, std::move(e));
-        it = ins.first;
+        it = p->batch_u4.emplace(key, std::move(e)).first;
     }
     impl::batch_u4_entry & e = it->second;
     if (!e.ok) {
@@ -2090,38 +2194,52 @@ bool dnnl_gemm::u4_batch_scratch(int B, int M, int K, int N2, u4_batch_bufs & ou
     out.K = K;
     out.N2 = N2;
     out.ng = ng;
-    out.src = e.src;
-    out.ssc = e.ssc;
-    out.xsr = e.xsr;
-    out.wsc = e.wsc;
-    out.woff = e.woff;
-    out.dst = e.dst;
+    out.w_stride = w_stride;
+    out.src = bp.src;
+    out.ssc = bp.ssc;
+    out.xsr = bp.xsr;
+    out.wsc = bp.wsc;
+    out.wvals = bp.wvals;
+    out.dst = bp.dst;
+    out.prow = bp.prow;
+    out.meta_e = bp.meta_e;
+    out.meta_start = bp.meta_start;
+    out.meta_count = bp.meta_count;
+    out.h_meta_e = p->batch_h_meta_e.data();
+    out.h_meta_start = p->batch_h_meta_start.data();
+    out.h_meta_count = p->batch_h_meta_count.data();
+    out.meta_cap = bp.meta_cap;
     return true;
 }
 
-bool dnnl_gemm::gemm_w4_batch(const void * bank, size_t plane_bytes, const u4_batch_bufs & b) {
+bool dnnl_gemm::gemm_w4_batch(const void * wbase, const u4_batch_bufs & b) {
     dnnl_capture_guard();
-    const uint64_t key = impl::bkey(b.B, b.M, b.K, b.N2);
+    impl::batch_pool_t & bp = p->bpool;
+    if (!bp.ok || !wbase || b.B <= 0 || b.M <= 0 || b.K != bp.K || b.N2 != bp.N2 || b.ng != bp.ng) {
+        return false;
+    }
+    impl::batch_u4_key key{b.B, b.M, b.K, b.N2, b.w_stride};
     auto it = p->batch_u4.find(key);
     if (it == p->batch_u4.end() || !it->second.ok) {
         return false;
     }
     impl::batch_u4_entry & e = it->second;
-    if (b.src != e.src || b.ssc != e.ssc || b.xsr != e.xsr || b.wsc != e.wsc || b.woff != e.woff
-        || b.dst != e.dst || !bank) {
+    if (b.src != bp.src || b.ssc != bp.ssc || b.xsr != bp.xsr || b.wsc != bp.wsc || b.wvals != bp.wvals
+        || b.dst != bp.dst || b.prow != bp.prow || e.w_stride != b.w_stride) {
         return false;
     }
-    const size_t expected = (size_t)b.N2 * (size_t)(b.K / 2) + 4u * (size_t)e.ng * (size_t)b.N2;
-    if (plane_bytes != expected) {
+    if ((size_t)b.B * (size_t)b.M > bp.max_rows) {
         return false;
     }
-    e.wm.set_data_handle(const_cast<void *>(bank));
+    if (b.w_stride == bp.V && wbase != (const void *)bp.wvals) {
+        return false;
+    }
+    e.wm.set_data_handle(const_cast<void *>(wbase));
     e.prim.execute(p->st, {{DNNL_ARG_SRC, e.sm},
                            {DNNL_ARG_WEIGHTS, e.wm},
                            {DNNL_ARG_DST, e.dm},
                            {DNNL_ARG_ATTR_SCALES | DNNL_ARG_WEIGHTS, e.wsm},
                            {DNNL_ARG_ATTR_SCALES | DNNL_ARG_SRC, e.ssm}});
-    e.cprim.execute(p->st, {{DNNL_ARG_SRC, e.csm}, {DNNL_ARG_WEIGHTS, e.cwm}, {DNNL_ARG_DST, e.cdm}});
     return true;
 }
 

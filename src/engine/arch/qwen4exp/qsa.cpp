@@ -1130,7 +1130,7 @@ void engine::qsa_devattn_ensure(int dev) {
     // and prefill, so the compact pool is dead device scratch there).
     // The staged selector/attention is tiled at kQsaSelRows rows (one tile of
     // ids live); the per-layer path runs the whole chunk at once, as e757018.
-    const int id_rows = q4x_.qsa.pf_staged ? kQsaSelRows : ntok_max;
+    const int id_rows = std::max(q4x_.qsa.pf_staged ? kQsaSelRows : ntok_max, wave);
     d.dsel = (int32_t *)dev_alloc_on(dev, (size_t)id_rows * (size_t)cap * sizeof(int32_t));
     d.dcounts = (int32_t *)dev_alloc_on(dev, (size_t)id_rows * sizeof(int32_t));
     d.tab = (int32_t *)dev_alloc_on(dev, pool_blocks * sizeof(int32_t));

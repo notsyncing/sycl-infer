@@ -1189,16 +1189,33 @@ bool moe_q6_dp4a_launch(sycl::queue & q, const void * bank, size_t slot_stride,
 // shares the staged activation and writes silu(gate)*up directly (same per-group
 // arithmetic as moe_grp_u4_launch/moe_grp_cb4_launch).  `cb4` selects the IQ4_XS
 // codebook expansion; returns false for an unsupported tile geometry.
-// Batched u4 expert gate/up pack/scatter (moe_batch.cpp): the [B][M] padded
-// batched oneDNN GEMM reads packed activation/scales/step planes; pack also
-// copies the bank's per-expert step/off planes to the contiguous batched
-// layout.  scatter applies silu(gate)*up to active pair rows.
-bool moe_batch_pack_launch(sycl::queue & q, const uint8_t * bank, size_t plane_bytes, const int8_t * xq,
-                           const uint16_t * asa, const float * xs, const int32_t * off, const int32_t * pair,
-                           int n_expert, int top_k, int K, int N, int M, int8_t * src, uint16_t * ssc,
-                           uint16_t * xsr, uint16_t * wsc, uint16_t * woff);
-void moe_batch_scatter_launch(sycl::queue & q, const float * dst, const int32_t * off, const int32_t * pair,
-                              int n_expert, int M, int N, float * h, int h_stride);
+// Batched u4 expert gate/up support (moe_batch.cpp), used by the skew-robust
+// bucketed oneDNN path.  All three operate on the bank's 32-value-group layout
+// (PF_W4_GROUP=32).
+//   copy: for each batch slot j, expert e = meta_e ? meta_e[j] : j (skip dummy
+//         meta_e<0; direct mode with meta_e=null skips off-inactive experts)
+//         copies the [ng][N2] f16 step plane to wsc[j] and, when wvals is
+//         non-null, the [N2][K/2] u4 value plane to wvals[j].
+//   pack: fills the active [B][M] activation rows (src/ssc/xsr) and writes the
+//         pair-id map prow for every row (-1 for padding; padded src/scale rows
+//         are left untouched because the pool starts zeroed and oneDNN rows are
+//         independent).  meta_start/meta_count select the CSR slice of each
+//         batch item; when both are null direct mode uses the batch index as
+//         expert and min(off[e+1]-off[e], M) rows.
+//   epilogue: adds the f16 offset correction `sum_g xsr[row,g]*off[e,g,n]` (off
+//         read straight from the bank) to the f32 gate/up matmul output and
+//         writes silu(gate)*up to h[prow[row]].
+bool moe_batch_copy_launch(sycl::queue & q, const uint8_t * bank, size_t plane_bytes,
+                           const int32_t * meta_e, const int32_t * meta_count, const int32_t * off,
+                           int B, int K, int N2, uint8_t * wvals, uint16_t * wsc);
+bool moe_batch_pack_launch(sycl::queue & q, const int8_t * xq, const uint16_t * asa, const float * xs,
+                           const int32_t * off, const int32_t * pair, const int32_t * meta_start,
+                           const int32_t * meta_count, int B, int M, int K, int top_k, int8_t * src,
+                           uint16_t * ssc, uint16_t * xsr, int32_t * prow);
+bool moe_batch_epilogue_launch(sycl::queue & q, const float * dst, const uint16_t * xsr,
+                               const uint8_t * bank, size_t plane_bytes, const int32_t * meta_e,
+                               const int32_t * prow, int B, int M, int K, int N, float * h,
+                               int h_stride);
 bool moe_grp_u4_fused_launch(sycl::queue & q, const uint8_t * bank, size_t plane_bytes,
                              const int32_t * off, const int32_t * pair, const int32_t * active,
                              const int32_t * n_active, int n_act_max, const int8_t * xq,
@@ -1377,6 +1394,16 @@ bool moe_dpas_gate_up_layer_launch(sycl::queue & q, const uint8_t * bank_g, size
                                    const int32_t * off_h, int nact_h, const int32_t * pair_dev,
                                    const int8_t * tok_xq, const uint16_t * tok_asa, const float * tok_xs, float * h,
                                    int h_stride, int rows_total, int K, int N, int np, int top_k);
+// A770 256-GRF OpenCL-C DPAS grouped-u4 gate/up over the embedded acm-g10
+// zebin (moe_dpas_ocl.cpp): loads the module into the SYCL queue's native L0
+// context, packs AP/asaT/axT and the per-layer tile table, launches the kernel
+// through a SYCL-wrapped kernel, then silu-scatters into h.
+bool moe_dpas_ocl_gate_up_layer_launch(sycl::queue & q, const uint8_t * bank_g, size_t gp,
+                                       const int32_t * off_dev, int n_expert, const int32_t * pair_dev,
+                                       const int8_t * tok_xq, const uint16_t * tok_asa,
+                                       const float * tok_xs, float * gu, float * h, int h_stride,
+                                       int rows_total, int K, int N, int np, int top_k, bool cb4);
+void moe_dpas_ocl_release(sycl::queue & q);
 bool moe_dpas_gate_up_cb4_layer_launch(sycl::queue & q, const uint8_t * bank_g, size_t gp,
                                        const int32_t * active_h, const int32_t * off_h, int nact_h,
                                        const int32_t * pair_dev, const int8_t * tok_xq,

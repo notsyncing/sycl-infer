@@ -77,6 +77,7 @@ const profile & unknown_profile() {
         u.decode.vfy_hc_up = 0;
         u.decode.verify_sg = 8;
         u.moe.vfy_gu_ord = 0;
+        u.moe.dpas_ocl = 0;
         u.moe.q5_dp4a = 0;
         u.moe.q5_dp4a_bm = 32;
         u.moe.q5_dp4a_bn = 256;

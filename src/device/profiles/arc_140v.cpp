@@ -208,6 +208,7 @@ static const profile arc_140v = {
         // raw, and the down segment 377 -> 194-210 ms.  The use site still
         // checks has_dpas_for_queue() (Xe2 advertises XMX).
         .dpas_expert = 1,
+        .dpas_ocl = 0,
         // MEASURED Xe2 gate/up tile (moe_tiled.cpp): BM=64 x BN=512 measures
         // 0.911 T-MAC/s against 0.734 at BN=256.  It needs 73.5 KB SLM and
         // 1024 threads, so the launcher keeps the compile-time SI_MOE_TILED_WIDE

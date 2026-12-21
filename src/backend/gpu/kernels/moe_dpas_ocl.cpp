@@ -1,0 +1,518 @@
+// A770 (Xe-HPG, 256-GRF) grouped u4/cb4 expert gate/up GEMM via embedded
+// OpenCL-built Level Zero zebins.  Four variants are embedded (u4/cb4 x
+// MT2/NT4/W4 pipe and MT4/NT4/W16 no-pipe).  Per layer a device plan-builder
+// reads the engine's A.off/A.pair CSR arrays directly (no D2H), assigns one
+// shared aligned AP row layout, fills hot (>=32 rows -> MT4) / cold (MT2)
+// tile tables and src_row; pack kernels build AP/asaT/axT; one or two wrapped
+// L0 kernels write gu; then a silu-scatter kernel writes A.h.
+#include <sycl/sycl.hpp>
+#include <sycl/ext/oneapi/backend/level_zero.hpp>
+#include <sycl/ext/oneapi/experimental/raw_kernel_arg.hpp>
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <vector>
+
+#include "common/env.h"
+#include "device/device_profile.h"
+#include "kernels.h"
+#include "log.h"
+#include "moe_dpas_ocl_zebin_cb4_mt2.h"
+#include "moe_dpas_ocl_zebin_cb4_mt4.h"
+#include "moe_dpas_ocl_zebin_mt2.h"
+#include "moe_dpas_ocl_zebin_mt4.h"
+
+#ifdef SI_HAVE_DPAS_OCL
+#include <level_zero/ze_api.h>
+#endif
+
+namespace si {
+#ifdef SI_HAVE_DPAS_OCL
+namespace {
+
+struct kernel_slot {
+    ze_module_handle_t mod = nullptr;
+    ze_kernel_handle_t zk = nullptr;
+    std::unique_ptr<sycl::kernel> sk;
+    int w_threads = 0;
+    bool loaded = false;
+};
+
+struct plan_buf {
+    int32_t *te = nullptr, *tap = nullptr, *tor = nullptr, *tv = nullptr;
+    size_t cap = 0;
+};
+
+struct ocl_queue_state {
+    kernel_slot k[4]; // 0 mt2-u4, 1 mt4-u4, 2 mt2-cb4, 3 mt4-cb4
+    uint8_t *ap = nullptr;
+    size_t ap_cap = 0;
+    float *asaT = nullptr, *axT = nullptr;
+    size_t asa_cap = 0;
+    int32_t *src_row = nullptr;
+    size_t src_row_cap = 0;
+    int32_t *cfg_c = nullptr, *cfg_h = nullptr;
+    size_t cfg_cap = 0;
+    plan_buf p2, p4;
+    bool failed = false;
+};
+
+std::map<const sycl::queue *, std::unique_ptr<ocl_queue_state>> g_states;
+std::mutex g_mu;
+
+template <typename T>
+bool ensure_dev(sycl::queue &q, T *&p, size_t &cap, size_t need) {
+    if (need <= cap) return true;
+    if (p) {
+        q.wait();
+        sycl::free(p, q);
+        p = nullptr;
+        cap = 0;
+    }
+    if (need == 0) return true;
+    if (need > (SIZE_MAX / sizeof(T))) return false;
+    p = (T *)sycl::malloc_device(need * sizeof(T), q);
+    if (!p) return false;
+    cap = need;
+    return true;
+}
+
+bool load_kernel(sycl::queue &q, kernel_slot &slot, const unsigned char *bin, size_t bsz,
+                 int w_threads, const char *tag) {
+    if (bsz == 0) return false;
+    ze_module_handle_t mod = nullptr;
+    ze_kernel_handle_t zk = nullptr;
+    try {
+        ze_context_handle_t zctx =
+            sycl::get_native<sycl::backend::ext_oneapi_level_zero>(q.get_context());
+        ze_device_handle_t zdev =
+            sycl::get_native<sycl::backend::ext_oneapi_level_zero>(q.get_device());
+        ze_module_desc_t md{};
+        md.stype = ZE_STRUCTURE_TYPE_MODULE_DESC;
+        md.pNext = nullptr;
+        md.format = ZE_MODULE_FORMAT_NATIVE;
+        md.inputSize = bsz;
+        md.pInputModule = bin;
+        md.pBuildFlags = "";
+        ze_result_t mr = zeModuleCreate(zctx, zdev, &md, &mod, nullptr);
+        if (mr != ZE_RESULT_SUCCESS) {
+            si::logf("[dpas-ocl] %s zeModuleCreate 0x%x - variant unavailable\n", tag, (unsigned)mr);
+            return false;
+        }
+        ze_kernel_desc_t kd{};
+        kd.stype = ZE_STRUCTURE_TYPE_KERNEL_DESC;
+        kd.pNext = nullptr;
+        kd.pKernelName = "gemm_gu_u4";
+        mr = zeKernelCreate(mod, &kd, &zk);
+        if (mr != ZE_RESULT_SUCCESS) {
+            si::logf("[dpas-ocl] %s zeKernelCreate 0x%x - variant unavailable\n", tag, (unsigned)mr);
+            zeModuleDestroy(mod);
+            return false;
+        }
+        zeKernelSetGroupSize(zk, (uint32_t)w_threads, 1, 1);
+        auto kb = sycl::make_kernel_bundle<sycl::backend::ext_oneapi_level_zero,
+                                           sycl::bundle_state::executable>(
+            sycl::backend_input_t<sycl::backend::ext_oneapi_level_zero,
+                                  sycl::kernel_bundle<sycl::bundle_state::executable>>{
+                mod, sycl::ext::oneapi::level_zero::ownership::keep},
+            q.get_context());
+        auto sk = sycl::make_kernel<sycl::backend::ext_oneapi_level_zero>(
+            sycl::backend_input_t<sycl::backend::ext_oneapi_level_zero, sycl::kernel>{
+                kb, zk, sycl::ext::oneapi::level_zero::ownership::keep},
+            q.get_context());
+        slot.mod = mod;
+        slot.zk = zk;
+        slot.sk = std::make_unique<sycl::kernel>(std::move(sk));
+        slot.w_threads = w_threads;
+        slot.loaded = true;
+        return true;
+    } catch (const std::exception &e) {
+        si::logf("[dpas-ocl] %s interop failed: %s\n", tag, e.what());
+        if (zk) zeKernelDestroy(zk);
+        if (mod) zeModuleDestroy(mod);
+        return false;
+    }
+}
+
+void destroy_slot(kernel_slot &slot) {
+    slot.sk.reset();
+    if (slot.zk) zeKernelDestroy(slot.zk);
+    if (slot.mod) zeModuleDestroy(slot.mod);
+    slot.zk = nullptr;
+    slot.mod = nullptr;
+    slot.loaded = false;
+}
+
+ocl_queue_state *get_state(sycl::queue &q) {
+    auto it = g_states.find(&q);
+    if (it != g_states.end()) return it->second->failed ? nullptr : it->second.get();
+    auto st = std::make_unique<ocl_queue_state>();
+    if (std::strcmp(si::dev::for_queue(q).key, "arc_a770") != 0 ||
+        q.get_device().get_backend() != sycl::backend::ext_oneapi_level_zero) {
+        st->failed = true;
+        auto *raw = st.get();
+        g_states.emplace(&q, std::move(st));
+        return raw->failed ? nullptr : raw;
+    }
+    load_kernel(q, st->k[0], moe_dpas_ocl_zebin_mt2::kZebin, moe_dpas_ocl_zebin_mt2::kZebinSize,
+                32, "mt2-u4");
+    load_kernel(q, st->k[1], moe_dpas_ocl_zebin_mt4::kZebin, moe_dpas_ocl_zebin_mt4::kZebinSize,
+                128, "mt4-u4");
+    load_kernel(q, st->k[2], moe_dpas_ocl_zebin_cb4_mt2::kZebin,
+                moe_dpas_ocl_zebin_cb4_mt2::kZebinSize, 32, "mt2-cb4");
+    load_kernel(q, st->k[3], moe_dpas_ocl_zebin_cb4_mt4::kZebin,
+                moe_dpas_ocl_zebin_cb4_mt4::kZebinSize, 128, "mt4-cb4");
+    auto *raw = st.get();
+    g_states.emplace(&q, std::move(st));
+    return raw;
+}
+
+bool ensure_plan(sycl::queue &q, plan_buf &p, size_t n) {
+    if (n <= p.cap) return true;
+    auto fr = [&](int32_t *x) {
+        if (x) {
+            q.wait();
+            sycl::free(x, q);
+        }
+    };
+    fr(p.te); fr(p.tap); fr(p.tor); fr(p.tv);
+    p.te = p.tap = p.tor = p.tv = nullptr;
+    p.cap = 0;
+    p.te = (int32_t *)sycl::malloc_device(n * sizeof(int32_t), q);
+    p.tap = (int32_t *)sycl::malloc_device(n * sizeof(int32_t), q);
+    p.tor = (int32_t *)sycl::malloc_device(n * sizeof(int32_t), q);
+    p.tv = (int32_t *)sycl::malloc_device(n * sizeof(int32_t), q);
+    if (!p.te || !p.tap || !p.tor || !p.tv) return false;
+    p.cap = n;
+    return true;
+}
+
+void submit_plan(sycl::queue &q, const kernel_slot &slot, const plan_buf &db, int32_t *cfg,
+                 int max_tiles, int nx, const void *bank, uint64_t gp, void *ap, void *asa,
+                 void *ax, void *gu, int K, int N2, int ng) {
+    if (max_tiles <= 0) return;
+    const int w = slot.w_threads;
+    const int nsub = w / 8;
+    const int ntasks = max_tiles * nx;
+    const int nwg = (ntasks + nsub - 1) / nsub;
+    void *p_bank = (void *)bank;
+    void *p_ap = ap, *p_asa = asa, *p_ax = ax;
+    void *p_te = db.te, *p_tap = db.tap, *p_tor = db.tor, *p_tv = db.tv;
+    void *p_c = gu;
+    void *p_cfg = cfg;
+    uint64_t gpu = gp;
+    int32_t iK = K, iN2 = N2, ing = ng, inx = nx;
+    const sycl::kernel &sk = *slot.sk;
+    q.submit([&](sycl::handler &hd) {
+        int idx = 0;
+        auto reg = [&](const void *p, size_t sz) {
+            hd.set_arg(idx++, sycl::ext::oneapi::experimental::raw_kernel_arg(p, sz));
+        };
+        reg(&p_bank, sizeof(p_bank));
+        reg(&gpu, sizeof(gpu));
+        reg(&p_ap, sizeof(p_ap));
+        reg(&p_asa, sizeof(p_asa));
+        reg(&p_ax, sizeof(p_ax));
+        reg(&p_te, sizeof(p_te));
+        reg(&p_tap, sizeof(p_tap));
+        reg(&p_tor, sizeof(p_tor));
+        reg(&p_tv, sizeof(p_tv));
+        reg(&p_c, sizeof(p_c));
+        reg(&p_cfg, sizeof(p_cfg));
+        reg(&iK, sizeof(iK));
+        reg(&iN2, sizeof(iN2));
+        reg(&ing, sizeof(ing));
+        reg(&inx, sizeof(inx));
+        hd.parallel_for(sycl::nd_range<1>((size_t)nwg * (size_t)w, (size_t)w), sk);
+    });
+}
+
+} // namespace
+
+void moe_dpas_ocl_release(sycl::queue &q) {
+    std::lock_guard<std::mutex> lk(g_mu);
+    auto it = g_states.find(&q);
+    if (it == g_states.end()) return;
+    ocl_queue_state &st = *it->second;
+    q.wait();
+    for (auto &slot : st.k) destroy_slot(slot);
+    auto fr = [&](auto *p) { if (p) sycl::free(p, q); };
+    fr(st.ap); fr(st.asaT); fr(st.axT); fr(st.src_row); fr(st.cfg_c); fr(st.cfg_h);
+    for (plan_buf *pb : {&st.p2, &st.p4}) {
+        fr(pb->te); fr(pb->tap); fr(pb->tor); fr(pb->tv);
+    }
+    g_states.erase(it);
+}
+
+bool moe_dpas_ocl_gate_up_layer_launch(sycl::queue &q, const uint8_t *bank_g, size_t gp,
+                                       const int32_t *off_dev, int n_expert, const int32_t *pair_dev,
+                                       const int8_t *tok_xq, const uint16_t *tok_asa,
+                                       const float *tok_xs, float *gu, float *h, int h_stride,
+                                       int rows_total, int K, int N, int np, int top_k, bool cb4) {
+    (void)rows_total;
+    if (!bank_g || !gp || !off_dev || n_expert <= 0 || n_expert > 256 || !pair_dev || !tok_xq ||
+        !tok_asa || !tok_xs || !gu || !h || np <= 0 || K <= 0 || N <= 0 || (K % 32) != 0 ||
+        (N % 16) != 0 || top_k <= 0 || h_stride < N) {
+        return false;
+    }
+    const int N2 = 2 * N;
+    const int ng = K / 32;
+    const int nx = N2 / 32;
+    const int nE = n_expert;
+
+    std::lock_guard<std::mutex> lk(g_mu);
+    ocl_queue_state *st = get_state(q);
+    if (!st) return false;
+    const kernel_slot *cold = cb4 ? &st->k[2] : &st->k[0];
+    const kernel_slot *hot = cb4 ? &st->k[3] : &st->k[1];
+    const bool have_cold = cold->loaded, have_hot = hot->loaded;
+    if (!have_cold && !have_hot) return false;
+    const char *cb4_env = si::env::str("PF_Q4_DPAS_OCL_CB4");
+    if (cb4 && cb4_env && std::atoi(cb4_env) == 0) return false;
+    const char *mix_env = si::env::str("PF_Q4_DPAS_OCL_MIX");
+    const bool mix_on = !(mix_env && std::atoi(mix_env) == 0);
+    int mode = (have_cold && have_hot) ? 0 : (have_cold ? 1 : 2); // split / all cold / all hot
+    if (!mix_on && have_cold) mode = 1;
+
+    const int cap_rows = np + 7 * nE + 32; // max sum(align8(pe)) + 32-row pad
+    const int max_tc = np / 16 + nE + 2;
+    const int max_th = np / 32 + nE + 2;
+    const size_t ap_need = (size_t)K * (size_t)cap_rows;
+    const size_t asa_need = (size_t)ng * (size_t)cap_rows;
+    if (!ensure_dev(q, st->ap, st->ap_cap, ap_need)) return false;
+    if (st->asa_cap < asa_need) {
+        if (st->asaT || st->axT) {
+            q.wait();
+            if (st->asaT) sycl::free(st->asaT, q);
+            if (st->axT) sycl::free(st->axT, q);
+            st->asaT = st->axT = nullptr;
+            st->asa_cap = 0;
+        }
+        st->asaT = (float *)sycl::malloc_device(asa_need * sizeof(float), q);
+        st->axT = (float *)sycl::malloc_device(asa_need * sizeof(float), q);
+        if (!st->asaT || !st->axT) return false;
+        st->asa_cap = asa_need;
+    }
+    if (!ensure_dev(q, st->src_row, st->src_row_cap, (size_t)cap_rows)) return false;
+    if (st->cfg_cap < 2) {
+        if (st->cfg_c) { q.wait(); sycl::free(st->cfg_c, q); }
+        if (st->cfg_h) { q.wait(); sycl::free(st->cfg_h, q); }
+        st->cfg_c = (int32_t *)sycl::malloc_device(2 * sizeof(int32_t), q);
+        st->cfg_h = (int32_t *)sycl::malloc_device(2 * sizeof(int32_t), q);
+        st->cfg_cap = (st->cfg_c && st->cfg_h) ? 2 : 0;
+        if (!st->cfg_cap) return false;
+    }
+    if (mode != 2 && !ensure_plan(q, st->p2, (size_t)max_tc)) return false;
+    if (mode != 1 && !ensure_plan(q, st->p4, (size_t)max_th)) return false;
+
+    int32_t *src_row = st->src_row;
+    int32_t *cfg_c = st->cfg_c, *cfg_h = st->cfg_h;
+    int32_t *c_te = st->p2.te, *c_tap = st->p2.tap, *c_tor = st->p2.tor, *c_tv = st->p2.tv;
+    int32_t *h_te = st->p4.te, *h_tap = st->p4.tap, *h_tor = st->p4.tor, *h_tv = st->p4.tv;
+    const int32_t *offd = off_dev, *paird = pair_dev;
+    const int topk = top_k, npx = np, mode_ = mode, nE_ = nE;
+
+    // Build per-layer expert/tile plan on device: one 256-thread workgroup,
+    // thread e owns expert e; prefix sums serial on thread 0 (<256 entries).
+    q.submit([&](sycl::handler &hd) {
+        sycl::local_accessor<int32_t, 1> lpe(sycl::range<1>(256), hd);
+        sycl::local_accessor<int32_t, 1> lpad(sycl::range<1>(256), hd);
+        sycl::local_accessor<int32_t, 1> lap0(sycl::range<1>(256), hd);
+        sycl::local_accessor<int32_t, 1> lntc(sycl::range<1>(256), hd);
+        sycl::local_accessor<int32_t, 1> lnth(sycl::range<1>(256), hd);
+        sycl::local_accessor<int32_t, 1> lcoff(sycl::range<1>(256), hd);
+        sycl::local_accessor<int32_t, 1> lhoff(sycl::range<1>(256), hd);
+        hd.parallel_for(sycl::nd_range<1>(256, 256), [=](sycl::nd_item<1> it) {
+            const int tid = (int)it.get_local_id(0);
+            int pe = 0, pad = 0, nc = 0, nh = 0;
+            if (tid < nE_) {
+                int p0 = offd[tid], p1 = offd[tid + 1];
+                p0 = std::max(0, std::min(npx, p0));
+                p1 = std::max(p0, std::min(npx, p1));
+                pe = p1 - p0;
+                pad = (pe + 7) & ~7;
+                if (pe > 0) {
+                    if (mode_ == 1) nc = (pe + 15) / 16;
+                    else if (mode_ == 2) nh = (pe + 31) / 32;
+                    else if (pe >= 32) nh = (pe + 31) / 32;
+                    else nc = (pe + 15) / 16;
+                }
+            }
+            lpe[tid] = pe;
+            lpad[tid] = pad;
+            lntc[tid] = nc;
+            lnth[tid] = nh;
+            sycl::group_barrier(it.get_group());
+            if (tid == 0) {
+                int ap = 0, tc = 0, th = 0;
+                for (int e = 0; e < nE_; e++) {
+                    lap0[e] = ap;
+                    lcoff[e] = tc;
+                    lhoff[e] = th;
+                    ap += lpad[e];
+                    tc += lntc[e];
+                    th += lnth[e];
+                }
+                const int Ms = ap + 32;
+                cfg_c[0] = Ms;
+                cfg_c[1] = tc;
+                cfg_h[0] = Ms;
+                cfg_h[1] = th;
+                for (int r = ap; r < Ms; r++) src_row[r] = -1;
+            }
+            sycl::group_barrier(it.get_group());
+            if (tid < nE_) {
+                pe = lpe[tid];
+                if (pe <= 0) return;
+                int p0 = offd[tid], p1 = offd[tid + 1];
+                p0 = std::max(0, std::min(npx, p0));
+                p1 = std::max(p0, std::min(npx, p1));
+                pad = lpad[tid];
+                const int ap0 = lap0[tid];
+                for (int r = 0; r < pad; r++) {
+                    int s = -1;
+                    if (r < pe) s = paird[p0 + r] / topk;
+                    src_row[ap0 + r] = s;
+                }
+                if (lnth[tid] > 0) {
+                    const int ntl = lnth[tid];
+                    int t = lhoff[tid];
+                    for (int rt = 0; rt < ntl; rt++, t++) {
+                        h_te[t] = tid;
+                        h_tap[t] = ap0 + rt * 32;
+                        h_tor[t] = p0 + rt * 32;
+                        h_tv[t] = std::min(32, pe - rt * 32);
+                    }
+                } else if (lntc[tid] > 0) {
+                    const int ntl = lntc[tid];
+                    int t = lcoff[tid];
+                    for (int rt = 0; rt < ntl; rt++, t++) {
+                        c_te[t] = tid;
+                        c_tap[t] = ap0 + rt * 16;
+                        c_tor[t] = p0 + rt * 16;
+                        c_tv[t] = std::min(16, pe - rt * 16);
+                    }
+                }
+            }
+        });
+    });
+    if (!q.is_in_order()) q.wait();
+
+    const int8_t *src_xq = tok_xq;
+    const uint16_t *src_asa = tok_asa;
+    const float *src_xs = tok_xs;
+    uint8_t *ap_d = st->ap;
+    float *asa_d = st->asaT;
+    float *ax_d = st->axT;
+    const int K_ = K, ng_ = ng, MsMax = cap_rows;
+    // Pack AP and (for the first ng y-slices) asaT/axT in one launch.
+    q.parallel_for(sycl::range<2>((size_t)((MsMax + 3) / 4), (size_t)(K_ / 4)), [=](sycl::id<2> id) {
+        const int Ms = cfg_c[0];
+        const int ap0 = (int)id[0] * 4;
+        if (ap0 >= Ms) return;
+        const int k4 = (int)id[1];
+        int srow[4];
+#pragma unroll
+        for (int r = 0; r < 4; r++) {
+            const int ap = ap0 + r;
+            srow[r] = (ap < Ms) ? src_row[ap] : -1;
+        }
+        uint32_t v[4];
+#pragma unroll
+        for (int r = 0; r < 4; r++) {
+            uint32_t val = 0;
+            if (srow[r] >= 0)
+                val = *reinterpret_cast<const uint32_t *>(
+                    src_xq + (size_t)srow[r] * (size_t)K_ + (size_t)k4 * 4);
+            v[r] = val;
+        }
+        if (ap0 + 4 <= Ms) {
+            *reinterpret_cast<sycl::uint4 *>(
+                ap_d + ((size_t)k4 * (size_t)Ms + (size_t)ap0) * 4) =
+                sycl::uint4(v[0], v[1], v[2], v[3]);
+        } else {
+            for (int r = 0; r < 4; r++) {
+                const int ap = ap0 + r;
+                if (ap < Ms)
+                    *reinterpret_cast<uint32_t *>(
+                        ap_d + ((size_t)k4 * (size_t)Ms + (size_t)ap) * 4) = v[r];
+            }
+        }
+        if (k4 < ng_) {
+            float av[4], xv[4];
+#pragma unroll
+            for (int r = 0; r < 4; r++) {
+                float a = 0.f, x = 0.f;
+                if (srow[r] >= 0) {
+                    a = (float)(reinterpret_cast<const sycl::half *>(src_asa)[
+                        (size_t)srow[r] * ng_ + k4]);
+                    x = a * src_xs[(size_t)srow[r] * ng_ + k4];
+                }
+                av[r] = a;
+                xv[r] = x;
+            }
+            if (ap0 + 4 <= Ms) {
+                *reinterpret_cast<sycl::float4 *>(asa_d + (size_t)k4 * (size_t)Ms + (size_t)ap0) =
+                    sycl::float4(av[0], av[1], av[2], av[3]);
+                *reinterpret_cast<sycl::float4 *>(ax_d + (size_t)k4 * (size_t)Ms + (size_t)ap0) =
+                    sycl::float4(xv[0], xv[1], xv[2], xv[3]);
+            } else {
+                for (int r = 0; r < 4; r++) {
+                    const int ap = ap0 + r;
+                    if (ap < Ms) {
+                        asa_d[(size_t)k4 * (size_t)Ms + (size_t)ap] = av[r];
+                        ax_d[(size_t)k4 * (size_t)Ms + (size_t)ap] = xv[r];
+                    }
+                }
+            }
+        }
+    });
+    if (!q.is_in_order()) q.wait();
+
+    try {
+        if (mode != 2)
+            submit_plan(q, *cold, st->p2, cfg_c, max_tc, nx, bank_g, (uint64_t)gp, st->ap,
+                        st->asaT, st->axT, gu, K, N2, ng);
+        if (mode != 1)
+            submit_plan(q, *hot, st->p4, cfg_h, max_th, nx, bank_g, (uint64_t)gp, st->ap,
+                        st->asaT, st->axT, gu, K, N2, ng);
+    } catch (const std::exception &e) {
+        si::logf("[dpas-ocl] launch failed: %s - fallback\n", e.what());
+        return false;
+    }
+    if (!q.is_in_order()) q.wait();
+
+    const float *gu_d = gu;
+    const int32_t *pair_d = pair_dev;
+    const int N_ = N, N2_ = N2, hs = h_stride;
+    const int rgroups = (np + 7) / 8;
+    q.parallel_for(sycl::range<2>((size_t)rgroups, (size_t)N_), [=](sycl::id<2> id) {
+        const int r0 = (int)id[0] * 8;
+        const int c = (int)id[1];
+#pragma unroll
+        for (int r = 0; r < 8; r++) {
+            const int row = r0 + r;
+            if (row >= np) break;
+            const int pid = pair_d[row];
+            const float gv = gu_d[(size_t)row * (size_t)N2_ + c];
+            const float uv = gu_d[(size_t)row * (size_t)N2_ + N_ + c];
+            h[(size_t)pid * (size_t)hs + c] = (gv / (1.f + sycl::exp(-gv))) * uv;
+        }
+    });
+    return true;
+}
+
+#else
+void moe_dpas_ocl_release(sycl::queue &) {}
+bool moe_dpas_ocl_gate_up_layer_launch(sycl::queue &, const uint8_t *, size_t, const int32_t *,
+                                       int, const int32_t *, const int8_t *, const uint16_t *,
+                                       const float *, float *, float *, int, int, int, int, int,
+                                       int, bool) {
+    return false;
+}
+#endif
+} // namespace si

@@ -205,6 +205,7 @@ static const profile arc_a770 = {
         // The XMX/DPAS routed-expert kernels are the Xe2 (Arc 140V) path; the
         // A770 runs the measured vector grouped/tiled path, so they stay off.
         .dpas_expert = 0,
+        .dpas_ocl = 1,
         // The BN=512 wide tile is a Xe2 shape (and its 73.5 KB SLM image is
         // not in a 64 KB AOT image), so the A770 keeps BN=256.
         .tiled_wide = 0,

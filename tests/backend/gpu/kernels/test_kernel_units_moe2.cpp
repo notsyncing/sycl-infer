@@ -1938,6 +1938,86 @@ static void test_dpas_gate_up_q4(queue & q) {
 }
 
 
+// Opt-in microbenchmark (PF_BENCH_U4_DPAS=1): the fused-u4 bank gate/up DPAS
+// kernel (moe_dpas_gate_up_layer_launch) against the grouped-u4 fused DP4A
+// kernel on the real 35B shape K=2048, N=512 (N2=1024), 256 experts, 4096
+// pairs.  Bank is zero-filled (traffic/schedule only); PF_BENCH_SKEW=1 uses a
+// 24/8-pair split across experts; PF_BENCH_SKEW=2 uses a routing-like split
+// (eight 100-600-pair hot experts, the other 248 experts at 4-5 pairs).
+static void bench_u4_dpas(queue & q) {
+    const int K = 2048, N = 512, E = 256, top_k = 8, np = 4096;
+    const int N2 = 2 * N, ng = K / 32;
+    const size_t vb = (size_t)N2 * (size_t)(K / 2);
+    const size_t sb = (size_t)ng * (size_t)N2 * 2;
+    const size_t gp = vb + 2 * sb;
+    const int n_tok = np / top_k;
+    std::printf("bench_u4_dpas: K=%d N=%d E=%d np=%d gp=%zu bytes/bank=%.1f MiB\n", K, N, E, np,
+                gp, (double)E * gp / (1024.0 * 1024.0));
+    uint8_t *bank = dalloc<uint8_t>(q, (size_t)E * gp);
+    q.memset(bank, 0, (size_t)E * gp).wait();
+    const int skew = si::env::i32("PF_BENCH_SKEW", 0);
+    const int hot[8] = {600, 512, 448, 384, 320, 256, 192, 160};
+    std::vector<int32_t> hoff(E + 1), hact(E), hpair((size_t)np);
+    int cur = 0;
+    for (int e = 0; e < E; e++) {
+        hoff[(size_t)e] = cur;
+        hact[(size_t)e] = e;
+        if (skew == 1) cur += (e < E / 2) ? 24 : 8;
+        else if (skew == 2) cur += e < 8 ? hot[e] : (e < 8 + 232 ? 5 : 4);
+        else cur += np / E;
+    }
+    hoff[(size_t)E] = cur;
+    for (int i = 0; i < np; i++) hpair[(size_t)i] = i;
+    std::vector<int8_t> hxq((size_t)n_tok * K, 1);
+    std::vector<uint16_t> hasa((size_t)n_tok * ng, 0x3c00);
+    std::vector<float> hxs((size_t)n_tok * ng, 32.f);
+    int32_t *doff = dalloc<int32_t>(q, hoff.size()); up(q, doff, hoff);
+    int32_t *dact = dalloc<int32_t>(q, hact.size()); up(q, dact, hact);
+    int32_t *dpair = dalloc<int32_t>(q, hpair.size()); up(q, dpair, hpair);
+    int32_t *dna = dalloc<int32_t>(q, 1); up(q, dna, std::vector<int32_t>{E});
+    int8_t *dxq = dalloc<int8_t>(q, hxq.size()); up(q, dxq, hxq);
+    uint16_t *dasa = dalloc<uint16_t>(q, hasa.size()); up(q, dasa, hasa);
+    float *dxs = dalloc<float>(q, hxs.size()); up(q, dxs, hxs);
+    float *dh = dalloc<float>(q, (size_t)np * N);
+    auto now = [] { return std::chrono::steady_clock::now(); };
+    auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+    const double macs = (double)np * (double)K * (double)N2;
+    bool ok = moe_dpas_gate_up_layer_launch(q, bank, gp, hact.data(), hoff.data(), E, dpair, dxq,
+                                             dasa, dxs, dh, N, np + 512, K, N, np, top_k);
+    q.wait();
+    std::printf("u4 dpas launch %s\n", ok ? "ok" : "DECLINED");
+    if (ok) {
+        const int iters = 20;
+        auto t0 = now();
+        for (int it = 0; it < iters; it++)
+            ok = ok && moe_dpas_gate_up_layer_launch(q, bank, gp, hact.data(), hoff.data(), E, dpair, dxq,
+                                                      dasa, dxs, dh, N, np + 512, K, N, np, top_k);
+        q.wait();
+        auto t1 = now();
+        const double layer_ms = ms(t0, t1) / iters;
+        std::printf("u4 dpas gate/up total %.3f ms/layer (%d iters) %.2f T-MAC/s\n", layer_ms, iters,
+                    macs / layer_ms / 1e9);
+    }
+    ok = moe_grp_u4_fused_launch(q, bank, gp, doff, dpair, dact, dna, E, dxq, dasa, dxs, dh, N, K,
+                                 N, top_k, false);
+    q.wait();
+    std::printf("u4 grouped fused launch %s\n", ok ? "ok" : "DECLINED");
+    if (ok) {
+        const int iters = 5;
+        auto t0 = now();
+        for (int it = 0; it < iters; it++)
+            ok = ok && moe_grp_u4_fused_launch(q, bank, gp, doff, dpair, dact, dna, E, dxq, dasa,
+                                                dxs, dh, N, K, N, top_k, false);
+        q.wait();
+        auto t1 = now();
+        const double layer_ms = ms(t0, t1) / iters;
+        std::printf("u4 grouped fused gate/up total %.3f ms/layer (%d iters) %.2f T-MAC/s\n", layer_ms,
+                    iters, macs / layer_ms / 1e9);
+    }
+    free(bank, q); free(doff, q); free(dact, q); free(dpair, q); free(dna, q); free(dxq, q);
+    free(dasa, q); free(dxs, q); free(dh, q);
+}
+
 // Opt-in microbenchmark (PF_BENCH_Q4=1, or PF_BENCH_IQ4=1 for IQ4_XS): 35B
 // prefill gate/up shape K=2048, N=512, 256 experts, 4096 pairs.  The bank is
 // zero-filled because this measures traffic/schedule only; PF_BENCH_SKEW=1 uses
@@ -2588,6 +2668,7 @@ int main() {
         // PF_SKIP_DPAS lets a host-side unit sweep isolate the non-DPAS
         // kernels without running the pre-existing DPAS cases on this link.
         if (!si::env::flag("PF_SKIP_DPAS") && si::dev::has_dpas_for_queue(q)) {
+            if (si::env::flag("PF_BENCH_U4_DPAS")) bench_u4_dpas(q);
             if (si::env::flag("PF_BENCH_Q4") || si::env::flag("PF_BENCH_IQ4")) bench_q4_dpas(q);
             test_dpas_gate_up(q);
             test_dpas_gate_up_cb4(q);

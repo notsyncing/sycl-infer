@@ -145,6 +145,54 @@ endif()
 # it (the router links none of it).
 if(NOT SI_ROUTER_ONLY)
 
+# A770 grouped-u4 expert gate/up: lower the OpenCL C 256-GRF kernel at build
+# time with ocloc (intel-ocloc in the build image) and embed the native zebin.
+# The runtime only loads the embedded bytes through Level Zero in the SYCL
+# queue's native context; no runtime ocloc/OpenCL is needed.  Missing ocloc or
+# Level Zero stubs the module cleanly (PF_Q4_DPAS_OCL always falls back).
+set(DPAS_OCL_SRC "${CMAKE_SOURCE_DIR}/src/backend/gpu/kernels/moe_dpas_ocl.cl")
+set(DPAS_OCL_EMBED "${CMAKE_SOURCE_DIR}/src/backend/gpu/kernels/embed_zebin.cmake")
+set(DPAS_OCL_HEADERS "")
+find_program(OCLOC_EXECUTABLE NAMES ocloc)
+set(DPAS_OCL_NAMES mt2 mt4 cb4_mt2 cb4_mt4)
+foreach(v IN ITEMS ${DPAS_OCL_NAMES})
+    if(v STREQUAL "mt2")
+        set(DPAS_OCL_CB4 0)
+        set(DPAS_OCL_MT 2)
+        set(DPAS_OCL_PIPE 1)
+    elseif(v STREQUAL "mt4")
+        set(DPAS_OCL_CB4 0)
+        set(DPAS_OCL_MT 4)
+        set(DPAS_OCL_PIPE 0)
+    elseif(v STREQUAL "cb4_mt2")
+        set(DPAS_OCL_CB4 1)
+        set(DPAS_OCL_MT 2)
+        set(DPAS_OCL_PIPE 1)
+    else()
+        set(DPAS_OCL_CB4 1)
+        set(DPAS_OCL_MT 4)
+        set(DPAS_OCL_PIPE 0)
+    endif()
+    set(DPAS_OCL_HDR "${CMAKE_CURRENT_BINARY_DIR}/moe_dpas_ocl_zebin_${v}.h")
+    list(APPEND DPAS_OCL_HEADERS "${DPAS_OCL_HDR}")
+    if(OCLOC_EXECUTABLE AND EXISTS "${DPAS_OCL_SRC}")
+        set(DPAS_OCL_DIR "${CMAKE_CURRENT_BINARY_DIR}/moe_dpas_ocl_bin_${v}")
+        add_custom_command(OUTPUT "${DPAS_OCL_HDR}"
+            COMMAND ${CMAKE_COMMAND} -E make_directory "${DPAS_OCL_DIR}"
+            COMMAND "${OCLOC_EXECUTABLE}" compile -file "${DPAS_OCL_SRC}" -device acm-g10
+                    -options "-cl-intel-256-GRF-per-thread -cl-mad-enable -DMT=${DPAS_OCL_MT} -DNT=4 -DWITH_OFF=1 -DPREUNPACK=0 -DCORE_ONLY=0 -DPIPE=${DPAS_OCL_PIPE} -DIOUTER=0 -DPIPE_SCALE_PREFETCH=1 -DSPLITEPI=0 -DCB4=${DPAS_OCL_CB4}"
+                    -out_dir "${DPAS_OCL_DIR}"
+            COMMAND ${CMAKE_COMMAND} "-DIN=${DPAS_OCL_DIR}/moe_dpas_ocl_dg2.bin"
+                    "-DOUT=${DPAS_OCL_HDR}" "-DNS=moe_dpas_ocl_zebin_${v}" "-P" "${DPAS_OCL_EMBED}"
+            DEPENDS "${DPAS_OCL_SRC}" "${DPAS_OCL_EMBED}"
+            VERBATIM)
+    else()
+        file(WRITE "${DPAS_OCL_HDR}"
+            "#pragma once\n#include <cstddef>\nnamespace si { namespace moe_dpas_ocl_zebin_${v} { static const unsigned char kZebin[] = {0}; static const size_t kZebinSize = 0; } }\n")
+    endif()
+endforeach()
+add_custom_target(moe_dpas_ocl_zebin DEPENDS ${DPAS_OCL_HEADERS})
+
 add_library(sycl_infer_core STATIC
     third_party/unicode.cpp
     third_party/unicode-data.cpp
@@ -205,6 +253,7 @@ add_library(sycl_infer_core STATIC
     src/backend/gpu/kernels/dspark.cpp
     src/backend/gpu/kernels/moe.cpp
     src/backend/gpu/kernels/moe_dpas.cpp
+    src/backend/gpu/kernels/moe_dpas_ocl.cpp
     src/backend/gpu/kernels/inkling2.cpp
     src/backend/gpu/kernels/inkling2_attn.cpp
     src/backend/gpu/kernels/inkling2_moe.cpp
@@ -325,7 +374,19 @@ target_include_directories(sycl_infer_core PRIVATE
     ${CMAKE_SOURCE_DIR}/include
     ${CMAKE_SOURCE_DIR}/src/capi
     ${CMAKE_SOURCE_DIR}/research
+    "${CMAKE_CURRENT_BINARY_DIR}"
 )
+add_dependencies(sycl_infer_core moe_dpas_ocl_zebin)
+find_path(ZE_API_INCLUDE_DIR NAMES level_zero/ze_api.h)
+find_library(ZE_LOADER_LIBRARY NAMES ze_loader)
+if(ZE_API_INCLUDE_DIR AND ZE_LOADER_LIBRARY)
+    target_compile_definitions(sycl_infer_core PRIVATE SI_HAVE_DPAS_OCL=1)
+    target_include_directories(sycl_infer_core PRIVATE "${ZE_API_INCLUDE_DIR}")
+    target_link_libraries(sycl_infer_core PRIVATE "${ZE_LOADER_LIBRARY}")
+    message(STATUS "sycl-infer: DPAS OCL module enabled (${ZE_LOADER_LIBRARY})")
+else()
+    message(STATUS "sycl-infer: DPAS OCL module stubbed (Level Zero headers/library not found)")
+endif()
 
 # The CPU kernel library is plain host C++ with AVX2 / AVX-VNNI / AVX-512 target
 # attributes; `-fno-sycl` (after the global -fsycl) keeps it out of the SYCL
@@ -810,6 +871,7 @@ si_add_test(test_capi_rpc tests/server/test_capi_rpc.cpp)
 target_include_directories(test_capi_rpc PRIVATE ${CMAKE_SOURCE_DIR}/research)
 si_add_test(test_q4_batch tests/engine/test_q4_batch.cpp)
 si_add_test(test_q4_graph tests/engine/test_q4_graph.cpp)
+si_add_test(test_moe_dpas_ocl tests/backend/gpu/kernels/test_moe_dpas_ocl.cpp)
 si_add_test(test_inkling2_batch tests/engine/test_inkling2_batch.cpp)
 si_add_test(test_inkling2_spec tests/engine/test_inkling2_spec.cpp)
 si_add_test(test_q4_verify tests/engine/test_q4_verify.cpp)
@@ -1030,7 +1092,7 @@ foreach(name IN ITEMS test_ds41_ops test_gpu_stages test_gpu_vs_ref test_forward
         # These kernel tests need the GPU but no model; they were built and
         # never registered, so a regression could only be found by running the
         # binary by hand.
-        foreach(name IN ITEMS test_kernel_units test_kernel_units_native test_kernel_units_moe_qsa test_kernel_units_moe2 test_kernel_units_attn2 test_moe_batch_units test_vit_m_bucket test_moe_kernels test_moe_tiled test_moe_grp_q6 test_moe_grp_sb128 test_enc_own test_dflash_kernels test_dspark_kernels test_inkling_ops test_inkling_tower test_inkling2_units test_inkling2_moe_units)
+        foreach(name IN ITEMS test_kernel_units test_kernel_units_native test_kernel_units_moe_qsa test_kernel_units_moe2 test_kernel_units_attn2 test_moe_batch_units test_moe_dpas_ocl test_vit_m_bucket test_moe_kernels test_moe_tiled test_moe_grp_q6 test_moe_grp_sb128 test_enc_own test_dflash_kernels test_dspark_kernels test_inkling_ops test_inkling_tower test_inkling2_units test_inkling2_moe_units)
             add_test(NAME ${name} COMMAND ${name})
             # GPU-only (no model), and test_moe_tiled is >15 min under JIT:
             # keep them out of -L hermetic so that label stays CPU-only and fast.

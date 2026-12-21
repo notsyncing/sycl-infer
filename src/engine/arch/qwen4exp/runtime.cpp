@@ -429,9 +429,11 @@ void arch_ops_registry::q4_destroy(engine & e) {
     // while the queues are still alive (duplicates are safe - release is
     // idempotent).
     moe_dpas_release(e.q);
+    moe_dpas_ocl_release(e.q);
     for (sycl::queue * pq : e.dev_queues_) {
         if (pq) {
             moe_dpas_release(*pq);
+            moe_dpas_ocl_release(*pq);
         }
     }
 }

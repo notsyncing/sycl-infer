@@ -719,6 +719,51 @@ ceiling).  `PF_GDN_PF_SHARED`, `PF_GDN_ROWK`, `PF_QSA_DEV_KPF`, `PF_Q4_PLE_DEVBU
 `PF_MOE_U4_FUSE_SEQ` are the A/B switches; `gdn_pf_shared=1/gdn_cols=1` and
 `attn_g8_pf=0` are pinned in the `arc_a770` profile and `test_dev_profile`.
 
+### 5.7 A770 prefill second round (2026-12-22, measured current code)
+
+Same test conventions as §5.6 (992-token repeated-sentence prompt, warm repeat,
+`--ctx 4096 --max-slots 1 --engram-ram-mb 65536`, layer map `0-19:gpu.0,20-39:gpu.1`,
+f16 KV, `PF_PREFIX_CACHE=0`), AOT `acm-g10`, oneDNN 2026.1:
+
+- **1417 -> 1805 tok/s** (0.712 s -> 0.557 s wall; prefill-progress 1798-1805 tok/s,
+  cold repeat 0.760 s).  24-token greedy md5 with `PF_Q4_DPAS_OCL=0` remains
+  `cff6985f071802d346ca24e550a14278`; with the default OpenCL/L0 DPAS expert path
+  it differs at a near-tie on that prompt (`f62dea79267c7f7fa5f242848cfa569c`) while
+  `test_decode_vs_prefill` passes for both lengths, the layer-0 FFN oracle is cos
+  0.99994, and scalar-ref u4/cb4 samples agree to 2.6e-7 / 8.8e-8 relative.
+- **GDN**: core 76.8 -> 37.3 ms (2.04x) — `gdn_pf_l16_kernel` SLM-stages q/k/v/beta/g,
+  WPW=32 (1024-thread WG, two WGs/head), TB=32 blocks (40.25 KiB SLM/WG), q read after
+  state update; bit-identical (`max|diff|=0`).  Envs: `PF_GDN_PF_L16`, `PF_GDN_PF_STAGE`,
+  `PF_GDN_PF_WPW`, `PF_GDN_PF_TB`.
+- **HC/PLE**: HC 103.6 -> 77.2 ms (−25.5%): prequantized HC down (`combine_norm_quant`
+  + `gemm_i8_csr_nocorr`, `PF_Q4_HC_PF_Q=1`), fused silu+quant up input
+  (`PF_Q4_HC_SILUQ=1`), token-batched inject/mix (`PF_Q4_INJECT_TOKS=4`) with identical
+  md5.  PLE stays ~4.4-5 ms on the device-buffer path.
+- **Attention/QSA**: exact f16 prefill kernel `PF_ATTN_F16V2=2` + prefill-gated
+  unstaged combine (`PF_ATTN_COMBINE_STAGE=0`): dense attn core 76.3 -> 55.8 ms
+  (43.5 ms in the integrated tree), bit-identical.  Default exact set also enables
+  `PF_QSA_IDX_GEMM=1`, `PF_QSA_UPD_BATCH_PAR=1`, `PF_QSA_TOPK_ROWS_FAST=1`; 3107-token
+  sparse chunk −10.2%, tail −50%.  QSA sparse wave default is kMaxB for moderate
+  contexts (`PF_QSA_PF_WAVE`, 1467 -> 1504 tok/s sparse chunk, identical md5; long
+  1M contexts keep 8).  Near-exact opt-ins (`PF_ATTN_F16V2=1`, `PF_QSA_DIRECT_V2=1`,
+  `PF_QSA_SCORE_TILE=1`) remain optional because they flip low-margin routes.
+- **Routed experts (A770 256-GRF OpenCL/L0 DPAS, `arc_a770.moe.dpas_ocl=1`)**:
+  embedded build-time `ocloc` zebin loaded into the SYCL queue's native Level-Zero
+  context; grouped u4/cb4 gate/up with mixed hot-MT4/cold-MT2 tiles, variable pair
+  counts, bank keyed u4 layout unchanged, fused epilogue.  Kernel prototype 10.14 T-MAC/s
+  uniform-32 (vs grouped DP4A ~3.9 T-MAC/s), 5.15 T-MAC/s on routing-like skew;
+  full model warm A/B +6-9.5% (1420 -> 1555 tok/s before other tracks).  The bucket
+  oneDNN u4 prototype (`PF_MOE_BATCH_U4=1`) gives ~25% gate/up on skew but stays
+  opt-in (cold oneDNN shape creation ~80 ms; +3% warm); cb4 Q5_K/Q6_K down and the
+  expert-upload paths are unchanged.
+- Tests: `test_dev_profile`, `test_kernel_units`, `test_kernel_units_attn2`,
+  `test_kernel_units_moe_qsa`, `test_kernel_units_moe2`, `test_moe_tiled`,
+  `test_q4_ple`, `test_moe_dpas_ocl`, `test_moe_batch_units`,
+  `test_decode_vs_prefill` (35B, 65/512 tokens), kernel coverage 271/271,
+  arch boundaries clean.  Rejected: tiled f16 GQA8/HPG grouped/2-key-unroll attention
+  on A770, ESIMD DPAS M>8 tiling (128-GRF spill wall), GDN double-buffer/prefetch/TB4,
+  vectorized HC mix, custom DP4A HC up/down, oneDNN u4 per-expert calls.
+
 ### History
 
 All earlier qwen4exp campaign logs — decode rounds 1–12, MTP rounds 1–6, long-context QSA

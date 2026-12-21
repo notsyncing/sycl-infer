@@ -26,6 +26,7 @@
 #include <sys/resource.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#include <utility>
 
 #include "engine.h"
 #include "engine/prefill_progress.h"
@@ -38,6 +39,10 @@
 #include "backend/cpu/cpu_types.h"
 
 namespace si {
+
+// Prefill HC fused silu+quant for the up activation (q4exp.cpp).
+bool q4_hc_prefill_siluq_launch(sycl::queue & q, const float * x, int8_t * xq, uint16_t * asa, int n_tok, int lowr,
+                                float scale);
 
 namespace {
 
@@ -123,9 +128,11 @@ void engine::q4_alloc() {
         b.vfy_asa = (uint16_t *)dev_alloc_on(
                 (int)d, vfy_rows * (size_t)std::max(1, hp.d_inner / 32) * sizeof(uint16_t));
         // MTP verify (2..9 rows) runs combine_norm_quant into these for the
-        // following M-row HC down; single-token decode uses row 0.
-        b.hc_xq = (int8_t *)dev_alloc_on((int)d, vfy_rows * hc_dim);
-        b.hc_asa = (uint16_t *)dev_alloc_on((int)d, vfy_rows * (hc_dim / 32) * sizeof(uint16_t));
+        // following M-row HC down; single-token decode uses row 0.  Prefill
+        // uses the same prequantized form for a full mode-2 chunk (R rows).
+        const size_t hc_qrows = (size_t)R > vfy_rows ? (size_t)R : vfy_rows;
+        b.hc_xq = (int8_t *)dev_alloc_on((int)d, hc_qrows * hc_dim);
+        b.hc_asa = (uint16_t *)dev_alloc_on((int)d, hc_qrows * (hc_dim / 32) * sizeof(uint16_t));
         // One barrier/scratch slot per (layer, sublayer): 64 uint32 each.
         b.hc_coop_bar = (uint32_t *)dev_alloc_on((int)d, (size_t)hp.n_layer * 2 * 64 * sizeof(uint32_t));
         const bool cpu_part = multi_dev ? (dev_kind_[(size_t)d] == 1) : cpu_mode;
@@ -543,8 +550,11 @@ void engine::q4_alloc() {
         // Wave 8 (occupancy-matched split count 32) halves the per-wave
         // selector/gather/combine launches vs wave 4 and measured ~3% faster
         // prefill; the compact pool is only ~10 MiB/card at 1M with i4 KV.
-        const int wave_default = 8;
-        q4x_.qsa.pf_wave = std::max(1, std::min(8, si::env::i32("PF_QSA_PF_WAVE", wave_default)));
+        // Measured on 2x A770 (3099-token prompt, ctx 4096): wave 32 recovered
+        // ~2.5% on the sparse chunk (1467 -> 1504 tok/s) with byte-identical
+        // output; moderate contexts default to kMaxB, long 1M contexts keep 8.
+        const int wave_default = max_seq <= 8192 ? kMaxB : 8;
+        q4x_.qsa.pf_wave = std::max(1, std::min(kMaxB, si::env::i32("PF_QSA_PF_WAVE", wave_default)));
         q4x_.qsa.cache.resize((size_t)attn_layers());
         for (auto & v : q4x_.qsa.cache) {
             v.resize((size_t)state_slots_);
@@ -2378,6 +2388,23 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
     // in b.hc_xq/b.hc_asa for the immediately following hc_mix down GEMV.
     std::vector<char> & hc_q_ready = q4x_.q4_hc_q_ready_;
     static const bool hcfuse = si::env::i32("PF_Q4_HCFUSE", 1) != 0;
+    // Prefill HC fast path (qwen4exp 35B geometry): combine+norm writes the
+    // per-32 grouped-int8 activation alongside xn, then the oneDNN grouped
+    // int8 down GEMM binds it directly (no separate activation quantizer).
+    // Falls back to the original gemv path when the geometry/store does not
+    // match or the flag is off.
+    static const bool hc_pf_c = si::env::i32("PF_Q4_HC_PF", 1) != 0;
+    static const bool hc_pf_q_c = si::env::i32("PF_Q4_HC_PF_Q", 1) != 0;
+    // Fuse the HC up input silu with its activation quantizer (and bind the
+    // quantized activation directly to the oneDNN up GEMM).
+    static const bool hc_pf_siluq_c = si::env::i32("PF_Q4_HC_SILUQ", 1) != 0;
+    // Never materialize the normalized xn buffer for prefill: combine+norm+quant
+    // skips the store and the fused norm/inject/mix recomputes xn from the
+    // residual + norm weights + bit-identical RMS scales.
+    auto hc_pf_geom = [&](int d) {
+        return hc_pf_c && !is_cpu(d) && mode == 2 && n_tok > 1 && !q4x_.q4_verify_on_ && !cap && hc == 4
+               && n_embd == 2048 && q4_hp(hp).hc_low_rank == 256 && hc_dim == 8192;
+    };
     auto hc_mix = [&](int d, const hc_wt & H, float *& inject, hc_ph & ph, bool xn_ready,
                       const float * inj_f32, const uint16_t * down_sc_t, int wslot) {
         qwen4exp_state::q4_bufs & b = buf(d);
@@ -2566,6 +2593,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             dbg_stats("hc_norm", d, b.xn, (size_t)n_tok * hc_dim, hc);
         }
         double t0 = 0.0;
+        bool hc_up_csr = false;
         if (!hcd_done) {
             const int dqc = (d >= 0 && d < (int)hc_q_ready.size()) ? d : 0;
             const bool hcq_armed = (d >= 0 && d < (int)hc_q_ready.size()) ? (hc_q_ready[(size_t)d] != 0) : false;
@@ -2581,6 +2609,18 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             }
             t0 = ph0(d);
             bool down_silu_fused = false;
+            bool down_raw = false;
+            if (hc_pf_geom(d) && hc_pf_q_c && hcq_armed && H.down.type == 8 && !abl_nogemv && b.hc_xq && b.hc_asa
+                && H.down.K == hc_dim && H.down.N == lowr) {
+                dnnl_gemm * DF = dnnl_for(d);
+                const void * kf = DF ? dense_weight_key(d, H.down) : nullptr;
+                if (DF && kf && DF->gemm_i8_csr_nocorr(kf, b.hc_xq, b.hc_asa, n_tok, hc_dim, b.lo, lowr)) {
+                    down_raw = true;
+                }
+                if (d >= 0 && d < (int)hc_q_ready.size()) {
+                    hc_q_ready[(size_t)d] = 0;
+                }
+            }
             if (hcdn_rows && q4x_.q4_verify_on_ && dense_dnnl_dec && !is_cpu(d) && !abl_nogemv && hc == 4
                 && lowr == 256 && n_embd == 2048 && hc_dim == 8192 && H.down.K == hc_dim && H.down.N == lowr
                 && down_sc_t) {
@@ -2652,14 +2692,18 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                 // only; a fallback down must not leave it armed for the next.
                 hc_q_ready[(size_t)d] = 0;
             }
-            if (!down_silu_fused) {
+            if (!down_silu_fused && !down_raw) {
                 gemv(d, H.down, b.xn, hc_dim, b.lo, lowr, tb, nblocks);
             }
             ph1(d, t0, ph.lo, ph.rest);
             dbg_stats("hc_lo_pre", d, b.lo, (size_t)n_tok * lowr, 0);
             if (!down_silu_fused) {
                 t0 = ph0(d);
-                if (is_cpu(d)) {
+                if (hc_pf_geom(d) && hc_pf_siluq_c && !is_cpu(d) && lowr == 256 && H.up.K == lowr
+                    && H.up.N == hc_dim && hc_up_in_store(d, H.up) && b.hc_xq && b.hc_asa && !q4dbg && !abl_nogemv
+                    && q4_hc_prefill_siluq_launch(DQ(d), b.lo, b.hc_xq, b.hc_asa, n_tok, lowr, inv_hc)) {
+                    hc_up_csr = true;
+                } else if (is_cpu(d)) {
                     cpu_q4_silu_scaled(b.lo, n_tok * lowr, inv_hc);
                 } else {
                     sycl::event e = q4_silu_scale_launch(DQ(d), b.lo, n_tok * lowr, inv_hc);
@@ -2732,7 +2776,16 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             }
         }
         if (!hc_up_fused) {
-            if (is_cpu(d)) {
+            if (!is_cpu(d) && hc_up_csr) {
+                dnnl_gemm * DF = dnnl_for(d);
+                const void * kf = DF ? dense_weight_key(d, H.up) : nullptr;
+                if (!(DF && kf && DF->gemm_i8_csr_nocorr(kf, b.hc_xq, b.hc_asa, n_tok, lowr, b.gate, hc_dim))) {
+                    // Emergency fallback if the oneDNN store lookup declined:
+                    // reproduce the unfused silu + gemv path (lo is untouched).
+                    q4_silu_scale_launch(DQ(d), b.lo, n_tok * lowr, inv_hc);
+                    gemv(d, H.up, b.lo, lowr, b.gate, hc_dim, tb, nblocks);
+                }
+            } else if (is_cpu(d)) {
                 cpu_q4_up_gemv(H.up.data, H.up.type, b.lo, q4_hp(hp).hc_low_rank, b.gate, hc_dim, n_tok, q4_hp(hp).hc_low_rank, hc_dim);
             } else if (q4_hp(hp).hc_low_rank % 256 == 0 && hc_up_in_store(d, H.up)) {
                 // The M>1 oneDNN int8 path (gemv) is only correct when the low-rank
@@ -2852,6 +2905,24 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             cpu_q4_hc_combine(b.res, b.block, inject, nullptr, n_tok, n_embd, hc);
         } else if (fuse_hcn && next_norm_w && xn_ready) {
             bool hcq_done = false;
+            // Prefill: combine+norm+quant in one pass, so the next sublayer's
+            // oneDNN HC down binds the prequantized xq/asa directly instead of
+            // running a separate activation quantizer over xn.
+            if (hc_pf_geom(d) && hc_pf_q_c && next_down && next_down->type == 8 && b.hc_xq && b.hc_asa
+                && d >= 0 && d < (int)hc_q_ready.size()) {
+                dnnl_gemm * DF = dnnl_for(d);
+                const void * kf = DF ? dense_weight_key(d, *next_down) : nullptr;
+                if (DF && kf && DF->has_weight(kf)) {
+                    sycl::event e = q4_hc_combine_norm_quant_launch(
+                            DQ(d), b.res, b.block, inject, wf32(d, next_norm_w), b.xn, b.hc_xq, b.hc_asa, n_tok,
+                            n_embd, hc, hp.rms_eps);
+                    if (hctime) {
+                        hc_evs.emplace_back(3, e);
+                    }
+                    hc_q_ready[(size_t)d] = 1;
+                    hcq_done = true;
+                }
+            }
             // MTP verify: produce both the normalized xn and its per-32 group
             // quantization in one launch for the M-row HC down that follows
             // (same output as the later D->quantize of b.xn, one launch less).
@@ -3355,14 +3426,27 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                 wyq = wyk + hc_dim;
                 wyc = wyq + hc_dim;
                 wcv = wyc + hc_dim;
-                for (int i = 0; i < n_tok; i++) {
-                    int g = 0;
-                    for (int jj = 0; jj < i; jj++) {
-                        if (cslots[jj] == cslots[i]) {
-                            g++;
+                {
+                    // O(n * distinct slots) instead of the old O(n^2) scan: g is
+                    // the number of earlier tokens in the same slot.
+                    std::vector<std::pair<int, int>> seen;
+                    seen.reserve(8);
+                    for (int i = 0; i < n_tok; i++) {
+                        const int sl = cslots[i];
+                        int g = 0;
+                        bool found = false;
+                        for (auto & kv : seen) {
+                            if (kv.first == sl) {
+                                g = kv.second++;
+                                found = true;
+                                break;
+                            }
                         }
+                        if (!found) {
+                            seen.emplace_back(sl, 1);
+                        }
+                        cbase[i] = cposs[i] - g;
                     }
-                    cbase[i] = cposs[i] - g;
                 }
                 const si::dev::profile & ple_dp = si::dev::for_queue(DQ(dev));
                 const bool ple_fuse_on = si::dev::profile_flag(

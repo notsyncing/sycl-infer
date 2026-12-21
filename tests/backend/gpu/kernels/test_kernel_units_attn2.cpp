@@ -5,7 +5,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <string>
 #include <vector>
 
 #include "dnnl_gemm.h"
@@ -629,21 +631,442 @@ static void test_attn_gqa8(queue & q) {
     kv_dtype_set_kv(kv_dtype_t::i8, kv_dtype_t::i8);
 }
 
+// ---------------------------------------------------------------------------
+// PF_ATTN_F16V2: opt-in f16 classic-kernel variant (classic d0/d1 dot layout,
+// native exp, fma new-max rescale) must match the classic vectorized kernel on
+// the same f16 paged KV.  Covers a
+// non-identity block map, causal paged positions, multiple splits, the fused
+// n_splits==1 output path, gate and no-gate q buffers, and an inactive row.
+static void test_attn_f16_v2(queue & q) {
+    const int n_head = 16, n_kv = 2, hd = 256, tpb = 32, max_blocks = 4, n_slots = 3;
+    const int n_rows = 3, n_real = 6;
+    const int qgate = 2;
+    const float scale = 1.0f / std::sqrt((float)hd);
+    kv_dtype_set_kv(kv_dtype_t::f16, kv_dtype_t::f16);
+    const size_t pool = (size_t)max_blocks * n_kv * kBlockSize * hd;
+    std::vector<sycl::half> kh(pool), vh(pool);
+    for (size_t i = 0; i < pool; i++) {
+        kh[i] = sycl::half(rnd((int)i) * 0.25f);
+        vh[i] = sycl::half(rnd((int)i + 5000) * 0.25f);
+    }
+    std::vector<float> qh((size_t)n_rows * tpb * n_head * qgate * hd);
+    for (size_t i = 0; i < qh.size(); i++) qh[i] = rnd((int)i + 90000) * 1.5f;
+    const int32_t perms[3][4] = {{2, 0, 3, 1}, {1, 3, 0, 2}, {3, 2, 1, 0}};
+    std::vector<int32_t> tab((size_t)n_slots * max_blocks);
+    for (int sl = 0; sl < n_slots; sl++) {
+        for (int b = 0; b < max_blocks; b++) tab[(size_t)sl * max_blocks + b] = perms[sl][b];
+    }
+    step_info info{};
+    info.n_rows = n_rows;
+    info.n_real = n_real;
+    info.tpb = tpb;
+    for (int r = 0; r < n_rows; r++) {
+        info.slot[r] = r;
+        info.active[r] = r < 2 ? 1 : 0;
+        info.n_real_row[r] = r == 0 ? n_real : (r == 1 ? 4 : n_real);
+        info.pos[r] = r == 0 ? 70 : (r == 1 ? 35 : 9);
+    }
+    sycl::half * d_kp = dev<sycl::half>(q, pool), *d_vp = dev<sycl::half>(q, pool);
+    float * d_q = dev<float>(q, qh.size());
+    int32_t * d_tab = dev<int32_t>(q, tab.size());
+    step_info * d_info = dev<step_info>(q, 1);
+    q.memcpy(d_kp, kh.data(), pool * sizeof(sycl::half));
+    q.memcpy(d_vp, vh.data(), pool * sizeof(sycl::half));
+    q.memcpy(d_q, qh.data(), qh.size() * sizeof(float));
+    q.memcpy(d_tab, tab.data(), tab.size() * sizeof(int32_t));
+    q.memcpy(d_info, &info, sizeof(info)).wait();
+    const size_t out_elems = (size_t)n_rows * tpb * n_head * hd;
+
+    auto compare = [&](const char * label, const std::vector<float> & a, const std::vector<float> & b) {
+        double maxd = 0, maxrel = 0;
+        bool bad = false;
+        for (size_t i = 0; i < a.size(); i++) {
+            if (a[i] == b[i]) continue;
+            if (std::isinf(a[i]) || std::isinf(b[i]) || std::isnan(a[i]) || std::isnan(b[i])) {
+                bad = true;
+                continue;
+            }
+            const double d = std::fabs((double)a[i] - (double)b[i]);
+            const double rel = d / std::max(1.0, (double)std::fabs(a[i]));
+            maxd = std::max(maxd, d);
+            maxrel = std::max(maxrel, rel);
+            if (d > 5e-4 * std::max(1.0, (double)std::fabs(a[i]))) bad = true;
+        }
+        std::printf("%-34s max|diff|=%.3e rel=%.3e %s\n", label, maxd, maxrel, bad ? "FAIL" : "OK");
+        if (bad) g_fail++;
+    };
+    auto compare_exact = [&](const char * label, const std::vector<float> & a, const std::vector<float> & b) {
+        size_t bad = 0;
+        float maxd = 0.f;
+        for (size_t i = 0; i < a.size(); i++) {
+            if (a[i] == b[i]) continue;
+            if (std::isnan(a[i]) && std::isnan(b[i])) continue;
+            bad++;
+            maxd = std::max(maxd, std::fabs(a[i] - b[i]));
+        }
+        std::printf("%-34s max|diff|=%.3e %s\n", label, maxd, bad ? "FAIL" : "OK");
+        if (bad) g_fail++;
+    };
+
+    auto run_case = [&](const char * label, int nsp, bool use_gate, bool fused) {
+        const size_t part_elems = (size_t)n_rows * tpb * n_head * nsp * (2 + hd);
+        float * p0 = dev<float>(q, part_elems), *p1 = dev<float>(q, part_elems), *p2 = dev<float>(q, part_elems);
+        float * o0 = dev<float>(q, out_elems), *o1 = dev<float>(q, out_elems), *o2 = dev<float>(q, out_elems);
+        q.memset(p0, 0, part_elems * 4); q.memset(p1, 0, part_elems * 4); q.memset(p2, 0, part_elems * 4);
+        q.memset(o0, 0, out_elems * 4); q.memset(o1, 0, out_elems * 4); q.memset(o2, 0, out_elems * 4);
+        const float * gate = use_gate ? d_q : nullptr;
+        auto call = [&](float * part, float * out, int mode) {
+            if (mode == 0) unsetenv("PF_ATTN_F16V2");
+            else { char v[4]; std::snprintf(v, sizeof(v), "%d", mode); setenv("PF_ATTN_F16V2", v, 1); }
+            attn_launch(q, d_q, gate, d_kp, d_vp, part, d_tab, n_head, n_kv, hd, nsp, d_info, scale, max_blocks,
+                        n_rows, n_real, fused ? out : nullptr, 0);
+            if (!fused) attn_combine_launch(q, part, gate, out, d_info, n_head, hd, nsp, n_rows, n_real);
+        };
+        call(p0, o0, 0);
+        unsetenv("PF_ATTN_F16V2");
+        std::vector<float> h0(part_elems), y0(out_elems);
+        q.memcpy(h0.data(), p0, part_elems * 4);
+        q.memcpy(y0.data(), o0, out_elems * 4).wait();
+        call(p1, o1, 1);
+        call(p2, o2, 2);
+        unsetenv("PF_ATTN_F16V2");
+        std::vector<float> h1(part_elems), y1(out_elems), h2(part_elems), y2(out_elems);
+        q.memcpy(h1.data(), p1, part_elems * 4);
+        q.memcpy(y1.data(), o1, out_elems * 4);
+        q.memcpy(h2.data(), p2, part_elems * 4);
+        q.memcpy(y2.data(), o2, out_elems * 4).wait();
+        char lab[96];
+        if (!fused) {
+            std::snprintf(lab, sizeof(lab), "%s part v2", label);
+            compare(lab, h0, h1);
+            std::snprintf(lab, sizeof(lab), "%s part v2 exact", label);
+            compare_exact(lab, h0, h2);
+        }
+        std::snprintf(lab, sizeof(lab), "%s out v2", label);
+        compare(lab, y0, y1);
+        std::snprintf(lab, sizeof(lab), "%s out v2 exact", label);
+        compare_exact(lab, y0, y2);
+        free(p0, q); free(p1, q); free(p2, q);
+        free(o0, q); free(o1, q); free(o2, q);
+    };
+
+    run_case("f16v2 nsp2 gate", 2, true, false);
+    run_case("f16v2 nsp3 gate", 3, true, false);
+    run_case("f16v2 nsp2 nogate", 2, false, false);
+    run_case("f16v2 fused gate", 1, true, true);
+    run_case("f16v2 fused nogate", 1, false, true);
+
+    free(d_kp, q); free(d_vp, q); free(d_q, q); free(d_tab, q); free(d_info, q);
+
+    // Large-position multi-row case matching the mode-2 prefill geometry:
+    // 20 rows x 32 tokens, pos[r] = r*32 (positions up to 640), 32 paged
+    // blocks in a non-identity permutation.
+    {
+        const int ROWS = 20, TPB = 32, NREAL = 32, MB = 32, NSP = 2;
+        const size_t lpool = (size_t)MB * n_kv * kBlockSize * hd;
+        std::vector<sycl::half> lkh(lpool), lvh(lpool);
+        for (size_t i = 0; i < lpool; i++) {
+            lkh[i] = sycl::half(rnd((int)(i & 0x7fffffff)) * 0.25f);
+            lvh[i] = sycl::half(rnd((int)((i + 7000) & 0x7fffffff)) * 0.25f);
+        }
+        const size_t lq = (size_t)ROWS * TPB * n_head * qgate * hd;
+        std::vector<float> lqh(lq);
+        for (size_t i = 0; i < lq; i++) lqh[i] = rnd((int)((i + 90000) & 0x7fffffff)) * 1.5f;
+        std::vector<int32_t> ltab(MB);
+        for (int b = 0; b < MB; b++) ltab[b] = (b * 7 + 3) & (MB - 1);
+        step_info linfo{};
+        linfo.n_rows = ROWS;
+        linfo.n_real = NREAL;
+        linfo.tpb = TPB;
+        for (int r = 0; r < ROWS; r++) {
+            linfo.slot[r] = 0;
+            linfo.active[r] = 1;
+            linfo.n_real_row[r] = TPB;
+            linfo.pos[r] = r * TPB;
+        }
+        sycl::half * lkp = dev<sycl::half>(q, lpool), *lvp = dev<sycl::half>(q, lpool);
+        float * lqb = dev<float>(q, lq);
+        int32_t * ltb = dev<int32_t>(q, ltab.size());
+        step_info * linf = dev<step_info>(q, 1);
+        up(q, lkp, lkh); up(q, lvp, lvh); up(q, lqb, lqh); up(q, ltb, ltab);
+        q.memcpy(linf, &linfo, sizeof(linfo)).wait();
+        const size_t lout = (size_t)ROWS * TPB * n_head * hd;
+        const size_t lpart = (size_t)ROWS * TPB * n_head * NSP * (2 + hd);
+        float * lp0 = dev<float>(q, lpart), *lp1 = dev<float>(q, lpart), *lp2 = dev<float>(q, lpart);
+        float * lo0 = dev<float>(q, lout), *lo1 = dev<float>(q, lout), *lo2 = dev<float>(q, lout);
+        q.memset(lp0, 0, lpart * 4); q.memset(lp1, 0, lpart * 4); q.memset(lp2, 0, lpart * 4);
+        q.memset(lo0, 0, lout * 4); q.memset(lo1, 0, lout * 4); q.memset(lo2, 0, lout * 4);
+        unsetenv("PF_ATTN_F16V2");
+        attn_launch(q, lqb, lqb, lkp, lvp, lp0, ltb, n_head, n_kv, hd, NSP, linf, scale, MB, ROWS, NREAL, nullptr, 0);
+        attn_combine_launch(q, lp0, lqb, lo0, linf, n_head, hd, NSP, ROWS, NREAL);
+        setenv("PF_ATTN_F16V2", "1", 1);
+        attn_launch(q, lqb, lqb, lkp, lvp, lp1, ltb, n_head, n_kv, hd, NSP, linf, scale, MB, ROWS, NREAL, nullptr, 0);
+        attn_combine_launch(q, lp1, lqb, lo1, linf, n_head, hd, NSP, ROWS, NREAL);
+        setenv("PF_ATTN_F16V2", "2", 1);
+        attn_launch(q, lqb, lqb, lkp, lvp, lp2, ltb, n_head, n_kv, hd, NSP, linf, scale, MB, ROWS, NREAL, nullptr, 0);
+        attn_combine_launch(q, lp2, lqb, lo2, linf, n_head, hd, NSP, ROWS, NREAL);
+        unsetenv("PF_ATTN_F16V2");
+        std::vector<float> lh0(lpart), lh1(lpart), lh2(lpart), ly0(lout), ly1(lout), ly2(lout);
+        q.memcpy(lh0.data(), lp0, lpart * 4); q.memcpy(lh1.data(), lp1, lpart * 4); q.memcpy(lh2.data(), lp2, lpart * 4);
+        q.memcpy(ly0.data(), lo0, lout * 4); q.memcpy(ly1.data(), lo1, lout * 4); q.memcpy(ly2.data(), lo2, lout * 4).wait();
+        compare("f16v2 large part", lh0, lh1);
+        compare("f16v2 large out", ly0, ly1);
+        compare_exact("f16v2 large part exact", lh0, lh2);
+        compare_exact("f16v2 large out exact", ly0, ly2);
+        free(lkp, q); free(lvp, q); free(lqb, q); free(ltb, q); free(linf, q);
+        free(lp0, q); free(lp1, q); free(lp2, q); free(lo0, q); free(lo1, q); free(lo2, q);
+    }
+    kv_dtype_set_kv(kv_dtype_t::i8, kv_dtype_t::i8);
+}
+
+// ---------------------------------------------------------------------------
+// gdn_launch chunked-prefill l16 path: staged v/beta/g, q/k load split, WPW
+// variants and the prefix-cache snapshot template must agree with the scalar
+// reference, and the staged/width/snapshot arms must be bit-identical to the
+// unstaged l16 arm (same arithmetic order).
+static void test_gdn_prefill(queue & q) {
+    const int hd = 128, n_head = 2, n_kv = 1, conv_dim = 2 * n_kv * hd + n_head * hd;
+    const int T = 32, tpb = 32, slot = 0, n_slots = 1;
+    const int n_heads_hd = n_head * hd;
+    const float scale = 1.0f / std::sqrt((float)hd), eps = 1e-6f;
+    std::vector<float> conv((size_t)T * conv_dim), alpha((size_t)T * n_head), beta((size_t)T * n_head);
+    std::vector<float> dt(n_head), ssm(n_head), state((size_t)n_slots * n_head * hd * hd);
+    std::vector<float> pbt((size_t)T * n_head), pg((size_t)T * n_head);
+    for (size_t i = 0; i < conv.size(); i++) conv[i] = rnd((int)i + 25000) * 0.05f;
+    for (size_t i = 0; i < alpha.size(); i++) alpha[i] = rnd((int)i + 26000) * 0.3f - 0.5f;
+    for (size_t i = 0; i < beta.size(); i++) beta[i] = rnd((int)i + 27000) * 0.3f;
+    for (int i = 0; i < n_head; i++) {
+        dt[i] = rnd(i + 28000) * 0.1f;
+        ssm[i] = -0.1f - 0.05f * i;
+    }
+    for (size_t i = 0; i < state.size(); i++) state[i] = rnd((int)i + 29000) * 0.02f;
+    for (int t = 0; t < T; t++) {
+        for (int h = 0; h < n_head; h++) {
+            const float bv = beta[(size_t)t * n_head + h];
+            const float bt = sigmoid_(bv);
+            const float sp = std::log(1.0f + std::exp(alpha[(size_t)t * n_head + h] + dt[h]));
+            const float g = std::exp(ssm[h] * sp);
+            pbt[(size_t)t * n_head + h] = bt;
+            pg[(size_t)t * n_head + h] = g;
+        }
+    }
+    // float scalar reference in the kernel's exact per-token order
+    std::vector<float> ref((size_t)T * n_heads_hd, 0.f), ref_state = state;
+    for (int h = 0; h < n_head; h++) {
+        const int qh = h % n_kv;
+        for (int row = 0; row < hd; row++) {
+            float * sr = &ref_state[((size_t)h * hd + row) * hd];
+            for (int t = 0; t < T; t++) {
+                const float * qp = &conv[(size_t)t * conv_dim + qh * hd];
+                const float * kp = &conv[(size_t)t * conv_dim + n_kv * hd + qh * hd];
+                float kv = 0.f;
+                for (int j = 0; j < hd; j++) kv += sr[j] * kp[j];
+                const float v = conv[(size_t)t * conv_dim + 2 * n_kv * hd + h * hd + row];
+                const float bt = pbt[(size_t)t * n_head + h];
+                const float g = pg[(size_t)t * n_head + h];
+                const float del = (v - g * kv) * bt;
+                float at = 0.f;
+                for (int j = 0; j < hd; j++) {
+                    sr[j] = g * sr[j] + kp[j] * del;
+                    at += sr[j] * qp[j];
+                }
+                ref[(size_t)t * n_heads_hd + h * hd + row] = at * scale;
+            }
+        }
+    }
+    float * d_conv = dev<float>(q, conv.size());
+    float * d_alpha = dev<float>(q, alpha.size()), *d_beta = dev<float>(q, beta.size());
+    float * d_dt = dev<float>(q, n_head), *d_ssm = dev<float>(q, n_head);
+    float * d_st = dev<float>(q, state.size()), *d_out = dev<float>(q, (size_t)T * n_heads_hd);
+    float * d_pbt = dev<float>(q, pbt.size()), *d_pg = dev<float>(q, pg.size());
+    float * d_snap = dev<float>(q, state.size());
+    step_info info{};
+    info.n_rows = 1;
+    info.n_real = T;
+    info.tpb = tpb;
+    info.pos[0] = 0;
+    info.slot[0] = slot;
+    info.active[0] = 1;
+    info.n_real_row[0] = T;
+    info.mtp_dt = 0;
+    info.mtp_dry = 0;
+    for (int i = 0; i < kPcMapLen; i++) info.pc_row_slot[i] = -1;
+    info.pc_row_slot[1] = 0; // T=32 completes block boundary 1
+    step_info * d_info = dev<step_info>(q, 1);
+    up(q, d_conv, conv); up(q, d_alpha, alpha); up(q, d_beta, beta); up(q, d_dt, dt); up(q, d_ssm, ssm);
+    up(q, d_pbt, pbt); up(q, d_pg, pg);
+    up(q, d_info, {info});
+    auto run = [&](const char * l16, const char * stage, const char * pwpw, bool use_pre, bool use_pc,
+                   std::vector<float> & out_attn, std::vector<float> & out_state, std::vector<float> * out_snap) {
+        setenv("PF_GDN_PF_L16", l16, 1);
+        setenv("PF_GDN_PF_STAGE", stage, 1);
+        if (pwpw) setenv("PF_GDN_PF_WPW", pwpw, 1); else unsetenv("PF_GDN_PF_WPW");
+        step_info hi = info;
+        hi.pc_active = use_pc ? 1 : 0;
+        up(q, d_info, {hi});
+        q.memcpy(d_st, state.data(), state.size() * 4).wait();
+        if (use_pc) q.memset(d_snap, 0, state.size() * 4);
+        pc_snap snap{};
+        if (use_pc) {
+            snap.base = d_snap;
+            snap.stride = (int64_t)n_head * hd * hd;
+            snap.layer_off = 0;
+            snap.gdn_per = (int32_t)(n_head * hd * hd);
+            snap.conv_per = 0;
+            snap.cap_floats = (int64_t)n_head * hd * hd;
+        }
+        gdn_launch(q, d_conv, d_alpha, d_dt, d_ssm, d_beta, d_st, d_out, d_info, hd, n_kv, n_head, conv_dim, scale,
+                   n_slots, 1, 0, tpb, T, snap, use_pre ? d_pbt : nullptr, use_pre ? d_pg : nullptr, false, eps);
+        q.wait();
+        out_attn.resize((size_t)T * n_heads_hd);
+        out_state.resize(state.size());
+        dn(q, out_attn, d_out);
+        dn(q, out_state, d_st);
+        if (out_snap) {
+            out_snap->resize(state.size());
+            dn(q, *out_snap, d_snap);
+        }
+    };
+    std::vector<float> base_a, base_s, a, st, sn;
+    run("1", "1", nullptr, true, false, base_a, base_s, nullptr);
+    check_f32("gdn_pf l16 vs scalar", base_a, ref, 2e-4, 1e-3);
+    check_f32("gdn_pf l16 state vs scalar", base_s, ref_state, 2e-4, 1e-3);
+    // Staged off and each legal work-group width keep bit-identical arithmetic.
+    run("1", "0", nullptr, true, false, a, st, nullptr);
+    check_f32("gdn_pf stage0 exact", a, base_a, 0.0, 0.0);
+    check_f32("gdn_pf stage0 state exact", st, base_s, 0.0, 0.0);
+    const size_t max_wg = q.get_device().get_info<sycl::info::device::max_work_group_size>();
+    const int widths[3] = {8, 16, 32};
+    for (int w : widths) {
+        if ((size_t)w * 32 > max_wg) continue;
+        char buf[8];
+        std::snprintf(buf, sizeof(buf), "%d", w);
+        run("1", "1", buf, true, false, a, st, nullptr);
+        std::string nm = std::string("gdn_pf wpw") + buf + " exact";
+        check_f32(nm.c_str(), a, base_a, 0.0, 0.0);
+        check_f32((nm + " state").c_str(), st, base_s, 0.0, 0.0);
+    }
+    // Prefix-cache snapshot template: same output/state, snapshot == final state.
+    run("1", "1", nullptr, true, true, a, st, &sn);
+    check_f32("gdn_pf pc exact", a, base_a, 0.0, 0.0);
+    check_f32("gdn_pf pc state exact", st, base_s, 0.0, 0.0);
+    check_f32("gdn_pf pc snapshot", sn, base_s, 0.0, 0.0);
+    // Old shared-SLM fallback (PF_GDN_PF_L16=0) and the no-precomp arm.
+    run("0", "1", nullptr, true, false, a, st, nullptr);
+    check_f32("gdn_pf l16=0 fallback", a, ref, 2e-4, 1e-3);
+    check_f32("gdn_pf l16=0 fallback state", st, ref_state, 2e-4, 1e-3);
+    run("1", "1", nullptr, false, false, a, st, nullptr);
+    check_f32("gdn_pf no-precomp", a, ref, 2e-4, 1e-3);
+    check_f32("gdn_pf no-precomp state", st, ref_state, 2e-4, 1e-3);
+    setenv("PF_GDN_PF_L16", "1", 1);
+    setenv("PF_GDN_PF_STAGE", "1", 1);
+    unsetenv("PF_GDN_PF_WPW");
+    free(d_conv, q); free(d_alpha, q); free(d_beta, q); free(d_dt, q); free(d_ssm, q);
+    free(d_st, q); free(d_out, q); free(d_pbt, q); free(d_pg, q); free(d_snap, q); free(d_info, q);
+}
+
+// ---------------------------------------------------------------------------
+// PF_ATTN_COMBINE_STAGE=0 / PF_ATTN_COMBINE_L=N must match the default staged
+// combine (same split order, same exp weights) on the sparse-prefill shape.
+static void test_attn_combine_envs(queue & q) {
+    const int n_head = 4, hd = 256, nsp = 8, n_rows = 2;
+    const int pstride = 2 + hd;
+    step_info info{};
+    info.n_rows = n_rows;
+    info.tpb = 1;
+    info.n_real = 1;
+    info.n_real_row[0] = 1;
+    info.n_real_row[1] = 1;
+    info.active[0] = 1;
+    info.active[1] = 1;
+    info.pos[0] = 3;
+    info.pos[1] = 8;
+    info.slot[0] = 0;
+    info.slot[1] = 0;
+    step_info * d_info = dev<step_info>(q, 1);
+    q.memcpy(d_info, &info, sizeof(info)).wait();
+    const size_t npart = (size_t)n_rows * n_head * nsp * pstride;
+    std::vector<float> part(npart);
+    for (int r = 0; r < n_rows; r++) {
+        for (int h = 0; h < n_head; h++) {
+            for (int s = 0; s < nsp; s++) {
+                float * p = &part[(((size_t)r * n_head + h) * nsp + s) * pstride];
+                p[0] = rnd(r * 1000 + h * 100 + s + 1) * 2.f;
+                p[1] = 0.25f + std::fabs(rnd(r * 1000 + h * 100 + s + 500));
+                for (int d = 0; d < hd; d++) p[2 + d] = rnd(r * 7919 + h * 613 + s * 97 + d);
+            }
+        }
+    }
+    const size_t nout = (size_t)n_rows * n_head * hd;
+    float * d_part = dev<float>(q, npart);
+    up(q, d_part, part);
+    float * d_o0 = dev<float>(q, nout), *d_o1 = dev<float>(q, nout), *d_o2 = dev<float>(q, nout);
+    unsetenv("PF_ATTN_COMBINE_STAGE");
+    unsetenv("PF_ATTN_COMBINE_L");
+    attn_combine_launch(q, d_part, nullptr, d_o0, d_info, n_head, hd, nsp, n_rows, 1);
+    setenv("PF_ATTN_COMBINE_STAGE", "0", 1);
+    attn_combine_launch(q, d_part, nullptr, d_o1, d_info, n_head, hd, nsp, n_rows, 1);
+    unsetenv("PF_ATTN_COMBINE_STAGE");
+    setenv("PF_ATTN_COMBINE_L", "2", 1);
+    attn_combine_launch(q, d_part, nullptr, d_o2, d_info, n_head, hd, nsp, n_rows, 1);
+    unsetenv("PF_ATTN_COMBINE_L");
+    std::vector<float> o0(nout), o1(nout), o2(nout);
+    q.memcpy(o0.data(), d_o0, nout * 4).wait();
+    q.memcpy(o1.data(), d_o1, nout * 4).wait();
+    q.memcpy(o2.data(), d_o2, nout * 4).wait();
+    check_f32("combine stage=0 vs default", o1, o0, 1e-6, 1e-5);
+    check_f32("combine L=2 vs default", o2, o0, 1e-6, 1e-5);
+    // Single-row decode shape (n_rows*n_real == 1): STAGE=0/V2 must keep the
+    // staged default and produce the identical result.
+    {
+        step_info dinfo{};
+        dinfo.n_rows = 1;
+        dinfo.tpb = 1;
+        dinfo.n_real = 1;
+        dinfo.n_real_row[0] = 1;
+        dinfo.active[0] = 1;
+        dinfo.pos[0] = 5;
+        dinfo.slot[0] = 0;
+        step_info * dd = dev<step_info>(q, 1);
+        q.memcpy(dd, &dinfo, sizeof(dinfo)).wait();
+        const size_t dpn = (size_t)n_head * nsp * pstride;
+        float * dp = dev<float>(q, dpn);
+        up(q, dp, std::vector<float>(part.begin(), part.begin() + dpn));
+        const size_t don = (size_t)n_head * hd;
+        float * do0 = dev<float>(q, don), *do1 = dev<float>(q, don);
+        unsetenv("PF_ATTN_COMBINE_STAGE");
+        attn_combine_launch(q, dp, nullptr, do0, dd, n_head, hd, nsp, 1, 1);
+        setenv("PF_ATTN_COMBINE_STAGE", "0", 1);
+        attn_combine_launch(q, dp, nullptr, do1, dd, n_head, hd, nsp, 1, 1);
+        unsetenv("PF_ATTN_COMBINE_STAGE");
+        std::vector<float> a0(don), a1(don);
+        q.memcpy(a0.data(), do0, don * 4).wait();
+        q.memcpy(a1.data(), do1, don * 4).wait();
+        check_f32("combine decode stage=0 vs default", a1, a0, 0.0, 0.0);
+        free(dd, q); free(dp, q); free(do0, q); free(do1, q);
+    }
+    free(d_info, q); free(d_part, q); free(d_o0, q); free(d_o1, q); free(d_o2, q);
+}
+
 int main() {
     setenv("PF_GDN_COLS", "8", 1);
     setenv("PF_GDN_COLS_MIN", "1", 1);
     setenv("PF_GDN_VEC", "0", 1);
+    setenv("PF_GDN_PF_SHARED", "1", 1);
     setenv("PF_ATTN_XMX_MIN", "1", 1);
     try {
         queue q{sycl::gpu_selector_v, sycl::property::queue::in_order()};
         std::printf("device: %s\n", q.get_device().get_info<sycl::info::device::name>().c_str());
         test_gdn_conv(q);
         test_gdn_head(q);
+        test_gdn_prefill(q);
         test_df_rope(q);
         test_df_attn(q);
         test_df_sel(q);
         test_attn_xmx(q);
         test_attn_gqa8(q);
+        test_attn_f16_v2(q);
+        test_attn_combine_envs(q);
     } catch (const sycl::exception & e) {
         std::printf("SYCL exception: %s\n", e.what());
         return 1;

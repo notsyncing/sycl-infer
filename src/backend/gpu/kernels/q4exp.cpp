@@ -911,6 +911,43 @@ sycl::event q4_silu_scale_launch(queue & q, float * x, int n, float scale) {
     return q.parallel_for(range<1>((size_t)n), [=](id<1> i) { x[i[0]] = silu_f(x[i[0]] * scale); });
 }
 
+// Prefill HC up input: silu(x*scale) fused with the per-32 grouped-int8
+// activation quantizer, so the padded 256-wide lo buffer is read once and
+// neither written back nor re-read by D->quantize.  One 256-thread work-group
+// per token (8 subgroups = the 8 32-value groups); the arithmetic, f16 scale
+// bits and round/clamp are those of act_quant_grp_launch on silu(x*scale).
+bool q4_hc_prefill_siluq_launch(queue & q, const float * x, int8_t * xq, uint16_t * asa, int n_tok, int lowr,
+                                float scale) {
+    constexpr int WG = 256, NG = 8;
+    if (!x || !xq || !asa || n_tok <= 0 || lowr != WG) {
+        return false;
+    }
+    q.submit([&](handler & h) {
+        h.parallel_for(nd_range<1>((size_t)n_tok * WG, WG), [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+            const int tok = (int)it.get_group(0);
+            const int tid = (int)it.get_local_id(0);
+            const int g = tid >> 5;
+            const int lane = tid & 31;
+            const sub_group sg = it.get_sub_group();
+            const size_t idx = (size_t)tok * WG + (size_t)g * 32 + (size_t)lane;
+            const float v = silu_f(x[idx] * scale);
+            const float mx = sycl::reduce_over_group(sg, sycl::fabs(v), sycl::maximum<float>());
+            const float sc = mx > 0.f ? mx / 127.0f : 1.0f;
+            const float inv = 1.0f / sc;
+            const int qi = (int)sycl::round(v * inv);
+            const int8_t q8 = (int8_t)sycl::max(-127, sycl::min(127, qi));
+            xq[idx] = q8;
+            if (lane == 0) {
+                sycl::half hs(sc);
+                uint16_t bits;
+                __builtin_memcpy((void *)&bits, &hs, sizeof(bits));
+                asa[(size_t)tok * NG + g] = bits;
+            }
+        });
+    });
+    return true;
+}
+
 void q4_up_gemv_launch(queue & q, const void * w, uint32_t type, const float * x, int xs, float * out, int os,
                        int n_tok, int K, int N) {
     const int nb = K / 32;
@@ -1144,21 +1181,32 @@ static void inject_f32_impl(queue & q, const float * w, const float * x, int xs,
 template <int WG, bool V4>
 static sycl::event hc_inject_mix_impl(queue & q, const float * iw, const float * ix, int ixs, float * iout, int ios,
                                       int iK, int iN, const float * xn, const float * gate, float * mixed,
-                                      int n_tok, int n_embd, int hc) {
+                                      int n_tok, int n_embd, int hc, bool tok_major) {
     constexpr int NSG = WG / 32;
     const int n4 = iK >> 2;
-    const int inj_groups = n_tok * iN;
     const int mix_per_tok = n_embd / WG;
-    const int mix_groups = n_tok * mix_per_tok;
+    // Token-major group order: a token's inject groups (iN) are followed by
+    // its mix groups (mix_per_tok), so both consumers read that token's 32 KB
+    // `xn` row while it is still in L2 instead of the inject reading all
+    // tokens and the mix re-reading them after they were evicted.  Pure
+    // scheduling: arithmetic and reduction order are unchanged (bit-identical).
+    const int per_tok = iN + mix_per_tok;
     return q.submit([&](handler & h) {
         local_accessor<float, 1> red(NSG, h);
-        h.parallel_for(nd_range<1>((size_t)(inj_groups + mix_groups) * WG, WG),
+        h.parallel_for(nd_range<1>((size_t)n_tok * per_tok * WG, WG),
                        [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
                            const int g = (int)it.get_group(0);
                            const int tid = (int)it.get_local_id(0);
-                           if (g < inj_groups) {
-                               const int row = g % iN;
-                               const int tok = g / iN;
+                           int tok = 0, rem = 0;
+                           if (tok_major) {
+                               tok = g / per_tok;
+                               rem = g - tok * per_tok;
+                           } else {
+                               tok = (g < n_tok * iN) ? (g / iN) : ((g - n_tok * iN) / mix_per_tok);
+                               rem = (g < n_tok * iN) ? (g % iN) : (iN + (g - n_tok * iN) % mix_per_tok);
+                           }
+                           if (rem < iN) {
+                               const int row = rem;
                                const sub_group sg = it.get_sub_group();
                                const float * wp = iw + (size_t)row * (size_t)iK;
                                const float * xp = ix + (size_t)tok * (size_t)ixs;
@@ -1217,9 +1265,8 @@ static sycl::event hc_inject_mix_impl(queue & q, const float * iw, const float *
                                    iout[(size_t)tok * (size_t)ios + row] = s;
                                }
                            } else {
-                               const int mg = g - inj_groups;
-                               const int i = mg / mix_per_tok;
-                               const int c = (mg % mix_per_tok) * WG + tid;
+                               const int i = tok;
+                               const int c = (rem - iN) * WG + tid;
                                float acc = 0.f;
                                for (int s = 0; s < hc; s++) {
                                    const size_t o = ((size_t)i * hc + s) * n_embd + c;
@@ -1914,6 +1961,106 @@ void q4_inject_launch(queue & q, const void * w, uint32_t type, const float * x,
     q4_up_gemv_launch(q, w, type, x, xs, out, os, n_tok, K, N);
 }
 
+// Token-batched F32 inject + mix (prefill tail): one inject work-group handles
+// up to TOKB tokens of one inject row, loading the 32 KB float weight row once
+// per tile instead of once per token (weight L2 traffic / TOKB), while keeping
+// the exact per-token V4 accumulation order (i ascending -> a0..a3), subgroup
+// reduce and red[0..NSG-1] sequential sum.  Token tiles are emitted inject-first
+// then mix for the same tokens so the tile's xn rows stay hot in L2 for both.
+template <int WG, int TOKB>
+static sycl::event hc_inject_mix_tokb_impl(queue & q, const float * iw, const float * ix, int ixs, float * iout,
+                                           int ios, int iK, int iN, const float * xn, const float * gate,
+                                           float * mixed, int n_tok, int n_embd, int hc) {
+    constexpr int NSG = WG / 32;
+    const int n4 = iK >> 2;
+    const int mix_per_tok = n_embd / WG;
+    const int ntiles = (n_tok + TOKB - 1) / TOKB;
+    const int full = iN + TOKB * mix_per_tok;
+    const int rem_tok = n_tok - (ntiles - 1) * TOKB;
+    const int total = (ntiles - 1) * full + iN + rem_tok * mix_per_tok;
+    return q.submit([&](handler & h) {
+        local_accessor<float, 1> red((size_t)TOKB * NSG, h);
+        h.parallel_for(nd_range<1>((size_t)total * WG, WG),
+                       [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+                           const int g = (int)it.get_group(0);
+                           const int tid = (int)it.get_local_id(0);
+                           int tok0 = 0, within = 0, tcnt = 0;
+                           const int last_base = (ntiles - 1) * full;
+                           if (g < last_base) {
+                               const int tile = g / full;
+                               within = g - tile * full;
+                               tok0 = tile * TOKB;
+                               tcnt = TOKB;
+                           } else {
+                               tok0 = (ntiles - 1) * TOKB;
+                               within = g - last_base;
+                               tcnt = n_tok - tok0;
+                           }
+                           if (within < iN) {
+                               const int row = within;
+                               const sub_group sg = it.get_sub_group();
+                               const float4 * w4 = (const float4 *)(iw + (size_t)row * (size_t)iK);
+                               const float4 * xbase = (const float4 *)(ix + (size_t)tok0 * (size_t)ixs);
+                               const int xstride4 = ixs >> 2;
+                               float a0[TOKB], a1[TOKB], a2[TOKB], a3[TOKB];
+#pragma unroll
+                               for (int t = 0; t < TOKB; t++) {
+                                   a0[t] = 0.f;
+                                   a1[t] = 0.f;
+                                   a2[t] = 0.f;
+                                   a3[t] = 0.f;
+                               }
+                               for (int i = tid; i < n4; i += WG) {
+                                   const float4 wv = w4[i];
+#pragma unroll
+                                   for (int t = 0; t < TOKB; t++) {
+                                       if (t < tcnt) {
+                                           const float4 xv = xbase[(size_t)t * (size_t)xstride4 + i];
+                                           a0[t] += wv.x() * xv.x();
+                                           a1[t] += wv.y() * xv.y();
+                                           a2[t] += wv.z() * xv.z();
+                                           a3[t] += wv.w() * xv.w();
+                                       }
+                                   }
+                               }
+                               const int sgl = (int)sg.get_local_linear_id();
+                               const int sgi = (int)sg.get_group_linear_id();
+#pragma unroll
+                               for (int t = 0; t < TOKB; t++) {
+                                   if (t < tcnt) {
+                                       float v = (a0[t] + a1[t]) + (a2[t] + a3[t]);
+                                       v = reduce_over_group(sg, v, plus<float>());
+                                       if (sgl == 0) red[(size_t)t * NSG + sgi] = v;
+                                   }
+                               }
+                               it.barrier(sycl::access::fence_space::local_space);
+                               if (tid == 0) {
+#pragma unroll
+                                   for (int t = 0; t < TOKB; t++) {
+                                       if (t < tcnt) {
+                                           float s = red[(size_t)t * NSG];
+                                           for (int i = 1; i < NSG; i++) s += red[(size_t)t * NSG + i];
+                                           iout[(size_t)(tok0 + t) * (size_t)ios + row] = s;
+                                       }
+                                   }
+                               }
+                           } else {
+                               const int rem = within - iN;
+                               const int mt = rem / mix_per_tok;
+                               const int chunk = rem - mt * mix_per_tok;
+                               const int i = tok0 + mt;
+                               const int c = chunk * WG + tid;
+                               float acc = 0.f;
+                               for (int s = 0; s < hc; s++) {
+                                   const size_t o = ((size_t)i * hc + s) * n_embd + c;
+                                   acc += xn[o] * sigmoid_f(gate[o]);
+                               }
+                               mixed[(size_t)i * n_embd + c] = acc / (float)hc;
+                           }
+                       });
+    });
+}
+
 // One dispatch for the layer's HC inject and HC mix (see the kernel above).
 // Falls back to the two existing launchers when the inject is not the F32
 // workgroup path or n_embd is not a multiple of the 256-thread group.
@@ -1922,6 +2069,7 @@ sycl::event q4_hc_inject_mix_launch(queue & q, const void * iw, uint32_t type, c
                                     int n_tok, int n_embd, int hc) {
     const bool f32 = type != 8 && type != 30 && type != 7;
     static const bool par = si::env::i32("PF_Q4_INJECT", 1) != 0;
+    static const bool tok_major = si::env::i32("PF_Q4_INJECT_TOKMAJOR", 1) != 0;
     constexpr int WG = 256;
     if (f32 && par && n_tok > 0 && iN > 0 && iK > 0 && n_embd > 0 && (n_embd % WG) == 0) {
         const bool v4 =
@@ -1946,12 +2094,27 @@ sycl::event q4_hc_inject_mix_launch(queue & q, const void * iw, uint32_t type, c
             return hc_inject_mix4_impl<WG, false>(q, (const float *)iw, ix, ixs, iout, ios, iK, iN, xn, gate, mixed,
                                                   n_tok, n_embd, hc);
         }
+        static const int inject_toks = si::env::i32("PF_Q4_INJECT_TOKS", 4);
+        if (v4 && tok_major && inject_toks >= 2 && n_tok >= 2) {
+            if (inject_toks == 2) {
+                return hc_inject_mix_tokb_impl<WG, 2>(q, (const float *)iw, ix, ixs, iout, ios, iK, iN, xn, gate,
+                                                      mixed, n_tok, n_embd, hc);
+            }
+            if (inject_toks == 4) {
+                return hc_inject_mix_tokb_impl<WG, 4>(q, (const float *)iw, ix, ixs, iout, ios, iK, iN, xn, gate,
+                                                      mixed, n_tok, n_embd, hc);
+            }
+            if (inject_toks == 8) {
+                return hc_inject_mix_tokb_impl<WG, 8>(q, (const float *)iw, ix, ixs, iout, ios, iK, iN, xn, gate,
+                                                      mixed, n_tok, n_embd, hc);
+            }
+        }
         if (v4) {
             return hc_inject_mix_impl<WG, true>(q, (const float *)iw, ix, ixs, iout, ios, iK, iN, xn, gate, mixed,
-                                                n_tok, n_embd, hc);
+                                                n_tok, n_embd, hc, tok_major);
         }
         return hc_inject_mix_impl<WG, false>(q, (const float *)iw, ix, ixs, iout, ios, iK, iN, xn, gate, mixed, n_tok,
-                                             n_embd, hc);
+                                             n_embd, hc, tok_major);
     }
     q4_inject_launch(q, iw, type, ix, ixs, iout, ios, n_tok, iK, iN);
     return q4_hc_mix_launch(q, xn, gate, mixed, n_tok, n_embd, hc);
@@ -2556,5 +2719,6 @@ void q4_moe_reduce_gate_combine_shdn_launch(queue & q, const float * acc, const 
             sh_wsc, inject, hc, residual, block_out, out_stride, prefetch, acc_pref, sgate_pre);
     }
 }
+
 
 } // namespace si
