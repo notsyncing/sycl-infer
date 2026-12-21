@@ -428,8 +428,7 @@ void engine::q4_alloc() {
         }
     }
     q4x_.qsa.on = q4_hp(hp).idx_kpool > 1 && q4_hp(hp).idx_top_k > 0 && max_seq > q4_hp(hp).idx_top_k
-                  && q4_hp(hp).idx_n_head > 0 && !si::env::flag("PF_Q4_NOQSA")
-                  && !(mtp.mtp_on && !si::env::flag("PF_Q4_MTP_QSA"));
+                  && q4_hp(hp).idx_n_head > 0 && !si::env::flag("PF_Q4_NOQSA");
     if (q4x_.qsa.on) {
         q4x_.qsa.max_seq = max_seq;
         // Choose the selector-state layout by context depth.  The per-(layer,

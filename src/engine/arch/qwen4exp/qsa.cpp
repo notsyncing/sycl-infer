@@ -878,6 +878,9 @@ void engine::qsa_reset_slot(int slot) {
             }
         }
     }
+    for (auto & sn : q4x_.qsa.mtp_snap) {
+        sn.valid = false;
+    }
     // The device ring/pool mirrors the host state; it must not survive a slot
     // handoff either (a deferred update or a device chain could still read it).
     if (q4x_.qsa.sel_dev || q4x_.qsa.pf_sel_dev) {
@@ -893,6 +896,156 @@ void engine::qsa_reset_slot(int slot) {
     if (qdbg) {
         si::logf("[qsa] reset slot=%d: cleared %d layer state(s)\n", slot, had);
     }
+}
+
+// MTP verify rollback: allocate the per-layer snapshot (pre-verify device ring
+// and the rows' raw indexer keys).  Small: kp x id f16 plus rows x id f32 per
+// attention layer (about 42 KB total on the 35B).
+void engine::qsa_mtp_snap_ensure(int a, int dev, int slot, int rows, int pos0, int kp, int id, const float * k_norm,
+                                 int n_rot, float rope_base, float eps) {
+    if ((int)q4x_.qsa.mtp_snap.size() <= a) {
+        q4x_.qsa.mtp_snap.resize((size_t)a + 1);
+    }
+    qsa_state::mtp_snap_t & sn = q4x_.qsa.mtp_snap[(size_t)a];
+    if (sn.pre_ring && (sn.dev != dev || sn.cap_rows < rows)) {
+        sycl::queue & oldq = dev_queue(sn.dev < 0 ? 0 : sn.dev);
+        oldq.wait();
+        sycl::free(sn.pre_ring, oldq);
+        sycl::free(sn.kraw, oldq);
+        sn.pre_ring = nullptr;
+        sn.kraw = nullptr;
+    }
+    if (!sn.pre_ring) {
+        sn.pre_ring = (sycl::half *)dev_alloc_on(dev, (size_t)kp * (size_t)id * sizeof(sycl::half));
+        sn.kraw = (float *)dev_alloc_on(dev, (size_t)rows * (size_t)id * sizeof(float));
+        if (!sn.pre_ring || !sn.kraw) {
+            throw std::runtime_error("qwen4exp: MTP QSA rollback snapshot allocation failed");
+        }
+        sn.cap_rows = rows;
+        sn.dev = dev;
+    }
+    sn.valid = true;
+    sn.slot = slot;
+    sn.pos0 = pos0;
+    sn.rows = rows;
+    sn.kp = kp;
+    sn.id = id;
+    sn.n_rot = n_rot;
+    sn.rope_base = rope_base;
+    sn.eps = eps;
+    sn.k_norm = k_norm;
+}
+
+// Restore every attention layer's device ring to the accepted prefix and
+// re-apply the accepted rows' raw keys (which recomputes the accepted pools).
+// `n_acc` is the number of accepted verify rows (j + 1, including row 0).
+void engine::qsa_mtp_verify_rollback(int n_acc) {
+    if (!q4x_.qsa.on) {
+        return;
+    }
+    const hparams & hp = m.hp;
+    const int kp = qsa_pool_div(hp);
+    const int id = q4_hp(hp).idx_head_dim;
+    for (size_t a = 0; a < q4x_.qsa.mtp_snap.size(); a++) {
+        qsa_state::mtp_snap_t & sn = q4x_.qsa.mtp_snap[a];
+        if (!sn.valid) {
+            continue;
+        }
+        sn.valid = false;
+        if (a >= q4x_.qsa.idx_slot.size() || sn.slot < 0 || sn.slot >= (int)q4x_.qsa.idx_slot[a].size()
+            || !q4x_.qsa.idx_slot[a][(size_t)sn.slot] || sn.dev < 0 || sn.dev >= (int)q4x_.qsa.dev.size()) {
+            continue;
+        }
+        qsa_state::idx_slot_dev & sd = *q4x_.qsa.idx_slot[a][(size_t)sn.slot];
+        qsa_state::dev_buf & d = q4x_.qsa.dev[(size_t)sn.dev];
+        if (!sd.pool || !sd.ring || !d.poolf) {
+            continue;
+        }
+        sycl::queue & q = dev_queue(sn.dev);
+        (void)q.memcpy(sd.ring, sn.pre_ring, (size_t)kp * (size_t)id * sizeof(sycl::half));
+        const int na = std::max(0, std::min(n_acc, sn.rows));
+        if (na > 0) {
+            qsa_idx_update_batch_launch(q, sn.kraw, sn.pos0, sd.ring, sd.pool, d.poolf, sn.k_norm, id, kp, sn.n_rot,
+                                        sn.rope_base, sn.eps, na);
+        }
+    }
+}
+
+// PF_Q4_MTP_SELFTEST: the same-state plain reference decodes T tokens on the
+// engine before the MTP cycles; that advances the QSA indexer state past the
+// prompt.  Save the whole slot state (host cache and per-layer device pool/ring)
+// and restore it after the reference, so the MTP verify starts from the exact
+// post-prefill state.  Diagnostic only (selftest); memory is O(pool).
+void engine::qsa_selftest_save(int slot) {
+    if (!q4x_.qsa.on) {
+        return;
+    }
+    qsa_flush();
+    const hparams & hp = m.hp;
+    const int kp = qsa_pool_div(hp);
+    const int id = q4_hp(hp).idx_head_dim;
+    const int npool = q4x_.qsa.max_seq / kp + 2;
+    qsa_state::selftest_save_t & sv = q4x_.qsa.selftest_save;
+    sv.active = true;
+    sv.slot = slot;
+    sv.layers.assign((size_t)attn_layers(), {});
+    for (int a = 0; a < attn_layers(); a++) {
+        qsa_state::selftest_save_t::layer_t & L = sv.layers[(size_t)a];
+        if (a < (int)q4x_.qsa.cache.size() && slot >= 0 && slot < (int)q4x_.qsa.cache[(size_t)a].size()
+            && q4x_.qsa.cache[(size_t)a][(size_t)slot]) {
+            const qsa_state::slot_state & sp = *q4x_.qsa.cache[(size_t)a][(size_t)slot];
+            L.has_host = true;
+            L.pool = sp.pool;
+            L.ring = sp.ring;
+            L.n_pool = sp.n_pool;
+        }
+        if (a < (int)q4x_.qsa.idx_slot.size() && slot >= 0 && slot < (int)q4x_.qsa.idx_slot[(size_t)a].size()
+            && q4x_.qsa.idx_slot[(size_t)a][(size_t)slot] && q4x_.qsa.idx_slot[(size_t)a][(size_t)slot]->pool) {
+            const qsa_state::idx_slot_dev & sd = *q4x_.qsa.idx_slot[(size_t)a][(size_t)slot];
+            L.has_dev = true;
+            L.dev = sd.dev;
+            L.ready = sd.ready;
+            L.dpool.resize((size_t)npool * (size_t)id);
+            L.dring.resize((size_t)kp * (size_t)id);
+            sycl::queue & qd = dev_queue(sd.dev);
+            (void)qd.memcpy(L.dpool.data(), sd.pool, L.dpool.size() * sizeof(sycl::half));
+            (void)qd.memcpy(L.dring.data(), sd.ring, L.dring.size() * sizeof(sycl::half));
+            qd.wait();
+        }
+    }
+}
+
+void engine::qsa_selftest_restore() {
+    qsa_state::selftest_save_t & sv = q4x_.qsa.selftest_save;
+    if (!sv.active) {
+        return;
+    }
+    const int slot = sv.slot;
+    for (int a = 0; a < (int)sv.layers.size() && a < attn_layers(); a++) {
+        const qsa_state::selftest_save_t::layer_t & L = sv.layers[(size_t)a];
+        if (a < (int)q4x_.qsa.cache.size() && slot >= 0 && slot < (int)q4x_.qsa.cache[(size_t)a].size()) {
+            if (L.has_host && q4x_.qsa.cache[(size_t)a][(size_t)slot]) {
+                qsa_state::slot_state & sp = *q4x_.qsa.cache[(size_t)a][(size_t)slot];
+                sp.pool = L.pool;
+                sp.ring = L.ring;
+                sp.n_pool = L.n_pool;
+            } else if (!L.has_host) {
+                q4x_.qsa.cache[(size_t)a][(size_t)slot].reset();
+            }
+        }
+        if (L.has_dev && a < (int)q4x_.qsa.idx_slot.size() && slot >= 0
+            && slot < (int)q4x_.qsa.idx_slot[(size_t)a].size() && q4x_.qsa.idx_slot[(size_t)a][(size_t)slot]
+            && q4x_.qsa.idx_slot[(size_t)a][(size_t)slot]->pool) {
+            qsa_state::idx_slot_dev & sd = *q4x_.qsa.idx_slot[(size_t)a][(size_t)slot];
+            sd.ready = L.ready;
+            sycl::queue & qd = dev_queue(sd.dev);
+            (void)qd.memcpy(sd.pool, L.dpool.data(), L.dpool.size() * sizeof(sycl::half));
+            (void)qd.memcpy(sd.ring, L.dring.data(), L.dring.size() * sizeof(sycl::half));
+            qd.wait();
+        }
+    }
+    sv.layers.clear();
+    sv.active = false;
 }
 
 // Wait for the copies deferred by qsa_attention and apply the update of every
@@ -1657,6 +1810,12 @@ bool engine::qsa_attention(int a, const layer_t & L, int dev, int n_tok, const s
         }
     }
 
+    // MTP verify (mode-2 forward with mtp_dt): its rows are k+1 speculative
+    // positions and a partial accept rolls them back.  Keep the indexer state on
+    // the device path even below the selector budget (dense attention is still
+    // exact there) so the rollback hook can restore the ring consistently.
+    const bool mtp_v = inf && inf->mtp_dt && q4x_.qsa.on;
+
     // PF_QSA_SEL_DEV: the early chain already produced the selected key list
     // on the device (and the host pool was handed over before the current
     // token's update).  No host wait is needed: the gather/attention are
@@ -1729,7 +1888,7 @@ bool engine::qsa_attention(int a, const layer_t & L, int dev, int n_tok, const s
     // overlap.  The copy rides the main in-order queue, which orders it after
     // this layer's hc_mix (the source) and before the next layer's hc_mix.
     static const bool defer_on = SI_ENV_I32("PF_QSA_DEFER", 1) != 0;
-    const bool defer = defer_on && !need && a < (int)q4x_.qsa.pending.size();
+    const bool defer = defer_on && !need && !mtp_v && a < (int)q4x_.qsa.pending.size();
     if (defer) {
         qsa_stage_ensure(a, n_tok, false, false, dev);
         qsa_state::stage_t & st = q4x_.qsa.stage[(size_t)a];
@@ -1766,7 +1925,7 @@ bool engine::qsa_attention(int a, const layer_t & L, int dev, int n_tok, const s
     // (sel) while the device idles.  Here the indexer, ring/pool update,
     // per-row score and top-k are device kernels, and the gather/attention
     // consumes d.dsel directly, so the host never waits between rope and `wo`.
-    if (q4x_.qsa.pf_sel_dev && need && n_tok > 1) {
+    if (q4x_.qsa.pf_sel_dev && (need || mtp_v) && n_tok > 1) {
         const kv_dtype_t dk0 = kv_k_dtype(), dv0 = kv_v_dtype();
         const bool devkv0 = dk0 == dv0 && (dk0 == kv_dtype_t::f16 || dk0 == kv_dtype_t::i8 || dk0 == kv_dtype_t::i4);
         // The selector/indexer kernels are KV-type independent; only the
@@ -1774,8 +1933,8 @@ bool engine::qsa_attention(int a, const layer_t & L, int dev, int n_tok, const s
         // both i8 and i4 (see qsa_gather_rows_launch), so long-context i4 (the
         // profile's >256k KV tier, including 1M) gets the device path too.
         bool ok = !is_cpu(dev) && devkv0 && hd == 256 && n_tok <= kMaxB * kMaxT
-                  && !(inf && inf->pc_active) && q4_layer(L).idx.q_proj.type == 30
-                  && q4_layer(L).idx.k_proj.type == 30;
+                  && !(inf && inf->pc_active && !inf->mtp_dt) && !(mtp_v && q4x_.qsa.pf_staged)
+                  && q4_layer(L).idx.q_proj.type == 30 && q4_layer(L).idx.k_proj.type == 30;
         int cslot = -1;
         if (ok) {
             for (int i = 0; i < n_tok; i++) {
@@ -1833,12 +1992,23 @@ bool engine::qsa_attention(int a, const layer_t & L, int dev, int n_tok, const s
                     acc += qsa_now_ms() - t0;
                 }
             };
+            if (mtp_v && !staged) {
+                qsa_mtp_snap_ensure(a, dev, cslot, n_tok, pos0, kp, id, wf32(dev, q4_layer(L).idx.k_norm),
+                                    hp.n_rot, hp.rope_base, hp.rms_eps);
+                qsa_state::mtp_snap_t & sn = q4x_.qsa.mtp_snap[(size_t)a];
+                qsa_state::idx_slot_dev & sd0 = *q4x_.qsa.idx_slot[(size_t)a][(size_t)cslot];
+                (void)q.memcpy(sn.pre_ring, sd0.ring, (size_t)kp * (size_t)id * sizeof(sycl::half));
+            }
             phase(q4x_.qsa.gemv_ms, [&] {
                 qsa_indexer_batch_launch(q, mixed, wptr(dev, q4_layer(L).idx.q_proj.data),
                                          wptr(dev, q4_layer(L).idx.k_proj.data), n_embd, inh, id, hp.n_rot,
                                          hp.rope_base, pos0, wf32(dev, q4_layer(L).idx.q_norm), b.q, b.k, hp.rms_eps,
                                          n_tok);
             });
+            if (mtp_v && !staged) {
+                qsa_state::mtp_snap_t & sn = q4x_.qsa.mtp_snap[(size_t)a];
+                (void)q.memcpy(sn.kraw, b.k, (size_t)n_tok * (size_t)id * sizeof(float));
+            }
             // With sel_dev the per-layer device pools already exist (and are
             // used by the decode selector); the staged prefill selector can
             // copy the host-authoritative pool into the current layer's slot
@@ -1895,6 +2065,12 @@ bool engine::qsa_attention(int a, const layer_t & L, int dev, int n_tok, const s
                                                 wf32(dev, q4_layer(L).idx.k_norm), id, kp, hp.n_rot, hp.rope_base,
                                                 hp.rms_eps, n_tok);
                 });
+            }
+            if (!need) {
+                if (qdbg) {
+                    si::logf("[qsa] pf_sel_dev update-only a=%d slot=%d n_tok=%d\n", a, cslot, n_tok);
+                }
+                return false;
             }
             if (staged) {
                 // Selection and attention are tiled at kQsaSelRows so only one

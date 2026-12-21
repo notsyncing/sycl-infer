@@ -137,7 +137,7 @@ static void usage(const char * prog) {
             "                               single-sequence; anything else decodes plainly.\n"
             "                               DFlash2: docs/design/14-dflash2.md.\n"
             "                               qwen4exp MTP is a short-context win (k=4 ~1.47x\n"
-            "                               at 256); it runs dense unless PF_Q4_MTP_QSA=1.\n"
+            "                               at 256); dense below 2048 keys, QSA above (PF_Q4_MTP_QSA=0|1).\n"
             "  --spec-draft-model <gguf>    DFlash/DFlash2 drafter GGUF (--spec-type\n"
             "                               dflash2).  It reads the target's hidden states\n"
             "                               at the layers its `dflash.target_layers` names\n"
@@ -672,18 +672,15 @@ int main(int argc, char ** argv) {
             return 1;
         }
 
-        // qwen4exp MTP phase 2 runs on the CLI direct path only.  The verify
-        // rolls the recurrent state back per token, which needs the dense
-        // attention path (no pooled/indexer QSA state to unwind), and the paged
-        // KV must cover the whole context.  These are correctness requirements
-        // for --mtp, not performance knobs; they only apply to `gen --mtp`.
-        // QSA + MTP: the verify writes at positions like any batched decode, and
-        // the rejected positions are overwritten when the sequence regenerates
-        // them, so the pooled QSA ring does not need a per-token snapshot for
-        // the paged state itself (the GDN/conv/PLE rollback is separate and
-        // already exists).  Opt in with PF_Q4_MTP_QSA=1 until the margin oracle
-        // has run on it; without it --mtp keeps the dense, pool-free config.
-        const bool mtp_qsa = si::env::flag("PF_Q4_MTP_QSA");
+        // qwen4exp MTP phase 2 runs on the CLI direct path only.  The paged KV
+        // must cover the whole context; that is a correctness requirement for
+        // --mtp, not a performance knob.  QSA + MTP: below the QSA dense-
+        // equivalence budget (idx_top_k = 2048 keys) dense attention is exactly
+        // the reference selector, so a short request keeps the dense, pool-free
+        // config; above it the verify uses the QSA sparse path with the indexer
+        // ring rolled back to the accepted prefix (q4_mtp_generate makes that
+        // decision once the prompt is known).  PF_Q4_MTP_QSA=1 forces QSA,
+        // PF_Q4_MTP_QSA=0 or PF_Q4_NOQSA=1 forces dense.
         if (cmd == "gen" && mtp_len != 0) {
             setenv("PF_Q4_MTP_DRAFT", "1", 1);
             if (mtp_len > 0) {
@@ -691,7 +688,8 @@ int main(int argc, char ** argv) {
                 snprintf(kb, sizeof(kb), "%d", mtp_len);
                 setenv("PF_Q4_MTP_K", kb, 1);
             }
-            if (!mtp_qsa) {
+            const char * mq = si::env::str("PF_Q4_MTP_QSA");
+            if (mq && atoi(mq) == 0) {
                 setenv("PF_Q4_NOQSA", "1", 1);
             }
         }

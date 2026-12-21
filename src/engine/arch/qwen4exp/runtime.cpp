@@ -188,6 +188,18 @@ void arch_ops_registry::q4_destroy(engine & e) {
     }
     e.q4x_.qsa.idx_dev_buf.clear();
     e.qsa_idx_slot_release_all();
+    for (auto & sn : e.q4x_.qsa.mtp_snap) {
+        sycl::queue & qd = e.dev_queue(sn.dev < 0 ? 0 : sn.dev);
+        if (sn.pre_ring) {
+            sycl::free(sn.pre_ring, qd);
+        }
+        if (sn.kraw) {
+            sycl::free(sn.kraw, qd);
+        }
+    }
+    e.q4x_.qsa.mtp_snap.clear();
+    e.q4x_.qsa.selftest_save.layers.clear();
+    e.q4x_.qsa.selftest_save.active = false;
     for (auto & h : e.q4x_.qsa.handoff) {
         if (h.stage) {
             sycl::free(h.stage, e.dev_queue(h.dev < 0 ? 0 : h.dev));

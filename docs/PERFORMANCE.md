@@ -5090,3 +5090,91 @@ at 32 tokens (includes the one-time graph record + ~25 ms first replay).
   259/259 OK after deleting the pre-existing stale `qsa_pool_store_launch` map
   row (launcher removed with the pooled QSA K/V store; its test is wrapped in
   `#if 0` with a note).
+
+## MTP round 5 — long-context QSA verify, ring rollback, batched prompt staging (2026-12-21)
+
+2x A770 AOT acm-g10, oneDNN 2026.1, external sidecar `mtp-Qwen4-35B-A3B-Q8_0.gguf`, map
+`0-19:gpu.0,20-39:gpu.1`, env `PF_PREFIX_CACHE=0 PF_Q4_MTP_DRAFT=1
+PF_Q4_MTP_DRAFT_FILE=<sidecar> PF_Q4_MTP_TIME=1`, harness `dev/bench_mtp_long.cpp` (deterministic
+`depth`-token prompt from a fixed English corpus, greedy, `ntok=128`).  All cells one process per
+depth (k sweep in one process), plain in its own process; 4096 plain warm (first cold run 31.73
+ms/tok decode; rerun 21.87).
+
+**QSA verify path (device selector).** `q4_forward(mode=2)` sets `d_info->pc_active=1` for the
+verify's per-token snapshots; `qsa_attention` required `!pc_active` for `pf_sel_dev`, so QSA MTP
+verify ran the host path (`qsa_idx_sync_host` + host selector + host indexer) at every layer:
+16k QSA verify 89 ms (cycle 102 ms, decode 32.9 ms/tok) vs 47.7 ms after allowing `pc_active` when
+`inf->mtp_dt` (cycle 57.7 ms).  Below the selector budget (`need=false`) MTP verify runs a
+device update-only path so indexer state stays on the same device ring/pool; 1900-token forced-QSA
+selftest is stream-exact against plain.
+
+**QSA ring rollback (correctness).** The verify writes `k+1` rows at `pos0..pos0+k`; `kp=4`, so for
+`k>=4` the last `kp` rows overwrite every ring slot including the accepted row 0.  Rejected rows
+therefore corrupted the ring cell the next pool completion reads (k=6 acceptance collapsed and
+hashes diverged).  `qsa_attention` snapshots each attention layer's pre-verify ring and the rows'
+raw indexer keys (about 42 KB total on the 35B); on a partial accept
+`qsa_mtp_verify_rollback(j+1)` restores the pre-ring and re-applies the accepted rows through
+`qsa_idx_update_batch_launch` (recomputing accepted pools; pools completed only by rejected rows
+are recomputed by the next verify before the selector reads them).  `PF_Q4_MTP_SELFTEST` now
+saves/restores the whole QSA slot state (host cache + device ring/pool) around its same-state
+plain reference, which otherwise advanced the indexer state past the prompt.
+
+**Batched prompt staging.** `PF_Q4_MTP_COMMIT_BATCH` (default 8, `0/1` disables) commits up to 8
+positions at once through the M-row verify kernels: `q4_verify_i8_gemv_launch` for q/k/v (M=8,
+3 segments) and eh_proj (2-token groups, M=8, because the 4-stream rows cap M at 9), and
+`q4_hc_norm` + `q4_hc_down_quant_rows_launch` + `q4_hc_up_mix_verify_launch` for the HC attention
+mixer (with a transposed HC-down scale plane and the F32 inject plane built at draft init).  Stage
+weight streams drop from ~30 MB/token to ~7 MB/token.  Isolated depth-4096 stage:
+**732.0 -> 221.1 ms** (3.31x; batch 8; profile wait 114.7, host prep 58.3, enqueue 48.0 ms).
+Draft KV is identical to per-token commit at depth 2 (`PF_Q4_MTP_COMMIT_CHECK`), and at 33 tokens
+differs only at fp-accumulation ulps (max|diff| 0.039 on V); at 4096 k=4 the target hash
+(`f957c0962d55ad8f`), acceptance (1.56) and cycle were unchanged.  Rejected: `rows_multi` for wide
+q/k/v (M=8 rows one warp per output row re-reads the activation for every row: 497 ms stage vs
+221 ms; the SLM-staged verify GEMV shares the activation across rows).
+
+**Kernel bug fixed.** `i8_grp_gemv_rows_multi_impl`'s NS>=3 segment scan compared
+`seg_v[t].n_rows` instead of the current segment, so segment-0 rows past `seg1.n_rows` were folded
+into segment 2 (the 3-segment q/k/v launch read v weights for q rows).  Fixed to `seg_v[si]`; new
+`NS=3` unit case in `test_kernel_units_native` (seg0 N=5, seg1/seg2 2 rows, `wsc_stride`) passes.
+
+**Measured (depth 512 / 4096 / 16384 / 65536, ntok=128, corpus prompt).**
+
+| depth | plain decode ms/tok | k | mean_acc | draft ms | verify ms | cycle ms | stage ms | prefill s | MTP decode ms/tok (128 tok) |
+|---|---|---|---|---|---|---|---|---|---|
+| 512 | 17.93 | 1 | 0.64 | 2.12 | 23.41 | 25.80 | 29 | 0.61-0.68 | 17.63 (cold init 197) |
+| 512 | | 2 | 1.30 | 4.04 | 27.14 | 31.50 | 27 | | **14.14** |
+| 512 | | 4 | 1.12 | 8.46 | 33.19 | 42.59 | 29 | | 20.39 |
+| 512 | | 6 | 1.59 | 12.98 | 40.58 | 55.29 | 29 | | 21.62 |
+| 4096 | 21.87 | 1 | 0.81 | 2.34 | 37.09 | 39.63 | 220 | 5.63-5.77 | 25.31 (cold init 213) |
+| 4096 | | 2 | 1.02 | 4.53 | 41.12 | 46.16 | 226 | | 24.76 |
+| 4096 | | 4 | 1.67 | 9.01 | 46.74 | 56.42 | 226 | | **23.22** |
+| 4096 | | 6 | 1.93 | 13.50 | 54.42 | 68.72 | 225 | | 25.70 |
+| 16384 | 23.64 | 1 | 0.79 | 2.93 | 42.37 | 46.49 | 885 | 26.2-26.8 | 37.17 (cold init 482) |
+| 16384 | | 2 | 1.23 | 5.22 | 45.68 | 52.65 | 1122 | | 33.28 |
+| 16384 | | 4 | 2.33 | 9.40 | 47.67 | 57.68 | 882 | | **24.92** (cycles 17.7 ms/tok) |
+| 16384 | | 6 | 2.51 | 15.30 | 58.48 | 75.75 | 970 | | 30.49 |
+| 65536* | 26.77 | 1 | 0.84 | 3.95 | 43.70 | 48.75 | 4830 (cold) | 107.1-108.9 | 70.77 (cold init 597) |
+| 65536* | | 2 | 1.48 | 6.49 | 42.87 | 49.71 | 3551 | | 49.12 |
+| 65536* | | 4 | 2.27 | 12.96 | 48.92 | 62.43 | 3545 | | **48.96** (cycles 19.7 ms/tok) |
+| 65536* | | 6 | 2.10 | 19.41 | 56.59 | 76.78 | 3549 | | 54.67 |
+
+`*` 65536 cells need `PF_Q4_MTP_CAP=70000`; the default cap 65536 logs
+`[q4mtp] sequence 65536+128 exceeds the MTP ring (65536 positions) - plain decode` and runs plain
+(106.9 s total, decode 26.32 ms/tok).  Plain 64k prefill `ttfb` 103.8 s; MTP prefill 105.6-106.6 s
+(chunked mode-2 prefill + flush/sync per chunk, ~2-3 s slower).  Acceptance is prompt-dependent
+(this corpus prompt is harder than the short prose prompt of round 4: 512 k4 mean_acc 1.12 here
+vs 2.25 there); at 16k/64k k4 acceptance 2.33/2.27 and cycles are 1.33x/1.36x faster than plain
+decode.  For 128 generated tokens total MTP decode is still slower than plain at 16k/64k because
+staging is linear in prompt (0.88 s / 3.55 s) while the cycle saving is per token; break-even is
+~150 tokens at 16k and ~500 at 64k.  MTP prefill at 4k/16k/64k is 5.63/26.3/105.7 s vs plain
+5.71/25.9/103.8 s.
+
+**Draft memory (PF_Q4_MTP_TIME).** k=4: 1142.0 MiB at 512 (base 876.7 + verify 265.3), 1149.1 at
+4096 (base 883.7), 1173.1 at 16k (base 907.8), 1269.3 at 64k (base 1004.0); verify buffers 69.6/
+134.8/265.3/395.8 MiB at k=1/2/4/6 independent of depth; ring grows ~2 KB/position.
+
+**Quality/selftests.** 512 dense k=4 ntok=32: first divergence idx10 margin 0.219 (<2).  4096 QSA
+k=2/4/6: first divergence idx4 margins 0.083/0.040/0.057 (<2, coherent continuation; k4 and k6
+stream hash `5a67f552eb612e25`).  16384 QSA k=4: 32/32 stream exact vs plain.  1900-token auto
+dense (toggled off because prompt+gen fits `idx_top_k`) and forced-QSA update-only: both 32/32
+exact (`a123be72705026b3`).  `test_q4exp_mtp_accept` sidecar 137/239 = 57.3% (unchanged).

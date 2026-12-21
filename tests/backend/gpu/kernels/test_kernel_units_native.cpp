@@ -470,6 +470,40 @@ static void test_i8grp(queue & q) {
         free(d_wfull, q); free(d_wscfull, q);
     }
 
+    // multi: three segments with the first wider than the second (the q/k/v
+    // shape): seg0 = N rows, seg1/seg2 = 8 rows each with a row-sliced scale
+    // stride.  This is the NS=3 case where a scan that re-tests segment t
+    // instead of the current segment maps q rows into segment 2.
+    {
+        const int ns = 2;
+        float * d_o0 = dev<float>(q, (size_t)M * N);
+        float * d_o1 = dev<float>(q, (size_t)M * ns);
+        float * d_o2 = dev<float>(q, (size_t)M * ns);
+        std::vector<float> z0((size_t)M * N, 0.f), z1((size_t)M * ns, 0.f);
+        q.memcpy(d_o0, z0.data(), z0.size() * 4).wait();
+        q.memcpy(d_o1, z1.data(), z1.size() * 4).wait();
+        q.memcpy(d_o2, z1.data(), z1.size() * 4).wait();
+        i8_grp_seg s3[3] = {{d_w, d_wsc, N, d_o0, N, 1.f, nullptr, N},
+                            {d_w, d_wsc, ns, d_o1, ns, 1.f, nullptr, N},
+                            {d_w + (size_t)ns * K, d_wsc + ns, ns, d_o2, ns, 1.f, nullptr, N}};
+        i8_grp_gemv_rows_multi_launch(q, s3, 3, N + 2 * ns, d_xq2, d_asa2, d_xs2, M, K);
+        std::vector<float> g0((size_t)M * N), g1((size_t)M * ns), g2((size_t)M * ns);
+        q.memcpy(g0.data(), d_o0, g0.size() * 4).wait();
+        q.memcpy(g1.data(), d_o1, g1.size() * 4).wait();
+        q.memcpy(g2.data(), d_o2, g2.size() * 4).wait();
+        check_f32("i8_grp_gemv_rows_multi NS=3 seg0", g0, expr, 1e-5, 1e-3);
+        std::vector<float> e1((size_t)M * ns), e2((size_t)M * ns);
+        for (int m = 0; m < M; m++) {
+            for (int n = 0; n < ns; n++) {
+                e1[(size_t)m * ns + n] = expr[(size_t)m * N + n];
+                e2[(size_t)m * ns + n] = expr[(size_t)m * N + ns + n];
+            }
+        }
+        check_f32("i8_grp_gemv_rows_multi NS=3 seg1", g1, e1, 1e-5, 1e-3);
+        check_f32("i8_grp_gemv_rows_multi NS=3 seg2", g2, e2, 1e-5, 1e-3);
+        free(d_o0, q); free(d_o1, q); free(d_o2, q);
+    }
+
     // fused quantizer + GEMV: use the contiguous float row.
     i8_grp_seg qs{d_w, d_wsc, N, d_out, N, 1.f, nullptr};
     float * d_xf = dev<float>(q, x.size());

@@ -339,8 +339,13 @@ static void i8_grp_gemv_rows_multi_impl(queue & q, const i8_grp_seg * segs, cons
             int si = 0;
 #pragma unroll
             for (int t = 0; t < NS; t++) {
-                if (t + 1 < NS && rem >= seg_v[t].n_rows) {
-                    rem -= seg_v[t].n_rows;
+                // Compare against the CURRENT segment, not segment t: with
+                // NS >= 3 the middle iteration used to re-test a row already
+                // inside segment 0 against segment 1's width and fold it into
+                // segment 2 (the 3-segment q/k/v call read the wrong weights
+                // for every q row past seg1.n_rows).
+                if (t + 1 < NS && rem >= seg_v[si].n_rows) {
+                    rem -= seg_v[si].n_rows;
                     si = t + 1;
                 }
             }

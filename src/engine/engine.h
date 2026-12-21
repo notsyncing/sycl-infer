@@ -708,6 +708,16 @@ struct engine {
     void qsa_reset_slot(int slot);
     bool qsa_attention(int a, const layer_t & L, int dev, int n_tok, const step_info * inf, const float * mixed,
                        float * qbuf, const float * kbuf, const float * vbuf, float * attn_out);
+    // MTP verify QSA rollback: snapshot the device ring and the verify rows'
+    // raw indexer keys per attention layer, then on a partial accept restore the
+    // ring to the accepted prefix (n_acc = accepted rows).
+    void qsa_mtp_snap_ensure(int a, int dev, int slot, int rows, int pos0, int kp, int id, const float * k_norm,
+                             int n_rot, float rope_base, float eps);
+    void qsa_mtp_verify_rollback(int n_acc);
+    // PF_Q4_MTP_SELFTEST: save/restore the whole QSA slot state around the
+    // plain reference decode so the MTP cycles start from the post-prefill state.
+    void qsa_selftest_save(int slot);
+    void qsa_selftest_restore();
     void q4_alloc_banks();
     void q4_alloc();
     // Decode LM head split across two GPUs (model_profile::policy.head_split).

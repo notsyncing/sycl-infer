@@ -276,6 +276,48 @@ struct qsa_state {
     // pos/slot/iq/ik vectors there were four heap allocations per layer.
     std::vector<int> pos_scratch_, slot_scratch_;
     std::vector<float> iq_scratch_, ik_scratch_;
+
+    // MTP verify rollback (mode-2 verify with n_tok = k+1 rows): per attention
+    // layer, the device ring before the verify and the raw indexer keys of its
+    // rows.  A partial accept rolls the ring back to the accepted prefix before
+    // the next verify updates it; without this the speculative rows overwrite
+    // the ring cells the next batch reads for the incomplete pool (kp = 4,
+    // n_tok = 5 means the last kp rows overwrite every ring slot including the
+    // first accepted row's).  The pools completed only by rejected rows are
+    // recomputed by the next verify before the selector reads them; the accepted
+    // pools are recomputed by the rollback's accepted-prefix update.
+    struct mtp_snap_t {
+        bool valid = false;
+        int dev = -1;
+        int slot = 0;
+        int pos0 = 0;
+        int rows = 0;
+        int cap_rows = 0;
+        int kp = 0, id = 0, n_rot = 0;
+        float rope_base = 0.f, eps = 0.f;
+        const float * k_norm = nullptr;
+        sycl::half * pre_ring = nullptr;
+        float * kraw = nullptr;
+    };
+    std::vector<mtp_snap_t> mtp_snap;
+    // PF_Q4_MTP_SELFTEST: full save/restore of the QSA state (host cache and
+    // device ring/pool) around the same-state plain reference, which otherwise
+    // advances the indexer state past the prompt before the MTP cycles start.
+    struct selftest_save_t {
+        bool active = false;
+        int slot = 0;
+        struct layer_t {
+            bool has_host = false;
+            std::vector<float> pool, ring;
+            int n_pool = 0;
+            bool has_dev = false;
+            int dev = -1;
+            bool ready = false;
+            std::vector<sycl::half> dpool, dring;
+        };
+        std::vector<layer_t> layers;
+    };
+    selftest_save_t selftest_save;
 };
 
 } // namespace si

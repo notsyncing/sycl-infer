@@ -183,6 +183,25 @@ struct q4_mtp_gpu_state {
     int8_t * eh_xq = nullptr;   // [hc][2*n_embd] quantized NextN input tile
     uint16_t * eh_asa = nullptr; // [hc][2*n_embd/32]
     float * eh_xs = nullptr;    // [hc][2*n_embd/32]
+    // Batched prompt staging (PF_Q4_MTP_COMMIT_BATCH, default 8): up to
+    // commit_batch_cap positions share the draft attention prefix's weight
+    // streams through the M-row verify kernels.  The per-token path remains for
+    // the tail and for non-35B / non-i8 geometries.
+    int commit_batch_cap = 0;
+    float * cb_res = nullptr, * cb_xn = nullptr, * cb_lo = nullptr, * cb_inj = nullptr, * cb_mixed = nullptr;
+    float * cb_q = nullptr, * cb_k = nullptr, * cb_v = nullptr;
+    int8_t * cb_eh_xq = nullptr;
+    uint16_t * cb_eh_asa = nullptr;
+    float * cb_eh_xs = nullptr;
+    int8_t * cb_dn_xq = nullptr;
+    uint16_t * cb_dn_asa = nullptr;
+    float * cb_dn_xs = nullptr;
+    int8_t * cb_qkv_xq = nullptr;
+    uint16_t * cb_qkv_asa = nullptr;
+    float * cb_qkv_xs = nullptr;
+    float * cb_inj_f32 = nullptr;
+    uint16_t * cb_dn_wsc_t = nullptr;
+
     // Pipelined prompt staging (PF_Q4_MTP_COMMIT_PIPE): ping-pong pinned cat
     // and step_info slots so commits can enqueue without a per-token drain.
     float * commit_cat_dev[2] = {nullptr, nullptr};

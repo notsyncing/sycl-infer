@@ -37,6 +37,7 @@
 #include <stdexcept>
 
 #include "engine.h"
+#include "device/device_profile.h"
 #include "model/arch/qwen4exp/accessors.h"
 #include "model/arch/qwen4exp/hparams.h"
 #include "backend/cpu/cpu_types.h"
@@ -1683,6 +1684,11 @@ bool q4_mtp_gpu_init(engine & e, q4_mtp_gpu_state & st, int cap, int dev) {
                          && MX.draft_eh_proj.K == 2 * st.n_embd && MX.draft_head.down.K == st.hc_dim
                          && MX.draft_head.up.K == st.low_rank;
     st.i8_dense = want_i8;
+    const int cb_req = si::env::i32("PF_Q4_MTP_COMMIT_BATCH", 8);
+    const bool cb_geom = st.i8_dense && cb_req > 1 && st.hc == 4 && st.n_embd == 2048 && st.low_rank == 256
+                         && st.hc_dim == 8192 && X.hc_attn.inject.type == 8 && X.hc_attn.inject.K == st.hc_dim
+                         && X.hc_attn.inject.N == st.hc && si::dev::wg_clamped_for_queue(q, 512) >= 512;
+    const int cb_max = cb_geom ? std::min(8, cb_req) : 1;
     if (st.i8_dense) {
         const size_t K = (size_t)2 * (size_t)st.n_embd;
         const size_t ng = K / 32;
@@ -1690,9 +1696,9 @@ bool q4_mtp_gpu_init(engine & e, q4_mtp_gpu_state & st, int cap, int dev) {
         st.eh_asa = (uint16_t *)mtp_alloc(e, st, devi, (size_t)st.hc * ng * sizeof(uint16_t));
         st.eh_xs = mtp_f32(e, st, devi, (size_t)st.hc * ng);
         for (int ci = 0; ci < 2; ci++) {
-            st.commit_cat_dev[ci] = mtp_f32(e, st, devi, (size_t)st.hc * 2 * (size_t)st.n_embd);
-            st.commit_cat_host[ci] =
-                (float *)sycl::malloc_host((size_t)st.hc * 2 * (size_t)st.n_embd * sizeof(float), q);
+            st.commit_cat_dev[ci] = mtp_f32(e, st, devi, (size_t)cb_max * st.hc * 2 * (size_t)st.n_embd);
+            st.commit_cat_host[ci] = (float *)sycl::malloc_host(
+                    (size_t)cb_max * st.hc * 2 * (size_t)st.n_embd * sizeof(float), q);
             st.commit_info[ci] = (step_info *)sycl::malloc_host(sizeof(step_info), q);
             if (!st.commit_cat_host[ci] || !st.commit_info[ci]) {
                 throw std::runtime_error("q4 mtp gpu: commit staging allocation failed");
@@ -1757,6 +1763,66 @@ bool q4_mtp_gpu_init(engine & e, q4_mtp_gpu_state & st, int cap, int dev) {
     st.hca_inject_wt = X.hc_attn.inject;
     st.hcf_inject_wt = X.hc_ffn.inject;
     st.eh_proj_wt = MX.draft_eh_proj;
+    if (cb_max > 1) {
+        // Batched prompt staging scratch: the draft attention prefix runs as
+        // M-row verify-shaped kernels over up to cb_max positions at once, so
+        // the ~30 MB of dense weight streams per token are read once per batch.
+        const int T = cb_max;
+        const int qdim = st.n_head * 2 * st.head_dim;
+        const int kdim = st.n_head_kv * st.head_dim;
+        const int eh_rows = std::min(T, 3) * st.hc;
+        const size_t ng_cat = (size_t)(2 * st.n_embd) / 32;
+        const size_t ng_dn = (size_t)st.hc_dim / 32;
+        const size_t ng_emb = (size_t)st.n_embd / 32;
+        st.cb_res = mtp_f32(e, st, devi, (size_t)T * (size_t)st.hc_dim);
+        st.cb_xn = mtp_f32(e, st, devi, (size_t)T * (size_t)st.hc_dim);
+        st.cb_lo = mtp_f32(e, st, devi, (size_t)T * (size_t)st.low_rank);
+        st.cb_inj = mtp_f32(e, st, devi, (size_t)T * (size_t)st.hc);
+        st.cb_mixed = mtp_f32(e, st, devi, (size_t)T * (size_t)st.n_embd);
+        st.cb_q = mtp_f32(e, st, devi, (size_t)T * (size_t)qdim);
+        st.cb_k = mtp_f32(e, st, devi, (size_t)T * (size_t)kdim);
+        st.cb_v = mtp_f32(e, st, devi, (size_t)T * (size_t)kdim);
+        st.cb_eh_xq = (int8_t *)mtp_alloc(e, st, devi, (size_t)eh_rows * (size_t)(2 * st.n_embd));
+        st.cb_eh_asa = (uint16_t *)mtp_alloc(e, st, devi, (size_t)eh_rows * ng_cat * sizeof(uint16_t));
+        st.cb_eh_xs = mtp_f32(e, st, devi, (size_t)eh_rows * ng_cat);
+        st.cb_dn_xq = (int8_t *)mtp_alloc(e, st, devi, (size_t)T * (size_t)st.hc_dim);
+        st.cb_dn_asa = (uint16_t *)mtp_alloc(e, st, devi, (size_t)T * ng_dn * sizeof(uint16_t));
+        st.cb_dn_xs = mtp_f32(e, st, devi, (size_t)T * ng_dn);
+        st.cb_qkv_xq = (int8_t *)mtp_alloc(e, st, devi, (size_t)T * (size_t)st.n_embd);
+        st.cb_qkv_asa = (uint16_t *)mtp_alloc(e, st, devi, (size_t)T * ng_emb * sizeof(uint16_t));
+        st.cb_qkv_xs = mtp_f32(e, st, devi, (size_t)T * ng_emb);
+        std::vector<uint16_t> wst((size_t)st.low_rank * ng_dn);
+        {
+            const wt & dw = X.hc_attn.down;
+            const size_t rb = (size_t)ng_dn * 34;
+            for (int n = 0; n < st.low_rank; n++) {
+                const char * row = (const char *)dw.data + (size_t)n * rb;
+                for (size_t g = 0; g < ng_dn; g++) {
+                    uint16_t bits;
+                    std::memcpy(&bits, row + g * 34, 2);
+                    wst[(size_t)n * ng_dn + g] = bits;
+                }
+            }
+            st.cb_dn_wsc_t = (uint16_t *)up.up(wst.data(), wst.size() * sizeof(uint16_t));
+        }
+        std::vector<float> if32((size_t)st.hc * (size_t)st.hc_dim);
+        {
+            const wt & iw = X.hc_attn.inject;
+            const size_t rb = (size_t)ng_dn * 34;
+            for (int n = 0; n < st.hc; n++) {
+                const char * row = (const char *)iw.data + (size_t)n * rb;
+                for (size_t g = 0; g < ng_dn; g++) {
+                    const block_q8_0 * q8 = (const block_q8_0 *)(row + g * 34);
+                    const float sc = ggml_half_to_float(q8->d);
+                    for (int i = 0; i < 32; i++) {
+                        if32[(size_t)n * (size_t)st.hc_dim + g * 32 + (size_t)i] = sc * (float)q8->qs[i];
+                    }
+                }
+            }
+            st.cb_inj_f32 = (float *)up.up(if32.data(), if32.size() * sizeof(float));
+        }
+        st.commit_batch_cap = T;
+    }
     st.enorm_host = MX.draft_enorm;
     st.hnorm_host = MX.draft_hnorm;
     st.enorm = (const float *)up.up(MX.draft_enorm, (size_t)st.n_embd * sizeof(float));
@@ -2243,6 +2309,118 @@ void q4_mtp_gpu_cache_free(engine & e) {
 int q4_mtp_gpu_step(engine & e, q4_mtp_gpu_state & st, int32_t tok, const float * h_prev_host, int pos,
                     float * h_next_host) {
     return mtp_run_block(e, st, tok, h_prev_host, pos, /*with_head=*/true, h_next_host);
+}
+
+// Batched prefix commit: write the draft attention K/V for T consecutive prompt
+// positions in one pass.  The per-token commit streams ~30 MB of dense weights
+// per prompt position (eh_proj 8 MB + HC down/up 4 MB + q/k/v 18 MB); the M-row
+// verify kernels read each weight row once for all T rows, so T=8 staging reads
+// ~7 MB/token instead of 30 MB/token (q/k/v one launch, HC down/up one launch,
+// eh_proj in 2-token groups because its 4-stream rows cap M at 9).  Host prep
+// (embedding dequant + HC norm + cat) is still per token; only the weight
+// streams are shared.  The draft KV is a draft-only input (the target verify
+// is unchanged).
+static void q4_mtp_gpu_commit_batch(engine & e, q4_mtp_gpu_state & st, const int32_t * prompt,
+                                    const std::vector<float> & hres, int pos0, int T, int hc_dim) {
+    const hparams & hp = e.m.hp;
+    const int dev = st.dev;
+    const int n_embd = st.n_embd, hc = st.hc, lr = st.low_rank;
+    sycl::queue & q = e.dev_queue(dev);
+    compute_backend & be = mtp_be(e, dev);
+    const int qdim = st.n_head * 2 * st.head_dim;
+    const int kdim = st.n_head_kv * st.head_dim;
+    const int sl = st.commit_slot;
+    if (st.commit_ev_v[sl]) {
+        st.commit_ev[sl].wait();
+        st.commit_ev_v[sl] = false;
+    }
+    float * cbuf = st.commit_cat_host[sl];
+    const size_t one_cat = (size_t)hc * 2 * (size_t)n_embd;
+    st.h_emb.resize((size_t)n_embd);
+    st.h_enorm.resize((size_t)n_embd);
+    for (int t = 0; t < T; t++) {
+        const int32_t tok = prompt[pos0 + t];
+        const wt & te = e.m.tok_embd;
+        const uint8_t * row = (const uint8_t *)te.data + (size_t)tok * (size_t)e.m.tok_embd_row_bytes;
+        dequantize_row(te.type, row, st.h_emb.data(), n_embd);
+        cpu_q4_hc_norm(st.h_emb.data(), st.enorm_host, st.h_enorm.data(), nullptr, 1, n_embd, 1, hp.rms_eps);
+        const float * h_prev = (pos0 + t > 0) ? (hres.data() + (size_t)(pos0 + t - 1) * (size_t)hc_dim) : nullptr;
+        double ss = 0.0;
+        if (h_prev) {
+            for (int i = 0; i < hc_dim; i++) {
+                ss += (double)h_prev[i] * h_prev[i];
+            }
+        }
+        const float rms = (float)(1.0 / std::sqrt(ss / (double)hc_dim + (double)hp.rms_eps));
+        float * cb = cbuf + (size_t)t * one_cat;
+        for (int s = 0; s < hc; s++) {
+            float * c = cb + (size_t)s * 2 * (size_t)n_embd;
+            std::memcpy(c, st.h_enorm.data(), (size_t)n_embd * sizeof(float));
+            if (h_prev) {
+                for (int j = 0; j < n_embd; j++) {
+                    const size_t i = (size_t)s * n_embd + (size_t)j;
+                    c[n_embd + j] = h_prev[i] * rms * st.hnorm_host[i];
+                }
+            } else {
+                std::memset(c + n_embd, 0, (size_t)n_embd * sizeof(float));
+            }
+        }
+    }
+    q.memcpy(st.commit_cat_dev[sl], cbuf, (size_t)T * one_cat * sizeof(float));
+    step_info * inf = st.commit_info[sl];
+    inf->n_rows = 1;
+    inf->n_real = T;
+    inf->tpb = kDraftBlkGpu;
+    inf->pos[0] = pos0;
+    inf->slot[0] = 0;
+    inf->active[0] = 1;
+    inf->mrope_on = 0;
+    for (int t0 = 0; t0 < T; t0 += 2) {
+        const int m_tok = std::min(2, T - t0);
+        const int rows = m_tok * hc;
+        const float * catp = st.commit_cat_dev[sl] + (size_t)t0 * one_cat;
+        i8_grp_seg s = mtp_i8seg(st.i8_eh, st.cb_res + (size_t)t0 * (size_t)hc_dim);
+        s.out_stride = n_embd;
+        // The verify multi-row GEMV stages the M activation rows in SLM once
+        // per work-group and reuses them across RB output rows; rows_multi
+        // re-read the whole activation for every output row (L2-bound).
+        if (!q4_verify_i8_gemv_launch(q, &s, 1, n_embd, catp, 2 * n_embd, rows, 2 * n_embd)) {
+            moe_actq_launch(q, catp, 2 * n_embd, rows, 2 * n_embd, st.cb_eh_xq, st.cb_eh_asa, st.cb_eh_xs);
+            i8_grp_gemv_rows_multi_launch(q, &s, 1, n_embd, st.cb_eh_xq, st.cb_eh_asa, st.cb_eh_xs, rows,
+                                          2 * n_embd);
+        }
+    }
+    q4_hc_norm_launch(q, st.cb_res, st.hca_norm, st.cb_xn, T, n_embd, hc, hp.rms_eps);
+    moe_actq_launch(q, st.cb_xn, hc_dim, T, hc_dim, st.cb_dn_xq, st.cb_dn_asa, st.cb_dn_xs);
+    if (!q4_hc_down_quant_rows_launch(q, st.cb_dn_xq, st.cb_dn_asa, st.i8_hca_down.w8, st.cb_dn_wsc_t, st.cb_lo, T,
+                                      hc_dim, lr, 1.0f / (float)hc)
+        || !q4_hc_up_mix_verify_launch(q, st.cb_lo, st.i8_hca_up.w8, st.i8_hca_up.wsc, hc_dim, st.cb_inj_f32, hc_dim,
+                                       hc, st.cb_xn, st.cb_inj, st.cb_mixed, nullptr, T, n_embd, hc)) {
+        // Geometry rejected by the M-row HC kernels on this card: fall back to
+        // the per-token commit for these positions (it overwrites the same KV).
+        // Drain the queue first: the fallback rewrites the pinned cat slot that
+        // the batch's async memcpy may still be reading.
+        q.wait();
+        for (int t = 0; t < T; t++) {
+            const float * h = (pos0 + t > 0) ? (hres.data() + (size_t)(pos0 + t - 1) * (size_t)hc_dim) : nullptr;
+            q4_mtp_gpu_commit(e, st, prompt[pos0 + t], h, pos0 + t);
+        }
+        return;
+    }
+    i8_grp_seg sv[3] = {mtp_i8seg(st.i8_wq, st.cb_q), mtp_i8seg(st.i8_wk, st.cb_k),
+                        mtp_i8seg(st.i8_wv, st.cb_v)};
+    if (!q4_verify_i8_gemv_launch(q, sv, 3, qdim + 2 * kdim, st.cb_mixed, n_embd, T, n_embd)) {
+        moe_actq_launch(q, st.cb_mixed, n_embd, T, n_embd, st.cb_qkv_xq, st.cb_qkv_asa, st.cb_qkv_xs);
+        i8_grp_gemv_rows_multi_launch(q, sv, 3, qdim + 2 * kdim, st.cb_qkv_xq, st.cb_qkv_asa, st.cb_qkv_xs, T,
+                                      n_embd);
+    }
+    kv_scope ks(kv_dtype_t::f16, kv_dtype_t::f16);
+    be.qk_norm_rope(st.cb_q, st.cb_k, st.cb_v, st.q_norm, st.k_norm, st.kv_k, st.kv_v, st.tables, inf, st.n_head,
+                    st.n_head_kv, st.head_dim, st.n_rot, st.rope_base, e.rope_freqs_for(dev), 1.0f, hp.rms_eps,
+                    st.max_blocks, 1, T, nullptr, nullptr);
+    st.commit_ev[sl] = q.ext_oneapi_submit_barrier();
+    st.commit_ev_v[sl] = true;
+    st.commit_slot = sl ^ 1;
 }
 
 void q4_mtp_gpu_commit(engine & e, q4_mtp_gpu_state & st, int32_t tok, const float * h_prev_host, int pos) {
@@ -2963,12 +3141,42 @@ std::vector<int> q4_mtp_generate(engine & e, const std::vector<int> & prompt, co
     e.reset_state();
     const int prof_k = (e.mp_ && e.mp_->policy.mtp_k > 0) ? e.mp_->policy.mtp_k : 4;
     const int k = std::max(1, std::min(8, si::env::i32("PF_Q4_MTP_K", e.mtp.mtp_k > 0 ? e.mtp.mtp_k : prof_k)));
+    // QSA + MTP: below the QSA dense-equivalence budget (idx_top_k keys) dense
+    // attention is exactly the reference selector and the dense MTP path is
+    // faster (no indexer state to maintain).  Above it the verify uses the QSA
+    // sparse path (device indexer/selector, with the ring rolled back to the
+    // accepted prefix on a partial accept).  PF_Q4_MTP_QSA=1 forces QSA,
+    // PF_Q4_MTP_QSA=0 or PF_Q4_NOQSA=1 forces dense.
+    const bool qsa_was_on = e.q4x_.qsa.on;
+    const char * mq = si::env::str("PF_Q4_MTP_QSA");
+    const bool qsa_force = mq && atoi(mq) != 0;
+    const bool qsa_force_dense = mq && atoi(mq) == 0;
+    const int idx_top = q4_hp(hp).idx_top_k;
+    const bool dense_budget = idx_top > 0 && (nprompt + std::max(0, gp.max_tokens) + k + 4 <= idx_top);
+    const bool want_qsa = qsa_was_on && !qsa_force_dense && (qsa_force || !dense_budget);
+    const kv_dtype_t kvk = kv_k_dtype(), kvv = kv_v_dtype();
+    const bool qsa_dev_ok = e.q4x_.qsa.pf_sel_dev && !e.q4x_.qsa.pf_staged && hp.head_dim == 256
+                            && kvk == kvv
+                            && (kvk == kv_dtype_t::f16 || kvk == kv_dtype_t::i8 || kvk == kv_dtype_t::i4);
+    if (want_qsa && !qsa_dev_ok) {
+        si::logf("[q4mtp] QSA device selector unavailable for the MTP verify (%s) - plain decode\n",
+                 e.q4x_.qsa.pf_staged ? "staged pool" : "device selector off or unsupported KV type");
+        return e.generate(prompt, gp, cb, first_logits);
+    }
+    struct qsa_restore_guard {
+        engine & e;
+        bool saved;
+        ~qsa_restore_guard() { e.q4x_.qsa.on = saved; }
+        void restore() { e.q4x_.qsa.on = saved; }
+    } qsa_guard{e, qsa_was_on};
+    e.q4x_.qsa.on = want_qsa;
     const int want = std::min(g.max_tokens, std::max(1, e.max_seq - nprompt - k - 3));
     std::vector<int> blocks;
     const int need = (nprompt + want + k + 4 + kBlockSize - 1) / kBlockSize + 1;
     for (int i = 0; i < need; i++) {
         int b = e.alloc_block();
         if (b < 0) {
+            qsa_guard.restore();
             return e.generate(prompt, gp, cb, first_logits);
         }
         blocks.push_back(b);
@@ -3035,6 +3243,7 @@ std::vector<int> q4_mtp_generate(engine & e, const std::vector<int> & prompt, co
         }
     }
     if (!pref_ok) {
+        qsa_guard.restore();
         return e.generate(prompt, g, cb, first_logits);
     }
     std::vector<float> prev_row((size_t)hc_dim, 0.0f);
@@ -3120,8 +3329,10 @@ std::vector<int> q4_mtp_generate(engine & e, const std::vector<int> & prompt, co
         // restore.  This isolates the verify/rollback from any prefill-to-
         // prefill near-tie (the LRU expert bank is not deterministic across two
         // separate prefills).  The reference KV at >=nprompt is overwritten by
-        // the MTP as it advances.
+        // the MTP as it advances.  The reference also advances the QSA indexer
+        // state, so save/restore that too (no-op when QSA is off).
         q4_mtp_state_save(e, st);
+        e.qsa_selftest_save(0);
         ref.push_back(tok);
         int t = tok;
         const int T = std::min(g.max_tokens, 32);
@@ -3154,6 +3365,7 @@ std::vector<int> q4_mtp_generate(engine & e, const std::vector<int> & prompt, co
             t = a;
         }
         q4_mtp_state_load(e, st);
+        e.qsa_selftest_restore();
     }
     // The trunk prefill is complete; now stage the draft block and teach it
     // the committed prefix (token t: (emb(t), residual(t-1))).
@@ -3162,10 +3374,12 @@ std::vector<int> q4_mtp_generate(engine & e, const std::vector<int> & prompt, co
     q4_mtp_gpu_state * st_cached = nullptr;
     if (mtp_cache_on ? !q4_mtp_gpu_cache_acquire(e, st_cached, mtp_cap, gdev, k + 1)
                      : !q4_mtp_gpu_init(e, st, mtp_cap, gdev)) {
+        qsa_guard.restore();
         return e.generate(prompt, g, cb, first_logits);
     }
     if (!mtp_cache_on && !mtp_verify_ensure(e, st, k + 1)) {
         q4_mtp_gpu_free(e, st);
+        qsa_guard.restore();
         return e.generate(prompt, g, cb, first_logits);
     }
     const auto t_init1 = std::chrono::steady_clock::now();
@@ -3188,9 +3402,21 @@ std::vector<int> q4_mtp_generate(engine & e, const std::vector<int> & prompt, co
     {
     q4_mtp_gpu_state & st = stc;
     const auto t_stage0 = std::chrono::steady_clock::now();
-    for (int t = 0; t < nprompt; t++) {
-        const float * h = t > 0 ? hres.data() + (size_t)(t - 1) * hc_dim : nullptr;
-        q4_mtp_gpu_commit(e, st, prompt[(size_t)t], h, t);
+    {
+        const bool batch_on = st.commit_batch_cap > 1 && si::env::i32("PF_Q4_MTP_COMMIT_PIPE", 1) != 0;
+        int t = 0;
+        if (batch_on) {
+            const int B = st.commit_batch_cap;
+            while (nprompt - t >= 2) {
+                const int T = std::min(B, nprompt - t);
+                q4_mtp_gpu_commit_batch(e, st, prompt.data(), hres, t, T, hc_dim);
+                t += T;
+            }
+        }
+        for (; t < nprompt; t++) {
+            const float * h = t > 0 ? hres.data() + (size_t)(t - 1) * hc_dim : nullptr;
+            q4_mtp_gpu_commit(e, st, prompt[(size_t)t], h, t);
+        }
     }
     t_stage_ms = gen_ms(t_stage0, std::chrono::steady_clock::now());
     if (nprompt > 0) {
@@ -3290,6 +3516,7 @@ std::vector<int> q4_mtp_generate(engine & e, const std::vector<int> & prompt, co
         const bool statecmp = si::env::flag("PF_Q4_MTP_STATECMP") && cyc == 0;
         if (statecmp) {
             q4_mtp_state_save(e, st);
+            e.qsa_selftest_save(0);
             p0_g = st.sv_gdn;
             p0_c = st.sv_conv;
             p0_h = st.sv_ple_hist;
@@ -3319,6 +3546,7 @@ std::vector<int> q4_mtp_generate(engine & e, const std::vector<int> & prompt, co
         const auto r0 = std::chrono::steady_clock::now();
         if (j < k) {
             q4_mtp_rollback(e, st, j, cand);
+            e.qsa_mtp_verify_rollback(j + 1);
             n_roll++;
             if (tmode >= 2) {
                 e.sync_all();
@@ -3392,6 +3620,7 @@ std::vector<int> q4_mtp_generate(engine & e, const std::vector<int> & prompt, co
             st.sv_ple_prev = mp;
             st.sv_ple_nhist = mnh;
             q4_mtp_state_load(e, st);
+            e.qsa_selftest_restore();
         }
         const int bonus = q4_mtp_verify_argmax(e, st, j);
         if (selftest) {
