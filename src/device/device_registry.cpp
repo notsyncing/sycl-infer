@@ -73,6 +73,10 @@ const profile & unknown_profile() {
         u.decode.vfy_hc_up = 0;
         u.decode.verify_sg = 8;
         u.moe.vfy_gu_ord = 0;
+        // QSA split/top-k tuning is measured on the A770 only; an unmeasured
+        // card keeps the legacy EU-derived split count and parallel top-k.
+        u.attn.qsa_dec_nsp = 0;
+        u.attn.qsa_topk_single_max_pools = 0;
         return u;
     }();
     return unknown;

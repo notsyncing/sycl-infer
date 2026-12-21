@@ -356,13 +356,30 @@ void qk_norm_rope_launch(sycl::queue & q, float * qbuf, float * kbuf, float * vb
                          int sum_slot = -1, int64_t * sum_kv = nullptr, const float * q_bias = nullptr,
                          const float * k_bias = nullptr, const float * v_bias = nullptr, int qgate = 2,
                          bool rot = false);
+// Runtime QSA decode geometry for a recorded sparse decode graph (the token's
+// position and the pool/selection counts derived from it live in device memory
+// so the graph replay sees the current step's values).  `dyn == nullptr` on the
+// direct path keeps the host-passed scalar arguments and the original kernel
+// shapes; with a device pointer the grid is the graph's fixed capacity and the
+// kernels use `pos`/`n_pool`/`n_top`/`n_sel` from this buffer.
+struct qsa_dyn_info {
+    int32_t pos;
+    int32_t n_vis;
+    int32_t n_pool;
+    int32_t n_top;
+    int32_t n_sel;
+    int32_t kp;
+    int32_t pad0;
+    int32_t pad1;
+};
 // QSA Stage 2 (PF_QSA_DEVATTN): compact the selected paged-KV rows and write
 // the scratch step_info that presents them as a one-row sequence.
-void qsa_sinfo_launch(sycl::queue & q, step_info * info, int nsel);
+void qsa_sinfo_launch(sycl::queue & q, step_info * info, int nsel, const qsa_dyn_info * dyn = nullptr);
 void qsa_gather_launch(sycl::queue & q, const void * kpool, const void * vpool, const int32_t * tables,
                        const int32_t * sel, int nsel, int n_kv, int head_dim, int block_size, void * ck, void * cv,
                        const void * kscales = nullptr, const void * vscales = nullptr, void * cks = nullptr,
-                       void * cvs = nullptr, int krow_bytes = 0, int vrow_bytes = 0, int nq = 0);
+                       void * cvs = nullptr, int krow_bytes = 0, int vrow_bytes = 0, int nq = 0,
+                       const qsa_dyn_info * dyn = nullptr, step_info * info = nullptr);
 // QSA sparse prefill (PF_QSA_PF_DEV): the selector stays on the host and the
 // attention runs on the device for a `n_rows`-row wave.  The scratch step_info
 // presents each row as a one-token sequence whose position is its selected-key
@@ -394,7 +411,7 @@ bool qsa_attn_direct_launch(sycl::queue & q, const float * qbuf, const void * kp
 // D2H of qout/kout is sized for.
 void qsa_indexer_launch(sycl::queue & q, const float * x, const void * qw, const void * kw, int K, int inh, int id,
                         int n_rot, float rope_base, int pos, const float * q_norm, float * qout, float * kout,
-                        float eps);
+                        float eps, const qsa_dyn_info * dyn = nullptr);
 // QSA device selector (PF_QSA_SEL_DEV, step 3).  The ring/pool are the host's
 // f16-rounded f32 values kept on the card, so the device and the host selector
 // see the same numbers:
@@ -408,11 +425,12 @@ void qsa_indexer_launch(sycl::queue & q, const float * x, const void * qw, const
 //     selected key list (complete pools plus the incomplete tail) exactly as
 //     the host selector's `sel`.
 void qsa_idx_update_launch(sycl::queue & q, const float * kraw, int pos, sycl::half * ring, sycl::half * pool,
-                           const float * k_norm, int id, int kp, int n_rot, float rope_base, float eps);
+                           const float * k_norm, int id, int kp, int n_rot, float rope_base, float eps,
+                           const qsa_dyn_info * dyn = nullptr);
 void qsa_score_launch(sycl::queue & q, const float * qact, const sycl::half * pool, int n_pool, int id, int inh,
-                      float inv, float * scores);
+                      float inv, float * scores, const qsa_dyn_info * dyn = nullptr);
 void qsa_topk_launch(sycl::queue & q, const float * scores, int n_pool, int n_top, int kp, int n_vis, int32_t * pools,
-                     int32_t * sel, int expand_tokens = 1);
+                     int32_t * sel, int expand_tokens = 1, const qsa_dyn_info * dyn = nullptr);
 // Exact multi-work-group form of qsa_topk_launch.  Same cutoff, same selected
 // pools and same `sel` expansion (byte-identical output), but the 8 radix
 // passes run across all Xe cores instead of one work-group, which is the point
@@ -421,7 +439,7 @@ void qsa_topk_launch(sycl::queue & q, const float * scores, int n_pool, int n_to
 // caller falls back to qsa_topk_launch when the scratch is null.
 void qsa_topk_par_launch(sycl::queue & q, const float * scores, int n_pool, int n_top, int kp, int n_vis,
                          int32_t * pools, int32_t * sel, int expand_tokens, uint32_t * hist, uint64_t * pref,
-                         int32_t * rem, int32_t * cnt);
+                         int32_t * rem, int32_t * cnt, const qsa_dyn_info * dyn = nullptr);
 // PF_QSA_PF_SEL_DEV: the whole QSA selector for a prefill chunk on the device,
 // so the host no longer drains the queue between the layer's rope and `wo`.
 // The indexer projection is batched over the chunk's tokens (raw key, plus

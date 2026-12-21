@@ -91,6 +91,13 @@ struct qsa_state {
     // First decoder position at which the device selector is used.  INT_MAX
     // means the device selector is never selected; 0 means every position.
     int sel_dev_depth = 0x7fffffff;
+    // Sparse decode graph (PF_Q4_DEC_GRAPH at a long-context position): the QSA
+    // selector/attention kernels take their per-token geometry (pos, pool and
+    // select counts) from a device copy of `h_dyn`, and their grids are fixed
+    // to `dyn_pool_cap`, so the recorded command graph replays across tokens.
+    bool dyn_cap = false;
+    int dyn_pool_cap = 0;
+    qsa_dyn_info h_dyn{};
     // PF_QSA_PF_SEL_DEV (opt-in): the whole QSA selector for a *prefill chunk*
     // runs on the device, so the host no longer drains the in-order queue
     // between the layer's rope and `wo` to run the indexer GEMV, the per-row
@@ -113,6 +120,12 @@ struct qsa_state {
         sycl::half * pool = nullptr; // [(max_seq/kp)+1][idx_head_dim]
         sycl::half * ring = nullptr; // [kp][idx_head_dim]
         bool ready = false;          // host pool/ring handed off
+        // Staged sparse prefill (pf_staged) already wrote the whole host pool
+        // into this slot's f16 device pool after the last chunk (`stage_dst`);
+        // the first decode handoff can skip the O(pos) host->f16 conversion and
+        // H2D copy and only send the kp-token ring.  Cleared by sync_host.
+        bool pool_synced = false;
+        size_t pool_synced_np = 0;
     };
     std::vector<std::vector<std::unique_ptr<idx_slot_dev>>> idx_slot;
     // Per-device pinned handoff staging for the host -> device pool/ring copy
@@ -196,6 +209,7 @@ struct qsa_state {
         int32_t * htab = nullptr; // pinned staging for the one-time table copy
         float * scores = nullptr; // PF_QSA_SEL_DEV: per-pool selector scores [max_seq/kp+1]
         int32_t * dpools = nullptr; // PF_QSA_SEL_DEV: selected pool ids
+        qsa_dyn_info * dyn = nullptr; // sparse decode graph: device per-token QSA geometry
         // PF_QSA_TOPK_PAR scratch for the multi-work-group exact radix select:
         // two global 256-bin histograms (double-buffered so each pass's finalize
         // zeroes the next buffer and no separate memset launch is needed), the

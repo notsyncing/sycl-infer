@@ -684,6 +684,11 @@ struct engine {
     // PF_QSA_PF_SEL_DEV: hand the host pool/ring for (layer a, slot) to the
     // device the first time the device selector owns it.
     void qsa_idx_handoff(int a, int slot, int dev, int pos);
+    // Sparse decode graph: fill the host-side per-token QSA geometry and hand
+    // the device selector state for (all attention layers, slot) over before a
+    // graph is recorded.  `qsa_dyn_fill` is also run in the replay prologue.
+    void qsa_dyn_fill(int pos);
+    bool q4_prepare_sparse_decode(int pos, int slot);
     // PF_QSA_PF_SEL_DEV: copy the device-owned pool/ring back to the host
     // `slot_state` before the host selector/update consumes it (decode, or a
     // prefill fallback).  `pos` is the first position the host will write.
@@ -1444,11 +1449,15 @@ private:
     std::vector<md_cmd_graph> q4_dec_;
     bool q4_dec_ready_ = false;
     int q4_dec_state_ = 0; // 0 = not attempted, 1 = ready, 2 = disabled
+    bool q4_dec_sparse_ = false; // the recorded graph is the sparse-QSA decode path
+    int q4_dec_pool_cap_ = 0;    // sparse graph pool-count grid capacity
+    int q4_dec_slot_ = -1;       // slot the sparse graph's QSA pointers belong to
     bool q4_dec_band_ = false; // a phase is being recorded
     int q4_dec_phase_ = 0;
     std::vector<md_phase> q4_dec_phases_;
-    bool q4_decode_graph_usable(int n_rows, int pos0) const;
+    bool q4_decode_graph_usable(int n_rows, int pos0, int slot0);
     void q4_build_decode_graphs();
+    void q4_drop_decode_graphs();
     void q4_replay_decode_graphs(int n_tok);
     void q4_dec_prologue(int n_tok);
     void q4_dec_epilogue(int n_tok);

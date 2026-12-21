@@ -1685,7 +1685,7 @@ than 17 500.
 
 主 K/V 始终是**逐 token 的精确 paged 存储**：QSA 的稀疏只作用在索引器键的 pool 上，被选中的 pool 再展开成它的全部 cell 去读主 K/V——llama.cpp 的 qwen4exp 实现也是如此。1M 时 i4 的逐 token KV 约 6 GB（`kv_cap_mb 6144`），这是 1M 与中等规模 expert bank 共存的代价；早期"每 8 token 存一份主 K/V"的近似已被删除，因为它在长提示上会丢掉请求本身（18k 提示、长系统提示 + 工具时只保留 0-2/7 个事实，精确 KV 为 6/7，llama.cpp 参考同为 6/7）。**KV 精度按 ctx 自动分档**（`policy.kv_tiers`，按 `n_embd` 选档，显式 `--kv-type` 覆盖）：35B f16 <= 64k、i8 > 64k、i4 > 256k。
 
-**设备选择器。** prefill 的 QSA 选择器（`PF_QSA_PF_SEL_DEV`，默认开）整段在设备上跑（索引器 GEMV + 逐行 radix top-k）：16k/64k 从主机 531/473 提到设备 **682/651 tok/s**；128k 需要 i8 KV（f16 容量不够），>80k 时按 16 行把当前层的 pool staging 成 per-device f16 缓冲。decode 选择器在 `policy.qsa_sel_dev_depth`（35B 16384，`PF_QSA_SEL_DEV_DEPTH` 覆盖，`PF_QSA_SEL_DEV=0/1` 强制）之上改用设备端——16k/32k/64k/128k 比主机选择器快 3.0/5.6/16.2/10.8 ms/token，4k 慢 0.8——因为主机选择器是 O(depth)。
+**设备选择器。** prefill 的 QSA 选择器（`PF_QSA_PF_SEL_DEV`，默认开）整段在设备上跑（索引器 GEMV + 逐行 radix top-k）：16k/64k 从主机 531/473 提到设备 **682/651 tok/s**；128k 需要 i8 KV（f16 容量不够），>80k 时按 16 行把当前层的 pool staging 成 per-device f16 缓冲。decode 选择器在 `policy.qsa_sel_dev_depth`（35B 8192，`PF_QSA_SEL_DEV_DEPTH` 覆盖，`PF_QSA_SEL_DEV=0/1` 强制）之上改用设备端——2026-12-21 的 decode round 把设备链大幅降本（bit-exact score 单次读 pool、early-exit 单 WG top-k、并行 boundary update、nsp 96）并把稀疏设备选择器 decode 录成 command graph（`PF_Q4_DEC_GRAPH_SPARSE`）；quiet A/B 8k 主机 22.1 vs 设备+graph 20.8 ms/tok（steady 20.5 -> 19.4），16k direct 24.6 vs graph 21.1（hash 相同），4k 主机仍快约 0.8 ms，所以交叉点从 16k 移到 8k。主机选择器是 O(depth)。
 
 **并行精确 top-k**（`PF_QSA_TOPK_PAR`，默认开）。decode 选择器的 radix 选择原本在单个 256 线程 work-group 上扫描全部 `n_pool`（1M 时 262k，单 EU ~8192 iter/lane），是 1M decode 的墙。改成多 work-group（每 8-bit 一趟全局 256-bin 直方图 + 单 WG finalize 推进 cutoff + 并行 gather），沿用同一 `qsa_rank_key` 顺序，输出与单 WG **逐位一致**；`n_pool=262144` 时 2.755 → 0.229 ms（~12x），`=0` 回退单 WG。
 
@@ -2728,3 +2728,44 @@ for verify (35.8 -> 62 ms; Xe2 shape), CSR-grouped u4 gate/up reuse (35.6 ->
 44.7), precomputed-`xs` zero-point term (36.0 -> 36.7), M=4 HLOAD case63 (slower
 than M=2), down-int8 bank (0 layers under full residency; 42.2 GiB set does not
 fit).  Full tables/tests: `docs/PERFORMANCE.md` round-2 section.
+
+## Long-context decode — QSA selector/attention + sparse decode graph (2026-12-21)
+
+The sparse-QSA decode path is now graph-capturable and much cheaper on the
+device, and the default device-selector threshold moved from 16k to 8k depth
+(`policy.qsa_sel_dev_depth`, `attn.qsa_dec_nsp` = 96 on A770,
+`attn.qsa_topk_single_max_pools` = 32768).  Kernel changes (all bit-identical
+to the previous arithmetic unless noted): `qsa_score_launch` reads each pool
+row once for all heads with half8 loads in the original k order;
+`qsa_topk_launch` uses the card's widest WG with an early exit when a radix
+bucket holds the last rank-1 key; `qsa_idx_update_launch` parallelises the
+kp-boundary average/norm/RoPE; the scratch `step_info` write is fused into
+`qsa_gather_launch`.  The recorded sparse graph (`PF_Q4_DEC_GRAPH_SPARSE`)
+passes a per-device `qsa_dyn_info` (pos/n_vis/n_pool/n_top/n_sel/kp) through a
+graph H2D copy node and fixes the kernel grids to a pool capacity with
+headroom (`n_pool + max(n_pool/16, 64)`); the graph is dropped and re-recorded
+on cap growth, slot change, sparse/dense regime change or `qsa_reset_slot`.
+On the staged (`pf_staged`, 128k+) path the first decode handoff skips the
+pool H2D/conversion because staged prefill already wrote the same full pool
+into the slot's f16 device pool (`idx_slot_dev::pool_synced`), sending only
+the kp ring (84 MB + 42M host conversions removed at 128k).
+
+Measured (2x A770 AOT acm-g10 oneDNN 2026.1, `PF_PREFIX_CACHE=0
+PF_MOE_DOWN_I8=0`, `dev/bench_long.cpp`, 32 tokens, quiet window): decode
+ms/tok depth 512/4k/16k/64k/128k = **17.9/20.8/20.9/21.5/22.0** vs baseline
+17.9/22.2/23.4/23.4/26.7; prefill 572.3/730.6/657.0/645.1/518.4 t/s
+(unchanged); hashes match baseline at every depth (`d9dad41601e82183`,
+`f51a32ada66089e0`, `c75a31cc051bd711`, `4675731e8260d98c`,
+`aba17f1f25f76374`).  128k steady `q4step` 20.5-20.9 ms vs 16k 19.4 ms (depth
+scaling +1.1-1.5 ms vs baseline +3.3); 128k bench moved 25.5 -> 22.0 after
+the staged handoff skip.  Probe (A770, nsel~2051): QSA selector+attention
+~0.26+0.11 ms/layer at f16, nsp 96 joint f16/i8 optimum; single top-k 0.043/
+0.113/0.373 ms at 4k/32k/131k pools vs parallel 0.132/0.134/0.166.  Rejected:
+`qsa_score_rows` (not bit-identical, maxd 1.5e-5, slower >8k pools), indexer
+SLM x-staging and WG grouping (0.072-0.073 vs 0.067 ms/layer).  Tests:
+`test_kernel_units_moe_qsa` (`test_qsa_dyn`), `test_kernel_units`,
+`test_kernel_units_attn2`, profile/arch tests OK; `test_decode_vs_prefill`
+8/8 with `PF_Q4_DEC_GRAPH=0` and sparse graph 2064 with `PF_QSA_SEL_DEV=1`;
+the multi-case 35B graph crash in `urEnqueueCommandBufferExp` reproduces on
+the baseline binary (pre-existing).  Full tables: `docs/PERFORMANCE.md`
+"Long-context decode" section.

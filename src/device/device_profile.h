@@ -288,6 +288,22 @@ struct profile {
         int dec_nsp_depth_base;
         int dec_nsp_depth_div;
         int combine_loaders_max;
+        // QSA sparse decode attention (compact pool of idx_top_k keys) split
+        // count.  0 = the legacy EU-derived dec_splits; the compact pool is
+        // only ~2048 keys regardless of context depth, so the depth-scaled dense
+        // schedule does not apply.  A770 measured nsp 96/128/160 ->
+        // 0.083/0.090/0.092 ms/layer (f16) and 0.103/0.108/0.103 (i8): 96 is the
+        // measured best and fewer partials/combine than 160.  PF_QSA_DEC_NSP
+        // overrides for A/B.
+        int qsa_dec_nsp;
+        // Largest visible pool count for which QSA's decode selector uses the
+        // single-work-group exact radix top-k (widest WG + early exit) instead
+        // of the multi-work-group form.  The single-WG kernel is 2 launches vs
+        // 19 and on the A770 measured faster through 32768 pools: single/par
+        // 4096 -> 0.043/0.132 ms, 32768 -> 0.113/0.134, 131072 -> 0.373/0.166
+        // (byte-identical cutoffs).  0 = always use the parallel form (legacy).
+        // Env PF_QSA_TOPK_SINGLE_MAX overrides; PF_QSA_TOPK_PAR=0 forces single.
+        int qsa_topk_single_max_pools;
     } attn;
 
     // Feature defaults.  The native 4/5-bit stores cut bytes per weight, so

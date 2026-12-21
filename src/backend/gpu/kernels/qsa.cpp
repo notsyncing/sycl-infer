@@ -18,21 +18,24 @@
 
 #include "kernels.h"
 #include "kernel_utils.h"
+#include "device/device_profile.h"
+#include "common/env.h"
 #include <sycl/ext/oneapi/bfloat16.hpp>
 
 namespace si {
 
 using namespace sycl;
 
-void qsa_sinfo_launch(queue & q, step_info * info, int nsel) {
+void qsa_sinfo_launch(queue & q, step_info * info, int nsel, const qsa_dyn_info * dyn) {
     q.single_task([=]() {
+        const int ns = dyn != nullptr ? dyn->n_sel : nsel;
         info->n_rows = 1;
         info->tpb = 1;
         info->n_real = 1;
         info->n_real_row[0] = 1;
         info->active[0] = 1;
-        info->pos[0] = nsel - 1; // the compact pool is a sequence 0..nsel-1
-        info->slot[0] = 0;       // compact_table has no per-slot stride
+        info->pos[0] = ns - 1; // the compact pool is a sequence 0..nsel-1
+        info->slot[0] = 0;     // compact_table has no per-slot stride
     });
 }
 
@@ -294,7 +297,7 @@ inline sycl::half qsa_half_trunc(float f) {
 
 void qsa_indexer_launch(queue & q, const float * x, const void * qw, const void * kw, int K, int inh, int id,
                         int n_rot, float rope_base, int pos, const float * q_norm, float * qout, float * kout,
-                        float eps) {
+                        float eps, const qsa_dyn_info * dyn) {
     if (K <= 0 || inh <= 0 || id <= 0) {
         return;
     }
@@ -341,8 +344,9 @@ void qsa_indexer_launch(queue & q, const float * x, const void * qw, const void 
         }
         const int half = n_rot / 2;
         const float log2_base = sycl::log2(rope_base);
+        const int rpos = dyn != nullptr ? dyn->pos : pos;
         for (int i = 0; i < half; i++) {
-            const float ang = (float)pos * sycl::exp2(-2.0f * i / (float)n_rot * log2_base);
+            const float ang = (float)rpos * sycl::exp2(-2.0f * i / (float)n_rot * log2_base);
             const float c = sycl::cos(ang), sn = sycl::sin(ang);
             const float x0 = p[i], x1 = p[i + half];
             p[i] = x0 * c - x1 * sn;
@@ -366,65 +370,156 @@ inline uint64_t qsa_rank_key(float v, int idx) {
 }
 
 void qsa_idx_update_launch(queue & q, const float * kraw, int pos, sycl::half * ring, sycl::half * pool, const float * k_norm,
-                           int id, int kp, int n_rot, float rope_base, float eps) {
+                           int id, int kp, int n_rot, float rope_base, float eps, const qsa_dyn_info * dyn) {
     if (id <= 0 || id > 256 || kp <= 1) {
         return;
     }
-    const int slot = pos % kp;
-    const int pidx = pos / kp;
+    static const int par_env = si::env::i32("PF_QSA_UPD_PAR", 1);
+    if (par_env == 0) {
+        q.submit([&](handler & h) {
+            local_accessor<float, 1> pl((size_t)id, h);
+            h.parallel_for(nd_range<1>((size_t)256, 256), [=](nd_item<1> it) {
+                const int d = (int)it.get_local_id(0);
+                const int cp = dyn != nullptr ? dyn->pos : pos;
+                const int cslot = cp % kp;
+                const int cpidx = cp / kp;
+                if (d < id) {
+                    ring[(size_t)cslot * id + d] = qsa_half_trunc(kraw[d]);
+                }
+                it.barrier(sycl::access::fence_space::local_space);
+                if (d == 0 && cslot == kp - 1) {
+                    const float inv_kp = 1.0f / (float)kp;
+                    for (int j = 0; j < id; j++) {
+                        float acc = (float)ring[j];
+                        for (int t = 1; t < kp; t++) {
+                            acc += (float)ring[(size_t)t * id + j];
+                        }
+                        pl[j] = inv_kp * acc;
+                    }
+                    float ss = 0.f;
+                    for (int j = 0; j < id; j++) {
+                        ss += pl[j] * pl[j];
+                    }
+                    const float s = 1.f / sycl::sqrt(ss / (float)id + eps);
+                    for (int j = 0; j < id; j++) {
+                        pl[j] = pl[j] * s * k_norm[j];
+                    }
+                    const int half = n_rot / 2;
+                    const float log2_base = sycl::log2(rope_base);
+                    const int rpos = cp - (kp - 1);
+                    for (int i = 0; i < half; i++) {
+                        const float ang = (float)rpos * sycl::exp2(-2.0f * i / (float)n_rot * log2_base);
+                        const float c = sycl::cos(ang), sn = sycl::sin(ang);
+                        const float x0 = pl[i], x1 = pl[i + half];
+                        pl[i] = x0 * c - x1 * sn;
+                        pl[i + half] = x0 * sn + x1 * c;
+                    }
+                    for (int j = 0; j < id; j++) {
+                        pool[(size_t)cpidx * id + j] = qsa_half_trunc(pl[j]);
+                    }
+                }
+            });
+        });
+        return;
+    }
+    // Parallel boundary path: each dim averages its own kp ring taps, the RMS
+    // sum stays in the original j order on one thread, and each RoPE pair
+    // computes its own sin/cos (the old form serialised all of that on lane 0,
+    // ~80 us at every kp-th token).  The arithmetic order is unchanged.
     q.submit([&](handler & h) {
         local_accessor<float, 1> pl((size_t)id, h);
+        local_accessor<float, 1> red(1, h);
         h.parallel_for(nd_range<1>((size_t)256, 256), [=](nd_item<1> it) {
             const int d = (int)it.get_local_id(0);
+            const int cp = dyn != nullptr ? dyn->pos : pos;
+            const int cslot = cp % kp;
+            const int cpidx = cp / kp;
+            const sycl::half hd = d < id ? qsa_half_trunc(kraw[d]) : sycl::half(0.f);
             if (d < id) {
-                // The host ring holds f16-rounded f32 values; reproduce that
-                // exact rounding so the pool average is bit-identical.
-                ring[(size_t)slot * id + d] = qsa_half_trunc(kraw[d]);
+                ring[(size_t)cslot * id + d] = hd;
+                if (cslot == kp - 1) {
+                    float acc = 0.f;
+                    for (int t = 0; t < kp; t++) {
+                        acc += t == cslot ? (float)hd : (float)ring[(size_t)t * id + d];
+                    }
+                    pl[d] = (1.0f / (float)kp) * acc;
+                }
             }
             it.barrier(sycl::access::fence_space::local_space);
-            if (d == 0 && slot == kp - 1) {
-                const float inv_kp = 1.0f / (float)kp;
-                for (int j = 0; j < id; j++) {
-                    float acc = (float)ring[j];
-                    for (int t = 1; t < kp; t++) {
-                        acc += (float)ring[(size_t)t * id + j];
-                    }
-                    pl[j] = inv_kp * acc;
-                }
+            if (cslot != kp - 1) {
+                return;
+            }
+            if (d == 0) {
                 float ss = 0.f;
                 for (int j = 0; j < id; j++) {
                     ss += pl[j] * pl[j];
                 }
-                const float s = 1.f / sycl::sqrt(ss / (float)id + eps);
-                for (int j = 0; j < id; j++) {
-                    pl[j] = pl[j] * s * k_norm[j];
-                }
-                const int half = n_rot / 2;
-                const float log2_base = sycl::log2(rope_base);
-                const int rpos = pos - (kp - 1);
-                for (int i = 0; i < half; i++) {
-                    const float ang = (float)rpos * sycl::exp2(-2.0f * i / (float)n_rot * log2_base);
-                    const float c = sycl::cos(ang), sn = sycl::sin(ang);
-                    const float x0 = pl[i], x1 = pl[i + half];
-                    pl[i] = x0 * c - x1 * sn;
-                    pl[i + half] = x0 * sn + x1 * c;
-                }
-                for (int j = 0; j < id; j++) {
-                    pool[(size_t)pidx * id + j] = qsa_half_trunc(pl[j]);
-                }
+                red[0] = 1.f / sycl::sqrt(ss / (float)id + eps);
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+            const float s = red[0];
+            if (d < id) {
+                pl[d] = pl[d] * s * k_norm[d];
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+            const int half = n_rot / 2;
+            const float log2_base = sycl::log2(rope_base);
+            const int rpos = cp - (kp - 1);
+            if (d < half) {
+                const float ang = (float)rpos * sycl::exp2(-2.0f * d / (float)n_rot * log2_base);
+                const float c = sycl::cos(ang), sn = sycl::sin(ang);
+                const float x0 = pl[d], x1 = pl[d + half];
+                pool[(size_t)cpidx * id + d] = qsa_half_trunc(x0 * c - x1 * sn);
+                pool[(size_t)cpidx * id + d + half] = qsa_half_trunc(x0 * sn + x1 * c);
+            } else if (d >= (half > 0 ? n_rot : 0) && d < id) {
+                pool[(size_t)cpidx * id + d] = qsa_half_trunc(pl[d]);
             }
         });
     });
 }
 
 void qsa_score_launch(queue & q, const float * qact, const sycl::half * pool, int n_pool, int id, int inh, float inv,
-                      float * scores) {
+                      float * scores, const qsa_dyn_info * dyn) {
     if (n_pool <= 0 || id <= 0 || inh <= 0) {
         return;
     }
+    // The per-pool loop below keeps the original fp order per head (k ascending,
+    // then the rectified head sum in h order) so its scores are bit-identical,
+    // but reads the pool row ONCE for all heads and via half8 vector loads.  The
+    // scalar head-outer form re-read the row `inh` times from global and was
+    // 0.15 ms/layer at 4k pools (1.25 ms at 131k pools, beyond L2) against
+    // 0.023/0.094 ms here; qwen4exp's indexer is 4 heads x 128 dims.
     q.parallel_for(range<1>((size_t)n_pool), [=](sycl::id<1> pi) {
         const int p = (int)pi;
+        if (dyn != nullptr && p >= dyn->n_pool) {
+            return;
+        }
         const sycl::half * pl = pool + (size_t)p * id;
+        if (inh == 4 && (id % 8) == 0) {
+            float d0 = 0.f, d1 = 0.f, d2 = 0.f, d3 = 0.f;
+            const float * q0 = qact;
+            const float * q1 = qact + id;
+            const float * q2 = qact + 2 * (size_t)id;
+            const float * q3 = qact + 3 * (size_t)id;
+            for (int k = 0; k < id; k += 8) {
+                const sycl::vec<sycl::half, 8> hv = *reinterpret_cast<const sycl::vec<sycl::half, 8> *>(pl + k);
+                for (int j = 0; j < 8; j++) {
+                    const float pv = (float)hv[j];
+                    const int kk = k + j;
+                    d0 += q0[kk] * pv;
+                    d1 += q1[kk] * pv;
+                    d2 += q2[kk] * pv;
+                    d3 += q3[kk] * pv;
+                }
+            }
+            float s = 0.f;
+            s += d0 > 0.f ? d0 : 0.f;
+            s += d1 > 0.f ? d1 : 0.f;
+            s += d2 > 0.f ? d2 : 0.f;
+            s += d3 > 0.f ? d3 : 0.f;
+            scores[p] = s * inv;
+            return;
+        }
         float s = 0.f;
         for (int h = 0; h < inh; h++) {
             const float * qh = qact + (size_t)h * id;
@@ -444,12 +539,14 @@ void qsa_score_launch(queue & q, const float * qact, const sycl::half * pool, in
 // single-work-group `qsa_topk_launch` and the parallel `qsa_topk_par_launch`, so
 // the two selectors produce byte-identical output.
 static void qsa_topk_sort_expand(queue & q, int32_t * pools, int32_t * sel, int n_top, int kp, int n_vis,
-                                 int expand_tokens) {
+                                 int expand_tokens, const qsa_dyn_info * dyn) {
     q.submit([&](handler & h) {
         local_accessor<int32_t, 1> sk(512, h);
         h.parallel_for(nd_range<1>((size_t)512, 512), [=](nd_item<1> it) {
             const int i = (int)it.get_local_id(0);
-            sk[i] = i < n_top ? pools[i] : INT_MAX;
+            const int nt = dyn != nullptr ? dyn->n_top : n_top;
+            const int nvis = dyn != nullptr ? dyn->n_vis : n_vis;
+            sk[i] = i < nt ? pools[i] : INT_MAX;
             it.barrier(sycl::access::fence_space::local_space);
             for (int k = 2; k <= 512; k <<= 1) {
                 for (int j = k >> 1; j > 0; j >>= 1) {
@@ -465,21 +562,19 @@ static void qsa_topk_sort_expand(queue & q, int32_t * pools, int32_t * sel, int 
                     it.barrier(sycl::access::fence_space::local_space);
                 }
             }
-            const int npool = n_vis / kp;
+            const int npool = nvis / kp;
             if (!expand_tokens) {
-                if (i < n_top) {
+                if (i < nt) {
                     sel[i] = sk[i];
-                }
-                if (i < n_top) {
                     pools[i] = sk[i];
                 }
                 return;
             }
-            const int nsel = n_top * kp + (n_vis - npool * kp);
+            const int nsel = nt * kp + (nvis - npool * kp);
             for (int j = i; j < nsel; j += 512) {
-                sel[j] = j < n_top * kp ? sk[j / kp] * kp + (j % kp) : npool * kp + (j - n_top * kp);
+                sel[j] = j < nt * kp ? sk[j / kp] * kp + (j % kp) : npool * kp + (j - nt * kp);
             }
-            if (i < n_top) {
+            if (i < nt) {
                 pools[i] = sk[i];
             }
         });
@@ -492,24 +587,126 @@ static void qsa_topk_sort_expand(queue & q, int32_t * pools, int32_t * sel, int 
 // follows, by index, then the expansion into the host selector's `sel` order
 // (pools ascending, kp keys each, then the incomplete tail).
 void qsa_topk_launch(queue & q, const float * scores, int n_pool, int n_top, int kp, int n_vis, int32_t * pools,
-                     int32_t * sel, int expand_tokens) {
+                     int32_t * sel, int expand_tokens, const qsa_dyn_info * dyn) {
     if (n_pool <= 0 || n_top <= 0 || n_top > 512 || kp <= 1) {
         return;
     }
-    if (n_top >= n_pool) {
-        q.parallel_for(range<1>((size_t)n_pool), [=](sycl::id<1> i) { pools[i] = (int32_t)i; });
-    } else {
-        constexpr int WG = 256;
+    static const int wg_env = si::env::i32("PF_QSA_TOPK_WG", 0);
+    const int max_wg = si::dev::for_queue(q).hw.max_work_group_size;
+    const int WG = wg_env > 0 ? std::min(wg_env, max_wg > 0 ? max_wg : 1024)
+                              : std::min(1024, max_wg > 0 ? max_wg : 256);
+    if (dyn != nullptr) {
+        // Sparse decode graph: one fixed work-group, counts from device memory.
+        // The grid is independent of the live pool count; the dense-equivalent
+        // boundary (n_top >= n_pool) is also decided on the device.  The default
+        // WG is the card's widest (1024 on A770) so the single Xe core the
+        // work-group occupies is filled; 256 left three quarters of it idle.
         q.submit([&](handler & h) {
             local_accessor<uint32_t, 1> hist(256, h);
             local_accessor<uint64_t, 1> lprefix(1, h);
             local_accessor<int, 1> lrem(1, h);
             local_accessor<int, 1> lpos(1, h);
+            local_accessor<int, 1> ldone(1, h);
+            h.parallel_for(nd_range<1>((size_t)WG, WG), [=](nd_item<1> it) {
+                const int lane = (int)it.get_local_id(0);
+                const int np = dyn->n_pool;
+                const int nt = dyn->n_top;
+                if (nt >= np) {
+                    for (int i = lane; i < np; i += WG) {
+                        pools[i] = (int32_t)i;
+                    }
+                    return;
+                }
+                if (lane == 0) {
+                    lprefix[0] = 0;
+                    lrem[0] = nt;
+                    ldone[0] = 0;
+                }
+                it.barrier(sycl::access::fence_space::local_space);
+                for (int shift = 56; shift >= 0; shift -= 8) {
+                    for (int i = lane; i < 256; i += WG) {
+                        hist[i] = 0;
+                    }
+                    it.barrier(sycl::access::fence_space::local_space);
+                    const uint64_t mask = shift == 56 ? 0ULL : (~0ULL << (shift + 8));
+                    const uint64_t pref = lprefix[0];
+                    for (int c = lane; c < np; c += WG) {
+                        const uint64_t key = qsa_rank_key(scores[c], c);
+                        if ((key & mask) != pref) {
+                            continue;
+                        }
+                        const uint32_t b = (uint32_t)((key >> shift) & 0xff);
+                        sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
+                                         sycl::access::address_space::local_space>
+                            a(hist[b]);
+                        a.fetch_add(1);
+                    }
+                    it.barrier(sycl::access::fence_space::local_space);
+                    if (lane == 0) {
+                        const int rem = lrem[0];
+                        int acc = 0, b = -1;
+                        for (int xb = 255; xb >= 0; --xb) {
+                            acc += (int)hist[xb];
+                            if (acc >= rem) {
+                                b = xb;
+                                break;
+                            }
+                        }
+                        if (b >= 0) {
+                            lprefix[0] |= (uint64_t)(uint32_t)b << shift;
+                            lrem[0] = rem - (acc - (int)hist[b]);
+                            // A bucket holding exactly the remaining rank-1 key
+                            // pins the cutoff with its low bits zero: every key
+                            // with a larger prefix is above it and the bucket
+                            // has no other key, so gather key >= cutoff is exact.
+                            if ((int)hist[b] == 1) {
+                                ldone[0] = 1;
+                            }
+                        }
+                    }
+                    it.barrier(sycl::access::fence_space::local_space);
+                    if (ldone[0] != 0) {
+                        break;
+                    }
+                }
+                const uint64_t cutoff = lprefix[0];
+                if (lane == 0) {
+                    lpos[0] = 0;
+                }
+                it.barrier(sycl::access::fence_space::local_space);
+                for (int c = lane; c < np; c += WG) {
+                    const uint64_t key = qsa_rank_key(scores[c], c);
+                    if (key < cutoff) {
+                        continue;
+                    }
+                    sycl::atomic_ref<int, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
+                                     sycl::access::address_space::local_space>
+                        a(lpos[0]);
+                    const int slot = a.fetch_add(1);
+                    if (slot < nt) {
+                        pools[slot] = (int32_t)c;
+                    }
+                }
+            });
+        });
+        qsa_topk_sort_expand(q, pools, sel, n_top, kp, n_vis, expand_tokens, dyn);
+        return;
+    }
+    if (n_top >= n_pool) {
+        q.parallel_for(range<1>((size_t)n_pool), [=](sycl::id<1> i) { pools[i] = (int32_t)i; });
+    } else {
+        q.submit([&](handler & h) {
+            local_accessor<uint32_t, 1> hist(256, h);
+            local_accessor<uint64_t, 1> lprefix(1, h);
+            local_accessor<int, 1> lrem(1, h);
+            local_accessor<int, 1> lpos(1, h);
+            local_accessor<int, 1> ldone(1, h);
             h.parallel_for(nd_range<1>((size_t)WG, WG), [=](nd_item<1> it) {
                 const int lane = (int)it.get_local_id(0);
                 if (lane == 0) {
                     lprefix[0] = 0;
                     lrem[0] = n_top;
+                    ldone[0] = 0;
                 }
                 it.barrier(sycl::access::fence_space::local_space);
                 for (int shift = 56; shift >= 0; shift -= 8) {
@@ -544,9 +741,19 @@ void qsa_topk_launch(queue & q, const float * scores, int n_pool, int n_top, int
                         if (b >= 0) {
                             lprefix[0] |= (uint64_t)(uint32_t)b << shift;
                             lrem[0] = rem - (acc - (int)hist[b]);
+                            // A bucket holding exactly the remaining rank-1 key
+                            // pins the cutoff with its low bits zero: every key
+                            // with a larger prefix is above it and the bucket
+                            // has no other key, so gather key >= cutoff is exact.
+                            if ((int)hist[b] == 1) {
+                                ldone[0] = 1;
+                            }
                         }
                     }
                     it.barrier(sycl::access::fence_space::local_space);
+                    if (ldone[0] != 0) {
+                        break;
+                    }
                 }
                 const uint64_t cutoff = lprefix[0];
                 if (lane == 0) {
@@ -570,7 +777,7 @@ void qsa_topk_launch(queue & q, const float * scores, int n_pool, int n_top, int
         });
     }
     // Sort by index and expand.
-    qsa_topk_sort_expand(q, pools, sel, n_top, kp, n_vis, expand_tokens);
+    qsa_topk_sort_expand(q, pools, sel, n_top, kp, n_vis, expand_tokens, nullptr);
 }
 
 // Multi-work-group exact radix select.  Same cutoff and same selected set as
@@ -585,16 +792,19 @@ void qsa_topk_launch(queue & q, const float * scores, int n_pool, int n_top, int
 // makes `pools`/`sel` byte-identical to the oracle.
 void qsa_topk_par_launch(queue & q, const float * scores, int n_pool, int n_top, int kp, int n_vis, int32_t * pools,
                          int32_t * sel, int expand_tokens, uint32_t * hist, uint64_t * pref, int32_t * rem,
-                         int32_t * cnt) {
+                         int32_t * cnt, const qsa_dyn_info * dyn) {
     if (n_pool <= 0 || n_top <= 0 || n_top > 512 || kp <= 1) {
         return;
     }
-    if (n_top >= n_pool) {
+    if (dyn == nullptr && n_top >= n_pool) {
         q.parallel_for(range<1>((size_t)n_pool), [=](sycl::id<1> i) { pools[i] = (int32_t)i; });
     } else {
         constexpr int WG = 256;
         // ~512 pools per work-group bounds the per-WG SLM match buffer and keeps
-        // every Xe core busy without over-subscribing.
+        // every Xe core busy without over-subscribing.  For the recorded sparse
+        // graph `n_pool` is the grid capacity and the live pool/top counts come
+        // from `dyn` in device memory, so the grid and chunk stay fixed across
+        // replay while the pool set grows.
         const int n_wg = (n_pool + 511) / 512;
         const int chunk = (n_pool + n_wg - 1) / n_wg; // <= 512
         // Two 256-bin histograms, alternating per pass.  Each pass's finalize
@@ -605,7 +815,7 @@ void qsa_topk_par_launch(queue & q, const float * scores, int n_pool, int n_top,
         uint32_t * hb1 = hist + 256;
         q.single_task([=]() {
             pref[0] = 0ULL;
-            rem[0] = n_top;
+            rem[0] = dyn != nullptr ? dyn->n_top : n_top;
             for (int i = 0; i < 256; i++) {
                 hb0[i] = 0;
             }
@@ -625,12 +835,13 @@ void qsa_topk_par_launch(queue & q, const float * scores, int n_pool, int n_top,
                         lh[i] = 0;
                     }
                     it.barrier(sycl::access::fence_space::local_space);
-                    const uint64_t p = pref[0];
+                    const uint64_t pref_v = pref[0];
+                    const int np = dyn != nullptr ? dyn->n_pool : n_pool;
                     const int beg = wg * chunk;
-                    const int end = beg + chunk < n_pool ? beg + chunk : n_pool;
+                    const int end = beg + chunk < np ? beg + chunk : np;
                     for (int c = beg + lane; c < end; c += WG) {
                         const uint64_t key = qsa_rank_key(scores[c], c);
-                        if ((key & mask) != p) {
+                        if ((key & mask) != pref_v) {
                             continue;
                         }
                         const uint32_t b = (uint32_t)((key >> shift) & 0xff);
@@ -689,8 +900,9 @@ void qsa_topk_par_launch(queue & q, const float * scores, int n_pool, int n_top,
                 }
                 it.barrier(sycl::access::fence_space::local_space);
                 const uint64_t cutoff = pref[0];
+                const int np = dyn != nullptr ? dyn->n_pool : n_pool;
                 const int beg = wg * chunk;
-                const int end = beg + chunk < n_pool ? beg + chunk : n_pool;
+                const int end = beg + chunk < np ? beg + chunk : np;
                 for (int c = beg + lane; c < end; c += WG) {
                     const uint64_t key = qsa_rank_key(scores[c], c);
                     if (key < cutoff) {
@@ -714,16 +926,17 @@ void qsa_topk_par_launch(queue & q, const float * scores, int n_pool, int n_top,
                 it.barrier(sycl::access::fence_space::local_space);
                 const int base = lbase[0];
                 const int lc = lcount[0];
+                const int nt = dyn != nullptr ? dyn->n_top : n_top;
                 for (int i = lane; i < lc; i += WG) {
                     const int slot = base + i;
-                    if (slot < n_top) {
+                    if (slot < nt) {
                         pools[slot] = lmatch[i];
                     }
                 }
             });
         });
     }
-    qsa_topk_sort_expand(q, pools, sel, n_top, kp, n_vis, expand_tokens);
+    qsa_topk_sort_expand(q, pools, sel, n_top, kp, n_vis, expand_tokens, dyn);
 }
 
 // ---------------------------------------------------------------- batch prefill selector
@@ -1080,7 +1293,7 @@ void qsa_topk_rows_launch(queue & q, const float * scores, int n_pool, int n_top
 void qsa_gather_launch(queue & q, const void * kpool, const void * vpool, const int32_t * tables,
                        const int32_t * sel, int nsel, int n_kv, int head_dim, int block_size, void * ck, void * cv,
                        const void * kscales, const void * vscales, void * cks, void * cvs, int krow_bytes,
-                       int vrow_bytes, int nq) {
+                       int vrow_bytes, int nq, const qsa_dyn_info * dyn, step_info * info) {
     if (nsel <= 0 || n_kv <= 0 || head_dim <= 0 || block_size <= 0) {
         return;
     }
@@ -1098,6 +1311,22 @@ void qsa_gather_launch(queue & q, const void * kpool, const void * vpool, const 
     const bool vsc = vscales != nullptr && cvs != nullptr && nq > 0;
     q.parallel_for(range<1>((size_t)nsel * (size_t)n_kv), [=](id<1> i) {
         const int j = (int)(i / (size_t)n_kv);
+        if (i == 0 && info != nullptr) {
+            // Fuse the scratch step_info write here instead of a separate
+            // single-task launch per attention layer; the attention kernel is
+            // ordered after this gather on the same queue.
+            const int ns = dyn != nullptr ? dyn->n_sel : nsel;
+            info->n_rows = 1;
+            info->tpb = 1;
+            info->n_real = 1;
+            info->n_real_row[0] = 1;
+            info->active[0] = 1;
+            info->pos[0] = ns - 1;
+            info->slot[0] = 0;
+        }
+        if (dyn != nullptr && j >= dyn->n_sel) {
+            return;
+        }
         const int kvh = (int)(i % (size_t)n_kv);
         const int sp = sel[j];
         const int sb = tables[sp / block_size];

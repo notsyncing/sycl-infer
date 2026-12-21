@@ -477,7 +477,7 @@ void arch_ops_registry::q4_decode_batch(engine & e, const int32_t * tokens, cons
     // the direct forward.  The graph is only usable while the shape stays in
     // the recorded regime (one row, dense-equivalent QSA); a build failure or a
     // later crossing falls back to the direct path.
-    if (e.q4_decode_graph_usable(n_rows, poss[0])) {
+    if (e.q4_decode_graph_usable(n_rows, poss[0], slots[0])) {
         if (e.q4_dec_state_ == 0) {
             e.q4_build_decode_graphs();
         }

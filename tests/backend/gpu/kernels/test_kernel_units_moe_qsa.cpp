@@ -1088,6 +1088,230 @@ static void test_qsa_direct(queue & q) {
     free(d_info, q);
 }
 
+
+static void qsa_dyn_set(queue & q, qsa_dyn_info * dy, int pos, int kp, int n_top_max) {
+    qsa_dyn_info h{};
+    h.pos = pos;
+    h.n_vis = pos + 1;
+    h.n_pool = h.n_vis / kp;
+    h.n_top = std::min(h.n_pool, n_top_max);
+    h.n_sel = h.n_top * kp + (h.n_vis - h.n_pool * kp);
+    h.kp = kp;
+    q.memcpy(dy, &h, sizeof(h)).wait();
+}
+
+static void test_qsa_dyn(queue & q) {
+    qsa_dyn_info * dy = dev<qsa_dyn_info>(q, 1);
+    // sinfo: dynamic n_sel
+    {
+        step_info * info = dev<step_info>(q, 1);
+        step_info z{};
+        up(q, info, {z});
+        qsa_dyn_set(q, dy, 0, 4, 512);
+        qsa_dyn_info h{};
+        h.n_sel = 37;
+        q.memcpy(dy, &h, sizeof(h)).wait();
+        qsa_sinfo_launch(q, info, 0, dy);
+        step_info o{};
+        q.memcpy(&o, info, sizeof(o)).wait();
+        const bool ok = o.pos[0] == 36 && o.slot[0] == 0 && o.n_rows == 1;
+        std::printf("%-32s %s\n", "qsa_sinfo_launch dyn", ok ? "OK" : "FAIL");
+        if (!ok) g_fail++;
+        free(info, q);
+    }
+    // indexer: pos from dyn
+    {
+        const int K = 64, id = 32, inh = 2, n_rot = 16, qrows = inh * id;
+        std::vector<uint16_t> qw((size_t)qrows * K), kw((size_t)id * K);
+        std::vector<float> x(K), qn(id);
+        for (size_t i = 0; i < qw.size(); i++) {
+            const float v = rnd((int)i + 9100) * 0.1f;
+            uint32_t b;
+            std::memcpy(&b, &v, 4);
+            qw[i] = (uint16_t)(b >> 16);
+        }
+        for (size_t i = 0; i < kw.size(); i++) {
+            const float v = rnd((int)i + 9300) * 0.1f;
+            uint32_t b;
+            std::memcpy(&b, &v, 4);
+            kw[i] = (uint16_t)(b >> 16);
+        }
+        for (int i = 0; i < K; i++) x[i] = rnd(i + 9400);
+        for (int i = 0; i < id; i++) qn[i] = 0.5f + 0.1f * (i % 7);
+        uint16_t * dqw = dev<uint16_t>(q, qw.size()), *dkw = dev<uint16_t>(q, kw.size());
+        float * dx = dev<float>(q, K), *dqn = dev<float>(q, id);
+        float * dqo0 = dev<float>(q, qrows), *dko0 = dev<float>(q, id);
+        float * dqo1 = dev<float>(q, qrows), *dko1 = dev<float>(q, id);
+        up(q, dqw, qw); up(q, dkw, kw); up(q, dx, x); up(q, dqn, qn);
+        qsa_indexer_launch(q, dx, dqw, dkw, K, inh, id, n_rot, 10000.f, 13, dqn, dqo0, dko0, 1e-6f);
+        qsa_dyn_set(q, dy, 13, 4, 512);
+        qsa_indexer_launch(q, dx, dqw, dkw, K, inh, id, n_rot, 10000.f, 0, dqn, dqo1, dko1, 1e-6f, dy);
+        std::vector<float> a(qrows), b(qrows), ka(id), kb(id);
+        dn(q, a, dqo0); dn(q, b, dqo1); dn(q, ka, dko0); dn(q, kb, dko1);
+        check_f32("qsa_indexer dyn q", b, a, 0.0);
+        check_f32("qsa_indexer dyn k", kb, ka, 0.0);
+        free(dqw, q); free(dkw, q); free(dx, q); free(dqn, q);
+        free(dqo0, q); free(dko0, q); free(dqo1, q); free(dko1, q);
+    }
+    // idx_update: multi-token ring/pool evolution matches the scalar calls
+    {
+        const int id = 32, kp = 2, n_rot = 16;
+        std::vector<std::vector<float>> ks(4, std::vector<float>(id));
+        std::vector<float> kn(id);
+        for (int t = 0; t < 4; t++) {
+            for (int i = 0; i < id; i++) ks[t][i] = rnd(t * 100 + i + 9500);
+        }
+        for (int i = 0; i < id; i++) kn[i] = 0.6f + 0.1f * (i % 5);
+        sycl::half * r0 = dev<sycl::half>(q, (size_t)kp * id), *p0 = dev<sycl::half>(q, id);
+        sycl::half * r1 = dev<sycl::half>(q, (size_t)kp * id), *p1 = dev<sycl::half>(q, id);
+        float * dkn = dev<float>(q, id);
+        up(q, dkn, kn);
+        q.memset(r0, 0, (size_t)kp * id * 2); q.memset(p0, 0, (size_t)id * 2);
+        q.memset(r1, 0, (size_t)kp * id * 2); q.memset(p1, 0, (size_t)id * 2);
+        float * dks[4];
+        for (int t = 0; t < 4; t++) {
+            dks[t] = dev<float>(q, id);
+            up(q, dks[t], ks[t]);
+        }
+        for (int t = 0; t < 4; t++) {
+            qsa_idx_update_launch(q, dks[t], t, r0, p0, dkn, id, kp, n_rot, 10000.f, 1e-6f);
+            qsa_dyn_set(q, dy, t, kp, 512);
+            qsa_idx_update_launch(q, dks[t], 0, r1, p1, dkn, id, kp, n_rot, 10000.f, 1e-6f, dy);
+        }
+        std::vector<sycl::half> hr0((size_t)kp * id), hp0(id), hr1((size_t)kp * id), hp1(id);
+        dn(q, hr0, r0); dn(q, hp0, p0); dn(q, hr1, r1); dn(q, hp1, p1);
+        bool ok = std::memcmp(hr0.data(), hr1.data(), hr0.size() * 2) == 0
+                  && std::memcmp(hp0.data(), hp1.data(), hp0.size() * 2) == 0;
+        std::printf("%-32s %s\n", "qsa_idx_update dyn", ok ? "OK" : "FAIL");
+        if (!ok) g_fail++;
+        for (int t = 0; t < 4; t++) free(dks[t], q);
+        free(r0, q); free(p0, q); free(r1, q); free(p1, q); free(dkn, q);
+    }
+    // score: active pool bound from dyn, grid capacity larger
+    {
+        const int id = 32, inh = 4, np = 70, cap = 96;
+        std::vector<float> qa((size_t)inh * id), ph((size_t)cap * id);
+        for (size_t i = 0; i < qa.size(); i++) qa[i] = rnd((int)i + 9600);
+        std::vector<sycl::half> pool((size_t)cap * id);
+        for (size_t i = 0; i < pool.size(); i++) {
+            pool[i] = sycl::half(rnd((int)i + 9700));
+        }
+        float * dqa = dev<float>(q, qa.size());
+        sycl::half * dpl = dev<sycl::half>(q, pool.size());
+        float * ds0 = dev<float>(q, cap), *ds1 = dev<float>(q, cap);
+        up(q, dqa, qa); up(q, dpl, pool);
+        for (int i = 0; i < cap; i++) {
+            q.memset(ds1 + i, 0x5a, 4);
+        }
+        qsa_score_launch(q, dqa, dpl, np, id, inh, 0.7f, ds0);
+        qsa_dyn_set(q, dy, np * 4 - 1, 4, 512);
+        qsa_score_launch(q, dqa, dpl, cap, id, inh, 0.7f, ds1, dy);
+        std::vector<float> a(np), b(cap);
+        q.memcpy(a.data(), ds0, np * 4).wait();
+        q.memcpy(b.data(), ds1, cap * 4).wait();
+        bool ok = std::memcmp(a.data(), b.data(), np * 4) == 0;
+        float sentinel = 0.f;
+        std::memcpy(&sentinel, &b[np], 4);
+        uint32_t sb;
+        std::memcpy(&sb, &sentinel, 4);
+        ok = ok && sb == 0x5a5a5a5aU;
+        std::printf("%-32s %s\n", "qsa_score dyn", ok ? "OK" : "FAIL");
+        if (!ok) g_fail++;
+        free(dqa, q); free(dpl, q); free(ds0, q); free(ds1, q);
+    }
+    // topk single + par: dyn grid capacity vs host scalar, including the
+    // dense-equivalent boundary and an active count smaller than the grid.
+    {
+        const int kp = 4, ntmax = 512;
+        const int np_cap = 2048;
+        std::vector<float> sc(np_cap);
+        for (int i = 0; i < np_cap; i++) sc[i] = rnd(i + 10000) * 3.f;
+        // a few exact ties to exercise the index tie-break
+        for (int i = 0; i < 17; i++) sc[700 + i * 37] = 1.25f;
+        float * dsc = dev<float>(q, np_cap);
+        up(q, dsc, sc);
+        int32_t * p0 = dev<int32_t>(q, 512), *s0 = dev<int32_t>(q, 2600);
+        int32_t * p1 = dev<int32_t>(q, 512), *s1 = dev<int32_t>(q, 2600);
+        int32_t * p2 = dev<int32_t>(q, 512), *s2 = dev<int32_t>(q, 2600);
+        uint32_t * hist = dev<uint32_t>(q, 512);
+        uint64_t * pref = dev<uint64_t>(q, 1);
+        int32_t * rem = dev<int32_t>(q, 1), *cnt = dev<int32_t>(q, 1);
+        const int pos_list[] = {4103, 2050};
+        bool ok_s = true, ok_p = true;
+        for (int ci = 0; ci < 2; ci++) {
+            const int pos = pos_list[ci];
+            const int nvis = pos + 1, npv = nvis / kp, ntv = std::min(npv, ntmax);
+            const int nsel = ntv * kp + (nvis - npv * kp);
+            qsa_dyn_set(q, dy, pos, kp, ntmax);
+            qsa_topk_launch(q, dsc, npv, ntv, kp, nvis, p0, s0, 1);
+            qsa_topk_launch(q, dsc, np_cap, ntmax, kp, nvis, p1, s1, 1, dy);
+            qsa_topk_par_launch(q, dsc, npv, ntv, kp, nvis, p2, s2, 1, hist, pref, rem, cnt);
+            std::vector<int32_t> a0(ntv), a1(ntv), e0(nsel), e1(nsel);
+            q.memcpy(a0.data(), p0, ntv * 4).wait(); q.memcpy(a1.data(), p1, ntv * 4).wait();
+            q.memcpy(e0.data(), s0, nsel * 4).wait(); q.memcpy(e1.data(), s1, nsel * 4).wait();
+            ok_s = ok_s && a0 == a1 && e0 == e1;
+            int32_t * p3 = dev<int32_t>(q, 512), *s3 = dev<int32_t>(q, 2600);
+            qsa_topk_par_launch(q, dsc, np_cap, ntmax, kp, nvis, p3, s3, 1, hist, pref, rem, cnt, dy);
+            std::vector<int32_t> a3(ntv), e3(nsel);
+            q.memcpy(a3.data(), p3, ntv * 4).wait(); q.memcpy(e3.data(), s3, nsel * 4).wait();
+            ok_p = ok_p && a0 == a3 && e0 == e3;
+            free(p3, q); free(s3, q);
+        }
+        std::printf("%-32s %s\n", "qsa_topk_launch dyn", ok_s ? "OK" : "FAIL");
+        std::printf("%-32s %s\n", "qsa_topk_par_launch dyn", ok_p ? "OK" : "FAIL");
+        if (!ok_s) g_fail++;
+        if (!ok_p) g_fail++;
+        free(dsc, q); free(p0, q); free(s0, q); free(p1, q); free(s1, q); free(p2, q); free(s2, q);
+        free(hist, q); free(pref, q); free(rem, q); free(cnt, q);
+    }
+    // gather: active n_sel from dyn, grid capacity larger than active
+    {
+        const int nkv = 1, hd = 32, bs = 32, cap_sel = 64, active = 21;
+        const int rowb = hd * 2;
+        std::vector<uint8_t> kp0((size_t)2 * bs * rowb), vp0((size_t)2 * bs * rowb);
+        for (size_t i = 0; i < kp0.size(); i++) {
+            kp0[i] = (uint8_t)((i * 37 + 11) & 0xff);
+            vp0[i] = (uint8_t)((i * 53 + 7) & 0xff);
+        }
+        std::vector<int32_t> tab = {0, 1};
+        std::vector<int32_t> sel(cap_sel);
+        for (int i = 0; i < cap_sel; i++) sel[i] = (i * 7) % 64;
+        uint8_t * dkp = dev<uint8_t>(q, kp0.size()), *dvp = dev<uint8_t>(q, vp0.size());
+        up(q, dkp, kp0); up(q, dvp, vp0);
+        int32_t * dtab = dev<int32_t>(q, 2), *dsel = dev<int32_t>(q, cap_sel);
+        up(q, dtab, tab); up(q, dsel, sel);
+        void * ck0 = dev<uint8_t>(q, (size_t)2 * bs * rowb), *cv0 = dev<uint8_t>(q, (size_t)2 * bs * rowb);
+        void * ck1 = dev<uint8_t>(q, (size_t)2 * bs * rowb), *cv1 = dev<uint8_t>(q, (size_t)2 * bs * rowb);
+        q.memset(ck0, 0, (size_t)2 * bs * rowb); q.memset(cv0, 0, (size_t)2 * bs * rowb);
+        q.memset(ck1, 0, (size_t)2 * bs * rowb); q.memset(cv1, 0, (size_t)2 * bs * rowb);
+        qsa_gather_launch(q, dkp, dvp, dtab, dsel, active, nkv, hd, bs, ck0, cv0, nullptr, nullptr, nullptr, nullptr,
+                          rowb, rowb, 0);
+        qsa_dyn_set(q, dy, 0, 4, 512);
+        qsa_dyn_info h{};
+        h.n_sel = active;
+        q.memcpy(dy, &h, sizeof(h)).wait();
+        step_info * ginfo = dev<step_info>(q, 1);
+        step_info zinfo{};
+        up(q, ginfo, {zinfo});
+        qsa_gather_launch(q, dkp, dvp, dtab, dsel, cap_sel, nkv, hd, bs, ck1, cv1, nullptr, nullptr, nullptr, nullptr,
+                          rowb, rowb, 0, dy, ginfo);
+        step_info oinfo{};
+        q.memcpy(&oinfo, ginfo, sizeof(oinfo)).wait();
+        std::vector<uint8_t> a0((size_t)2 * bs * rowb), b0((size_t)2 * bs * rowb);
+        std::vector<uint8_t> a1((size_t)2 * bs * rowb), b1((size_t)2 * bs * rowb);
+        q.memcpy(a0.data(), ck0, a0.size()).wait(); q.memcpy(b0.data(), ck1, b0.size()).wait();
+        q.memcpy(a1.data(), cv0, a1.size()).wait(); q.memcpy(b1.data(), cv1, b1.size()).wait();
+        const bool ok = a0 == b0 && a1 == b1 && oinfo.n_rows == 1 && oinfo.pos[0] == active - 1
+                        && oinfo.slot[0] == 0;
+        std::printf("%-32s %s\n", "qsa_gather_launch dyn", ok ? "OK" : "FAIL");
+        if (!ok) g_fail++;
+        free(ginfo, q);
+        free(dkp, q); free(dvp, q); free(dtab, q); free(dsel, q);
+        free(ck0, q); free(cv0, q); free(ck1, q); free(cv1, q);
+    }
+    free(dy, q);
+}
+
 int main() {
     try {
         queue q{sycl::gpu_selector_v, sycl::property::queue::in_order()};
@@ -1097,6 +1321,7 @@ int main() {
         test_mtp(q);
         test_qsa(q);
         test_qsa_direct(q);
+        test_qsa_dyn(q);
         test_qsa_topk_par(q);
         test_qsa_indexer(q);
         test_qsa_idx_update(q);

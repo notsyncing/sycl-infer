@@ -45,6 +45,7 @@
 #include "backend/cpu/cpu_types.h"
 #include "backend/gpu/kernels/kernels.h"
 #include "backend/gpu/kernels/kv_type.h"
+#include "device/device_profile.h"
 
 namespace si {
 
@@ -102,6 +103,19 @@ inline sycl::half qsa_half_trunc_host(float x) {
 int qsa_dump_layer() {
     static const int l = si::env::i32("PF_QSA_ATTN_LAYER", 0);
     return l;
+}
+
+// Split count for QSA's sparse decode attention: the compact pool holds
+// idx_top_k (+ tail) keys independent of context depth, so the dense
+// depth-scaled schedule (dec_splits) over-splits it (A770 160 vs the measured
+// 96 optimum).  PF_QSA_DEC_NSP overrides; 0 falls back to the EU-derived
+// dec_splits (cards without their own measurement).
+int qsa_decode_nsp(const sycl::queue & q, int dec_splits) {
+    static const int env_nsp = si::env::i32("PF_QSA_DEC_NSP", 0);
+    const int prof = si::dev::for_queue(q).attn.qsa_dec_nsp;
+    const int want = env_nsp > 0 ? env_nsp : prof;
+    const int cap = std::max(1, dec_splits);
+    return want > 0 ? std::min(want, cap) : cap;
 }
 
 // The QSA pool width: the reference pools `qsa.compress_ratio`
@@ -332,10 +346,24 @@ void engine::qsa_early_indexer(int a, const layer_t & L, int dev, int mode, int 
         qsa_idx_dev_ensure(dev, n_tok);
         qsa_state::idx_dev_buf_t & b = q4x_.qsa.idx_dev_buf[(size_t)dev];
         sycl::queue & q = dev_queue(dev);
+        static const bool sel_time = si::env::flag("PF_QSA_SEL_TIME");
+        if (sel_time) {
+            q.wait(); // drain the prior layer so the chain timing is its own device span
+        }
+        const double st0 = sel_time ? qsa_now_ms() : 0.0;
+        const qsa_dyn_info * dy =
+                q4x_.qsa.dyn_cap && (size_t)dev < q4x_.qsa.dev.size() ? q4x_.qsa.dev[(size_t)dev].dyn : nullptr;
         qsa_indexer_launch(q, mixed, wptr(dev, q4_layer(L).idx.q_proj.data), wptr(dev, q4_layer(L).idx.k_proj.data), hp.n_embd,
                            q4_hp(hp).idx_n_head, q4_hp(hp).idx_head_dim, hp.n_rot, hp.rope_base, pos, wf32(dev, q4_layer(L).idx.q_norm), b.q,
-                           b.k, hp.rms_eps);
+                           b.k, hp.rms_eps, dy);
+        if (sel_time) {
+            q.wait();
+        }
         qsa_idx_device_chain(a, L, dev, slot, pos);
+        if (sel_time) {
+            q.wait();
+            q4x_.qsa.sel_ms += qsa_now_ms() - st0;
+        }
         qsa_state::early_copy & ec = q4x_.qsa.early_ev[(size_t)a];
         ec.dev = dev;
         ec.kind = 2;
@@ -484,23 +512,37 @@ void engine::qsa_idx_handoff(int a, int slot, int dev, int pos) {
     if (a < (int)q4x_.qsa.cache.size() && slot < (int)q4x_.qsa.cache[(size_t)a].size()) {
         hs = q4x_.qsa.cache[(size_t)a][(size_t)slot].get();
     }
-    if (hs) {
-        sycl::half * hh = (sycl::half *)h.stage;
-        for (size_t i = 0; i < npo; i++) {
-            hh[i] = sycl::half(hs->pool[i]);
-        }
-        for (size_t i = 0; i < nr; i++) {
-            hh[npo + i] = sycl::half(hs->ring[i]);
-        }
-    } else {
-        std::memset(h.stage, 0, (npo + nr) * sizeof(sycl::half));
-    }
     sycl::queue & q = dev_queue(dev);
-    const sycl::half * hh = (const sycl::half *)h.stage;
-    (void)q.memcpy(sd.pool, hh, npo * sizeof(sycl::half));
-    h.ev = q.memcpy(sd.ring, hh + npo, nr * sizeof(sycl::half));
+    const bool pool_already = hs != nullptr && sd.pool_synced && sd.pool_synced_np == npo;
+    if (pool_already) {
+        // Staged prefill copied the same full pool to this slot's device pool
+        // (same queue, ordered ahead); only the ring is missing.  This removes
+        // the O(pos) float->f16 conversion + 8 MB/layer H2D on the first decode
+        // token (~84 MB and 42M conversions at 128k).
+        sycl::half * hh = (sycl::half *)h.stage;
+        for (size_t i = 0; i < nr; i++) {
+            hh[i] = sycl::half(hs->ring[i]);
+        }
+        h.ev = q.memcpy(sd.ring, hh, nr * sizeof(sycl::half));
+    } else {
+        if (hs) {
+            sycl::half * hh = (sycl::half *)h.stage;
+            for (size_t i = 0; i < npo; i++) {
+                hh[i] = sycl::half(hs->pool[i]);
+            }
+            for (size_t i = 0; i < nr; i++) {
+                hh[npo + i] = sycl::half(hs->ring[i]);
+            }
+        } else {
+            std::memset(h.stage, 0, (npo + nr) * sizeof(sycl::half));
+        }
+        const sycl::half * hh = (const sycl::half *)h.stage;
+        (void)q.memcpy(sd.pool, hh, npo * sizeof(sycl::half));
+        h.ev = q.memcpy(sd.ring, hh + npo, nr * sizeof(sycl::half));
+    }
     h.ev_valid = true;
     sd.ready = true;
+    sd.pool_synced = false;
 }
 
 // Copy a device-owned pool/ring back to the host slot_state.  The device
@@ -557,6 +599,7 @@ void engine::qsa_idx_sync_host(int a, int slot, int dev, int pos) {
     }
     sp->n_pool = std::max(sp->n_pool, npool);
     sd.ready = false;
+    sd.pool_synced = false;
     if (si::env::flag("PF_Q4_QSADBG")) {
         si::logf("[qsa] sync host a=%d slot=%d npool=%d\n", a, slot, npool);
     }
@@ -577,20 +620,32 @@ void engine::qsa_idx_device_chain(int a, const layer_t & L, int dev, int slot, i
     qsa_devattn_ensure(dev);
     qsa_state::dev_buf & d = q4x_.qsa.dev[(size_t)dev];
     sycl::queue & q = dev_queue(dev);
+    const bool dyn_mode = q4x_.qsa.dyn_cap && d.dyn != nullptr;
+    const qsa_dyn_info * dy = dyn_mode ? d.dyn : nullptr;
     qsa_idx_update_launch(q, b.k, pos, sd.ring, sd.pool, wf32(dev, q4_layer(L).idx.k_norm), id, kp, hp.n_rot, hp.rope_base,
-                          hp.rms_eps);
+                          hp.rms_eps, dy);
     const int n_vis = pos + 1;
     const int n_pool_vis = n_vis / kp;
     const int n_pool_max = q4_hp(hp).idx_top_k / kp;
     const int n_top = std::min(n_pool_vis, n_pool_max);
-    if (n_top > 0) {
-        qsa_score_launch(q, b.q, sd.pool, n_pool_vis, id, q4_hp(hp).idx_n_head, 1.0f / std::sqrt((float)id), d.scores);
-        const bool par = si::env::i32("PF_QSA_TOPK_PAR", 1) != 0 && d.thist && d.tpref && d.trem && d.tcnt;
+    if (n_top > 0 || dyn_mode) {
+        const int pgrid = dyn_mode ? q4x_.qsa.dyn_pool_cap : n_pool_vis;
+        qsa_score_launch(q, b.q, sd.pool, pgrid, id, q4_hp(hp).idx_n_head, 1.0f / std::sqrt((float)id), d.scores, dy);
+        // PF_QSA_TOPK_PAR=0 forces the single-WG form everywhere; otherwise the
+        // card's measured crossover picks single while the pool count is small
+        // (2 launches vs 19, and faster through 32768 pools on the A770).
+        static const int par_env = si::env::i32("PF_QSA_TOPK_PAR", 1);
+        static const int single_env = si::env::i32("PF_QSA_TOPK_SINGLE_MAX", -1);
+        const int single_max =
+                single_env >= 0 ? single_env : si::dev::for_queue(q).attn.qsa_topk_single_max_pools;
+        const bool par = par_env != 0 && d.thist && d.tpref && d.trem && d.tcnt
+                         && (single_max <= 0 || n_pool_vis > single_max);
+        const int top_arg = dyn_mode ? n_pool_max : n_top;
         if (par) {
-            qsa_topk_par_launch(q, d.scores, n_pool_vis, n_top, kp, n_vis, d.dpools, d.dsel, 1,
-                                d.thist, d.tpref, d.trem, d.tcnt);
+            qsa_topk_par_launch(q, d.scores, pgrid, top_arg, kp, n_vis, d.dpools, d.dsel, 1,
+                                d.thist, d.tpref, d.trem, d.tcnt, dy);
         } else {
-            qsa_topk_launch(q, d.scores, n_pool_vis, n_top, kp, n_vis, d.dpools, d.dsel, 1);
+            qsa_topk_launch(q, d.scores, pgrid, top_arg, kp, n_vis, d.dpools, d.dsel, 1, dy);
         }
     }
 }
@@ -630,15 +685,18 @@ void engine::qsa_devattn_run_dev(int a, int dev, int slot, int pos, int nsel, co
         vsc = cvs;
         src_tab = d_tables + (size_t)slot * max_blocks;
     }
-    qsa_sinfo_launch(q, x.sinfo, nsel);
+    const bool dyn_mode = q4x_.qsa.dyn_cap && d.dyn != nullptr;
+    const qsa_dyn_info * dy = dyn_mode ? d.dyn : nullptr;
+    const int nsel_arg = dyn_mode ? d.cap_keys : nsel;
     const int nq = hd / kI8Q;
-    qsa_gather_launch(q, kp, vp, src_tab, d.dsel, nsel, nkv, hd, kBlockSize, d.ck,
+    qsa_gather_launch(q, kp, vp, src_tab, d.dsel, nsel_arg, nkv, hd, kBlockSize, d.ck,
                       d.cv, ksc, vsc, d.cks, d.cvs, (int)kv_dtype_row_bytes(kv_k_dtype(), hd),
-                      (int)kv_dtype_row_bytes(kv_v_dtype(), hd), nq);
+                      (int)kv_dtype_row_bytes(kv_v_dtype(), hd), nq, dy, x.sinfo);
     float * part = multi_dev ? as_[(size_t)dev].partials_dec : d_partials_dec;
-    const int nsp = std::max(1, dec_splits);
+    const int nsp = qsa_decode_nsp(q, dec_splits);
     compute_backend & cbe = multi_dev ? *backends_[(size_t)dev] : *be;
-    cbe.attn(qbuf, qbuf, d.ck, d.cv, part, d.tab, nh, nkv, hd, nsp, x.sinfo, hp.attn_scale, nblk, 1, 1, nullptr, 0,
+    const int mb = dyn_mode ? d.cap_blocks : nblk;
+    cbe.attn(qbuf, qbuf, d.ck, d.cv, part, d.tab, nh, nkv, hd, nsp, x.sinfo, hp.attn_scale, mb, 1, 1, nullptr, 0,
              d.cks, d.cvs);
     cbe.attn_combine(part, qbuf, attn_out, x.sinfo, nh, hd, nsp, 1, 1);
 }
@@ -780,6 +838,11 @@ void engine::qsa_apply_update(int a, const layer_t & L, int n_tok, const int * p
 void engine::qsa_reset_slot(int slot) {
     if (!q4x_.qsa.on) {
         return;
+    }
+    // A sparse decode graph embeds per-slot device pool/ring pointers; dropping
+    // the slot state releases those buffers, so the graph must be re-recorded.
+    if (q4_dec_state_ == 1 && q4_dec_sparse_) {
+        q4_drop_decode_graphs();
     }
     static const bool qdbg = std::getenv("PF_Q4_QSADBG") != nullptr;
     qsa_flush();
@@ -931,6 +994,7 @@ void engine::qsa_devattn_ensure(int dev) {
     d.tpref = (uint64_t *)dev_alloc_on(dev, sizeof(uint64_t));
     d.trem = (int32_t *)dev_alloc_on(dev, sizeof(int32_t));
     d.tcnt = (int32_t *)dev_alloc_on(dev, sizeof(int32_t));
+    d.dyn = (qsa_dyn_info *)dev_alloc_on(dev, sizeof(qsa_dyn_info));
     const bool need_stage_pool = q4x_.qsa.pf_staged && !q4x_.qsa.sel_dev;
     if (need_stage_pool) {
         const int stage_pools = q4x_.qsa.max_seq / per + 2;
@@ -941,7 +1005,7 @@ void engine::qsa_devattn_ensure(int dev) {
     const int npool_scratch = kMaxB * kMaxT / per + 2;
     d.poolf = (float *)dev_alloc_on(dev, (size_t)npool_scratch * (size_t)q4_hp(hp).idx_head_dim * sizeof(float));
     if (!d.ck || !d.cv || !d.dsel || !d.dcounts || !d.tab || !d.htab || !d.scores || !d.dpools || !d.poolf
-        || !d.thist || !d.tpref || !d.trem || !d.tcnt
+        || !d.thist || !d.tpref || !d.trem || !d.tcnt || !d.dyn
         || (need_stage_pool && !d.pool_stage) || (kscales && !d.cks) || (vscales && !d.cvs)) {
         throw std::runtime_error("qwen4exp: QSA Stage 2 scratch allocation failed");
     }
@@ -1043,13 +1107,12 @@ void engine::qsa_devattn_run(int a, int dev, int slot, int pos, const std::vecto
         vsc = cvs;
         src_tab = d_tables + (size_t)slot * max_blocks;
     }
-    qsa_sinfo_launch(q, x.sinfo, nsel);
     const int nq = hd / kI8Q;
     qsa_gather_launch(q, kp, vp, src_tab, d.dsel, nsel, nkv, hd, kBlockSize, d.ck,
                       d.cv, ksc, vsc, d.cks, d.cvs, (int)kv_dtype_row_bytes(kv_k_dtype(), hd),
-                      (int)kv_dtype_row_bytes(kv_v_dtype(), hd), nq);
+                      (int)kv_dtype_row_bytes(kv_v_dtype(), hd), nq, nullptr, x.sinfo);
     float * part = multi_dev ? as_[(size_t)dev].partials_dec : d_partials_dec;
-    const int nsp = std::max(1, dec_splits);
+    const int nsp = qsa_decode_nsp(q, dec_splits);
     compute_backend & cbe = multi_dev ? *backends_[(size_t)dev] : *be;
     // The fused form (out != null, n_splits == 1) would gate and write in one
     // kernel; the split form is much wider and attn_combine applies the same
@@ -1061,6 +1124,61 @@ void engine::qsa_devattn_run(int a, int dev, int slot, int pos, const std::vecto
     if (si::env::flag("PF_Q4_QSADBG")) {
         si::logf("[qsa] devattn a=%d slot=%d nsel=%d nblk=%d nsp=%d\n", a, slot, nsel, nblk, nsp);
     }
+}
+
+// Fill the per-token QSA geometry read by the sparse decode graph's kernels.
+// Called at capture time and from q4_dec_prologue on every replay (the graph's
+// H2D copy node then carries it to each device).
+void engine::qsa_dyn_fill(int pos) {
+    const hparams & hp = m.hp;
+    const int kp = qsa_pool_div(hp);
+    qsa_dyn_info & h = q4x_.qsa.h_dyn;
+    const int n_vis = pos + 1;
+    const int n_pool = n_vis / kp;
+    const int n_top_max = q4_hp(hp).idx_top_k / kp;
+    const int n_top = std::min(n_pool, n_top_max);
+    h.pos = pos;
+    h.n_vis = n_vis;
+    h.n_pool = n_pool;
+    h.n_top = n_top;
+    h.n_sel = n_top * kp + (n_vis - n_pool * kp);
+    h.kp = kp;
+    h.pad0 = 0;
+    h.pad1 = 0;
+}
+
+// Sparse decode graph preparation: allocate the device selector/attention
+// scratch and hand each attention layer's host pool/ring to its device once,
+// so the recorded graph contains only kernels (the handoff's host-side copies
+// run and drain here).  Returns false when a layer cannot use the device
+// selector (the caller then keeps the direct path).
+bool engine::q4_prepare_sparse_decode(int pos, int slot) {
+    if (!q4x_.qsa.on || !q4x_.qsa.sel_dev || !q4x_.qsa.idx_dev || !q4x_.qsa.devattn) {
+        return false;
+    }
+    if (slot < 0 || slot >= state_slots_) {
+        return false;
+    }
+    for (int a = 0; a < attn_layers(); a++) {
+        const int dev = attn_dev(a);
+        const bool is_cpu_dev = multi_dev ? dev_kind_[(size_t)dev] == 1 : cpu_mode;
+        if (is_cpu_dev || dev < 0) {
+            return false;
+        }
+        if (a >= (int)q4x_.qsa.cache.size() || slot >= (int)q4x_.qsa.cache[(size_t)a].size()
+            || !q4x_.qsa.cache[(size_t)a][(size_t)slot]) {
+            return false;
+        }
+        qsa_devattn_ensure(dev);
+        if (dev >= (int)q4x_.qsa.dev.size() || !q4x_.qsa.dev[(size_t)dev].dyn) {
+            return false;
+        }
+        qsa_devattn_aux(a, dev);
+        qsa_idx_dev_ensure(dev, 1);
+        qsa_idx_slot_ensure(a, slot, dev);
+        qsa_idx_handoff(a, slot, dev, pos);
+    }
+    return true;
 }
 
 // Sparse prefill on the device.  The host has already run the selector for
@@ -1763,6 +1881,11 @@ bool engine::qsa_attention(int a, const layer_t & L, int dev, int n_tok, const s
                         }
                     }
                     (void)q.memcpy(stage_dst, hp, np * sizeof(sycl::half));
+                    if (q4x_.qsa.sel_dev) {
+                        qsa_state::idx_slot_dev & sd_s = *q4x_.qsa.idx_slot[(size_t)a][(size_t)cslot];
+                        sd_s.pool_synced = true;
+                        sd_s.pool_synced_np = np;
+                    }
                 });
             } else {
                 qsa_state::idx_slot_dev & sd = *q4x_.qsa.idx_slot[(size_t)a][(size_t)cslot];

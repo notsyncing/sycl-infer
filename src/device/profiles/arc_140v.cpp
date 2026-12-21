@@ -143,6 +143,10 @@ static const profile arc_140v = {
         .dec_nsp_depth_base = 16,
         .dec_nsp_depth_div = 64,
         .combine_loaders_max = 16,
+        // INHERITED left at the legacy values (unmeasured on Xe2): 0 keeps the
+        // EU-derived dec_splits and the legacy parallel top-k.
+        .qsa_dec_nsp = 0,
+        .qsa_topk_single_max_pools = 0,
     },
 
     // INHERITED: the native stores save bytes, which matters MORE on a

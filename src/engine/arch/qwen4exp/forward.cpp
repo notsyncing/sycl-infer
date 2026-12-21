@@ -489,14 +489,15 @@ void engine::q4_alloc() {
         //   PF_QSA_SEL_DEV=0        force the host selector (pre-change default)
         //   PF_QSA_SEL_DEV_DEPTH=N  auto switch depth; 0/negative disables auto
         //                           (host always).  Unset uses the model
-        //                           profile's qsa_sel_dev_depth (qwen4exp 16384).
-        // Measured on 2x A770, Qwen4-35B, pooled KV, best-of: the device chain
-        // is 1.8 ms/token slower at 3.6k and 0.8 ms at 4k, neutral to ~12k, and
-        // 3.0 / 5.6 / 16.2 ms/token faster at 16k / 32k / 64k (f16 KV); at
-        // 128k (i8 KV, which masks part of the win) it is 10.8 ms faster.  16k
-        // is the measured crossover (the host selector scan only becomes the
-        // dominant term there), so that is the default depth rather than 0
-        // (all decode).
+        //                           profile's qsa_sel_dev_depth (qwen4exp 8192).
+        // Measured on 2x A770, Qwen4-35B, quiet same-session A/B after the
+        // decode round (score/update/top-k fixes + the recorded sparse decode
+        // graph): bench 4096 host 21.8 vs device+graph ~21-23 (host still wins),
+        // 8192 host 22.1 vs device+graph 20.8 ms/tok (steady 20.5 -> 19.4);
+        // 16384 direct 24.6 vs graph 21.1; 16k KV i8 direct 26.5 vs graph 25.0
+        // (ntok16; hashes identical).  The crossover moved from 16k (pre-round
+        // 1.8/0.8 ms slower at 3.6k/4k) down to ~8k; the device selector is
+        // also what the recorded sparse decode graph captures.
         const int kp_cfg = q4_hp(hp).idx_kpool > 1 ? q4_hp(hp).idx_kpool : 4;
         const bool sel_cap = q4_hp(hp).idx_top_k / kp_cfg <= 512 && q4_hp(hp).idx_head_dim <= 256;
         const int sel_env = SI_ENV_I32("PF_QSA_SEL_DEV", -1);
@@ -1558,6 +1559,16 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             dev_queue(d).memcpy(q4x_.q4b_[(size_t)d].info_dev, inf, sizeof(step_info));
         }
     }
+    // Sparse decode graph: the recorded QSA kernels read the token's pos/pool/
+    // select counts from the device copy of `h_dyn`; the H2D copy is a graph
+    // node whose source host buffer the replay prologue refreshes.
+    if (cap && q4x_.qsa.on && q4x_.qsa.dyn_cap && cap_ph) {
+        qsa_dyn_fill(inf->pos[0]);
+        const int dd = cap_ph->dev;
+        if (dd >= 0 && (size_t)dd < q4x_.qsa.dev.size() && q4x_.qsa.dev[(size_t)dd].dyn) {
+            dev_queue(dd).memcpy(q4x_.qsa.dev[(size_t)dd].dyn, &q4x_.qsa.h_dyn, sizeof(qsa_dyn_info));
+        }
+    }
     auto ginf = [&](int d) -> const step_info * {
         if (d >= 0 && d < q4_gs_nd && q4_info_on[(size_t)d] && !is_cpu(d)
             && (size_t)d < q4x_.q4b_.size() && q4x_.q4b_[(size_t)d].info_dev) {
@@ -2278,6 +2289,10 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
     // decides whether capture is worth it for a given shape.
     static const bool steptime = si::env::flag("PF_Q4_STEP_TIME");
     const double t_step0 = steptime ? now_ms() : 0.0;
+    struct rusage step_ru0 {};
+    if (steptime) {
+        getrusage(RUSAGE_THREAD, &step_ru0);
+    }
     double t_submit = 0.0;
     const double t_start = (q4time || q4seg) ? now_ms() : 0.0;
     // Wall clock of the whole forward, printed with PF_QSA_TIME.  The `[q4]`
@@ -5896,8 +5911,14 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
         }
     }
     if (steptime && mode == 0) {
-        si::logf("[q4step] n=%d submit=%.2f flush+drain=%.2f total=%.2f ms\n", n_tok, t_submit,
-                now_ms() - t_step0 - t_submit, now_ms() - t_step0);
+        struct rusage ru1 {};
+        getrusage(RUSAGE_THREAD, &ru1);
+        const double cpu_ms = ((double)(ru1.ru_utime.tv_sec - step_ru0.ru_utime.tv_sec) * 1e3
+                               + (double)(ru1.ru_utime.tv_usec - step_ru0.ru_utime.tv_usec) * 1e-3)
+                              + ((double)(ru1.ru_stime.tv_sec - step_ru0.ru_stime.tv_sec) * 1e3
+                                 + (double)(ru1.ru_stime.tv_usec - step_ru0.ru_stime.tv_usec) * 1e-3);
+        si::logf("[q4step] n=%d submit=%.2f flush+drain=%.2f total=%.2f cpu=%.2f ms\n", n_tok, t_submit,
+                now_ms() - t_step0 - t_submit, now_ms() - t_step0, cpu_ms);
     }
     if (head_time && mode == 0 && !is_cpu(d0)) {
         try {
@@ -6050,7 +6071,7 @@ void engine::q4_handoff_res(int from, int to, int n_tok) {
     dev_queue(to).memcpy(q4x_.q4b_[(size_t)to].res, q4x_.q4_host_res_, bytes);
 }
 
-bool engine::q4_decode_graph_usable(int n_rows, int pos0) const {
+bool engine::q4_decode_graph_usable(int n_rows, int pos0, int slot0) {
     // Default ON: the recorded decode graph is correct (test_q4_graph max|diff|=0
     // on the 35B with the device step_info mirror and the fused GDN conv path)
     // and cuts host submission from ~19 ms to ~3 graph submits per step.  It is
@@ -6086,14 +6107,29 @@ bool engine::q4_decode_graph_usable(int n_rows, int pos0) const {
             }
         }
     }
-    // QSA must be in its dense-equivalent, deferred mode: the fixed dense
-    // attention covers every visible key, so the only QSA state is the host
-    // pool update the epilogue runs.
+    // QSA: below idx_top_k the fixed dense attention is deferred to the epilogue;
+    // above it the sparse device-selector path can be recorded once its per-token
+    // geometry comes from device memory (qsa_dyn_info).  The host selector path
+    // is not graphable (it runs host state inline per layer).
+    const bool sparse = q4x_.qsa.on && q4_hp(hp).idx_top_k > 0 && pos0 + 1 > q4_hp(hp).idx_top_k;
     if (q4x_.qsa.on) {
-        if (q4_hp(hp).idx_top_k > 0 && pos0 + 1 > q4_hp(hp).idx_top_k) {
-            return false;
-        }
-        if (si::env::i32("PF_QSA_DEFER", 1) == 0) {
+        if (sparse) {
+            if (!q4x_.qsa.devattn || !q4x_.qsa.sel_dev || !q4x_.qsa.idx_dev || pos0 < q4x_.qsa.sel_dev_depth) {
+                return false;
+            }
+            const int kp = q4_hp(hp).idx_kpool;
+            if (kp <= 1 || q4_hp(hp).idx_top_k % kp != 0 || hp.head_dim != 256) {
+                return false;
+            }
+            const kv_dtype_t dk = kv_k_dtype(), dv = kv_v_dtype();
+            if (!(dk == dv
+                  && (dk == kv_dtype_t::f16 || dk == kv_dtype_t::i8 || dk == kv_dtype_t::i4))) {
+                return false;
+            }
+            if (si::env::i32("PF_Q4_DEC_GRAPH_SPARSE", 1) == 0 || si::env::flag("PF_QSA_SEL_TIME")) {
+                return false;
+            }
+        } else if (si::env::i32("PF_QSA_DEFER", 1) == 0) {
             return false;
         }
     }
@@ -6112,6 +6148,29 @@ bool engine::q4_decode_graph_usable(int n_rows, int pos0) const {
         || si::env::flag("PF_Q4_PHASE")) {
         return false;
     }
+    // The recorded graph's QSA path (sparse device pools vs dense deferred) and
+    // the sparse graph's slot-specific pool/ring pointers cannot be replayed
+    // across a regime or slot change; drop the graph so the next decode step
+    // records it again for the new one.
+    if (q4_dec_state_ == 1) {
+        bool drop = false;
+        if (sparse) {
+            if (!q4_dec_sparse_ || slot0 != q4_dec_slot_) {
+                drop = true;
+            } else {
+                const int kp = q4_hp(hp).idx_kpool;
+                if ((pos0 + 1) / kp > q4_dec_pool_cap_) {
+                    drop = true;
+                }
+            }
+        } else if (q4_dec_sparse_) {
+            drop = true;
+        }
+        if (drop) {
+            q4_drop_decode_graphs();
+            return false;
+        }
+    }
     return true;
 }
 
@@ -6120,10 +6179,35 @@ void engine::q4_build_decode_graphs() {
         return;
     }
     q4_dec_state_ = 2; // disabled unless the whole build succeeds
+    q4_dec_sparse_ = false;
     q4_dec_phases_ = split_md_phases();
     if (q4_dec_phases_.empty()) {
         return;
     }
+    const hparams & hp = m.hp;
+    const bool sparse_build =
+            q4x_.qsa.on && q4_hp(hp).idx_top_k > 0 && d_info->pos[0] + 1 > q4_hp(hp).idx_top_k;
+    if (sparse_build) {
+        if (!q4_prepare_sparse_decode(d_info->pos[0], d_info->slot[0])) {
+            si::logf("[q4g] sparse decode graph unavailable: QSA device state not handoff-ready\n");
+            return;
+        }
+        const int kp = q4_hp(hp).idx_kpool > 1 ? q4_hp(hp).idx_kpool : 4;
+        const int n_pool = (d_info->pos[0] + 1) / kp;
+        int cap_pool = 0;
+        for (auto & dv : q4x_.qsa.dev) {
+            if (dv.cap_pool > 0) {
+                cap_pool = dv.cap_pool;
+                break;
+            }
+        }
+        const int want = std::max(1024, n_pool + std::max(n_pool / 16, 64));
+        q4x_.qsa.dyn_pool_cap = cap_pool > 0 ? std::min(cap_pool, want) : want;
+        q4_dec_pool_cap_ = q4x_.qsa.dyn_pool_cap;
+        q4_dec_slot_ = d_info->slot[0];
+    }
+    q4_dec_sparse_ = sparse_build;
+    q4x_.qsa.dyn_cap = sparse_build;
     for (const md_phase & ph : q4_dec_phases_) {
         dev_queue(ph.dev).wait();
     }
@@ -6165,19 +6249,35 @@ void engine::q4_build_decode_graphs() {
         }
         built.push_back(std::move(mg));
     }
+    q4x_.qsa.dyn_cap = false;
     dnnl_set_capturing(false);
     g_capturing_ = old_g;
     if (ok) {
         q4_dec_ = std::move(built);
         q4_dec_ready_ = true;
         q4_dec_state_ = 1;
-        si::logf("[q4g] decode command graphs: %zu phase(s) over %zu backend(s)\n", q4_dec_.size(),
-                 multi_dev ? backends_.size() : (size_t)1);
+        si::logf("[q4g] decode command graphs: %zu phase(s) over %zu backend(s)%s\n", q4_dec_.size(),
+                 multi_dev ? backends_.size() : (size_t)1, sparse_build ? " [sparse QSA]" : "");
     } else {
         q4_dec_.clear();
         q4_dec_ready_ = false;
         q4_dec_state_ = 2;
+        q4_dec_sparse_ = false;
     }
+}
+
+void engine::q4_drop_decode_graphs() {
+    for (auto & mg : q4_dec_) {
+        if (mg.ph.dev >= 0) {
+            dev_queue(mg.ph.dev).wait();
+        }
+    }
+    q4_dec_.clear();
+    q4_dec_ready_ = false;
+    q4_dec_state_ = 0;
+    q4_dec_sparse_ = false;
+    q4_dec_pool_cap_ = 0;
+    q4_dec_slot_ = -1;
 }
 
 void engine::q4_dec_prologue(int n_tok) {
@@ -6269,6 +6369,11 @@ void engine::q4_dec_prologue(int n_tok) {
             p[q4_hp(hp).ple_ngram - 2] = inf->tokens[i];
         }
     }
+    // Sparse decode graph: refresh the per-token QSA geometry the recorded
+    // kernels read (the graph's H2D copy node carries it to each device).
+    if (q4x_.qsa.on && q4_dec_sparse_) {
+        qsa_dyn_fill(inf->pos[0]);
+    }
     // The deferred QSA update captured each layer's `mixed` D2H; refresh its
     // host-side pos/slot (the graph cannot) and clear the record-time event.
     if (q4x_.qsa.on) {
@@ -6291,6 +6396,10 @@ void engine::q4_replay_decode_graphs(int n_tok) {
     static const bool st = si::env::flag("PF_Q4_STEP_TIME");
     auto now = [] { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
     const double t0 = st ? now() : 0.0;
+    struct rusage g_ru0 {};
+    if (st) {
+        getrusage(RUSAGE_THREAD, &g_ru0);
+    }
     q4_dec_prologue(n_tok);
     const double t1 = st ? now() : 0.0;
     for (size_t i = 0; i < q4_dec_.size(); i++) {
@@ -6325,8 +6434,14 @@ void engine::q4_replay_decode_graphs(int n_tok) {
     const double t3 = st ? now() : 0.0;
     q4_dec_epilogue(n_tok);
     if (st) {
-        si::logf("[q4step] graph n=%d prologue=%.2f enqueue=%.2f drain=%.2f epilogue=%.2f total=%.2f ms\n", n_tok, t1 - t0,
-                t2 - t1, t3 - t2, now() - t3, now() - t0);
+        struct rusage ru1 {};
+        getrusage(RUSAGE_THREAD, &ru1);
+        const double cpu_ms = ((double)(ru1.ru_utime.tv_sec - g_ru0.ru_utime.tv_sec) * 1e3
+                               + (double)(ru1.ru_utime.tv_usec - g_ru0.ru_utime.tv_usec) * 1e-3)
+                              + ((double)(ru1.ru_stime.tv_sec - g_ru0.ru_stime.tv_sec) * 1e3
+                                 + (double)(ru1.ru_stime.tv_usec - g_ru0.ru_stime.tv_usec) * 1e-3);
+        si::logf("[q4step] graph n=%d prologue=%.2f enqueue=%.2f drain=%.2f epilogue=%.2f total=%.2f cpu=%.2f ms\n",
+                n_tok, t1 - t0, t2 - t1, t3 - t2, now() - t3, now() - t0, cpu_ms);
     }
 }
 

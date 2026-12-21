@@ -142,6 +142,17 @@ static const profile arc_a770 = {
         // 49.95 unchanged at d512).
         .dec_nsp_depth_div = 50,
         .combine_loaders_max = 16,
+        // MEASURED (QSA sparse decode, compact pool nsel~2051, 2x A770, probe
+        // at 4/8/32/131k pools): nsp 96/128/160 -> 0.083/0.090/0.092 ms/layer
+        // (f16) and 0.103/0.108/0.103 (i8); nsp 80/64 -> 0.086/0.094 (f16),
+        // 0.108/0.126 (i8).  96 is the f16/i8 joint optimum.
+        .qsa_dec_nsp = 96,
+        // MEASURED (A770, with the 1024-thread single-WG radix and its early
+        // exit): single/par at 4096 -> 0.043/0.138 ms, 32768 -> 0.113/0.135,
+        // 131072 -> 0.372/0.167.  Single is faster through 32768 pools (128k
+        // decode depth) and saves 17 launches/layer; 32768 is the measured
+        // crossover for the decode depths this profile serves.
+        .qsa_topk_single_max_pools = 32768,
     },
 
     // the native 4/5-bit stores save real decode bandwidth here (0.625/0.75 vs

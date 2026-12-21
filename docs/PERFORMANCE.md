@@ -4958,3 +4958,135 @@ Rejected.** `i8_grp_gemv_rows_fast_launch` (RB=32 work-group, M activation rows 
 R=1/2/4 output rows per warp) was implemented and unit-tested bit-identical to
 `i8_grp_gemv_rows_multi_launch`, but `VHEAD gemm` at n=5 measured 1.13 -> 1.25 ms (R=1) and
 6.1 ms (R=2, register pressure), and draft eh was neutral; reverted with no new kernel.
+
+## Long-context decode — QSA selector/attention + recorded sparse decode graph (2026-12-21)
+
+2x A770, AOT acm-g10, oneDNN 2026.1, `Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf`,
+map `0-19:gpu.0,20-39:gpu.1`, sidecar not used, env
+`PF_PREFIX_CACHE=0 PF_MOE_DOWN_I8=0`, harness `dev/bench_long.cpp` (32 decode tokens,
+1 rep, depth starts at the prompt length).  Final cells were run in one quiet
+window under `/tmp/kilo_build.lock` + `/tmp/kilo_gpu.lock`.
+
+| depth | prefill t/s (old -> new) | decode ms/tok old (prompt baseline) | new | hash |
+|---|---|---|---|---|
+| 512 | 570 -> 572.3 | 17.9 | **17.9** | `d9dad41601e82183` |
+| 4096 | 732 -> 730.6 | 22.2 | **20.8** | `f51a32ada66089e0` |
+| 16384 | 657.5 -> 657.0 | 23.4 | **20.9** | `c75a31cc051bd711` |
+| 65536 | 645.5 -> 645.1 | 23.4 | **21.5** | `4675731e8260d98c` |
+| 131072 | 518.5 -> 518.4 | 26.7 | **22.0** | `aba17f1f25f76374` |
+
+All hashes are byte-identical to the baseline logs (same box day: direct
+`d512` `d9dad41601e82183`, `4k` `f51a32ada66089e0`, `16k`
+`c75a31cc051bd711`, `64k` `4675731e8260d98c`, `128k` `aba17f1f25f76374`).
+Prefill is unchanged (the decode kernels/graph are not in any prefill path);
+the 1M-token bench cell and `PF_MOE_DOWN_I8` config are unchanged.
+
+**What changed (decode depth scaling scope).**
+
+* `qsa_score_launch`: one work-item per pool keeps the original per-head k
+  order (bit-identical, `bitdiff=0` in the probe) but reads the 128-half pool
+  row once for all 4 heads with half8 loads instead of re-reading it per head
+  (4x less traffic).  Probe (A770, n_pool 4096/32768/131072): 0.018/0.028/0.115
+  ms; the old head-outer scalar form was ~0.13-0.15 ms at 4k/32k pools and
+  ~1.25 ms beyond L2 (131k pools).
+* `qsa_topk_launch`: single-work-group radix now uses the card's widest WG
+  (`attn.qsa_topk_single_max_pools` + probe: 1024 on A770, 256 before) and
+  stops as soon as the chosen bucket holds exactly the remaining rank-1 key
+  (cutoff low bits zero; gather `key >= cutoff` stays exact).  Probe
+  4096/32768/131072 pools: single **0.043/0.113/0.373 ms** vs parallel
+  **0.132/0.134/0.166**; single is faster through 32768 pools (128k depth) and
+  also saves 17 launches/layer.  Selection is now `qsa_topk_single_max_pools`
+  (A770 32768; 0 = legacy always-parallel; `PF_QSA_TOPK_SINGLE_MAX`,
+  `PF_QSA_TOPK_PAR=0` forces single); byte-identical outputs (`bad=0` across
+  all probe sizes and the unit test, incl. exact score ties).
+* `qsa_idx_update_launch`: the kp-boundary pool average, RMS normalise and
+  RoPE run in parallel (one dim/thread, one RoPE pair/thread, RMS sum kept in
+  the original j order; bit-identical).  Probe boundary call **0.079 -> 0.011
+  ms**; the old form serialised all of it on lane 0.
+* QSA sparse decode split count moved to `attn.qsa_dec_nsp` (A770 96, 0 =
+  legacy `dec_splits`; `PF_QSA_DEC_NSP` override): the compact pool is ~2051
+  keys regardless of depth; probe nsp 96/128/160 -> **0.081/0.090/0.092 ms**
+  (f16) and **0.101/0.108/0.103** (i8) per layer, so 96 is the f16/i8 joint
+  optimum and writes/reads fewer partials.  The scratch `step_info` write is
+  fused into `qsa_gather_launch` (one fewer launch/layer; bit-exact).
+* Device decode selector threshold `policy.qsa_sel_dev_depth` 16384 -> **8192**:
+  after the above, quiet paired A/B gave 8k host 22.1 vs device+graph **20.8**
+  ms/tok (steady 20.5 -> 19.4), 16k direct 24.6 vs graph **21.1**, while 4k
+  host selector is still ~0.8 ms faster (19.6 vs 20.4 steady) and stays host.
+* **Recorded sparse-QSA decode graph** (`PF_Q4_DEC_GRAPH_SPARSE`, default on):
+  the sparse device-selector path is now graph-capturable.  A device
+  `qsa_dyn_info{pos,n_vis,n_pool,n_top,n_sel,kp}` per device (32 B) is updated
+  by the replay prologue and carried by a graph H2D copy node; `qsa_indexer`,
+  `idx_update`, `score`, `topk`, `topk_par`, `sinfo`/`gather` take optional
+  `dyn` counts and fixed grid capacities (`n_pool` capacity =
+  `n_pool + max(n_pool/16, 64)`, grown by re-recording).  Capture requires
+  sel_dev, full residency, same KV type f16/i8/i4, head_dim 256, slot-0
+  handoff prepared (`q4_prepare_sparse_decode`) and `pos >= sel_dev_depth`.
+  Any slot change, sparse/dense regime change, pool-cap growth or
+  `qsa_reset_slot` drops and re-records the graph.  Outputs match the direct
+  path bit-for-bit at 4k/8k/16k f16, 16k i8 and 2064 in `test_decode_vs_prefill`.
+* **Staged-prefill pool handoff skip:** with `pf_staged` (128k/1M) the last
+  staged prefill chunk already wrote the full pool into the slot's f16 device
+  pool; the first decode `qsa_idx_handoff` now reuses it and sends only the
+  kp-token ring (cleared on `sync_host`/release).  This removes 84 MB H2D plus
+  42M host float->f16 conversions at 128k (and proportionally more at 1M) from
+  the first decode token: 128k bench **25.5 -> 22.0 ms/tok**, steady graph
+  `q4step` 20.5-20.9 ms, hash `aba17f1f25f76374` unchanged; forced
+  `PF_QSA_PF_STAGED=1` at 16k keeps hash `c75a31cc051bd711`.
+
+**Phase attribution (16k, `PF_Q4_PHASE=1 PF_QSA_TIME=1`, f16, 4 decode steps,
+direct because PHASE disables the graph).**  Baseline (pre-change run) stable
+steps summed **20.5-23.1 ms** with `attn10 core=2.7-4.0 ms`, QSA host
+`attn` submit 0.73-1.53 ms.  Now stable steps sum **13.9-14.8 ms**:
+`emb 0.0 ple 0.3 xc 0.3 head 0.9-1.0 | hact norm 0.2 gemv 2.0-2.3 | hffn
+gemv 2.0-2.3 | gdn30 g 2.9 core 0.8-0.9 gn 1.3-1.4 | attn10 g 0.7 rope 0.4
+core 1.3-1.4 o 0.4 | kern 0.1`, QSA host attn 0.20-0.24 ms.  The non-QSA
+phases also moved between sessions (box clock drift ~20-25%), so the
+kernel-level probe above is the attribution: QSA decode selector+attention
+~2.6 + 1.4 ms device at 16k; the depth-dependent part (score + topk over the
+growing pool count) is **<0.8 ms** from 16k to 128k after the round (the
+128k steady `q4step` 20.5-20.9 ms vs 16k 19.4 ms is ~1.1-1.5 ms, mostly i8
+gather/attn and 32768-pool top-k; baseline was +3.3 ms).  Graph-vs-direct
+`q4step` at 16k: 19.4 vs 21.0-21.8 ms (host launch cost); bench 20.9 vs 24.6
+at 32 tokens (includes the one-time graph record + ~25 ms first replay).
+
+**Rejected / measured dead ends.**
+
+* `qsa_score_rows_launch` (subgroup kernel reused for decode): **not
+  bit-identical** (`maxd 1.5e-5`, thousands of scores differ due to the
+  reduction order) and slower above 8k pools (0.050/0.203 ms at 32k/131k pools
+  vs 0.028/0.115 for the bit-exact pool-once kernel).  Not used.
+* Indexer SLM staging of x (WG 256/512/1024) and just grouping the 1-warp
+  work-groups: 0.072/0.073 vs 0.067 ms/layer; reverted (per-row 1-warp groups
+  are already L1-cached, the barrier/SLM staging costs more than the saved
+  reads).
+* Single-WG top-k without the early exit / with WG 256/512/1024: 0.097/0.092/
+  0.085 ms at 4k pools (pre-early-exit) vs **0.043** with WG1024 + early exit;
+  parallel still wins only past 32768 pools (131k pools 0.166 vs 0.373).
+* `qsa_idx_update_launch` parallelisation was rejected only in the first form
+  that wrote the pool for just the rope half (unit test caught dims
+  `n_rot..id`); fixed to write the non-rotated tail too and kept (bit-exact).
+* 4k default to device selector: graph steady 20.4-20.6 vs host 19.6; kept
+  host below 8192.
+
+**Quality / tests / gates.**
+
+* `test_kernel_units_moe_qsa`: all units OK, including new
+  `test_qsa_dyn` (bit-exact dyn vs scalar for sinfo/indexer/idx_update/
+  score/topk/topk_par/gather + fused sinfo), exact-tie top-k, and idx_update.
+* `test_kernel_units`, `test_kernel_units_attn2`: all units OK.
+* `test_dev_profile`, `test_model_profile` (new profile pins: A770
+  `qsa_dec_nsp=96`, `qsa_topk_single_max_pools=32768`, `qsa_sel_dev_depth=8192`,
+  other cards 0/legacy), `test_arch_ops`: all checks OK.
+* `test_decode_vs_prefill` on the 35B: all 8 length cases OK with
+  `PF_Q4_DEC_GRAPH=0` (and single cases 9/2048/2064 with the default graph);
+  `TEST_DVP_LENS=2064 PF_QSA_SEL_DEV=1` exercises the captured sparse graph
+  (`[q4g] ... [sparse QSA]`) and passes.  With the graph enabled, a multi-case
+  process (9,31,33) crashes in `urEnqueueCommandBufferExp` (L0 graph replay
+  after a slot/state reset across cases) — reproduced identically on the
+  baseline binary in `/tmp/kilo_wt13/a/build-aot/test_decode_vs_prefill`, so
+  it is pre-existing and unrelated to this round.
+* `python3 ci/check_arch_boundaries.py` OK; `python3 ci/check_kernel_coverage.py`
+  259/259 OK after deleting the pre-existing stale `qsa_pool_store_launch` map
+  row (launcher removed with the pooled QSA K/V store; its test is wrapped in
+  `#if 0` with a note).

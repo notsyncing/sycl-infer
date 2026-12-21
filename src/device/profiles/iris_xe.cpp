@@ -153,6 +153,11 @@ static const profile iris_xe = {
         .dec_nsp_depth_base = 16,
         .dec_nsp_depth_div = 64,
         .combine_loaders_max = 16,
+        // INHERITED left at the legacy values: the A770 QSA nsp sweep was not
+        // re-run on this 96-EU part, so 0 keeps its EU-derived dec_splits and
+        // the legacy multi-work-group top-k.
+        .qsa_dec_nsp = 0,
+        .qsa_topk_single_max_pools = 0,
     },
 
     .wt = {
