@@ -11,6 +11,7 @@
 #include <immintrin.h>
 
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 
 #include "common.h"
@@ -93,6 +94,63 @@ void cpu_q4_hc_norm(const float * x, const float * w, float * out, const int32_t
         const float * g = w + (size_t)s * n_embd;
         rmsnorm_row(src, g, dst, n_embd, eps);
     });
+}
+
+__attribute__((target("avx2"))) static bool q4_all_finite_avx2(const float * x, int n) {
+    // Finite iff the absolute-value bit pattern is below 0x7f800000 (an all-ones
+    // exponent is inf or NaN; _CMP_ORD_Q alone would let infinity through).
+    const __m256i absmask = _mm256_set1_epi32(0x7fffffff);
+    const __m256i infm1 = _mm256_set1_epi32(0x7f7fffff);
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const __m256i v = _mm256_castps_si256(_mm256_loadu_ps(x + i));
+        const __m256i ab = _mm256_and_si256(v, absmask);
+        if (_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(ab, infm1)))) {
+            return false;
+        }
+    }
+    for (; i < n; i++) {
+        if (!std::isfinite(x[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool cpu_q4_all_finite(const float * x, int n) {
+    if (cpu_features_of().avx2) {
+        return q4_all_finite_avx2(x, n);
+    }
+    for (int i = 0; i < n; i++) {
+        if (!std::isfinite(x[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+__attribute__((target("avx2"))) static void q4_scale_mul_avx2(const float * x, float scale, const float * g, float * out,
+                                                             int n) {
+    const __m256 vs = _mm256_set1_ps(scale);
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const __m256 vx = _mm256_loadu_ps(x + i);
+        const __m256 vg = _mm256_loadu_ps(g + i);
+        _mm256_storeu_ps(out + i, _mm256_mul_ps(_mm256_mul_ps(vx, vs), vg));
+    }
+    for (; i < n; i++) {
+        out[i] = (x[i] * scale) * g[i];
+    }
+}
+
+void cpu_q4_scale_mul(const float * x, float scale, const float * g, float * out, int n) {
+    if (cpu_features_of().avx2) {
+        q4_scale_mul_avx2(x, scale, g, out, n);
+        return;
+    }
+    for (int i = 0; i < n; i++) {
+        out[i] = (x[i] * scale) * g[i];
+    }
 }
 
 void cpu_q4_hc_mix(const float * xn, const float * gate, float * mixed, const int32_t * rows, int n_tok, int n_embd,

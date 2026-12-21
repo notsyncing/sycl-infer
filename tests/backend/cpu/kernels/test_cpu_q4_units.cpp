@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 #include "cpu_types.h"
@@ -381,8 +382,40 @@ static void test_moe_experts_i8() {
     check_f32("cpu_moe_experts_i8", acc, exp, 1e-5, 1e-3);
 }
 
+static void test_scale_mul() {
+    for (int n : {9, 13, 2048}) {
+        std::vector<float> fin((size_t)n);
+        for (int i = 0; i < n; i++) fin[(size_t)i] = rnd(i);
+        fin[0] = std::numeric_limits<float>::quiet_NaN();
+        std::vector<float> ini((size_t)n, 1.0f);
+        ini[(size_t)n - 1] = std::numeric_limits<float>::infinity();
+        char fn[48];
+        std::snprintf(fn, sizeof(fn), "cpu_q4_all_finite n=%d", n);
+        const bool fok = cpu_q4_all_finite(fin.data() + 1, n - 1) && !cpu_q4_all_finite(fin.data(), n)
+                         && !cpu_q4_all_finite(ini.data(), n);
+        std::printf("%-32s %s\n", fn, fok ? "OK" : "FAIL");
+        if (!fok) g_fail++;
+    }
+    for (int n : {9, 13, 2048}) {
+        std::vector<float> x((size_t)n), g((size_t)n), out((size_t)n), ref((size_t)n);
+        for (int i = 0; i < n; i++) {
+            x[(size_t)i] = rnd(i + 31);
+            g[(size_t)i] = rnd(i + 57);
+        }
+        const float sc = 0.31415927f;
+        cpu_q4_scale_mul(x.data(), sc, g.data(), out.data(), n);
+        for (int i = 0; i < n; i++) {
+            ref[(size_t)i] = (x[(size_t)i] * sc) * g[(size_t)i];
+        }
+        char nm[48];
+        std::snprintf(nm, sizeof(nm), "cpu_q4_scale_mul n=%d", n);
+        check_f32(nm, out, ref, 0.0, 1.0);
+    }
+}
+
 int main() {
     test_native_down();
+    test_scale_mul();
     test_i8_batch();
     test_ple();
     test_moe_experts_i8();

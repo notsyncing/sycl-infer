@@ -401,7 +401,8 @@ bool q4_hc_up_mix_verify_launch(queue & q, const float * lo, const int8_t * upw8
                                 const float * iw_f32, int iK, int iN, const float * xn, float * inj_out, float * mixed,
                                 float * gate_out, int M, int n_embd, int hc) {
     if (!lo || !upw8 || !upwsc || !iw_f32 || !xn || !inj_out || !mixed || n_embd != 2048 || hc != 4 || n_up_rows != 8192
-        || iK != 8192 || iN != 4 || M < 2 || M > 9 || (((uintptr_t)iw_f32 & 15) != 0) || (((uintptr_t)xn & 15) != 0)) {
+        || iK != 8192 || iN != 4 || M < 2 || (M > 9 && M != 16) || (((uintptr_t)iw_f32 & 15) != 0)
+        || (((uintptr_t)xn & 15) != 0)) {
         return false;
     }
     if (si::dev::wg_clamped_for_queue(q, 512) < 512) {
@@ -420,6 +421,7 @@ bool q4_hc_up_mix_verify_launch(queue & q, const float * lo, const int8_t * upw8
         VFY_HC(7)
         VFY_HC(8)
         VFY_HC(9)
+        VFY_HC(16)
     default:
         return false;
     }
@@ -1727,6 +1729,7 @@ static bool q4_verify_gemv_dispatch_c2(sycl::queue & q, const i8_grp_seg * s, in
     case 7: return q4_verify_gemv_dispatch_c2_m<7, SG>(q, s, total_rows, x, x_stride, K);
     case 8: return q4_verify_gemv_dispatch_c2_m<8, SG>(q, s, total_rows, x, x_stride, K);
     case 9: return q4_verify_gemv_dispatch_c2_m<9, SG>(q, s, total_rows, x, x_stride, K);
+    case 16: return q4_verify_gemv_dispatch_c2_m<16, SG>(q, s, total_rows, x, x_stride, K);
     default: return false;
     }
 }
@@ -1799,8 +1802,8 @@ static bool qv_slm_ok(const sycl::queue & q, int M, int K) {
 
 bool q4_verify_i8_gemv_launch(queue & q, const i8_grp_seg * segs, int n_segs, int total_rows, const float * x,
                               int x_stride, int M, int K) {
-    if (!segs || n_segs < 1 || n_segs > 4 || !x || total_rows <= 0 || x_stride <= 0 || M < 2 || M > 9 || K <= 0
-        || (K % 32) != 0) {
+    if (!segs || n_segs < 1 || n_segs > 4 || !x || total_rows <= 0 || x_stride <= 0 || M < 2
+        || (M > 9 && M != 16) || K <= 0 || (K % 32) != 0) {
         return false;
     }
     int sum_rows = 0;
@@ -1937,6 +1940,216 @@ bool q4_gdn_norm_quant_gemv_rows_launch(queue & q, const i8_grp_seg & seg, const
     }
     return q4_gdn_norm_rows_dispatch_m<32>(q, seg, attn, z, weight, n_heads, head_dim, eps, sigmoid_gate, M, K,
                                            xq_tmp, asa_tmp);
+}
+
+bool q4_mtp_eh_quant_launch(queue & q, const float * x, int x_stride, int n_rows, int K, int8_t * xq, uint16_t * asa) {
+    if (!x || !xq || !asa || n_rows <= 0 || K <= 0 || (K % 32) != 0 || x_stride < K) {
+        return false;
+    }
+    const int ng = K / 32;
+    const int cells = n_rows * ng;
+    const int nwarps = (cells + 3) / 4;
+    q.parallel_for(nd_range<1>((size_t)nwarps * 32, 32), [=](nd_item<1> it) {
+        const int lane = (int)it.get_local_id(0);
+        const int sub = lane >> 3;
+        const int l8 = lane & 7;
+        const int task = (int)it.get_group(0) * 4 + sub;
+        if (task < cells) {
+            const sub_group sgg = it.get_sub_group();
+            const int m = task / ng;
+            const int g = task - m * ng;
+            const float * xr = x + (size_t)m * (size_t)x_stride + (size_t)g * 32;
+            float v[4];
+            float lmax = 0.f;
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+                const float val = xr[l8 * 4 + j];
+                v[j] = val;
+                lmax = sycl::fmax(lmax, sycl::fabs(val));
+            }
+            lmax = sycl::fmax(lmax, sycl::permute_group_by_xor(sgg, lmax, 1));
+            lmax = sycl::fmax(lmax, sycl::permute_group_by_xor(sgg, lmax, 2));
+            lmax = sycl::fmax(lmax, sycl::permute_group_by_xor(sgg, lmax, 4));
+            // Same scale/round arithmetic as qv_quant_rows_sg (the verify GEMV
+            // path the draft eh_proj used before compact staging): a zero group
+            // stores scale 1, inv is 1/sc, not 127/max.
+            const float sc = lmax > 0.f ? lmax / 127.0f : 1.0f;
+            const float inv = 1.0f / sc;
+            uint32_t packed = 0u;
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+                const int qi = (int)sycl::round(v[j] * inv);
+                const int8_t q8 = (int8_t)sycl::max(-127, sycl::min(127, qi));
+                packed |= (uint32_t)(uint8_t)q8 << (8 * j);
+            }
+            *reinterpret_cast<uint32_t *>(xq + (size_t)m * (size_t)K + (size_t)g * 32 + (size_t)l8 * 4) = packed;
+            if (l8 == 0) {
+                asa[(size_t)m * (size_t)ng + (size_t)g] = qv_f2h(sc);
+            }
+        }
+    });
+    return true;
+}
+
+// Shared-embedding NextN input batch with the exact q4_verify_i8_gemv
+// (SG=16, C=2) arithmetic the 2-token-per-call draft path used, so the draft
+// KV stays bit-identical while the activation crosses PCIe once per token.
+// A 512-thread work-group (32 SG16) owns 64 output columns for one 8-row
+// (2-token) row group, so T=8 tokens launch 128 work-groups (2048 warps, 50%
+// occupancy) instead of the 32-work-group SG kernel's 512.  K is staged in
+// four 32-group chunks (8 rows x 32 groups x 32 B = 8 KiB SLM) so the M=32/64
+// compact rows fit; the chunk loop preserves the per-lane group order
+// (lane_g, +8, +16, ...) and the SG16 reduce_over_group tree.
+static void mtp_eh_batch_impl(queue & q, const int8_t * w8, const uint16_t * wsc, int N, int n_embd, int T,
+                              const int8_t * xq_e, const uint16_t * asa_e, const int8_t * xq_h,
+                              const uint16_t * asa_h, float * out, int out_stride) {
+    constexpr int HC = 4;
+    constexpr int K = 4096;
+    constexpr int NGH = 64;
+    constexpr int C = 2;
+    constexpr int TX = 512;
+    constexpr int SG = 16;
+    constexpr int MROW = 8;
+    const int M = T * HC;
+    const int nrg = (M + MROW - 1) / MROW;
+    const int ncol = (N + 63) / 64;
+    q.submit([&](handler & h) {
+        local_accessor<uint32_t, 1> xq_s((size_t)MROW * 32 * 8, h);
+        local_accessor<uint16_t, 1> asa_s((size_t)MROW * 32, h);
+        h.parallel_for(nd_range<1>((size_t)nrg * (size_t)ncol * TX, TX),
+                       [=](nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+            const int lid = (int)it.get_local_id(0);
+            const int sg_id = lid / SG;
+            const int lane = lid % SG;
+            const sub_group sgg = it.get_sub_group();
+            const int gid = (int)it.get_group(0);
+            const int rg = gid % nrg;
+            const int cb = gid / nrg;
+            const int row_base = rg * MROW;
+            const int m_rows = (M - row_base) < MROW ? (M - row_base) : MROW;
+            const int t_start = row_base >> 2;
+            const int ntok = (m_rows + HC - 1) / HC;
+            uint32_t * sx = xq_s.get_multi_ptr<access::decorated::no>().get();
+            uint16_t * sa = asa_s.get_multi_ptr<access::decorated::no>().get();
+            const int col0 = cb * 64 + sg_id * C;
+            bool ok[C];
+#pragma unroll
+            for (int c = 0; c < C; c++) {
+                ok[c] = col0 + c < N;
+            }
+            float acc[MROW][C];
+#pragma unroll
+            for (int m = 0; m < MROW; m++) {
+#pragma unroll
+                for (int c = 0; c < C; c++) {
+                    acc[m][c] = 0.f;
+                }
+            }
+            const int lane_g = lane >> 1;
+            const int part = lane & 1;
+#pragma unroll 1
+            for (int ch = 0; ch < 4; ch++) {
+                const bool lo = ch < 2;
+                const int gbase = (ch & 1) * 32;
+                const int nrows_s = lo ? ntok : m_rows;
+                const int ntasks = nrows_s * 32;
+                for (int task = lid; task < ntasks; task += TX) {
+                    const int row = task >> 5;
+                    const int gl = task & 31;
+                    const int ga = gbase + gl;
+                    const int8_t * src = lo ? xq_e + (size_t)(t_start + row) * (size_t)n_embd + (size_t)ga * 32
+                                            : xq_h + (size_t)(row_base + row) * (size_t)n_embd + (size_t)ga * 32;
+                    uint32_t * dst = sx + ((size_t)row * 32 + (size_t)gl) * 8;
+                    const uint4 v0 = *reinterpret_cast<const uint4 *>(src);
+                    const uint4 v1 = *reinterpret_cast<const uint4 *>(src + 16);
+                    dst[0] = v0.x();
+                    dst[1] = v0.y();
+                    dst[2] = v0.z();
+                    dst[3] = v0.w();
+                    dst[4] = v1.x();
+                    dst[5] = v1.y();
+                    dst[6] = v1.z();
+                    dst[7] = v1.w();
+                    sa[(size_t)row * 32 + (size_t)gl] = (lo ? asa_e : asa_h)[(size_t)(lo ? (t_start + row) : (row_base + row))
+                                                                           * (size_t)NGH + (size_t)ga];
+                }
+                it.barrier(sycl::access::fence_space::local_space);
+                for (int base = 0; base < 32; base += 8) {
+                    const int gl = base + lane_g;
+                    const int g = ch * 32 + gl;
+                    uint4 wv[C];
+                    float scw[C];
+#pragma unroll
+                    for (int c = 0; c < C; c++) {
+                        if (ok[c]) {
+                            const int nv = col0 + c;
+                            const int8_t * wr = w8 + (size_t)nv * (size_t)K + (size_t)g * 32 + (size_t)part * 16;
+                            wv[c] = *reinterpret_cast<const uint4 *>(wr);
+                            scw[c] = part == 0 ? qv_h2f(wsc[(size_t)g * (size_t)N + (size_t)nv]) : 0.f;
+                        } else {
+                            wv[c] = uint4(0, 0, 0, 0);
+                            scw[c] = 0.f;
+                        }
+                    }
+#pragma unroll
+                    for (int m = 0; m < MROW; m++) {
+                        if (m < m_rows) {
+                            const int row_s = lo ? (m >> 2) : m;
+                            const uint32_t * xp = sx + ((size_t)row_s * 32 + (size_t)gl) * 8 + (size_t)part * 4;
+                            const uint4 xv(xp[0], xp[1], xp[2], xp[3]);
+                            const float saf = qv_h2f(sa[(size_t)row_s * 32 + (size_t)gl]);
+#pragma unroll
+                            for (int c = 0; c < C; c++) {
+                                if (ok[c]) {
+                                    int32_t qd = 0;
+                                    qd = dp4a_s8s8((int32_t)xv.x(), (int32_t)wv[c].x(), qd);
+                                    qd = dp4a_s8s8((int32_t)xv.y(), (int32_t)wv[c].y(), qd);
+                                    qd = dp4a_s8s8((int32_t)xv.z(), (int32_t)wv[c].z(), qd);
+                                    qd = dp4a_s8s8((int32_t)xv.w(), (int32_t)wv[c].w(), qd);
+                                    qd += sycl::permute_group_by_xor(sgg, qd, 1);
+                                    if (part == 0) {
+                                        acc[m][c] += saf * (scw[c] * (float)qd);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                it.barrier(sycl::access::fence_space::local_space);
+            }
+#pragma unroll
+            for (int c = 0; c < C; c++) {
+                if (ok[c]) {
+                    const int nv = col0 + c;
+#pragma unroll
+                    for (int m = 0; m < MROW; m++) {
+                        if (m < m_rows) {
+                            const float tot = reduce_over_group(sgg, acc[m][c], plus<float>());
+                            if (lane == 0) {
+                                out[(size_t)(row_base + m) * (size_t)out_stride + (size_t)nv] = tot;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    });
+}
+
+bool q4_mtp_eh_batch_launch(queue & q, const int8_t * w8, const uint16_t * wsc, int N, int n_embd, int hc, int T,
+                            const int8_t * xq_e, const uint16_t * asa_e, const int8_t * xq_h,
+                            const uint16_t * asa_h, float * out, int out_stride) {
+    if (!w8 || !wsc || !xq_e || !asa_e || !xq_h || !asa_h || !out || N <= 0 || n_embd != 2048 || hc != 4 || T < 1
+        || T > 16 || out_stride <= 0) {
+        return false;
+    }
+    const si::dev::profile & dp = si::dev::for_queue(q);
+    if (si::dev::wg_clamped_for_queue(q, 512) < 512
+        || (size_t)(8 * 32 * 8 * 4 + 8 * 32 * 2) > (size_t)dp.slm.budget_bytes) {
+        return false;
+    }
+    mtp_eh_batch_impl(q, w8, wsc, N, n_embd, T, xq_e, asa_e, xq_h, asa_h, out, out_stride);
+    return true;
 }
 
 } // namespace si

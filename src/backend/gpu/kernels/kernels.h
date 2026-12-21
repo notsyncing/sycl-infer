@@ -748,6 +748,19 @@ bool q4_gdn_norm_quant_gemv_launch(sycl::queue & q, const i8_grp_seg & seg, cons
 // SLM tile does not fit the card (caller keeps the gemv_many/nat_gemm path).
 bool q4_verify_i8_gemv_launch(sycl::queue & q, const i8_grp_seg * segs, int n_segs, int total_rows, const float * x,
                               int x_stride, int M, int K);
+// Exact verify-GEMV (SG=16, C=2) quantization of compact NextN draft-input
+// half rows: x[n_rows][K] -> xq[n_rows][K] + f16 scales[n_rows][K/32], using
+// qv_quant_rows_sg's scale (lmax/127, zero group = 1) and rounding.
+bool q4_mtp_eh_quant_launch(sycl::queue & q, const float * x, int x_stride, int n_rows, int K, int8_t * xq,
+                            uint16_t * asa);
+// NextN draft-input projection for a staged prompt batch (T tokens, hc = 4),
+// bit-identical per output row to q4_verify_i8_gemv_launch on the materialized
+// [T*hc][2*n_embd] cat rows (same per-lane group order and SG16 reduction),
+// but reading the compact [T][n_embd] enorm + [T*hc][n_embd] hnorm*hprev
+// quantized rows once per token.
+bool q4_mtp_eh_batch_launch(sycl::queue & q, const int8_t * w8, const uint16_t * wsc, int N, int n_embd, int hc,
+                            int T, const int8_t * xq_e, const uint16_t * asa_e, const int8_t * xq_h,
+                            const uint16_t * asa_h, float * out, int out_stride);
 // GDN verify pre-token-mixer fusion: SG=8/C=2 grid (128 rows per 512-thread
 // work-group; qkv and gate rows must be multiples of 128 and the beta/alpha
 // rows fit in the trailing work-group) for the four-segment grouped-int8 GEMV

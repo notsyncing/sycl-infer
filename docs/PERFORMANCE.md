@@ -5274,3 +5274,101 @@ pressure, 41 KB SLM; not attempted after the fused BM32/BN64 win).  Raw grouped
 down (`PF_MOE_TILED_DN=0`) and raw grouped gate (`PF_MOE_TILED_GU=0`) measured
 neutral-to-slower before and remain off; the new kernels supersede the fp32
 tiled path for type 13/14.
+
+## MTP round 6 — long-context prompt staging: 16-position batches + exact compact eh_proj, dynamic draft ring (2026-12-21)
+
+Scope: prompt staging (`q4_mtp_gpu_commit_batch`), draft capacity, and re-measuring the MTP cycle
+at depth.  Same harness/config as round 5 (`bench_mtp_long`, corpus prompt of `depth` tokens,
+ntok=128/512, 2x A770 AOT acm-g10 oneDNN 2026.1, external Q8_0 sidecar, `0-19:gpu.0,20-39:gpu.1`,
+`PF_PREFIX_CACHE=0 PF_MOE_DOWN_I8=0`).  The box was heavily shared during the round-6 cells (load
+avg 12-28, other agents' links/benches): stage/prefill/cycle wall times are inflated relative to
+the lighter round-5 cells; plain and MTP in one process share the same condition and the hashes
+below are exact.
+
+**Staging shape.**  Round 5's 8-position staging still streamed eh_proj 4x per 8 tokens (its
+4-stream rows capped the verify GEMV at M=9), q/k/v/HC weight rows once per 8, 64 KB/token of
+duplicated `cat` activation (the `enorm(emb(tok))` half copied once per HC stream), 10-15
+launches per batch, and a serial host prep.  Round 6:
+
+* `PF_Q4_MTP_COMMIT_BATCH` default **16** (`PF_Q4_MTP_BIG_BATCH=0` caps at 8; geometry-gated).
+  The verify M-row kernels gain M=16: `q4_verify_i8_gemv_launch` (C2 SG8 **and** SG16 dispatch;
+  unit `M16 SG16==SG8` bit-exact + nat_gemm tolerance), `q4_hc_down_quant_rows_launch`,
+  `q4_hc_up_mix_verify_launch`.  Tail 8/2/token commits are unchanged.
+* Shared-embedding compact staging (`PF_Q4_MTP_EH_SHARED=1`): the pinned host buffer holds
+  `[T][n_embd]` enorm + `[T*hc][n_embd]` hnorm*hprev rows (40 KB/token vs 64).  `enorm` is written
+  straight into the pinned slot by `cpu_q4_hc_norm` (no temp+memcpy); host RMS uses four
+  independent double accumulators (same float rms; serial chain was latency-bound: rms 2.6-3.1 of
+  6-7 ms host), the scale-mul is mul-only AVX2 (`cpu_q4_scale_mul`, bit-identical `(x*scale)*g`),
+  and the residual finite guard is AVX2 bit-mask (`cpu_q4_all_finite`, rejects inf and NaN;
+  unit-tested).
+* **Exact verify-GEMV arithmetic for the compact bailout.**  `q4_mtp_eh_quant_launch` quantizes
+  the compact half-rows with `qv_quant_rows_sg`'s scale/rounding (`lmax/127`, zero group scale 1,
+  `inv=1/sc` - not `moe_actq_launch`'s `127/max`, zero 0) and `q4_mtp_eh_batch_launch` projects in
+  the SG16/C=2 verify order: 512-thread WG (32 SG16) owns 64 output columns for an 8-row/2-token
+  row group, K staged in four 32-group chunks (8 KB SLM), per-lane accum order
+  `(lane_g, +8, +16, ...)`, `qd += permute_group_by_xor(1)`, `acc += sa*(scw*qd)`, SG16
+  `reduce_over_group`.  T=8/16 launch 128/256 WGs (2048/4096 warps).  Result is **bit-identical to
+  the old per-2-token `q4_verify_i8_gemv_launch` path** (unit test T=1/2/5/8/16 vs the verify
+  GEMV on the materialized cat rows); staging hash/acceptance therefore stay baseline:
+  512 k4 `f37e9820c9f65260` mean_acc 1.12; 4096 k4 `cdfd62ac8e2c9b32` mean_acc 1.67 diff 17
+  first 111; 16384 k4 mean_acc 2.33 (round-5 baseline).
+* Residual `hres` is an uninitialized `unique_ptr<float[]>` (4k prefill 4940 vs 4947 ms; avoids a
+  2 GB memset at 64k).
+
+**Rejected.** (a) A high-occupancy compact eh kernel in `rows_multi` order (warp/column, SLM
+chunks, 16-26 ms stage at 512) changed draft-KV fp accumulation order: 4k k4 acceptance fell
+1.67 -> 1.42 and decode was 24.00 vs plain 21.18 / baseline 22.99, and 16k acceptance fell to
+1.74; reverted to the exact SG16-order kernel (stage 24.2 ms at 512).  A preloaded-weights tiled
+variant and a 16-row-per-WG exact variant spilled 29-170 GRF and gave no win in the 512 phase
+profile; kept MROW=8 (zero spills).  (b) `PF_Q4_MTP_PIN_CAP=1` (pinned chunk D2H + host memcpy:
+4k cap 98.9 ms vs 34-81 pageable; pinned read-back is uncached/slow) - default off.  (c) A fully
+exact old-layout T=16 old-path reference (duplicated cat, 8 verify-GEMV calls, old host prep):
+stage 28.6 ms at 512 vs 24.2 compact.  (d) Adaptive k: baseline 4k k sweep (decode ms/tok
+k=1/2/4/6) 24.87/24.36/**22.99**/25.04 (k4/k6/k1 hash `cdfd...`, k2 `d6d1...`); k=4 remains best
+and the exact compact path keeps the same acceptance, so no per-depth k policy was added
+(explicit `PF_Q4_MTP_K`/`--mtp` unchanged).
+
+**Measured (depth, ntok=128 unless noted; box load 12-28).**
+
+| depth | plain decode ms/tok | MTP k4 mean_acc | draft/verify ms | cycle ms | stage ms | init ms | MTP decode ms/tok | hash |
+|---|---|---|---|---|---|---|---|---|
+| 512 | 17.78 | 1.12 | 8.03/30.99 | 39.58 | 24.2 (old 30.2) | 205.9 | 20.52 | `f37e9820c9f65260` |
+| 4096 | 27.92* | 1.67 | 10.16/49.27 | 61.73* | 205.9 (old 220-226) | 424* | 28.46 | `cdfd62ac8e2c9b32` |
+| 4096 (lighter baseline, same box earlier) | 21.01 | 1.67 | - | 55.75 | 222.6 | 201 | 22.99 | `cdfd62ac8e2c9b32` |
+| 16384 | 23.73* | 2.33 | 10.51/50.02 | 62.17* | 974.7 (loaded; fast-kernel 550.5) | 611* | 32.09 | `e90b3531f064dc8f` (diff 48 first 79) |
+| 16384 (ntok=512) | 20.71* | 2.41 | 10.31/49.84 | 61.81* | 841.1 | 451.5 | 20.84 | `7da12e02743869d4` (diff 428 first 79) |
+| 65536 | 21.67 | 2.00 | 13.22/48.79 | 62.77 | 2983.4 (old 3545, 1.19x) | 219.3 | 47.98 | `d1a482b9a0f39adb` (diff 98 first 18) |
+
+`*` heavy shared-box cell: prefill fwd/cycle/init wall inflated (e.g. 16k verify 50.0 vs 47.7
+normal, plain 16k 512 20.71 vs 23.64 in round 5's slower cells; 64k prefill 94.1 s vs plain
+90.4 s, cap 950 ms = pageable 2 GB D2H).  4k/16k/64k stage linear in depth: 0.050/0.053/0.046
+ms/token (64k includes 128 generated positions; stage 2983 ms vs round-5 3545 ms), plus host prep
+5.9-7.7 ms at 512 (deq 1.1-1.5, norm 1.1-1.4, rms 2.6-3.1, fill 1.0-1.7; P1) and enqueue 5.2 ms
+(launches halved by T=16).  16k ntok=128 is still slower than plain on this box because stage
+~0.84-0.97 s and init ~0.45-0.61 s add 10-12 ms/token; ntok=512 is at break-even (20.84 vs
+20.71) under the same loaded condition (round-5 cycles normalized: 1.22x at 512 tokens).
+
+**Selftest / margin.** 4096 QSA k4 ntok=128 (`PF_Q4_MTP_SELFTEST_N=128`): first divergence from
+plain at emitted idx 111, target margin **0.113** (<2 near-tie), stream match 111/128; hash
+`cdfd...` unchanged.  512 k4 dense: hash/acceptance identical to old path (`f37e...`, 1.12; the
+round-5 32-token selftest first divergence margin 0.219 class).  16k k4 mean_acc 2.33 / 2.41.
+
+**Draft ring capacity (default dynamic).**  `PF_Q4_MTP_CAP` default is now 0 (no ceiling):
+`mtp_ring_ensure` keeps the cached draft weights and grows only K/V + the identity block table
+for `prompt + generation + k + 8` positions (cache key no longer contains the cap; growth waits
+the queue, frees graphs carrying old pointers, and updates `alloc_dev`/`dev_used_bytes_`; an
+allocation failure keeps the old ring and falls back to plain decode with one log line).  The
+64k+128 cell no longer falls back: `[q4mtp] GPU draft on device 1: 65676 positions, 44 weight
+allocations, 1005.8 MiB device` (ring ~128 MiB; 2 KB/position -> ~256 MiB at 128k; compare
+round-5 base 1004.0 MiB at 64k with cap 70000).  An explicit `PF_Q4_MTP_CAP=500` with depth 512
+logs `sequence 512+128 exceeds the MTP ring (500 positions) - plain decode` and emits the plain
+stream (hash `fc64282f...`, diff 0).
+
+**Tests (round 6).** `test_kernel_units_native`: all units OK, including `q4_mtp_eh_batch` T=1/2/5/8/16
+bit-exact against the verify GEMV on materialized cat rows (T=16 `M=64`, 1024 outputs,
+`max|diff|=0`) and the `q4_verify_gemv M16` arms (`SG16==SG8`, `max|diff|=0` vs nat_gemm).
+`test_cpu_q4_units`: all OK (`cpu_q4_scale_mul` max|diff|=0 on n=9/13/2048;
+`cpu_q4_all_finite` rejects NaN and Inf).  `test_q4exp_mtp_accept <35B> 0-19:gpu.0,20-39:gpu.1 256`
+with the Q8_0 sidecar: **137/239 = 57.3%** (step0/1/2/3 30/59 50.8%, tail 83.3/62.5/29.2/56.5%, all
+57.9%), identical to round 5.  `test_model_profile`: all checks OK; `test_arch_ops`: all checks
+OK; `ci/check_arch_boundaries.py` OK; `ci/check_kernel_coverage.py` 264/264.

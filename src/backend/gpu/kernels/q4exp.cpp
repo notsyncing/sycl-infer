@@ -813,7 +813,7 @@ static void hc_down_quant_rows_impl(queue & q, const int8_t * xq, const uint16_t
 
 bool q4_hc_down_quant_rows_launch(queue & q, const int8_t * xq, const uint16_t * asa, const int8_t * w8,
                                   const uint16_t * wsc_t, float * out, int M, int K, int N, float post_silu_scale) {
-    if (!xq || !asa || !w8 || !wsc_t || !out || K != 8192 || N != 256 || M < 2 || M > 9) {
+    if (!xq || !asa || !w8 || !wsc_t || !out || K != 8192 || N != 256 || M < 2 || (M > 9 && M != 16)) {
         return false;
     }
 #define HCDR(mm)                                                                                                       \
@@ -829,6 +829,7 @@ bool q4_hc_down_quant_rows_launch(queue & q, const int8_t * xq, const uint16_t *
         HCDR(7)
         HCDR(8)
         HCDR(9)
+        HCDR(16)
     default:
         return false;
     }

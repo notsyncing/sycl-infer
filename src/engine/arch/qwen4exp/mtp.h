@@ -188,6 +188,7 @@ struct q4_mtp_gpu_state {
     // streams through the M-row verify kernels.  The per-token path remains for
     // the tail and for non-35B / non-i8 geometries.
     int commit_batch_cap = 0;
+    int commit_big_cap = 0;
     float * cb_res = nullptr, * cb_xn = nullptr, * cb_lo = nullptr, * cb_inj = nullptr, * cb_mixed = nullptr;
     float * cb_q = nullptr, * cb_k = nullptr, * cb_v = nullptr;
     int8_t * cb_eh_xq = nullptr;
@@ -201,6 +202,12 @@ struct q4_mtp_gpu_state {
     float * cb_qkv_xs = nullptr;
     float * cb_inj_f32 = nullptr;
     uint16_t * cb_dn_wsc_t = nullptr;
+    // Shared-embedding NextN-input staging (PF_Q4_MTP_EH_SHARED): compact
+    // activation rows quantized as enorm [T][n_embd] and hnorm*hprev
+    // [T*hc][n_embd] instead of T*hc duplicated [2*n_embd] cat rows.
+    int8_t * cb_emb_xq = nullptr, * cb_hp_xq = nullptr;
+    uint16_t * cb_emb_asa = nullptr, * cb_hp_asa = nullptr;
+    bool cb_eh_shared = false;
 
     // Pipelined prompt staging (PF_Q4_MTP_COMMIT_PIPE): ping-pong pinned cat
     // and step_info slots so commits can enqueue without a per-token drain.

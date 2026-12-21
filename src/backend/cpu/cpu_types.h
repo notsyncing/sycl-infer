@@ -213,6 +213,12 @@ void cpu_moe_epilogue(const float * x, int x_stride, const void * gate, uint32_t
 // ---- qwen4exp (hyper-connections + PLE) host kernels -----------------------
 void cpu_q4_hc_norm(const float * x, const float * w, float * out, const int32_t * rows, int n_tok, int n_embd,
                     int hc, float eps);
+// out[i] = (x[i] * scale) * g[i] over n values (the MTP staging residual-norm
+// multiply).  AVX2 mul-only path is bit-identical to the scalar expression.
+void cpu_q4_scale_mul(const float * x, float scale, const float * g, float * out, int n);
+// True when every value is finite (AVX2 ordered compare); used to reject a
+// non-finite trunk residual before staging the draft prefix.
+bool cpu_q4_all_finite(const float * x, int n);
 void cpu_q4_hc_mix(const float * xn, const float * gate, float * mixed, const int32_t * rows, int n_tok, int n_embd,
                    int hc);
 void cpu_q4_hc_combine(float * residual, const float * block_out, const float * inject, const int32_t * rows,

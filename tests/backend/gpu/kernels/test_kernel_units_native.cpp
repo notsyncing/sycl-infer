@@ -2372,6 +2372,71 @@ static void test_q4_verify_gemv(queue & q) {
     const bool dec2 = !q4_verify_i8_gemv_launch(q, seg, 3, total + 1, dx, K, M, K);
     std::printf("%-40s %s\n", "q4_verify_gemv decline", (dec1 && dec2) ? "OK" : "FAIL");
     if (!(dec1 && dec2)) g_fail++;
+    // M=16 (the 16-position prompt staging batch): SG=16 must stay
+    // bit-identical to SG=8 and match the nat_gemm reference.
+    {
+        const int M16 = 16;
+        std::vector<float> x16((size_t)M16 * K);
+        for (int i = 0; i < M16 * K; i++) x16[i] = rnd(i + 6700);
+        float * dx16 = dev<float>(q, x16.size());
+        up(q, dx16, x16);
+        std::vector<int8_t> xq16((size_t)M16 * K);
+        std::vector<uint16_t> asa16((size_t)M16 * ng);
+        std::vector<float> xs16((size_t)M16 * ng);
+        int8_t * dxq16 = dev<int8_t>(q, xq16.size());
+        uint16_t * dasa16 = dev<uint16_t>(q, asa16.size());
+        float * dxs16 = dev<float>(q, xs16.size());
+        act_quant_grp_run(q, dx16, K, M16, K, dxq16, dasa16, dxs16);
+        float * dout16[3];
+        std::vector<float> ref16[3], got16[3];
+        i8_grp_seg seg16[3];
+        for (int s = 0; s < 3; s++) {
+            dout16[s] = dev<float>(q, (size_t)M16 * Ns[s]);
+            float * ro = dev<float>(q, (size_t)M16 * Ns[s]);
+            nat_gemm_launch(q, 3, nullptr, nullptr, dw[s], dsc[s], nullptr, nullptr, nullptr, nullptr, nullptr, dxq16,
+                            dasa16, dxs16, ro, Ns[s], nullptr, 1.0f, M16, K, Ns[s]);
+            ref16[s].resize((size_t)M16 * Ns[s]);
+            got16[s].resize((size_t)M16 * Ns[s]);
+            q.memcpy(ref16[s].data(), ro, ref16[s].size() * sizeof(float)).wait();
+            free(ro, q);
+            seg16[s] = {dw[s], dsc[s], Ns[s], dout16[s], Ns[s], 1.0f, nullptr};
+        }
+        std::vector<float> base16[3];
+        for (int arm = 0; arm < 2; arm++) {
+            setenv("PF_Q4_VERIFY_SG", arm == 0 ? "8" : "16", 1);
+            setenv("PF_Q4_VERIFY_C2_MIN_ROWS", "1", 1);
+            const bool ok = q4_verify_i8_gemv_launch(q, seg16, 3, total, dx16, K, M16, K);
+            unsetenv("PF_Q4_VERIFY_SG");
+            unsetenv("PF_Q4_VERIFY_C2_MIN_ROWS");
+            for (int s = 0; s < 3; s++) q.memcpy(got16[s].data(), dout16[s], got16[s].size() * sizeof(float)).wait();
+            if (!ok) {
+                fail("q4_verify_gemv M16", "declined");
+                continue;
+            }
+            for (int s = 0; s < 3; s++) {
+                char nm[48];
+                std::snprintf(nm, sizeof(nm), "q4_verify_gemv M16 arm%d seg%d", arm, s);
+                check_f32(nm, got16[s], ref16[s], 5e-4, 1.0);
+                if (arm == 0) {
+                    base16[s] = got16[s];
+                } else {
+                    size_t bad = 0;
+                    for (size_t i = 0; i < got16[s].size(); i++) {
+                        if (std::memcmp(&got16[s][i], &base16[s][i], 4) != 0) bad++;
+                    }
+                    char nm2[48];
+                    std::snprintf(nm2, sizeof(nm2), "q4_verify_gemv M16 SG16==SG8 seg%d", s);
+                    std::printf("%-40s %s\n", nm2, bad == 0 ? "OK" : "FAIL");
+                    if (bad != 0) g_fail++;
+                }
+            }
+        }
+        for (int s = 0; s < 3; s++) free(dout16[s], q);
+        free(dx16, q);
+        free(dxq16, q);
+        free(dasa16, q);
+        free(dxs16, q);
+    }
     for (int s = 0; s < 3; s++) {
         free(dw[s], q);
         free(dsc[s], q);
@@ -2381,6 +2446,103 @@ static void test_q4_verify_gemv(queue & q) {
     free(dxq, q);
     free(dasa, q);
     free(dxs, q);
+}
+
+// Shared-embedding NextN input batch (q4_mtp_eh_batch_launch): the compact
+// [T][n_embd] enorm + [T*hc][n_embd] hnorm rows, quantized by
+// q4_mtp_eh_quant_launch and projected by the compact kernel, must produce
+// bit-identical output to the verify GEMV (SG=16, C=2) over the materialized
+// [T*hc][2*n_embd] cat rows in 2-token groups (the draft committer's old path)
+// for every supported T, including odd T and the M=64 T=16 ceiling.
+static void test_q4_mtp_eh_batch(queue & q) {
+    const int hc = 4, n_embd = 2048, K = 2 * n_embd, ng = K / 32, ngh = n_embd / 32, N = 16;
+    std::vector<int8_t> w((size_t)N * K);
+    std::vector<uint16_t> wsc((size_t)ng * N);
+    for (size_t i = 0; i < w.size(); i++) w[i] = (int8_t)((int)((i * 37 + 11) % 251) - 125);
+    for (int g = 0; g < ng; g++)
+        for (int n = 0; n < N; n++) wsc[(size_t)g * N + n] = ggml_float_to_half(0.003f * (float)((g * 3 + n) % 7 + 1));
+    int8_t * dw = dev<int8_t>(q, w.size());
+    uint16_t * dwsc = dev<uint16_t>(q, wsc.size());
+    up(q, dw, w);
+    up(q, dwsc, wsc);
+    for (int T : {1, 2, 5, 8, 16}) {
+        const int M = T * hc;
+        std::vector<float> emb((size_t)T * n_embd), hp((size_t)M * n_embd);
+        for (size_t i = 0; i < emb.size(); i++) emb[i] = rnd((int)i + 7100 + T);
+        for (size_t i = 0; i < hp.size(); i++) hp[i] = rnd((int)i + 7200 + T * 13);
+        std::vector<float> cat((size_t)M * K);
+        for (int t = 0; t < T; t++)
+            for (int s = 0; s < hc; s++) {
+                const int m = t * hc + s;
+                std::memcpy(&cat[(size_t)m * K], &emb[(size_t)t * n_embd], (size_t)n_embd * sizeof(float));
+                std::memcpy(&cat[(size_t)m * K + n_embd], &hp[(size_t)m * n_embd], (size_t)n_embd * sizeof(float));
+            }
+        float * dcat = dev<float>(q, cat.size());
+        float * demb = dev<float>(q, emb.size());
+        float * dhp = dev<float>(q, hp.size());
+        up(q, dcat, cat);
+        up(q, demb, emb);
+        up(q, dhp, hp);
+        std::vector<int8_t> xq_e((size_t)T * n_embd), xq_h((size_t)M * n_embd);
+        std::vector<uint16_t> asa_e((size_t)T * ngh), asa_h((size_t)M * ngh);
+        int8_t * dxq_e = dev<int8_t>(q, xq_e.size()), * dxq_h = dev<int8_t>(q, xq_h.size());
+        uint16_t * dasa_e = dev<uint16_t>(q, asa_e.size()), * dasa_h = dev<uint16_t>(q, asa_h.size());
+        const bool qok = q4_mtp_eh_quant_launch(q, demb, n_embd, T, n_embd, dxq_e, dasa_e)
+                         && q4_mtp_eh_quant_launch(q, dhp, n_embd, M, n_embd, dxq_h, dasa_h);
+        float * dref = dev<float>(q, (size_t)M * N);
+        float * dgot = dev<float>(q, (size_t)M * N);
+        setenv("PF_Q4_VERIFY_SG", "16", 1);
+        setenv("PF_Q4_VERIFY_C2_MIN_ROWS", "1", 1);
+        bool ref_ok = true;
+        for (int t0 = 0; t0 < T; t0 += 2) {
+            const int mrows = std::min(2, T - t0) * hc;
+            i8_grp_seg seg{};
+            seg.w8 = dw;
+            seg.wsc = dwsc;
+            seg.n_rows = N;
+            seg.out = dref + (size_t)t0 * (size_t)hc * (size_t)N;
+            seg.out_stride = N;
+            seg.alpha = 1.0f;
+            ref_ok = ref_ok
+                     && q4_verify_i8_gemv_launch(q, &seg, 1, N, dcat + (size_t)t0 * (size_t)hc * (size_t)K, K, mrows,
+                                                 K);
+        }
+        unsetenv("PF_Q4_VERIFY_SG");
+        unsetenv("PF_Q4_VERIFY_C2_MIN_ROWS");
+        const bool ok = qok && q4_mtp_eh_batch_launch(q, dw, dwsc, N, n_embd, hc, T, dxq_e, dasa_e, dxq_h, dasa_h,
+                                                      dgot, N);
+        std::vector<float> ref((size_t)M * N), got((size_t)M * N);
+        dn(q, ref, dref);
+        dn(q, got, dgot);
+        size_t bad = 0;
+        if (ok && ref_ok) {
+            for (size_t i = 0; i < ref.size(); i++) {
+                if (std::memcmp(&ref[i], &got[i], 4) != 0) bad++;
+            }
+        }
+        char nm[64];
+        std::snprintf(nm, sizeof(nm), "q4_mtp_eh_batch T=%d M=%d", T, M);
+        std::printf("%-40s n=%-6zu %s\n", nm, ref.size(),
+                    (!ok || !ref_ok) ? "FAIL (declined)" : (bad == 0 ? "OK (bit-exact interface)" : "FAIL"));
+        if (!ok || !ref_ok || bad != 0) g_fail++;
+        free(dcat, q); free(demb, q); free(dhp, q);
+        free(dxq_e, q); free(dxq_h, q); free(dasa_e, q); free(dasa_h, q);
+        free(dref, q); free(dgot, q);
+    }
+    float dummy = 0.f;
+    const bool dec1 = !q4_mtp_eh_batch_launch(q, dw, dwsc, N, n_embd, 3, 2, nullptr, nullptr, nullptr, nullptr,
+                                              &dummy, N);
+    const bool dec2 = !q4_mtp_eh_batch_launch(q, dw, dwsc, N, n_embd, hc, 17, nullptr, nullptr, nullptr, nullptr,
+                                              &dummy, N);
+    const bool dec3 = !q4_mtp_eh_batch_launch(q, dw, dwsc, N, 1024, hc, 2, nullptr, nullptr, nullptr, nullptr,
+                                              &dummy, N);
+    const bool dec4 = !q4_mtp_eh_quant_launch(q, nullptr, 8, 1, 8, nullptr, nullptr);
+    const bool dec5 = !q4_mtp_eh_quant_launch(q, &dummy, 8, 1, 7, nullptr, nullptr);
+    std::printf("%-40s %s\n", "q4_mtp_eh_batch/quant decline",
+                (dec1 && dec2 && dec3 && dec4 && dec5) ? "OK" : "FAIL");
+    if (!(dec1 && dec2 && dec3 && dec4 && dec5)) g_fail++;
+    free(dw, q);
+    free(dwsc, q);
 }
 
 static void verify_gdn_run(queue & q, int M, const char * tag) {
@@ -2669,6 +2831,7 @@ int main() {
         test_q4_gdn_conv_gemv(q);
         test_q4_gdn_mega(q);
         test_q4_verify_gemv(q);
+        test_q4_mtp_eh_batch(q);
         test_q4_gdn_verify(q);
         test_q4_gdn_norm_rows(q);
         test_qk_norm_split(q);
