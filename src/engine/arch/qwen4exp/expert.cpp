@@ -262,12 +262,93 @@ void engine::q4_moe_gate_up(const q4_expert_ctx & c, const q4_moe_plan & p, cons
                 }
                 ok = true;
             } else {
+                // Batched u4 gate/up: one oneDNN batched [B][M] u4 matmul (plus
+                // the f16 offset correction) over all experts instead of 256
+                // per-expert calls.  The bank is [2N][K/2] + [ng][2N] step/off
+                // per expert; rows are padded to M (64 for <=1024 tokens, 128
+                // for <=2048, 256 above) and packed/scattered on device.  A
+                // layer whose routing has an expert with more than M pairs
+                // falls back to the grouped DP4A path for that layer.
+                static const bool batch_u4 = si::env::i32("PF_MOE_BATCH_U4", 0) != 0;
+                if (!ok && batch_u4 && !p.bank_cb4 && !dec && A.h && A.xq && A.asa && A.xs && A.off && A.pair
+                    && n_expert > 0 && n_tok > 0 && n_tok <= kMaxB * kMaxT) {
+                    dnnl_gemm * DB = dnnl_for(dev);
+                    if (DB) {
+                        const int M = n_tok <= 1024 ? 64 : (n_tok <= 2048 ? 128 : 256);
+                        qd.wait();
+                        std::vector<int32_t> offv((size_t)n_expert + 1, 0);
+                        qd.memcpy(offv.data(), A.off, (size_t)(n_expert + 1) * sizeof(int32_t));
+                        qd.wait();
+                        bool sane = offv[(size_t)n_expert] <= np;
+                        int maxpe = 0;
+                        for (int e = 0; e < n_expert && sane; e++) {
+                            const int pe = offv[(size_t)e + 1] - offv[(size_t)e];
+                            if (pe > maxpe) maxpe = pe;
+                            if (pe < 0) sane = false;
+                        }
+                        if (sane) {
+                            dnnl_gemm::u4_batch_bufs bb;
+                            const bool scok = DB->u4_batch_scratch(n_expert, M, n_embd, 2 * n_ff_exp, bb);
+                            const bool pk = scok && moe_batch_pack_launch(qd, ubank, gp, A.xq, A.asa, A.xs, A.off,
+                                                                         A.pair, n_expert, k, n_embd, n_ff_exp, M,
+                                                                         bb.src, bb.ssc, bb.xsr, bb.wsc, bb.woff);
+                            const bool gm = pk && DB->gemm_w4_batch(ubank, gp, bb);
+                            if (gm) {
+                                moe_batch_scatter_launch(qd, bb.dst, A.off, A.pair, n_expert, M, n_ff_exp, A.h,
+                                                         n_ff_exp);
+                                // Skewed routing (a few hot experts): the first M pairs of every expert
+                                // are in the batched call; any overflow pairs run through the
+                                // per-expert oneDNN u4 GEMM in 32/64/128/256-row buckets (efficient at
+                                // large M, few calls; no weight copy).
+                                bool over_ok = true;
+                                int n_hot = 0, n_over = 0;
+                                for (int e = 0; e < n_expert && over_ok; e++) {
+                                    const int pe = offv[(size_t)e + 1] - offv[(size_t)e];
+                                    const int rem = pe - M;
+                                    if (rem <= 0) {
+                                        continue;
+                                    }
+                                    n_hot++;
+                                    n_over += rem;
+                                    const uint8_t * eb = ubank + (size_t)e * gp;
+                                    for (int c = 0; c < rem && over_ok;) {
+                                        const int rrem = rem - c;
+                                        const int chunk = rrem > 256 ? 256 : rrem;
+                                        const int Mt = chunk <= 32 ? 32 : (chunk <= 64 ? 64 : (chunk <= 128 ? 128 : 256));
+                                        const int p0 = offv[(size_t)e] + M + c;
+                                        act_view v = DB->quantize_gathered(A.xq, A.asa, A.xs, A.pair, p0, chunk, k,
+                                                                           Mt, n_embd);
+                                        if (!v.valid()
+                                            || !DB->gemm_w4(v, eb, nullptr, 1.0f, Mt, n_embd, A.gu,
+                                                            2 * n_ff_exp)) {
+                                            over_ok = false;
+                                            break;
+                                        }
+                                        moe_u4_silu_fused_scatter_launch(qd, A.gu, A.pair + p0, chunk,
+                                                                         n_ff_exp, A.h, n_ff_exp);
+                                        c += chunk;
+                                    }
+                                }
+                                if (over_ok) {
+                                    ok = true;
+                                }
+                                if (si::env::flag("PF_MOE_BATCH_DBG")) {
+                                    si::logf("[moe_batch] il=%d dev=%d M=%d np=%d maxpe=%d hot=%d over=%d ok=%d gp=%zu\n",
+                                             il, dev, M, np, maxpe, n_hot, n_over, (int)ok, gp);
+                                }
+                            } else if (si::env::flag("PF_MOE_BATCH_DBG")) {
+                                si::logf("[moe_batch] il=%d dev=%d M=%d np=%d maxpe=%d sc=%d pk=%d gm=%d\n", il,
+                                         dev, M, np, maxpe, (int)scok, (int)pk, (int)gm);
+                            }
+                        }
+                    }
+                }
                 if (si::env::flag("PF_Q4_DPAS_DBG") && (p.bank_kind == q4_moe_bank_kind::u4_full) && !dec) {
                     si::logf("[dpas] cond il=%d cb4=%d on=%d xq=%d asa=%d xs=%d h=%d\n", il,
                              (int)p.bank_cb4, (int)p.dpas_on, A.xq != nullptr, A.asa != nullptr,
                              A.xs != nullptr, A.h != nullptr);
                 }
-                if (p.dpas_on && !p.dec && (!p.bank_cb4 || p.dpas_cb4) && A.xq && A.asa && A.xs &&
+                if (!ok && p.dpas_on && !p.dec && (!p.bank_cb4 || p.dpas_cb4) && A.xq && A.asa && A.xs &&
                     A.h) {
                     if (q4_dpas_gate_up_dispatch(c, ubank, gp, p.bank_cb4)) {
                         ok = true;
@@ -277,7 +358,7 @@ void engine::q4_moe_gate_up(const q4_expert_ctx & c, const q4_moe_plan & p, cons
                     si::logf("[xmx] branch il=%d dec=%d cb4=%d xmx=%d\n", il, (int)dec, (int)p.bank_cb4,
                              p.xmx);
                 }
-                if (p.xmx == 2 && !dec && !p.bank_cb4) {
+                if (!ok && p.xmx == 2 && !dec && !p.bank_cb4) {
                     // Reuse the engine's tested oneDNN u4 expert path
                     // (moe_gate_up_u4), feeding it forward's quantized
                     // input b.mixed via d_xnorm.
@@ -286,10 +367,10 @@ void engine::q4_moe_gate_up(const q4_expert_ctx & c, const q4_moe_plan & p, cons
                         ok = true;
                     }
                 }
-                dnnl_gemm *DX = (p.xmx == 1 && !dec && !p.bank_cb4 && A.gu && A.xq && A.asa && A.xs)
+                dnnl_gemm *DX = (!ok && p.xmx == 1 && !dec && !p.bank_cb4 && A.gu && A.xq && A.asa && A.xs)
                                     ? dnnl_for(dev)
                                     : nullptr;
-                if (p.xmx == 3 && !dec && !p.bank_cb4 && A.gu && A.csr_xq && A.csr_asa && A.csr_xs &&
+                if (!ok && p.xmx == 3 && !dec && !p.bank_cb4 && A.gu && A.csr_xq && A.csr_asa && A.csr_xs &&
                     A.csr_corr) {
                     // XMX CSR: one gather per layer, each expert's pairs
                     // bind straight into oneDNN (gemm_w4_csr), no per-tile

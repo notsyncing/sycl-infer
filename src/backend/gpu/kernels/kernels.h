@@ -1189,6 +1189,16 @@ bool moe_q6_dp4a_launch(sycl::queue & q, const void * bank, size_t slot_stride,
 // shares the staged activation and writes silu(gate)*up directly (same per-group
 // arithmetic as moe_grp_u4_launch/moe_grp_cb4_launch).  `cb4` selects the IQ4_XS
 // codebook expansion; returns false for an unsupported tile geometry.
+// Batched u4 expert gate/up pack/scatter (moe_batch.cpp): the [B][M] padded
+// batched oneDNN GEMM reads packed activation/scales/step planes; pack also
+// copies the bank's per-expert step/off planes to the contiguous batched
+// layout.  scatter applies silu(gate)*up to active pair rows.
+bool moe_batch_pack_launch(sycl::queue & q, const uint8_t * bank, size_t plane_bytes, const int8_t * xq,
+                           const uint16_t * asa, const float * xs, const int32_t * off, const int32_t * pair,
+                           int n_expert, int top_k, int K, int N, int M, int8_t * src, uint16_t * ssc,
+                           uint16_t * xsr, uint16_t * wsc, uint16_t * woff);
+void moe_batch_scatter_launch(sycl::queue & q, const float * dst, const int32_t * off, const int32_t * pair,
+                              int n_expert, int M, int N, float * h, int h_stride);
 bool moe_grp_u4_fused_launch(sycl::queue & q, const uint8_t * bank, size_t plane_bytes,
                              const int32_t * off, const int32_t * pair, const int32_t * active,
                              const int32_t * n_active, int n_act_max, const int8_t * xq,

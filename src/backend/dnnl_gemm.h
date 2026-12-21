@@ -152,6 +152,27 @@ struct dnnl_gemm {
     bool w4_planes(const void * key, const uint8_t ** vals, const uint16_t ** scales, const uint16_t ** offs, int * K,
                    int * N) const;
 
+    // ---- batched u4 expert GEMM (grouped gate+up bank) --------------------
+    // oneDNN runs one batched [B,M,K] x [B,K,2N] u4 matmul with grouped f16
+    // weight/src scales (mask 7 = per-batch scales) plus the f16 offset
+    // correction sum, instead of B per-expert calls (~50 us fixed each).
+    // src/scales/dst/weights-scaled copies live in this object's per-device
+    // scratch; the caller fills them with moe_batch_pack_launch and consumes
+    // dst with moe_batch_scatter_launch.  `bank` points at the bank's fused
+    // [2N][K/2] values + [ng][2N] scale/off planes, one `plane_bytes` slice
+    // per expert.
+    struct u4_batch_bufs {
+        int B = 0, M = 0, K = 0, N2 = 0, ng = 0;
+        int8_t * src = nullptr;      // [B,M,K] s8
+        uint16_t * ssc = nullptr;    // [B,M,ng] f16 source scales
+        uint16_t * xsr = nullptr;    // [B,M,ng] f16 correction source
+        uint16_t * wsc = nullptr;    // [B,ng,N2] f16 weight step (contiguous)
+        uint16_t * woff = nullptr;   // [B,ng,N2] f16 weight offset (contiguous)
+        float * dst = nullptr;       // [B,M,N2] f32 gate|up
+    };
+    bool u4_batch_scratch(int B, int M, int K, int N2, u4_batch_bufs & out);
+    bool gemm_w4_batch(const void * bank, size_t plane_bytes, const u4_batch_bufs & b);
+
     // ---- 2-bit draft store (see common/w4.h) ------------------------------
     // 0.375 B/weight against the u4 draft copy's 0.625 and the int8
     // conversion's 1.0625.  Only the M=1 GEMV consumes it (the MTP draft's LM

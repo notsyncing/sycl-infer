@@ -929,6 +929,21 @@ struct dnnl_gemm::impl {
     };
     std::unordered_map<uint64_t, prim4_entry> prims4;
 
+    // Batched u4 expert GEMM: one oneDNN primitive over B experts per call.
+    struct batch_u4_entry {
+        int B = 0, M = 0, K = 0, N2 = 0, ng = 0;
+        bool ok = false;
+        matmul prim, cprim;
+        memory sm, wm, dm, wsm, ssm, csm, cwm, cdm;
+        int8_t * src = nullptr;
+        uint16_t * ssc = nullptr, * xsr = nullptr, * wsc = nullptr, * woff = nullptr;
+        float * dst = nullptr;
+    };
+    std::unordered_map<uint64_t, batch_u4_entry> batch_u4;
+    static uint64_t bkey(int B, int M, int K, int N2) {
+        return ((uint64_t)B << 48) | ((uint64_t)M << 32) | ((uint64_t)K << 16) | (uint64_t)N2;
+    }
+
     struct prim_entry {
         matmul prim;
         memory src, dst, sscales; // sscales wraps p->asa (grouped SRC scales)
@@ -2000,6 +2015,114 @@ bool dnnl_gemm::add_weight_i8_dev(const void * key, const void * dev_vals, const
 bool dnnl_gemm::has_weight_w4(const void * key) const {
     auto it = p->w4weights.find(key);
     return it != p->w4weights.end() && it->second.ok;
+}
+
+bool dnnl_gemm::u4_batch_scratch(int B, int M, int K, int N2, u4_batch_bufs & out) {
+    const int G = si::w4_group();
+    if (B <= 0 || M <= 0 || K <= 0 || N2 <= 0 || G <= 0 || K % G != 0) {
+        return false;
+    }
+    const int ng = K / G;
+    const uint64_t key = impl::bkey(B, M, K, N2);
+    auto it = p->batch_u4.find(key);
+    if (it == p->batch_u4.end()) {
+        impl::batch_u4_entry e;
+        e.B = B;
+        e.M = M;
+        e.K = K;
+        e.N2 = N2;
+        e.ng = ng;
+        e.src = p->dev_alloc<int8_t>((size_t)B * M * K);
+        e.ssc = p->dev_alloc<uint16_t>((size_t)B * M * ng);
+        e.xsr = p->dev_alloc<uint16_t>((size_t)B * M * ng);
+        e.wsc = p->dev_alloc<uint16_t>((size_t)B * ng * N2);
+        e.woff = p->dev_alloc<uint16_t>((size_t)B * ng * N2);
+        e.dst = p->dev_alloc<float>((size_t)B * M * N2);
+        if (!e.src || !e.ssc || !e.xsr || !e.wsc || !e.woff || !e.dst) {
+            return false;
+        }
+        try {
+            auto smd = memory::desc({B, M, K}, memory::data_type::s8, memory::format_tag::abc);
+            // values are [2N][K/2] = [N2][K/2] per expert, then scales/off;
+            // batch stride is in u4 elements (plane_bytes * 2).
+            const size_t plane_bytes = (size_t)N2 * (size_t)(K / 2) + 4u * (size_t)ng * (size_t)N2;
+            memory::dims wstr = {(memory::dim)(plane_bytes * 2), 1, (memory::dim)K};
+            auto wmd = memory::desc({B, K, N2}, memory::data_type::u4, wstr);
+            auto dmd = memory::desc({B, M, N2}, memory::data_type::f32, memory::format_tag::abc);
+            primitive_attr attr;
+            dnnl_fpmath(attr);
+            attr.set_scales(DNNL_ARG_WEIGHTS, 7, {G, 1}, memory::data_type::f16);
+            attr.set_scales(DNNL_ARG_SRC, 7, {1, G}, memory::data_type::f16);
+            e.prim = matmul(matmul::primitive_desc(p->eng, smd, wmd, dmd, attr));
+            e.sm = sycl_interop::make_memory(smd, p->eng, sycl_interop::memory_kind::usm, e.src);
+            e.wm = sycl_interop::make_memory(wmd, p->eng, sycl_interop::memory_kind::usm, e.src);
+            e.dm = sycl_interop::make_memory(dmd, p->eng, sycl_interop::memory_kind::usm, e.dst);
+            e.wsm = sycl_interop::make_memory(
+                memory::desc({B, ng, N2}, memory::data_type::f16, memory::format_tag::abc), p->eng,
+                sycl_interop::memory_kind::usm, e.wsc);
+            e.ssm = sycl_interop::make_memory(
+                memory::desc({B, M, ng}, memory::data_type::f16, memory::format_tag::abc), p->eng,
+                sycl_interop::memory_kind::usm, e.ssc);
+            // offset correction: [B,M,ng] f16 x [B,ng,N2] f16 summed into dst
+            auto csmd = memory::desc({B, M, ng}, memory::data_type::f16, memory::format_tag::abc);
+            auto cwmd = memory::desc({B, ng, N2}, memory::data_type::f16, memory::format_tag::abc);
+            primitive_attr cattr;
+            post_ops cop;
+            cop.append_sum(1.0f);
+            cattr.set_post_ops(cop);
+            e.cprim = matmul(matmul::primitive_desc(p->eng, csmd, cwmd, dmd, cattr));
+            e.csm = sycl_interop::make_memory(csmd, p->eng, sycl_interop::memory_kind::usm, e.xsr);
+            e.cwm = sycl_interop::make_memory(cwmd, p->eng, sycl_interop::memory_kind::usm, e.woff);
+            e.cdm = sycl_interop::make_memory(dmd, p->eng, sycl_interop::memory_kind::usm, e.dst);
+            e.ok = true;
+        } catch (const std::exception & ex) {
+            si::logf("[dnnl] batched u4 prim B=%d M=%d K=%d N2=%d failed: %s\n", B, M, K, N2, ex.what());
+        }
+        auto ins = p->batch_u4.emplace(key, std::move(e));
+        it = ins.first;
+    }
+    impl::batch_u4_entry & e = it->second;
+    if (!e.ok) {
+        return false;
+    }
+    out.B = B;
+    out.M = M;
+    out.K = K;
+    out.N2 = N2;
+    out.ng = ng;
+    out.src = e.src;
+    out.ssc = e.ssc;
+    out.xsr = e.xsr;
+    out.wsc = e.wsc;
+    out.woff = e.woff;
+    out.dst = e.dst;
+    return true;
+}
+
+bool dnnl_gemm::gemm_w4_batch(const void * bank, size_t plane_bytes, const u4_batch_bufs & b) {
+    dnnl_capture_guard();
+    const uint64_t key = impl::bkey(b.B, b.M, b.K, b.N2);
+    auto it = p->batch_u4.find(key);
+    if (it == p->batch_u4.end() || !it->second.ok) {
+        return false;
+    }
+    impl::batch_u4_entry & e = it->second;
+    if (b.src != e.src || b.ssc != e.ssc || b.xsr != e.xsr || b.wsc != e.wsc || b.woff != e.woff
+        || b.dst != e.dst || !bank) {
+        return false;
+    }
+    const size_t expected = (size_t)b.N2 * (size_t)(b.K / 2) + 4u * (size_t)e.ng * (size_t)b.N2;
+    if (plane_bytes != expected) {
+        return false;
+    }
+    e.wm.set_data_handle(const_cast<void *>(bank));
+    e.prim.execute(p->st, {{DNNL_ARG_SRC, e.sm},
+                           {DNNL_ARG_WEIGHTS, e.wm},
+                           {DNNL_ARG_DST, e.dm},
+                           {DNNL_ARG_ATTR_SCALES | DNNL_ARG_WEIGHTS, e.wsm},
+                           {DNNL_ARG_ATTR_SCALES | DNNL_ARG_SRC, e.ssm}});
+    e.cprim.execute(p->st, {{DNNL_ARG_SRC, e.csm}, {DNNL_ARG_WEIGHTS, e.cwm}, {DNNL_ARG_DST, e.cdm}});
+    return true;
 }
 
 // The u4 store's three device planes.  The DFlash2 candidate selector reads

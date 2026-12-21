@@ -212,6 +212,7 @@ add_library(sycl_infer_core STATIC
     src/backend/gpu/kernels/moe_q5_dp4a.cpp
     src/backend/gpu/kernels/moe_q6_dp4a.cpp
     src/backend/gpu/kernels/moe_grp_u4.cpp
+    src/backend/gpu/kernels/moe_batch.cpp
     src/backend/gpu/kernels/dp4a_common.cpp
     src/backend/gpu/kernels/dp4a_gemv.cpp
     src/backend/gpu/kernels/dp4a_gemm.cpp
@@ -911,6 +912,7 @@ si_add_test(test_kernel_units_native tests/backend/gpu/kernels/test_kernel_units
 si_add_test(test_kernel_units_moe_qsa tests/backend/gpu/kernels/test_kernel_units_moe_qsa.cpp)
 si_add_test(test_kernel_units_moe2 tests/backend/gpu/kernels/test_kernel_units_moe2.cpp)
 si_add_test(test_kernel_units_attn2 tests/backend/gpu/kernels/test_kernel_units_attn2.cpp)
+si_add_test(test_moe_batch_units tests/backend/gpu/kernels/test_moe_batch_units.cpp)
 si_add_test(test_vit_m_bucket tests/backend/gpu/kernels/test_vit_m_bucket.cpp)
 si_add_test(test_gpu_stages
     tests/backend/gpu/kernels/test_gpu_stages.cpp
@@ -1028,7 +1030,7 @@ foreach(name IN ITEMS test_ds41_ops test_gpu_stages test_gpu_vs_ref test_forward
         # These kernel tests need the GPU but no model; they were built and
         # never registered, so a regression could only be found by running the
         # binary by hand.
-        foreach(name IN ITEMS test_kernel_units test_kernel_units_native test_kernel_units_moe_qsa test_kernel_units_moe2 test_kernel_units_attn2 test_vit_m_bucket test_moe_kernels test_moe_tiled test_moe_grp_q6 test_moe_grp_sb128 test_enc_own test_dflash_kernels test_dspark_kernels test_inkling_ops test_inkling_tower test_inkling2_units test_inkling2_moe_units)
+        foreach(name IN ITEMS test_kernel_units test_kernel_units_native test_kernel_units_moe_qsa test_kernel_units_moe2 test_kernel_units_attn2 test_moe_batch_units test_vit_m_bucket test_moe_kernels test_moe_tiled test_moe_grp_q6 test_moe_grp_sb128 test_enc_own test_dflash_kernels test_dspark_kernels test_inkling_ops test_inkling_tower test_inkling2_units test_inkling2_moe_units)
             add_test(NAME ${name} COMMAND ${name})
             # GPU-only (no model), and test_moe_tiled is >15 min under JIT:
             # keep them out of -L hermetic so that label stays CPU-only and fast.
