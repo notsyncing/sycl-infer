@@ -5335,7 +5335,7 @@ and the exact compact path keeps the same acceptance, so no per-depth k policy w
 | 512 | 17.78 | 1.12 | 8.03/30.99 | 39.58 | 24.2 (old 30.2) | 205.9 | 20.52 | `f37e9820c9f65260` |
 | 4096 | 27.92* | 1.67 | 10.16/49.27 | 61.73* | 205.9 (old 220-226) | 424* | 28.46 | `cdfd62ac8e2c9b32` |
 | 4096 (lighter baseline, same box earlier) | 21.01 | 1.67 | - | 55.75 | 222.6 | 201 | 22.99 | `cdfd62ac8e2c9b32` |
-| 16384 | 23.73* | 2.33 | 10.51/50.02 | 62.17* | 974.7 (loaded; fast-kernel 550.5) | 611* | 32.09 | `e90b3531f064dc8f` (diff 48 first 79) |
+| 16384 | 23.73* | 2.33 | 10.51/50.02 | 62.17* | 974.7* (clean selftest cell 735.4; old 882; fast-kernel 550.5) | 611* | 32.09* | `e90b3531f064dc8f` (diff 48 first 79) |
 | 16384 (ntok=512) | 20.71* | 2.41 | 10.31/49.84 | 61.81* | 841.1 | 451.5 | 20.84 | `7da12e02743869d4` (diff 428 first 79) |
 | 65536 | 21.67 | 2.00 | 13.22/48.79 | 62.77 | 2983.4 (old 3545, 1.19x) | 219.3 | 47.98 | `d1a482b9a0f39adb` (diff 98 first 18) |
 
@@ -5350,7 +5350,9 @@ ms/token (64k includes 128 generated positions; stage 2983 ms vs round-5 3545 ms
 
 **Selftest / margin.** 4096 QSA k4 ntok=128 (`PF_Q4_MTP_SELFTEST_N=128`): first divergence from
 plain at emitted idx 111, target margin **0.113** (<2 near-tie), stream match 111/128; hash
-`cdfd...` unchanged.  512 k4 dense: hash/acceptance identical to old path (`f37e...`, 1.12; the
+`cdfd...` unchanged.  16384 QSA k4 ntok=128: first divergence at idx 79, margin **0.185** (<2),
+stream 80/128, hash `e90b...`; this clean cell (lighter box) measured stage **735.4 ms**,
+mean_acc 2.33, cycle 57.96 ms (draft 9.55, verify 46.44, roll 0.49, resid 0.13), init 233 ms.  512 k4 dense: hash/acceptance identical to old path (`f37e...`, 1.12; the
 round-5 32-token selftest first divergence margin 0.219 class).  16k k4 mean_acc 2.33 / 2.41.
 
 **Draft ring capacity (default dynamic).**  `PF_Q4_MTP_CAP` default is now 0 (no ceiling):
