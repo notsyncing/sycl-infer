@@ -1158,6 +1158,37 @@ bool moe_grp_cb4_launch(sycl::queue & q, const uint8_t * bank, size_t plane_byte
                         const int8_t * xq, const uint16_t * asa, const float * xs, float * out, int out_stride, int K,
                         int N, int top_k, const float * gate, int proj = 0, bool single = false,
                         const int32_t * slot_map = nullptr);
+// Raw Q6_K tiled prefill down GEMM on DP4A (moe_q6_dp4a.cpp): stages each
+// 16-value half as signed int8 (v-32), accumulates with dp4a_s8s8 against the
+// pre-quantized activation, and scales once per 16-value sub-block by
+// d*scale*asa.  Down only: activation/output row = pair id.
+bool moe_q6_dp4a_launch(sycl::queue & q, const void * bank, size_t slot_stride,
+                        const int32_t * slot_map, const int32_t * off, const int32_t * pair,
+                        const int32_t * active, const int32_t * n_active, int n_act_max,
+                        const int8_t * xq, const uint16_t * asa, float * out, int out_stride,
+                        int K, int N, int bm_env);
+// Fused u4/cb4 gate+up prefill GEMM over the resident fused bank: one launch
+// shares the staged activation and writes silu(gate)*up directly (same per-group
+// arithmetic as moe_grp_u4_launch/moe_grp_cb4_launch).  `cb4` selects the IQ4_XS
+// codebook expansion; returns false for an unsupported tile geometry.
+bool moe_grp_u4_fused_launch(sycl::queue & q, const uint8_t * bank, size_t plane_bytes,
+                             const int32_t * off, const int32_t * pair, const int32_t * active,
+                             const int32_t * n_active, int n_act_max, const int8_t * xq,
+                             const uint16_t * asa, const float * xs, float * out, int out_stride,
+                             int K, int N, int top_k, bool cb4,
+                             const int32_t * slot_map = nullptr);
+// Raw Q5_K tiled prefill expert GEMM on DP4A (moe_q5_dp4a.cpp): the same
+// CSR-driven (expert, BN=256 column block, BM-row pair tile) grid as
+// moe_tiled_gemm_launch, but stages the raw 5-bit block values as int8 and
+// accumulates with dp4a against the pre-quantized activation (xq/asa/xs),
+// applying the per-32-group affine (step, off) once per group.  `top_k` > 0 is
+// gate/up (activation row = pair/top_k), 0 is down (row = pair); `gate` != null
+// multiplies by silu(gate) in place.  `bm_env` 0 picks the device-profile BM.
+bool moe_q5_dp4a_launch(sycl::queue & q, const void * bank, size_t slot_stride,
+                        const int32_t * slot_map, const int32_t * off, const int32_t * pair,
+                        const int32_t * active, const int32_t * n_active, int n_act_max,
+                        const int8_t * xq, const uint16_t * asa, const float * xs, float * out,
+                        int out_stride, int K, int N, int top_k, const float * gate, int bm_env);
 // Routed-expert u4 bank (PF_MOE_U4BANK): the prefill's per-expert oneDNN u4
 // gate/up GEMM reads a contiguous [tile_m][K] f32 activation tile gathered from
 // the token rows its pairs point at, and writes the fused silu(gate)*up back to

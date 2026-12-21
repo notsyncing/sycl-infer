@@ -5178,3 +5178,99 @@ k=2/4/6: first divergence idx4 margins 0.083/0.040/0.057 (<2, coherent continuat
 stream hash `5a67f552eb612e25`).  16384 QSA k=4: 32/32 stream exact vs plain.  1900-token auto
 dense (toggled off because prompt+gen fits `idx_top_k`) and forced-QSA update-only: both 32/32
 exact (`a123be72705026b3`).  `test_q4exp_mtp_accept` sidecar 137/239 = 57.3% (unchanged).
+
+## Long-context prefill round 2 — raw Q5_K/Q6_K DP4A tiles + fused u4/cb4 gate+up (2026-12-21)
+
+2x A770 AOT acm-g10, oneDNN 2026.1, `Qwen4-35B-A3B-UD-Q4_K_M`, map
+`0-19:gpu.0,20-39:gpu.1`, env `PF_PREFIX_CACHE=0 PF_MOE_DOWN_I8=0`,
+`dev/bench_long <model> <depth> 32 1 0-19:gpu.0,20-39:gpu.1` (32 decode tokens,
+one process per cell).  Baseline is merged HEAD `250ce35`; the three changes
+are profile-defaulted on the A770 only and each has an env off switch.
+
+| depth | baseline prefill | final prefill | gain | decode baseline/final | hash |
+|---|---|---|---|---|---|
+| 4k | 827.7 t/s | **910.2 t/s** (4.500 s) | +10.0% | 20.8 / 20.9 ms/tok | `f51a32ada66089e0` |
+| 16k | 817.9 t/s | **891.3 t/s** (18.382 s) | +9.0% | 21.0 / 21.0 ms/tok | `c75a31cc051bd711` |
+| 64k | 740.8 t/s | **799.7 t/s** (81.950 s) | +8.0% | 21.5 / 21.5 ms/tok | `4675731e8260d98c` |
+| 128k | 586.4 t/s | **622.7 t/s** (210.492 s) | +6.2% | 22.0 / 22.2 ms/tok | `aba17f1f25f76374` |
+
+The 32-token greedy stream hash and the emitted loop are identical to baseline
+at 4k/16k/64k; decode is untouched (the new kernels are prefill-only).  An
+interleaved 16k A/B before the BN/Q6 follow-ups measured old 803.9/816.9 vs new
+863.6/863.5 t/s; the final 891.3 includes the later BN=128 and Q6_K dp4a wins.
+
+**Per-1024-token chunk expert kernel breakdown** (`PF_Q4_KTIME=1`, 4k depth,
+median of chunks 1-3, ms; the arms are cumulative):
+
+| build | u4/cb4 gate+up | Q5_K gate+up | down Q5_K (type 13) | down Q6_K (type 14) | total |
+|---|---|---|---|---|---|
+| baseline (fp32-SLM tiled + two-launch u4) | 198.7 | 77.8 | 99.2 | 34.1 | 409.8 |
+| + raw Q5_K DP4A (BM64, BN256) | 199.7 | 60.2 | 84.7 | 34.1 | 378.7 |
+| + fused u4/cb4 gate+up | 145.8 | 77.8 | 100.0 | 34.7 | 358.3 |
+| + all (BM64, BN256, no Q6) | 143.9 | 58.6 | 83.9 | 34.5 | 320.9 |
+| final (BM64, **BN128**, Q6 DP4A) | **142.1** | **55.1** | **80.1** | **25.2** | **302.5** |
+
+That is **-107 ms/chunk (-26%)** of routed-expert kernel time (baseline 409.8 ->
+302.5); the wall prefill gain is ~67 ms/chunk because KTime barriers inflate and
+some staging overlaps other phases.  Baselines for context: Q5_K gate was
+2.35 T-MAC/s in DP4A vs 1.75 in fp32 tiled; fused u4/cb4 is 3.83 T-MAC/s
+(145.8 ms for 17.2 GMAC x 32 layers) vs 199 ms two-launch; Q5_K down is
+3.43 T-MAC/s and Q6_K down 2.73 T-MAC/s.
+
+**Raw Q5_K prefill on DP4A** (`moe_q5_dp4a.cpp`, `PF_MOE_Q5_DP4A`, A770
+profile default 1; BM=`moe.q5_dp4a_bm`=64, BN=`moe.q5_dp4a_bn`=128; BM32 and
+BN256 are slower: gate 73->59 ms BM32->64; BN256->128 gate 59.7->55.1, down13
+84.8->80.1; BN64 56.7/82.0 was between and rejected vs BN128).  The block walk
+keeps Q5_K's 16-byte header/qh/qs registers across its 8 groups so each raw
+byte is read once per pair tile, expands the 5-bit q to unsigned int8 and
+accumulates with `dp4a_s8u8`, then applies the exact per-32-group affine map
+`sa*(step*dot + off*xs)` (the u4 bank formula) instead of dequantizing 32*BN
+floats into SLM and issuing 1024 fp32 FMAs.  Unit oracle: `test_moe_tiled`
+`gate/up/down Q5_K dp4a` exact to 0/1.5e-7 relative; also exercises the
+`top_k>0` activation-row/tail/expert-active guards.
+
+**Raw Q6_K down on DP4A** (`moe_q6_dp4a.cpp`, `PF_MOE_Q6_DP4A`, A770 default 1;
+shares BM/BN profile tiles).  Q6_K has one signed int8 scale per 16-value
+sub-block and `v-32` 6-bit values, so each 16-value half is packed as four
+signed int8 words, accumulated with `dp4a_s8s8`, and scaled once per sub-block
+by `sa*d*scale`.  Load-bearing detail: a 210-byte Q6_K block makes a row start
+only 2-byte aligned; `vload<uint4>` assumes 16-byte alignment and silently read
+the wrong bytes (all 48 oracle rows failed by ~1x rowmax).  The kernel assembles
+16-byte slices from 2-byte loads (`q6_load16`); the oracle then matches exactly.
+
+**Fused u4/cb4 gate+up prefill** (`moe_grp_u4_fused_launch` in
+`moe_grp_u4.cpp`, `PF_MOE_U4_FUSE`, A770 default 1): one launch per layer stages
+the activation once and both weight planes, runs the gate and up accumulations
+with the exact per-group arithmetic of the two single-projection launches, and
+writes `silu(gate)*up` in place (no intermediate f32 gate store/read).  It is
+**bit-identical** to the two-launch path (`test_kernel_units_moe2`
+`moe_grp_u4_fused_launch` / `cb4`: 0 elem-diff on 6144 outputs; prefill logits
+identical under A/B at 4k).  Narrow tile only (BM32/BN64/TC2, 256 threads); the
+profile field gates it off on unmeasured cards.
+
+**Quality.**  Fused u4/cb4 is bit-identical.  Q5_K/Q6_K DP4A changes the fp32
+accumulation order inside each weight group: prefill logits at 4k moved
+(cos 0.9937, RMS 0.38 vs fp32-SLM; top-1 unchanged, routing/expert near-ties
+can move logits) while the 32-token greedy streams at 4k/16k/64k are
+byte-hash-identical to baseline (hashes above).  `test_decode_vs_prefill` on
+the 35B with `TEST_LAYER_MAP=0-19:gpu.0,20-39:gpu.1 TEST_MAX_SLOTS=1
+PF_PREFIX_CACHE=0`: single cases pass with all kernels on (9/31/33/63/65/512/2048/2064);
+the full 8-case process still segfaults after two cases on this test setup with
+all three new kernels disabled as well (pre-existing 35B test-config issue).
+
+**Tests.**  `PF_SKIP_DPAS=1` `test_kernel_units_moe2`: all units OK (+ fused
+u4/cb4 oracle); `test_moe_tiled`: all stages OK (+ Q5_K/Q6_K dp4a cases on the
+new BM64/BN128 defaults); `test_dev_profile` pins `moe.q5_dp4a`,
+`q5_dp4a_bm`, `q5_dp4a_bn`, `q6_dp4a`, `u4_fuse` for A770/Iris/Arc 140V and the
+unknown fallback; `test_model_profile` and `test_arch_ops` all checks OK;
+`ci/check_kernel_coverage.py` 262/262 and `ci/check_arch_boundaries.py` OK.
+
+**Rejected / not retried.**  Q5 DP4A BM32 (slower than BM64 on both gate and
+down); BN64 (between BN128 and BN256, worse on every expert arm); BN256 (worse
+than BN128 by ~5-8%); two-launch u4 BM64/BN128 retuning (already measured slower
+than BM32/BN64 and would not the reduce activation staging the fusion removes);
+extending the u4 fusion to BN128 (TM/TC accumulator + weight-tile register
+pressure, 41 KB SLM; not attempted after the fused BM32/BN64 win).  Raw grouped
+down (`PF_MOE_TILED_DN=0`) and raw grouped gate (`PF_MOE_TILED_GU=0`) measured
+neutral-to-slower before and remain off; the new kernels supersede the fp32
+tiled path for type 13/14.

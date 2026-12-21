@@ -196,6 +196,11 @@ static const profile iris_xe = {
         .dn_tile = 128,
         .sb128 = 0,      // PF_MOE_SB128: off until an end-to-end A/B pins it
         .grp_bn = 128,   // INHERITED from the pre-BN-tile default (not re-measured on this card)
+        .q5_dp4a = 0,      // INHERITED: kernel not measured on this card; fp32 tiled kept
+        .q5_dp4a_bm = 32,   // INHERITED: unmeasured card keeps the smaller BM=32 tile
+        .q5_dp4a_bn = 256,  // INHERITED: unmeasured card keeps BN=256
+        .q6_dp4a = 0,      // INHERITED: kernel not measured on this card
+        .u4_fuse = 0,      // INHERITED: not measured on this card
         .w4_qfuse = 0,
         // Xe-LP has no XMX/DPAS unit (has_dpas = 0 above), so the DPAS
         // expert path can neither build nor run here; the profile default is 0

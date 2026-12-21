@@ -209,6 +209,8 @@ add_library(sycl_infer_core STATIC
     src/backend/gpu/kernels/inkling2_attn.cpp
     src/backend/gpu/kernels/inkling2_moe.cpp
     src/backend/gpu/kernels/moe_tiled.cpp
+    src/backend/gpu/kernels/moe_q5_dp4a.cpp
+    src/backend/gpu/kernels/moe_q6_dp4a.cpp
     src/backend/gpu/kernels/moe_grp_u4.cpp
     src/backend/gpu/kernels/dp4a_common.cpp
     src/backend/gpu/kernels/dp4a_gemv.cpp

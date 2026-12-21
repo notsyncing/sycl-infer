@@ -2426,6 +2426,134 @@ static void test_moe_gate_up_q8_0(queue & q) {
     free(d_xq, q); free(d_asa, q); free(d_bg, q); free(d_bu, q); free(d_h, q);
 }
 
+// Fused gate+up prefill over the fused u4/cb4 bank: one launch must equal the
+// two-launch gate-then-up path (same bank, same group arithmetic) on a CSR
+// with a 40-pair (two-tile) expert plus 4-pair tails and scattered pair ids.
+static void test_fused_gu_grouped(queue & q) {
+    const int K = 256, N = 128, ng = K / 32, top_k = 2;
+    const std::vector<int> sizes = {40, 4, 4};
+    const int np = 48, n_tok = np / top_k;
+    std::vector<int32_t> off = {0, sizes[0], sizes[0] + sizes[1], np};
+    std::vector<int32_t> pair((size_t)np), active = {0, 1, 2};
+    for (int i = 0; i < np; i++) pair[(size_t)i] = i;
+    std::mt19937 prng(77);
+    std::shuffle(pair.begin(), pair.end(), prng);
+    int32_t * d_off = dalloc<int32_t>(q, 4), *d_pair = dalloc<int32_t>(q, np),
+            *d_active = dalloc<int32_t>(q, 3), *d_nact = dalloc<int32_t>(q, 1);
+    up(q, d_off, off); up(q, d_pair, pair); up(q, d_active, active);
+    const int32_t na = 3;
+    up(q, d_nact, std::vector<int32_t>{na});
+    std::vector<float> xall((size_t)n_tok * K);
+    for (int r = 0; r < n_tok; r++)
+        for (int i = 0; i < K; i++) xall[(size_t)r * K + i] = rnd(r * 977 + i + 1600);
+    std::vector<int8_t> hxq((size_t)n_tok * K);
+    std::vector<uint16_t> hasa((size_t)n_tok * ng);
+    std::vector<float> hxs((size_t)n_tok * ng);
+    for (int r = 0; r < n_tok; r++) {
+        std::vector<float> xr(xall.begin() + (size_t)r * K, xall.begin() + (size_t)(r + 1) * K);
+        act a = make_act(xr, K);
+        std::memcpy(&hxq[(size_t)r * K], a.xq.data(), (size_t)K);
+        std::memcpy(&hasa[(size_t)r * ng], a.asa.data(), (size_t)ng * sizeof(uint16_t));
+        std::memcpy(&hxs[(size_t)r * ng], a.xs.data(), (size_t)ng * sizeof(float));
+    }
+    int8_t * d_xq = dalloc<int8_t>(q, hxq.size());
+    uint16_t * d_asa = dalloc<uint16_t>(q, hasa.size());
+    float * d_xs = dalloc<float>(q, hxs.size());
+    up(q, d_xq, hxq); up(q, d_asa, hasa); up(q, d_xs, hxs);
+
+    auto run_pair = [&](const char * label, const std::vector<uint8_t> & bank, size_t plane, bool cb4) {
+        uint8_t * d_bank = dalloc<uint8_t>(q, bank.size());
+        up(q, d_bank, bank);
+        float * d_ref = dalloc<float>(q, (size_t)np * N);
+        float * d_fus = dalloc<float>(q, (size_t)np * N);
+        std::vector<float> sent((size_t)np * N, -777.f);
+        up(q, d_ref, sent); up(q, d_fus, sent);
+        bool ok = cb4
+                      ? moe_grp_cb4_launch(q, d_bank, plane, d_off, d_pair, d_active, d_nact, 3, d_xq, d_asa, d_xs,
+                                           d_ref, N, K, N, top_k, nullptr, 0, false)
+                      : moe_grp_u4_launch(q, d_bank, plane, d_off, d_pair, d_active, d_nact, 3, d_xq, d_asa, d_xs,
+                                          d_ref, N, K, N, top_k, nullptr, 0, false);
+        if (ok) {
+            ok = cb4
+                     ? moe_grp_cb4_launch(q, d_bank, plane, d_off, d_pair, d_active, d_nact, 3, d_xq, d_asa, d_xs,
+                                          d_ref, N, K, N, top_k, d_ref, 1, false)
+                     : moe_grp_u4_launch(q, d_bank, plane, d_off, d_pair, d_active, d_nact, 3, d_xq, d_asa, d_xs,
+                                         d_ref, N, K, N, top_k, d_ref, 1, false);
+        }
+        const bool fus = ok && moe_grp_u4_fused_launch(q, d_bank, plane, d_off, d_pair, d_active, d_nact, 3,
+                                                      d_xq, d_asa, d_xs, d_fus, N, K, N, top_k, cb4, nullptr);
+        q.wait();
+        std::vector<float> ref((size_t)np * N), got((size_t)np * N);
+        dn(q, ref, d_ref); dn(q, got, d_fus);
+        if (!ok || !fus) {
+            fail(label, !ok ? "two-launch declined" : "fused declined");
+        } else {
+            double maxd = 0, maxv = 0;
+            int diff = 0;
+            for (size_t i = 0; i < ref.size(); i++) {
+                maxd = std::max(maxd, (double)std::fabs(got[i] - ref[i]));
+                maxv = std::max(maxv, (double)std::fabs(ref[i]));
+                diff += got[i] != ref[i];
+            }
+            const bool same = maxd <= 1e-6 * std::max(1.0, maxv);
+            std::printf("%-34s n=%zu max|d|=%.3e (%d elem-diff) %s\n", label, ref.size(), maxd, diff,
+                        same ? (diff ? "OK" : "OK (bit-exact)") : "FAIL");
+            if (!same) g_fail++;
+        }
+        free(d_bank, q); free(d_ref, q); free(d_fus, q);
+    };
+
+    {
+        auto bg = make_q4k(N, K);
+        auto bu = make_q4k(N, K);
+        for (size_t n = 0; n < bu.size(); n++)
+            for (int i = 0; i < QK_K / 2; i++) bu[n].qs[i] ^= (uint8_t)(0x3C + n + 5 * i);
+        w4t wg, wu;
+        if (w4_pack(12, bg.data(), K, N, wg) && w4_pack(12, bu.data(), K, N, wu)) {
+            const size_t vb = (size_t)N * (K / 2);
+            const size_t plane = 2 * vb + 2 * (size_t)ng * (2 * N) * 2;
+            std::vector<uint8_t> bank(plane, 0);
+            std::memcpy(bank.data(), wg.vals.data(), wg.vals.size());
+            std::memcpy(bank.data() + vb, wu.vals.data(), wu.vals.size());
+            uint16_t * sc = reinterpret_cast<uint16_t *>(bank.data() + 2 * vb);
+            uint16_t * of = sc + (size_t)ng * 2 * N;
+            for (int g = 0; g < ng; g++) {
+                std::memcpy(sc + (size_t)g * 2 * N, wg.scale.data() + (size_t)g * N, (size_t)N * 2);
+                std::memcpy(sc + (size_t)g * 2 * N + N, wu.scale.data() + (size_t)g * N, (size_t)N * 2);
+                std::memcpy(of + (size_t)g * 2 * N, wg.off.data() + (size_t)g * N, (size_t)N * 2);
+                std::memcpy(of + (size_t)g * 2 * N + N, wu.off.data() + (size_t)g * N, (size_t)N * 2);
+            }
+            run_pair("moe_grp_u4_fused_launch", bank, plane, false);
+        } else {
+            fail("moe_grp_u4_fused_launch", "w4_pack");
+        }
+    }
+    {
+        auto bg = make_iq4xs(N, K);
+        auto bu = make_iq4xs(N, K);
+        for (size_t n = 0; n < bu.size(); n++)
+            for (int i = 0; i < QK_K / 2; i++) bu[n].qs[i] ^= (uint8_t)(0x1D + n + 3 * i);
+        cb4t cg, cu;
+        if (cb4_pack(23, bg.data(), K, N, cg) && cb4_pack(23, bu.data(), K, N, cu)) {
+            const size_t vb = (size_t)N * (K / 2);
+            const size_t plane = 2 * vb + 2 * (size_t)ng * (2 * N) * 2;
+            std::vector<uint8_t> bank(plane, 0);
+            std::memcpy(bank.data(), cg.idx.data(), cg.idx.size());
+            std::memcpy(bank.data() + vb, cu.idx.data(), cu.idx.size());
+            uint16_t * sc = reinterpret_cast<uint16_t *>(bank.data() + 2 * vb);
+            for (int g = 0; g < ng; g++) {
+                std::memcpy(sc + (size_t)g * 2 * N, cg.scale.data() + (size_t)g * N, (size_t)N * 2);
+                std::memcpy(sc + (size_t)g * 2 * N + N, cu.scale.data() + (size_t)g * N, (size_t)N * 2);
+            }
+            run_pair("moe_grp_u4_fused_launch cb4", bank, plane, true);
+        } else {
+            fail("moe_grp_u4_fused_launch cb4", "cb4_pack");
+        }
+    }
+    free(d_off, q); free(d_pair, q); free(d_active, q); free(d_nact, q);
+    free(d_xq, q); free(d_asa, q); free(d_xs, q);
+}
+
 int main() {
     setenv("PF_ATTN_XMX_MIN", "1", 1);
     setenv("PF_KVSTORE_SUM", "1", 1);
@@ -2444,6 +2572,7 @@ int main() {
         test_u4_gemv_and_grouped(q);
         test_u4_gemv_fused(q);
         test_cb4_grouped(q);
+        test_fused_gu_grouped(q);
         test_fused_gateup_siluq(q);
         test_grp_q5_siluq(q);
         moe_dpas_release(q); // no scratch yet: must be a safe no-op

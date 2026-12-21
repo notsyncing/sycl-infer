@@ -368,7 +368,287 @@ void grp_u4_impl(queue & q, const uint8_t * bank, size_t plane_bytes, const int3
     });
 }
 
+
+// Fused gate+up prefill: one launch reads the activation tile and both weight
+// planes of the fused bank, accumulates gate and up with the exact per-group
+// arithmetic of the two single-projection launches, and writes silu(gate)*up
+// directly.  Both accumulators stay live across the K loop; the weight tile
+// and dp4a temporaries are reused per projection so register pressure stays at
+// the single-projection form.  Activation staging/global xq reads happen once
+// instead of twice, and the intermediate f32 gate write+read disappears.
+template <int BM, int BN, int TC, bool CB>
+void grp_u4_fuse_impl(queue & q, const uint8_t * bank, size_t plane_bytes, const int32_t * slot_map,
+                      const int32_t * off, const int32_t * pair, const int32_t * active,
+                      const int32_t * n_active, int n_act_max, const int8_t * xq, const uint16_t * asa,
+                      const float * xs, float * out, int out_stride, int K, int N, int top_k) {
+    constexpr int TM = shape<BM, BN, TC>::TM;
+    constexpr int kTX = shape<BM, BN, TC>::TX;
+    const int nblk = N / BN;
+    const int ng = K / 32;
+    const int gs = si::w4_group_shift();
+    const int ngw = ng >> gs;
+    const size_t rb = (size_t)(K / 2);
+    const int nkt = K / kKC;
+    const size_t vb = (size_t)N * rb;
+
+    q.submit([&](handler & h) {
+        local_accessor<uint32_t, 1> wsg((size_t)kKG * BN * 32 / 4, h);
+        local_accessor<uint32_t, 1> wsu((size_t)kKG * BN * 32 / 4, h);
+        local_accessor<uint32_t, 1> as((size_t)BM * kKC / 4, h);
+        local_accessor<uint16_t, 1> scsg((size_t)kKG * BN, h);
+        local_accessor<uint16_t, 1> ofsg((size_t)kKG * BN, h);
+        local_accessor<uint16_t, 1> scsu((size_t)kKG * BN, h);
+        local_accessor<uint16_t, 1> ofsu((size_t)kKG * BN, h);
+        local_accessor<uint16_t, 1> asas((size_t)BM * kKG, h);
+        local_accessor<float, 1> xss((size_t)BM * kKG, h);
+        local_accessor<int32_t, 1> rows(BM, h);
+        local_accessor<int32_t, 1> pids(BM, h);
+
+        h.parallel_for(nd_range<1>((size_t)n_act_max * (size_t)nblk * kTX, kTX), [=](nd_item<1> it) {
+            const int gid = (int)it.get_group(0);
+            const int ia = gid / nblk;
+            const int cb = gid - ia * nblk;
+            if (ia >= n_active[0]) {
+                return;
+            }
+            const int e = active[ia];
+            const int p_first = off[e];
+            const int np = off[e + 1] - p_first;
+            if (np <= 0) {
+                return;
+            }
+            const int slot = slot_map ? slot_map[e] : e;
+            if (slot < 0) {
+                return;
+            }
+            const int tid = (int)it.get_local_id(0);
+            const int mg = tid >> 5;
+            const int cg = tid & 31;
+            const int m0 = mg * TM;
+            const int c0 = cg * TC;
+            const size_t col0 = (size_t)cb * BN;
+            const uint8_t * exp = bank + (size_t)slot * plane_bytes;
+            const uint8_t * pg = exp;
+            const uint8_t * pu = exp + vb;
+            const uint16_t * scl = reinterpret_cast<const uint16_t *>(exp + 2 * vb);
+            const uint16_t * ofl = scl + (size_t)ngw * (size_t)(2 * N);
+
+            for (int pt = 0; pt * BM < np; pt++) {
+                const int pbase = pt * BM;
+                const int nv = (np - pbase < BM) ? (np - pbase) : BM;
+                if (tid < BM) {
+                    const int pr = (tid < nv) ? pair[p_first + pbase + tid] : -1;
+                    pids[tid] = pr;
+                    rows[tid] = (pr >= 0) ? (pr / top_k) : -1;
+                }
+                float accg[TM][TC], accu[TM][TC];
+#pragma unroll
+                for (int i = 0; i < TM; i++)
+#pragma unroll
+                    for (int j = 0; j < TC; j++) {
+                        accg[i][j] = 0.f;
+                        accu[i][j] = 0.f;
+                    }
+                it.barrier(access::fence_space::local_space);
+
+                auto * wg = wsg.get_multi_ptr<access::decorated::no>().get();
+                auto * wu = wsu.get_multi_ptr<access::decorated::no>().get();
+                auto * aptr = as.get_multi_ptr<access::decorated::no>().get();
+                const auto * scg = scsg.get_multi_ptr<access::decorated::no>().get();
+                const auto * ofg = ofsg.get_multi_ptr<access::decorated::no>().get();
+                const auto * scu = scsu.get_multi_ptr<access::decorated::no>().get();
+                const auto * ofu = ofsu.get_multi_ptr<access::decorated::no>().get();
+                const auto * asp = asas.get_multi_ptr<access::decorated::no>().get();
+                const auto * xsp = xss.get_multi_ptr<access::decorated::no>().get();
+
+                for (int kc0 = 0; kc0 < K; kc0 += kKC) {
+                    for (int i = tid; i < BN * 4; i += kTX) {
+                        const int col = i >> 2;
+                        const int qq = i & 3;
+                        const int lane_l = col / TC;
+                        const int cl = col - lane_l * TC;
+                        const uint8_t * p = pg + (col0 + (size_t)col) * rb + (size_t)(kc0 / 2) + (size_t)qq * 16;
+                        uint32_t tmp[8];
+                        if constexpr (CB) {
+                            cb4_expand16(p, tmp);
+                        } else {
+                            u4_expand16(p, tmp);
+                        }
+                        *reinterpret_cast<uint4 *>(&wg[wchunk<TC>(qq, cl, 0, lane_l) / 4]) =
+                            uint4(tmp[0], tmp[1], tmp[2], tmp[3]);
+                        *reinterpret_cast<uint4 *>(&wg[wchunk<TC>(qq, cl, 1, lane_l) / 4]) =
+                            uint4(tmp[4], tmp[5], tmp[6], tmp[7]);
+                        p = pu + (col0 + (size_t)col) * rb + (size_t)(kc0 / 2) + (size_t)qq * 16;
+                        if constexpr (CB) {
+                            cb4_expand16(p, tmp);
+                        } else {
+                            u4_expand16(p, tmp);
+                        }
+                        *reinterpret_cast<uint4 *>(&wu[wchunk<TC>(qq, cl, 0, lane_l) / 4]) =
+                            uint4(tmp[0], tmp[1], tmp[2], tmp[3]);
+                        *reinterpret_cast<uint4 *>(&wu[wchunk<TC>(qq, cl, 1, lane_l) / 4]) =
+                            uint4(tmp[4], tmp[5], tmp[6], tmp[7]);
+                    }
+                    for (int i = tid; i < kKG * BN; i += kTX) {
+                        const int g = i / BN;
+                        const int n = i - g * BN;
+                        const size_t s = (size_t)((kc0 / 32 + g) >> gs) * (size_t)(2 * N) + col0 + n;
+                        scsg[i] = scl[s];
+                        ofsg[i] = ofl[s];
+                        scsu[i] = scl[s + N];
+                        ofsu[i] = ofl[s + N];
+                    }
+                    for (int i = tid; i < BM * (kKC / 16); i += kTX) {
+                        const int m = i / (kKC / 16);
+                        const int kk = (i % (kKC / 16)) * 16;
+                        uint4 * d = reinterpret_cast<uint4 *>(&aptr[((size_t)m * kKC + kk) / 4]);
+                        const int arow = rows[m];
+                        if (arow >= 0) {
+                            *d = *reinterpret_cast<const uint4 *>(xq + (size_t)arow * K + kc0 + kk);
+                        } else {
+                            *d = uint4(0, 0, 0, 0);
+                        }
+                    }
+                    for (int i = tid; i < BM * kKG; i += kTX) {
+                        const int m = i / kKG;
+                        const int g = i - m * kKG;
+                        const int arow = rows[m];
+                        if (arow >= 0) {
+                            asas[i] = asa[(size_t)arow * ng + kc0 / 32 + g];
+                            xss[i] = xs[(size_t)arow * ng + kc0 / 32 + g];
+                        } else {
+                            asas[i] = 0;
+                            xss[i] = 0.f;
+                        }
+                    }
+                    it.barrier(access::fence_space::local_space);
+
+                    for (int gt = 0; gt < kKG; gt++) {
+                        auto run_proj = [&](const uint32_t * ws, const uint16_t * scp,
+                                            const uint16_t * ofp, bool up) {
+                            uint32_t wt[TC][8];
+#pragma unroll
+                            for (int c = 0; c < TC; c++) {
+                                const uint4 lo = *reinterpret_cast<const uint4 *>(
+                                    &ws[wchunk<TC>(gt, c, 0, cg) / 4]);
+                                const uint4 hi = *reinterpret_cast<const uint4 *>(
+                                    &ws[wchunk<TC>(gt, c, 1, cg) / 4]);
+                                wt[c][0] = lo.x();
+                                wt[c][1] = lo.y();
+                                wt[c][2] = lo.z();
+                                wt[c][3] = lo.w();
+                                wt[c][4] = hi.x();
+                                wt[c][5] = hi.y();
+                                wt[c][6] = hi.z();
+                                wt[c][7] = hi.w();
+                            }
+                            float stv[TC], ofv[TC];
+#pragma unroll
+                            for (int c = 0; c < TC; c++) {
+                                stv[c] = h2f(scp[gt * BN + c0 + c]);
+                                ofv[c] = h2f(ofp[gt * BN + c0 + c]);
+                            }
+                            int32_t q[TM][TC];
+#pragma unroll
+                            for (int m = 0; m < TM; m++)
+#pragma unroll
+                                for (int c = 0; c < TC; c++) q[m][c] = 0;
+#pragma unroll
+                            for (int j = 0; j < 8; j++) {
+                                uint32_t av[TM];
+#pragma unroll
+                                for (int m = 0; m < TM; m++) {
+                                    const int rs = (m0 + m) < nv ? (m0 + m) : 0;
+                                    av[m] = aptr[((size_t)rs * kKC + gt * 32) / 4 + j];
+                                }
+#pragma unroll
+                                for (int m = 0; m < TM; m++)
+#pragma unroll
+                                    for (int c = 0; c < TC; c++)
+                                        if constexpr (CB) {
+                                            q[m][c] = dp4a_s8s8((int32_t)av[m], (int32_t)wt[c][j], q[m][c]);
+                                        } else {
+                                            q[m][c] = dp4a_s8u8((int32_t)av[m], wt[c][j], q[m][c]);
+                                        }
+                            }
+#pragma unroll
+                            for (int m = 0; m < TM; m++) {
+                                const int rs = (m0 + m) < nv ? (m0 + m) : 0;
+                                const float sa = h2f(asp[rs * kKG + gt]);
+                                const float xsr = xsp[rs * kKG + gt];
+#pragma unroll
+                                for (int c = 0; c < TC; c++) {
+                                    const float term = stv[c] * (float)q[m][c] + ofv[c] * xsr;
+                                    if (up) {
+                                        accu[m][c] = sycl::fma(sa, term, accu[m][c]);
+                                    } else {
+                                        accg[m][c] = sycl::fma(sa, term, accg[m][c]);
+                                    }
+                                }
+                            }
+                        };
+                        run_proj(wg, scg, ofg, false);
+                        run_proj(wu, scu, ofu, true);
+                    }
+                    it.barrier(access::fence_space::local_space);
+                }
+
+#pragma unroll
+                for (int m = 0; m < TM; m++) {
+                    const int rr = m0 + m;
+                    if (rr >= nv) continue;
+                    const int pid = pids[rr];
+                    if (pid < 0) continue;
+                    const size_t o = (size_t)pid * (size_t)out_stride + col0 + c0;
+#pragma unroll
+                    for (int c = 0; c < TC; c++) out[o + c] = silu_f(accg[m][c]) * accu[m][c];
+                }
+                it.barrier(access::fence_space::local_space);
+            }
+        });
+    });
+}
+
 } // namespace
+
+template <bool CB>
+static bool grp_u4_fuse_dispatch(queue & q, const uint8_t * bank, size_t plane_bytes,
+                                 const int32_t * slot_map, const int32_t * off, const int32_t * pair,
+                                 const int32_t * active, const int32_t * n_active, int n_act_max,
+                                 const int8_t * xq, const uint16_t * asa, const float * xs, float * out,
+                                 int out_stride, int K, int N, int top_k) {
+    if (bank == nullptr || off == nullptr || pair == nullptr || active == nullptr || n_active == nullptr ||
+        xq == nullptr || asa == nullptr || xs == nullptr || out == nullptr) {
+        return false;
+    }
+    if (top_k <= 0 || K <= 0 || N <= 0 || K % kKC != 0 || N % 128 != 0 || out_stride < N) {
+        return false;
+    }
+    const size_t slm = (size_t)si::dev::for_queue(q).hw.local_mem_size;
+    const int bm = si::dev::profile_int(q, "PF_MOE_GRP_BM", 32);
+    const int bn = si::dev::profile_int(q, "PF_MOE_GRP_BN", si::dev::for_queue(q).moe.grp_bn);
+    if (si::dev::wg_clamped_for_queue(q, 256) < 256) {
+        return false;
+    }
+    if (bn == 64 && bm == 32) {
+        if (slm < 24 * 1024) return false;
+        grp_u4_fuse_impl<32, 64, 2, CB>(q, bank, plane_bytes, slot_map, off, pair, active, n_active,
+                                        n_act_max, xq, asa, xs, out, out_stride, K, N, top_k);
+        return true;
+    }
+    return false;
+}
+
+bool moe_grp_u4_fused_launch(queue & q, const uint8_t * bank, size_t plane_bytes, const int32_t * off,
+                             const int32_t * pair, const int32_t * active, const int32_t * n_active,
+                             int n_act_max, const int8_t * xq, const uint16_t * asa, const float * xs,
+                             float * out, int out_stride, int K, int N, int top_k, bool cb4,
+                             const int32_t * slot_map) {
+    return cb4 ? grp_u4_fuse_dispatch<true>(q, bank, plane_bytes, slot_map, off, pair, active, n_active,
+                                            n_act_max, xq, asa, xs, out, out_stride, K, N, top_k)
+               : grp_u4_fuse_dispatch<false>(q, bank, plane_bytes, slot_map, off, pair, active, n_active,
+                                             n_act_max, xq, asa, xs, out, out_stride, K, N, top_k);
+}
 
 template <bool CB>
 static bool grp_u4_dispatch(queue & q, const uint8_t * bank, size_t plane_bytes, const int32_t * slot_map,

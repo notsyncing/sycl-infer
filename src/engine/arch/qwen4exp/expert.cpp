@@ -394,8 +394,16 @@ void engine::q4_moe_gate_up(const q4_expert_ctx & c, const q4_moe_plan & p, cons
                         ok = true;
                     }
                 }
+                const bool u4_fuse_on = !dec &&
+                    si::dev::profile_flag(qd, "PF_MOE_U4_FUSE", si::dev::for_queue(qd).moe.u4_fuse != 0);
+                if (!ok && u4_fuse_on &&
+                    moe_grp_u4_fused_launch(qd, ubank, gp, A.off, A.pair, A.active, A.nact, n_act, A.xq,
+                                            A.asa, A.xs, A.h, n_ff_exp, n_embd, n_ff_exp, k, p.bank_cb4,
+                                            nullptr)) {
+                    ok = true;
+                }
                 if (ok) {
-                    // handled by the oneDNN XMX loop above
+                    // handled by the oneDNN XMX loop above or the fused u4 launch
                 } else if (p.bank_cb4) {
                     ok = moe_grp_cb4_launch(qd, ubank, gp, A.off, A.pair, A.active, A.nact, n_act, A.xq,
                                             A.asa, A.xs, A.h, n_ff_exp, n_embd, n_ff_exp, k, nullptr);
@@ -526,9 +534,17 @@ void engine::q4_moe_gate_up(const q4_expert_ctx & c, const q4_moe_plan & p, cons
     }
     if (!ok && !dec && p.q5_gate_up &&
         moe_tiled_supported(n_embd, n_ff_exp, 13)) {
-        if (p.tiled_gu && moe_tiled_gemm_launch(qd, bank->g, bank->sg, smap, A.off, A.pair, A.active,
-                                              A.nact, n_act, A.xq, A.asa, A.h, n_ff_exp, n_embd,
-                                              n_ff_exp, k, 13, nullptr, np)) {
+        const bool q5dp4a = si::dev::profile_flag(qd, "PF_MOE_Q5_DP4A",
+                                                   si::dev::for_queue(qd).moe.q5_dp4a != 0);
+        if (p.tiled_gu && q5dp4a && A.xs &&
+            moe_q5_dp4a_launch(qd, bank->g, bank->sg, smap, A.off, A.pair, A.active, A.nact, n_act,
+                               A.xq, A.asa, A.xs, A.h, n_ff_exp, n_embd, n_ff_exp, k, nullptr, 0) &&
+            moe_q5_dp4a_launch(qd, bank->u, bank->su, smap, A.off, A.pair, A.active, A.nact, n_act,
+                               A.xq, A.asa, A.xs, A.h, n_ff_exp, n_embd, n_ff_exp, k, A.h, 0)) {
+            ok = true;
+        } else if (p.tiled_gu && moe_tiled_gemm_launch(qd, bank->g, bank->sg, smap, A.off, A.pair,
+                                                       A.active, A.nact, n_act, A.xq, A.asa, A.h,
+                                                       n_ff_exp, n_embd, n_ff_exp, k, 13, nullptr, np)) {
             ok = moe_tiled_gemm_launch(qd, bank->u, bank->su, smap, A.off, A.pair, A.active, A.nact,
                                        n_act, A.xq, A.asa, A.h, n_ff_exp, n_embd, n_ff_exp, k, 13,
                                        A.h, np);
@@ -667,9 +683,25 @@ bool engine::q4_moe_down(const q4_expert_ctx & c, const q4_moe_plan & p, const i
         if (!okd && p.tiled_dn && !dec && (p.down_type == 12 || p.down_type == 13 ||
                                   p.down_type == 14) &&
             moe_tiled_supported(n_ff_exp, n_embd, p.down_type)) {
-            okd = moe_tiled_gemm_launch(qd, bank->d, bank->sd, smap, A.off, A.pair, A.active, A.nact,
-                                        n_act, A.xq, A.asa, A.acc, n_embd, n_ff_exp, n_embd, 0,
-                                        p.down_type, nullptr, np);
+            const bool q5dp4a = p.down_type == 13 && A.xs &&
+                                si::dev::profile_flag(qd, "PF_MOE_Q5_DP4A",
+                                                      si::dev::for_queue(qd).moe.q5_dp4a != 0);
+            if (q5dp4a) {
+                okd = moe_q5_dp4a_launch(qd, bank->d, bank->sd, smap, A.off, A.pair, A.active, A.nact,
+                                         n_act, A.xq, A.asa, A.xs, A.acc, n_embd, n_ff_exp, n_embd, 0,
+                                         nullptr, 0);
+            }
+            if (!okd && p.down_type == 14 &&
+                si::dev::profile_flag(qd, "PF_MOE_Q6_DP4A",
+                                      si::dev::for_queue(qd).moe.q6_dp4a != 0)) {
+                okd = moe_q6_dp4a_launch(qd, bank->d, bank->sd, smap, A.off, A.pair, A.active, A.nact,
+                                         n_act, A.xq, A.asa, A.acc, n_embd, n_ff_exp, n_embd, 0);
+            }
+            if (!okd) {
+                okd = moe_tiled_gemm_launch(qd, bank->d, bank->sd, smap, A.off, A.pair, A.active, A.nact,
+                                            n_act, A.xq, A.asa, A.acc, n_embd, n_ff_exp, n_embd, 0,
+                                            p.down_type, nullptr, np);
+            }
         }
         if (!okd) {
         okd = moe_grp_down_launch(qd, bank->d, smap, bank->sd, A.off, A.pair, A.active, A.nact, n_act,

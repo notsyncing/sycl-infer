@@ -373,6 +373,19 @@ struct profile {
         int w4_qfuse;    // PF_W4_QFUSE: M=1 quantize+u4-GEMV fusion (narrow dense parts)
         int sb128;       // PF_MOE_SB128: 128-byte superblock fetch on a decode (Q4_K)
         int grp_bn;      // PF_MOE_GRP_BN: u4 grouped gate/up GEMM output-column tile
+        // PF_MOE_Q5_DP4A: raw Q5_K prefill gate/up and down use the DP4A
+        // tiled kernel (moe_q5_dp4a.cpp) instead of the fp32-SLM tiled GEMM.
+        // Measured on A770; other cards keep the fp32 tile.
+        int q5_dp4a;
+        // Row tile of the raw Q5_K DP4A prefill kernel (32 or 64).
+        int q5_dp4a_bm;
+        // Output-column tile of the raw Q5_K/Q6_K DP4A prefill kernels (128/256).
+        int q5_dp4a_bn;
+        // PF_MOE_Q6_DP4A: Q6_K down prefill through the DP4A tiled kernel.
+        int q6_dp4a;
+        // PF_MOE_U4_FUSE: fused gate+up prefill over the resident u4/cb4 bank
+        // (one launch, shared activation staging; bit-identical to two launches).
+        int u4_fuse;
         // PF_Q4_DPAS: default for the Xe2 int8/fp16 XMX/DPAS routed-expert
         // kernels (moe_dpas.cpp) instead of the vector grouped path.  Xe2
         // measures ~10x at the matrix level; the use site still gates the

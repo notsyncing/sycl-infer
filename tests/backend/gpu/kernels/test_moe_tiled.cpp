@@ -173,8 +173,10 @@ struct activation {
     int K = 0;
     std::vector<int8_t> xq;
     std::vector<uint16_t> asa;
+    std::vector<float> xs;
     int8_t * d_xq = nullptr;
     uint16_t * d_asa = nullptr;
+    float * d_xs = nullptr;
 };
 
 activation make_activation(queue & q, int n_rows, int K, uint32_t seed) {
@@ -199,13 +201,15 @@ activation make_activation(queue & q, int n_rows, int K, uint32_t seed) {
     a.K = K;
     a.xq.resize((size_t)n_rows * K);
     a.asa.resize((size_t)n_rows * (K / 32));
+    a.xs.resize((size_t)n_rows * (K / 32));
     a.d_xq = malloc_device<int8_t>(a.xq.size(), q);
     a.d_asa = malloc_device<uint16_t>(a.asa.size(), q);
+    a.d_xs = d_xs;
     moe_actq_launch(q, d_x, K, n_rows, K, a.d_xq, a.d_asa, d_xs);
     q.memcpy(a.xq.data(), a.d_xq, a.xq.size()).wait();
     q.memcpy(a.asa.data(), a.d_asa, a.asa.size() * sizeof(uint16_t)).wait();
+    q.memcpy(a.xs.data(), d_xs, a.xs.size() * sizeof(float)).wait();
     free(d_x, q);
-    free(d_xs, q);
 
     int bad = 0;
     for (uint16_t bits : a.asa) {
@@ -287,7 +291,7 @@ float silu_ref(float x) { return x / (1.0f + std::exp(-x)); }
 // reference in double, every row it does not own against the pre-launch
 // buffer, and every guard row against the sentinel.
 void run_projection(const char * what, queue & q, const bank & b, const csr & c, const activation & act,
-                    float * d_out_base, int out_stride, float * d_gate) {
+                    float * d_out_base, int out_stride, float * d_gate, int kind = 0) {
     const size_t rows = (size_t)c.n_pairs + 2 * kGuard;
     const size_t nfloat = rows * (size_t)out_stride;
     std::vector<float> before(nfloat), after(nfloat);
@@ -295,9 +299,17 @@ void run_projection(const char * what, queue & q, const bank & b, const csr & c,
 
     float * out = d_out_base + (size_t)kGuard * out_stride;
     dcsr d = upload_csr(q, c);
-    const bool ok = moe_tiled_gemm_launch(q, b.dev, b.slot_stride, d.slot, d.off, d.pair, d.active, d.nact,
-                                          c.n_act_max, act.d_xq, act.d_asa, out, out_stride, b.K, b.N, c.top_k,
-                                          b.type, d_gate);
+    const bool ok = kind == 1
+                        ? moe_q5_dp4a_launch(q, b.dev, b.slot_stride, d.slot, d.off, d.pair, d.active, d.nact,
+                                             c.n_act_max, act.d_xq, act.d_asa, act.d_xs, out, out_stride, b.K,
+                                             b.N, c.top_k, d_gate, 0)
+                        : kind == 2
+                              ? moe_q6_dp4a_launch(q, b.dev, b.slot_stride, d.slot, d.off, d.pair, d.active,
+                                                   d.nact, c.n_act_max, act.d_xq, act.d_asa, out, out_stride,
+                                                   b.K, b.N, 0)
+                              : moe_tiled_gemm_launch(q, b.dev, b.slot_stride, d.slot, d.off, d.pair,
+                                                      d.active, d.nact, c.n_act_max, act.d_xq, act.d_asa, out,
+                                                      out_stride, b.K, b.N, c.top_k, b.type, d_gate);
     q.wait();
     q.memcpy(after.data(), d_out_base, nfloat * sizeof(float)).wait();
     if (!ok) {
@@ -564,6 +576,8 @@ int main(int argc, char ** argv) {
         const bank bank_dn4 = make_bank(q, 12, K_dn, N_dn, 3, 13);
         const bank bank_dn5 = make_bank(q, 13, K_dn, N_dn, 3, 14);
         const bank bank_dn6 = make_bank(q, 14, K_dn, N_dn, 3, 15);
+        const bank bank_gate5 = make_bank(q, 13, K_gu, N_gu, 3, 16);
+        const bank bank_up5 = make_bank(q, 13, K_gu, N_gu, 3, 17);
         printf("banks: Q4_K %dx%d (%.2f MiB), Q5_K %dx%d (%.2f MiB)\n", N_gu, K_gu,
                bank_gate.host.size() / 1048576.0, N_dn, K_dn, bank_dn5.host.size() / 1048576.0);
 
@@ -598,12 +612,20 @@ int main(int argc, char ** argv) {
         run_projection("up Q4_K top_k>0, gate, in place", q, bank_up, c_up, act_gu, d_gu, N_gu,
                        d_gu + (size_t)kGuard * N_gu);
 
+        reset_gu();
+        run_projection("gate Q5_K dp4a top_k>0", q, bank_gate5, c_main, act_gu, d_gu, N_gu, nullptr, 1);
+        run_projection("up Q5_K dp4a top_k>0, gate", q, bank_up5, c_up, act_gu, d_gu, N_gu,
+                       d_gu + (size_t)kGuard * N_gu, 1);
         reset_dn();
         run_projection("down Q4_K top_k=0", q, bank_dn4, c_down, act_dn, d_dn, N_dn, nullptr);
         reset_dn();
         run_projection("down Q5_K top_k=0", q, bank_dn5, c_down, act_dn, d_dn, N_dn, nullptr);
         reset_dn();
+        run_projection("down Q5_K dp4a top_k=0", q, bank_dn5, c_down, act_dn, d_dn, N_dn, nullptr, 1);
+        reset_dn();
         run_projection("down Q6_K top_k=0", q, bank_dn6, c_down, act_dn, d_dn, N_dn, nullptr);
+        reset_dn();
+        run_projection("down Q6_K dp4a top_k=0", q, bank_dn6, c_down, act_dn, d_dn, N_dn, nullptr, 2);
 
         // A zero-pair expert (33 / 0 / 15: expert 0 is 32+1, expert 2 is a
         // 15-pair tail).  Expert 1 is still in `active[]`, so the kernel's
