@@ -1,10 +1,9 @@
-// A770 (Xe-HPG, 256-GRF) grouped u4/cb4 expert gate/up GEMM via embedded
-// OpenCL-built Level Zero zebins.  Four variants are embedded (u4/cb4 x
-// MT2/NT4/W4 pipe and MT4/NT4/W16 no-pipe).  Per layer a device plan-builder
-// reads the engine's A.off/A.pair CSR arrays directly (no D2H), assigns one
-// shared aligned AP row layout, fills hot (>=32 rows -> MT4) / cold (MT2)
-// tile tables and src_row; pack kernels build AP/asaT/axT; one or two wrapped
-// L0 kernels write gu; then a silu-scatter kernel writes A.h.
+// A770 (Xe-HPG, 256-GRF) grouped u4/cb4 and raw Q5_K/Q6_K expert GEMMs via
+// embedded OpenCL-built Level Zero zebins.  The measured-best single bucket is
+// used by default (u4/cb4 MT4/NT4, raw Q5/Q6 MT8/NT2, W48) after the routing
+// histogram showed extra split launches and decode reloads cost more than small
+// experts gain: no D2H, device plan/pack, vectorized AP pack/silu-scatter, and
+// the raw kernel reads each GGUF block once per tile.
 #include <sycl/sycl.hpp>
 #include <sycl/ext/oneapi/backend/level_zero.hpp>
 #include <sycl/ext/oneapi/experimental/raw_kernel_arg.hpp>
@@ -55,7 +54,7 @@ struct plan_buf {
 
 struct ocl_queue_state {
     kernel_slot k[4]; // 0 mt2-u4, 1 mt4-u4, 2 mt2-cb4, 3 mt4-cb4
-    kernel_slot kr[4]; // 0 q5 mt2, 1 q5 mt4, 2 q6 mt2, 3 q6 mt4
+    kernel_slot kr[4]; // 0 q5 mt2, 1 q5 mt8, 2 q6 mt2, 3 q6 mt8
     uint8_t *ap = nullptr;
     size_t ap_cap = 0;
     float *asaT = nullptr, *axT = nullptr;
@@ -167,20 +166,24 @@ ocl_queue_state *get_state(sycl::queue &q) {
         g_states.emplace(&q, std::move(st));
         return raw->failed ? nullptr : raw;
     }
+    const char *wu2e = si::env::str("PF_Q4_DPAS_OCL_U4_W2");
+    const char *wu4e = si::env::str("PF_Q4_DPAS_OCL_U4_W4");
+    const int wu2 = (wu2e && std::atoi(wu2e) > 0) ? std::atoi(wu2e) : 16;
+    const int wu4 = (wu4e && std::atoi(wu4e) > 0) ? std::atoi(wu4e) : 48;
     load_kernel(q, st->k[0], moe_dpas_ocl_zebin_mt2::kZebin, moe_dpas_ocl_zebin_mt2::kZebinSize,
-                32, 2, 4, "gemm_gu_u4", "mt2-u4");
+                wu2, 2, 4, "gemm_gu_u4", "mt2-u4");
     load_kernel(q, st->k[1], moe_dpas_ocl_zebin_mt4::kZebin, moe_dpas_ocl_zebin_mt4::kZebinSize,
-                128, 4, 4, "gemm_gu_u4", "mt4-u4");
+                wu4, 4, 4, "gemm_gu_u4", "mt4-u4");
     load_kernel(q, st->k[2], moe_dpas_ocl_zebin_cb4_mt2::kZebin,
-                moe_dpas_ocl_zebin_cb4_mt2::kZebinSize, 32, 2, 4, "gemm_gu_u4", "mt2-cb4");
+                moe_dpas_ocl_zebin_cb4_mt2::kZebinSize, wu2, 2, 4, "gemm_gu_u4", "mt2-cb4");
     load_kernel(q, st->k[3], moe_dpas_ocl_zebin_cb4_mt4::kZebin,
-                moe_dpas_ocl_zebin_cb4_mt4::kZebinSize, 128, 4, 4, "gemm_gu_u4", "mt4-cb4");
-    // Raw variants: cold MT2/NT4 at W32, hot MT8/NT2 at W64 (PF_Q4_DPAS_OCL_RAW_W2/W8
-    // are A/B overrides; PF_Q4_DPAS_OCL_HOT_MIN tunes the 17-row hot cutover).
+                moe_dpas_ocl_zebin_cb4_mt4::kZebinSize, wu4, 4, 4, "gemm_gu_u4", "mt4-cb4");
+    // Raw default: one MT8/NT2 W48 variant for every expert (measured on the
+    // 992-token routing histogram); FORCE_MT=2 selects the MT2/NT4 A/B slot.
     const char *w2e = si::env::str("PF_Q4_DPAS_OCL_RAW_W2");
     const char *w8e = si::env::str("PF_Q4_DPAS_OCL_RAW_W8");
     const int w2 = (w2e && std::atoi(w2e) > 0) ? std::atoi(w2e) : 32;
-    const int w8 = (w8e && std::atoi(w8e) > 0) ? std::atoi(w8e) : 64;
+    const int w8 = (w8e && std::atoi(w8e) > 0) ? std::atoi(w8e) : 48;
     load_kernel(q, st->kr[0], moe_dpas_raw_ocl_zebin_q5_mt2::kZebin,
                 moe_dpas_raw_ocl_zebin_q5_mt2::kZebinSize, w2, 2, 4, "gemm_raw_kq", "q5-mt2");
     load_kernel(q, st->kr[1], moe_dpas_raw_ocl_zebin_q5_mt8::kZebin,
@@ -333,13 +336,12 @@ bool raw_layer_launch_locked(sycl::queue &q, int qtype, const uint8_t *bank, siz
     ocl_queue_state *st = get_state(q);
     if (!st) return false;
     const int base = (qtype == 6) ? 2 : 0;
-    const kernel_slot *cold = &st->kr[base], *hot = &st->kr[base + 1];
-    const bool have_cold = cold->loaded, have_hot = hot->loaded;
-    if (!have_cold && !have_hot) return false;
-    const char *mix_env = si::env::str("PF_Q4_DPAS_OCL_MIX");
-    const bool mix_on = !(mix_env && std::atoi(mix_env) == 0);
-    int mode = (have_cold && have_hot) ? 0 : (have_cold ? 1 : 2);
-    if (!mix_on && have_cold) mode = 1;
+    const kernel_slot *cold = &st->kr[base + 1], *hot = cold;
+    const char *force_env = si::env::str("PF_Q4_DPAS_OCL_FORCE_MT");
+    if (force_env && std::atoi(force_env) == 2 && st->kr[base].loaded)
+        cold = hot = &st->kr[base];
+    if (!cold->loaded) return false;
+    const int mode = 1;
 
     const int cold_tile = cold->mt * 8, hot_tile = hot->mt * 8;
     const int cap_rows = np + 7 * nE + 32;
@@ -379,7 +381,7 @@ bool raw_layer_launch_locked(sycl::queue &q, int qtype, const uint8_t *bank, siz
     const int32_t *offd = off_dev, *paird = pair_dev, *smapd = smap;
     const int topk = top_k, npx = np, mode_ = mode, nE_ = nE;
     const int ctile = cold_tile, htile = hot_tile;
-    const int hotmin = si::env::i32("PF_Q4_DPAS_OCL_HOT_MIN", 17);
+    const int hotmin = 32; // unused single-bucket mode; kept for the split branch
 
     q.submit([&](sycl::handler &hd) {
         sycl::local_accessor<int32_t, 1> lpe(sycl::range<1>(256), hd);
@@ -478,62 +480,86 @@ bool raw_layer_launch_locked(sycl::queue &q, int qtype, const uint8_t *bank, siz
     float *asa_d = st->asaT;
     float *ax_d = st->axT;
     const int K_ = K, ng_ = ng, MsMax = cap_rows;
-    q.parallel_for(sycl::range<2>((size_t)((MsMax + 3) / 4), (size_t)(K_ / 4)), [=](sycl::id<2> id) {
+    q.parallel_for(sycl::range<2>((size_t)((MsMax + 3) / 4), (size_t)(K_ / 16)), [=](sycl::id<2> id) {
         const int Ms = cfg_c[0];
         const int ap0 = (int)id[0] * 4;
         if (ap0 >= Ms) return;
-        const int k4 = (int)id[1];
+        const int k4b = (int)id[1] * 4;
         int srow[4];
 #pragma unroll
         for (int r = 0; r < 4; r++) {
             const int ap = ap0 + r;
             srow[r] = (ap < Ms) ? src_row[ap] : -1;
         }
-        uint32_t v[4];
+        sycl::uint4 v[4];
 #pragma unroll
         for (int r = 0; r < 4; r++) {
-            uint32_t val = 0;
             if (srow[r] >= 0)
-                val = *reinterpret_cast<const uint32_t *>(
-                    src_xq + (size_t)srow[r] * (size_t)K_ + (size_t)k4 * 4);
-            v[r] = val;
+                v[r] = *reinterpret_cast<const sycl::uint4 *>(
+                    reinterpret_cast<const uint8_t *>(src_xq) +
+                    (size_t)srow[r] * (size_t)K_ + (size_t)k4b * 4);
+            else
+                v[r] = sycl::uint4(0, 0, 0, 0);
         }
-        if (ap0 + 4 <= Ms) {
-            *reinterpret_cast<sycl::uint4 *>(
-                ap_d + ((size_t)k4 * (size_t)Ms + (size_t)ap0) * 4) =
-                sycl::uint4(v[0], v[1], v[2], v[3]);
-        } else {
-            for (int r = 0; r < 4; r++) {
-                const int ap = ap0 + r;
-                if (ap < Ms)
-                    *reinterpret_cast<uint32_t *>(
-                        ap_d + ((size_t)k4 * (size_t)Ms + (size_t)ap) * 4) = v[r];
-            }
-        }
-        if (k4 < ng_) {
-            float av[4], xv[4];
+        const uint32_t vv[4][4] = {{v[0].x(), v[0].y(), v[0].z(), v[0].w()},
+                                   {v[1].x(), v[1].y(), v[1].z(), v[1].w()},
+                                   {v[2].x(), v[2].y(), v[2].z(), v[2].w()},
+                                   {v[3].x(), v[3].y(), v[3].z(), v[3].w()}};
 #pragma unroll
-            for (int r = 0; r < 4; r++) {
-                float a = 0.f, x = 0.f;
-                if (srow[r] >= 0) {
-                    a = (float)(reinterpret_cast<const sycl::half *>(src_asa)[
-                        (size_t)srow[r] * ng_ + k4]);
-                    x = a * src_xs[(size_t)srow[r] * ng_ + k4];
-                }
-                av[r] = a;
-                xv[r] = x;
-            }
+        for (int g4 = 0; g4 < 4; g4++) {
+            const int k4 = k4b + g4;
+            if (k4 >= K_ / 4) break;
             if (ap0 + 4 <= Ms) {
-                *reinterpret_cast<sycl::float4 *>(asa_d + (size_t)k4 * (size_t)Ms + (size_t)ap0) =
-                    sycl::float4(av[0], av[1], av[2], av[3]);
-                *reinterpret_cast<sycl::float4 *>(ax_d + (size_t)k4 * (size_t)Ms + (size_t)ap0) =
-                    sycl::float4(xv[0], xv[1], xv[2], xv[3]);
+                *reinterpret_cast<sycl::uint4 *>(
+                    ap_d + ((size_t)k4 * (size_t)Ms + (size_t)ap0) * 4) =
+                    sycl::uint4(vv[0][g4], vv[1][g4], vv[2][g4], vv[3][g4]);
             } else {
                 for (int r = 0; r < 4; r++) {
                     const int ap = ap0 + r;
-                    if (ap < Ms) {
-                        asa_d[(size_t)k4 * (size_t)Ms + (size_t)ap] = av[r];
-                        ax_d[(size_t)k4 * (size_t)Ms + (size_t)ap] = xv[r];
+                    if (ap < Ms)
+                        *reinterpret_cast<uint32_t *>(
+                            ap_d + ((size_t)k4 * (size_t)Ms + (size_t)ap) * 4) = vv[r][g4];
+                }
+            }
+        }
+        if (k4b < ng_) {
+            float av[4][4], xv[4][4];
+#pragma unroll
+            for (int r = 0; r < 4; r++) {
+                for (int g4 = 0; g4 < 4; g4++) { av[r][g4] = 0.f; xv[r][g4] = 0.f; }
+                if (srow[r] >= 0) {
+                    const sycl::half4 ha = *reinterpret_cast<const sycl::half4 *>(
+                        reinterpret_cast<const sycl::half *>(src_asa) +
+                        (size_t)srow[r] * (size_t)ng_ + (size_t)k4b);
+                    const sycl::float4 xf = *reinterpret_cast<const sycl::float4 *>(
+                        src_xs + (size_t)srow[r] * (size_t)ng_ + (size_t)k4b);
+                    const float haf[4] = {(float)ha.x(), (float)ha.y(), (float)ha.z(), (float)ha.w()};
+                    const float xff[4] = {xf.x(), xf.y(), xf.z(), xf.w()};
+#pragma unroll
+                    for (int g4 = 0; g4 < 4; g4++) {
+                        av[r][g4] = haf[g4];
+                        xv[r][g4] = haf[g4] * xff[g4];
+                    }
+                }
+            }
+#pragma unroll
+            for (int g4 = 0; g4 < 4; g4++) {
+                const int k4 = k4b + g4;
+                if (k4 >= ng_) break;
+                if (ap0 + 4 <= Ms) {
+                    *reinterpret_cast<sycl::float4 *>(
+                        asa_d + (size_t)k4 * (size_t)Ms + (size_t)ap0) =
+                        sycl::float4(av[0][g4], av[1][g4], av[2][g4], av[3][g4]);
+                    *reinterpret_cast<sycl::float4 *>(
+                        ax_d + (size_t)k4 * (size_t)Ms + (size_t)ap0) =
+                        sycl::float4(xv[0][g4], xv[1][g4], xv[2][g4], xv[3][g4]);
+                } else {
+                    for (int r = 0; r < 4; r++) {
+                        const int ap = ap0 + r;
+                        if (ap < Ms) {
+                            asa_d[(size_t)k4 * (size_t)Ms + (size_t)ap] = av[r][g4];
+                            ax_d[(size_t)k4 * (size_t)Ms + (size_t)ap] = xv[r][g4];
+                        }
                     }
                 }
             }
@@ -564,19 +590,42 @@ bool raw_layer_launch_locked(sycl::queue &q, int qtype, const uint8_t *bank, siz
     const int32_t *pair_d = pair_dev;
     const int N_ = N, N2_ = N2, hs = h_stride;
     const int rgroups = (np + 7) / 8;
-    q.parallel_for(sycl::range<2>((size_t)rgroups, (size_t)N_), [=](sycl::id<2> id) {
-        const int r0 = (int)id[0] * 8;
-        const int c = (int)id[1];
+    if ((hs % 4) == 0 && (N2_ % 4) == 0 && (N_ % 4) == 0) {
+        q.parallel_for(sycl::range<2>((size_t)rgroups, (size_t)(N_ / 4)), [=](sycl::id<2> id) {
+            const int r0 = (int)id[0] * 8;
+            const int c4 = (int)id[1] * 4;
 #pragma unroll
-        for (int r = 0; r < 8; r++) {
-            const int row = r0 + r;
-            if (row >= np) break;
-            const int pid = pair_d[row];
-            const float gv = gu_d[(size_t)row * (size_t)N2_ + c];
-            const float uv = gu_d[(size_t)row * (size_t)N2_ + N_ + c];
-            h[(size_t)pid * (size_t)hs + c] = (gv / (1.f + sycl::exp(-gv))) * uv;
-        }
-    });
+            for (int r = 0; r < 8; r++) {
+                const int row = r0 + r;
+                if (row >= np) break;
+                const int pid = pair_d[row];
+                const sycl::float4 gv = *reinterpret_cast<const sycl::float4 *>(
+                    gu_d + (size_t)row * (size_t)N2_ + c4);
+                const sycl::float4 uv = *reinterpret_cast<const sycl::float4 *>(
+                    gu_d + (size_t)row * (size_t)N2_ + N_ + c4);
+                sycl::float4 o;
+                o.x() = (gv.x() / (1.f + sycl::exp(-gv.x()))) * uv.x();
+                o.y() = (gv.y() / (1.f + sycl::exp(-gv.y()))) * uv.y();
+                o.z() = (gv.z() / (1.f + sycl::exp(-gv.z()))) * uv.z();
+                o.w() = (gv.w() / (1.f + sycl::exp(-gv.w()))) * uv.w();
+                *reinterpret_cast<sycl::float4 *>(h + (size_t)pid * (size_t)hs + c4) = o;
+            }
+        });
+    } else {
+        q.parallel_for(sycl::range<2>((size_t)rgroups, (size_t)N_), [=](sycl::id<2> id) {
+            const int r0 = (int)id[0] * 8;
+            const int c = (int)id[1];
+#pragma unroll
+            for (int r = 0; r < 8; r++) {
+                const int row = r0 + r;
+                if (row >= np) break;
+                const int pid = pair_d[row];
+                const float gv = gu_d[(size_t)row * (size_t)N2_ + c];
+                const float uv = gu_d[(size_t)row * (size_t)N2_ + N_ + c];
+                h[(size_t)pid * (size_t)hs + c] = (gv / (1.f + sycl::exp(-gv))) * uv;
+            }
+        });
+    }
     return true;
 }
 
@@ -611,26 +660,26 @@ bool moe_dpas_ocl_gate_up_layer_launch(sycl::queue &q, const uint8_t *bank_g, si
     }
     const int N2 = 2 * N;
     const int ng = K / 32;
-    const int nx = N2 / 32;
     const int nE = n_expert;
 
     std::lock_guard<std::mutex> lk(g_mu);
     ocl_queue_state *st = get_state(q);
     if (!st) return false;
-    const kernel_slot *cold = cb4 ? &st->k[2] : &st->k[0];
-    const kernel_slot *hot = cb4 ? &st->k[3] : &st->k[1];
-    const bool have_cold = cold->loaded, have_hot = hot->loaded;
-    if (!have_cold && !have_hot) return false;
+    // Default single MT4/NT4 W48 variant; FORCE_U4_MT=2 selects the MT2 A/B slot.
+    const kernel_slot *cold = cb4 ? &st->k[3] : &st->k[1];
+    const kernel_slot *hot = cold;
+    const char *uf = si::env::str("PF_Q4_DPAS_OCL_FORCE_U4_MT");
+    if (uf && std::atoi(uf) == 2 && (cb4 ? st->k[2].loaded : st->k[0].loaded))
+        cold = hot = cb4 ? &st->k[2] : &st->k[0];
+    if (!cold->loaded) return false;
     const char *cb4_env = si::env::str("PF_Q4_DPAS_OCL_CB4");
     if (cb4 && cb4_env && std::atoi(cb4_env) == 0) return false;
-    const char *mix_env = si::env::str("PF_Q4_DPAS_OCL_MIX");
-    const bool mix_on = !(mix_env && std::atoi(mix_env) == 0);
-    int mode = (have_cold && have_hot) ? 0 : (have_cold ? 1 : 2); // split / all cold / all hot
-    if (!mix_on && have_cold) mode = 1;
+    const int mode = 1;
 
+    const int cold_tile = cold->mt * 8, hot_tile = hot->mt * 8;
     const int cap_rows = np + 7 * nE + 32; // max sum(align8(pe)) + 32-row pad
-    const int max_tc = np / 16 + nE + 2;
-    const int max_th = np / 32 + nE + 2;
+    const int max_tc = np / cold_tile + nE + 2;
+    const int max_th = np / hot_tile + nE + 2;
     const size_t ap_need = (size_t)K * (size_t)cap_rows;
     const size_t asa_need = (size_t)ng * (size_t)cap_rows;
     if (!ensure_dev(q, st->ap, st->ap_cap, ap_need)) return false;
@@ -665,6 +714,8 @@ bool moe_dpas_ocl_gate_up_layer_launch(sycl::queue &q, const uint8_t *bank_g, si
     int32_t *h_te = st->p4.te, *h_tap = st->p4.tap, *h_tor = st->p4.tor, *h_tv = st->p4.tv;
     const int32_t *offd = off_dev, *paird = pair_dev;
     const int topk = top_k, npx = np, mode_ = mode, nE_ = nE;
+    const int ctile = cold_tile, htile = hot_tile;
+    const int u4hotmin = 32; // unused single-bucket mode; kept for the split branch
 
     // Build per-layer expert/tile plan on device: one 256-thread workgroup,
     // thread e owns expert e; prefix sums serial on thread 0 (<256 entries).
@@ -686,10 +737,10 @@ bool moe_dpas_ocl_gate_up_layer_launch(sycl::queue &q, const uint8_t *bank_g, si
                 pe = p1 - p0;
                 pad = (pe + 7) & ~7;
                 if (pe > 0) {
-                    if (mode_ == 1) nc = (pe + 15) / 16;
-                    else if (mode_ == 2) nh = (pe + 31) / 32;
-                    else if (pe >= 32) nh = (pe + 31) / 32;
-                    else nc = (pe + 15) / 16;
+                    if (mode_ == 1) nc = (pe + ctile - 1) / ctile;
+                    else if (mode_ == 2) nh = (pe + htile - 1) / htile;
+                    else if (pe >= u4hotmin) nh = (pe + htile - 1) / htile;
+                    else nc = (pe + ctile - 1) / ctile;
                 }
             }
             lpe[tid] = pe;
@@ -733,18 +784,18 @@ bool moe_dpas_ocl_gate_up_layer_launch(sycl::queue &q, const uint8_t *bank_g, si
                     int t = lhoff[tid];
                     for (int rt = 0; rt < ntl; rt++, t++) {
                         h_te[t] = tid;
-                        h_tap[t] = ap0 + rt * 32;
-                        h_tor[t] = p0 + rt * 32;
-                        h_tv[t] = std::min(32, pe - rt * 32);
+                        h_tap[t] = ap0 + rt * htile;
+                        h_tor[t] = p0 + rt * htile;
+                        h_tv[t] = std::min(htile, pe - rt * htile);
                     }
                 } else if (lntc[tid] > 0) {
                     const int ntl = lntc[tid];
                     int t = lcoff[tid];
                     for (int rt = 0; rt < ntl; rt++, t++) {
                         c_te[t] = tid;
-                        c_tap[t] = ap0 + rt * 16;
-                        c_tor[t] = p0 + rt * 16;
-                        c_tv[t] = std::min(16, pe - rt * 16);
+                        c_tap[t] = ap0 + rt * ctile;
+                        c_tor[t] = p0 + rt * ctile;
+                        c_tv[t] = std::min(ctile, pe - rt * ctile);
                     }
                 }
             }
@@ -760,62 +811,86 @@ bool moe_dpas_ocl_gate_up_layer_launch(sycl::queue &q, const uint8_t *bank_g, si
     float *ax_d = st->axT;
     const int K_ = K, ng_ = ng, MsMax = cap_rows;
     // Pack AP and (for the first ng y-slices) asaT/axT in one launch.
-    q.parallel_for(sycl::range<2>((size_t)((MsMax + 3) / 4), (size_t)(K_ / 4)), [=](sycl::id<2> id) {
+    q.parallel_for(sycl::range<2>((size_t)((MsMax + 3) / 4), (size_t)(K_ / 16)), [=](sycl::id<2> id) {
         const int Ms = cfg_c[0];
         const int ap0 = (int)id[0] * 4;
         if (ap0 >= Ms) return;
-        const int k4 = (int)id[1];
+        const int k4b = (int)id[1] * 4;
         int srow[4];
 #pragma unroll
         for (int r = 0; r < 4; r++) {
             const int ap = ap0 + r;
             srow[r] = (ap < Ms) ? src_row[ap] : -1;
         }
-        uint32_t v[4];
+        sycl::uint4 v[4];
 #pragma unroll
         for (int r = 0; r < 4; r++) {
-            uint32_t val = 0;
             if (srow[r] >= 0)
-                val = *reinterpret_cast<const uint32_t *>(
-                    src_xq + (size_t)srow[r] * (size_t)K_ + (size_t)k4 * 4);
-            v[r] = val;
+                v[r] = *reinterpret_cast<const sycl::uint4 *>(
+                    reinterpret_cast<const uint8_t *>(src_xq) +
+                    (size_t)srow[r] * (size_t)K_ + (size_t)k4b * 4);
+            else
+                v[r] = sycl::uint4(0, 0, 0, 0);
         }
-        if (ap0 + 4 <= Ms) {
-            *reinterpret_cast<sycl::uint4 *>(
-                ap_d + ((size_t)k4 * (size_t)Ms + (size_t)ap0) * 4) =
-                sycl::uint4(v[0], v[1], v[2], v[3]);
-        } else {
-            for (int r = 0; r < 4; r++) {
-                const int ap = ap0 + r;
-                if (ap < Ms)
-                    *reinterpret_cast<uint32_t *>(
-                        ap_d + ((size_t)k4 * (size_t)Ms + (size_t)ap) * 4) = v[r];
-            }
-        }
-        if (k4 < ng_) {
-            float av[4], xv[4];
+        const uint32_t vv[4][4] = {{v[0].x(), v[0].y(), v[0].z(), v[0].w()},
+                                   {v[1].x(), v[1].y(), v[1].z(), v[1].w()},
+                                   {v[2].x(), v[2].y(), v[2].z(), v[2].w()},
+                                   {v[3].x(), v[3].y(), v[3].z(), v[3].w()}};
 #pragma unroll
-            for (int r = 0; r < 4; r++) {
-                float a = 0.f, x = 0.f;
-                if (srow[r] >= 0) {
-                    a = (float)(reinterpret_cast<const sycl::half *>(src_asa)[
-                        (size_t)srow[r] * ng_ + k4]);
-                    x = a * src_xs[(size_t)srow[r] * ng_ + k4];
-                }
-                av[r] = a;
-                xv[r] = x;
-            }
+        for (int g4 = 0; g4 < 4; g4++) {
+            const int k4 = k4b + g4;
+            if (k4 >= K_ / 4) break;
             if (ap0 + 4 <= Ms) {
-                *reinterpret_cast<sycl::float4 *>(asa_d + (size_t)k4 * (size_t)Ms + (size_t)ap0) =
-                    sycl::float4(av[0], av[1], av[2], av[3]);
-                *reinterpret_cast<sycl::float4 *>(ax_d + (size_t)k4 * (size_t)Ms + (size_t)ap0) =
-                    sycl::float4(xv[0], xv[1], xv[2], xv[3]);
+                *reinterpret_cast<sycl::uint4 *>(
+                    ap_d + ((size_t)k4 * (size_t)Ms + (size_t)ap0) * 4) =
+                    sycl::uint4(vv[0][g4], vv[1][g4], vv[2][g4], vv[3][g4]);
             } else {
                 for (int r = 0; r < 4; r++) {
                     const int ap = ap0 + r;
-                    if (ap < Ms) {
-                        asa_d[(size_t)k4 * (size_t)Ms + (size_t)ap] = av[r];
-                        ax_d[(size_t)k4 * (size_t)Ms + (size_t)ap] = xv[r];
+                    if (ap < Ms)
+                        *reinterpret_cast<uint32_t *>(
+                            ap_d + ((size_t)k4 * (size_t)Ms + (size_t)ap) * 4) = vv[r][g4];
+                }
+            }
+        }
+        if (k4b < ng_) {
+            float av[4][4], xv[4][4];
+#pragma unroll
+            for (int r = 0; r < 4; r++) {
+                for (int g4 = 0; g4 < 4; g4++) { av[r][g4] = 0.f; xv[r][g4] = 0.f; }
+                if (srow[r] >= 0) {
+                    const sycl::half4 ha = *reinterpret_cast<const sycl::half4 *>(
+                        reinterpret_cast<const sycl::half *>(src_asa) +
+                        (size_t)srow[r] * (size_t)ng_ + (size_t)k4b);
+                    const sycl::float4 xf = *reinterpret_cast<const sycl::float4 *>(
+                        src_xs + (size_t)srow[r] * (size_t)ng_ + (size_t)k4b);
+                    const float haf[4] = {(float)ha.x(), (float)ha.y(), (float)ha.z(), (float)ha.w()};
+                    const float xff[4] = {xf.x(), xf.y(), xf.z(), xf.w()};
+#pragma unroll
+                    for (int g4 = 0; g4 < 4; g4++) {
+                        av[r][g4] = haf[g4];
+                        xv[r][g4] = haf[g4] * xff[g4];
+                    }
+                }
+            }
+#pragma unroll
+            for (int g4 = 0; g4 < 4; g4++) {
+                const int k4 = k4b + g4;
+                if (k4 >= ng_) break;
+                if (ap0 + 4 <= Ms) {
+                    *reinterpret_cast<sycl::float4 *>(
+                        asa_d + (size_t)k4 * (size_t)Ms + (size_t)ap0) =
+                        sycl::float4(av[0][g4], av[1][g4], av[2][g4], av[3][g4]);
+                    *reinterpret_cast<sycl::float4 *>(
+                        ax_d + (size_t)k4 * (size_t)Ms + (size_t)ap0) =
+                        sycl::float4(xv[0][g4], xv[1][g4], xv[2][g4], xv[3][g4]);
+                } else {
+                    for (int r = 0; r < 4; r++) {
+                        const int ap = ap0 + r;
+                        if (ap < Ms) {
+                            asa_d[(size_t)k4 * (size_t)Ms + (size_t)ap] = av[r][g4];
+                            ax_d[(size_t)k4 * (size_t)Ms + (size_t)ap] = xv[r][g4];
+                        }
                     }
                 }
             }
@@ -823,12 +898,15 @@ bool moe_dpas_ocl_gate_up_layer_launch(sycl::queue &q, const uint8_t *bank_g, si
     });
     if (!q.is_in_order()) q.wait();
 
+    const int nx_cold = N2 / (cold->nt * 8), nx_hot = N2 / (hot->nt * 8);
+    if ((mode != 2 && (N2 % (cold->nt * 8)) != 0) || (mode != 1 && (N2 % (hot->nt * 8)) != 0))
+        return false;
     try {
         if (mode != 2)
-            submit_plan(q, *cold, st->p2, cfg_c, max_tc, nx, bank_g, (uint64_t)gp, st->ap,
+            submit_plan(q, *cold, st->p2, cfg_c, max_tc, nx_cold, bank_g, (uint64_t)gp, st->ap,
                         st->asaT, st->axT, gu, K, N2, ng);
         if (mode != 1)
-            submit_plan(q, *hot, st->p4, cfg_h, max_th, nx, bank_g, (uint64_t)gp, st->ap,
+            submit_plan(q, *hot, st->p4, cfg_h, max_th, nx_hot, bank_g, (uint64_t)gp, st->ap,
                         st->asaT, st->axT, gu, K, N2, ng);
     } catch (const std::exception &e) {
         si::logf("[dpas-ocl] launch failed: %s - fallback\n", e.what());
@@ -840,19 +918,42 @@ bool moe_dpas_ocl_gate_up_layer_launch(sycl::queue &q, const uint8_t *bank_g, si
     const int32_t *pair_d = pair_dev;
     const int N_ = N, N2_ = N2, hs = h_stride;
     const int rgroups = (np + 7) / 8;
-    q.parallel_for(sycl::range<2>((size_t)rgroups, (size_t)N_), [=](sycl::id<2> id) {
-        const int r0 = (int)id[0] * 8;
-        const int c = (int)id[1];
+    if ((hs % 4) == 0 && (N2_ % 4) == 0 && (N_ % 4) == 0) {
+        q.parallel_for(sycl::range<2>((size_t)rgroups, (size_t)(N_ / 4)), [=](sycl::id<2> id) {
+            const int r0 = (int)id[0] * 8;
+            const int c4 = (int)id[1] * 4;
 #pragma unroll
-        for (int r = 0; r < 8; r++) {
-            const int row = r0 + r;
-            if (row >= np) break;
-            const int pid = pair_d[row];
-            const float gv = gu_d[(size_t)row * (size_t)N2_ + c];
-            const float uv = gu_d[(size_t)row * (size_t)N2_ + N_ + c];
-            h[(size_t)pid * (size_t)hs + c] = (gv / (1.f + sycl::exp(-gv))) * uv;
-        }
-    });
+            for (int r = 0; r < 8; r++) {
+                const int row = r0 + r;
+                if (row >= np) break;
+                const int pid = pair_d[row];
+                const sycl::float4 gv = *reinterpret_cast<const sycl::float4 *>(
+                    gu_d + (size_t)row * (size_t)N2_ + c4);
+                const sycl::float4 uv = *reinterpret_cast<const sycl::float4 *>(
+                    gu_d + (size_t)row * (size_t)N2_ + N_ + c4);
+                sycl::float4 o;
+                o.x() = (gv.x() / (1.f + sycl::exp(-gv.x()))) * uv.x();
+                o.y() = (gv.y() / (1.f + sycl::exp(-gv.y()))) * uv.y();
+                o.z() = (gv.z() / (1.f + sycl::exp(-gv.z()))) * uv.z();
+                o.w() = (gv.w() / (1.f + sycl::exp(-gv.w()))) * uv.w();
+                *reinterpret_cast<sycl::float4 *>(h + (size_t)pid * (size_t)hs + c4) = o;
+            }
+        });
+    } else {
+        q.parallel_for(sycl::range<2>((size_t)rgroups, (size_t)N_), [=](sycl::id<2> id) {
+            const int r0 = (int)id[0] * 8;
+            const int c = (int)id[1];
+#pragma unroll
+            for (int r = 0; r < 8; r++) {
+                const int row = r0 + r;
+                if (row >= np) break;
+                const int pid = pair_d[row];
+                const float gv = gu_d[(size_t)row * (size_t)N2_ + c];
+                const float uv = gu_d[(size_t)row * (size_t)N2_ + N_ + c];
+                h[(size_t)pid * (size_t)hs + c] = (gv / (1.f + sycl::exp(-gv))) * uv;
+            }
+        });
+    }
     return true;
 }
 

@@ -20,31 +20,54 @@
 #ifndef QTYPE
 #define QTYPE 5
 #endif
+#ifndef PRELOAD_HDR
+#define PRELOAD_HDR 1
+#endif
+#ifndef NOROWP
+#define NOROWP 0
+#endif
+#ifndef PRELOAD_QH
+#define PRELOAD_QH 1
+#endif
 
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
 
 static inline void q5_scale_min(uint s0, uint s1, uint s2, int sb, int* sc8, int* mi8) {
-  const ulong lo = (ulong)s0 | ((ulong)s1 << 32);
-  const uint qsb = (uint)((lo >> (8 * sb)) & 0xFFUL);
-  const uint qs4 = (sb < 4) ? (uint)((lo >> (8 * (sb + 4))) & 0xFFUL)
-                            : ((s2 >> (8 * (sb - 4))) & 0xFFU);
+  const int sh = (sb & 3) * 8;
   if (sb < 4) {
-    *sc8 = (int)(qsb & 63U);
-    *mi8 = (int)(qs4 & 63U);
+    *sc8 = (int)((s0 >> sh) & 63U);
+    *mi8 = (int)((s1 >> sh) & 63U);
   } else {
-    const uint qm4 = (uint)((lo >> (8 * (sb - 4))) & 0xFFUL);
+    const uint qsb = (s1 >> sh) & 0xFFU;
+    const uint qs4 = (s2 >> sh) & 0xFFU;
+    const uint qm4 = (s0 >> sh) & 0xFFU;
     *sc8 = (int)((qs4 & 0xFU) | ((qm4 >> 6) << 4));
     *mi8 = (int)((qs4 >> 4) | ((qsb >> 6) << 4));
   }
 }
 
 static inline uint4 raw_load16(const __global uchar* p) {
+  const __global ushort* h = (const __global ushort*)p;
+  const ushort4 a = vload4(0, h);
+  const ushort4 b = vload4(0, h + 4);
   uint4 v;
-  v.x = as_uint(vload4(0, p));
-  v.y = as_uint(vload4(0, p + 4));
-  v.z = as_uint(vload4(0, p + 8));
-  v.w = as_uint(vload4(0, p + 12));
+  v.x = (uint)a.x | ((uint)a.y << 16);
+  v.y = (uint)a.z | ((uint)a.w << 16);
+  v.z = (uint)b.x | ((uint)b.y << 16);
+  v.w = (uint)b.z | ((uint)b.w << 16);
   return v;
+}
+
+static inline const __global uchar* raw_col_ptr(const __global uchar* bank,
+    const __global uchar* bank_b, unsigned long pstride, unsigned long pstride_b,
+    int e, int row_bytes, int n0, int l, int N, int N2, int j) {
+  const int n = n0 + j * 8 + l;
+  const int nn = (n < N2) ? n : (N2 - 1);
+  const int hi = (nn >= N);
+  const __global uchar* base = (hi && bank_b) ? bank_b : bank;
+  const unsigned long stride = (hi && bank_b) ? pstride_b : pstride;
+  const int col = hi ? (nn - N) : nn;
+  return base + (long)e * (long)stride + (long)col * (long)row_bytes;
 }
 
 __attribute__((intel_reqd_sub_group_size(8)))
@@ -82,17 +105,15 @@ __kernel void gemm_raw_kq(
   const int row_bytes = (K / 256) * (QTYPE == 5 ? 176 : 210);
   const int8 zero8 = (int8)0;
 
+#if NOROWP == 0
   const __global uchar* rowp[NT];
 #pragma unroll
-  for (int j = 0; j < NT; j++) {
-    const int n = n0 + j * 8 + l;
-    const int nn = (n < N2) ? n : (N2 - 1);
-    const int hi = (nn >= N);
-    const __global uchar* base = (hi && bank_b) ? bank_b : bank;
-    const unsigned long stride = (hi && bank_b) ? pstride_b : pstride;
-    const int col = hi ? (nn - N) : nn;
-    rowp[j] = base + (long)e * (long)stride + (long)col * (long)row_bytes;
-  }
+  for (int j = 0; j < NT; j++)
+    rowp[j] = raw_col_ptr(bank, bank_b, pstride, pstride_b, e, row_bytes, n0, l, N, N2, j);
+#define RAWP(J) rowp[(J)]
+#else
+#define RAWP(J) raw_col_ptr(bank, bank_b, pstride, pstride_b, e, row_bytes, n0, l, N, N2, (J))
+#endif
 
   float8 acc[MT][NT];
 #pragma unroll
@@ -102,18 +123,23 @@ __kernel void gemm_raw_kq(
 
   const int nblk = K / 256;
 #if QTYPE == 5
-  uint4 hdr5[NT], qhl5[NT], qhh5[NT];
+  uint4 qhl5[NT], qhh5[NT];
+#if PRELOAD_HDR
+  uint4 hdr5[NT];
   float d5[NT], dm5[NT];
+#endif
   for (int blk = 0; blk < nblk; blk++) {
 #pragma unroll
     for (int j = 0; j < NT; j++) {
-      const __global uchar* blkptr = rowp[j] + (long)blk * 176;
-      hdr5[j] = *((const __global uint4*)blkptr);
+      const __global uchar* blkptr = RAWP(j) + (long)blk * 176;
       qhl5[j] = *((const __global uint4*)(blkptr + 16));
       qhh5[j] = *((const __global uint4*)(blkptr + 32));
+#if PRELOAD_HDR
+      hdr5[j] = *((const __global uint4*)blkptr);
       const __global half* hp = (const __global half*)blkptr;
       d5[j] = (float)hp[0];
       dm5[j] = (float)hp[1];
+#endif
     }
     for (int sb = 0; sb < 8; sb++) {
       const int g = blk * 8 + sb;
@@ -121,11 +147,19 @@ __kernel void gemm_raw_kq(
       float stv[NT], ofv[NT];
 #pragma unroll
       for (int j = 0; j < NT; j++) {
-        const __global uchar* blkptr = rowp[j] + (long)blk * 176;
+        const __global uchar* blkptr = RAWP(j) + (long)blk * 176;
         int sc8 = 0, mi8 = 0;
+#if PRELOAD_HDR
         q5_scale_min(hdr5[j].y, hdr5[j].z, hdr5[j].w, sb, &sc8, &mi8);
         stv[j] = d5[j] * (float)sc8;
         ofv[j] = -(dm5[j] * (float)mi8);
+#else
+        const uint4 hh = *((const __global uint4*)blkptr);
+        const __global half* hp = (const __global half*)blkptr;
+        q5_scale_min(hh.y, hh.z, hh.w, sb, &sc8, &mi8);
+        stv[j] = (float)hp[0] * (float)sc8;
+        ofv[j] = -((float)hp[1] * (float)mi8);
+#endif
         const int sh = (sb & 1) ? 4 : 0;
         uint w[8];
 #pragma unroll
@@ -170,18 +204,20 @@ __kernel void gemm_raw_kq(
   for (int blk = 0; blk < nblk; blk++) {
 #pragma unroll
     for (int j = 0; j < NT; j++) {
-      const __global uchar* blkptr = rowp[j] + (long)blk * 210;
+      const __global uchar* blkptr = RAWP(j) + (long)blk * 210;
       const __global half* hp = (const __global half*)(blkptr + 208);
       d6[j] = (float)*hp;
     }
     for (int hb = 0; hb < 2; hb++) {
+#if PRELOAD_QH
       uint4 qh0[NT], qh1[NT];
 #pragma unroll
       for (int j = 0; j < NT; j++) {
-        const __global uchar* blkptr = rowp[j] + (long)blk * 210;
+        const __global uchar* blkptr = RAWP(j) + (long)blk * 210;
         qh0[j] = raw_load16(blkptr + 128 + hb * 32);
         qh1[j] = raw_load16(blkptr + 128 + hb * 32 + 16);
       }
+#endif
       for (int sub = 0; sub < 4; sub++) {
         const int sb = hb * 4 + sub;
         const int g = blk * 8 + sb;
@@ -193,7 +229,7 @@ __kernel void gemm_raw_kq(
         float st0[NT], st1[NT];
 #pragma unroll
         for (int j = 0; j < NT; j++) {
-          const __global uchar* blkptr = rowp[j] + (long)blk * 210;
+          const __global uchar* blkptr = RAWP(j) + (long)blk * 210;
           const int sci0 = hb * 8 + 2 * sub;
           const int sc0b = (int)blkptr[192 + sci0];
           const int sc1b = (int)blkptr[192 + sci0 + 1];
@@ -205,7 +241,11 @@ __kernel void gemm_raw_kq(
 #pragma unroll
           for (int kh = 0; kh < 2; kh++) {
             const uint4 ql4 = raw_load16(blkptr + hb * 64 + ((sub & 1) ? 32 : 0) + kh * 16);
+#if PRELOAD_QH
             const uint4 qh4 = (kh == 0) ? qh0[j] : qh1[j];
+#else
+            const uint4 qh4 = raw_load16(blkptr + 128 + hb * 32 + kh * 16);
+#endif
             const uint qa[4] = {ql4.x, ql4.y, ql4.z, ql4.w};
             const uint ha[4] = {qh4.x, qh4.y, qh4.z, qh4.w};
 #pragma unroll
@@ -245,7 +285,6 @@ __kernel void gemm_raw_kq(
 
 #pragma unroll
   for (int i = 0; i < MT; i++) {
-    if (i * 8 >= valid) continue;
     if (i * 8 >= valid) continue;
     const int row = orow + i * 8;
     if (direct) {

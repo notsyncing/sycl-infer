@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstring>
 #include <vector>
+#include "common/env.h"
 #include "device/device_profile.h"
 #include "kernels.h"
 
@@ -565,6 +566,169 @@ static bool bench_raw_case(sycl::queue & q, const char * name, int qtype, bool g
     return true;
 }
 
+static bool bench_raw_hist(sycl::queue & q, const char * name, int qtype, bool gate_up,
+                           const std::vector<uint32_t> & hist, int l0, int l1, int K, int N) {
+    const int E = 256, N2 = gate_up ? 2 * N : N;
+    const int top_k = gate_up ? 8 : 0;
+    const int ng = K / 32;
+    const int rb = (K / 256) * (qtype == 5 ? 176 : 210);
+    const size_t plane = (size_t)N * (size_t)rb;
+    std::vector<uint8_t> bank_a, bank_b;
+    raw_init_bank(bank_a, qtype, E, N, K, gate_up ? 0x11111111u : 0x22222222u);
+    if (gate_up) raw_init_bank(bank_b, qtype, E, N, K, 0x33333333u);
+    const int np_max = 7936;
+    const int n_tok = gate_up ? np_max / top_k : np_max;
+    std::vector<int32_t> smap(E), pair_dev(np_max);
+    std::vector<int32_t> off_h(E + 1, 0);
+    for (int e = 0; e < E; e++) smap[e] = e;
+    for (int p = 0; p < np_max; p++) pair_dev[p] = (int32_t)(((long long)p * 17 + 3) % np_max);
+    std::vector<int8_t> xq((size_t)n_tok * K, 1);
+    std::vector<uint16_t> asa((size_t)n_tok * ng);
+    std::vector<float> xs((size_t)n_tok * ng);
+    uint32_t seed = 0x12345678u;
+    auto rnd = [&]() { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; return seed; };
+    for (size_t i = 0; i < xq.size(); i++) xq[i] = (int8_t)((int)(rnd() % 201) - 100);
+    for (int r = 0; r < n_tok; r++)
+        for (int g = 0; g < ng; g++) {
+            asa[(size_t)r * ng + g] = f2h(0.01f + 0.002f * (float)(rnd() % 20));
+            int s = 0;
+            for (int k = 0; k < 32; k++) s += xq[(size_t)r * K + g * 32 + k];
+            xs[(size_t)r * ng + g] = (float)s;
+        }
+    uint8_t * da = sycl::malloc_device<uint8_t>((size_t)E * plane, q);
+    uint8_t * db = sycl::malloc_device<uint8_t>((size_t)E * plane, q);
+    int32_t * doff = sycl::malloc_device<int32_t>(off_h.size(), q);
+    int32_t * dsm = sycl::malloc_device<int32_t>(smap.size(), q);
+    int32_t * dpair = sycl::malloc_device<int32_t>(pair_dev.size(), q);
+    int8_t * dxq = sycl::malloc_device<int8_t>(xq.size(), q);
+    uint16_t * dasa = sycl::malloc_device<uint16_t>(asa.size(), q);
+    float * dxs = sycl::malloc_device<float>(xs.size(), q);
+    float * dout = sycl::malloc_device<float>((size_t)np_max * N2, q);
+    float * dh = sycl::malloc_device<float>((size_t)np_max * N, q);
+    q.memcpy(da, bank_a.data(), bank_a.size());
+    if (gate_up) q.memcpy(db, bank_b.data(), bank_b.size());
+    q.memcpy(dsm, smap.data(), smap.size() * 4);
+    q.memcpy(dpair, pair_dev.data(), pair_dev.size() * 4);
+    q.memcpy(dxq, xq.data(), xq.size());
+    q.memcpy(dasa, asa.data(), asa.size() * 2);
+    q.memcpy(dxs, xs.data(), xs.size() * 4);
+    q.wait();
+    auto one_layer = [&](const uint32_t * row) -> bool {
+        off_h[0] = 0;
+        for (int e = 0; e < E; e++) off_h[e + 1] = off_h[e] + (int32_t)row[e];
+        const int np = off_h[E];
+        q.memcpy(doff, off_h.data(), off_h.size() * 4);
+        if (gate_up)
+            return si::moe_dpas_ocl_gate_up_q5_layer_launch(
+                    q, da, plane, db, plane, dsm, doff, E, dpair, dxq, dasa, dxs, dout, dh, N,
+                    np + 512, K, N, np, top_k);
+        if (qtype == 5)
+            return si::moe_dpas_ocl_down_q5_layer_launch(q, da, plane, dsm, doff, E, dpair, dxq,
+                                                         dasa, dxs, dout, N, np + 512, K, N, np);
+        return si::moe_dpas_ocl_down_q6_layer_launch(q, da, plane, dsm, doff, E, dpair, dxq,
+                                                     dasa, dxs, dout, N, np + 512, K, N, np);
+    };
+    // One warm pass over all layers, then one timed pass.
+    for (int il = l0; il < l1; il++) {
+        if (!one_layer(&hist[(size_t)il * E])) { std::printf("hist %s DECLINED\n", name); return false; }
+    }
+    q.wait();
+    auto t0 = std::chrono::steady_clock::now();
+    for (int il = l0; il < l1; il++) {
+        if (!one_layer(&hist[(size_t)il * E])) return false;
+    }
+    q.wait();
+    auto t1 = std::chrono::steady_clock::now();
+    const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    double macs = 0.0;
+    for (int il = l0; il < l1; il++) {
+        int np = 0;
+        for (int e = 0; e < E; e++) np += (int)hist[(size_t)il * E + e];
+        macs += (double)np * (double)K * (double)N2;
+    }
+    std::printf("hist %-8s q%d L%d-%d: %7.2f ms total, %.2f ms/layer, %.2f T-MAC/s\n",
+                name, qtype, l0, l1 - 1, ms, ms / (l1 - l0), macs / (ms * 1e-3) / 1e12);
+    sycl::free(da, q); sycl::free(db, q); sycl::free(doff, q); sycl::free(dsm, q);
+    sycl::free(dpair, q); sycl::free(dxq, q); sycl::free(dasa, q); sycl::free(dxs, q);
+    sycl::free(dout, q); sycl::free(dh, q);
+    return true;
+}
+
+static bool bench_u4_hist(sycl::queue & q, const char * name, bool cb4,
+                           const std::vector<uint32_t> & hist, int l0, int l1) {
+    const int E = 256, K = 2048, N = 512, N2 = 2 * N, ng = K / 32, top_k = 8;
+    const int np_max = 7936, n_tok = np_max / top_k;
+    const size_t vb = (size_t)N2 * (K / 2), sb = (size_t)ng * N2 * 2, gp = vb + 2 * sb;
+    std::vector<uint8_t> bank((size_t)E * gp);
+    for (size_t i = 0; i < bank.size(); i++) bank[i] = (uint8_t)((i * 37u + (i >> 8) * 11u + 7u) & 0xffu);
+    for (int e = 0; e < E; e++) {
+        uint16_t *scp = (uint16_t *)(bank.data() + (size_t)e * gp + vb);
+        uint16_t *ofp = (uint16_t *)(bank.data() + (size_t)e * gp + vb + sb);
+        for (int g = 0; g < ng; g++)
+            for (int n = 0; n < N2; n++) {
+                scp[(size_t)g * N2 + n] = f2h(0.01f + 0.002f * (float)((e * 3 + g * 5 + n * 7) % 23));
+                ofp[(size_t)g * N2 + n] = cb4 ? 0 : f2h(-0.004f + 0.0004f * (float)((e + g * 2 + n * 13) % 21));
+            }
+    }
+    std::vector<int8_t> xq((size_t)n_tok * K, 1);
+    uint32_t seed = 0x12345678u;
+    auto rnd = [&]() { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; return seed; };
+    for (size_t i = 0; i < xq.size(); i++) xq[i] = (int8_t)((int)(rnd() % 201) - 100);
+    std::vector<uint16_t> asa((size_t)n_tok * ng);
+    std::vector<float> xs((size_t)n_tok * ng);
+    for (int r = 0; r < n_tok; r++)
+        for (int g = 0; g < ng; g++) {
+            asa[(size_t)r * ng + g] = f2h(0.01f + 0.002f * (float)(rnd() % 20));
+            int sum = 0;
+            for (int k = 0; k < 32; k++) sum += xq[(size_t)r * K + g * 32 + k];
+            xs[(size_t)r * ng + g] = (float)sum;
+        }
+    std::vector<int32_t> pair_dev(np_max), off_h(E + 1, 0);
+    for (int p = 0; p < np_max; p++) pair_dev[p] = (int32_t)(((long long)p * 17 + 3) % np_max);
+    uint8_t *dbank = sycl::malloc_device<uint8_t>((size_t)E * gp, q);
+    int32_t *doff = sycl::malloc_device<int32_t>(off_h.size(), q);
+    int8_t *dxq = sycl::malloc_device<int8_t>(xq.size(), q);
+    uint16_t *dasa = sycl::malloc_device<uint16_t>(asa.size(), q);
+    float *dxs = sycl::malloc_device<float>(xs.size(), q);
+    int32_t *dpair = sycl::malloc_device<int32_t>(pair_dev.size(), q);
+    float *dgu = sycl::malloc_device<float>((size_t)np_max * N2, q);
+    float *dh = sycl::malloc_device<float>((size_t)np_max * N, q);
+    q.memcpy(dbank, bank.data(), bank.size());
+    q.memcpy(dxq, xq.data(), xq.size());
+    q.memcpy(dasa, asa.data(), asa.size() * 2);
+    q.memcpy(dxs, xs.data(), xs.size() * 4);
+    q.memcpy(dpair, pair_dev.data(), pair_dev.size() * 4);
+    q.wait();
+    auto one_layer = [&](const uint32_t * row) -> bool {
+        off_h[0] = 0;
+        for (int e = 0; e < E; e++) off_h[e + 1] = off_h[e] + (int32_t)row[e];
+        const int np = off_h[E];
+        q.memcpy(doff, off_h.data(), off_h.size() * 4);
+        return si::moe_dpas_ocl_gate_up_layer_launch(q, dbank, gp, doff, E, dpair, dxq, dasa, dxs,
+                                                     dgu, dh, N, np + 512, K, N, np, top_k, cb4);
+    };
+    for (int il = l0; il < l1; il++) {
+        if (!one_layer(&hist[(size_t)il * E])) { std::printf("hist %s DECLINED\n", name); return false; }
+    }
+    q.wait();
+    auto t0 = std::chrono::steady_clock::now();
+    for (int il = l0; il < l1; il++) if (!one_layer(&hist[(size_t)il * E])) return false;
+    q.wait();
+    auto t1 = std::chrono::steady_clock::now();
+    const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    double macs = 0.0;
+    for (int il = l0; il < l1; il++) {
+        int np = 0;
+        for (int e = 0; e < E; e++) np += (int)hist[(size_t)il * E + e];
+        macs += (double)np * (double)K * (double)N2;
+    }
+    std::printf("hist %-8s cb4=%d L%d-%d: %6.2f ms total, %.2f ms/layer, %.2f T-MAC/s\n", name,
+                (int)cb4, l0, l1 - 1, ms, ms / (l1 - l0), macs / (ms * 1e-3) / 1e12);
+    sycl::free(dbank, q); sycl::free(doff, q); sycl::free(dxq, q); sycl::free(dasa, q);
+    sycl::free(dxs, q); sycl::free(dpair, q); sycl::free(dgu, q); sycl::free(dh, q);
+    return true;
+}
+
 int main(int argc, char **argv) {
     sycl::queue q{sycl::gpu_selector_v};
     std::printf("test_moe_dpas_ocl dev=%s key=%s\n",
@@ -575,6 +739,24 @@ int main(int argc, char **argv) {
         return 0;
     }
     const bool bench = argc > 1 && std::strcmp(argv[1], "--bench") == 0;
+    const char *hpath = si::env::str("PF_Q4_BENCH_HIST");
+    if (bench && hpath) {
+        FILE *f = std::fopen(hpath, "rb");
+        if (!f) { std::printf("cannot open hist %s\n", hpath); return 2; }
+        std::vector<uint32_t> hist(40 * 256);
+        const size_t got = std::fread(hist.data(), 4, hist.size(), f);
+        std::fclose(f);
+        if (got != hist.size()) { std::printf("short hist\n"); return 2; }
+        bool ok = true;
+        ok = ok && bench_u4_hist(q, "u4_gu", false, hist, 8, 32);
+        ok = ok && bench_u4_hist(q, "cb4_gu", true, hist, 0, 8);
+        ok = ok && bench_raw_hist(q, "q5_gu", 5, true, hist, 32, 40, 2048, 512);
+        ok = ok && bench_raw_hist(q, "q5_dn", 5, false, hist, 0, 32, 512, 2048);
+        ok = ok && bench_raw_hist(q, "q6_dn", 6, false, hist, 32, 40, 512, 2048);
+        si::moe_dpas_ocl_release(q);
+        q.wait();
+        return ok ? 0 : 2;
+    }
     if (bench) {
         const int K = 2048, N = 512, E = 256;
         std::vector<int> u16(E, 16), u32(E, 32), route(E, 1);

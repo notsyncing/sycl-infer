@@ -196,6 +196,7 @@ endforeach()
 set(DPAS_RAW_OCL_SRC "${CMAKE_SOURCE_DIR}/src/backend/gpu/kernels/moe_dpas_raw_ocl.cl")
 set(DPAS_RAW_OCL_NAMES q5_mt2 q5_mt8 q6_mt2 q6_mt8)
 foreach(v IN ITEMS ${DPAS_RAW_OCL_NAMES})
+    set(DPAS_RAW_FLAGS "")
     if(v STREQUAL "q5_mt2")
         set(DPAS_RAW_QTYPE 5)
         set(DPAS_RAW_MT 2)
@@ -212,6 +213,7 @@ foreach(v IN ITEMS ${DPAS_RAW_OCL_NAMES})
         set(DPAS_RAW_QTYPE 6)
         set(DPAS_RAW_MT 8)
         set(DPAS_RAW_NT 2)
+        set(DPAS_RAW_FLAGS "-DNOROWP=1")
     endif()
     set(DPAS_RAW_OCL_HDR "${CMAKE_CURRENT_BINARY_DIR}/moe_dpas_raw_ocl_zebin_${v}.h")
     list(APPEND DPAS_OCL_HEADERS "${DPAS_RAW_OCL_HDR}")
@@ -220,7 +222,7 @@ foreach(v IN ITEMS ${DPAS_RAW_OCL_NAMES})
         add_custom_command(OUTPUT "${DPAS_RAW_OCL_HDR}"
             COMMAND ${CMAKE_COMMAND} -E make_directory "${DPAS_RAW_OCL_DIR}"
             COMMAND "${OCLOC_EXECUTABLE}" compile -file "${DPAS_RAW_OCL_SRC}" -device acm-g10
-                    -options "-cl-intel-256-GRF-per-thread -cl-mad-enable -DMT=${DPAS_RAW_MT} -DNT=${DPAS_RAW_NT} -DQTYPE=${DPAS_RAW_QTYPE}"
+                    -options "-cl-intel-256-GRF-per-thread -cl-mad-enable -DMT=${DPAS_RAW_MT} -DNT=${DPAS_RAW_NT} -DQTYPE=${DPAS_RAW_QTYPE} ${DPAS_RAW_FLAGS}"
                     -out_dir "${DPAS_RAW_OCL_DIR}"
             COMMAND ${CMAKE_COMMAND} "-DIN=${DPAS_RAW_OCL_DIR}/moe_dpas_raw_ocl_dg2.bin"
                     "-DOUT=${DPAS_RAW_OCL_HDR}" "-DNS=moe_dpas_raw_ocl_zebin_${v}" "-P" "${DPAS_OCL_EMBED}"

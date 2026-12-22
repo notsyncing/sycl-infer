@@ -2424,8 +2424,9 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
     // skips the store and the fused norm/inject/mix recomputes xn from the
     // residual + norm weights + bit-identical RMS scales.
     auto hc_pf_geom = [&](int d) {
-        return hc_pf_c && !is_cpu(d) && mode == 2 && n_tok > 1 && !q4x_.q4_verify_on_ && !cap && hc == 4
-               && n_embd == 2048 && q4_hp(hp).hc_low_rank == 256 && hc_dim == 8192;
+        return hc_pf_c && !is_cpu(d) && (mode == 2 || (mode == 1 && n_tok > 1)) && n_tok > 1
+               && !q4x_.q4_verify_on_ && !cap && hc == 4 && n_embd == 2048 && q4_hp(hp).hc_low_rank == 256
+               && hc_dim == 8192;
     };
     auto hc_mix = [&](int d, const hc_wt & H, float *& inject, hc_ph & ph, bool xn_ready,
                       const float * inj_f32, const uint16_t * down_sc_t, int wslot) {
