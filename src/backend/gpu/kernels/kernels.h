@@ -492,6 +492,19 @@ bool attn_xmx_launch(sycl::queue & q, const float * qbuf, const float * gate, co
                      float * partials, const int32_t * tables, int n_head, int n_head_kv, int head_dim, int n_splits,
                      const step_info * info, float scale, int max_blocks, int n_rows, int n_real, float * out,
                      const void * kscales, const void * vscales, const step_info * info_host = nullptr);
+
+// f16 DPAS/XMX attention (PF_ATTN_XMX_F16): A770 f16 paged KV, f32 accumulate.
+bool attn_xmx_f16_launch(sycl::queue & q, const float * qbuf, const float * gate, const void * kpool,
+                         const void * vpool, float * partials, const int32_t * tables, int n_head, int n_head_kv,
+                         int head_dim, int n_splits, const step_info * info, float scale, int max_blocks, int n_rows,
+                         int n_real, float * out, const void * kscales, const void * vscales,
+                         const step_info * info_host = nullptr);
+// Sparse QSA prefill variant (PF_QSA_XMX_F16): dense masked DPAS GEMM over all
+// key positions up to max_nkv with a per-row selected-key bitset; writes attn_out.
+bool qsa_attn_xmx_f16_sparse_launch(sycl::queue & q, const float * qbuf, const float * gate, const void * kpool,
+                                    const void * vpool, float * out, const int32_t * src_table, const int32_t * sel,
+                                    const int32_t * counts, int row_stride, int n_head, int n_head_kv, int head_dim,
+                                    int n_rows, float scale, int max_nkv);
 void conv_l2_launch(sycl::queue & q, const float * qkv_raw, float * conv_state, const float * conv_w, float * conv_out,
                     const step_info * info, int conv_dim, int kernel_size, int head_k_dim, int n_k_heads, float eps,
                     int n_rows, int n_real, int row0 = 0, int tpb_arg = -1, bool cross_row = false);

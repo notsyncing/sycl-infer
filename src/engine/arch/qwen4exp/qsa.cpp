@@ -47,6 +47,8 @@
 #include "backend/gpu/kernels/kv_type.h"
 #include "device/device_profile.h"
 
+namespace { thread_local int g_qsa_prefill_maxnkv = 0; }
+
 namespace si {
 
 namespace {
@@ -1537,6 +1539,31 @@ void engine::qsa_devattn_prefill_run_dev(int a, int dev, int n_tok, int slot, co
     const bool direct_ok = si::env::i32("PF_QSA_DIRECT", 1) != 0 && hd == 256
                            && kv_k_dtype() == kv_v_dtype()
                            && (kv_k_dtype() == kv_dtype_t::f16 || kv_k_dtype() == kv_dtype_t::i8);
+    // PF_QSA_XMX_F16: dense-masked f16 DPAS sparse attention (whole chunk, no
+    // per-wave partials/sinfo/combine).  Non-staged per-layer selection keeps
+    // the whole chunk's sel/counts; fall back to the direct/flat path when
+    // disabled, unsupported, or the context bound is too large for dense
+    // masking.  Keys not selected for a row are masked in the f32 softmax.
+    if (si::env::i32("PF_QSA_XMX_F16", 1) > 0 && !q4x_.qsa.pf_staged) {
+        int key_bound = max_blocks * kBlockSize;
+        if (g_qsa_prefill_maxnkv > 0 && g_qsa_prefill_maxnkv < key_bound) {
+            key_bound = g_qsa_prefill_maxnkv;
+        }
+        const int max_bound = si::env::i32("PF_QSA_XMX_F16_MAXKEYS", 8192);
+        if (key_bound > 0 && key_bound <= max_bound && hd == 256 && n_tok > 0) {
+            const int nh = hp.n_head, nkv = hp.n_head_kv;
+            const float * qb = qbuf;
+            float * ao = attn_out;
+            const int32_t * tab = d_tables + (size_t)slot * max_blocks;
+            if (qsa_attn_xmx_f16_sparse_launch(q, qb, qb, kp, vp, ao, tab, d.dsel, d.dcounts, d.cap_keys, nh, nkv,
+                                               hd, n_tok, hp.attn_scale, key_bound)) {
+                if (si::env::flag("PF_Q4_QSADBG")) {
+                    si::logf("[qsa] devattn prefill(dev-sel) xmx-f16 n_tok=%d bound=%d\n", n_tok, key_bound);
+                }
+                return;
+            }
+        }
+    }
     // PF_QSA_FLAT=1: whole-chunk direct+flat-combine waves.  The direct kernel
     // takes n_rows beyond kMaxB, and attn_combine_flat_launch needs no
     // step_info, so sinfo launches disappear and the wave size is bounded only
@@ -2103,6 +2130,7 @@ bool engine::qsa_attention(int a, const layer_t & L, int dev, int n_tok, const s
             // Rows with pool count <= n_pool_max are dense-equivalent (topk
             // selects every key without reading scores); skip scoring them.
             const int dense_prefix = std::max(0, std::min(n_tok, (n_pool_max + 1) * kp - 1 - pos0));
+            g_qsa_prefill_maxnkv = pos0 + n_tok;
             const bool staged = q4x_.qsa.pf_staged;
             qsa_idx_dev_ensure(dev, n_tok);
             if (!staged) {

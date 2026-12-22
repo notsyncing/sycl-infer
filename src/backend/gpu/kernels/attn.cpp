@@ -681,6 +681,10 @@ void attn_launch(queue & q, const float * qbuf, const float * gate, const void *
     // XMX (oneDNN int8) attention: the fused mode-2 shape and the non-fused
     // (partials) mode-1/tail shape.  Opt-in: PF_ATTN_XMX=1.
     if (n_real > 1 && head_dim == HD) {
+        if (attn_xmx_f16_launch(q, qbuf, gate, kpool, vpool, partials, tables, n_head, n_head_kv, head_dim, n_splits,
+                                info, scale, max_blocks, n_rows, n_real, out, kscales, vscales, info_host)) {
+            return;
+        }
         if (attn_xmx_launch(q, qbuf, gate, kpool, vpool, partials, tables, n_head, n_head_kv, head_dim, n_splits,
                             info, scale, max_blocks, n_rows, n_real, out, kscales, vscales, info_host)) {
             return;
@@ -1050,6 +1054,43 @@ void attn_combine_launch(queue & q, const float * partials, const float * gate, 
     const int G = (head_dim % 64 == 0) ? 64 : ((head_dim % 32 == 0) ? 32 : head_dim);
     const int max_wg = dp.hw.max_work_group_size;
     const bool prefill_shape = (long long)n_rows * n_real > 1;
+    // PF_ATTN_COMBINE_HEAD=1: prefill-only one-work-group-per-(row,head)
+    // combine.  Every dim thread computes the split max/exp weights itself and
+    // accumulates in the same sequential split order; no SLM, no barrier, and
+    // 4x fewer work-groups than the per-64-dim-chunk form (which was
+    // dispatch/barrier bound at 61440 tiny groups per 960-token layer).
+    if (fast && prefill_shape && head_dim > 0 && n_splits > 0 && n_splits <= 256
+        && si::env::i32("PF_ATTN_COMBINE_HEAD", 0) > 0) {
+        const int nl = n_splits;
+        const size_t total = (size_t)n_rows * n_real * n_head * head_dim;
+        q.parallel_for(sycl::range<1>(total), [=](sycl::id<1> id) {
+            const int d = (int)(id[0] % (size_t)head_dim);
+            const int hg = (int)(id[0] / (size_t)head_dim);
+            const int hd = hg % n_head;
+            const int r = hg / (n_real * n_head);
+            const int t = (hg / n_head) % n_real;
+            if (r >= info->n_rows || t >= row_nr(info, r) || !info->active[r]) {
+                return;
+            }
+            const int row = r * info->tpb + t;
+            const float * part = partials + (((size_t)r * info->tpb + t) * n_head + hd) * nl * pstride;
+            float M = -INFINITY;
+            for (int s = 0; s < nl; s++) {
+                M = sycl::max(M, part[(size_t)s * pstride]);
+            }
+            float sum = 0.f, acc = 0.f;
+            for (int s = 0; s < nl; s++) {
+                const float w = sycl::exp(part[(size_t)s * pstride] - M);
+                sum += part[(size_t)s * pstride + 1] * w;
+                acc += part[(size_t)s * pstride + 2 + d] * w;
+            }
+            const float gate_v =
+                gate ? sigmoid_f(gate[(size_t)row * qstride + hd * 2 * head_dim + head_dim + d]) : 1.f;
+            out[(size_t)row * n_head * head_dim + hd * head_dim + d] =
+                (sum > 0.f ? acc / sum : 0.f) * gate_v;
+        });
+        return;
+    }
     if (fast && max_wg >= G && n_splits > 0 && n_splits <= 256 && G > 0 && head_dim % G == 0) {
         const int chunks = head_dim / G;
         const size_t tile_bytes = ((size_t)n_splits * (size_t)G + 256 + 256) * sizeof(float);

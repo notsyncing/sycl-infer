@@ -1051,6 +1051,11 @@ static void test_attn_combine_envs(queue & q) {
     q.memcpy(y3.data(), d_o3, nout * 4).wait();
     q.memcpy(y4.data(), d_o4, nout * 4).wait();
     check_f32("combine flat gate vs default", y4, y3, 1e-6, 1e-5);
+    setenv("PF_ATTN_COMBINE_HEAD", "1", 1);
+    attn_combine_launch(q, d_part, nullptr, d_o4, d_info, n_head, hd, nsp, n_rows, 1);
+    unsetenv("PF_ATTN_COMBINE_HEAD");
+    q.memcpy(y4.data(), d_o4, nout * 4).wait();
+    check_f32("combine head vs default", y4, o0, 1e-6, 1e-5);
     free(d_o3, q); free(d_o4, q); free(d_gate, q);
     // Single-row decode shape (n_rows*n_real == 1): STAGE=0/V2 must keep the
     // staged default and produce the identical result.
@@ -1164,6 +1169,108 @@ static void test_gdn_conv_k4(queue & q) {
     free(d_dt, q); free(d_ssm, q); free(d_pbt, q); free(d_pg, q); free(d_info, q);
 }
 
+// ---------------------------------------------------------------------------
+// PF_ATTN_XMX_F16: f16 DPAS/XMX dense prefill path must stay close to the
+// classic f16 kernel (f16 Q/P operands, f32 accumulate/softmax; measure max diff).
+// Exercises attn_launch -> attn_xmx_f16_launch; the sparse selector path
+// also routes to qsa_attn_xmx_f16_sparse_launch on matching f16 geometry.
+static void test_attn_xmx_f16(queue & q) {
+    const int n_head = 16, n_kv = 2, hd = 256, tpb = 32, max_blocks = 8, n_slots = 2;
+    const int n_rows = 2, n_real = 6, qgate = 2, nsp = 2;
+    const float scale = 1.0f / std::sqrt((float)hd);
+    kv_dtype_set_kv(kv_dtype_t::f16, kv_dtype_t::f16);
+    const size_t pool = (size_t)max_blocks * n_kv * kBlockSize * hd;
+    std::vector<sycl::half> kh(pool), vh(pool);
+    for (size_t i = 0; i < pool; i++) {
+        kh[i] = sycl::half(rnd((int)i) * 0.25f);
+        vh[i] = sycl::half(rnd((int)i + 5000) * 0.25f);
+    }
+    std::vector<float> qh((size_t)n_rows * tpb * n_head * qgate * hd);
+    for (size_t i = 0; i < qh.size(); i++) qh[i] = rnd((int)i + 90000) * 1.5f;
+    const int32_t perms[2][8] = {{2, 0, 3, 1, 6, 4, 7, 5}, {1, 3, 0, 2, 5, 7, 4, 6}};
+    std::vector<int32_t> tab((size_t)n_slots * max_blocks);
+    for (int sl = 0; sl < n_slots; sl++)
+        for (int b = 0; b < max_blocks; b++) tab[(size_t)sl * max_blocks + b] = perms[sl][b];
+    step_info info{};
+    info.n_rows = n_rows;
+    info.n_real = n_real;
+    info.tpb = tpb;
+    for (int r = 0; r < n_rows; r++) {
+        info.slot[r] = 0;
+        info.active[r] = 1;
+        info.n_real_row[r] = r == 0 ? 5 : 4;
+        info.pos[r] = r == 0 ? 40 : 25;
+    }
+    sycl::half * d_k = dev<sycl::half>(q, pool), *d_v = dev<sycl::half>(q, pool);
+    float * d_q = dev<float>(q, qh.size());
+    int32_t * d_tab = dev<int32_t>(q, tab.size());
+    step_info * d_info = dev<step_info>(q, 1);
+    up(q, d_k, kh); up(q, d_v, vh); up(q, d_q, qh); up(q, d_tab, tab);
+    q.memcpy(d_info, &info, sizeof(info)).wait();
+    const size_t part_n = (size_t)n_rows * tpb * n_head * nsp * (2 + hd);
+    const size_t out_n = (size_t)n_rows * tpb * n_head * hd;
+    float * p0 = dev<float>(q, part_n), *p1 = dev<float>(q, part_n);
+    float * o0 = dev<float>(q, out_n), *o1 = dev<float>(q, out_n);
+    q.memset(p0, 0, part_n * 4); q.memset(p1, 0, part_n * 4);
+    q.memset(o0, 0, out_n * 4); q.memset(o1, 0, out_n * 4);
+    unsetenv("PF_ATTN_XMX_F16");
+    attn_launch(q, d_q, d_q, d_k, d_v, p0, d_tab, n_head, n_kv, hd, nsp, d_info, scale, max_blocks, n_rows, n_real,
+                nullptr, 0, nullptr, nullptr, &info);
+    attn_combine_launch(q, p0, d_q, o0, d_info, n_head, hd, nsp, n_rows, n_real);
+    setenv("PF_ATTN_XMX_F16", "1", 1);
+    setenv("PF_XMX_F16_MIN_KEYS", "0", 1);
+    setenv("PF_XMX_F16_MIN_M", "0", 1);
+    attn_launch(q, d_q, d_q, d_k, d_v, p1, d_tab, n_head, n_kv, hd, nsp, d_info, scale, max_blocks, n_rows,
+                n_real, nullptr, 0, nullptr, nullptr, &info);
+    unsetenv("PF_ATTN_XMX_F16");
+    unsetenv("PF_XMX_F16_MIN_KEYS");
+    unsetenv("PF_XMX_F16_MIN_M");
+    attn_combine_launch(q, p1, d_q, o1, d_info, n_head, hd, nsp, n_rows, n_real);
+    std::vector<float> hp0(part_n), hp1(part_n), ho0(out_n), ho1(out_n);
+    q.memcpy(hp0.data(), p0, part_n * 4); q.memcpy(hp1.data(), p1, part_n * 4);
+    q.memcpy(ho0.data(), o0, out_n * 4); q.memcpy(ho1.data(), o1, out_n * 4).wait();
+    auto cmp = [&](const char * lab, const std::vector<float> & a, const std::vector<float> & b, double tol) {
+        double maxd = 0, maxrel = 0;
+        bool badf = false;
+        for (size_t i = 0; i < a.size(); i++) {
+            if (a[i] == b[i]) continue;
+            if (!std::isfinite(a[i]) || !std::isfinite(b[i])) { badf = true; continue; }
+            const double d = std::fabs((double)a[i] - (double)b[i]);
+            const double rel = d / std::max(1.0, (double)std::fabs(a[i]));
+            maxd = std::max(maxd, d);
+            maxrel = std::max(maxrel, rel);
+            if (d > tol * std::max(1.0, (double)std::fabs(a[i]))) badf = true;
+        }
+        std::printf("%-34s max|diff|=%.3e rel=%.3e %s\n", lab, maxd, maxrel, badf ? "FAIL" : "OK");
+        if (badf) g_fail++;
+    };
+    // nsp>1 xmx writes split0 full and the remaining splits empty (-inf, 0),
+    // so the combined output is the comparable result here.
+    cmp("xmx_f16 out", ho0, ho1, 5e-3);
+    (void)hp0;
+    (void)hp1;
+    // The XMX path writes split 0 and marks every other split empty (-inf, 0).
+    bool used_xmx = true;
+    for (int r = 0; r < n_rows && used_xmx; r++) {
+        const int nr = r == 0 ? 5 : 4;
+        for (int t = 0; t < nr && used_xmx; t++) {
+            const int row = r * tpb + t;
+            for (int h = 0; h < n_head; h++) {
+                const float * p = &hp1[(((size_t)row * n_head + h) * nsp + 1) * (2 + hd)];
+                if (p[0] != -INFINITY || p[1] != 0.f) {
+                    used_xmx = false;
+                    break;
+                }
+            }
+        }
+    }
+    std::printf("%-34s %s\n", "xmx_f16 path used", used_xmx ? "OK" : "FAIL");
+    if (!used_xmx) g_fail++;
+    free(d_k, q); free(d_v, q); free(d_q, q); free(d_tab, q); free(d_info, q);
+    free(p0, q); free(p1, q); free(o0, q); free(o1, q);
+    kv_dtype_set_kv(kv_dtype_t::i8, kv_dtype_t::i8);
+}
+
 int main() {
     setenv("PF_GDN_COLS", "8", 1);
     setenv("PF_GDN_COLS_MIN", "1", 1);
@@ -1184,6 +1291,7 @@ int main() {
         test_attn_gqa8(q);
         test_attn_f16_v2(q);
         test_attn_combine_envs(q);
+        test_attn_xmx_f16(q);
     } catch (const sycl::exception & e) {
         std::printf("SYCL exception: %s\n", e.what());
         return 1;

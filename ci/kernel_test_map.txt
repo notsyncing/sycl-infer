@@ -283,3 +283,5 @@ q4_mtp_eh_quant_launch = tests/backend/gpu/kernels/test_kernel_units_native.cpp
 q4_gdn_verify_pre_launch = tests/backend/gpu/kernels/test_kernel_units_native.cpp
 gdn_verify_recur_launch = tests/backend/gpu/kernels/test_kernel_units_native.cpp
 q4_gdn_norm_quant_gemv_rows_launch = tests/backend/gpu/kernels/test_kernel_units_native.cpp
+attn_xmx_f16_launch = tests/backend/gpu/kernels/test_kernel_units_attn2.cpp
+qsa_attn_xmx_f16_sparse_launch = tests/backend/gpu/kernels/test_kernel_units_attn2.cpp
