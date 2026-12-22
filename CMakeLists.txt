@@ -157,6 +157,7 @@ find_program(OCLOC_EXECUTABLE NAMES ocloc)
 set(DPAS_OCL_NAMES mt2 mt4 cb4_mt2 cb4_mt4 u4_fuse cb4_fuse)
 foreach(v IN ITEMS ${DPAS_OCL_NAMES})
     set(DPAS_OCL_FUSE 0)
+    set(DPAS_OCL_OFF 1)
     if(v STREQUAL "mt2")
         set(DPAS_OCL_CB4 0)
         set(DPAS_OCL_MT 2)
@@ -167,6 +168,7 @@ foreach(v IN ITEMS ${DPAS_OCL_NAMES})
         set(DPAS_OCL_PIPE 0)
     elseif(v STREQUAL "cb4_mt2")
         set(DPAS_OCL_CB4 1)
+        set(DPAS_OCL_OFF 0)
         set(DPAS_OCL_MT 2)
         set(DPAS_OCL_PIPE 1)
     elseif(v STREQUAL "u4_fuse")
@@ -176,6 +178,7 @@ foreach(v IN ITEMS ${DPAS_OCL_NAMES})
         set(DPAS_OCL_FUSE 1)
     elseif(v STREQUAL "cb4_fuse")
         set(DPAS_OCL_CB4 1)
+        set(DPAS_OCL_OFF 0)
         set(DPAS_OCL_MT 4)
         set(DPAS_OCL_PIPE 0)
         set(DPAS_OCL_FUSE 1)
@@ -191,7 +194,7 @@ foreach(v IN ITEMS ${DPAS_OCL_NAMES})
         add_custom_command(OUTPUT "${DPAS_OCL_HDR}"
             COMMAND ${CMAKE_COMMAND} -E make_directory "${DPAS_OCL_DIR}"
             COMMAND "${OCLOC_EXECUTABLE}" compile -file "${DPAS_OCL_SRC}" -device acm-g10
-                    -options "-cl-intel-256-GRF-per-thread -cl-mad-enable -DMT=${DPAS_OCL_MT} -DNT=4 -DWITH_OFF=1 -DPREUNPACK=0 -DCORE_ONLY=0 -DPIPE=${DPAS_OCL_PIPE} -DIOUTER=1 -DPIPE_SCALE_PREFETCH=1 -DSPLITEPI=0 -DCB4=${DPAS_OCL_CB4} -DFUSE_GU=${DPAS_OCL_FUSE}"
+                    -options "-cl-intel-256-GRF-per-thread -cl-mad-enable -cl-fast-relaxed-math -DMT=${DPAS_OCL_MT} -DNT=4 -DWITH_OFF=${DPAS_OCL_OFF} -DPREUNPACK=0 -DCORE_ONLY=0 -DPIPE=${DPAS_OCL_PIPE} -DIOUTER=1 -DPIPE_SCALE_PREFETCH=1 -DSPLITEPI=0 -DCB4=${DPAS_OCL_CB4} -DFUSE_GU=${DPAS_OCL_FUSE}"
                     -out_dir "${DPAS_OCL_DIR}"
             COMMAND ${CMAKE_COMMAND} "-DIN=${DPAS_OCL_DIR}/moe_dpas_ocl_dg2.bin"
                     "-DOUT=${DPAS_OCL_HDR}" "-DNS=moe_dpas_ocl_zebin_${v}" "-P" "${DPAS_OCL_EMBED}"
@@ -239,7 +242,7 @@ foreach(v IN ITEMS ${DPAS_RAW_OCL_NAMES})
         add_custom_command(OUTPUT "${DPAS_RAW_OCL_HDR}"
             COMMAND ${CMAKE_COMMAND} -E make_directory "${DPAS_RAW_OCL_DIR}"
             COMMAND "${OCLOC_EXECUTABLE}" compile -file "${DPAS_RAW_OCL_SRC}" -device acm-g10
-                    -options "-cl-intel-256-GRF-per-thread -cl-mad-enable -DMT=${DPAS_RAW_MT} -DNT=${DPAS_RAW_NT} -DQTYPE=${DPAS_RAW_QTYPE} ${DPAS_RAW_FLAGS}"
+                    -options "-cl-intel-256-GRF-per-thread -cl-mad-enable -cl-fast-relaxed-math -DMT=${DPAS_RAW_MT} -DNT=${DPAS_RAW_NT} -DQTYPE=${DPAS_RAW_QTYPE} ${DPAS_RAW_FLAGS}"
                     -out_dir "${DPAS_RAW_OCL_DIR}"
             COMMAND ${CMAKE_COMMAND} "-DIN=${DPAS_RAW_OCL_DIR}/moe_dpas_raw_ocl_dg2.bin"
                     "-DOUT=${DPAS_RAW_OCL_HDR}" "-DNS=moe_dpas_raw_ocl_zebin_${v}" "-P" "${DPAS_OCL_EMBED}"

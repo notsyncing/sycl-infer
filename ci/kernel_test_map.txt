@@ -16,6 +16,7 @@ conv_state_update_launch = tests/backend/gpu/kernels/conv_stage.cpp
 copy_row_launch = tests/backend/gpu/kernels/test_kernel_units.cpp
 df_add_launch = tests/backend/gpu/kernels/test_kernel_units.cpp
 df_attn_combine_launch = tests/backend/gpu/kernels/test_kernel_units_attn2.cpp
+attn_combine_flat_launch = tests/backend/gpu/kernels/test_kernel_units_attn2.cpp
 df_attn_launch = tests/backend/gpu/kernels/test_kernel_units_attn2.cpp
 df_capture_launch = tests/backend/gpu/kernels/test_kernel_units.cpp
 df_conv_launch = tests/backend/gpu/kernels/test_dflash_kernels.cpp

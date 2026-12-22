@@ -381,9 +381,13 @@ __kernel void gemm_gu_u4(
 #if WITH_OFF
       float8 axv = vload8(0, axT + (long)g * M_stride + (long)(m0 + i * 8));
 #endif
+      int8 rr[NT];
+#pragma unroll
+      for (int j = 0; j < NT; j++)
+        rr[j] = intel_sub_group_i8_i8_matrix_mad_k32(av, b[j], zero8);
 #pragma unroll
       for (int j = 0; j < NT; j++) {
-        int8 r = intel_sub_group_i8_i8_matrix_mad_k32(av, b[j], zero8);
+        int8 r = rr[j];
         float8 f = (float8)((float)r.s0, (float)r.s1, (float)r.s2, (float)r.s3,
                             (float)r.s4, (float)r.s5, (float)r.s6, (float)r.s7);
         float8 t = asav * stv[j];
@@ -449,6 +453,12 @@ __kernel void gemm_gu_u4(
     if (i * 8 >= valid) continue;
     const int row = orow + i * 8;
 #if FUSE_GU
+    long dstb[8];
+#pragma unroll
+    for (int ss = 0; ss < 8; ss++)
+      dstb[ss] = (i * 8 + ss < valid)
+                     ? (long)pair_out[row + ss] * (long)out_stride
+                     : 0L;
     const int half_nt = NT / 2;
 #pragma unroll
     for (int jj = 0; jj < half_nt; jj++) {
@@ -459,9 +469,8 @@ __kernel void gemm_gu_u4(
 #define U4_FUSE_STORE(S, FIELD) \
       do { \
         if (i * 8 + (S) < valid) { \
-          const int pid = pair_out[row + (S)]; \
           const float gv = ga.FIELD, uv = ua.FIELD; \
-          C[(long)pid * (long)out_stride + col] = (gv / (1.0f + exp(-gv))) * uv; \
+          C[dstb[S] + col] = (gv / (1.0f + exp(-gv))) * uv; \
         } \
       } while (0)
       U4_FUSE_STORE(0, s0); U4_FUSE_STORE(1, s1); U4_FUSE_STORE(2, s2); U4_FUSE_STORE(3, s3);
