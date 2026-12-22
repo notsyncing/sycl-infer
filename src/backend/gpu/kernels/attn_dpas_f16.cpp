@@ -578,14 +578,10 @@ void build_mask(queue &q, const int32_t *sel, const int32_t *counts, int row_str
     });
 }
 
-} // namespace
-
-bool attn_xmx_f16_launch(queue & q, const float * qbuf, const float * gate, const void * kpool, const void * vpool,
-                         float * partials, const int32_t * tables, int n_head, int n_head_kv, int head_dim, int n_splits,
-                         const step_info * info, float scale, int max_blocks, int n_rows, int n_real, float * out,
-                         const void * kscales, const void * vscales, const step_info * info_host) {
-    (void)kscales;
-    (void)vscales;
+static bool xmx16_preflight(queue &q, const void *kpool, const void *vpool, const int32_t *tables, int n_head,
+                             int n_head_kv, int head_dim, const step_info *info, int max_blocks, int n_rows,
+                             int n_real, const step_info *info_host, state *&st_out, bufs *&b_out, int &M_out,
+                             int &max_nkv_out, int &Mp_out, int &blk_cap_out) {
     (void)n_real;
     if (si::env::i32("PF_ATTN_XMX_F16", 1) <= 0 || head_dim != kF16HD || !kpool || !vpool || !tables || n_rows <= 0
         || n_head_kv <= 0 || n_head % n_head_kv != 0 || kv_k_dtype() != kv_dtype_t::f16
@@ -606,7 +602,7 @@ bool attn_xmx_f16_launch(queue & q, const float * qbuf, const float * gate, cons
         }
     }
     if (max_nkv <= 0 || sum_rows <= 0) {
-        return true;
+        return false;
     }
 #ifndef SI_HAVE_DPAS_OCL
     return false;
@@ -620,10 +616,6 @@ bool attn_xmx_f16_launch(queue & q, const float * qbuf, const float * gate, cons
             return false;
         }
     }
-    const bool fuse = out != nullptr && n_splits == 1;
-    if (!fuse && !partials) {
-        return false;
-    }
     const int M = hpg * sum_rows;
     const int min_m = si::env::i32("PF_XMX_F16_MIN_M", 512);
     if (M < min_m) {
@@ -635,7 +627,48 @@ bool attn_xmx_f16_launch(queue & q, const float * qbuf, const float * gate, cons
     if (!ensure_bufs(q, st->b, Mp + kTileM, blk_cap, 0, 0)) {
         return false;
     }
-    bufs &b = st->b;
+    st_out = st;
+    b_out = &st->b;
+    M_out = M;
+    max_nkv_out = max_nkv;
+    Mp_out = Mp;
+    blk_cap_out = blk_cap;
+    return true;
+}
+
+} // namespace
+
+bool attn_xmx_f16_eligible(queue &q, const void *kpool, const void *vpool, const int32_t *tables, int n_head,
+                           int n_head_kv, int head_dim, const step_info *info, int max_blocks, int n_rows,
+                           int n_real, const step_info *info_host) {
+    state *st = nullptr;
+    bufs *b = nullptr;
+    int M = 0, max_nkv = 0, Mp = 0, blk_cap = 0;
+    return xmx16_preflight(q, kpool, vpool, tables, n_head, n_head_kv, head_dim, info, max_blocks, n_rows, n_real,
+                           info_host, st, b, M, max_nkv, Mp, blk_cap);
+}
+
+bool attn_xmx_f16_launch(queue & q, const float * qbuf, const float * gate, const void * kpool, const void * vpool,
+                         float * partials, const int32_t * tables, int n_head, int n_head_kv, int head_dim, int n_splits,
+                         const step_info * info, float scale, int max_blocks, int n_rows, int n_real, float * out,
+                         const void * kscales, const void * vscales, const step_info * info_host) {
+    (void)kscales;
+    (void)vscales;
+    (void)n_real;
+    state *st = nullptr;
+    bufs *bp = nullptr;
+    int M = 0, max_nkv = 0, Mp = 0, blk_cap = 0;
+    if (!xmx16_preflight(q, kpool, vpool, tables, n_head, n_head_kv, head_dim, info, max_blocks, n_rows, n_real,
+                         info_host, st, bp, M, max_nkv, Mp, blk_cap)) {
+        return false;
+    }
+    const step_info *hi = info_host;
+    const int hpg = n_head / n_head_kv;
+    const bool fuse = out != nullptr;
+    if (!fuse && !partials) {
+        return false;
+    }
+    bufs &b = *bp;
     const int qstride = n_head * 2 * kF16HD;
     const int pstride = 2 + kF16HD;
     const int32_t *table = tables + (size_t)hi->slot[0] * max_blocks;
@@ -712,7 +745,7 @@ bool qsa_attn_xmx_f16_sparse_launch(queue & q, const float * qbuf, const float *
                                     const void * vpool, float * out, const int32_t * src_table, const int32_t * sel,
                                     const int32_t * counts, int row_stride, int n_head, int n_head_kv, int head_dim,
                                     int n_rows, float scale, int max_nkv) {
-    if (si::env::i32("PF_QSA_XMX_F16", 0) <= 0 || head_dim != kF16HD || !kpool || !vpool || !out || !src_table
+    if (si::env::i32("PF_QSA_XMX_F16", 1) <= 0 || head_dim != kF16HD || !kpool || !vpool || !out || !src_table
         || !sel || !counts || n_rows <= 0 || n_head_kv <= 0 || n_head % n_head_kv != 0
         || kv_k_dtype() != kv_dtype_t::f16 || kv_v_dtype() != kv_dtype_t::f16 || max_nkv <= 0) {
         return false;

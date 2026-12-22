@@ -4239,8 +4239,16 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             // Dense f16 prefill with a single split writes ATTN_OUT directly
             // (the fuse path skips partials traffic and the combine kernel;
             // identical math since combine of one split is acc/l*gate).
-            const bool fused_prefill = (mode != 0 && !vfy_parts && nsp == 1 && hp.head_dim == 256
-                                        && kv_k_dtype() == kv_dtype_t::f16 && kv_v_dtype() == kv_dtype_t::f16);
+            bool fuse_xmx = false;
+            if (mode != 0 && !vfy_parts && hp.head_dim == 256 && kv_k_dtype() == kv_dtype_t::f16
+                && kv_v_dtype() == kv_dtype_t::f16 && !is_cpu(dev)
+                && si::env::i32("PF_ATTN_XMX_F16_FUSE", 1) != 0) {
+                fuse_xmx = attn_xmx_f16_eligible(dev_queue(dev), kp, vp, d_tables, hp.n_head, hp.n_head_kv,
+                                                 hp.head_dim, ginf(dev), max_blocks, inf->n_rows, nreal_call, inf);
+            }
+            const bool fused_prefill = fuse_xmx || (mode != 0 && !vfy_parts && nsp == 1 && hp.head_dim == 256
+                                                    && kv_k_dtype() == kv_dtype_t::f16
+                                                    && kv_v_dtype() == kv_dtype_t::f16);
             be.attn(QBUF, QBUF, kp, vp, part, d_tables, hp.n_head, hp.n_head_kv, hp.head_dim, nsp, ginf(dev), hp.attn_scale,
                     max_blocks, inf->n_rows, nreal_call, fused_prefill ? ATTN_OUT : nullptr, -1, ksc, vsc, inf);
             if (!fused_prefill) {

@@ -499,6 +499,12 @@ bool attn_xmx_f16_launch(sycl::queue & q, const float * qbuf, const float * gate
                          int head_dim, int n_splits, const step_info * info, float scale, int max_blocks, int n_rows,
                          int n_real, float * out, const void * kscales, const void * vscales,
                          const step_info * info_host = nullptr);
+// True when attn_xmx_f16_launch will handle this shape (env/geometry/device/
+// min_keys/min_M/single slot/buffer allocation).  Lets the forward pass
+// ATTN_OUT directly and skip attn_combine for the fused dense XMX path.
+bool attn_xmx_f16_eligible(sycl::queue & q, const void * kpool, const void * vpool, const int32_t * tables,
+                           int n_head, int n_head_kv, int head_dim, const step_info * info, int max_blocks,
+                           int n_rows, int n_real, const step_info * info_host);
 // Sparse QSA prefill variant (PF_QSA_XMX_F16): dense masked DPAS GEMM over all
 // key positions up to max_nkv with a per-row selected-key bitset; writes attn_out.
 bool qsa_attn_xmx_f16_sparse_launch(sycl::queue & q, const float * qbuf, const float * gate, const void * kpool,
