@@ -764,6 +764,32 @@ f16 KV, `PF_PREFIX_CACHE=0`), AOT `acm-g10`, oneDNN 2026.1:
   on A770, ESIMD DPAS M>8 tiling (128-GRF spill wall), GDN double-buffer/prefetch/TB4,
   vectorized HC mix, custom DP4A HC up/down, oneDNN u4 per-expert calls.
 
+### 5.8 A770 prefill third round (2026-12-22, current code)
+
+Same 992-token repeated-sentence prompt and conditions as §5.7, AOT `acm-g10`,
+oneDNN 2026.1, context 4096, f16 KV, `PF_PREFIX_CACHE=0`:
+
+- **Short prompt: 2399 -> 2486-2511 tok/s** (warm prefill 0.413 -> ~0.391-0.395 s).
+  The 3098-token `docs/architecture.md` excerpt measures **2119 tok/s** (0.49 s
+  wall/chunk stream), matching the previous long result within run noise.
+  Includes: parallel warm-hit PLE gather (`PF_Q4_PLE_HIT_THREADS=8`, PLE 4.4 -> 4.1 ms,
+  bit-identical), dense f16 DPAS attention enabled from 512 keys
+  (`PF_XMX_F16_MIN_KEYS=512`; greedy flips only at near ties, step0/step1 margins
+  0.02/0.08; output max|dlogit| ~2, cos 0.987), and parallel deferred QSA host
+  pool/ring update across attention layers (`PF_QSA_UPD_THREADS=8`, greedy output
+  identical to 1/8/10 threads; +~20 tok/s wall).  `PF_QSA_IDX_GEMM_WG=512` is
+  slightly slower than the 1024 default on the 3098-token prompt (2112 vs 2119 tok/s)
+  and stays unset.
+- **GDN DPAS (opt-in `PF_GDN_DPAS`, not shipped):** the WG32 register-state f16 DPAS
+  core is 13.27 ms vs l16 24.6 ms for 30 layers, but device prep is 23.12 ms
+  (prep+kernel 39.76 ms, full prefill -1.8%; 992-token greedy output byte-identical,
+  logits cos 0.9935; flips on the 3091-token prompt are near ties).  The patch is
+  archived in `dev/dpas_grouped/p6_gdn_dpas_integration.patch`; keep default off until
+  prep drops below the ~11 ms core saving.
+- **Validation:** `test_q4_ple` OK, `test_dev_profile` unchanged, kernel coverage
+  278/278, arch boundaries OK; PLE/QSA changes are bit-identical and dense XMX
+  near-tie evidence is in the logits comparison above.
+
 ### History
 
 All earlier qwen4exp campaign logs — decode rounds 1–12, MTP rounds 1–6, long-context QSA
