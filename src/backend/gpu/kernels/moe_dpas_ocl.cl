@@ -34,6 +34,9 @@
 #ifndef CB4
 #define CB4 0
 #endif
+#ifndef FUSE_GU
+#define FUSE_GU 0
+#endif
 
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
 
@@ -92,6 +95,7 @@ __kernel void gemm_gu_u4(
     const __global int* tile_e, const __global int* tile_aprow,
     const __global int* tile_outrow, const __global int* tile_valid,
     __global float* C,
+    const __global int* pair_out, int out_stride,
     const __global int* cfg,
     int K, int N2, int ng, int nx) {
   const int l = get_sub_group_local_id();
@@ -107,7 +111,7 @@ __kernel void gemm_gu_u4(
   const int m0 = tile_aprow[tile];
   const int orow = tile_outrow[tile];
   const int valid = tile_valid[tile];
-  const int n0 = nxi * (NT * 8);
+  const int n0 = nxi * (FUSE_GU ? ((NT / 2) * 8) : (NT * 8));
   const __global uchar* wptr = bank + (long)e * (long)gp;
   const long vb = PREUNPACK ? ((long)N2 * (long)K) : ((long)N2 * (long)(K / 2));
   const long sb = (long)ng * (long)N2 * 2;
@@ -347,7 +351,14 @@ __kernel void gemm_gu_u4(
 #endif
 #pragma unroll
     for (int j = 0; j < NT; j++) {
+#if FUSE_GU
+      const int half_nt = NT / 2;
+      const int jj = j % half_nt;
+      const int up = j >= half_nt;
+      int n = n0 + jj * 8 + l + (up ? (N2 / 2) : 0);
+#else
       int n = n0 + j * 8 + l;
+#endif
       int nl = (n < N2) ? n : (N2 - 1);
 #if PREUNPACK
       b[j] = *(__global const int8*)(wptr + (long)nl * (long)K + (long)g * 32);
@@ -436,11 +447,32 @@ __kernel void gemm_gu_u4(
 #pragma unroll
   for (int i = 0; i < MT; i++) {
     if (i * 8 >= valid) continue;
+    const int row = orow + i * 8;
+#if FUSE_GU
+    const int half_nt = NT / 2;
+#pragma unroll
+    for (int jj = 0; jj < half_nt; jj++) {
+      const int col = n0 + jj * 8 + l;
+      if (col >= N2 / 2) continue;
+      const float8 ga = acc[i][jj];
+      const float8 ua = acc[i][jj + half_nt];
+#define U4_FUSE_STORE(S, FIELD) \
+      do { \
+        if (i * 8 + (S) < valid) { \
+          const int pid = pair_out[row + (S)]; \
+          const float gv = ga.FIELD, uv = ua.FIELD; \
+          C[(long)pid * (long)out_stride + col] = (gv / (1.0f + exp(-gv))) * uv; \
+        } \
+      } while (0)
+      U4_FUSE_STORE(0, s0); U4_FUSE_STORE(1, s1); U4_FUSE_STORE(2, s2); U4_FUSE_STORE(3, s3);
+      U4_FUSE_STORE(4, s4); U4_FUSE_STORE(5, s5); U4_FUSE_STORE(6, s6); U4_FUSE_STORE(7, s7);
+#undef U4_FUSE_STORE
+    }
+#else
 #pragma unroll
     for (int j = 0; j < NT; j++) {
       int n = n0 + j * 8 + l;
       if (n >= N2) continue;
-      int row = orow + i * 8;
       if (i * 8 + 0 < valid) C[(long)(row + 0) * N2 + n] = acc[i][j].s0;
       if (i * 8 + 1 < valid) C[(long)(row + 1) * N2 + n] = acc[i][j].s1;
       if (i * 8 + 2 < valid) C[(long)(row + 2) * N2 + n] = acc[i][j].s2;
@@ -450,6 +482,7 @@ __kernel void gemm_gu_u4(
       if (i * 8 + 6 < valid) C[(long)(row + 6) * N2 + n] = acc[i][j].s6;
       if (i * 8 + 7 < valid) C[(long)(row + 7) * N2 + n] = acc[i][j].s7;
     }
+#endif
   }
 #endif
 }

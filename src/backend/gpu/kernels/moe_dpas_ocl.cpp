@@ -24,6 +24,8 @@
 #include "moe_dpas_ocl_zebin_cb4_mt4.h"
 #include "moe_dpas_ocl_zebin_mt2.h"
 #include "moe_dpas_ocl_zebin_mt4.h"
+#include "moe_dpas_ocl_zebin_u4_fuse.h"
+#include "moe_dpas_ocl_zebin_cb4_fuse.h"
 #include "moe_dpas_raw_ocl_zebin_q5_mt2.h"
 #include "moe_dpas_raw_ocl_zebin_q5_mt8.h"
 #include "moe_dpas_raw_ocl_zebin_q6_mt2.h"
@@ -54,6 +56,7 @@ struct plan_buf {
 
 struct ocl_queue_state {
     kernel_slot k[4]; // 0 mt2-u4, 1 mt4-u4, 2 mt2-cb4, 3 mt4-cb4
+    kernel_slot kf[2]; // fused gate/up->h: 0 u4, 1 cb4
     kernel_slot kr[4]; // 0 q5 mt2, 1 q5 mt8, 2 q6 mt2, 3 q6 mt8
     uint8_t *ap = nullptr;
     size_t ap_cap = 0;
@@ -178,6 +181,10 @@ ocl_queue_state *get_state(sycl::queue &q) {
                 moe_dpas_ocl_zebin_cb4_mt2::kZebinSize, wu2, 2, 4, "gemm_gu_u4", "mt2-cb4");
     load_kernel(q, st->k[3], moe_dpas_ocl_zebin_cb4_mt4::kZebin,
                 moe_dpas_ocl_zebin_cb4_mt4::kZebinSize, wu4, 4, 4, "gemm_gu_u4", "mt4-cb4");
+    load_kernel(q, st->kf[0], moe_dpas_ocl_zebin_u4_fuse::kZebin,
+                moe_dpas_ocl_zebin_u4_fuse::kZebinSize, wu4, 4, 4, "gemm_gu_u4", "u4-fuse");
+    load_kernel(q, st->kf[1], moe_dpas_ocl_zebin_cb4_fuse::kZebin,
+                moe_dpas_ocl_zebin_cb4_fuse::kZebinSize, wu4, 4, 4, "gemm_gu_u4", "cb4-fuse");
     // Raw default: one MT8/NT2 W48 variant for every expert (measured on the
     // 992-token routing histogram); FORCE_MT=2 selects the MT2/NT4 A/B slot.
     const char *w2e = si::env::str("PF_Q4_DPAS_OCL_RAW_W2");
@@ -219,7 +226,7 @@ bool ensure_plan(sycl::queue &q, plan_buf &p, size_t n) {
 
 void submit_plan(sycl::queue &q, const kernel_slot &slot, const plan_buf &db, int32_t *cfg,
                  int max_tiles, int nx, const void *bank, uint64_t gp, void *ap, void *asa,
-                 void *ax, void *gu, int K, int N2, int ng) {
+                 void *ax, void *gu, const void *pair, int out_stride, int K, int N2, int ng) {
     if (max_tiles <= 0) return;
     const int w = slot.w_threads;
     const int nsub = w / 8;
@@ -229,6 +236,8 @@ void submit_plan(sycl::queue &q, const kernel_slot &slot, const plan_buf &db, in
     void *p_ap = ap, *p_asa = asa, *p_ax = ax;
     void *p_te = db.te, *p_tap = db.tap, *p_tor = db.tor, *p_tv = db.tv;
     void *p_c = gu;
+    void *p_pair = (void *)pair;
+    int32_t ios = out_stride;
     void *p_cfg = cfg;
     uint64_t gpu = gp;
     int32_t iK = K, iN2 = N2, ing = ng, inx = nx;
@@ -248,6 +257,8 @@ void submit_plan(sycl::queue &q, const kernel_slot &slot, const plan_buf &db, in
         reg(&p_tor, sizeof(p_tor));
         reg(&p_tv, sizeof(p_tv));
         reg(&p_c, sizeof(p_c));
+        reg(&p_pair, sizeof(p_pair));
+        reg(&ios, sizeof(ios));
         reg(&p_cfg, sizeof(p_cfg));
         reg(&iK, sizeof(iK));
         reg(&iN2, sizeof(iN2));
@@ -638,6 +649,7 @@ void moe_dpas_ocl_release(sycl::queue &q) {
     ocl_queue_state &st = *it->second;
     q.wait();
     for (auto &slot : st.k) destroy_slot(slot);
+    for (auto &slot : st.kf) destroy_slot(slot);
     for (auto &slot : st.kr) destroy_slot(slot);
     auto fr = [&](auto *p) { if (p) sycl::free(p, q); };
     fr(st.ap); fr(st.asaT); fr(st.axT); fr(st.src_row); fr(st.cfg_c); fr(st.cfg_h);
@@ -665,12 +677,17 @@ bool moe_dpas_ocl_gate_up_layer_launch(sycl::queue &q, const uint8_t *bank_g, si
     std::lock_guard<std::mutex> lk(g_mu);
     ocl_queue_state *st = get_state(q);
     if (!st) return false;
-    // Default single MT4/NT4 W48 variant; FORCE_U4_MT=2 selects the MT2 A/B slot.
+    // Default single MT4/NT4 W48 variant; fused gate/up->h by default (FUSE_GU=0 A/B).
     const kernel_slot *cold = cb4 ? &st->k[3] : &st->k[1];
     const kernel_slot *hot = cold;
+    const char *fuse_env = si::env::str("PF_Q4_DPAS_OCL_FUSE_GU");
+    bool use_fuse = !(fuse_env && std::atoi(fuse_env) == 0) && st->kf[cb4 ? 1 : 0].loaded;
     const char *uf = si::env::str("PF_Q4_DPAS_OCL_FORCE_U4_MT");
-    if (uf && std::atoi(uf) == 2 && (cb4 ? st->k[2].loaded : st->k[0].loaded))
+    if (uf && std::atoi(uf) == 2 && (cb4 ? st->k[2].loaded : st->k[0].loaded)) {
         cold = hot = cb4 ? &st->k[2] : &st->k[0];
+        use_fuse = false;
+    }
+    if (use_fuse) cold = hot = &st->kf[cb4 ? 1 : 0];
     if (!cold->loaded) return false;
     const char *cb4_env = si::env::str("PF_Q4_DPAS_OCL_CB4");
     if (cb4 && cb4_env && std::atoi(cb4_env) == 0) return false;
@@ -904,14 +921,17 @@ bool moe_dpas_ocl_gate_up_layer_launch(sycl::queue &q, const uint8_t *bank_g, si
     try {
         if (mode != 2)
             submit_plan(q, *cold, st->p2, cfg_c, max_tc, nx_cold, bank_g, (uint64_t)gp, st->ap,
-                        st->asaT, st->axT, gu, K, N2, ng);
+                        st->asaT, st->axT, use_fuse ? (void *)h : (void *)gu, pair_dev,
+                        use_fuse ? h_stride : N2, K, N2, ng);
         if (mode != 1)
             submit_plan(q, *hot, st->p4, cfg_h, max_th, nx_hot, bank_g, (uint64_t)gp, st->ap,
-                        st->asaT, st->axT, gu, K, N2, ng);
+                        st->asaT, st->axT, use_fuse ? (void *)h : (void *)gu, pair_dev,
+                        use_fuse ? h_stride : N2, K, N2, ng);
     } catch (const std::exception &e) {
         si::logf("[dpas-ocl] launch failed: %s - fallback\n", e.what());
         return false;
     }
+    if (use_fuse) return true;
     if (!q.is_in_order()) q.wait();
 
     const float *gu_d = gu;
