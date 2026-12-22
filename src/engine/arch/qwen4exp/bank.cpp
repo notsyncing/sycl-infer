@@ -195,11 +195,12 @@ void engine::q4_build_down_i8() {
     si::logf("[q4] down int8 store: %d layer(s), %.1f GiB in %.1f s\n", nlayers,
             (double)bytes / (1024.0 * 1024.0 * 1024.0), c1 - c0);
 
-    // Prefill Q6_K down int8 store: signed int8 values with one f16 scale per
+    // Prefill K-quant down int8 store: signed int8 values with one f16 scale per
     // 32-value group, sized [E][N*K values][ng*N scales].  It sits beside the
     // raw down bank (decode still reads the raw layout); the DPAS prefill
-    // kernel reads it directly, skipping the Q6_K bit decode and the half-zero
-    // second DPAS (measured 2.04 -> 0.74 ms/layer standalone).
+    // kernel reads it directly, skipping the Q5_K/Q6_K bit decode and the
+    // half-zero second DPAS (measured Q6_K 2.04 -> 0.74 ms/layer, Q5_K
+    // 1.12 -> 0.78 ms/layer standalone).
     static const bool dn_i8_dev_on = [] {
         const char * e = si::env::str("PF_Q4_DN_I8");
         return !(e && std::atoi(e) == 0);
@@ -236,7 +237,7 @@ void engine::q4_build_down_i8() {
         for (int il = hp.n_layer - 1; il >= 0; il--) {
             layer_t & L = m.layers[(size_t)il];
             const moe_wt & T = L.moe.down_exps;
-            if (!T.ok() || T.type != 14 || T.K != hp.n_ff_exp || T.N != hp.n_embd ||
+            if (!T.ok() || (T.type != 13 && T.type != 14) || T.K != hp.n_ff_exp || T.N != hp.n_embd ||
                 (T.K % 32) != 0 || T.E <= 0) {
                 continue;
             }
@@ -306,7 +307,7 @@ void engine::q4_build_down_i8() {
             const double d1 = std::chrono::duration<double>(
                                       std::chrono::steady_clock::now().time_since_epoch())
                                       .count();
-            si::logf("[q4] prefill down int8 store: %d Q6_K layer(s), %.1f MiB device in %.1f s\n",
+            si::logf("[q4] prefill down int8 store: %d Q5_K/Q6_K layer(s), %.1f MiB device in %.1f s\n",
                     nconv, (double)dev_bytes / (1024.0 * 1024.0), d1 - d0);
         }
     }
