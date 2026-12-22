@@ -30,6 +30,7 @@
 #include "moe_dpas_raw_ocl_zebin_q5_mt8.h"
 #include "moe_dpas_raw_ocl_zebin_q6_mt2.h"
 #include "moe_dpas_raw_ocl_zebin_q6_mt8.h"
+#include "moe_dpas_raw_ocl_zebin_q5_fuse.h"
 
 #ifdef SI_HAVE_DPAS_OCL
 #include <level_zero/ze_api.h>
@@ -58,6 +59,7 @@ struct ocl_queue_state {
     kernel_slot k[4]; // 0 mt2-u4, 1 mt4-u4, 2 mt2-cb4, 3 mt4-cb4
     kernel_slot kf[2]; // fused gate/up->h: 0 u4, 1 cb4
     kernel_slot kr[4]; // 0 q5 mt2, 1 q5 mt8, 2 q6 mt2, 3 q6 mt8
+    kernel_slot kq[1]; // q5 MT8 fused gate/up->h
     uint8_t *ap = nullptr;
     size_t ap_cap = 0;
     float *asaT = nullptr, *axT = nullptr;
@@ -199,6 +201,8 @@ ocl_queue_state *get_state(sycl::queue &q) {
                 moe_dpas_raw_ocl_zebin_q6_mt2::kZebinSize, w2, 2, 2, "gemm_raw_kq", "q6-mt2");
     load_kernel(q, st->kr[3], moe_dpas_raw_ocl_zebin_q6_mt8::kZebin,
                 moe_dpas_raw_ocl_zebin_q6_mt8::kZebinSize, w8, 8, 2, "gemm_raw_kq", "q6-mt8");
+    load_kernel(q, st->kq[0], moe_dpas_raw_ocl_zebin_q5_fuse::kZebin,
+                moe_dpas_raw_ocl_zebin_q5_fuse::kZebinSize, w8, 8, 2, "gemm_raw_kq", "q5-fuse");
     auto *raw = st.get();
     g_states.emplace(&q, std::move(st));
     return raw;
@@ -319,7 +323,7 @@ bool raw_layer_launch_locked(sycl::queue &q, int qtype, const uint8_t *bank, siz
                              const int32_t *off_dev, int n_expert, const int32_t *pair_dev,
                              const int8_t *tok_xq, const uint16_t *tok_asa, const float *tok_xs,
                              float *C, int out_stride, float *h, int h_stride, int K, int N, int np,
-                             int top_k, bool direct) {
+                             int top_k, bool direct, bool allow_fuse = false) {
     const int N2 = direct ? N : 2 * N;
     if (qtype != 5 && qtype != 6) return false;
     if (!direct) {
@@ -348,9 +352,13 @@ bool raw_layer_launch_locked(sycl::queue &q, int qtype, const uint8_t *bank, siz
     if (!st) return false;
     const int base = (qtype == 6) ? 2 : 0;
     const kernel_slot *cold = &st->kr[base + 1], *hot = cold;
+    const char *fuse_env = si::env::str("PF_Q4_DPAS_OCL_Q5GU_FUSE");
+    const bool raw_fuse = allow_fuse && !(fuse_env && std::atoi(fuse_env) == 0) &&
+                          qtype == 5 && st->kq[0].loaded;
     const char *force_env = si::env::str("PF_Q4_DPAS_OCL_FORCE_MT");
-    if (force_env && std::atoi(force_env) == 2 && st->kr[base].loaded)
+    if (!raw_fuse && force_env && std::atoi(force_env) == 2 && st->kr[base].loaded)
         cold = hot = &st->kr[base];
+    if (raw_fuse) cold = hot = &st->kq[0];
     if (!cold->loaded) return false;
     const int mode = 1;
 
@@ -584,17 +592,19 @@ bool raw_layer_launch_locked(sycl::queue &q, int qtype, const uint8_t *bank, siz
     try {
         if (mode != 2)
             submit_raw_plan(q, *cold, st->p2, cfg_c, max_tc, nx_cold, bank, (uint64_t)pstride, bank_b,
-                            (uint64_t)pstride_b, st->ap, st->asaT, st->axT, C, pair_dev, K, N, N2,
-                            ng, direct ? 1 : 0, out_stride);
+                            (uint64_t)pstride_b, st->ap, st->asaT, st->axT,
+                            raw_fuse ? (void *)h : (void *)C, pair_dev, K, N, N2, ng,
+                            raw_fuse ? 1 : (direct ? 1 : 0), raw_fuse ? h_stride : out_stride);
         if (mode != 1)
             submit_raw_plan(q, *hot, st->p4, cfg_h, max_th, nx_hot, bank, (uint64_t)pstride, bank_b,
-                            (uint64_t)pstride_b, st->ap, st->asaT, st->axT, C, pair_dev, K, N, N2,
-                            ng, direct ? 1 : 0, out_stride);
+                            (uint64_t)pstride_b, st->ap, st->asaT, st->axT,
+                            raw_fuse ? (void *)h : (void *)C, pair_dev, K, N, N2, ng,
+                            raw_fuse ? 1 : (direct ? 1 : 0), raw_fuse ? h_stride : out_stride);
     } catch (const std::exception &e) {
         si::logf("[dpas-ocl-raw] launch failed: %s - fallback\n", e.what());
         return false;
     }
-    if (direct) return true;
+    if (direct || raw_fuse) return true;
     if (!q.is_in_order()) q.wait();
 
     const float *gu_d = C;
@@ -651,6 +661,7 @@ void moe_dpas_ocl_release(sycl::queue &q) {
     for (auto &slot : st.k) destroy_slot(slot);
     for (auto &slot : st.kf) destroy_slot(slot);
     for (auto &slot : st.kr) destroy_slot(slot);
+    for (auto &slot : st.kq) destroy_slot(slot);
     auto fr = [&](auto *p) { if (p) sycl::free(p, q); };
     fr(st.ap); fr(st.asaT); fr(st.axT); fr(st.src_row); fr(st.cfg_c); fr(st.cfg_h);
     for (plan_buf *pb : {&st.p2, &st.p4}) {
@@ -986,7 +997,7 @@ bool moe_dpas_ocl_gate_up_q5_layer_launch(
     std::lock_guard<std::mutex> lk(g_mu);
     return raw_layer_launch_locked(q, 5, bank_g, gp, bank_u, gu_p, smap, off_dev, n_expert,
                                    pair_dev, tok_xq, tok_asa, tok_xs, gu, 2 * N, h, h_stride, K, N,
-                                   np, top_k, false);
+                                   np, top_k, false, true);
 }
 
 bool moe_dpas_ocl_down_q5_layer_launch(

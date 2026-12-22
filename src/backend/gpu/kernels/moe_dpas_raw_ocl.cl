@@ -29,6 +29,12 @@
 #ifndef PRELOAD_QH
 #define PRELOAD_QH 1
 #endif
+#ifndef FUSE_GU
+#define FUSE_GU 0
+#endif
+#ifndef NXI_MAJOR
+#define NXI_MAJOR 0
+#endif
 
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
 
@@ -61,7 +67,11 @@ static inline uint4 raw_load16(const __global uchar* p) {
 static inline const __global uchar* raw_col_ptr(const __global uchar* bank,
     const __global uchar* bank_b, unsigned long pstride, unsigned long pstride_b,
     int e, int row_bytes, int n0, int l, int N, int N2, int j) {
+#if FUSE_GU
+  const int n = n0 + l + j * N;
+#else
   const int n = n0 + j * 8 + l;
+#endif
   const int nn = (n < N2) ? n : (N2 - 1);
   const int hi = (nn >= N);
   const __global uchar* base = (hi && bank_b) ? bank_b : bank;
@@ -95,13 +105,18 @@ __kernel void gemm_raw_kq(
   const int ntiles = cfg[1];
   const int task = (int)get_group_id(0) * nsub + sgid;
   if (task >= ntiles * nx) return;
+#if NXI_MAJOR
+  const int nxi = task / ntiles;
+  const int tile = task - nxi * ntiles;
+#else
   const int tile = task / nx;
   const int nxi = task - tile * nx;
+#endif
   const int e = tile_e[tile];
   const int m0 = tile_aprow[tile];
   const int orow = tile_outrow[tile];
   const int valid = tile_valid[tile];
-  const int n0 = nxi * (NT * 8);
+  const int n0 = nxi * (FUSE_GU ? ((NT / 2) * 8) : (NT * 8));
   const int row_bytes = (K / 256) * (QTYPE == 5 ? 176 : 210);
   const int8 zero8 = (int8)0;
 
@@ -141,6 +156,9 @@ __kernel void gemm_raw_kq(
       dm5[j] = (float)hp[1];
 #endif
     }
+#if QTYPE == 5
+#pragma unroll
+#endif
     for (int sb = 0; sb < 8; sb++) {
       const int g = blk * 8 + sb;
       int8 bv[NT];
@@ -287,6 +305,28 @@ __kernel void gemm_raw_kq(
   for (int i = 0; i < MT; i++) {
     if (i * 8 >= valid) continue;
     const int row = orow + i * 8;
+#if FUSE_GU
+    const int half_nt = NT / 2;
+#pragma unroll
+    for (int jj = 0; jj < half_nt; jj++) {
+      const int col = n0 + jj * 8 + l;
+      if (col >= N) continue;
+      const float8 ga = acc[i][jj];
+      const float8 ua = acc[i][jj + half_nt];
+#define RAW_FUSE_STORE(S, FIELD) \
+      do { \
+        if (i * 8 + (S) < valid) { \
+          const int pid = pair[row + (S)]; \
+          const float gv = ga.FIELD, uv = ua.FIELD; \
+          C[(long)pid * (long)out_stride + col] = (gv / (1.0f + exp(-gv))) * uv; \
+        } \
+      } while (0)
+      RAW_FUSE_STORE(0, s0); RAW_FUSE_STORE(1, s1); RAW_FUSE_STORE(2, s2); RAW_FUSE_STORE(3, s3);
+      RAW_FUSE_STORE(4, s4); RAW_FUSE_STORE(5, s5); RAW_FUSE_STORE(6, s6); RAW_FUSE_STORE(7, s7);
+#undef RAW_FUSE_STORE
+    }
+    continue;
+#endif
     if (direct) {
       long dst[8];
 #pragma unroll
