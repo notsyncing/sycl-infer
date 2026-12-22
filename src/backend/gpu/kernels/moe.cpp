@@ -2224,6 +2224,38 @@ sycl::event moe_router_softmax_topk_split_launch(queue & q, float * logits, int 
                                            wts);
 }
 
+// Shared-expert gate dot for a precomputed (oneDNN) router logits path.  One
+// sub-group per token, exact same per-lane arithmetic and butterfly as the
+// gate sub-groups inside moe_router_logits_tiled.
+void moe_shared_gate_dot_launch(queue & q, const void * gate, uint32_t gate_type, const float * x, int x_stride,
+                                int n_tok, int n_embd, float * sgate) {
+    constexpr int GW = 4;
+    const size_t n_wg = ((size_t)n_tok + GW - 1) / GW;
+    q.parallel_for(nd_range<1>(n_wg * (GW * 32), GW * 32),
+                   [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+        const int lane = (int)(it.get_local_id(0) & 31);
+        const int sgi = (int)(it.get_local_id(0) >> 5);
+        const size_t t = it.get_group(0) * GW + (size_t)sgi;
+        if (t >= (size_t)n_tok) {
+            return;
+        }
+        const char * gp = (const char *)gate;
+        const float * xr = x + t * (size_t)x_stride;
+        float a = 0.f;
+        if (gate_type == GGML_TYPE_F32) {
+            a = moe_gate_dot_lane<GGML_TYPE_F32>(gp, xr, n_embd, lane);
+        } else if (gate_type == GGML_TYPE_BF16) {
+            a = moe_gate_dot_lane<GGML_TYPE_BF16>(gp, xr, n_embd, lane);
+        } else {
+            a = moe_gate_dot_lane<GGML_TYPE_F16>(gp, xr, n_embd, lane);
+        }
+        a = sycl::reduce_over_group(it.get_sub_group(), a, sycl::plus<float>());
+        if (lane == 0) {
+            sgate[t] = a;
+        }
+    });
+}
+
 bool moe_router_launch(queue & q, const void * gate_inp, uint32_t gp_type, const float * x, int x_stride, int n_tok,
                        int n_embd, int n_expert, int top_k, float * logits, int32_t * ids, float * wts,
                        const float * mixed, int n_embd_q, int8_t * xq, uint16_t * asa, float * xs, int32_t * off,
@@ -2232,7 +2264,8 @@ bool moe_router_launch(queue & q, const void * gate_inp, uint32_t gp_type, const
                        const int8_t * sh_wg, const uint16_t * sh_wgsc, const int8_t * sh_wu,
                        const uint16_t * sh_wusc, float * sh_out, int sh_nseg, int sh_K, bool * shared_done,
                        const int8_t * shd_w8, const uint16_t * shd_wsc, float * shd_out, const float * shd_x,
-                       const float * shd_up, int shd_nrows, int shd_K, bool * shared_down_done) {
+                       const float * shd_up, int shd_nrows, int shd_K, bool * shared_down_done,
+                       bool logits_precomputed) {
     if (shared_done) {
         *shared_done = false;
     }
@@ -2356,7 +2389,7 @@ bool moe_router_launch(queue & q, const void * gate_inp, uint32_t gp_type, const
         ef2 = moe_router_softmax_topk_shdown<256>(
                 q, logits, n_expert, top_k, ids, wts, off, cur, active, nactive, pair, n_pairs, rt_fast_copy, pos,
                 shd_w8, shd_wsc, shd_out, shd_x, shd_up, shd_nrows, shd_K);
-    } else {
+    } else if (!logits_precomputed) {
 #define SI_MOE_R(GP, ESZ)                                                                                              \
     e0 = moe_router_logits_any<GP>(q, rt_gemv, eb, gate_inp, ESZ, x, x_stride, n_tok, n_embd, n_expert, logits, \
                                    shexp_gate, shexp_type, sgate, xq, asa, xs)
@@ -2504,7 +2537,7 @@ bool moe_router_launch(queue & q, const void * gate_inp, uint32_t gp_type, const
         si::logf("[moertchk] n=%d ne=%d ids_bad=%d/%zu wts_bad=%d/%zu logits_bad=%d maxdiff=%.3g\n", n_tok,
                 n_expert, id_bad, h_ids_old.size(), w_bad, h_wts_old.size(), l_bad, (double)lmax);
     }
-    if (rt_time && !rt_old && !do_chk) {
+    if (rt_time && !rt_old && !do_chk && !logits_precomputed) {
         ef.wait();
         const double ts = (double)ef.get_profiling_info<sycl::info::event_profiling::command_start>() / 1.0e6;
         const double te = (double)ef.get_profiling_info<sycl::info::event_profiling::command_end>() / 1.0e6;
@@ -6046,6 +6079,53 @@ void moe_reduce_launch(queue & q, const float * acc, const float * wts, int top_
                        int acc_stride, float * out, int out_stride, const float * sgate, const float * shared,
                        int sh_stride) {
     const int n_eb = (n_embd + 255) / 256;
+    static const bool reduce_vec = si::env::i32("PF_MOE_REDUCE_VEC", 1) != 0;
+    if (shared && reduce_vec && top_k == 8 && n_embd > 0 && (n_embd % 4) == 0
+        && (((uintptr_t)acc & 15) == 0) && (((uintptr_t)out & 15) == 0) && (((uintptr_t)shared & 15) == 0)) {
+        const int n_ebv = (n_embd + 1023) / 1024;
+        q.submit([&](handler & h) {
+            local_accessor<float, 1> red(1, h);
+            h.parallel_for(nd_range<1>((size_t)n_tok * n_ebv * 256, 256), [=](nd_item<1> it) {
+                const int g = (int)it.get_group(0);
+                const int t = g / n_ebv;
+                const int tid = (int)it.get_local_id(0);
+                const int e = (g - t * n_ebv) * 1024 + tid * 4;
+                if (sgate) {
+                    if (tid == 0) {
+                        red[0] = sigmoid_f(sgate[t]);
+                    }
+                    it.barrier(sycl::access::fence_space::local_space);
+                }
+                if (e >= n_embd) {
+                    return;
+                }
+                float4 a = {0.f, 0.f, 0.f, 0.f};
+                const size_t base = (size_t)t * 8;
+                float4 v[8];
+#pragma unroll
+                for (int j = 0; j < 8; j++) {
+                    v[j] = *reinterpret_cast<const float4 *>(acc + (base + (size_t)j) * (size_t)acc_stride + e);
+                }
+#pragma unroll
+                for (int j = 0; j < 8; j++) {
+                    const float w = wts[base + (size_t)j];
+                    a.x() += w * v[j].x();
+                    a.y() += w * v[j].y();
+                    a.z() += w * v[j].z();
+                    a.w() += w * v[j].w();
+                }
+                const float gsc = sgate ? red[0] : 1.f;
+                const float4 sh = *reinterpret_cast<const float4 *>(shared + (size_t)t * (size_t)sh_stride + e);
+                float4 r;
+                r.x() = a.x() + gsc * sh.x();
+                r.y() = a.y() + gsc * sh.y();
+                r.z() = a.z() + gsc * sh.z();
+                r.w() = a.w() + gsc * sh.w();
+                *reinterpret_cast<float4 *>(out + (size_t)t * (size_t)out_stride + e) = r;
+            });
+        });
+        return;
+    }
     if (shared) {
         q.submit([&](handler & h) {
             local_accessor<float, 1> red(1, h);

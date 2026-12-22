@@ -4488,6 +4488,18 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                         }
                     }
                 }
+                bool pre_router_logits = false;
+                if (!host_router_flag && mode != 0 && n_tok >= 16 && L.moe.gate_inp_type == GGML_TYPE_F32
+                    && !q4x_.q4_verify_on_ && !is_cpu(dev)
+                    && si::env::i32("PF_MOE_ROUTER_F32DNNL", 1) != 0
+                    && si::env::str("PF_MOE_RT_CHK") == nullptr
+                    && si::env::str("PF_MOE_RT_OLD") == nullptr) {
+                    dnnl_gemm * DR = dnnl_for(dev);
+                    if (DR) {
+                        pre_router_logits = DR->gemm_f32_router(b.mixed, wptr(dev, L.moe.gate_inp), n_tok, n_embd,
+                                                                hp.n_expert, A.logits);
+                    }
+                }
                 if (fuse_rtq) {
                     router_fused = moe_router_launch(
                             qd, wptr(dev, L.moe.gate_inp), L.moe.gate_inp_type, b.mixed, n_embd, n_tok, n_embd,
@@ -4499,7 +4511,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                             &sh_gateup_done, want_rd ? rsh_dw8 : nullptr, want_rd ? rsh_dwsc : nullptr,
                             want_rd ? A.shout : nullptr, want_rd ? A.sh : nullptr,
                             want_rd ? (A.sh + hp.n_ff) : nullptr, want_rd ? n_embd : 0, want_rd ? hp.n_ff : 0,
-                            &sh_down_done);
+                            &sh_down_done, pre_router_logits);
                     // The verify's multi-token logits GEMV quantizes all token
                     // rows in the same launch (PF_Q4_VERIFY_RTQ, default on):
                     // skip the separate moe_actq_launch.  A decode keeps the
@@ -4513,6 +4525,18 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                                       n_embd, hp.n_expert, k, A.logits, ids_out, A.wts, nullptr, 0, nullptr, nullptr,
                                       nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0, sgw,
                                       L.moe.gate_inp_shexp_type, b.lo);
+                }
+                if (pre_router_logits && sgw != nullptr) {
+                    bool gate_done = false;
+                    if (L.moe.gate_inp_shexp_type == GGML_TYPE_F32) {
+                        dnnl_gemm * DR = dnnl_for(dev);
+                        gate_done = DR && DR->gemm_f32_router(b.mixed, wptr(dev, L.moe.gate_inp_shexp), n_tok,
+                                                              n_embd, 1, b.lo);
+                    }
+                    if (!gate_done) {
+                        moe_shared_gate_dot_launch(qd, sgw, L.moe.gate_inp_shexp_type, b.mixed, n_embd, n_tok,
+                                                   n_embd, b.lo);
+                    }
                 }
                 sgate_ready = sgw != nullptr;
             }

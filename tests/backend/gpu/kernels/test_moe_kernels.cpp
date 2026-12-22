@@ -778,6 +778,138 @@ static int test_q4_router_shared(queue & q) {
     return fails;
 }
 
+// Model-free test for the precomputed-router helpers: the shared-expert gate
+// dot launcher (one sub-group per token, exact lane arithmetic) and the shared
+// + gate-add reduce path (top_k == 8, vectorised branch included).
+static int test_shared_tail_helpers(queue & q) {
+    int fails = 0;
+    const int nt = 23, emb = 256, guard = 8;
+    std::mt19937 rng(998877);
+    std::uniform_real_distribution<float> uni(-2.f, 2.f);
+    std::vector<float> x((size_t)nt * emb), gate(emb), sg(nt);
+    for (auto & v : x) v = uni(rng);
+    for (auto & v : gate) v = uni(rng);
+    float * d_x = (float *)malloc_device(x.size() * 4, q);
+    float * d_sg = (float *)malloc_device((size_t)nt + guard, q);
+    q.memcpy(d_x, x.data(), x.size() * 4).wait();
+    std::vector<float> sgl((size_t)nt + guard, -777.f);
+    q.memcpy(d_sg, sgl.data(), sgl.size() * 4).wait();
+
+    auto run_gate = [&](uint32_t type, const std::vector<float> & gvals) {
+        const size_t gbytes = type == GGML_TYPE_F32 ? (size_t)emb * 4 : (size_t)emb * 2;
+        std::vector<char> gbuf(gbytes);
+        for (int k = 0; k < emb; k++) {
+            if (type == GGML_TYPE_F32) {
+                ((float *)gbuf.data())[k] = gvals[(size_t)k];
+            } else if (type == GGML_TYPE_F16) {
+                sycl::half h(gvals[(size_t)k]);
+                std::memcpy(&gbuf[(size_t)k * 2], &h, 2);
+            } else {
+                uint32_t bits;
+                std::memcpy(&bits, &gvals[(size_t)k], 4);
+                uint16_t h = (uint16_t)(bits >> 16);
+                std::memcpy(&gbuf[(size_t)k * 2], &h, 2);
+            }
+        }
+        void * d_g = malloc_device(gbytes, q);
+        q.memcpy(d_g, gbuf.data(), gbytes).wait();
+        std::fill(sgl.begin(), sgl.end(), -777.f);
+        q.memcpy(d_sg, sgl.data(), sgl.size() * 4).wait();
+        moe_shared_gate_dot_launch(q, d_g, type, d_x, emb, nt, emb, d_sg);
+        q.memcpy(sgl.data(), d_sg, sgl.size() * 4).wait();
+        double maxd = 0;
+        for (int t = 0; t < nt; t++) {
+            double want = 0;
+            for (int k = 0; k < emb; k++) want += (double)gvals[(size_t)k] * x[(size_t)t * emb + k];
+            if (type == GGML_TYPE_BF16) {
+                // bf16 rounding of the gate values is exact for these random
+                // values only to ~1e-3; recompute from the stored halves.
+                want = 0;
+                for (int k = 0; k < emb; k++) {
+                    uint16_t h;
+                    std::memcpy(&h, &gbuf[(size_t)k * 2], 2);
+                    float f = 0.f;
+                    uint32_t bits = (uint32_t)h << 16;
+                    std::memcpy(&f, &bits, 4);
+                    want += (double)f * x[(size_t)t * emb + k];
+                }
+            } else if (type == GGML_TYPE_F16) {
+                want = 0;
+                for (int k = 0; k < emb; k++) {
+                    uint16_t h;
+                    std::memcpy(&h, &gbuf[(size_t)k * 2], 2);
+                    sycl::half hh;
+                    std::memcpy(&hh, &h, 2);
+                    want += (double)(float)hh * x[(size_t)t * emb + k];
+                }
+            }
+            maxd = std::max(maxd, std::fabs((double)sgl[(size_t)t] - want));
+        }
+        bool bad = maxd > 5e-3;
+        for (int i = nt; i < nt + guard; i++) bad |= sgl[(size_t)i] != -777.f;
+        if (bad) {
+            printf("FAIL shared_gate_dot type=%u maxdiff=%.3g\n", type, maxd);
+            fails++;
+        } else {
+            printf("shared_gate_dot type=%u maxdiff=%.3g OK\n", type, maxd);
+        }
+        free(d_g, q);
+    };
+    run_gate(GGML_TYPE_F32, gate);
+    {
+        std::vector<float> g16 = gate;
+        run_gate(GGML_TYPE_F16, g16);
+        run_gate(GGML_TYPE_BF16, g16);
+    }
+    free(d_x, q);
+
+    // Reduce + shared-gate add, top_k == 8, partial column block tail.
+    const int top_k = 8, n_embd = 256;
+    const size_t np = (size_t)nt * top_k;
+    std::vector<float> acc(np * n_embd), wts(np), shared((size_t)nt * n_embd), sgate(nt);
+    for (auto & v : acc) v = uni(rng);
+    for (auto & v : wts) v = uni(rng) * 0.1f;
+    for (auto & v : shared) v = uni(rng);
+    for (auto & v : sgate) v = uni(rng);
+    float * d_acc = (float *)malloc_device(acc.size() * 4, q);
+    float * d_wts = (float *)malloc_device(wts.size() * 4, q);
+    float * d_sh = (float *)malloc_device(shared.size() * 4, q);
+    float * d_sgt = (float *)malloc_device(nt * 4, q);
+    float * d_out = (float *)malloc_device((size_t)nt * n_embd * 4, q);
+    q.memcpy(d_acc, acc.data(), acc.size() * 4).wait();
+    q.memcpy(d_wts, wts.data(), wts.size() * 4).wait();
+    q.memcpy(d_sh, shared.data(), shared.size() * 4).wait();
+    q.memcpy(d_sgt, sgate.data(), sgate.size() * 4).wait();
+    moe_reduce_launch(q, d_acc, d_wts, top_k, nt, n_embd, n_embd, d_out, n_embd, d_sgt, d_sh, n_embd);
+    std::vector<float> got((size_t)nt * n_embd);
+    q.memcpy(got.data(), d_out, got.size() * 4).wait();
+    double maxd = 0;
+    for (int t = 0; t < nt; t++) {
+        const double gsc = 1.0 / (1.0 + std::exp(-(double)sgate[(size_t)t]));
+        for (int e = 0; e < n_embd; e++) {
+            double want = 0;
+            for (int j = 0; j < top_k; j++) {
+                const size_t pr = (size_t)t * top_k + j;
+                want += (double)wts[pr] * acc[pr * n_embd + e];
+            }
+            want += gsc * shared[(size_t)t * n_embd + e];
+            maxd = std::max(maxd, std::fabs((double)got[(size_t)t * n_embd + e] - want));
+        }
+    }
+    if (maxd > 2e-3) {
+        printf("FAIL reduce_vec_shared maxdiff=%.3g\n", maxd);
+        fails++;
+    } else {
+        printf("reduce_vec_shared maxdiff=%.3g OK\n", maxd);
+    }
+    free(d_acc, q);
+    free(d_wts, q);
+    free(d_sh, q);
+    free(d_sgt, q);
+    free(d_out, q);
+    return fails;
+}
+
 int main(int argc, char ** argv) {
     setenv("PF_TEST_ENV_RELOAD", "1", 1);
     // n_expert is deliberately not a multiple of 32 or a power of two, so the
@@ -1286,6 +1418,7 @@ int main(int argc, char ** argv) {
 
     fails += test_q4_router_fused(q);
     fails += test_q4_router_shared(q);
+    fails += test_shared_tail_helpers(q);
     printf(fails ? "MOE KERNELS: %d FAILURES\n" : "all MoE kernel stages OK\n", fails);
     return fails ? 1 : 0;
 }

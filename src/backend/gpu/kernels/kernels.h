@@ -1062,7 +1062,12 @@ bool moe_router_launch(sycl::queue & q, const void * gate_inp, uint32_t gp_type,
                        bool * shared_done = nullptr, const int8_t * shd_w8 = nullptr,
                        const uint16_t * shd_wsc = nullptr, float * shd_out = nullptr, const float * shd_x = nullptr,
                        const float * shd_up = nullptr, int shd_nrows = 0, int shd_K = 0,
-                       bool * shared_down_done = nullptr);
+                       bool * shared_down_done = nullptr, bool logits_precomputed = false);
+// Shared-expert gate dot (one sub-group per token), exact arithmetic of the
+// gate sub-groups inside the tiled router; used when router logits are
+// precomputed by a separate dense matmul.
+void moe_shared_gate_dot_launch(sycl::queue & q, const void * gate, uint32_t gate_type, const float * x, int x_stride,
+                                int n_tok, int n_embd, float * sgate);
 // Opt-in multi-partial softmax + top-k over PRECOMPUTED per-token logits.  The
 // single-work-group fused path in moe_router_launch is the default; this is only
 // called from there when PF_MOE_TOPK_SPLIT selects S in {2,4,8}.  `split <= 1`

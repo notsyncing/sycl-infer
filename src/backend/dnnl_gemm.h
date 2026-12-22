@@ -103,6 +103,11 @@ struct dnnl_gemm {
     bool add_weight(const void * key, const void * host_data, uint32_t ggml_type, int K, int N, bool eager = true,
                     bool lazy = false);
     bool has_weight(const void * key) const;
+    // F32 router matmul: out[M][N] = x[M][K] @ weight[N][K]^T (weight row-major
+    // [N][K], both device USM).  Used by the MoE prefill router when a single
+    // dense f32 matmul beats the tiled router kernel.  The primitive is cached
+    // per (M,K,N); returns false when the shape/capture check rejects it.
+    bool gemm_f32_router(const float * x, const void * weight, int M, int K, int N, float * out);
 
     // Same conversion, but the [N][K] matrix is assembled from `n_src` row
     // blocks: source s supplies `rows_per_src[s]` consecutive rows (its own

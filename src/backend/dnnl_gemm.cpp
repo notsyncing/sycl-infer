@@ -817,6 +817,7 @@ struct dnnl_gemm::impl {
     int accsum_n = 0;
     bool actsum_shape = si::env::flag("PF_ACTQ_SHAPE");
     bool has_w4 = false;       // any u4 weight registered -> produce axg/asa
+    std::unordered_map<unsigned long long, matmul> f32_router_mm;
     // PF_LOAD_TIME: where the registration time goes.  The three parts have
     // different fixes - the host dequant+requantize is CPU (vectorise/thread),
     // the copies are pageable H2D (stage/pin), the ladder is oneDNN primitive
@@ -3768,6 +3769,38 @@ const void * dnnl_gemm::weight_concat_token(const void * ka, const void * kb, in
     p->weights.emplace(token, std::move(w));
     p->concat_cache.push_back({ka, kb, token, K, NA, NB});
     return token;
+}
+
+
+bool dnnl_gemm::gemm_f32_router(const float * x, const void * weight, int M, int K, int N, float * out) {
+    if (!p || !x || !weight || !out || M <= 0 || K <= 0 || N <= 0) {
+        return false;
+    }
+    try {
+        dnnl_capture_guard();
+    } catch (...) {
+        return false;
+    }
+    const unsigned long long key =
+            ((unsigned long long)M << 40) ^ ((unsigned long long)K << 20) ^ (unsigned long long)N;
+    auto xmd = memory::desc({M, K}, memory::data_type::f32, memory::format_tag::ab);
+    auto wmd = memory::desc({K, N}, memory::data_type::f32, memory::format_tag::ba);
+    auto dmd = memory::desc({M, N}, memory::data_type::f32, memory::format_tag::ab);
+    auto it = p->f32_router_mm.find(key);
+    if (it == p->f32_router_mm.end()) {
+        primitive_attr attr;
+        attr.set_fpmath_mode(fpmath_mode::any, true);
+        matmul::primitive_desc pd(p->eng, xmd, wmd, dmd, attr);
+        auto ins = p->f32_router_mm.emplace(key, matmul(pd));
+        it = ins.first;
+    }
+    auto xm = sycl_interop::make_memory(xmd, p->eng, sycl_interop::memory_kind::usm, (void *)x);
+    auto wm = sycl_interop::make_memory(wmd, p->eng, sycl_interop::memory_kind::usm, (void *)weight);
+    auto dm = sycl_interop::make_memory(dmd, p->eng, sycl_interop::memory_kind::usm, (void *)out);
+    std::unordered_map<int, memory> args = {
+            {DNNL_ARG_SRC, xm}, {DNNL_ARG_WEIGHTS, wm}, {DNNL_ARG_DST, dm}};
+    it->second.execute(p->st, args);
+    return true;
 }
 
 const int8_t * dnnl_gemm::weight_data(const void * key) const {
