@@ -769,10 +769,10 @@ f16 KV, `PF_PREFIX_CACHE=0`), AOT `acm-g10`, oneDNN 2026.1:
 Same 992-token repeated-sentence prompt and conditions as §5.7, AOT `acm-g10`,
 oneDNN 2026.1, context 4096, f16 KV, `PF_PREFIX_CACHE=0`:
 
-- **Short prompt: 2399 -> 2486-2511 -> 2601 tok/s** (warm prefill 0.413 -> ~0.391 -> 0.381 s;
-  the last cell includes the Q6_K down int8 store below).  The 3098-token
-  `docs/architecture.md` excerpt measures **2119 tok/s** (0.49 s
-  wall/chunk stream), matching the previous long result within run noise.
+- **Short prompt: 2399 -> 2486-2511 -> 2601 -> 2715 tok/s** (warm prefill 0.413 ->
+  ~0.391 -> 0.381 -> 0.365 s).  The 3098-token `docs/architecture.md` excerpt
+  measures **2119 -> 2253 tok/s** with the chunk-end handoff skip and residual
+  copy reduction.
   Includes: parallel warm-hit PLE gather (`PF_Q4_PLE_HIT_THREADS=8`, PLE 4.4 -> 4.1 ms,
   bit-identical), dense f16 DPAS attention enabled from 512 keys
   (`PF_XMX_F16_MIN_KEYS=512`; greedy flips only at near ties, step0/step1 margins
@@ -782,8 +782,14 @@ oneDNN 2026.1, context 4096, f16 KV, `PF_PREFIX_CACHE=0`:
   Q6_K down store for the OCL DPAS prefill path (`PF_Q4_DN_I8`, 2176 MiB on
   device 1, 3.9 s setup): down 66.2 -> 55.0 ms, expert total 164.3 -> 153.6 ms,
   greedy output identical on the 992 prompt, layer-39 FFCMP oracle cos 0.999932
-  vs CPU int8 reference.  `PF_QSA_IDX_GEMM_WG=512` is slightly slower than the
-  1024 default on the 3098-token prompt (2112 vs 2119 tok/s) and stays unset.
+  vs CPU int8 reference.  Extending the same predecoded store to Q5_K fits 18
+  layers at the default 512 MiB reserve (20 at 64 MiB; 4896-5440 MiB device),
+  bringing the short prompt to 2647 tok/s and layer-0 FFCMP cos 0.999939.
+  `forward.cpp` now copies only the last residual row for the prefill head
+  (32 KiB instead of 32 MiB) and skips the unused chunk-end residual copy for
+  non-last chunks, taking short/long to 2715/2253 tok/s with identical greedy
+  outputs.  `PF_QSA_IDX_GEMM_WG=512` is slightly slower than the 1024 default
+  on the 3098-token prompt (2112 vs 2119 tok/s) and stays unset.
 - **GDN DPAS (opt-in `PF_GDN_DPAS`, not shipped):** the WG32 register-state f16 DPAS
   core is 13.27 ms vs l16 24.6 ms for 30 layers, but device prep is 23.12 ms
   (prep+kernel 39.76 ms, full prefill -1.8%; 992-token greedy output byte-identical,
