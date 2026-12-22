@@ -1174,6 +1174,136 @@ static void test_gdn_conv_k4(queue & q) {
 // classic f16 kernel (f16 Q/P operands, f32 accumulate/softmax; measure max diff).
 // Exercises attn_launch -> attn_xmx_f16_launch; the sparse selector path
 // also routes to qsa_attn_xmx_f16_sparse_launch on matching f16 geometry.
+static void test_attn_xmx_f16_pack(queue & q) {
+    const int n_head = 16, n_kv = 2, hd = 256, tpb = 32, max_blocks = 32, n_slots = 1;
+    const int n_rows = 31, n_real = 32, qgate = 2;
+    const float scale = 1.0f / std::sqrt((float)hd);
+    kv_dtype_set_kv(kv_dtype_t::f16, kv_dtype_t::f16);
+    const size_t pool = (size_t)max_blocks * n_kv * kBlockSize * hd;
+    std::vector<sycl::half> kh(pool), vh(pool);
+    for (size_t i = 0; i < pool; i++) {
+        kh[i] = sycl::half(rnd((int)i) * 0.25f);
+        vh[i] = sycl::half(rnd((int)i + 5000) * 0.25f);
+    }
+    std::vector<float> qh((size_t)n_rows * tpb * n_head * qgate * hd);
+    for (size_t i = 0; i < qh.size(); i++) qh[i] = rnd((int)i + 90000) * 1.5f;
+    std::vector<int32_t> tab((size_t)n_slots * max_blocks);
+    for (int b = 0; b < max_blocks; b++) tab[b] = b;
+    step_info info{};
+    info.n_rows = n_rows;
+    info.n_real = n_real;
+    info.tpb = tpb;
+    for (int r = 0; r < n_rows; r++) {
+        info.slot[r] = 0;
+        info.active[r] = 1;
+        info.n_real_row[r] = n_real;
+        info.pos[r] = r * tpb;
+    }
+    sycl::half * d_k = dev<sycl::half>(q, pool), *d_v = dev<sycl::half>(q, pool);
+    float * d_q = dev<float>(q, qh.size());
+    int32_t * d_tab = dev<int32_t>(q, tab.size());
+    step_info * d_info = dev<step_info>(q, 1);
+    up(q, d_k, kh); up(q, d_v, vh); up(q, d_q, qh); up(q, d_tab, tab);
+    q.memcpy(d_info, &info, sizeof(info)).wait();
+    const size_t out_n = (size_t)tpb * n_head * hd;
+    const size_t part_n = (size_t)tpb * n_head * (2 + hd);
+    float * p0 = dev<float>(q, part_n), *p1 = dev<float>(q, part_n);
+    float * o0 = dev<float>(q, out_n), *o1 = dev<float>(q, out_n);
+    q.memset(o0, 0, out_n * 4); q.memset(o1, 0, out_n * 4);
+    setenv("PF_ATTN_XMX_F16", "1", 1);
+    setenv("PF_XMX_F16_MIN_KEYS", "0", 1);
+    setenv("PF_XMX_F16_MIN_M", "0", 1);
+    setenv("PF_XMX_F16_FUSED_SM", "0", 1);
+    attn_launch(q, d_q, d_q, d_k, d_v, p0, d_tab, n_head, n_kv, hd, 1, d_info, scale, max_blocks, n_rows, n_real,
+                o0, 0, nullptr, nullptr, &info);
+    setenv("PF_XMX_F16_FUSED_SM", "1", 1);
+    attn_launch(q, d_q, d_q, d_k, d_v, p1, d_tab, n_head, n_kv, hd, 1, d_info, scale, max_blocks, n_rows, n_real,
+                o1, 0, nullptr, nullptr, &info);
+    unsetenv("PF_XMX_F16_FUSED_SM");
+    std::vector<float> ho0(out_n), ho1(out_n);
+    q.memcpy(ho0.data(), o0, out_n * 4); q.memcpy(ho1.data(), o1, out_n * 4).wait();
+    double maxd = 0, maxrel = 0;
+    size_t bad = 0;
+    for (size_t i = 0; i < out_n; i++) {
+        if (ho0[i] == ho1[i]) continue;
+        if (!std::isfinite(ho0[i]) || !std::isfinite(ho1[i])) { bad++; continue; }
+        const double d = std::fabs((double)ho0[i] - (double)ho1[i]);
+        const double rel = d / std::max(1.0, (double)std::fabs(ho0[i]));
+        maxd = std::max(maxd, d);
+        maxrel = std::max(maxrel, rel);
+        if (d > 5e-3 * std::max(1.0, (double)std::fabs(ho0[i]))) bad++;
+    }
+    std::printf("%-34s max|diff|=%.3e rel=%.3e bad=%zu %s\n", "xmx_f16 pack out", maxd, maxrel, bad,
+                bad ? "FAIL" : "OK");
+    if (bad) g_fail++;
+    unsetenv("PF_ATTN_XMX_F16"); unsetenv("PF_XMX_F16_MIN_KEYS"); unsetenv("PF_XMX_F16_MIN_M");
+    free(d_k, q); free(d_v, q); free(d_q, q); free(d_tab, q); free(d_info, q);
+    free(p0, q); free(p1, q); free(o0, q); free(o1, q);
+    kv_dtype_set_kv(kv_dtype_t::i8, kv_dtype_t::i8);
+}
+
+static void test_qsa_xmx_f16_sparse_pack(queue & q) {
+    const int n_head = 16, n_kv = 2, hd = 256, n_rows = 8;
+    const int max_nkv = 160;
+    const int max_blocks = (max_nkv + kBlockSize - 1) / kBlockSize;
+    const int row_stride = max_nkv;
+    const float scale = 1.0f / std::sqrt((float)hd);
+    kv_dtype_set_kv(kv_dtype_t::f16, kv_dtype_t::f16);
+    const size_t pool = (size_t)max_blocks * n_kv * kBlockSize * hd;
+    std::vector<sycl::half> kh(pool), vh(pool);
+    for (size_t i = 0; i < pool; i++) {
+        kh[i] = sycl::half(rnd((int)i) * 0.25f);
+        vh[i] = sycl::half(rnd((int)i + 5000) * 0.25f);
+    }
+    const int qstride = n_head * 2 * hd;
+    std::vector<float> qh((size_t)n_rows * qstride);
+    for (size_t i = 0; i < qh.size(); i++) qh[i] = rnd((int)i + 90000) * 1.5f;
+    std::vector<int32_t> tab((size_t)max_blocks);
+    for (int b = 0; b < max_blocks; b++) tab[b] = b;
+    std::vector<int32_t> sel((size_t)n_rows * row_stride, 0), cnt(n_rows);
+    for (int r = 0; r < n_rows; r++) {
+        cnt[r] = max_nkv / 2;
+        for (int j = 0; j < cnt[r]; j++) sel[(size_t)r * row_stride + j] = j * 2;
+    }
+    sycl::half * d_k = dev<sycl::half>(q, pool), *d_v = dev<sycl::half>(q, pool);
+    float * d_q = dev<float>(q, qh.size());
+    int32_t * d_tab = dev<int32_t>(q, tab.size());
+    int32_t * d_sel = dev<int32_t>(q, sel.size());
+    int32_t * d_cnt = dev<int32_t>(q, cnt.size());
+    up(q, d_k, kh); up(q, d_v, vh); up(q, d_q, qh); up(q, d_tab, tab); up(q, d_sel, sel); up(q, d_cnt, cnt);
+    const size_t out_n = (size_t)n_rows * n_head * hd;
+    float * o0 = dev<float>(q, out_n), *o1 = dev<float>(q, out_n);
+    q.memset(o0, 0, out_n * 4); q.memset(o1, 0, out_n * 4);
+    setenv("PF_QSA_XMX_F16", "1", 1);
+    setenv("PF_XMX_F16_BLK", "64", 1);
+    setenv("PF_XMX_F16_FUSED_SM", "0", 1);
+    const bool ok0 = qsa_attn_xmx_f16_sparse_launch(q, d_q, d_q, d_k, d_v, o0, d_tab, d_sel, d_cnt, row_stride,
+                                                    n_head, n_kv, hd, n_rows, scale, max_nkv);
+    setenv("PF_XMX_F16_FUSED_SM", "1", 1);
+    const bool ok1 = qsa_attn_xmx_f16_sparse_launch(q, d_q, d_q, d_k, d_v, o1, d_tab, d_sel, d_cnt, row_stride,
+                                                    n_head, n_kv, hd, n_rows, scale, max_nkv);
+    unsetenv("PF_XMX_F16_FUSED_SM"); unsetenv("PF_XMX_F16_BLK"); unsetenv("PF_QSA_XMX_F16");
+    std::vector<float> ho0(out_n), ho1(out_n);
+    q.memcpy(ho0.data(), o0, out_n * 4);
+    q.memcpy(ho1.data(), o1, out_n * 4).wait();
+    double maxd = 0, maxv = 0;
+    size_t bad = 0;
+    for (size_t i = 0; i < out_n; i++) {
+        if (!std::isfinite(ho0[i]) || !std::isfinite(ho1[i])) { bad++; continue; }
+        maxv = std::max(maxv, (double)std::fabs(ho0[i]));
+        const double d = std::fabs((double)ho0[i] - (double)ho1[i]);
+        maxd = std::max(maxd, d);
+        if (d > 5e-3 * std::max(1.0, (double)std::fabs(ho0[i]))) bad++;
+    }
+    if (!ok0 || !ok1 || maxv == 0) bad++;
+    std::printf("%-34s max|diff|=%.3e max|out|=%.3e bad=%zu %s\n", "qsa_xmx_f16 sparse pack", maxd, maxv, bad,
+                bad ? "FAIL" : "OK");
+    if (bad) g_fail++;
+    free(d_k, q); free(d_v, q); free(d_q, q); free(d_tab, q); free(d_sel, q); free(d_cnt, q);
+    free(o0, q); free(o1, q);
+    kv_dtype_set_kv(kv_dtype_t::i8, kv_dtype_t::i8);
+}
+
 static void test_attn_xmx_f16(queue & q) {
     const int n_head = 16, n_kv = 2, hd = 256, tpb = 32, max_blocks = 8, n_slots = 2;
     const int n_rows = 2, n_real = 6, qgate = 2, nsp = 2;
@@ -1292,6 +1422,8 @@ int main() {
         test_attn_f16_v2(q);
         test_attn_combine_envs(q);
         test_attn_xmx_f16(q);
+        test_attn_xmx_f16_pack(q);
+        test_qsa_xmx_f16_sparse_pack(q);
     } catch (const sycl::exception & e) {
         std::printf("SYCL exception: %s\n", e.what());
         return 1;

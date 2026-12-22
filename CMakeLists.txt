@@ -272,7 +272,7 @@ if(OCLOC_EXECUTABLE AND EXISTS "${ATTN_DPAS_SRC}")
     add_custom_command(OUTPUT "${ATTN_DPAS_HDR}"
         COMMAND ${CMAKE_COMMAND} -E make_directory "${ATTN_DPAS_DIR}"
         COMMAND "${OCLOC_EXECUTABLE}" compile -file "${ATTN_DPAS_SRC}" -device acm-g10
-                -options "-cl-intel-256-GRF-per-thread -cl-mad-enable -DMT=4 -DNT=4"
+                -options "-cl-mad-enable -DMT=4 -DNT=2"
                 -out_dir "${ATTN_DPAS_DIR}"
         COMMAND ${CMAKE_COMMAND} "-DIN=${ATTN_DPAS_DIR}/attn_dpas_f16_dg2.bin"
                 "-DOUT=${ATTN_DPAS_HDR}" "-DNS=attn_dpas_f16_zebin" "-P" "${DPAS_OCL_EMBED}"
