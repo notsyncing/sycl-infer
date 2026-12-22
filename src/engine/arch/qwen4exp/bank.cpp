@@ -10,6 +10,7 @@
 #include "arch/qwen4exp/accessors.h"
 #include "arch/qwen4exp/hparams.h"
 #include "common/env.h"
+#include "common/quant.h"
 #include "common/w4.h"
 #include "backend/cpu/cpu_types.h"
 #include "device/device_profile.h"
@@ -193,6 +194,122 @@ void engine::q4_build_down_i8() {
     const double c1 = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
     si::logf("[q4] down int8 store: %d layer(s), %.1f GiB in %.1f s\n", nlayers,
             (double)bytes / (1024.0 * 1024.0 * 1024.0), c1 - c0);
+
+    // Prefill Q6_K down int8 store: signed int8 values with one f16 scale per
+    // 32-value group, sized [E][N*K values][ng*N scales].  It sits beside the
+    // raw down bank (decode still reads the raw layout); the DPAS prefill
+    // kernel reads it directly, skipping the Q6_K bit decode and the half-zero
+    // second DPAS (measured 2.04 -> 0.74 ms/layer standalone).
+    static const bool dn_i8_dev_on = [] {
+        const char * e = si::env::str("PF_Q4_DN_I8");
+        return !(e && std::atoi(e) == 0);
+    }();
+    if (dn_i8_dev_on && hp.n_expert > 0 && q4x_.q4_bank_layer_.size() >= (size_t)hp.n_layer) {
+        const long cap_mb = (long)si::env::i32("PF_Q4_DN_I8_MB", 0);
+        const size_t reserve_b =
+                (size_t)std::max(0, si::env::i32("PF_Q4_DN_I8_RESERVE_MB", 512)) * 1048576ull;
+        const int ndev = multi_dev ? (int)backends_.size() : 1;
+        std::vector<size_t> avail((size_t)ndev, 0);
+        std::vector<int> avail_ok((size_t)ndev, 0);
+        for (int d = 0; d < ndev; d++) {
+            if (multi_dev && d < (int)dev_kind_.size() && dev_kind_[(size_t)d] == 1) {
+                continue;
+            }
+            try {
+                sycl::device dv = dev_queue(d).get_device();
+                uint64_t fb = 0;
+                if (dv.has(sycl::aspect::ext_intel_free_memory)) {
+                    fb = dv.get_info<sycl::ext::intel::info::device::free_memory>();
+                }
+                if (fb) {
+                    avail[(size_t)d] = (size_t)fb;
+                    avail_ok[(size_t)d] = 1;
+                }
+            } catch (...) {
+            }
+        }
+        const double d0 = std::chrono::duration<double>(
+                                  std::chrono::steady_clock::now().time_since_epoch())
+                                  .count();
+        size_t dev_bytes = 0;
+        int nconv = 0;
+        for (int il = hp.n_layer - 1; il >= 0; il--) {
+            layer_t & L = m.layers[(size_t)il];
+            const moe_wt & T = L.moe.down_exps;
+            if (!T.ok() || T.type != 14 || T.K != hp.n_ff_exp || T.N != hp.n_embd ||
+                (T.K % 32) != 0 || T.E <= 0) {
+                continue;
+            }
+            const int d = multi_dev ? layer_dev_[(size_t)il] : 0;
+            if (d < 0 || d >= ndev ||
+                (multi_dev && d < (int)dev_kind_.size() && dev_kind_[(size_t)d] == 1)) {
+                continue;
+            }
+            qwen4exp_state::q4_bank_t & b = q4x_.q4_bank_layer_[(size_t)il];
+            if (!b.d || b.d_i8) {
+                continue;
+            }
+            const int E = T.E, N = T.N, K = T.K;
+            const int ng = K / 32;
+            const size_t vb = (size_t)N * (size_t)K;
+            const size_t sb = (size_t)ng * (size_t)N * 2;
+            const size_t gp = vb + sb;
+            const size_t nbytes = (size_t)E * gp;
+            if (cap_mb > 0 && (int64_t)(dev_bytes + nbytes) > (int64_t)cap_mb * 1048576LL) {
+                continue;
+            }
+            if (!avail_ok[(size_t)d] || avail[(size_t)d] < nbytes + reserve_b) {
+                continue;
+            }
+            sycl::queue & qd = dev_queue(d);
+            std::vector<uint8_t> qtmp((size_t)E * vb);
+            std::vector<float> scf((size_t)E * (size_t)N * (size_t)ng);
+            cpu_q4_convert_down(T.data, T.type, K, N, E, T.plane_bytes, qtmp.data(), scf.data());
+            std::vector<uint8_t> out(nbytes);
+            const int nth = 8;
+            std::vector<std::thread> th;
+            th.reserve((size_t)nth);
+            for (int w = 0; w < nth; w++) {
+                th.emplace_back([&, w] {
+                    for (int e = w; e < E; e += nth) {
+                        uint8_t * dst = out.data() + (size_t)e * gp;
+                        const uint8_t * src = qtmp.data() + (size_t)e * vb;
+                        for (size_t i = 0; i < vb; i++) {
+                            dst[i] = (uint8_t)(src[i] ^ 0x80u);
+                        }
+                        uint16_t * sp = (uint16_t *)(dst + vb);
+                        for (int n = 0; n < N; n++) {
+                            const float * sr =
+                                    scf.data() + ((size_t)e * (size_t)N + (size_t)n) * (size_t)ng;
+                            for (int g = 0; g < ng; g++) {
+                                sp[(size_t)g * (size_t)N + (size_t)n] = ggml_float_to_half(sr[g]);
+                            }
+                        }
+                    }
+                });
+            }
+            for (auto & x : th) {
+                x.join();
+            }
+            void * devp = sycl::malloc_device(nbytes, qd);
+            if (!devp) {
+                continue;
+            }
+            qd.memcpy(devp, out.data(), nbytes).wait();
+            b.d_i8 = devp;
+            b.sd_i8 = gp;
+            dev_bytes += nbytes;
+            avail[(size_t)d] -= nbytes;
+            nconv++;
+        }
+        if (nconv) {
+            const double d1 = std::chrono::duration<double>(
+                                      std::chrono::steady_clock::now().time_since_epoch())
+                                      .count();
+            si::logf("[q4] prefill down int8 store: %d Q6_K layer(s), %.1f MiB device in %.1f s\n",
+                    nconv, (double)dev_bytes / (1024.0 * 1024.0), d1 - d0);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

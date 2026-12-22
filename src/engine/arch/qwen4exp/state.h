@@ -236,6 +236,8 @@ struct qwen4exp_state {
         void * g = nullptr;
         void * u = nullptr;
         void * d = nullptr;
+        void * d_i8 = nullptr;   // prefill-only Q6_K down: signed int8 values + per-32 f16 scale
+        size_t sd_i8 = 0;
         size_t sg = 0, su = 0, sd = 0;
         int r = 0; // slots this layer's device could afford
         int32_t * sm = nullptr;  // slot map (decode / first prefill batch)

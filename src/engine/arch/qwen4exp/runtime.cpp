@@ -384,6 +384,7 @@ void arch_ops_registry::q4_destroy(engine & e) {
             release(b.g);
             release(b.u);
             release(b.d);
+            release(b.d_i8);
             release(b.sm);
             release(b.sm2);
         }

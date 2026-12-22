@@ -26,6 +26,7 @@
 #include "moe_dpas_ocl_zebin_mt4.h"
 #include "moe_dpas_ocl_zebin_u4_fuse.h"
 #include "moe_dpas_ocl_zebin_cb4_fuse.h"
+#include "moe_dpas_ocl_zebin_dn_i8.h"
 #include "moe_dpas_raw_ocl_zebin_q5_mt2.h"
 #include "moe_dpas_raw_ocl_zebin_q5_mt8.h"
 #include "moe_dpas_raw_ocl_zebin_q6_mt2.h"
@@ -58,6 +59,7 @@ struct plan_buf {
 struct ocl_queue_state {
     kernel_slot k[4]; // 0 mt2-u4, 1 mt4-u4, 2 mt2-cb4, 3 mt4-cb4
     kernel_slot kf[2]; // fused gate/up->h: 0 u4, 1 cb4
+    kernel_slot kd;    // predecoded int8 down store (Q6_K -> int8 per-32 scale)
     kernel_slot kr[4]; // 0 q5 mt2, 1 q5 mt8, 2 q6 mt2, 3 q6 mt8
     kernel_slot kq[1]; // q5 MT8 fused gate/up->h
     uint8_t *ap = nullptr;
@@ -187,6 +189,8 @@ ocl_queue_state *get_state(sycl::queue &q) {
                 moe_dpas_ocl_zebin_u4_fuse::kZebinSize, wu4, 4, 4, "gemm_gu_u4", "u4-fuse");
     load_kernel(q, st->kf[1], moe_dpas_ocl_zebin_cb4_fuse::kZebin,
                 moe_dpas_ocl_zebin_cb4_fuse::kZebinSize, wu4, 4, 4, "gemm_gu_u4", "cb4-fuse");
+    load_kernel(q, st->kd, moe_dpas_ocl_zebin_dn_i8::kZebin,
+                moe_dpas_ocl_zebin_dn_i8::kZebinSize, wu4, 4, 4, "gemm_gu_u4", "dn-i8");
     // Raw default: one MT8/NT2 W48 variant for every expert (measured on the
     // 992-token routing histogram); FORCE_MT=2 selects the MT2/NT4 A/B slot.
     const char *w2e = si::env::str("PF_Q4_DPAS_OCL_RAW_W2");
@@ -325,7 +329,7 @@ bool raw_layer_launch_locked(sycl::queue &q, int qtype, const uint8_t *bank, siz
                              float *C, int out_stride, float *h, int h_stride, int K, int N, int np,
                              int top_k, bool direct, bool allow_fuse = false) {
     const int N2 = direct ? N : 2 * N;
-    if (qtype != 5 && qtype != 6) return false;
+    if (qtype != 5 && qtype != 6 && qtype != 128) return false;
     if (!direct) {
         const char *e = si::env::str("PF_Q4_DPAS_OCL_Q5GU");
         if (e && std::atoi(e) == 0) return false;
@@ -335,9 +339,10 @@ bool raw_layer_launch_locked(sycl::queue &q, int qtype, const uint8_t *bank, siz
         const char *e = si::env::str("PF_Q4_DPAS_OCL_DN");
         if (e && std::atoi(e) == 0) return false;
     }
-    if (!bank || !pstride || !smap || !off_dev || n_expert <= 0 || n_expert > 256 || !pair_dev ||
-        !tok_xq || !tok_asa || !tok_xs || !C || np <= 0 || K <= 0 || N <= 0 || (K % 256) != 0 ||
-        (N % 16) != 0 || (N2 % 32) != 0 || top_k < 0)
+    if (!bank || !pstride || (!smap && qtype != 128) || !off_dev || n_expert <= 0 ||
+        n_expert > 256 || !pair_dev || !tok_xq || !tok_asa || !tok_xs || !C || np <= 0 || K <= 0 ||
+        N <= 0 || (K % (qtype == 128 ? 32 : 256)) != 0 || (N % 16) != 0 || (N2 % 32) != 0 ||
+        top_k < 0)
         return false;
     if (direct) {
         if (top_k != 0 || out_stride < N) return false;
@@ -356,9 +361,13 @@ bool raw_layer_launch_locked(sycl::queue &q, int qtype, const uint8_t *bank, siz
     const bool raw_fuse = allow_fuse && !(fuse_env && std::atoi(fuse_env) == 0) &&
                           qtype == 5 && st->kq[0].loaded;
     const char *force_env = si::env::str("PF_Q4_DPAS_OCL_FORCE_MT");
-    if (!raw_fuse && force_env && std::atoi(force_env) == 2 && st->kr[base].loaded)
-        cold = hot = &st->kr[base];
-    if (raw_fuse) cold = hot = &st->kq[0];
+    if (qtype == 128) {
+        cold = hot = &st->kd;
+    } else {
+        if (!raw_fuse && force_env && std::atoi(force_env) == 2 && st->kr[base].loaded)
+            cold = hot = &st->kr[base];
+        if (raw_fuse) cold = hot = &st->kq[0];
+    }
     if (!cold->loaded) return false;
     const int mode = 1;
 
@@ -419,7 +428,7 @@ bool raw_layer_launch_locked(sycl::queue &q, int qtype, const uint8_t *bank, siz
                 p1 = std::max(p0, std::min(npx, p1));
                 pe = p1 - p0;
                 pad = (pe + 7) & ~7;
-                const int slot = smapd[tid];
+                const int slot = smapd ? smapd[tid] : tid;
                 if (pe > 0 && slot >= 0) {
                     if (mode_ == 1) nc = (pe + ctile - 1) / ctile;
                     else if (mode_ == 2) nh = (pe + htile - 1) / htile;
@@ -466,7 +475,7 @@ bool raw_layer_launch_locked(sycl::queue &q, int qtype, const uint8_t *bank, siz
                     }
                     src_row[ap0 + r] = s;
                 }
-                const int slot = smapd[tid];
+                const int slot = smapd ? smapd[tid] : tid;
                 if (slot < 0) return;
                 if (lnth[tid] > 0) {
                     const int ntl = lnth[tid];
@@ -590,16 +599,25 @@ bool raw_layer_launch_locked(sycl::queue &q, int qtype, const uint8_t *bank, siz
     if ((mode != 2 && (N2 % (cold->nt * 8)) != 0) || (mode != 1 && (N2 % (hot->nt * 8)) != 0))
         return false;
     try {
-        if (mode != 2)
-            submit_raw_plan(q, *cold, st->p2, cfg_c, max_tc, nx_cold, bank, (uint64_t)pstride, bank_b,
-                            (uint64_t)pstride_b, st->ap, st->asaT, st->axT,
-                            raw_fuse ? (void *)h : (void *)C, pair_dev, K, N, N2, ng,
-                            raw_fuse ? 1 : (direct ? 1 : 0), raw_fuse ? h_stride : out_stride);
-        if (mode != 1)
-            submit_raw_plan(q, *hot, st->p4, cfg_h, max_th, nx_hot, bank, (uint64_t)pstride, bank_b,
-                            (uint64_t)pstride_b, st->ap, st->asaT, st->axT,
-                            raw_fuse ? (void *)h : (void *)C, pair_dev, K, N, N2, ng,
-                            raw_fuse ? 1 : (direct ? 1 : 0), raw_fuse ? h_stride : out_stride);
+        if (qtype == 128) {
+            if (mode != 2)
+                submit_plan(q, *cold, st->p2, cfg_c, max_tc, nx_cold, bank, (uint64_t)pstride, st->ap,
+                            st->asaT, st->axT, (void *)C, pair_dev, out_stride, K, N2, ng);
+            if (mode != 1)
+                submit_plan(q, *hot, st->p4, cfg_h, max_th, nx_hot, bank, (uint64_t)pstride, st->ap,
+                            st->asaT, st->axT, (void *)C, pair_dev, out_stride, K, N2, ng);
+        } else {
+            if (mode != 2)
+                submit_raw_plan(q, *cold, st->p2, cfg_c, max_tc, nx_cold, bank, (uint64_t)pstride, bank_b,
+                                (uint64_t)pstride_b, st->ap, st->asaT, st->axT,
+                                raw_fuse ? (void *)h : (void *)C, pair_dev, K, N, N2, ng,
+                                raw_fuse ? 1 : (direct ? 1 : 0), raw_fuse ? h_stride : out_stride);
+            if (mode != 1)
+                submit_raw_plan(q, *hot, st->p4, cfg_h, max_th, nx_hot, bank, (uint64_t)pstride, bank_b,
+                                (uint64_t)pstride_b, st->ap, st->asaT, st->axT,
+                                raw_fuse ? (void *)h : (void *)C, pair_dev, K, N, N2, ng,
+                                raw_fuse ? 1 : (direct ? 1 : 0), raw_fuse ? h_stride : out_stride);
+        }
     } catch (const std::exception &e) {
         si::logf("[dpas-ocl-raw] launch failed: %s - fallback\n", e.what());
         return false;
@@ -1024,6 +1042,22 @@ bool moe_dpas_ocl_down_q6_layer_launch(
                                    0, true);
 }
 
+// Predecoded int8 down store (Q6_K converted to signed int8 with one f16 scale
+// per 32-value group; values [N][K] then scale [ng][N] per expert).  Single
+// full-expert plane, no slot map: smap is null and kernel slot is the expert.
+bool moe_dpas_ocl_down_i8_layer_launch(
+        sycl::queue &q, const uint8_t *bank_d, size_t pd, const int32_t *off_dev, int n_expert,
+        const int32_t *pair_dev, const int8_t *tok_xq, const uint16_t *tok_asa,
+        const float *tok_xs, float *acc, int out_stride, int rows_total, int K, int N, int np) {
+    (void)rows_total;
+    const char *e = si::env::str("PF_Q4_DPAS_OCL_DN_I8");
+    if (e && std::atoi(e) == 0) return false;
+    std::lock_guard<std::mutex> lk(g_mu);
+    return raw_layer_launch_locked(q, 128, bank_d, pd, bank_d, pd, nullptr, off_dev, n_expert,
+                                   pair_dev, tok_xq, tok_asa, tok_xs, acc, out_stride, nullptr, 0,
+                                   K, N, np, 0, true, false);
+}
+
 #else
 void moe_dpas_ocl_release(sycl::queue &) {}
 bool moe_dpas_ocl_gate_up_layer_launch(sycl::queue &, const uint8_t *, size_t, const int32_t *,
@@ -1048,6 +1082,11 @@ bool moe_dpas_ocl_down_q6_layer_launch(
         sycl::queue &, const uint8_t *, size_t, const int32_t *, const int32_t *, int,
         const int32_t *, const int8_t *, const uint16_t *, const float *, float *, int, int, int,
         int, int) {
+    return false;
+}
+bool moe_dpas_ocl_down_i8_layer_launch(
+        sycl::queue &, const uint8_t *, size_t, const int32_t *, int, const int32_t *,
+        const int8_t *, const uint16_t *, const float *, float *, int, int, int, int, int) {
     return false;
 }
 #endif

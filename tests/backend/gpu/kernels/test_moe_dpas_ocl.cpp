@@ -485,6 +485,99 @@ static bool run_raw_case(sycl::queue & q, int qtype, bool gate_up) {
     return pass;
 }
 
+static bool run_down_i8_case(sycl::queue & q) {
+    const int E = 4, K = 512, N = 64;
+    const int ng = K / 32;
+    const int counts[4] = {5, 8, 65, 2};
+    int np = 0;
+    for (int i = 0; i < E; i++) np += counts[i];
+    const size_t vb = (size_t)N * (size_t)K;
+    const size_t sb = (size_t)ng * (size_t)N * 2;
+    const size_t plane = vb + sb;
+    std::vector<uint8_t> bank((size_t)E * plane);
+    uint32_t seed = 0x5a17c3d9u;
+    auto rnd = [&]() { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; return seed; };
+    for (int e = 0; e < E; e++) {
+        uint8_t * bp = bank.data() + (size_t)e * plane;
+        int8_t * w = (int8_t *)bp;
+        for (size_t i = 0; i < vb; i++) w[i] = (int8_t)((int)(rnd() % 201) - 100);
+        uint16_t * sc = (uint16_t *)(bp + vb);
+        for (int g = 0; g < ng; g++)
+            for (int n = 0; n < N; n++)
+                sc[(size_t)g * N + n] = f2h(0.005f + 0.0005f * (float)(rnd() % 31));
+    }
+    std::vector<int32_t> off_h(E + 1, 0), pair_dev(np);
+    for (int e = 0; e < E; e++) off_h[e + 1] = off_h[e] + counts[e];
+    for (int p = 0; p < np; p++) pair_dev[p] = (int32_t)(((long long)p * 17 + 3) % np);
+    std::vector<int8_t> xq((size_t)np * K);
+    std::vector<uint16_t> asa((size_t)np * ng);
+    std::vector<float> xs((size_t)np * ng, 0.f);
+    std::vector<float> asa_f((size_t)np * ng);
+    for (size_t i = 0; i < xq.size(); i++) xq[i] = (int8_t)((int)(rnd() % 201) - 100);
+    for (int r = 0; r < np; r++)
+        for (int g = 0; g < ng; g++) {
+            asa[(size_t)r * ng + g] = f2h(0.01f + 0.002f * (float)(rnd() % 20));
+            asa_f[(size_t)r * ng + g] = h2f(asa[(size_t)r * ng + g]);
+        }
+    uint8_t * dbank = sycl::malloc_device<uint8_t>(bank.size(), q);
+    int32_t * doff = sycl::malloc_device<int32_t>(off_h.size(), q);
+    int32_t * dpair = sycl::malloc_device<int32_t>(pair_dev.size(), q);
+    int8_t * dxq = sycl::malloc_device<int8_t>(xq.size(), q);
+    uint16_t * dasa = sycl::malloc_device<uint16_t>(asa.size(), q);
+    float * dxs = sycl::malloc_device<float>(xs.size(), q);
+    float * dout = sycl::malloc_device<float>((size_t)np * N, q);
+    q.memcpy(dbank, bank.data(), bank.size());
+    q.memcpy(doff, off_h.data(), off_h.size() * 4);
+    q.memcpy(dpair, pair_dev.data(), pair_dev.size() * 4);
+    q.memcpy(dxq, xq.data(), xq.size());
+    q.memcpy(dasa, asa.data(), asa.size() * 2);
+    q.memcpy(dxs, xs.data(), xs.size() * 4);
+    q.wait();
+    const bool ok = si::moe_dpas_ocl_down_i8_layer_launch(
+            q, dbank, plane, doff, E, dpair, dxq, dasa, dxs, dout, N, np + 512, K, N, np);
+    q.wait();
+    if (!ok) {
+        std::printf("test_moe_dpas_ocl down i8 DECLINED\n");
+        sycl::free(dbank, q); sycl::free(doff, q); sycl::free(dpair, q);
+        sycl::free(dxq, q); sycl::free(dasa, q); sycl::free(dxs, q); sycl::free(dout, q);
+        return false;
+    }
+    std::vector<float> got((size_t)np * N);
+    q.memcpy(got.data(), dout, got.size() * 4);
+    q.wait();
+    double max_abs = 0.0, max_ref = 0.0, max_rel = 0.0;
+    for (int p = 0; p < np; p++) {
+        int e = 0;
+        while (e < E - 1 && p >= off_h[e + 1]) e++;
+        const int pid = pair_dev[p];
+        const int8_t * xrow = xq.data() + (size_t)pid * K;
+        const float * arow = asa_f.data() + (size_t)pid * ng;
+        const uint8_t * bp = bank.data() + (size_t)e * plane;
+        const int8_t * w = (const int8_t *)bp;
+        const uint16_t * sc = (const uint16_t *)(bp + vb);
+        for (int c = 0; c < N; c++) {
+            double ref = 0.0;
+            for (int g = 0; g < ng; g++) {
+                long dot = 0;
+                for (int k = 0; k < 32; k++)
+                    dot += (long)w[(size_t)c * K + (size_t)g * 32 + k] * (long)xrow[(size_t)g * 32 + k];
+                ref += (double)arow[g] * (double)h2f(sc[(size_t)g * N + c]) * (double)dot;
+            }
+            const double gotv = got[(size_t)pid * N + c];
+            const double ad = std::fabs(gotv - ref);
+            max_abs = std::max(max_abs, ad);
+            max_ref = std::max(max_ref, std::fabs(ref));
+            max_rel = std::max(max_rel, ad / std::max(1.0, std::fabs(ref)));
+        }
+    }
+    const bool pass = max_rel <= 2e-3 || max_abs <= 2e-3 * std::max(1.0, max_ref);
+    std::printf("test_moe_dpas_ocl down i8 max|diff|=%.6g max|ref|=%.6g max_rel=%.3g %s\n",
+                max_abs, max_ref, max_rel, pass ? "OK" : "FAIL");
+    sycl::free(dbank, q); sycl::free(doff, q); sycl::free(dpair, q);
+    sycl::free(dxq, q); sycl::free(dasa, q); sycl::free(dxs, q); sycl::free(dout, q);
+    return pass;
+}
+
 static bool bench_raw_case(sycl::queue & q, const char * name, int qtype, bool gate_up,
                            const std::vector<int> & counts, int K, int N) {
     const int E = (int)counts.size(), N2 = gate_up ? 2 * N : N;
@@ -786,6 +879,7 @@ int main(int argc, char **argv) {
     ok = ok && run_raw_case(q, 5, true);
     ok = ok && run_raw_case(q, 5, false);
     ok = ok && run_raw_case(q, 6, false);
+    ok = ok && run_down_i8_case(q);
     si::moe_dpas_ocl_release(q);
     q.wait();
     return ok ? 0 : 2;

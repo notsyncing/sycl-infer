@@ -1007,6 +1007,17 @@ bool engine::q4_moe_down(const q4_expert_ctx & c, const q4_moe_plan & p, const i
                              n_expert, np, A.xq, A.asa, A.xs, A.acc, n_embd, n_embd, n_ff_exp);
         okd = true;
     } else if (!p.grp_off) {
+        // Prefill-only Q6_K int8 down store: values are signed int8 with one
+        // f16 scale per 32-value group (converted at setup beside the raw bank,
+        // so decode keeps the raw layout).  One int8 DPAS per group instead of
+        // Q6_K's two half-zero DPAS calls.
+        if (!okd && !dec && bank->d_i8 && bank->sd_i8 && p.down_type == 14 && A.xq && A.asa &&
+            A.xs && A.acc && A.off && A.pair &&
+            si::dev::profile_flag(qd, "PF_Q4_DPAS_OCL", si::dev::for_queue(qd).moe.dpas_ocl != 0)) {
+            okd = moe_dpas_ocl_down_i8_layer_launch(
+                    qd, (const uint8_t *)bank->d_i8, bank->sd_i8, A.off, n_expert, A.pair,
+                    A.xq, A.asa, A.xs, A.acc, n_embd, np + 512, n_ff_exp, n_embd, np);
+        }
         // Raw Q5_K/Q6_K down through the 256-GRF OpenCL/L0 DPAS module: the
         // CSR pair plan/AP pack is built on device, weights stay raw, and the
         // output goes straight to acc[pair][N] (top_k=0).

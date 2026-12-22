@@ -154,9 +154,15 @@ set(DPAS_OCL_SRC "${CMAKE_SOURCE_DIR}/src/backend/gpu/kernels/moe_dpas_ocl.cl")
 set(DPAS_OCL_EMBED "${CMAKE_SOURCE_DIR}/src/backend/gpu/kernels/embed_zebin.cmake")
 set(DPAS_OCL_HEADERS "")
 find_program(OCLOC_EXECUTABLE NAMES ocloc)
-set(DPAS_OCL_NAMES mt2 mt4 cb4_mt2 cb4_mt4 u4_fuse cb4_fuse)
+set(DPAS_OCL_NAMES mt2 mt4 cb4_mt2 cb4_mt4 u4_fuse cb4_fuse dn_i8)
 foreach(v IN ITEMS ${DPAS_OCL_NAMES})
     set(DPAS_OCL_FUSE 0)
+    set(DPAS_OCL_WITH_OFF 1)
+    set(DPAS_OCL_PREUNPACK 0)
+    set(DPAS_OCL_DIRECT_PAIR 0)
+    set(DPAS_OCL_CB4 0)
+    set(DPAS_OCL_MT 4)
+    set(DPAS_OCL_PIPE 0)
     if(v STREQUAL "mt2")
         set(DPAS_OCL_CB4 0)
         set(DPAS_OCL_MT 2)
@@ -179,6 +185,13 @@ foreach(v IN ITEMS ${DPAS_OCL_NAMES})
         set(DPAS_OCL_MT 4)
         set(DPAS_OCL_PIPE 0)
         set(DPAS_OCL_FUSE 1)
+    elseif(v STREQUAL "dn_i8")
+        set(DPAS_OCL_CB4 0)
+        set(DPAS_OCL_MT 4)
+        set(DPAS_OCL_PIPE 0)
+        set(DPAS_OCL_WITH_OFF 0)
+        set(DPAS_OCL_PREUNPACK 1)
+        set(DPAS_OCL_DIRECT_PAIR 1)
     else()
         set(DPAS_OCL_CB4 1)
         set(DPAS_OCL_MT 4)
@@ -191,7 +204,7 @@ foreach(v IN ITEMS ${DPAS_OCL_NAMES})
         add_custom_command(OUTPUT "${DPAS_OCL_HDR}"
             COMMAND ${CMAKE_COMMAND} -E make_directory "${DPAS_OCL_DIR}"
             COMMAND "${OCLOC_EXECUTABLE}" compile -file "${DPAS_OCL_SRC}" -device acm-g10
-                    -options "-cl-intel-256-GRF-per-thread -cl-mad-enable -DMT=${DPAS_OCL_MT} -DNT=4 -DWITH_OFF=1 -DPREUNPACK=0 -DCORE_ONLY=0 -DPIPE=${DPAS_OCL_PIPE} -DIOUTER=1 -DPIPE_SCALE_PREFETCH=1 -DSPLITEPI=0 -DCB4=${DPAS_OCL_CB4} -DFUSE_GU=${DPAS_OCL_FUSE}"
+                    -options "-cl-intel-256-GRF-per-thread -cl-mad-enable -DMT=${DPAS_OCL_MT} -DNT=4 -DWITH_OFF=${DPAS_OCL_WITH_OFF} -DPREUNPACK=${DPAS_OCL_PREUNPACK} -DCORE_ONLY=0 -DPIPE=${DPAS_OCL_PIPE} -DIOUTER=1 -DPIPE_SCALE_PREFETCH=1 -DSPLITEPI=0 -DCB4=${DPAS_OCL_CB4} -DFUSE_GU=${DPAS_OCL_FUSE} -DDIRECT_PAIR=${DPAS_OCL_DIRECT_PAIR}"
                     -out_dir "${DPAS_OCL_DIR}"
             COMMAND ${CMAKE_COMMAND} "-DIN=${DPAS_OCL_DIR}/moe_dpas_ocl_dg2.bin"
                     "-DOUT=${DPAS_OCL_HDR}" "-DNS=moe_dpas_ocl_zebin_${v}" "-P" "${DPAS_OCL_EMBED}"

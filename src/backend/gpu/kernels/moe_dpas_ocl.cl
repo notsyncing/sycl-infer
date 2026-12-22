@@ -37,6 +37,9 @@
 #ifndef FUSE_GU
 #define FUSE_GU 0
 #endif
+#ifndef DIRECT_PAIR
+#define DIRECT_PAIR 0
+#endif
 
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
 
@@ -476,6 +479,26 @@ __kernel void gemm_gu_u4(
       U4_FUSE_STORE(0, s0); U4_FUSE_STORE(1, s1); U4_FUSE_STORE(2, s2); U4_FUSE_STORE(3, s3);
       U4_FUSE_STORE(4, s4); U4_FUSE_STORE(5, s5); U4_FUSE_STORE(6, s6); U4_FUSE_STORE(7, s7);
 #undef U4_FUSE_STORE
+    }
+#elif DIRECT_PAIR
+    long dstb[8];
+#pragma unroll
+    for (int ss = 0; ss < 8; ss++)
+      dstb[ss] = (i * 8 + ss < valid)
+                     ? (long)pair_out[row + ss] * (long)out_stride
+                     : 0L;
+#pragma unroll
+    for (int j = 0; j < NT; j++) {
+      int n = n0 + j * 8 + l;
+      if (n >= N2) continue;
+      if (i * 8 + 0 < valid) C[dstb[0] + n] = acc[i][j].s0;
+      if (i * 8 + 1 < valid) C[dstb[1] + n] = acc[i][j].s1;
+      if (i * 8 + 2 < valid) C[dstb[2] + n] = acc[i][j].s2;
+      if (i * 8 + 3 < valid) C[dstb[3] + n] = acc[i][j].s3;
+      if (i * 8 + 4 < valid) C[dstb[4] + n] = acc[i][j].s4;
+      if (i * 8 + 5 < valid) C[dstb[5] + n] = acc[i][j].s5;
+      if (i * 8 + 6 < valid) C[dstb[6] + n] = acc[i][j].s6;
+      if (i * 8 + 7 < valid) C[dstb[7] + n] = acc[i][j].s7;
     }
 #else
 #pragma unroll
