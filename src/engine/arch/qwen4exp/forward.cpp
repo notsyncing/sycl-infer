@@ -3261,6 +3261,47 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
         return ok;
     };
 
+    // Prefill shared expert, reusing the routed path's activation tile.
+    // `moe_actq_launch` produces A.xq/A.asa from b.mixed with the same
+    // arithmetic as D->quantize(mixed), so gate/up bind that tile directly in
+    // oneDNN instead of quantizing b.mixed twice.  Gate/up runs after the
+    // routed gate/up (which consumes A.xq while hot) and before quant_h
+    // overwrites A.xq; down stays after the routed chain so A.shout is still
+    // hot for the fused reduce+gate-add.  Fallback is shared_gemms() when the
+    // shape/weights or PF_Q4_SH_REUSE=0 do not take this path.
+    auto shared_prefill_gu = [&](int d, const layer_t & L, int ntok, moe_act & A, const int8_t * xq,
+                                 const uint16_t * asa, const float * xs) -> bool {
+        dnnl_gemm * D = dnnl_for(d);
+        if (!D || !xq || !asa || !xs || (hp.n_embd % 256) != 0 || !D->has_weight(L.ffn_gate.data)
+            || !D->has_weight(L.ffn_up.data) || !D->has_weight(L.ffn_down.data)) {
+            return false;
+        }
+        static const bool sh_concat = si::env::i32("PF_Q4_SH_CONCAT", 1) != 0;
+        const void * ckey = nullptr;
+        if (sh_concat && ntok >= 16) {
+            ckey = D->weight_concat_token(L.ffn_gate.data, L.ffn_up.data, hp.n_embd, hp.n_ff, hp.n_ff);
+        }
+        if (ckey) {
+            return D->gemm_i8_csr(ckey, xq, asa, xs, nullptr, ntok, hp.n_embd, A.sh, 2 * hp.n_ff);
+        }
+        return D->gemm_i8_csr(L.ffn_gate.data, xq, asa, xs, nullptr, ntok, hp.n_embd, A.sh, 2 * hp.n_ff)
+               && D->gemm_i8_csr(L.ffn_up.data, xq, asa, xs, nullptr, ntok, hp.n_embd, A.sh + hp.n_ff,
+                                 2 * hp.n_ff);
+    };
+    auto shared_prefill_down = [&](int d, const layer_t & L, int ntok, moe_act & A) -> bool {
+        dnnl_gemm * D = dnnl_for(d);
+        if (!D || !D->has_weight(L.ffn_gate.data) || !D->has_weight(L.ffn_up.data)
+            || !D->has_weight(L.ffn_down.data)) {
+            return false;
+        }
+        const bool vsplit = q4x_.q4_verify_on_;
+        const bool nsums = vsplit;
+        act_view vd =
+            D->quantize(A.sh, A.sh + hp.n_ff, 2 * hp.n_ff, 2 * hp.n_ff, ntok, hp.n_ff, vsplit, nsums);
+        return vd.valid()
+               && D->gemm(vd, L.ffn_down.data, nullptr, 1.0f, ntok, hp.n_ff, A.shout, hp.n_embd);
+    };
+
     // In a recorded phase the layer loop is one contiguous device run, so
     // start `cur_dev` at that run's device and the in-loop handoff never fires
     // (the replay path performs it between graphs).
@@ -5181,6 +5222,8 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             // consumes them runs after the routed chain.
             bool sh_pre = false;
             bool sh_dn_deferred = false;
+            bool sh_pf_gu_done = false;
+            static const bool sh_reuse_env = si::env::i32("PF_Q4_SH_REUSE", 1) != 0;
             if (!two_pass) {
                 // PF_Q4_KTIME: the routed gate/up and down KERNELS alone, in
                 // device time.  The existing PF_Q4_HOT_TIME `gu`/`dn` columns are
@@ -5258,6 +5301,13 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                     const double t = now_ms();
                     si::logf(" gu=%.1f", t - thl);
                     thl = t;
+                }
+                if (sh_reuse_env && mode != 0 && n_tok >= 16 && !abl_nosh && !no_shgpu_flag
+                    && !q4x_.q4_verify_on_ && !is_cpu(dev) && !gate_up_quantized && !gate_up_in_csr && A.xq
+                    && A.asa && A.xs) {
+                    if (shared_prefill_gu(dev, L, n_tok, A, A.xq, A.asa, A.xs)) {
+                        sh_pf_gu_done = true;
+                    }
                 }
                 if (!gate_up_quantized) {
                     quant_h();
@@ -5644,8 +5694,11 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             } else if (abl_nosh) {
                 sh_gpu = true;
             } else if (pf_tail_ok) {
-                if (!no_shgpu_flag
-                    && shared_gemms(dev, L, n_tok, b.mixed, A, shtime ? &sh_evs : nullptr, false, nullptr)) {
+                bool sh_ok = sh_pf_gu_done && shared_prefill_down(dev, L, n_tok, A);
+                if (!sh_ok && !no_shgpu_flag) {
+                    sh_ok = shared_gemms(dev, L, n_tok, b.mixed, A, shtime ? &sh_evs : nullptr, false, nullptr);
+                }
+                if (sh_ok) {
                     if (shtime) {
                         const sycl::event ga = qd.ext_oneapi_submit_barrier();
                         moe_reduce_launch(qd, A.acc, A.wts, k, n_tok, n_embd, n_embd, b.block, n_embd,
@@ -5654,6 +5707,23 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                     } else {
                         moe_reduce_launch(qd, A.acc, A.wts, k, n_tok, n_embd, n_embd, b.block, n_embd,
                                           sgate_ready ? b.lo : nullptr, A.shout, n_embd);
+                    }
+                    sh_gpu = true;
+                }
+            } else if (sh_pf_gu_done) {
+                bool sh_ok = shared_prefill_down(dev, L, n_tok, A);
+                if (!sh_ok && !no_shgpu_flag) {
+                    sh_ok = shared_gemms(dev, L, n_tok, b.mixed, A, shtime ? &sh_evs : nullptr, false, nullptr);
+                }
+                if (sh_ok) {
+                    if (shtime) {
+                        const sycl::event ga = qd.ext_oneapi_submit_barrier();
+                        moe_gate_add_launch(qd, wptr(dev, L.moe.gate_inp_shexp), L.moe.gate_inp_shexp_type, b.mixed,
+                                            n_embd, n_tok, n_embd, A.shout, n_embd, b.block, n_embd);
+                        sh_evs.push_back({dev, 1, ga, qd.ext_oneapi_submit_barrier()});
+                    } else {
+                        moe_gate_add_launch(qd, wptr(dev, L.moe.gate_inp_shexp), L.moe.gate_inp_shexp_type, b.mixed,
+                                            n_embd, n_tok, n_embd, A.shout, n_embd, b.block, n_embd);
                     }
                     sh_gpu = true;
                 }

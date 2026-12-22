@@ -3682,7 +3682,11 @@ static void moe_grp_impl(queue & q, const char * w0, const char * w1, size_t pla
 // Quantize a MoE activation tile to the form the dense int8 path consumes:
 // per-32-group int8, an f16 scale per group and the f32 sum of the group.
 // One 32-lane group per (row, group) - the same shape as
-// `act_quant_grp_launch`, so the two agree on what an activation is.
+// `act_quant_grp_launch`, so the two agree on what an activation is.  The
+// scale/inverse and quantization loop are kept expression-for-expression
+// identical to `act_quant_grp_fast8_launch` (the shared prefill path reuses
+// this tile directly in a oneDNN gemm); the zero-group scale is masked after
+// the loop so a zero activation group still stores scale 0.
 // Eight-elements-per-lane grouped activation quantizer (4 lanes per 32-value
 // group, 8 groups/warp); bit-identical to the 4-value form below, 1.2-1.7x
 // faster on the prefill shapes (K % 256 == 0).
@@ -3723,8 +3727,8 @@ static void moe_actq_fast8(queue & q, const float * x, int x_stride, int n_rows,
             const float r = sycl::shift_group_right(sgg, mx, (uint32_t)d);
             mx = sycl::fmax(mx, ((t & d) == 0) ? l : r);
         }
-        const float sc = mx > 0.f ? mx / 127.0f : 0.f;
-        const float inv = (sc > 0.f) ? (127.0f / mx) : 0.f;
+        const float sc = mx > 0.f ? mx / 127.0f : 1.0f;
+        const float inv = 1.0f / sc;
         int qi[8];
 #pragma unroll
         for (int j = 0; j < 8; j++) {
@@ -3741,6 +3745,9 @@ static void moe_actq_fast8(queue & q, const float * x, int x_stride, int n_rows,
             sycl::half h(sc);
             uint16_t bits;
             __builtin_memcpy((void *)&bits, &h, sizeof(h));
+            if (mx <= 0.f) {
+                bits = 0;
+            }
             asa[(size_t)m * ng + g] = bits;
         }
         int sm = qi[0] + qi[1] + qi[2] + qi[3] + qi[4] + qi[5] + qi[6] + qi[7];
@@ -3794,8 +3801,8 @@ void moe_actq_launch(queue & q, const float * x, int x_stride, int n_rows, int K
                 const float r = sycl::shift_group_right(sgg, mx, (uint32_t)d);
                 mx = sycl::fmax(mx, ((t & d) == 0) ? l : r);
             }
-            const float sc = mx > 0.f ? mx / 127.0f : 0.f;
-            const float inv = (sc > 0.f) ? (127.0f / mx) : 0.f;
+            const float sc = mx > 0.f ? mx / 127.0f : 1.0f;
+            const float inv = 1.0f / sc;
             int q0 = (int)sycl::round(v0 * inv);
             int q1 = (int)sycl::round(v1 * inv);
             int q2 = (int)sycl::round(v2 * inv);
@@ -3811,6 +3818,9 @@ void moe_actq_launch(queue & q, const float * x, int x_stride, int n_rows, int K
                 sycl::half h(sc);
                 uint16_t bits;
                 __builtin_memcpy((void *)&bits, &h, sizeof(h));
+                if (mx <= 0.f) {
+                    bits = 0;
+                }
                 asa[(size_t)m * ng + g] = bits;
             }
             int sm = q0 + q1 + q2 + q3;
@@ -3833,11 +3843,14 @@ void moe_actq_launch(queue & q, const float * x, int x_stride, int n_rows, int K
         const float * xr = x + (size_t)m * (size_t)x_stride + (size_t)g * 32;
         const float v = xr[lane];
         const float mx = sycl::reduce_over_group(it.get_sub_group(), sycl::fabs(v), sycl::maximum<float>());
-        // An all-zero group stores scale 0, not 1.  With scale 1 a zero
+        // An all-zero group stores scale 0, not 1: with stored scale 1 a zero
         // activation group would contribute -127 * dmin instead of 0, i.e. the
-        // zero point applied at 127x; the same guard the KV path needs.
-        const float sc = mx > 0.f ? mx / 127.0f : 0.f;
-        const float inv = (sc > 0.f) ? (127.0f / mx) : 0.f;
+        // zero point applied at 127x; the same guard the KV path needs.  The
+        // scale expression and q loop above match act_quant_grp_launch so the
+        // prefill shared path can bind the tile directly; the zero-scale mask
+        // is applied after the loop to keep that codegen identical.
+        const float sc = mx > 0.f ? mx / 127.0f : 1.0f;
+        const float inv = 1.0f / sc;
         const int qi = (int)sycl::round(v * inv);
         const int8_t q8 = (int8_t)sycl::max(-127, sycl::min(127, qi));
         xq[(size_t)m * (size_t)K + (size_t)g * 32 + lane] = q8;
@@ -3845,6 +3858,9 @@ void moe_actq_launch(queue & q, const float * x, int x_stride, int n_rows, int K
             sycl::half h(sc);
             uint16_t bits;
             __builtin_memcpy((void *)&bits, &h, sizeof(h));
+            if (mx <= 0.f) {
+                bits = 0;
+            }
             asa[(size_t)m * (size_t)ng + g] = bits;
         }
         const int s = sycl::reduce_over_group(it.get_sub_group(), (int)q8, sycl::plus<int>());
