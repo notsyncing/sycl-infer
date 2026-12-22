@@ -106,6 +106,96 @@ void act_quant_launch(sycl::queue & q, const float * x, const float * up, int x_
 // (same per-element round/clamp, same stored f16 scale, same group sum); only
 // the memory/instruction shape changes.  PF_Q4_FAST_ACTQ=0 restores the old
 // kernel.
+// Eight-elements-per-lane form of the same bit-identical quantizer: four
+// lanes share one 32-value group (two float4-width values per lane, 8 groups
+// per warp, 64 groups per work-group), which cuts the warp count and the
+// shuffle ladder in half against the 4-value form (measured 1.2-1.7x faster).
+static void act_quant_grp_fast8_launch(sycl::queue & q, const float * x, const float * up, int x_stride, int up_stride,
+                                       int8_t * xq, uint16_t * sasc, float * xs, uint16_t * xsr, int M, int K) {
+    const int ng = K / kW4Group;
+    const int ng8 = ng / 8;
+    const int nwarps = M * ng8;
+    const int nwg = (nwarps + 7) / 8;
+    q.parallel_for(sycl::nd_range<1>((size_t)nwg * 256, 256),
+                   [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+        const int lid = (int)it.get_local_id(0);
+        const int lane = lid & 31;
+        const int sub = lane >> 2;
+        const int t = lane & 3;
+        const int warp = (int)(it.get_group(0) * 8 + (size_t)(lid / 32));
+        if (warp >= nwarps) {
+            return;
+        }
+        const int m = warp / ng8;
+        const int gb = (warp - m * ng8) * 8;
+        const int g = gb + sub;
+        const int k0 = g * kW4Group + t * 8;
+        const float * xr = x + (size_t)m * (size_t)x_stride;
+        const float * ur = up ? up + (size_t)m * (size_t)up_stride : nullptr;
+        float v[8];
+#pragma unroll
+        for (int j = 0; j < 8; j++) {
+            v[j] = xr[k0 + j];
+        }
+        if (ur) {
+#pragma unroll
+            for (int j = 0; j < 8; j++) {
+                v[j] = silu_act(v[j]) * ur[k0 + j];
+            }
+        }
+        float mx = 0.f;
+#pragma unroll
+        for (int j = 0; j < 8; j++) {
+            mx = sycl::fmax(mx, sycl::fabs(v[j]));
+        }
+        const sycl::sub_group sgg = it.get_sub_group();
+#pragma unroll
+        for (int d = 1; d < 4; d <<= 1) {
+            const float l = sycl::shift_group_left(sgg, mx, (uint32_t)d);
+            const float r = sycl::shift_group_right(sgg, mx, (uint32_t)d);
+            mx = sycl::fmax(mx, ((t & d) == 0) ? l : r);
+        }
+        const float sc = mx > 0.f ? mx / 127.0f : 1.0f;
+        const float inv = 1.0f / sc;
+        int qi[8];
+#pragma unroll
+        for (int j = 0; j < 8; j++) {
+            int qv = (int)sycl::round(v[j] * inv);
+            qi[j] = sycl::max(-127, sycl::min(127, qv));
+        }
+        const uint32_t pk0 = (uint32_t)(uint8_t)(int8_t)qi[0] | ((uint32_t)(uint8_t)(int8_t)qi[1] << 8)
+                             | ((uint32_t)(uint8_t)(int8_t)qi[2] << 16) | ((uint32_t)(uint8_t)(int8_t)qi[3] << 24);
+        const uint32_t pk1 = (uint32_t)(uint8_t)(int8_t)qi[4] | ((uint32_t)(uint8_t)(int8_t)qi[5] << 8)
+                             | ((uint32_t)(uint8_t)(int8_t)qi[6] << 16) | ((uint32_t)(uint8_t)(int8_t)qi[7] << 24);
+        *reinterpret_cast<uint32_t *>(xq + (size_t)m * (size_t)K + k0) = pk0;
+        *reinterpret_cast<uint32_t *>(xq + (size_t)m * (size_t)K + k0 + 4) = pk1;
+        if (t == 0) {
+            sycl::half h(sc);
+            uint16_t bits;
+            __builtin_memcpy((void *)&bits, &h, sizeof(h));
+            sasc[(size_t)m * ng + g] = bits;
+        }
+        if (xs || xsr) {
+            int sm = qi[0] + qi[1] + qi[2] + qi[3] + qi[4] + qi[5] + qi[6] + qi[7];
+#pragma unroll
+            for (int d = 1; d < 4; d <<= 1) {
+                const int l = sycl::shift_group_left(sgg, sm, (uint32_t)d);
+                const int r = sycl::shift_group_right(sgg, sm, (uint32_t)d);
+                sm += ((t & d) == 0) ? l : r;
+            }
+            if (t == 0) {
+                if (xs) {
+                    xs[(size_t)m * ng + g] = (float)sm;
+                }
+                if (xsr) {
+                    const float scf = (float)sycl::half(sc);
+                    xsr[(size_t)m * ng + g] = sycl::bit_cast<uint16_t>(sycl::half((float)sm * scf));
+                }
+            }
+        }
+    });
+}
+
 static void act_quant_grp_fast_launch(sycl::queue & q, const float * x, const float * up, int x_stride, int up_stride,
                                       int8_t * xq, uint16_t * sasc, float * xs, uint16_t * xsr, int M, int K) {
     const int ng = K / kW4Group;
@@ -193,7 +283,11 @@ void act_quant_grp_launch(sycl::queue & q, const float * x, const float * up, in
     if (fast_actq && !do_split && sumq == nullptr && x != nullptr && M >= 8 && (K % 128) == 0 && (x_stride % 4) == 0
         && (up == nullptr || (up_stride % 4) == 0) && (((uintptr_t)x & 15) == 0)
         && (up == nullptr || ((uintptr_t)up & 15) == 0) && (((uintptr_t)xq & 3) == 0)) {
-        act_quant_grp_fast_launch(q, x, up, x_stride, up_stride, xq, sasc, xs, xsr, M, K);
+        if ((K % 256) == 0) {
+            act_quant_grp_fast8_launch(q, x, up, x_stride, up_stride, xq, sasc, xs, xsr, M, K);
+        } else {
+            act_quant_grp_fast_launch(q, x, up, x_stride, up_stride, xq, sasc, xs, xsr, M, K);
+        }
         return;
     }
     // One 32-lane workgroup per (row, group): each lane owns exactly one value,
@@ -828,6 +922,11 @@ struct dnnl_gemm::impl {
         bool dev_backed = false;     // the caller owns dev/scales (a bank)
     };
     std::unordered_map<const void *, w_entry> weights;
+    struct concat_rec {
+        const void * ka, * kb, * token;
+        int K, NA, NB;
+    };
+    std::vector<concat_rec> concat_cache;
 
     // 4-bit weight: u4 values [N][K] (K inner, low nibble first) plus the
     // per-32-group f16 step plane (oneDNN grouped scales) and f16 offset plane
@@ -2611,7 +2710,7 @@ int dnnl_gemm::warmup() {
 }
 
 act_view dnnl_gemm::quantize(const float * x, const float * up, int x_stride, int up_stride, int M, int K,
-                             bool do_split) {
+                             bool do_split, bool need_sums) {
     act_view v;
     p->acts_valid = false;
     ++p->act_gen; // any view from before this call is now stale, valid or not
@@ -2639,12 +2738,13 @@ act_view dnnl_gemm::quantize(const float * x, const float * up, int x_stride, in
     // prefill epilogue) and, for decode, the even/odd k split the u4 GEMV
     // reads, so no separate view kernels are needed.
     p->actq_note(M, K, nullptr); // quantize() has no weight key; (M,K) is periodic per layer
-    act_quant_grp_launch(p->q, x, up, x_stride, up_stride, p->axg, p->asa, p->xs, p->corrsrc, p->axe, p->axo,
-                         do_split, M, K, p->actsum_q, p->actsum_s, p->actq_slot());
+    act_quant_grp_launch(p->q, x, up, x_stride, up_stride, p->axg, p->asa, need_sums ? p->xs : nullptr,
+                         need_sums ? p->corrsrc : nullptr, p->axe, p->axo, do_split, M, K, p->actsum_q, p->actsum_s,
+                         p->actq_slot());
     // PF_W4_GROUP > 32: the correction matmul's A operand must be binned to the
     // weight store's group (its B is the per-G off plane).  One small kernel per
     // quantize; at G == 32 the per-32 plane is already the right shape.
-    if (p->has_w4 && M > 1 && si::w4_group() > kW4Group) {
+    if (need_sums && p->has_w4 && M > 1 && si::w4_group() > kW4Group) {
         w4_corr_group_launch(p->q, p->corrsrc, p->corrsrcG, si::w4_group() / kW4Group, M, K / kW4Group);
     }
     // The M=1 BF16 store consumes float activations (not the int8 view), so
@@ -3616,6 +3716,58 @@ bool dnnl_gemm::gemm_w4_quant_group(const float * x, const float * up, const voi
         segs[i].residual = residuals[i];
     }
     return w4_grp_quant_gemv_launch(p->q, segs, n_segs, total, x, up, K);
+}
+
+const void * dnnl_gemm::weight_concat_token(const void * ka, const void * kb, int K, int NA, int NB) {
+    if (!p || !ka || !kb || K <= 0 || NA <= 0 || NB <= 0 || (K % kW4Group) != 0) {
+        return nullptr;
+    }
+    for (const auto & r : p->concat_cache) {
+        if (r.ka == ka && r.kb == kb && r.K == K && r.NA == NA && r.NB == NB) {
+            return r.token;
+        }
+    }
+    auto ita = p->weights.find(ka);
+    auto itb = p->weights.find(kb);
+    if (ita == p->weights.end() || itb == p->weights.end()) {
+        return nullptr;
+    }
+    impl::w_entry & a = ita->second;
+    impl::w_entry & b = itb->second;
+    if (!a.ok || !b.ok || a.off || b.off || !a.dev || !b.dev || !a.scales || !b.scales || a.K != K || b.K != K
+        || a.N != NA || b.N != NB) {
+        return nullptr;
+    }
+    const int N = NA + NB;
+    const int ng = K / kW4Group;
+    int8_t * dev = p->dev_alloc<int8_t>((size_t)N * (size_t)K);
+    uint16_t * sc = p->dev_alloc<uint16_t>((size_t)ng * (size_t)N);
+    if (!dev || !sc) {
+        return nullptr;
+    }
+    p->q.memcpy(dev, a.dev, (size_t)NA * (size_t)K);
+    p->q.memcpy(dev + (size_t)NA * (size_t)K, b.dev, (size_t)NB * (size_t)K);
+    for (int g = 0; g < ng; g++) {
+        p->q.memcpy(sc + (size_t)g * (size_t)N, a.scales + (size_t)g * (size_t)NA, (size_t)NA * sizeof(uint16_t));
+        p->q.memcpy(sc + (size_t)g * (size_t)N + NA, b.scales + (size_t)g * (size_t)NB,
+                    (size_t)NB * sizeof(uint16_t));
+    }
+    p->q.wait();
+    impl::w_entry w;
+    w.K = K;
+    w.N = N;
+    w.ng = ng;
+    w.dev = dev;
+    w.scales = sc;
+    w.ok = true;
+    w.wmem = sycl_interop::make_memory(memory::desc({K, N}, memory::data_type::s8, memory::format_tag::ba), p->eng,
+                                       sycl_interop::memory_kind::usm, (void *)dev);
+    w.scmem = sycl_interop::make_memory(memory::desc({1, ng * N}, memory::data_type::f16, memory::format_tag::ab),
+                                        p->eng, sycl_interop::memory_kind::usm, (void *)sc);
+    const void * token = (const void *)dev;
+    p->weights.emplace(token, std::move(w));
+    p->concat_cache.push_back({ka, kb, token, K, NA, NB});
+    return token;
 }
 
 const int8_t * dnnl_gemm::weight_data(const void * key) const {

@@ -1939,7 +1939,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                     reused = true;
                 }
                 if (!reused) {
-                    v = D->quantize(x, nullptr, xs, 0, nr, w.K, q4x_.q4_verify_on_);
+                    v = D->quantize(x, nullptr, xs, 0, nr, w.K, q4x_.q4_verify_on_, q4x_.q4_verify_on_);
                     if (ac && !cap && v.valid()) {
                         ac->x = x;
                         ac->xs = xs;
@@ -2420,9 +2420,6 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
     // Fuse the HC up input silu with its activation quantizer (and bind the
     // quantized activation directly to the oneDNN up GEMM).
     static const bool hc_pf_siluq_c = si::env::i32("PF_Q4_HC_SILUQ", 1) != 0;
-    // Never materialize the normalized xn buffer for prefill: combine+norm+quant
-    // skips the store and the fused norm/inject/mix recomputes xn from the
-    // residual + norm weights + bit-identical RMS scales.
     auto hc_pf_geom = [&](int d) {
         return hc_pf_c && !is_cpu(d) && (mode == 2 || (mode == 1 && n_tok > 1)) && n_tok > 1
                && !q4x_.q4_verify_on_ && !cap && hc == 4 && n_embd == 2048 && q4_hp(hp).hc_low_rank == 256
@@ -3206,12 +3203,24 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
         }
         if (!ok) {
             const bool vsplit = q4x_.q4_verify_on_;
-            act_view v = D->quantize(mixed, nullptr, n_embd, 0, ntok, n_embd, vsplit);
-            ok = v.valid() && D->gemm(v, L.ffn_gate.data, nullptr, 1.0f, ntok, n_embd, A.sh, 2 * hp.n_ff)
-                 && D->gemm(v, L.ffn_up.data, nullptr, 1.0f, ntok, n_embd, A.sh + hp.n_ff, 2 * hp.n_ff);
+            const bool i8_dense = D->has_weight(L.ffn_gate.data) && D->has_weight(L.ffn_up.data)
+                                  && D->has_weight(L.ffn_down.data);
+            const bool nsums = !i8_dense || vsplit;
+            static const bool sh_concat = si::env::i32("PF_Q4_SH_CONCAT", 1) != 0;
+            const void * ckey = nullptr;
+            if (sh_concat && ntok >= 16 && i8_dense) {
+                ckey = D->weight_concat_token(L.ffn_gate.data, L.ffn_up.data, n_embd, hp.n_ff, hp.n_ff);
+            }
+            act_view v = D->quantize(mixed, nullptr, n_embd, 0, ntok, n_embd, vsplit, nsums);
+            if (ckey) {
+                ok = v.valid() && D->gemm(v, ckey, nullptr, 1.0f, ntok, n_embd, A.sh, 2 * hp.n_ff);
+            } else {
+                ok = v.valid() && D->gemm(v, L.ffn_gate.data, nullptr, 1.0f, ntok, n_embd, A.sh, 2 * hp.n_ff)
+                     && D->gemm(v, L.ffn_up.data, nullptr, 1.0f, ntok, n_embd, A.sh + hp.n_ff, 2 * hp.n_ff);
+            }
             if (ok) {
                 act_view vd =
-                    D->quantize(A.sh, A.sh + hp.n_ff, 2 * hp.n_ff, 2 * hp.n_ff, ntok, hp.n_ff, vsplit);
+                    D->quantize(A.sh, A.sh + hp.n_ff, 2 * hp.n_ff, 2 * hp.n_ff, ntok, hp.n_ff, vsplit, nsums);
                 ok = vd.valid()
                      && D->gemm(vd, L.ffn_down.data, nullptr, 1.0f, ntok, hp.n_ff, A.shout, n_embd);
             }

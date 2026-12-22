@@ -278,7 +278,7 @@ struct dnnl_gemm {
     // xs, so it passes false and skips the extra stores.
     // Returns the view it produced, or an invalid one (gen == 0) on failure.
     act_view quantize(const float * x, const float * up, int x_stride, int up_stride, int M, int K,
-                      bool do_split = true);
+                      bool do_split = true, bool need_sums = true);
     // The same scratch, filled by a gather of rows that are ALREADY quantized
     // (the engine's per-layer act_quant_grp_run).  Rows are the token rows
     // pair[p0+j] / top_k; a tile the per-tile quantize() would have produced is
@@ -324,7 +324,12 @@ struct dnnl_gemm {
     void report_load(const char * who) const;
 
     // ---- diagnostics (dev checks) ----
-    const int8_t * weight_data(const void * key) const;
+    const int8_t * weight_data(const void * key) const;    // Register a device-side concatenation of two existing int8 weight stores
+    // (rows a then b) under a private token key; returns the key or nullptr.
+    // Used to run the shared expert's gate+up as one N=2*n_ff GEMM whose
+    // direct_i8 output layout is the existing interleaved A.sh rows.
+    const void * weight_concat_token(const void * ka, const void * kb, int K, int NA, int NB);
+
     const float * weight_scales(const void * key) const;
     // The grouped int8 weight's per-32-group f16 step plane ([K/32][N], the
     // layout i8_grp_gemv_launch and the MTP candidate head read); null for the

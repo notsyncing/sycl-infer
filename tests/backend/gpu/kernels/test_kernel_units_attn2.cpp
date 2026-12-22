@@ -1066,6 +1066,86 @@ static void test_attn_combine_envs(queue & q) {
     free(d_info, q); free(d_part, q); free(d_o0, q); free(d_o1, q); free(d_o2, q);
 }
 
+
+// ---------------------------------------------------------------------------
+// Prefill conv (cross_row, kernel=4) K4 warp tile must be bit-identical to the
+// old warp-per-group kernel for full and partial chunk rows, with and without
+// the beta/g precompute, and must preserve the exact q/k norm tree.
+static void test_gdn_conv_k4(queue & q) {
+    const int hd = 128, n_kv = 1, n_head = 2, kernel = 4;
+    const int conv_dim = 2 * n_kv * hd + n_head * hd; // 4 groups: q, k, v0, v1
+    const int n_rows = 2, n_real = 8, tpb = 8, n_slots = 2;
+    const float eps = 1e-6f;
+    std::vector<float> raw((size_t)n_rows * tpb * conv_dim), w((size_t)kernel * conv_dim);
+    std::vector<float> st0((size_t)n_slots * 3 * conv_dim);
+    std::vector<float> alpha((size_t)n_rows * tpb * n_head), beta((size_t)n_rows * tpb * n_head);
+    std::vector<float> dt(n_head), ssm(n_head);
+    for (size_t i = 0; i < raw.size(); i++) raw[i] = rnd((int)i + 31000);
+    for (size_t i = 0; i < w.size(); i++) w[i] = rnd((int)i + 32000) * 0.2f;
+    for (size_t i = 0; i < st0.size(); i++) st0[i] = rnd((int)i + 33000) * 0.1f;
+    for (size_t i = 0; i < alpha.size(); i++) {
+        alpha[i] = rnd((int)i + 34000) * 0.3f;
+        beta[i] = rnd((int)i + 35000) * 0.3f;
+    }
+    for (int i = 0; i < n_head; i++) {
+        dt[i] = rnd(i + 36000) * 0.1f;
+        ssm[i] = -0.1f - 0.05f * i;
+    }
+    step_info info{};
+    info.n_rows = n_rows;
+    info.n_real = n_real;
+    info.tpb = tpb;
+    for (int r = 0; r < n_rows; r++) {
+        info.pos[r] = 0;
+        info.slot[r] = r;
+        info.active[r] = 1;
+        info.n_real_row[r] = (r == n_rows - 1) ? 5 : n_real; // partial tail row
+    }
+    float * d_raw = dev<float>(q, raw.size());
+    float * dw = dev<float>(q, w.size());
+    float * d_st = dev<float>(q, st0.size());
+    float * d_out = dev<float>(q, raw.size());
+    float * d_al = dev<float>(q, alpha.size());
+    float * d_be = dev<float>(q, beta.size());
+    float * d_dt = dev<float>(q, n_head);
+    float * d_ssm = dev<float>(q, n_head);
+    float * d_pbt = dev<float>(q, alpha.size());
+    float * d_pg = dev<float>(q, alpha.size());
+    step_info * d_info = dev<step_info>(q, 1);
+    up(q, d_raw, raw); up(q, dw, w); up(q, d_st, st0); up(q, d_al, alpha); up(q, d_be, beta);
+    up(q, d_dt, dt); up(q, d_ssm, ssm); up(q, d_info, {info});
+    auto run = [&](const char * env_val, bool use_pre, std::vector<float> & out, std::vector<float> & pbt,
+                   std::vector<float> & pg) {
+        setenv("PF_GDN_CONV_K4", env_val, 1);
+        q.memset(d_out, 0, raw.size() * 4);
+        q.memset(d_pbt, 0, alpha.size() * 4);
+        q.memset(d_pg, 0, alpha.size() * 4);
+        q.wait();
+        gdn_conv_launch(q, d_raw, d_st, dw, d_out, d_info, conv_dim, kernel, hd, n_kv, eps, n_rows, n_real, 0, tpb,
+                        true, false, {}, d_al, d_be, d_dt, d_ssm, use_pre ? d_pbt : nullptr,
+                        use_pre ? d_pg : nullptr);
+        q.wait();
+        out.resize(raw.size());
+        pbt.resize(alpha.size());
+        pg.resize(alpha.size());
+        dn(q, out, d_out);
+        dn(q, pbt, d_pbt);
+        dn(q, pg, d_pg);
+    };
+    std::vector<float> ref_o, ref_bt, ref_g, o, bt, g;
+    run("0", true, ref_o, ref_bt, ref_g);
+    run("1", true, o, bt, g);
+    check_f32("gdn_conv_k4 cross_row exact", o, ref_o, 0.0, 0.0);
+    check_f32("gdn_conv_k4 pre_bt exact", bt, ref_bt, 0.0, 0.0);
+    check_f32("gdn_conv_k4 pre_g exact", g, ref_g, 0.0, 0.0);
+    run("0", false, ref_o, ref_bt, ref_g);
+    run("1", false, o, bt, g);
+    check_f32("gdn_conv_k4 no-pre exact", o, ref_o, 0.0, 0.0);
+    setenv("PF_GDN_CONV_K4", "1", 1);
+    free(d_raw, q); free(dw, q); free(d_st, q); free(d_out, q); free(d_al, q); free(d_be, q);
+    free(d_dt, q); free(d_ssm, q); free(d_pbt, q); free(d_pg, q); free(d_info, q);
+}
+
 int main() {
     setenv("PF_GDN_COLS", "8", 1);
     setenv("PF_GDN_COLS_MIN", "1", 1);
@@ -1078,6 +1158,7 @@ int main() {
         test_gdn_conv(q);
         test_gdn_head(q);
         test_gdn_prefill(q);
+        test_gdn_conv_k4(q);
         test_df_rope(q);
         test_df_attn(q);
         test_df_sel(q);

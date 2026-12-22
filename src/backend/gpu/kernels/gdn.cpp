@@ -1209,6 +1209,136 @@ static void gdn_conv_wg4_kernel(queue & q, const float * qkv_raw, float * conv_s
 // conv_state_update launch copies the same three floats).  Chunked rows keep
 // the separate launch because their first tokens read the old window while
 // the last token writes the new one.
+
+// Prefill depthwise conv (kernel_size == 4, head_k_dim == 128, cross_row):
+// four consecutive tokens per warp.  The same lane layout as the warp-per-
+// group kernel keeps the exact 128-channel q/k norm tree (lane owns channels
+// lane+32*k, ((v0^2+v2^2)+(v1^2+v3^2)) then the 16/8/4/2/1 butterfly), while
+// the 4-token tile amortises the conv weights (one aligned float4 load per
+// channel for four tokens) and the raw taps (t-3..t+3 for 4 tokens instead of
+// 16 per-token reads).  The four q/k norm reductions are interleaved per
+// butterfly stage (each token's own mask order is unchanged).  conv_w is
+// channel-major [channel][4] so w4 = conv_w + 4*ch is 16-byte aligned.
+// Partial rows and groups use padded xw slots (only valid indices are read);
+// both paths were checked bit-identical (max|diff|=0) to the warp-per-group
+// kernel on full and partial (990-token) chunk layouts.
+static void gdn_conv_k4_kernel(queue & q, const float * qkv_raw, const float * conv_state, const float * conv_w,
+                               float * conv_out, const step_info * info, int conv_dim, int head_k_dim,
+                               int n_k_heads, float eps, int n_rows, int n_real, int row0, int tpb_arg,
+                               const float * alpha_raw, const float * beta_raw, const float * dt_bias,
+                               const float * ssm_a, float * pre_bt, float * pre_g) {
+    constexpr int K = 4;
+    const int n_groups = conv_dim / head_k_dim;
+    const int n_norm_groups = 2 * n_k_heads;
+    const int pre_heads = pre_bt ? (n_groups - n_norm_groups) : 0;
+    const int tpb = tpb_arg > 0 ? tpb_arg : info->tpb;
+    const int kt = (n_real + K - 1) / K;
+    q.parallel_for(nd_range<1>((size_t)n_rows * kt * n_groups * 32, 32),
+                   [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+        const int g = it.get_group(0);
+        const int r = g / (kt * n_groups);
+        const int tg = (g / n_groups) % kt;
+        const int grp = g % n_groups;
+        const int lane = it.get_local_id(0);
+        const int rr = row0 + r;
+        const int t0 = tg * K;
+        if (rr >= info->n_rows || !info->active[rr]) return;
+        const int nval = sycl::min(n_real, row_nr(info, rr));
+        if (t0 >= nval) return;
+        const int tcnt = sycl::min(K, nval - t0);
+        const bool full = (tcnt == K);
+        const sub_group sgg = it.get_sub_group();
+        const int cb = grp * head_k_dim;
+        float v[K][4];
+        const size_t csbase = (size_t)info->slot[rr] * 3 * conv_dim;
+        const int gbase = rr * tpb + t0 - (K - 1);
+        const bool no_state = (gbase >= 0);
+#pragma unroll
+        for (int k = 0; k < 4; k++) {
+            const int ch = cb + lane + 32 * k;
+            const sycl::float4 w4 = *reinterpret_cast<const sycl::float4 *>(conv_w + (size_t)4 * ch);
+            const float w[4] = {w4.x(), w4.y(), w4.z(), w4.w()};
+            float xw[K + 3];
+            if (full) {
+                if (no_state) {
+#pragma unroll
+                    for (int idx = 0; idx < K + 3; idx++)
+                        xw[idx] = qkv_raw[(size_t)(gbase + idx) * conv_dim + ch];
+                } else {
+#pragma unroll
+                    for (int idx = 0; idx < K + 3; idx++) {
+                        const int gt = gbase + idx;
+                        xw[idx] = gt >= 0 ? qkv_raw[(size_t)gt * conv_dim + ch]
+                                          : conv_state[csbase + (size_t)(gt + 3) * conv_dim + ch];
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int idx = 0; idx < K + 3; idx++) {
+                    if (idx < tcnt + 3) {
+                        const int gt = gbase + idx;
+                        xw[idx] = gt >= 0 ? qkv_raw[(size_t)gt * conv_dim + ch]
+                                          : conv_state[csbase + (size_t)(gt + 3) * conv_dim + ch];
+                    } else {
+                        xw[idx] = 0.f;
+                    }
+                }
+            }
+#pragma unroll
+            for (int j = 0; j < K; j++) {
+                float acc = 0.f;
+#pragma unroll
+                for (int i = 0; i < 4; i++) acc += w[i] * xw[j + i];
+                v[j][k] = silu_f(acc);
+            }
+        }
+        if (grp < n_norm_groups) {
+            float ss[K];
+#pragma unroll
+            for (int j = 0; j < K; j++) {
+                const float a = v[j][0] * v[j][0] + v[j][2] * v[j][2];
+                const float b = v[j][1] * v[j][1] + v[j][3] * v[j][3];
+                ss[j] = a + b;
+            }
+#pragma unroll
+            for (int mask = 16; mask > 0; mask >>= 1) {
+#pragma unroll
+                for (int j = 0; j < K; j++) ss[j] += sycl::permute_group_by_xor(sgg, ss[j], mask);
+            }
+#pragma unroll
+            for (int j = 0; j < K; j++) {
+                if (j < tcnt) {
+                    const float inv = 1.0f / sycl::fmax(sycl::sqrt(ss[j]), eps);
+#pragma unroll
+                    for (int k = 0; k < 4; k++) v[j][k] *= inv;
+                }
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < K; j++) {
+            if (j < tcnt) {
+                const int row = rr * tpb + t0 + j;
+#pragma unroll
+                for (int k = 0; k < 4; k++) conv_out[(size_t)row * conv_dim + cb + lane + 32 * k] = v[j][k];
+            }
+        }
+        if (pre_heads > 0 && grp >= n_norm_groups && grp < n_norm_groups + pre_heads && lane == 0) {
+            const int h = grp - n_norm_groups;
+#pragma unroll
+            for (int j = 0; j < K; j++) {
+                if (j < tcnt) {
+                    const int row = rr * tpb + t0 + j;
+                    const size_t bi = (size_t)row * (size_t)pre_heads + (size_t)h;
+                    float bt, g2;
+                    gdn_head_coeffs(alpha_raw[bi], beta_raw[bi], dt_bias[h], ssm_a[h], bt, g2);
+                    pre_bt[bi] = bt;
+                    pre_g[bi] = g2;
+                }
+            }
+        }
+    });
+}
+
 void gdn_conv_launch(queue & q, const float * qkv_raw, float * conv_state, const float * conv_w, float * conv_out,
                      const step_info * info, int conv_dim, int kernel_size, int head_k_dim, int n_k_heads,
                      float eps, int n_rows, int n_real, int row0, int tpb_arg, bool cross_row,
@@ -1221,6 +1351,12 @@ void gdn_conv_launch(queue & q, const float * qkv_raw, float * conv_state, const
         gdn_conv_wg4_kernel(q, qkv_raw, conv_state, conv_w, conv_out, info, conv_dim, head_k_dim, n_k_heads, eps,
                             n_rows, n_real, row0, tpb_arg, update_state, snap, alpha_raw, beta_raw, dt_bias, ssm_a,
                             pre_bt, pre_g);
+        return;
+    }
+    const bool k4 = si::env::i32("PF_GDN_CONV_K4", 1) != 0;
+    if (k4 && cross_row && kernel_size == 4 && head_k_dim == 128 && conv_dim % head_k_dim == 0) {
+        gdn_conv_k4_kernel(q, qkv_raw, conv_state, conv_w, conv_out, info, conv_dim, head_k_dim, n_k_heads, eps,
+                           n_rows, n_real, row0, tpb_arg, alpha_raw, beta_raw, dt_bias, ssm_a, pre_bt, pre_g);
         return;
     }
     const int n_groups = conv_dim / head_k_dim;

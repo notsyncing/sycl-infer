@@ -919,9 +919,35 @@ sycl::event q4_silu_scale_launch(queue & q, float * x, int n, float scale) {
 bool q4_hc_prefill_siluq_launch(queue & q, const float * x, int8_t * xq, uint16_t * asa, int n_tok, int lowr,
                                 float scale) {
     constexpr int WG = 256, NG = 8;
-    if (!x || !xq || !asa || n_tok <= 0 || lowr != WG || (((uintptr_t)x & 15) != 0)
-        || (((uintptr_t)xq & 3) != 0)) {
+    if (!x || !xq || !asa || n_tok <= 0 || lowr != WG) {
         return false;
+    }
+    static const bool vec = si::env::i32("PF_Q4_HC_SILUQ_VEC", 1) != 0;
+    if (!vec || (((uintptr_t)x & 15) != 0) || (((uintptr_t)xq & 3) != 0)) {
+        q.submit([&](handler & h) {
+            h.parallel_for(nd_range<1>((size_t)n_tok * WG, WG), [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+                const int tok = (int)it.get_group(0);
+                const int tid = (int)it.get_local_id(0);
+                const int g = tid >> 5;
+                const int lane = tid & 31;
+                const sub_group sg = it.get_sub_group();
+                const size_t idx = (size_t)tok * WG + (size_t)g * 32 + (size_t)lane;
+                const float v = silu_f(x[idx] * scale);
+                const float mx = sycl::reduce_over_group(sg, sycl::fabs(v), sycl::maximum<float>());
+                const float sc = mx > 0.f ? mx / 127.0f : 1.0f;
+                const float inv = 1.0f / sc;
+                const int qi = (int)sycl::round(v * inv);
+                const int8_t q8 = (int8_t)sycl::max(-127, sycl::min(127, qi));
+                xq[idx] = q8;
+                if (lane == 0) {
+                    sycl::half hs(sc);
+                    uint16_t bits;
+                    __builtin_memcpy((void *)&bits, &hs, sizeof(bits));
+                    asa[(size_t)tok * NG + g] = bits;
+                }
+            });
+        });
+        return true;
     }
     // Float4 per lane: one warp covers four 32-value groups (8 lanes -> 4
     // values, 8-lane XOR max ladder), two warps per token, four tokens per WG.
