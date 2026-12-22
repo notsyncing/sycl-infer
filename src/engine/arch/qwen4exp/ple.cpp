@@ -156,28 +156,72 @@ void engine::q4_ple_gather(int dev, int n_tok, int mode) {
         const int total = n_tok * n_heads;
         const int32_t * const ip = idx.data();
         size_t hits = 0, misses = 0;
-        for (int e = 0; e < total; e++) {
-            const int32_t row = ip[e];
-            const uint32_t slot = (uint32_t)row & cap_mask;
-            const int ei = e / n_heads;
-            const int eh = e - ei * n_heads;
-            float * dst = dst0 + (size_t)ei * (size_t)n_embd + (size_t)eh * row_floats;
-            if (tags[slot] == row) {
-                std::memcpy(dst, rows + (size_t)slot * row_floats, row_floats * sizeof(float));
-                hits++;
-            } else {
-                const char * src = base + (size_t)row * rb;
-                dequantize_row(type, src, dst, hd);
-                if (dontneed) {
-                    const size_t pg = 4096;
-                    const size_t a0 = (size_t)src & ~(pg - 1);
-                    const size_t a1 = ((size_t)src + rb + pg - 1) & ~(pg - 1);
-                    madvise((void *)a0, a1 - a0, MADV_DONTNEED);
+        bool gathered = false;
+        static const int hit_thr_env = si::env::i32("PF_Q4_PLE_HIT_THREADS", 8);
+        const int nthr = hit_thr_env < 1 ? 1 : (hit_thr_env > 16 ? 16 : hit_thr_env);
+        if (nthr > 1 && total >= 512) {
+            // Optimistic read-only parallel gather: on a warm cache every row is
+            // a copy from engram_row_ and the cache is never written, so each
+            // thread can copy its disjoint output rows in parallel.  Any miss
+            // disables that path and the serial pass below performs the full
+            // gather + cache update (the partial hit copies are overwritten).
+            std::vector<char> any_miss((size_t)nthr, 0);
+            auto work = [&](int tid) {
+                for (int e = tid; e < total; e += nthr) {
+                    const int32_t row = ip[e];
+                    const uint32_t slot = (uint32_t)row & cap_mask;
+                    if (tags[slot] != row) {
+                        any_miss[(size_t)tid] = 1;
+                        continue;
+                    }
+                    const int ei = e / n_heads;
+                    const int eh = e - ei * n_heads;
+                    float * dst = dst0 + (size_t)ei * (size_t)n_embd + (size_t)eh * row_floats;
+                    std::memcpy(dst, rows + (size_t)slot * row_floats, row_floats * sizeof(float));
                 }
-                std::memcpy(q4x_.engram_row_.data() + (size_t)slot * row_floats, dst,
-                            row_floats * sizeof(float));
-                tags[slot] = row;
-                misses++;
+            };
+            std::vector<std::thread> th;
+            th.reserve((size_t)nthr);
+            for (int t = 1; t < nthr; t++) {
+                th.emplace_back(work, t);
+            }
+            work(0);
+            for (auto & x : th) {
+                x.join();
+            }
+            bool miss = false;
+            for (char c : any_miss) {
+                miss = miss || c != 0;
+            }
+            if (!miss) {
+                hits = (size_t)total;
+                gathered = true;
+            }
+        }
+        if (!gathered) {
+            for (int e = 0; e < total; e++) {
+                const int32_t row = ip[e];
+                const uint32_t slot = (uint32_t)row & cap_mask;
+                const int ei = e / n_heads;
+                const int eh = e - ei * n_heads;
+                float * dst = dst0 + (size_t)ei * (size_t)n_embd + (size_t)eh * row_floats;
+                if (tags[slot] == row) {
+                    std::memcpy(dst, rows + (size_t)slot * row_floats, row_floats * sizeof(float));
+                    hits++;
+                } else {
+                    const char * src = base + (size_t)row * rb;
+                    dequantize_row(type, src, dst, hd);
+                    if (dontneed) {
+                        const size_t pg = 4096;
+                        const size_t a0 = (size_t)src & ~(pg - 1);
+                        const size_t a1 = ((size_t)src + rb + pg - 1) & ~(pg - 1);
+                        madvise((void *)a0, a1 - a0, MADV_DONTNEED);
+                    }
+                    std::memcpy(q4x_.engram_row_.data() + (size_t)slot * row_floats, dst,
+                                row_floats * sizeof(float));
+                    tags[slot] = row;
+                    misses++;
+                }
             }
         }
         q4x_.engram_hits_ += hits;
