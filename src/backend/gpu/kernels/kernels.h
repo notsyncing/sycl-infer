@@ -458,7 +458,7 @@ void qsa_idx_update_batch_launch(sycl::queue & q, const float * kraw, int pos0, 
                                  float * poolf, const float * k_norm, int id, int kp, int n_rot, float rope_base,
                                  float eps, int n_tok);
 void qsa_score_rows_launch(sycl::queue & q, const float * qact, const sycl::half * pool, int n_pool, int id, int inh,
-                           float inv, float * scores, int n_tok);
+                           float inv, float * scores, int n_tok, int dense_prefix = 0);
 void qsa_topk_rows_launch(sycl::queue & q, const float * scores, int n_pool, int n_top_max, int kp, int pos0,
                           int row_stride, int32_t * pools, int32_t * counts, int32_t * sel, int n_tok,
                           int expand_tokens = 1);
@@ -479,6 +479,10 @@ void attn_launch(sycl::queue & q, const float * qbuf, const float * gate, const 
 // out == nullptr (a fused n_splits == 1 call keeps the classic kernel).
 void attn_combine_launch(sycl::queue & q, const float * partials, const float * gate, float * out,
                          const step_info * info, int n_head, int head_dim, int n_splits, int n_rows, int n_real);
+// Flat prefilling combine for contiguous w-row / 1-token-info partials (no step_info):
+// used by the whole-chunk QSA direct path; same split order/exp weights as attn_combine.
+void attn_combine_flat_launch(sycl::queue & q, const float * partials, const float * gate, float * out,
+                              int n_head, int head_dim, int n_splits, int n_rows);
 // XMX (oneDNN int8 matmul) prefill attention - default on, PF_ATTN_XMX=0
 // disables, see attn_xmx.cpp.
 // Fills the split-partials layout; returns false if the call is out of scope

@@ -1006,6 +1006,27 @@ static void test_qsa_score_rows(queue & q) {
         for (int p = 0; p < n_pool; p++) exp[(size_t)r * n_pool + p] = row[p];
     }
     check_f32("qsa_score_rows vs single", sc, exp, 1e-4, 1e-3);
+    // dense_prefix: skipped dense-equivalent rows are not written; the suffix
+    // rows match the full run exactly.
+    {
+        std::vector<float> sc2((size_t)n_tok * n_pool, -777.f);
+        float * d_sc2 = dev<float>(q, sc2.size());
+        up(q, d_sc2, sc2);
+        qsa_score_rows_launch(q, d_qa, d_pool, n_pool, id, inh, 0.7f, d_sc2, n_tok, 1);
+        dn(q, sc2, d_sc2);
+        bool okp = true;
+        for (int p = 0; p < n_pool; p++) {
+            if (sc2[p] != -777.f) okp = false;
+        }
+        for (int r = 1; r < n_tok; r++) {
+            for (int p = 0; p < n_pool; p++) {
+                if (sc2[(size_t)r * n_pool + p] != sc[(size_t)r * n_pool + p]) okp = false;
+            }
+        }
+        std::printf("%-32s %s\n", "qsa_score_rows dense_prefix", okp ? "OK" : "FAIL");
+        if (!okp) g_fail++;
+        free(d_sc2, q);
+    }
     free(d_qa, q); free(d_pool, q); free(d_sc, q); free(d_one, q);
     // PF_QSA_SCORE_TILE on the qwen4exp geometry (id 128, inh 4): compare the
     // SLM-tiled kernel against the default at shapes with partial row/pool tiles.

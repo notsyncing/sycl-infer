@@ -1537,8 +1537,52 @@ void engine::qsa_devattn_prefill_run_dev(int a, int dev, int n_tok, int slot, co
     const bool direct_ok = si::env::i32("PF_QSA_DIRECT", 1) != 0 && hd == 256
                            && kv_k_dtype() == kv_v_dtype()
                            && (kv_k_dtype() == kv_dtype_t::f16 || kv_k_dtype() == kv_dtype_t::i8);
-    for (int w = 0; w < n_tok; w += W) {
-        const int T = std::min(W, n_tok - w);
+    // PF_QSA_FLAT=1: whole-chunk direct+flat-combine waves.  The direct kernel
+    // takes n_rows beyond kMaxB, and attn_combine_flat_launch needs no
+    // step_info, so sinfo launches disappear and the wave size is bounded only
+    // by the partials_dec slice ring (pdec_rows*dec_splits): wave 240 for
+    // max-slots 1 on A770 instead of 32 (5 waves vs 32 per 1024-token chunk,
+    // 2 launches/wave instead of 3).  Only the non-staged per-layer selector
+    // keeps dsel/dcounts for the whole chunk; staged long-context tiles stay
+    // on the kQsaSelRows path.
+    const bool flat_req = si::env::i32("PF_QSA_FLAT", 1) != 0;
+    const bool flat_ok = flat_req && direct_ok && !q4x_.qsa.pf_staged && nsp <= 256 && (nh % nkv) == 0
+                         && (kv_k_dtype() == kv_dtype_t::f16 || (ksc != nullptr && vsc != nullptr));
+    int W_run = W;
+    if (flat_ok) {
+        const int pdec_rows = std::max(state_slots_, 8);
+        const int slice_cap = pdec_rows * std::max(1, dec_splits);
+        const int wmax = std::max(1, slice_cap / std::max(1, nsp));
+        W_run = std::min(n_tok, wmax);
+    }
+    for (int w = 0; w < n_tok; w += W_run) {
+        const int T = std::min(W_run, n_tok - w);
+        if (flat_ok) {
+            if (qsa_attn_direct_launch(q, qbuf + (size_t)w * qstride, kp, vp, ksc, vsc, part, src,
+                                       d.dsel + (size_t)w * d.cap_keys, d.dcounts + w, d.cap_keys, nh, nkv, hd, nsp,
+                                       T, hp.attn_scale)) {
+                attn_combine_flat_launch(q, part, qbuf + (size_t)w * qstride, attn_out + (size_t)w * nh * hd, nh, hd,
+                                         nsp, T);
+                continue;
+            }
+            // Very defensive: if the direct launcher rejected the shape, fall
+            // back to kMaxB-row gather waves (x.sinfo cannot hold more rows).
+            for (int ww = 0; ww < T; ww += W) {
+                const int tt = std::min(W, T - ww);
+                const int base = w + ww;
+                qsa_sinfo_multi_launch(q, x.sinfo, d.dcounts + base, tt);
+                qsa_compact_ensure(dev);
+                qsa_gather_rows_launch(q, kp, vp, src, d.dsel + (size_t)base * d.cap_keys, d.dcounts + base,
+                                       d.cap_keys, d.cap_blocks, tt, nkv, hd, kBlockSize, d.ck, d.cv, ksc, vsc,
+                                       d.cks, d.cvs, (int)kv_dtype_row_bytes(kv_k_dtype(), hd),
+                                       (int)kv_dtype_row_bytes(kv_v_dtype(), hd), hd / kI8Q);
+                cbe.attn(qbuf + (size_t)base * qstride, qbuf + (size_t)base * qstride, d.ck, d.cv, part, d.tab, nh,
+                         nkv, hd, nsp, x.sinfo, hp.attn_scale, d.cap_blocks, tt, 1, nullptr, 0, d.cks, d.cvs);
+                cbe.attn_combine(part, qbuf + (size_t)base * qstride, attn_out + (size_t)base * nh * hd, x.sinfo, nh,
+                                 hd, nsp, tt, 1);
+            }
+            continue;
+        }
         qsa_sinfo_multi_launch(q, x.sinfo, d.dcounts + w, T);
         if (direct_ok
             && qsa_attn_direct_launch(q, qbuf + (size_t)w * qstride, kp, vp, ksc, vsc, part, src,
@@ -1559,7 +1603,8 @@ void engine::qsa_devattn_prefill_run_dev(int a, int dev, int n_tok, int slot, co
                          1);
     }
     if (si::env::flag("PF_Q4_QSADBG")) {
-        si::logf("[qsa] devattn prefill(dev-sel) a=%d slot=%d n_tok=%d wave=%d nsp=%d\n", a, slot, n_tok, W, nsp);
+        si::logf("[qsa] devattn prefill(dev-sel) a=%d slot=%d n_tok=%d wave=%d nsp=%d flat=%d\n", a, slot, n_tok,
+                 W_run, nsp, (int)flat_ok);
     }
 }
 
@@ -2055,6 +2100,9 @@ bool engine::qsa_attention(int a, const layer_t & L, int dev, int n_tok, const s
             //    pool to one device buffer.
             qsa_flush();
             const int n_pool_vis = (pos0 + n_tok) / kp;
+            // Rows with pool count <= n_pool_max are dense-equivalent (topk
+            // selects every key without reading scores); skip scoring them.
+            const int dense_prefix = std::max(0, std::min(n_tok, (n_pool_max + 1) * kp - 1 - pos0));
             const bool staged = q4x_.qsa.pf_staged;
             qsa_idx_dev_ensure(dev, n_tok);
             if (!staged) {
@@ -2163,8 +2211,9 @@ bool engine::qsa_attention(int a, const layer_t & L, int dev, int n_tok, const s
                 for (int r0 = 0; r0 < n_tok; r0 += kQsaSelRows) {
                     const int tr = std::min(kQsaSelRows, n_tok - r0);
                     phase(q4x_.qsa.sel_ms, [&] {
+                        const int dense_tile = std::max(0, std::min(tr, dense_prefix - r0));
                         qsa_score_rows_launch(q, b.q + (size_t)r0 * (size_t)qn, pool, n_pool_vis, id, inh,
-                                              1.0f / std::sqrt((float)id), d.r_scores, tr);
+                                              1.0f / std::sqrt((float)id), d.r_scores, tr, dense_tile);
                         qsa_topk_rows_launch(q, d.r_scores, n_pool_vis, n_pool_max, kp, pos0 + r0, d.cap_keys,
                                              d.r_pools, d.dcounts, d.dsel, tr, 1);
                     });
@@ -2176,7 +2225,7 @@ bool engine::qsa_attention(int a, const layer_t & L, int dev, int n_tok, const s
             } else {
                 phase(q4x_.qsa.sel_ms, [&] {
                     qsa_score_rows_launch(q, b.q, pool, n_pool_vis, id, inh, 1.0f / std::sqrt((float)id), d.r_scores,
-                                          n_tok);
+                                          n_tok, dense_prefix);
                     qsa_topk_rows_launch(q, d.r_scores, n_pool_vis, n_pool_max, kp, pos0, d.cap_keys, d.r_pools,
                                          d.dcounts, d.dsel, n_tok, 1);
                 });

@@ -1229,4 +1229,67 @@ void attn_combine_launch(queue & q, const float * partials, const float * gate, 
     });
 }
 
+void attn_combine_flat_launch(queue & q, const float * partials, const float * gate, float * out, int n_head,
+                              int head_dim, int n_splits, int n_rows) {
+    const int pstride = 2 + head_dim;
+    const int qgate = gate ? 2 : 1;
+    const int qstride = n_head * qgate * head_dim;
+    const int G = (head_dim % 64 == 0) ? 64 : ((head_dim % 32 == 0) ? 32 : head_dim);
+    if (n_rows <= 0 || n_head <= 0 || head_dim <= 0 || n_splits <= 0 || n_splits > 256 || G <= 0
+        || head_dim % G != 0) {
+        return;
+    }
+    const int chunks = head_dim / G;
+    const size_t total = (size_t)n_rows * (size_t)n_head * (size_t)chunks * (size_t)G;
+    q.submit([&](handler & h) {
+        local_accessor<float, 1> wbuf(256, h);
+        h.parallel_for(nd_range<1>(total, (size_t)G), [=](nd_item<1> it) {
+            const int gid0 = (int)it.get_group(0);
+            const int chunk = gid0 % chunks;
+            const int hg = gid0 / chunks;
+            const int hd = hg % n_head;
+            const int r = hg / n_head;
+            const int d = chunk * G + (int)it.get_local_id(0);
+            const float * part = partials + ((size_t)r * n_head + hd) * n_splits * pstride;
+            const int lid = (int)it.get_local_id(0);
+            if (lid < n_splits) {
+                float M = -INFINITY;
+                for (int s = 0; s < n_splits; s++) {
+                    M = sycl::max(M, part[s * pstride]);
+                }
+                for (int s = lid; s < n_splits; s += G) {
+                    wbuf[s] = sycl::exp(part[s * pstride] - M);
+                }
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+            float sum = 0.f, acc = 0.f;
+            int s = 0;
+            for (; s + 3 < n_splits; s += 4) {
+                const float w0 = wbuf[s], w1 = wbuf[s + 1], w2 = wbuf[s + 2], w3 = wbuf[s + 3];
+                const float l0 = part[(s + 0) * pstride + 1], l1 = part[(s + 1) * pstride + 1];
+                const float l2 = part[(s + 2) * pstride + 1], l3 = part[(s + 3) * pstride + 1];
+                const float a0 = part[(s + 0) * pstride + 2 + d], a1 = part[(s + 1) * pstride + 2 + d];
+                const float a2 = part[(s + 2) * pstride + 2 + d], a3 = part[(s + 3) * pstride + 2 + d];
+                sum += l0 * w0;
+                sum += l1 * w1;
+                sum += l2 * w2;
+                sum += l3 * w3;
+                acc += a0 * w0;
+                acc += a1 * w1;
+                acc += a2 * w2;
+                acc += a3 * w3;
+            }
+            for (; s < n_splits; s++) {
+                const float w = wbuf[s];
+                sum += part[s * pstride + 1] * w;
+                acc += part[s * pstride + 2 + d] * w;
+            }
+            const float gate_v =
+                gate ? sigmoid_f(gate[(size_t)r * qstride + hd * 2 * head_dim + head_dim + d]) : 1.f;
+            out[(size_t)r * n_head * head_dim + hd * head_dim + d] =
+                (sum > 0.f ? acc / sum : 0.f) * gate_v;
+        });
+    });
+}
+
 } // namespace si

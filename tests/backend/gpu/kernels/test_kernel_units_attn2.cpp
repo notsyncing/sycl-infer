@@ -1034,6 +1034,24 @@ static void test_attn_combine_envs(queue & q) {
     q.memcpy(o2.data(), d_o2, nout * 4).wait();
     check_f32("combine stage=0 vs default", o1, o0, 1e-6, 1e-5);
     check_f32("combine L=2 vs default", o2, o0, 1e-6, 1e-5);
+    // Flat (no step_info) combine used by the whole-chunk QSA direct path.
+    float * d_o3 = dev<float>(q, nout), *d_o4 = dev<float>(q, nout);
+    attn_combine_flat_launch(q, d_part, nullptr, d_o3, n_head, hd, nsp, n_rows);
+    std::vector<float> o3(nout);
+    q.memcpy(o3.data(), d_o3, nout * 4).wait();
+    check_f32("combine flat vs default", o3, o0, 1e-6, 1e-5);
+    std::vector<float> gv((size_t)n_rows * n_head * 2 * hd);
+    for (size_t i = 0; i < gv.size(); i++) gv[i] = rnd((int)i + 3300) * 2.f;
+    float * d_gate = dev<float>(q, gv.size());
+    up(q, d_gate, gv);
+    unsetenv("PF_ATTN_COMBINE_STAGE");
+    attn_combine_launch(q, d_part, d_gate, d_o3, d_info, n_head, hd, nsp, n_rows, 1);
+    attn_combine_flat_launch(q, d_part, d_gate, d_o4, n_head, hd, nsp, n_rows);
+    std::vector<float> y3(nout), y4(nout);
+    q.memcpy(y3.data(), d_o3, nout * 4).wait();
+    q.memcpy(y4.data(), d_o4, nout * 4).wait();
+    check_f32("combine flat gate vs default", y4, y3, 1e-6, 1e-5);
+    free(d_o3, q); free(d_o4, q); free(d_gate, q);
     // Single-row decode shape (n_rows*n_real == 1): STAGE=0/V2 must keep the
     // staged default and produce the identical result.
     {

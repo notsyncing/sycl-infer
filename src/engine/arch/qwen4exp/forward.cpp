@@ -4229,10 +4229,23 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                 }
             }
             nsp = std::min(std::max(nsp, 1), ns_cap);
+            if (mode != 0 && !vfy_parts) {
+                const int pn = si::env::i32("PF_Q4_PREFILL_ATTN_NSP", 0);
+                if (pn > 0) {
+                    nsp = std::min(pn, std::max(1, ns_cap));
+                }
+            }
             float * part = (mode == 0 || vfy_parts) ? PARTD : PART;
+            // Dense f16 prefill with a single split writes ATTN_OUT directly
+            // (the fuse path skips partials traffic and the combine kernel;
+            // identical math since combine of one split is acc/l*gate).
+            const bool fused_prefill = (mode != 0 && !vfy_parts && nsp == 1 && hp.head_dim == 256
+                                        && kv_k_dtype() == kv_dtype_t::f16 && kv_v_dtype() == kv_dtype_t::f16);
             be.attn(QBUF, QBUF, kp, vp, part, d_tables, hp.n_head, hp.n_head_kv, hp.head_dim, nsp, ginf(dev), hp.attn_scale,
-                    max_blocks, inf->n_rows, nreal_call, nullptr, -1, ksc, vsc, inf);
-            be.attn_combine(part, QBUF, ATTN_OUT, ginf(dev), hp.n_head, hp.head_dim, nsp, inf->n_rows, nreal_call);
+                    max_blocks, inf->n_rows, nreal_call, fused_prefill ? ATTN_OUT : nullptr, -1, ksc, vsc, inf);
+            if (!fused_prefill) {
+                be.attn_combine(part, QBUF, ATTN_OUT, ginf(dev), hp.n_head, hp.head_dim, nsp, inf->n_rows, nreal_call);
+            }
             ph1(dev, ph_t, t_ac, true);
             dbg_stats("attn_gated", dev, ATTN_OUT, (size_t)n_tok * hp.n_head * hp.head_dim, 0);
             }

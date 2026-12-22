@@ -1433,9 +1433,21 @@ void qsa_idx_update_batch_launch(queue & q, const float * kraw, int pos0, sycl::
 // (the per-(row,pool) serial form was latency-bound on a 512-long dependent
 // FMA chain and the uncoalesced pool reads).
 void qsa_score_rows_launch(queue & q, const float * qact, const sycl::half * pool, int n_pool, int id, int inh, float inv,
-                           float * scores, int n_tok) {
+                           float * scores, int n_tok, int dense_prefix) {
     if (n_pool <= 0 || id <= 0 || inh <= 0 || n_tok <= 0) {
         return;
+    }
+    // Rows whose pool count is within the QSA budget are dense-equivalent:
+    // qsa_topk_rows_launch selects every key without reading their scores, so
+    // skip scoring the prefix entirely (advance both row-indexed buffers).
+    if (dense_prefix > 0) {
+        if (dense_prefix >= n_tok) {
+            return;
+        }
+        const size_t qrow = (size_t)inh * (size_t)id;
+        qact += (size_t)dense_prefix * qrow;
+        scores += (size_t)dense_prefix * (size_t)n_pool;
+        n_tok -= dense_prefix;
     }
     // PF_QSA_SCORE_TILE (default off), qwen4exp geometry (id 128, inh 4): the
     // per-(row, 8-pool) kernel staged the query row once per 8 pools and re-
