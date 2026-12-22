@@ -587,7 +587,7 @@ bool attn_xmx_f16_launch(queue & q, const float * qbuf, const float * gate, cons
     (void)kscales;
     (void)vscales;
     (void)n_real;
-    if (si::env::i32("PF_ATTN_XMX_F16", 0) <= 0 || head_dim != kF16HD || !kpool || !vpool || !tables || n_rows <= 0
+    if (si::env::i32("PF_ATTN_XMX_F16", 1) <= 0 || head_dim != kF16HD || !kpool || !vpool || !tables || n_rows <= 0
         || n_head_kv <= 0 || n_head % n_head_kv != 0 || kv_k_dtype() != kv_dtype_t::f16
         || kv_v_dtype() != kv_dtype_t::f16 || !info_host || !info) {
         return false;
@@ -611,7 +611,7 @@ bool attn_xmx_f16_launch(queue & q, const float * qbuf, const float * gate, cons
 #ifndef SI_HAVE_DPAS_OCL
     return false;
 #endif
-    const int min_keys = si::env::i32("PF_XMX_F16_MIN_KEYS", 512);
+    const int min_keys = si::env::i32("PF_XMX_F16_MIN_KEYS", 1024);
     if (max_nkv < min_keys) {
         return false;
     }
