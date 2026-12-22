@@ -5980,8 +5980,10 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
         // The per-row MTP verify head reads device 0's residual stream, so a
         // split map must hand the final layer's residual over even when the
         // forward's own last-row head is skipped.  A recorded phase leaves the
-        // handoff to q4_handoff_res between graphs (cap).
-        if (!cap && cur_dev != d0) {
+        // handoff to q4_handoff_res between graphs (cap).  A plain prefill
+        // chunk ignores the residual after its last layer (the next chunk
+        // re-embeds its tokens), so skip the full 32 MiB copy there.
+        if (!cap && cur_dev != d0 && (mode == 0 || q4x_.q4_verify_on_)) {
             to_host(cur_dev, q4x_.q4_host_res_, buf(cur_dev).res, (size_t)n_tok * hc_dim * sizeof(float));
             from_host(d0, buf(d0).res, q4x_.q4_host_res_, (size_t)n_tok * hc_dim * sizeof(float));
             cur_dev = d0;
@@ -6015,18 +6017,24 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
         return;
     }
     // ---- final hyper-connection mixer + LM head ---------------------------
-    if (cur_dev != d0) {
-        to_host(cur_dev, q4x_.q4_host_res_, buf(cur_dev).res, (size_t)n_tok * hc_dim * sizeof(float));
-        from_host(d0, buf(d0).res, q4x_.q4_host_res_, (size_t)n_tok * hc_dim * sizeof(float));
-    }
-    qwen4exp_state::q4_bufs & b0 = buf(d0);
-    const double thd0 = ph0(d0);
-    const hc_wt & H = q4_model(m).hc_head;
     // Prefill only reads the last token's LM-head logits, so the final HC
     // mixer can process that single row instead of all n_tok rows (the head
     // weights output_hc_down/up are globals outside the per-layer int8 store;
     // running their raw GEMV over ~1000 rows cost ~65 ms of a 992-token chunk).
     const bool head_single = !is_cpu(d0) && mode != 0 && n_tok > 1 && !q4x_.q4_verify_on_;
+    if (cur_dev != d0) {
+        if (head_single) {
+            const size_t off = (size_t)(n_tok - 1) * (size_t)hc_dim;
+            to_host(cur_dev, q4x_.q4_host_res_, buf(cur_dev).res + off, (size_t)hc_dim * sizeof(float));
+            from_host(d0, buf(d0).res + off, q4x_.q4_host_res_, (size_t)hc_dim * sizeof(float));
+        } else {
+            to_host(cur_dev, q4x_.q4_host_res_, buf(cur_dev).res, (size_t)n_tok * hc_dim * sizeof(float));
+            from_host(d0, buf(d0).res, q4x_.q4_host_res_, (size_t)n_tok * hc_dim * sizeof(float));
+        }
+    }
+    qwen4exp_state::q4_bufs & b0 = buf(d0);
+    const double thd0 = ph0(d0);
+    const hc_wt & H = q4_model(m).hc_head;
     if (head_single) {
         const float * res_last = b0.res + (size_t)(n_tok - 1) * hc_dim;
         const bool hdbg = si::env::flag("PF_Q4_HEAD_DBG");
