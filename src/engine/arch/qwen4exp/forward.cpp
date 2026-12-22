@@ -1612,6 +1612,36 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             DQ(d).memcpy(dst, src, bytes).wait();
         }
     };
+    auto handoff_res = [&](int from, int to, void * dst, const void * src, size_t bytes) {
+        char * const hres = (char *)q4x_.q4_host_res_;
+        if (is_cpu(from) || is_cpu(to) || bytes == 0 || si::env::i32("PF_Q4_HANDOFF_PIPE", 1) == 0) {
+            to_host(from, hres, src, bytes);
+            from_host(to, dst, hres, bytes);
+            return;
+        }
+        // The two hops cross different devices and can run full-duplex: issue
+        // all D2H chunks on the source queue, then enqueue each H2D chunk on
+        // the destination queue as its D2H event completes.  The destination
+        // queue is in-order, so the next layer waits on the H2D without a host
+        // wait here.
+        sycl::queue & qf = DQ(from);
+        sycl::queue & qt = DQ(to);
+        const size_t chunk = (size_t)4 * 1024 * 1024;
+        const size_t nch = (bytes + chunk - 1) / chunk;
+        std::vector<sycl::event> evs;
+        evs.reserve(nch);
+        for (size_t k = 0; k < nch; k++) {
+            const size_t off = k * chunk;
+            const size_t n = std::min(chunk, bytes - off);
+            evs.push_back(qf.memcpy(hres + off, (const char *)src + off, n));
+        }
+        for (size_t k = 0; k < nch; k++) {
+            const size_t off = k * chunk;
+            const size_t n = std::min(chunk, bytes - off);
+            evs[k].wait();
+            (void)qt.memcpy((char *)dst + off, hres + off, n);
+        }
+    };
     static const bool q4dbg = si::env::flag("PF_Q4_DUMP");
     int q4_il = -1;
     auto dbg_stats = [&](const char * tag, int d, const float * p, size_t n, int streams) {
@@ -3273,8 +3303,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
         const int dev = multi ? layer_dev_[(size_t)il] : 0;
         if (dev != cur_dev) {
             const double tx0 = ph0(dev);
-            to_host(cur_dev, q4x_.q4_host_res_, buf(cur_dev).res, (size_t)n_tok * hc_dim * sizeof(float));
-            from_host(dev, buf(dev).res, q4x_.q4_host_res_, (size_t)n_tok * hc_dim * sizeof(float));
+            handoff_res(cur_dev, dev, buf(dev).res, buf(cur_dev).res, (size_t)n_tok * hc_dim * sizeof(float));
             cur_dev = dev;
             ph1(dev, tx0, t_xc, true);
         }
