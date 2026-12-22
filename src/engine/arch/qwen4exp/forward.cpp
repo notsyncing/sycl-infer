@@ -4456,7 +4456,16 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             // copy 6.2 ms/token, i.e. most of what the HOT_TIME `ids` column
             // shows is the router itself, not the copy.
             static const bool ids_host = si::env::i32("PF_Q4_IDS_HOST", 1) != 0;
-            int32_t * ids_out = ids_host ? q4x_.q4_moe_ids_ : A.ids;
+            // A full-residency prefill layer has no host reader for the ids:
+            // keep them in the device buffer the CSR/quant kernel consumes
+            // instead of round-tripping through host USM (measured ~0.5 ms per
+            // 992-token chunk).  Every host-routing path keeps the host buffer.
+            static const bool pref_dev_ids = si::env::i32("PF_Q4_PREF_DEV_IDS", 1) != 0;
+            const bool layer_full_ids = (size_t)il < q4x_.q4_full_.size() && q4x_.q4_full_[(size_t)il];
+            const bool host_ids_needed = !pref_dev_ids || mode == 0 || !layer_full_ids || host_router_flag
+                                         || q4x_.q4_verify_on_ || hist_on || hot_cal || ffcmp_on || cmiss;
+            const bool ids_host_eff = ids_host && host_ids_needed;
+            int32_t * ids_out = ids_host_eff ? q4x_.q4_moe_ids_ : A.ids;
             const bool htt = htt_flag;
             double thl = htt ? now_ms() : 0.0;
             const double th0 = thl;
@@ -5151,9 +5160,18 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             }
             static const bool pf_csr_env = si::env::i32("PF_Q4_PF_CSR", 1) != 0;
             const bool pf_csr = pf_csr_env && mode != 0 && !is_cpu(dev);
+            static const bool csr_actq_env = si::env::i32("PF_Q4_CSR_ACTQ_FUSE", 1) != 0;
+            const bool csr_actq_fuse = csr_actq_env && pf_csr && !router_fused && !quant_done && !two_pass
+                                       && mode != 0 && !is_cpu(dev) && n_tok >= 16;
             if ((mode == 0 && n_tok == 1) || q4x_.q4_verify_on_ || pf_csr) {
                 if (!router_fused) {
-                    moe_csr_build_launch(qd, ids_out, np, hp.n_expert, A.off, A.cur, A.active, A.nact, A.pair);
+                    if (csr_actq_fuse) {
+                        moe_csr_build_actq_launch(qd, ids_out, np, hp.n_expert, A.off, A.cur, A.active, A.nact,
+                                                  A.pair, b.mixed, n_embd, n_tok, n_embd, A.xq, A.asa, A.xs);
+                        quant_done = true;
+                    } else {
+                        moe_csr_build_launch(qd, ids_out, np, hp.n_expert, A.off, A.cur, A.active, A.nact, A.pair);
+                    }
                 }
             } else {
                 moe_csr_clear_launch(qd, A.off, A.cur, A.active, A.nact, hp.n_expert);
@@ -5309,7 +5327,15 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                         sh_pf_gu_done = true;
                     }
                 }
-                if (!gate_up_quantized) {
+                static const bool down_f32_env = si::env::i32("PF_Q4_DOWN_F32", 1) != 0;
+                const bool down_f32 = down_f32_env && mode != 0 && !dec && !gate_up_quantized
+                                      && !gate_up_in_csr && !two_pass && n_tok >= 16 && !abl_noexp && A.h
+                                      && A.csr_xq && A.csr_asa && A.csr_xs && !moe_plan.grp_off
+                                      && (moe_plan.down_type == 13 || moe_plan.down_type == 14)
+                                      && si::dev::profile_flag(qd, "PF_Q4_DPAS_OCL",
+                                                               si::dev::for_queue(qd).moe.dpas_ocl != 0);
+                ectx.down_from_h = down_f32;
+                if (!gate_up_quantized && !down_f32) {
                     quant_h();
                 }
                 bool try_fuse_down_tail = false;

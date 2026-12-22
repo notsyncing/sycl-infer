@@ -818,7 +818,8 @@ static sycl::event moe_router_softmax_topk(queue & q, float * logits, int n_tok,
                                            int n_embd_q = 0, int8_t * xq = nullptr, uint16_t * asa = nullptr,
                                            float * xs = nullptr, int32_t * off = nullptr, int32_t * cur = nullptr,
                                            int32_t * active = nullptr, int32_t * nactive = nullptr,
-                                           int32_t * pair = nullptr, int n_pairs = 0, int32_t * pos_out = nullptr) {
+                                           int32_t * pair = nullptr, int n_pairs = 0, int32_t * pos_out = nullptr,
+                                           bool write_p = true) {
     constexpr int NSG = WG / 32;
     // PF_MOE_RT_RANK selects the exact top-k algorithm: the O(n_expert^2) rank
     // scan (a thread per expert counts how many beat it) vs k rounds of
@@ -949,7 +950,7 @@ static sycl::event moe_router_softmax_topk(queue & q, float * logits, int n_tok,
                 if (abl != 6) {
                     pl[e] *= inv;
                 }
-                if (abl != 2) {
+                if (abl != 2 && write_p) {
                     p[e] = pl[e];
                 }
             }
@@ -983,11 +984,19 @@ static sycl::event moe_router_softmax_topk(queue & q, float * logits, int n_tok,
                         rank += (p5 > pe || (p5 == pe && f + 5 < e));
                         rank += (p6 > pe || (p6 == pe && f + 6 < e));
                         rank += (p7 > pe || (p7 == pe && f + 7 < e));
+                        if (rank >= top_k) {
+                            break;
+                        }
                     }
-                    for (; f < n_expert; f++) {
-                        const float pf = pl[f];
-                        if (pf > pe || (pf == pe && f < e)) {
-                            rank++;
+                    if (rank < top_k) {
+                        for (; f < n_expert; f++) {
+                            const float pf = pl[f];
+                            if (pf > pe || (pf == pe && f < e)) {
+                                rank++;
+                                if (rank >= top_k) {
+                                    break;
+                                }
+                            }
                         }
                     }
                     if (rank < top_k) {
@@ -1404,11 +1413,19 @@ static sycl::event moe_router_softmax_topk_decode(queue & q, float * logits, int
                     rank += (p5 > pe || (p5 == pe && f + 5 < e));
                     rank += (p6 > pe || (p6 == pe && f + 6 < e));
                     rank += (p7 > pe || (p7 == pe && f + 7 < e));
+                    if (rank >= top_k) {
+                        break;
+                    }
                 }
-                for (; f < n_expert; f++) {
-                    const float pf = pl[f];
-                    if (pf > pe || (pf == pe && f < e)) {
-                        rank++;
+                if (rank < top_k) {
+                    for (; f < n_expert; f++) {
+                        const float pf = pl[f];
+                        if (pf > pe || (pf == pe && f < e)) {
+                            rank++;
+                            if (rank >= top_k) {
+                                break;
+                            }
+                        }
                     }
                 }
                 if (rank < top_k) {
@@ -1858,11 +1875,19 @@ static sycl::event moe_router_softmax_topk_shdown(
                     rank += (p5 > pe || (p5 == pe && f + 5 < e));
                     rank += (p6 > pe || (p6 == pe && f + 6 < e));
                     rank += (p7 > pe || (p7 == pe && f + 7 < e));
+                    if (rank >= top_k) {
+                        break;
+                    }
                 }
-                for (; f < n_expert; f++) {
-                    const float pf = pl[f];
-                    if (pf > pe || (pf == pe && f < e)) {
-                        rank++;
+                if (rank < top_k) {
+                    for (; f < n_expert; f++) {
+                        const float pf = pl[f];
+                        if (pf > pe || (pf == pe && f < e)) {
+                            rank++;
+                            if (rank >= top_k) {
+                                break;
+                            }
+                        }
                     }
                 }
                 if (rank < top_k) {
@@ -2414,6 +2439,7 @@ bool moe_router_launch(queue & q, const void * gate_inp, uint32_t gp_type, const
     const int fqng = 0;
     const int fnp = fuse_csr ? n_pairs : 0;
     auto fused = [&]() -> sycl::event {
+        const bool write_p = si::env::i32("PF_MOE_RT_KEEP_LOGITS", 0) != 0 || !logits_precomputed;
         if (rt_decode_fast) {
             const bool do_sh = sh_wg && sh_wgsc && sh_wu && sh_wusc && sh_out && sh_nseg > 0 && sh_K > 0
                                && (sh_K % 32) == 0 && sh_K == n_embd && x != nullptr;
@@ -2429,29 +2455,33 @@ bool moe_router_launch(queue & q, const void * gate_inp, uint32_t gp_type, const
         if (fuse_csr) {
             if (fwg == 32) {
                 return moe_router_softmax_topk<32, true>(q, logits, n_tok, n_expert, top_k, ids, wts, fmix, fqng, fxq,
-                                                         fasa, fxs, foff, fcur, fact, fnact, fpair, fnp, pos);
+                                                         fasa, fxs, foff, fcur, fact, fnact, fpair, fnp, pos, write_p);
             }
             if (fwg == 128) {
                 return moe_router_softmax_topk<128, true>(q, logits, n_tok, n_expert, top_k, ids, wts, fmix, fqng,
-                                                          fxq, fasa, fxs, foff, fcur, fact, fnact, fpair, fnp, pos);
+                                                          fxq, fasa, fxs, foff, fcur, fact, fnact, fpair, fnp, pos, write_p);
             }
             if (fwg == 256) {
                 return moe_router_softmax_topk<256, true>(q, logits, n_tok, n_expert, top_k, ids, wts, fmix, fqng,
-                                                          fxq, fasa, fxs, foff, fcur, fact, fnact, fpair, fnp, pos);
+                                                          fxq, fasa, fxs, foff, fcur, fact, fnact, fpair, fnp, pos, write_p);
             }
             return moe_router_softmax_topk<512, true>(q, logits, n_tok, n_expert, top_k, ids, wts, fmix, fqng, fxq,
-                                                      fasa, fxs, foff, fcur, fact, fnact, fpair, fnp, pos);
+                                                      fasa, fxs, foff, fcur, fact, fnact, fpair, fnp, pos, write_p);
         }
         if (fwg == 32) {
-            return moe_router_softmax_topk<32>(q, logits, n_tok, n_expert, top_k, ids, wts);
+            return moe_router_softmax_topk<32>(q, logits, n_tok, n_expert, top_k, ids, wts, nullptr, 0, nullptr, nullptr,
+                                              nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0, nullptr, write_p);
         }
         if (fwg == 128) {
-            return moe_router_softmax_topk<128>(q, logits, n_tok, n_expert, top_k, ids, wts);
+            return moe_router_softmax_topk<128>(q, logits, n_tok, n_expert, top_k, ids, wts, nullptr, 0, nullptr, nullptr,
+                                               nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0, nullptr, write_p);
         }
         if (fwg == 256) {
-            return moe_router_softmax_topk<256>(q, logits, n_tok, n_expert, top_k, ids, wts);
+            return moe_router_softmax_topk<256>(q, logits, n_tok, n_expert, top_k, ids, wts, nullptr, 0, nullptr, nullptr,
+                                               nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0, nullptr, write_p);
         }
-        return moe_router_softmax_topk<512>(q, logits, n_tok, n_expert, top_k, ids, wts);
+        return moe_router_softmax_topk<512>(q, logits, n_tok, n_expert, top_k, ids, wts, nullptr, 0, nullptr, nullptr,
+                                           nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0, nullptr, write_p);
     };
     sycl::event e1, e2, e3, ef;
     if (fuse2) {
@@ -2739,6 +2769,210 @@ void moe_csr_build_launch(queue & q, const int32_t * ids, int n_pairs, int n_exp
             }
         });
     });
+}
+
+// Fused CSR build + activation quantization: work-group 0 runs the exact
+// single-work-group CSR build above while the remaining work-groups run the
+// exact moe_actq_fast8 quantizer (one work-group per NSG warps), so the two
+// independent launches overlap instead of serialising on the in-order queue.
+template <int WG>
+static void moe_csr_build_actq_impl(queue & q, const int32_t * ids, int n_pairs, int n_expert, int32_t * off,
+                                    int32_t * cur, int32_t * active, int32_t * n_active, int32_t * pair,
+                                    const float * x, int x_stride, int n_rows, int K, int8_t * xq,
+                                    uint16_t * asa, float * xs) {
+    constexpr int NSG = WG / 32;
+    const int ng = K / 32;
+    const int ng8 = ng / 8;
+    const int nwarps = n_rows * ng8;
+    const int n_qwg = (nwarps + NSG - 1) / NSG;
+    q.submit([&](handler & h) {
+        local_accessor<int32_t, 1> hist((size_t)n_expert, h);
+        local_accessor<int32_t, 1> wsum((size_t)(2 * NSG), h);
+        h.parallel_for(nd_range<1>((size_t)(1 + n_qwg) * WG, WG),
+                       [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+            const int gid = (int)it.get_group(0);
+            const int tid = (int)it.get_local_id(0);
+            const int lane = tid & 31;
+            const int sg = tid >> 5;
+            const sub_group sgg = it.get_sub_group();
+            if (gid == 0) {
+                for (int e = tid; e < n_expert; e += WG) {
+                    hist[e] = 0;
+                    cur[e] = 0;
+                    off[e] = 0;
+                }
+                it.barrier(sycl::access::fence_space::local_space);
+                for (int p = tid; p < n_pairs; p += WG) {
+                    const int e = ids[p];
+                    if (e >= 0 && e < n_expert) {
+                        sycl::atomic_ref<int32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
+                                         sycl::access::address_space::local_space>
+                            a(hist[e]);
+                        a.fetch_add(1);
+                    }
+                }
+                it.barrier(sycl::access::fence_space::local_space);
+                if (n_expert <= WG) {
+                    const int e = tid;
+                    const int c = e < n_expert ? hist[e] : 0;
+                    const int bit = c > 0 ? 1 : 0;
+                    int inc_c = c, inc_b = bit;
+#pragma unroll
+                    for (int os = 1; os < 32; os <<= 1) {
+                        const int vc = (int)sycl::shift_group_right(sgg, inc_c, (uint32_t)os);
+                        const int vb = (int)sycl::shift_group_right(sgg, inc_b, (uint32_t)os);
+                        if (lane >= os) {
+                            inc_c += vc;
+                            inc_b += vb;
+                        }
+                    }
+                    if (lane == 31) {
+                        wsum[sg] = inc_c;
+                        wsum[NSG + sg] = inc_b;
+                    }
+                    it.barrier(sycl::access::fence_space::local_space);
+                    int base_c = 0, base_b = 0, total_c = 0, total_b = 0;
+#pragma unroll
+                    for (int s = 0; s < NSG; s++) {
+                        const int wc = wsum[s];
+                        const int wb = wsum[NSG + s];
+                        if (s < sg) {
+                            base_c += wc;
+                            base_b += wb;
+                        }
+                        total_c += wc;
+                        total_b += wb;
+                    }
+                    const int excl_c = base_c + (inc_c - c);
+                    const int excl_b = base_b + (inc_b - bit);
+                    if (e < n_expert) {
+                        off[e] = excl_c;
+                        if (bit) {
+                            active[excl_b] = e;
+                        }
+                        hist[e] = 0;
+                    }
+                    if (tid == 0) {
+                        off[n_expert] = total_c;
+                        active[total_b] = -1;
+                        n_active[0] = total_b;
+                    }
+                } else if (tid == 0) {
+                    int run = 0, na = 0;
+                    for (int e = 0; e < n_expert; e++) {
+                        const int c = hist[e];
+                        off[e] = run;
+                        if (c > 0) {
+                            active[na++] = e;
+                        }
+                        run += c;
+                        hist[e] = 0;
+                    }
+                    off[n_expert] = run;
+                    active[na] = -1;
+                    n_active[0] = na;
+                }
+                it.barrier(sycl::access::fence_space::global_and_local);
+                for (int p = tid; p < n_pairs; p += WG) {
+                    const int e = ids[p];
+                    if (e < 0 || e >= n_expert) {
+                        continue;
+                    }
+                    sycl::atomic_ref<int32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
+                                     sycl::access::address_space::local_space>
+                        a(hist[e]);
+                    const int s = a.fetch_add(1);
+                    pair[off[e] + s] = p;
+                }
+                return;
+            }
+            const int warp = (gid - 1) * NSG + sg;
+            if (warp >= nwarps) {
+                return;
+            }
+            const int m = warp / ng8;
+            const int gb = (warp - m * ng8) * 8;
+            const int sub = lane >> 2;
+            const int t4 = lane & 3;
+            const int g = gb + sub;
+            const int k0 = g * 32 + t4 * 8;
+            const float * xr = x + (size_t)m * (size_t)x_stride + (size_t)k0;
+            const float4 xa = *reinterpret_cast<const float4 *>(xr);
+            const float4 xb = *reinterpret_cast<const float4 *>(xr + 4);
+            float v[8] = {xa.x(), xa.y(), xa.z(), xa.w(), xb.x(), xb.y(), xb.z(), xb.w()};
+            float mx = 0.f;
+#pragma unroll
+            for (int j = 0; j < 8; j++) {
+                mx = sycl::fmax(mx, sycl::fabs(v[j]));
+            }
+#pragma unroll
+            for (int d = 1; d < 4; d <<= 1) {
+                const float l = sycl::shift_group_left(sgg, mx, (uint32_t)d);
+                const float r = sycl::shift_group_right(sgg, mx, (uint32_t)d);
+                mx = sycl::fmax(mx, ((t4 & d) == 0) ? l : r);
+            }
+            const float sc = mx > 0.f ? mx / 127.0f : 1.0f;
+            const float inv = 1.0f / sc;
+            int qi[8];
+#pragma unroll
+            for (int j = 0; j < 8; j++) {
+                const int qv = (int)sycl::round(v[j] * inv);
+                qi[j] = sycl::max(-127, sycl::min(127, qv));
+            }
+            const uint32_t pk0 = (uint32_t)(uint8_t)(int8_t)qi[0] | ((uint32_t)(uint8_t)(int8_t)qi[1] << 8)
+                                 | ((uint32_t)(uint8_t)(int8_t)qi[2] << 16)
+                                 | ((uint32_t)(uint8_t)(int8_t)qi[3] << 24);
+            const uint32_t pk1 = (uint32_t)(uint8_t)(int8_t)qi[4] | ((uint32_t)(uint8_t)(int8_t)qi[5] << 8)
+                                 | ((uint32_t)(uint8_t)(int8_t)qi[6] << 16)
+                                 | ((uint32_t)(uint8_t)(int8_t)qi[7] << 24);
+            *reinterpret_cast<uint32_t *>(xq + (size_t)m * (size_t)K + (size_t)k0) = pk0;
+            *reinterpret_cast<uint32_t *>(xq + (size_t)m * (size_t)K + (size_t)k0 + 4) = pk1;
+            if (t4 == 0) {
+                sycl::half h(sc);
+                uint16_t bits;
+                __builtin_memcpy((void *)&bits, &h, sizeof(h));
+                if (mx <= 0.f) {
+                    bits = 0;
+                }
+                asa[(size_t)m * (size_t)ng + (size_t)g] = bits;
+            }
+            int sm = qi[0] + qi[1] + qi[2] + qi[3] + qi[4] + qi[5] + qi[6] + qi[7];
+#pragma unroll
+            for (int d = 1; d < 4; d <<= 1) {
+                const int l = sycl::shift_group_left(sgg, sm, (uint32_t)d);
+                const int r = sycl::shift_group_right(sgg, sm, (uint32_t)d);
+                sm += ((t4 & d) == 0) ? l : r;
+            }
+            if (t4 == 0) {
+                xs[(size_t)m * (size_t)ng + (size_t)g] = (float)sm;
+            }
+        });
+    });
+}
+
+void moe_csr_build_actq_launch(queue & q, const int32_t * ids, int n_pairs, int n_expert, int32_t * off,
+                               int32_t * cur, int32_t * active, int32_t * n_active, int32_t * pair, const float * x,
+                               int x_stride, int n_rows, int K, int8_t * xq, uint16_t * asa, float * xs) {
+    if (!x || !xq || !asa || !xs || n_rows < 16 || K <= 0 || (K % 256) != 0 || (x_stride % 4) != 0
+        || (((uintptr_t)x & 15) != 0) || (((uintptr_t)xq & 3) != 0)) {
+        moe_csr_build_launch(q, ids, n_pairs, n_expert, off, cur, active, n_active, pair);
+        moe_actq_launch(q, x, x_stride, n_rows, K, xq, asa, xs);
+        return;
+    }
+    int wg = si::env::i32("PF_Q4_CSR_ACTQ_WG", 0);
+    if (wg <= 0) {
+        wg = si::dev::wg_clamped_for_queue(q, 1024);
+    }
+    if (wg >= 1024) {
+        moe_csr_build_actq_impl<1024>(q, ids, n_pairs, n_expert, off, cur, active, n_active, pair, x, x_stride,
+                                      n_rows, K, xq, asa, xs);
+    } else if (wg >= 512) {
+        moe_csr_build_actq_impl<512>(q, ids, n_pairs, n_expert, off, cur, active, n_active, pair, x, x_stride,
+                                     n_rows, K, xq, asa, xs);
+    } else {
+        moe_csr_build_actq_impl<256>(q, ids, n_pairs, n_expert, off, cur, active, n_active, pair, x, x_stride,
+                                     n_rows, K, xq, asa, xs);
+    }
 }
 
 void moe_csr_pos_launch(queue & q, const int32_t * pair, int32_t * pos, int n_pairs) {
@@ -3710,11 +3944,9 @@ static void moe_actq_fast8(queue & q, const float * x, int x_stride, int n_rows,
         const int g = gb + sub;
         const int k0 = g * 32 + t * 8;
         const float * xr = x + (size_t)m * (size_t)x_stride + (size_t)k0;
-        float v[8];
-#pragma unroll
-        for (int j = 0; j < 8; j++) {
-            v[j] = xr[j];
-        }
+        const float4 xa = *reinterpret_cast<const float4 *>(xr);
+        const float4 xb = *reinterpret_cast<const float4 *>(xr + 4);
+        float v[8] = {xa.x(), xa.y(), xa.z(), xa.w(), xb.x(), xb.y(), xb.z(), xb.w()};
         float mx = 0.f;
 #pragma unroll
         for (int j = 0; j < 8; j++) {

@@ -1599,6 +1599,88 @@ static void test_moe_csr_build(queue & q) {
 }
 
 // ---------------------------------------------------------------------------
+static void test_moe_csr_build_actq(queue & q) {
+    const int n_expert = 17, n_pairs = 15, n_rows = 16, K = 512, ng = K / 32;
+    std::vector<int32_t> ids{0, 16, 3, 3, 16, 0, 7, 7, 7, 16, 3, 1, 16, 7, 0};
+    int32_t * d_ids = dev<int32_t>(q, n_pairs);
+    up(q, d_ids, ids);
+    int32_t * d_off = dev<int32_t>(q, n_expert + 1), *d_cur = dev<int32_t>(q, n_expert),
+            *d_act = dev<int32_t>(q, n_expert + 1), *d_nact = dev<int32_t>(q, 1),
+            *d_pair = dev<int32_t>(q, n_pairs);
+    std::vector<float> x((size_t)n_rows * K);
+    for (size_t i = 0; i < x.size(); i++) x[i] = rnd((int)i + 7, 3.0f);
+    for (int k = 0; k < 32; k++) x[(size_t)(n_rows - 1) * K + (size_t)(K - 32 + k)] = 0.f;
+    float * d_x = dev<float>(q, x.size());
+    up(q, d_x, x);
+    int8_t * d_xq1 = dev<int8_t>(q, x.size()), *d_xq2 = dev<int8_t>(q, x.size());
+    uint16_t * d_asa1 = dev<uint16_t>(q, (size_t)n_rows * ng), *d_asa2 = dev<uint16_t>(q, (size_t)n_rows * ng);
+    float * d_xs1 = dev<float>(q, (size_t)n_rows * ng), *d_xs2 = dev<float>(q, (size_t)n_rows * ng);
+    moe_actq_launch(q, d_x, K, n_rows, K, d_xq1, d_asa1, d_xs1);
+    moe_csr_build_launch(q, d_ids, n_pairs, n_expert, d_off, d_cur, d_act, d_nact, d_pair);
+    std::vector<int32_t> off(n_expert + 1), cur(n_expert), act(n_expert + 1), nact(1), pair(n_pairs);
+    down(q, off, d_off);
+    down(q, cur, d_cur);
+    down(q, act, d_act);
+    down(q, nact, d_nact);
+    down(q, pair, d_pair);
+    std::vector<int32_t> exp_off(n_expert + 1, 0), exp_act;
+    for (int e = 0; e < n_expert; e++) exp_off[e + 1] = exp_off[e] + (int)std::count(ids.begin(), ids.end(), e);
+    for (int e = 0; e < n_expert; e++) if (exp_off[e + 1] > exp_off[e]) exp_act.push_back(e);
+    // Fused path in a second set of buffers, then compare every output.
+    int32_t * d_off2 = dev<int32_t>(q, n_expert + 1), *d_cur2 = dev<int32_t>(q, n_expert),
+            *d_act2 = dev<int32_t>(q, n_expert + 1), *d_nact2 = dev<int32_t>(q, 1),
+            *d_pair2 = dev<int32_t>(q, n_pairs);
+    moe_csr_build_actq_launch(q, d_ids, n_pairs, n_expert, d_off2, d_cur2, d_act2, d_nact2, d_pair2, d_x, K,
+                              n_rows, K, d_xq2, d_asa2, d_xs2);
+    std::vector<int32_t> off2(n_expert + 1), cur2(n_expert), act2(n_expert + 1), nact2(1), pair2(n_pairs);
+    down(q, off2, d_off2);
+    down(q, cur2, d_cur2);
+    down(q, act2, d_act2);
+    down(q, nact2, d_nact2);
+    down(q, pair2, d_pair2);
+    check_i32("csr_actq_off", off2, exp_off);
+    check_i32("csr_actq_cur", cur2, std::vector<int32_t>(n_expert, 0));
+    const bool na = nact2[0] == (int)exp_act.size();
+    std::printf("%-32s %s\\n", "csr_actq_n_active", na ? "OK" : "FAIL");
+    if (!na) g_fail++;
+    bool act_ok = true;
+    for (size_t i = 0; i < exp_act.size(); i++) act_ok = act_ok && act2[i] == exp_act[i];
+    act_ok = act_ok && act2[exp_act.size()] == -1;
+    std::printf("%-32s %s\\n", "csr_actq_active", act_ok ? "OK" : "FAIL");
+    if (!act_ok) g_fail++;
+    bool pair_ok = true;
+    for (int e = 0; e < n_expert; e++) {
+        std::vector<int32_t> got(pair2.begin() + exp_off[e], pair2.begin() + exp_off[e + 1]), exp;
+        for (int p = 0; p < n_pairs; p++) if (ids[p] == e) exp.push_back(p);
+        std::sort(got.begin(), got.end());
+        pair_ok = pair_ok && got == exp;
+    }
+    std::printf("%-32s %s\\n", "csr_actq_pair", pair_ok ? "OK" : "FAIL");
+    if (!pair_ok) g_fail++;
+    std::vector<int8_t> xq1(x.size()), xq2(x.size());
+    down(q, xq1, d_xq1);
+    down(q, xq2, d_xq2);
+    check_i8("csr_actq_xq_bitwise", xq2, xq1);
+    std::vector<uint16_t> asa1((size_t)n_rows * ng), asa2((size_t)n_rows * ng);
+    std::vector<float> xs1((size_t)n_rows * ng), xs2((size_t)n_rows * ng);
+    down(q, asa1, d_asa1);
+    down(q, asa2, d_asa2);
+    down(q, xs1, d_xs1);
+    down(q, xs2, d_xs2);
+    bool ab = true, xb = true;
+    for (size_t i = 0; i < asa1.size(); i++) ab = ab && asa1[i] == asa2[i];
+    for (size_t i = 0; i < xs1.size(); i++) xb = xb && (std::memcmp(&xs1[i], &xs2[i], sizeof(float)) == 0);
+    std::printf("%-32s %s\\n", "csr_actq_asa_bitwise", ab ? "OK" : "FAIL");
+    if (!ab) g_fail++;
+    std::printf("%-32s %s\\n", "csr_actq_xs_bitwise", xb ? "OK" : "FAIL");
+    if (!xb) g_fail++;
+    free(d_ids, q); free(d_off, q); free(d_cur, q); free(d_act, q); free(d_nact, q); free(d_pair, q);
+    free(d_off2, q); free(d_cur2, q); free(d_act2, q); free(d_nact2, q); free(d_pair2, q);
+    free(d_x, q); free(d_xq1, q); free(d_xq2, q); free(d_asa1, q); free(d_asa2, q);
+    free(d_xs1, q); free(d_xs2, q);
+}
+
+// ---------------------------------------------------------------------------
 static void test_moe_small(queue & q) {
     const int n_expert = 5, n_pairs = 7;
     std::vector<int32_t> ids{0, 3, 1, 0, 4, 3, 2};
@@ -2142,6 +2224,7 @@ int main() {
         test_df_simple(q);
         test_moe_small(q);
         test_moe_csr_build(q);
+        test_moe_csr_build_actq(q);
         const int t_gate = moe_grp_tile_rows(q, false, false);
         const int t_down = moe_grp_tile_rows(q, true, false);
         const int t_dec = moe_grp_tile_rows(q, false, true);

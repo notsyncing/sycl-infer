@@ -949,7 +949,7 @@ bool engine::q4_moe_down(const q4_expert_ctx & c, const q4_moe_plan & p, const i
     const int n_expert = c.n_expert;
     const bool dec = p.dec;
     const qwen4exp_state::q4_bank_t * bank = c.bank;
-    const auto & A = c.A;
+    auto A = c.A;
     (void)il;
     (void)dev;
     (void)n_tok;
@@ -977,6 +977,43 @@ bool engine::q4_moe_down(const q4_expert_ctx & c, const q4_moe_plan & p, const i
         }
         if (!c.acc_zeroed && A.acc) {
             qd.memset(A.acc, 0, (size_t)np * (size_t)n_embd * sizeof(float));
+        }
+    }
+    if (c.down_from_h && !dec && A.h && np > 0 && n_embd > 0 && n_ff_exp > 0 && !p.grp_off
+        && (n_ff_exp % 32) == 0) {
+        bool f32_ok = false;
+        const bool dpas_ocl = si::dev::profile_flag(qd, "PF_Q4_DPAS_OCL",
+                                                    si::dev::for_queue(qd).moe.dpas_ocl != 0);
+        if (dpas_ocl && A.acc && A.off && A.pair) {
+            if ((p.down_type == 13 || p.down_type == 14) && bank->d_i8 && bank->sd_i8) {
+                f32_ok = moe_dpas_ocl_down_i8_layer_launch(
+                        qd, (const uint8_t *)bank->d_i8, bank->sd_i8, A.off, n_expert, A.pair, A.xq,
+                        A.asa, A.xs, A.acc, n_embd, np + 512, n_ff_exp, n_embd, np, A.h, n_ff_exp);
+            }
+            if (!f32_ok && bank->d && bank->sd && smap) {
+                if (p.down_type == 13) {
+                    f32_ok = moe_dpas_ocl_down_q5_layer_launch(
+                            qd, (const uint8_t *)bank->d, bank->sd, smap, A.off, n_expert, A.pair,
+                            A.xq, A.asa, A.xs, A.acc, n_embd, np + 512, n_ff_exp, n_embd, np, A.h,
+                            n_ff_exp);
+                } else if (p.down_type == 14) {
+                    f32_ok = moe_dpas_ocl_down_q6_layer_launch(
+                            qd, (const uint8_t *)bank->d, bank->sd, smap, A.off, n_expert, A.pair,
+                            A.xq, A.asa, A.xs, A.acc, n_embd, np + 512, n_ff_exp, n_embd, np, A.h,
+                            n_ff_exp);
+                }
+            }
+        }
+        if (f32_ok) {
+            return false;
+        }
+        if (A.csr_xq && A.csr_asa && A.csr_xs) {
+            moe_actq_launch(qd, A.h, n_ff_exp, np, n_ff_exp, A.csr_xq, A.csr_asa, A.csr_xs);
+            A.xq = A.csr_xq;
+            A.asa = A.csr_asa;
+            A.xs = A.csr_xs;
+        } else {
+            return false;
         }
     }
     bool okd = false;

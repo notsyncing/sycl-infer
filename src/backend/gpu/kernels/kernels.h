@@ -1107,6 +1107,13 @@ void moe_csr_scatter_launch(sycl::queue & q, const int32_t * ids, int32_t * off,
 // launches above; used when n_tok == 1 where the top-k ids are distinct.
 void moe_csr_build_launch(sycl::queue & q, const int32_t * ids, int n_pairs, int n_expert, int32_t * off,
                           int32_t * cur, int32_t * active, int32_t * n_active, int32_t * pair);
+// Fused CSR build + activation quantization in one launch: work-group 0 builds
+// the CSR while the other work-groups run the fast grouped activation
+// quantizer, overlapping two independent kernels on the in-order queue.  Same
+// outputs as moe_csr_build_launch followed by moe_actq_launch.
+void moe_csr_build_actq_launch(sycl::queue & q, const int32_t * ids, int n_pairs, int n_expert, int32_t * off,
+                               int32_t * cur, int32_t * active, int32_t * n_active, int32_t * pair, const float * x,
+                               int x_stride, int n_rows, int K, int8_t * xq, uint16_t * asa, float * xs);
 // Inverse of the CSR scatter: pos[pair[i]] = i.  The banked prefill keeps
 // d_moe_acc in CSR order (a contiguous GEMM destination) and the weighted
 // reduction needs the pair id -> position map.
@@ -1450,17 +1457,19 @@ bool moe_dpas_ocl_down_q5_layer_launch(
         sycl::queue & q, const uint8_t * bank_d, size_t pd, const int32_t * smap,
         const int32_t * off_dev, int n_expert, const int32_t * pair_dev, const int8_t * tok_xq,
         const uint16_t * tok_asa, const float * tok_xs, float * acc, int out_stride,
-        int rows_total, int K, int N, int np);
+        int rows_total, int K, int N, int np, const float * src_f32 = nullptr,
+        int src_f32_stride = 0);
 bool moe_dpas_ocl_down_q6_layer_launch(
         sycl::queue & q, const uint8_t * bank_d, size_t pd, const int32_t * smap,
         const int32_t * off_dev, int n_expert, const int32_t * pair_dev, const int8_t * tok_xq,
         const uint16_t * tok_asa, const float * tok_xs, float * acc, int out_stride,
-        int rows_total, int K, int N, int np);
+        int rows_total, int K, int N, int np, const float * src_f32 = nullptr,
+        int src_f32_stride = 0);
 bool moe_dpas_ocl_down_i8_layer_launch(
         sycl::queue & q, const uint8_t * bank_d, size_t pd, const int32_t * off_dev,
         int n_expert, const int32_t * pair_dev, const int8_t * tok_xq, const uint16_t * tok_asa,
         const float * tok_xs, float * acc, int out_stride, int rows_total, int K, int N,
-        int np);
+        int np, const float * src_f32 = nullptr, int src_f32_stride = 0);
 bool moe_dpas_gate_up_cb4_layer_launch(sycl::queue & q, const uint8_t * bank_g, size_t gp,
                                        const int32_t * active_h, const int32_t * off_h, int nact_h,
                                        const int32_t * pair_dev, const int8_t * tok_xq,

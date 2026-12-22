@@ -327,7 +327,8 @@ bool raw_layer_launch_locked(sycl::queue &q, int qtype, const uint8_t *bank, siz
                              const int32_t *off_dev, int n_expert, const int32_t *pair_dev,
                              const int8_t *tok_xq, const uint16_t *tok_asa, const float *tok_xs,
                              float *C, int out_stride, float *h, int h_stride, int K, int N, int np,
-                             int top_k, bool direct, bool allow_fuse = false) {
+                             int top_k, bool direct, bool allow_fuse = false, const float *src_f32 = nullptr,
+                             int src_f32_stride = 0) {
     const int N2 = direct ? N : 2 * N;
     if (qtype != 5 && qtype != 6 && qtype != 128) return false;
     if (!direct) {
@@ -339,8 +340,10 @@ bool raw_layer_launch_locked(sycl::queue &q, int qtype, const uint8_t *bank, siz
         const char *e = si::env::str("PF_Q4_DPAS_OCL_DN");
         if (e && std::atoi(e) == 0) return false;
     }
+    const bool f32src = src_f32 != nullptr && top_k == 0 && (K % 32) == 0 && src_f32_stride >= K
+                        && (((uintptr_t)src_f32 & 15) == 0) && (src_f32_stride % 4) == 0;
     if (!bank || !pstride || (!smap && qtype != 128) || !off_dev || n_expert <= 0 ||
-        n_expert > 256 || !pair_dev || !tok_xq || !tok_asa || !tok_xs || !C || np <= 0 || K <= 0 ||
+        n_expert > 256 || !pair_dev || (!f32src && (!tok_xq || !tok_asa || !tok_xs)) || !C || np <= 0 || K <= 0 ||
         N <= 0 || (K % (qtype == 128 ? 32 : 256)) != 0 || (N % 16) != 0 || (N2 % 32) != 0 ||
         top_k < 0)
         return false;
@@ -508,6 +511,75 @@ bool raw_layer_launch_locked(sycl::queue &q, int qtype, const uint8_t *bank, siz
     float *asa_d = st->asaT;
     float *ax_d = st->axT;
     const int K_ = K, ng_ = ng, MsMax = cap_rows;
+    if (f32src) {
+        // Fused activation quantization + AP pack from the f32 hidden tile
+        // (prefill down projection): one work item per (AP row, 32-value
+        // group) reproduces moe_actq_fast8 bit-for-bit, then writes the
+        // transposed AP/asaT/axT layout the DPAS kernel consumes.  Eliminates
+        // the separate quantize_h launch and its xq round-trip.
+        const float *src_h = src_f32;
+        const int hs = src_f32_stride;
+        q.parallel_for(sycl::range<2>((size_t)MsMax, (size_t)ng_), [=](sycl::id<2> id) {
+            const int Ms = cfg_c[0];
+            const int ap = (int)id[0];
+            if (ap >= Ms) return;
+            const int g = (int)id[1];
+            const int sr = src_row[ap];
+            uint32_t words[8];
+            float asaf = 0.f, axf = 0.f;
+            if (sr >= 0) {
+                const float *xr = src_h + (size_t)sr * (size_t)hs + (size_t)g * 32;
+                float v[32];
+#pragma unroll
+                for (int c = 0; c < 8; c++) {
+                    const sycl::float4 x4 = *reinterpret_cast<const sycl::float4 *>(xr + c * 4);
+                    v[c * 4 + 0] = x4.x();
+                    v[c * 4 + 1] = x4.y();
+                    v[c * 4 + 2] = x4.z();
+                    v[c * 4 + 3] = x4.w();
+                }
+                float mx = 0.f;
+#pragma unroll
+                for (int j = 0; j < 32; j++) mx = sycl::fmax(mx, sycl::fabs(v[j]));
+                const float sc = mx > 0.f ? mx / 127.0f : 1.0f;
+                const float inv = 1.0f / sc;
+                int sum = 0;
+#pragma unroll
+                for (int j = 0; j < 8; j++) {
+                    int q0 = (int)sycl::round(v[j * 4 + 0] * inv);
+                    int q1 = (int)sycl::round(v[j * 4 + 1] * inv);
+                    int q2 = (int)sycl::round(v[j * 4 + 2] * inv);
+                    int q3 = (int)sycl::round(v[j * 4 + 3] * inv);
+                    q0 = sycl::max(-127, sycl::min(127, q0));
+                    q1 = sycl::max(-127, sycl::min(127, q1));
+                    q2 = sycl::max(-127, sycl::min(127, q2));
+                    q3 = sycl::max(-127, sycl::min(127, q3));
+                    sum += q0 + q1 + q2 + q3;
+                    words[j] = (uint32_t)(uint8_t)(int8_t)q0 | ((uint32_t)(uint8_t)(int8_t)q1 << 8)
+                               | ((uint32_t)(uint8_t)(int8_t)q2 << 16)
+                               | ((uint32_t)(uint8_t)(int8_t)q3 << 24);
+                }
+                sycl::half hsc(sc);
+                uint16_t bits;
+                __builtin_memcpy((void *)&bits, &hsc, sizeof(bits));
+                if (mx <= 0.f) bits = 0;
+                sycl::half hb;
+                __builtin_memcpy((void *)&hb, &bits, sizeof(bits));
+                asaf = (float)hb;
+                axf = asaf * (float)sum;
+            } else {
+#pragma unroll
+                for (int j = 0; j < 8; j++) words[j] = 0;
+            }
+#pragma unroll
+            for (int j = 0; j < 8; j++) {
+                const int k4 = g * 8 + j;
+                *reinterpret_cast<uint32_t *>(ap_d + ((size_t)k4 * (size_t)Ms + (size_t)ap) * 4) = words[j];
+            }
+            asa_d[(size_t)g * (size_t)Ms + (size_t)ap] = asaf;
+            ax_d[(size_t)g * (size_t)Ms + (size_t)ap] = axf;
+        });
+    } else
     q.parallel_for(sycl::range<2>((size_t)((MsMax + 3) / 4), (size_t)(K_ / 16)), [=](sycl::id<2> id) {
         const int Ms = cfg_c[0];
         const int ap0 = (int)id[0] * 4;
@@ -1022,24 +1094,24 @@ bool moe_dpas_ocl_down_q5_layer_launch(
         sycl::queue &q, const uint8_t *bank_d, size_t pd, const int32_t *smap,
         const int32_t *off_dev, int n_expert, const int32_t *pair_dev, const int8_t *tok_xq,
         const uint16_t *tok_asa, const float *tok_xs, float *acc, int out_stride, int rows_total,
-        int K, int N, int np) {
+        int K, int N, int np, const float *src_f32, int src_f32_stride) {
     (void)rows_total;
     std::lock_guard<std::mutex> lk(g_mu);
     return raw_layer_launch_locked(q, 5, bank_d, pd, bank_d, pd, smap, off_dev, n_expert, pair_dev,
                                    tok_xq, tok_asa, tok_xs, acc, out_stride, nullptr, 0, K, N, np,
-                                   0, true);
+                                   0, true, false, src_f32, src_f32_stride);
 }
 
 bool moe_dpas_ocl_down_q6_layer_launch(
         sycl::queue &q, const uint8_t *bank_d, size_t pd, const int32_t *smap,
         const int32_t *off_dev, int n_expert, const int32_t *pair_dev, const int8_t *tok_xq,
         const uint16_t *tok_asa, const float *tok_xs, float *acc, int out_stride, int rows_total,
-        int K, int N, int np) {
+        int K, int N, int np, const float *src_f32, int src_f32_stride) {
     (void)rows_total;
     std::lock_guard<std::mutex> lk(g_mu);
     return raw_layer_launch_locked(q, 6, bank_d, pd, bank_d, pd, smap, off_dev, n_expert, pair_dev,
                                    tok_xq, tok_asa, tok_xs, acc, out_stride, nullptr, 0, K, N, np,
-                                   0, true);
+                                   0, true, false, src_f32, src_f32_stride);
 }
 
 // Predecoded int8 down store (Q6_K converted to signed int8 with one f16 scale
@@ -1048,14 +1120,15 @@ bool moe_dpas_ocl_down_q6_layer_launch(
 bool moe_dpas_ocl_down_i8_layer_launch(
         sycl::queue &q, const uint8_t *bank_d, size_t pd, const int32_t *off_dev, int n_expert,
         const int32_t *pair_dev, const int8_t *tok_xq, const uint16_t *tok_asa,
-        const float *tok_xs, float *acc, int out_stride, int rows_total, int K, int N, int np) {
+        const float *tok_xs, float *acc, int out_stride, int rows_total, int K, int N, int np,
+        const float *src_f32, int src_f32_stride) {
     (void)rows_total;
     const char *e = si::env::str("PF_Q4_DPAS_OCL_DN_I8");
     if (e && std::atoi(e) == 0) return false;
     std::lock_guard<std::mutex> lk(g_mu);
     return raw_layer_launch_locked(q, 128, bank_d, pd, bank_d, pd, nullptr, off_dev, n_expert,
                                    pair_dev, tok_xq, tok_asa, tok_xs, acc, out_stride, nullptr, 0,
-                                   K, N, np, 0, true, false);
+                                   K, N, np, 0, true, false, src_f32, src_f32_stride);
 }
 
 #else
@@ -1075,18 +1148,18 @@ bool moe_dpas_ocl_gate_up_q5_layer_launch(
 bool moe_dpas_ocl_down_q5_layer_launch(
         sycl::queue &, const uint8_t *, size_t, const int32_t *, const int32_t *, int,
         const int32_t *, const int8_t *, const uint16_t *, const float *, float *, int, int, int,
-        int, int) {
+        int, int, const float *, int) {
     return false;
 }
 bool moe_dpas_ocl_down_q6_layer_launch(
         sycl::queue &, const uint8_t *, size_t, const int32_t *, const int32_t *, int,
         const int32_t *, const int8_t *, const uint16_t *, const float *, float *, int, int, int,
-        int, int) {
+        int, int, const float *, int) {
     return false;
 }
 bool moe_dpas_ocl_down_i8_layer_launch(
         sycl::queue &, const uint8_t *, size_t, const int32_t *, int, const int32_t *,
-        const int8_t *, const uint16_t *, const float *, float *, int, int, int, int, int) {
+        const int8_t *, const uint16_t *, const float *, float *, int, int, int, int, int, const float *, int) {
     return false;
 }
 #endif

@@ -69,6 +69,7 @@ moe_csr_pos_launch = tests/backend/gpu/kernels/test_kernel_units.cpp
 moe_csr_prefix_launch = tests/backend/gpu/kernels/test_kernel_units.cpp, tests/backend/gpu/kernels/test_moe_kernels.cpp
 moe_csr_scatter_launch = tests/backend/gpu/kernels/test_kernel_units.cpp, tests/backend/gpu/kernels/test_moe_kernels.cpp
 moe_csr_build_launch = tests/backend/gpu/kernels/test_kernel_units.cpp
+moe_csr_build_actq_launch = tests/backend/gpu/kernels/test_kernel_units.cpp
 moe_down_corr_add_launch = tests/backend/gpu/kernels/test_kernel_units_moe_qsa.cpp
 moe_down_launch = tests/backend/gpu/kernels/test_moe_kernels.cpp
 moe_down_q5_1_launch = tests/backend/gpu/kernels/test_kernel_units_moe2.cpp

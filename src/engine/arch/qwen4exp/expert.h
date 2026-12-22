@@ -86,6 +86,10 @@ struct q4_expert_ctx {
     // it was not pre-zeroed and returns false so the caller runs the tail.
     bool fuse_tail = false;
     bool acc_zeroed = false;
+    // Prefill down consumes the f32 routed hidden tile directly (DPAS OCL
+    // fused quantize+AP-pack); quant_h was skipped.  A failed down path
+    // quantizes A.h into csr_xq/asa/xs before falling back.
+    bool down_from_h = false;
     const float * wts = nullptr;
     const float * shared = nullptr;
     const float * sgate_pre = nullptr;
