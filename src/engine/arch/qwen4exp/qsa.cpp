@@ -34,7 +34,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 
 #include "engine.h"
@@ -766,6 +768,8 @@ void engine::qsa_apply_update(int a, const layer_t & L, int n_tok, const int * p
     const float * iqs = iq_pre ? iq_pre : iq.data();
     const float * iks = ik_pre ? ik_pre : ik.data();
     if (qtime) {
+        static std::mutex qtime_mu;
+        std::lock_guard<std::mutex> lk(qtime_mu);
         q4x_.qsa.gemv_ms += qsa_now_ms() - q_t0;
         q_t0 = qsa_now_ms();
     }
@@ -837,6 +841,8 @@ void engine::qsa_apply_update(int a, const layer_t & L, int n_tok, const int * p
         }
     }
     if (qtime) {
+        static std::mutex qtime_mu;
+        std::lock_guard<std::mutex> lk(qtime_mu);
         q4x_.qsa.upd_ms += qsa_now_ms() - q_t0;
     }
 }
@@ -1089,6 +1095,52 @@ double engine::qsa_flush() {
     }
     if (qtime) {
         q4x_.qsa.copy_ms += qsa_now_ms() - t0;
+    }
+    int nact = 0;
+    bool par_ok = true;
+    for (auto & p : q4x_.qsa.pending) {
+        if (!p.active) {
+            continue;
+        }
+        nact++;
+        if (!p.ik_ready || (p.inf && p.inf->pc_active)) {
+            par_ok = false;
+        }
+    }
+    static const int env_thr = si::env::i32("PF_QSA_UPD_THREADS", 8);
+    int nthr = env_thr < 1 ? 1 : (env_thr > 16 ? 16 : env_thr);
+    if (nthr > nact) {
+        nthr = nact;
+    }
+    if (par_ok && nthr > 1) {
+        std::vector<int> ai;
+        ai.reserve((size_t)nact);
+        for (int i = 0; i < (int)q4x_.qsa.pending.size(); i++) {
+            if (q4x_.qsa.pending[(size_t)i].active) {
+                ai.push_back(i);
+            }
+        }
+        auto work = [&](int tid) {
+            for (size_t k = (size_t)tid; k < ai.size(); k += (size_t)nthr) {
+                auto & p = q4x_.qsa.pending[(size_t)ai[k]];
+                qsa_apply_update(p.a, *p.L, p.n_tok, p.pos.data(), p.slot.data(), p.mixed, nullptr, false,
+                                 nullptr, p.ik_ready ? p.mixed : nullptr, p.inf);
+            }
+        };
+        std::vector<std::thread> th;
+        th.reserve((size_t)nthr - 1);
+        for (int t = 1; t < nthr; t++) {
+            th.emplace_back(work, t);
+        }
+        work(0);
+        for (auto & x : th) {
+            x.join();
+        }
+        for (int i : ai) {
+            q4x_.qsa.pending[(size_t)i].active = false;
+            q4x_.qsa.pending[(size_t)i].ik_ready = false;
+        }
+        return qtime ? qsa_now_ms() - t0 : 0.0;
     }
     for (auto & p : q4x_.qsa.pending) {
         if (!p.active) {
