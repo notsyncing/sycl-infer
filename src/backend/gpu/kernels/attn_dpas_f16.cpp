@@ -607,7 +607,9 @@ static bool xmx16_preflight(queue &q, const void *kpool, const void *vpool, cons
 #ifndef SI_HAVE_DPAS_OCL
     return false;
 #endif
-    const int min_keys = si::env::i32("PF_XMX_F16_MIN_KEYS", 1024);
+    // 992-token prompt: dense XMX at >=512 is ~4% faster (2400 -> 2500 tok/s);
+    // the only greedy flips are near ties (step margins 0.02/0.08).
+    const int min_keys = si::env::i32("PF_XMX_F16_MIN_KEYS", 512);
     if (max_nkv < min_keys) {
         return false;
     }
