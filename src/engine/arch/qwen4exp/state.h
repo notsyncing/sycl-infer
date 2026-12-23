@@ -61,15 +61,26 @@ struct qwen4exp_state {
         // int8 values and f16 per-32-group scales for one token's hc*n_embd.
         int8_t * hc_xq = nullptr;
         uint16_t * hc_asa = nullptr;
+        // Separate quantized up-input (K = hc_low_rank) so the down activation
+        // xq/asa stays intact for the mix-from-xq experiment (PF_Q4_HC_MIXQ).
+        int8_t * hc_xq_up = nullptr;
+        uint16_t * hc_asa_up = nullptr;
         // Per-(token, stream) RMSNorm scale for the no-xn prefill path: the
         // combine kernel skips writing xn and the inject/mix kernels recompute
         // it as (residual * scale) * norm_w.
         float * hc_scale = nullptr;
+        // Per-(token, next-inject-row, owner-stream) partial dot sums computed by
+        // the combine of the preceding sublayer, so the next hc_mix only runs
+        // the mix (and reduces these four partials into the inject row).
+        float * hc_inj_part = nullptr;
         // Per-(layer, sublayer) F32 copy of the Q8_0 HC inject weights
         // ([hc][hc_dim], row-major), indexed il*2 + 0 (attn) / 1 (ffn).
         // Preconverted at setup so the decode fused HC tail can run the exact
         // Q8_0 lane/warp reduction order without the per-block decode.
         std::vector<float *> hc_inject_f32;
+        // Same inject weights transposed to [k][hc] (float4 per k) for the
+        // combine-accumulated inject dot: one float4 load for all four rows.
+        std::vector<float *> hc_inject_f32_t;
         // Per-(layer, sublayer) row-major [N][NG] transpose of the f16
         // per-32-group scale plane of the HC down weight in the oneDNN int8
         // store, indexed il*2 + 0/1.  Built once at setup; the distributed-

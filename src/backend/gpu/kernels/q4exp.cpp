@@ -152,15 +152,19 @@ static sycl::event hc_combine_norm_fixed_impl(queue & q, float * residual, const
 // i8_grp_quant_gemv_fast_impl's phase 1 would compute from the normalized xn.
 // The max is exact (order independent) and round/clamp/f16 conversion are
 // elementwise, so xq/asa are bit-identical to combine_norm + quantizer.
-template <int WG, int NEMBD, int HC_T, bool WRITE_XN = true>
+template <int WG, int NEMBD, int HC_T, bool WRITE_XN = true, bool INJ = false>
 static sycl::event hc_combine_norm_quant_fixed_impl(queue & q, float * residual, const float * block_out,
                                                     const float * inject, const float * w, float * out, int8_t * xq,
-                                                    uint16_t * asa, int n_tok, float eps, float * scale_out = nullptr) {
+                                                    uint16_t * asa, int n_tok, float eps, float * scale_out = nullptr,
+                                                    const float * next_inject = nullptr,
+                                                    float * inj_part = nullptr) {
     constexpr int NSG = WG / 32;
     constexpr int ITERS = NEMBD / WG;
     return q.submit([&](handler & h) {
         local_accessor<float, 1> red(NSG, h);
-        h.parallel_for(nd_range<1>((size_t)n_tok * HC_T * WG, WG), [=](nd_item<1> it) {
+        local_accessor<float, 1> red_inj(INJ ? (size_t)4 * NSG : 1, h);
+        h.parallel_for(nd_range<1>((size_t)n_tok * HC_T * WG, WG),
+                       [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
             const int g0 = (int)it.get_group(0);
             const int i = g0 / HC_T;
             const int s = g0 % HC_T;
@@ -177,14 +181,46 @@ static sycl::event hc_combine_norm_quant_fixed_impl(queue & q, float * residual,
                 orow = out + ((size_t)i * HC_T + s) * NEMBD;
             }
             float ss = 0.f;
-            for (int k = tid; k < NEMBD; k += WG) {
-                const float x = rr[k] + br[k] * wgt;
-                rr[k] = x;
-                ss += x * x;
+            float gv[ITERS];
+            float ai0 = 0.f, ai1 = 0.f, ai2 = 0.f, ai3 = 0.f;
+            if constexpr (INJ) {
+                for (int iter = 0; iter < ITERS; iter++) {
+                    const int k = tid + iter * WG;
+                    const float x = rr[k] + br[k] * wgt;
+                    rr[k] = x;
+                    ss += x * x;
+                    const float gk = g[k];
+                    gv[iter] = gk;
+                    const float4 wv = *reinterpret_cast<const float4 *>(
+                            next_inject + 4 * ((size_t)s * NEMBD + (size_t)k));
+                    const float xg = x * gk;
+                    ai0 += xg * wv.x();
+                    ai1 += xg * wv.y();
+                    ai2 += xg * wv.z();
+                    ai3 += xg * wv.w();
+                }
+            } else {
+                for (int k = tid; k < NEMBD; k += WG) {
+                    const float x = rr[k] + br[k] * wgt;
+                    rr[k] = x;
+                    ss += x * x;
+                }
             }
             ss = reduce_over_group(sg, ss, plus<float>());
+            if constexpr (INJ) {
+                ai0 = reduce_over_group(sg, ai0, plus<float>());
+                ai1 = reduce_over_group(sg, ai1, plus<float>());
+                ai2 = reduce_over_group(sg, ai2, plus<float>());
+                ai3 = reduce_over_group(sg, ai3, plus<float>());
+            }
             if (lane == 0) {
                 red[sgi] = ss;
+                if constexpr (INJ) {
+                    red_inj[(size_t)0 * NSG + sgi] = ai0;
+                    red_inj[(size_t)1 * NSG + sgi] = ai1;
+                    red_inj[(size_t)2 * NSG + sgi] = ai2;
+                    red_inj[(size_t)3 * NSG + sgi] = ai3;
+                }
             }
             it.barrier();
             float tot = (lane < NSG && lane < 32) ? red[lane] : 0.f;
@@ -195,12 +231,27 @@ static sycl::event hc_combine_norm_quant_fixed_impl(queue & q, float * residual,
                     scale_out[g0] = scale;
                 }
             }
+            if constexpr (INJ) {
+                if (tid < HC_T) {
+                    float sum = 0.f;
+                    for (int j = 0; j < NSG; j++) {
+                        sum += red_inj[(size_t)tid * NSG + j];
+                    }
+                    inj_part[((size_t)i * HC_T + (size_t)tid) * HC_T + (size_t)s] = sum * scale;
+                }
+            }
             int8_t * xqr = xq + ((size_t)i * HC_T + s) * NEMBD;
             uint16_t * asar = asa + ((size_t)i * HC_T + s) * (NEMBD / 32);
 #pragma unroll
             for (int iter = 0; iter < ITERS; iter++) {
                 const int k = tid + iter * WG;
-                const float val = rr[k] * scale * g[k];
+                float gk;
+                if constexpr (INJ) {
+                    gk = gv[iter];
+                } else {
+                    gk = g[k];
+                }
+                const float val = rr[k] * scale * gk;
                 if constexpr (WRITE_XN) {
                     orow[k] = val;
                 }
@@ -597,10 +648,17 @@ sycl::event q4_hc_combine_norm_quant_launch(queue & q, float * residual, const f
 // 32 KiB/token xn write (the largest single store in combine) on the prefill
 // geometry.  The residual, xq and asa outputs are bit-identical to
 // q4_hc_combine_norm_quant_launch.  Caller gates n_embd == 2048, hc == 4.
+bool q4_hc_combine_norm_quant_nox_inj_ok(queue & q) {
+    const si::dev::profile & hdp = si::dev::for_queue(q);
+    const int want = si::dev::wg_clamped_for_queue(
+            q, si::dev::profile_int(q, "PF_Q4_HCN_WG", hdp.shape.hc_combine_wg));
+    return want >= 1024;
+}
+
 sycl::event q4_hc_combine_norm_quant_nox_launch(queue & q, float * residual, const float * block_out,
                                                 const float * inject, const float * norm_w, int8_t * xq,
                                                 uint16_t * asa, float * scale, int n_tok, int n_embd, int hc,
-                                                float eps) {
+                                                float eps, const float * next_inject, float * inj_part) {
     const si::dev::profile & hdp = si::dev::for_queue(q);
     const int want = si::dev::wg_clamped_for_queue(
             q, si::dev::profile_int(q, "PF_Q4_HCN_WG", hdp.shape.hc_combine_wg));
@@ -608,6 +666,11 @@ sycl::event q4_hc_combine_norm_quant_nox_launch(queue & q, float * residual, con
         throw std::runtime_error("q4_hc_combine_norm_quant_nox_launch: unsupported geometry");
     }
     if (want >= 1024) {
+        if (next_inject && inj_part) {
+            return hc_combine_norm_quant_fixed_impl<1024, 2048, 4, false, true>(
+                    q, residual, block_out, inject, norm_w, nullptr, xq, asa, n_tok, eps, scale, next_inject,
+                    inj_part);
+        }
         return hc_combine_norm_quant_fixed_impl<1024, 2048, 4, false>(q, residual, block_out, inject, norm_w, nullptr,
                                                                       xq, asa, n_tok, eps, scale);
     }
@@ -2288,9 +2351,86 @@ static sycl::event hc_inject_mix_nox_tokb_impl(queue & q, const float * iw, cons
     });
 }
 
+// Mix-only variant that reads the quantized activation (xq + per-32 f16 asa)
+// instead of reconstructing xn from residual/norm_w, so the mix avoids the
+// 32 KiB/token residual + norm_w reads.  Same per-(token, chunk) layout and
+// inject-partial reduction as hc_mix_nox_part_impl.
+template <int WG>
+static sycl::event hc_mix_nox_q_part_impl(queue & q, const int8_t * xq, const uint16_t * asa, const float * gate,
+                                          float * mixed, float * iout, const float * inj_part, int ios, int n_tok,
+                                          int n_embd, int hc) {
+    const int mix_per_tok = n_embd / WG;
+    const int ng_str = n_embd / 32;
+    const int ng_tot = hc * ng_str;
+    return q.submit([&](handler & h) {
+        h.parallel_for(nd_range<1>((size_t)n_tok * mix_per_tok * WG, WG),
+                       [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+            const int g = (int)it.get_group(0);
+            const int tid = (int)it.get_local_id(0);
+            const int i = g / mix_per_tok;
+            const int chunk = g - i * mix_per_tok;
+            const int c = chunk * WG + tid;
+            float acc = 0.f;
+            for (int s = 0; s < hc; s++) {
+                const size_t o = ((size_t)i * hc + s) * n_embd + c;
+                const size_t ag = (size_t)i * ng_tot + (size_t)s * ng_str + (size_t)(c >> 5);
+                const float sc = fast_h2f(asa[ag]);
+                const float xv = (float)xq[o] * sc;
+                acc += xv * sigmoid_f(gate[o]);
+            }
+            mixed[(size_t)i * n_embd + c] = acc / (float)hc;
+            if (chunk == 0 && tid < ios) {
+                float sum = 0.f;
+                for (int o = 0; o < hc; o++) {
+                    sum += inj_part[((size_t)i * hc + (size_t)tid) * hc + (size_t)o];
+                }
+                iout[(size_t)i * (size_t)ios + tid] = sum;
+            }
+        });
+    });
+}
+
+// Mix-only no-xn prefill kernel when the inject rows were already accumulated
+// by the previous combine: same per-(token, chunk) mix groups as the fused
+// kernel, plus a tiny reduction of the four per-stream inject partials into
+// iout for the first chunk group of each token.  No inject groups or
+// register-heavy inject branch in this grid.
+template <int WG>
+static sycl::event hc_mix_nox_part_impl(queue & q, const float * res, const float * xscale, const float * normw,
+                                        const float * gate, float * mixed, float * iout, const float * inj_part, int ios,
+                                        int n_tok, int n_embd, int hc) {
+    const int mix_per_tok = n_embd / WG;
+    return q.submit([&](handler & h) {
+        h.parallel_for(nd_range<1>((size_t)n_tok * mix_per_tok * WG, WG),
+                       [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+            const int g = (int)it.get_group(0);
+            const int tid = (int)it.get_local_id(0);
+            const int i = g / mix_per_tok;
+            const int chunk = g - i * mix_per_tok;
+            const int c = chunk * WG + tid;
+            float acc = 0.f;
+            for (int s = 0; s < hc; s++) {
+                const size_t o = ((size_t)i * hc + s) * n_embd + c;
+                const float sc = xscale[(size_t)i * hc + s];
+                const float xv = (res[o] * sc) * normw[(size_t)s * n_embd + c];
+                acc += xv * sigmoid_f(gate[o]);
+            }
+            mixed[(size_t)i * n_embd + c] = acc / (float)hc;
+            if (chunk == 0 && tid < ios) {
+                float sum = 0.f;
+                for (int o = 0; o < hc; o++) {
+                    sum += inj_part[((size_t)i * hc + (size_t)tid) * hc + (size_t)o];
+                }
+                iout[(size_t)i * (size_t)ios + tid] = sum;
+            }
+        });
+    });
+}
+
 bool q4_hc_inject_mix_nox_launch(queue & q, const void * iw, const float * res, const float * xscale,
                                  const float * normw, float * iout, int ios, int iK, int iN, const float * gate,
-                                 float * mixed, int n_tok, int n_embd, int hc) {
+                                 float * mixed, int n_tok, int n_embd, int hc, const float * inj_part,
+                                 const int8_t * mix_xq, const uint16_t * mix_asa) {
     if (!iw || !res || !xscale || !normw || !gate || !mixed || n_tok <= 0 || iN != 4 || hc != 4 || iK != hc * n_embd
         || n_embd <= 0 || (n_embd % 256) != 0) {
         return false;
@@ -2300,6 +2440,14 @@ bool q4_hc_inject_mix_nox_launch(queue & q, const void * iw, const float * res, 
             ((iK & 3) == 0) && ((n_embd & 3) == 0) && (((uintptr_t)iw & 15) == 0) && (((uintptr_t)res & 15) == 0)
             && (((uintptr_t)normw & 15) == 0) && (((uintptr_t)gate & 15) == 0) && (((uintptr_t)mixed & 15) == 0);
     const float * fw = (const float *)iw;
+    if (inj_part && n_tok >= 1 && iN == 4 && hc == 4 && ios == 4 && (n_embd % WG) == 0) {
+        if (mix_xq && mix_asa && (n_embd % 32) == 0) {
+            hc_mix_nox_q_part_impl<WG>(q, mix_xq, mix_asa, gate, mixed, iout, inj_part, ios, n_tok, n_embd, hc);
+            return true;
+        }
+        hc_mix_nox_part_impl<WG>(q, res, xscale, normw, gate, mixed, iout, inj_part, ios, n_tok, n_embd, hc);
+        return true;
+    }
     if (v4 && n_tok >= 2) {
         static const int inject_toks = si::env::i32("PF_Q4_INJECT_TOKS", 4);
         if (inject_toks == 2) {

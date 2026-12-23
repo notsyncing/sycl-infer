@@ -74,6 +74,11 @@ static void check_i8(const char * name, const std::vector<int8_t> & got, const s
     if (!ok) g_fail++;
 }
 
+static float q4_h2f_local(uint16_t h) {
+    sycl::half v;
+    __builtin_memcpy(&v, &h, sizeof(v));
+    return (float)v;
+}
 static float rnd(int i, float scale = 2.0f) {
     const unsigned h = (unsigned)(i * 2654435761u + 1013904223u);
     return ((float)((h >> 8) & 0xffff) / 32768.0f - 1.0f) * scale;
@@ -582,6 +587,74 @@ static void test_q4_hc_nox(queue & q) {
     for (size_t i = 0; i < scale.size(); i++) scale_ok = scale_ok && std::isfinite(scale[i]) && scale[i] > 0.f;
     std::printf("%-32s n=%-6zu %s\n", "q4_hc_nox scale", scale.size(), scale_ok ? "OK" : "FAIL");
     if (!scale_ok) g_fail++;
+
+    // Combine-accumulated inject path: combine writes per-stream partial dots
+    // and the mix-only kernel reduces them; must match the fused nox inject.
+    std::vector<float> iwt((size_t)K * iN);
+    for (int r = 0; r < iN; r++)
+        for (int k = 0; k < K; k++) iwt[(size_t)k * iN + r] = iw[(size_t)r * K + k];
+    float * d_iwt = dev<float>(q, iwt.size());
+    float * d_r2 = dev<float>(q, res0.size());
+    int8_t * d_xq2 = dev<int8_t>(q, res0.size());
+    uint16_t * d_asa2 = dev<uint16_t>(q, (size_t)n_tok * ng);
+    float * d_scale2 = dev<float>(q, (size_t)n_tok * hc);
+    float * d_part = dev<float>(q, (size_t)n_tok * iN * hc);
+    float * d_io2 = dev<float>(q, (size_t)n_tok * iN);
+    float * d_mx2 = dev<float>(q, (size_t)n_tok * n_embd);
+    up(q, d_iwt, iwt); up(q, d_r2, res0);
+    q4_hc_combine_norm_quant_nox_launch(q, d_r2, d_b, d_inj, d_nw, d_xq2, d_asa2, d_scale2, n_tok, n_embd, hc, eps,
+                                        d_iwt, d_part)
+            .wait();
+    const bool launched2 = q4_hc_inject_mix_nox_launch(q, d_iw, d_r2, d_scale2, d_nw, d_io2, iN, K, iN, d_gate,
+                                                       d_mx2, n_tok, n_embd, hc, d_part);
+    q.wait();
+    if (!launched2) {
+        fail("q4_hc_nox injcomb", "launcher declined");
+    } else {
+        std::vector<float> r2(res0.size()), io2((size_t)n_tok * iN), mx2((size_t)n_tok * n_embd);
+        std::vector<int8_t> xq2(res0.size());
+        std::vector<uint16_t> asa2((size_t)n_tok * ng);
+        down(q, r2, d_r2); down(q, io2, d_io2); down(q, mx2, d_mx2); down(q, xq2, d_xq2); down(q, asa2, d_asa2);
+        check_f32("q4_hc_nox injcomb res", r2, r_ref, 0.0, 0.0);
+        check_i8("q4_hc_nox injcomb xq", xq2, xq_ref);
+        bool asa2_ok = true;
+        for (size_t i = 0; i < asa_ref.size(); i++) asa2_ok = asa2_ok && asa_ref[i] == asa2[i];
+        std::printf("%-32s n=%-6zu %s\n", "q4_hc_nox injcomb asa", asa2.size(), asa2_ok ? "OK" : "FAIL");
+        if (!asa2_ok) g_fail++;
+        check_f32("q4_hc_nox injcomb inject", io2, io_ref, 1e-4, 1e-3);
+        check_f32("q4_hc_nox injcomb mix", mx2, mx_ref, 1e-6, 1e-3);
+        // Mix-from-quantized activation variant: same partial-inject reduction,
+        // mix computed from xq/asa instead of residual/norm_w.
+        float * d_io3 = dev<float>(q, (size_t)n_tok * iN);
+        float * d_mx3 = dev<float>(q, (size_t)n_tok * n_embd);
+        const bool launched3 = q4_hc_inject_mix_nox_launch(q, d_iw, d_r2, d_scale2, d_nw, d_io3, iN, K, iN, d_gate,
+                                                           d_mx3, n_tok, n_embd, hc, d_part, d_xq2, d_asa2);
+        q.wait();
+        if (!launched3) {
+            fail("q4_hc_nox mixq", "launcher declined");
+        } else {
+            std::vector<float> io3((size_t)n_tok * iN), mx3((size_t)n_tok * n_embd);
+            down(q, io3, d_io3); down(q, mx3, d_mx3);
+            check_f32("q4_hc_nox mixq inject", io3, io_ref, 1e-4, 1e-3);
+            std::vector<float> mxq((size_t)n_tok * n_embd, 0.f);
+            for (int i = 0; i < n_tok; i++) {
+                for (int s = 0; s < hc; s++) {
+                    for (int c = 0; c < n_embd; c++) {
+                        const size_t o = ((size_t)i * hc + s) * n_embd + c;
+                        const size_t ag = (size_t)i * ng + (size_t)s * (n_embd / 32) + (size_t)(c >> 5);
+                        const float sc = q4_h2f_local(asa2[ag]);
+                        const float xv = (float)xq2[o] * sc;
+                        mxq[(size_t)i * n_embd + c] += xv * (1.0f / (1.0f + std::exp(-gate[o])));
+                    }
+                }
+                for (int c = 0; c < n_embd; c++) mxq[(size_t)i * n_embd + c] /= (float)hc;
+            }
+            check_f32("q4_hc_nox mixq mix", mx3, mxq, 1e-5, 1e-3);
+        }
+        free(d_io3, q); free(d_mx3, q);
+    }
+    free(d_iwt, q); free(d_r2, q); free(d_xq2, q); free(d_asa2, q); free(d_scale2, q);
+    free(d_part, q); free(d_io2, q); free(d_mx2, q);
 
     free(d_b, q); free(d_inj, q); free(d_nw, q); free(d_iw, q); free(d_gate, q);
     free(d_r_ref, q); free(d_r_nox, q); free(d_xn_ref, q);

@@ -625,7 +625,11 @@ sycl::event q4_hc_combine_norm_quant_launch(sycl::queue & q, float * residual, c
 sycl::event q4_hc_combine_norm_quant_nox_launch(sycl::queue & q, float * residual, const float * block_out,
                                                 const float * inject, const float * norm_w, int8_t * xq,
                                                 uint16_t * asa, float * scale, int n_tok, int n_embd, int hc,
-                                                float eps);
+                                                float eps, const float * next_inject = nullptr,
+                                                float * inj_part = nullptr);
+// True when the nox combine can accumulate the next sublayer's inject rows
+// (the 1024-thread fixed geometry); the caller then passes next_inject/inj_part.
+bool q4_hc_combine_norm_quant_nox_inj_ok(sycl::queue & q);
 // Fused HC down from the prequantized activation `xq`/`asa` produced by
 // q4_hc_combine_norm_quant_launch: K = 8192 (hc 4 x n_embd 2048), N = 256,
 // one token, post-silu epilogue.  Bit-identical to the signed-dp4a warp-split
@@ -735,7 +739,8 @@ sycl::event q4_hc_inject_mix_launch(sycl::queue & q, const void * iw, uint32_t t
 // outside that geometry.
 bool q4_hc_inject_mix_nox_launch(sycl::queue & q, const void * iw, const float * res, const float * xscale,
                                  const float * normw, float * iout, int ios, int iK, int iN, const float * gate,
-                                 float * mixed, int n_tok, int n_embd, int hc);
+                                 float * mixed, int n_tok, int n_embd, int hc, const float * inj_part = nullptr,
+                                 const int8_t * mix_xq = nullptr, const uint16_t * mix_asa = nullptr);
 // One decode launch for the four-stream HC sublayer tail: the dense int8 up
 // GEMV, the Q8_0/F32 inject projection and the stream mix.  Specialized for
 // hc == 4, low-rank K == 256, n_tok == 1 and n_embd % 16 == 0.  `w8`/`wsc` are
