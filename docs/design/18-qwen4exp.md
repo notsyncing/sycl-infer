@@ -253,6 +253,55 @@ extent/table decisions must never dereference the device USM mirror; this
 fixed the long-prefill i8-KV crash.  At full prompt length above the QSA budget
 the sparse QSA path replaces dense attention (§5).
 
+### 4.2.1 Two-stage prefill pipeline (`PF_Q4_PP`)
+
+Two contiguous GPU partitions can overlap the two halves of a chunk on the
+two cards: stage 0 owns layers `[0, split)` on `gpu.0` and stage 1 owns
+`[split, n_layer)` on `gpu.1`.  With an in-flight depth of two, stage 0
+processes chunk `k+1` while stage 1 processes chunk `k`; each chunk is the
+same complete-row mode-2 batch the serial loop uses (`CH`/`R`, default 1024
+tokens).  The boundary residual is handed over through two pinned host
+buffers (`2 * pp_chunk * hc_dim` floats, 2 x 32 MiB at the default chunk),
+each thread owns its own device queue/residual/scratch and parity
+`step_info` (`d_info`/`d_info2_`), and the QSA deferred flush is partitioned
+by attention-layer range.  The CPU `par` pool is reentrant because both stage
+threads can flush their QSA ranges at once.
+
+`PF_Q4_PP` is **auto-on** (`pp.h` `parse_policy`/`evaluate`), with `PF_Q4_PP=0`
+forcing the serial loop and `PF_Q4_PP=1` forcing the pipeline past the
+auto-only short-prompt heuristic (at least 1.5 chunks of overlap).  Hard
+safety gates always fall back to serial, even when forced:
+
+* two GPU backends with a contiguous `0..split-1` / `split..n-1` layer map
+  and a valid slot (`slot < state_slots_`, so multi-slot servers work when the
+  bank is full-resident);
+* every layer has the full-residency expert bank and the on-device oneDNN
+  shared-expert store (non-DNNL, host-router, `PF_Q4_NO_SHGPU`, `PF_Q4_HIST`,
+  `PF_Q4_FFCMP`, `PF_Q4_PREF_DEV_IDS=0`, ablation flags all refuse);
+* no multimodal prompt (`q4_prefill_mm` passes a non-null `mm_prompt`), no
+  MTP/NextN draft (`mtp.mtp_on`, `draft_requested_`, `q4_mtp_enabled`), no
+  verify (`q4_verify_on_`), PLE layer in stage 0;
+* with the prefix cache on, the PP chunk must equal `R` and the policy chunk
+  grid (`pc_grid_ok`), because checkpoints are only resumable on the cold
+  chunk grid (so `PF_Q4_PP_CHUNK=512` with PC falls back serial; without PC
+  it runs with a semantic near-tie difference from the 1024 batch M).
+
+Prefix-cache interaction: each parity has its own pending checkpoint group;
+main commits chunk `k-2` only after both stages of that chunk finished,
+which keeps the hash chain ordered while stage 0 runs `k`.  QSA/PLE/GDN/conv
+snapshots are captured per stage into the same numbered state slot (the
+stages own disjoint attention layers and stage 0 alone runs PLE).  On cancel
+or a stage exception the pending groups are released, any deferred QSA
+update is discarded after waiting its event (`qsa_discard_pending`), and both
+parity `step_info::pc_active` flags are cleared so a later decode/prefill
+cannot write into a released checkpoint slot.  A captured chunk forces the
+host PLE epilogue and disables the device QSA prefill selector, so a PC-on
+cold run differs from a no-PC run at near ties; a warm resume must reproduce
+the cold PC run exactly (validated at 4k and 128k with both f16 and i8 KV).
+
+The integration test is `test_q4_pp` (`tests/engine/test_q4_pp.cpp`); its
+hermetic gate/chunk planner test is `test_q4_pp_units`.
+
 ### 4.3 Routed-expert prefill
 
 Routed experts use the shared grouped/tiled DP4A machinery over native GGUF
@@ -512,6 +561,15 @@ own host state to the same numbered checkpoint slot (`pc_extra_floats`,
   handed off lazily on the first sparse decode.  The capture path keeps the
   QSA state on the host path (`qsa_attention` skips the device prefill
   selector while `pc_active` is set without `mtp_dt`).
+
+The prefix-cache capture/restore is exact for the model-owned extras: a
+warm PP resume (including QSA ring/pool, PLE history and GDN/conv state) was
+verified bit-identical to the cold PC run at 4k and 128k (f16 and i8 KV).
+`test_q4_pp` asserts that equality, plus slot reuse, mixed prompts and
+cancellation cleanup; its `TEST_Q4_PP_BIG=1` mode runs the 128k acceptance
+case.  The capture path intentionally routes captured chunks through the host
+PLE epilogue and host QSA selector, which is a deterministic near-tie
+difference against a no-PC run.
 
 A checkpoint resumes only at **qwen4exp's own chunk boundaries**
 (`kMaxB*kMaxT` = 1024 tokens, or `PF_Q4_PF_CHUNK` when the bank is active):

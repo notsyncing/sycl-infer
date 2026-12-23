@@ -1910,14 +1910,17 @@ path is ~9% slower than f16 at the same 64k depth.
 
 ### 5.10 Two-stage chunk prefill pipeline (`PF_Q4_PP`, 2026-12-23)
 
-Opt-in (`PF_Q4_PP=1`, default off) for full-resident oneDNN single-sequence
-two-card prefill: gpu0 runs embed/PLE + layers 0-19 for chunk k+1 while gpu1
-runs layers 20-39 for chunk k; in-flight capped at 2 chunks with two 32 MiB
-pinned boundary buffers (chunk 1024; chunk 512 halves to 16 MiB and costs
-+~12-17% from doubled chunk overhead, so 1024 is chosen). QSA flush/state is
-partitioned per stage; prefix-cache capture, MTP/verify, multimodal, host
-router, and non-oneDNN shared fallback stay serial. Warm greedy prefill,
-`PF_PREFIX_CACHE=0`, repeat 2:
+**Auto-on** (`PF_Q4_PP` unset; `=0` disables, `=1` forces) for eligible full-resident
+oneDNN configurations: gpu0 runs embed/PLE + layers 0-19 for chunk k+1 while
+gpu1 runs layers 20-39 for chunk k; in-flight capped at 2 chunks with two
+32 MiB pinned boundary buffers (chunk 1024; chunk 512 halves to 16 MiB and
+costs +~12-17% from doubled chunk overhead, so 1024 is chosen). QSA
+flush/finalize is partitioned by attention layer, per-parity pending
+prefix-cache checkpoints commit in chunk order, and cancel/error releases
+pending states and clears `pc_active`. MTP/verify, multimodal, host-router,
+non-oneDNN shared fallback, bad layer maps, and prefix-cache non-cold-grid
+chunks still fall back to serial. Warm greedy prefill, `PF_PREFIX_CACHE=0`,
+repeat 2:
 
 | prompt | serial | PP 1024 | speedup | stage0 / stage1 |
 |---|---:|---:|---:|---|
@@ -1928,8 +1931,17 @@ router, and non-oneDNN shared fallback stay serial. Warm greedy prefill,
 4k/64k greedy outputs are byte-identical serial vs PP; at 128k the first-step
 flip is a near tie (serial margin 0.483, PP 0.510, `max|dlogit|` 2.18).
 Stage balance is within ~1% at 64k and ~4% at 128k; wavefront wall vs max
-stage sum is 0.35-0.41 s (fill/drain + tail). Next extensions: prefix-cache
-capture/commit ordering and arbitrary stage/card count.
+stage sum is 0.35-0.41 s (fill/drain + tail).`
+`test_q4_pp` validates serial vs auto/forced PP, prefix-cache cold/hit/resume
+(4k and 128k `TEST_Q4_PP_BIG=1`; deterministic-router logits `max|d|=0`),
+slot reuse/multi-slot, cancellation cleanup, fallback gates, and PC-off/PC-chunk
+paths; `test_q4_pp_units` pins the gate matrix/chunk planner hermetically.
+Server PC-on cold path measured: 4k 2.846 s PP vs 3.522 s serial (1.24x), 64k
+48.289 vs 77.942 (1.61x), 128k 122.544 vs 246.719 (2.01x); 128k PC memory
+fits (KV 1231/1280 MB, device free ~700 MB, checkpoint extras ~1.20 GB, host
+peak RSS 7.1 GB at default engram tier). With PC off, PP is 1.10x e2e at 4k
+(cold first request; repeat1 1.44x) and 1.90-1.94x at 64k, 1.93x at 128k.
+Next extensions: arbitrary stage/card count.
 
 ### 5.11 Long-context QSA / prefix-cache PP / decode updates (2026-12-23)
 
