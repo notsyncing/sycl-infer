@@ -1882,3 +1882,28 @@ PF_TIME=1 ./build-aot/sycl-infer --model Inkling-2-Mini-UD-Q4_K_M.gguf --device 
 ./build-aot/sycl-infer ... --ctx 2048 gen --raw --temp 0 --prompt "Hello there" --max-tokens 140
 # batch: serve, then N concurrent /v1/completions at temperature 0
 ```
+
+### 5.9 Long-context prefill (qwen4exp 35B, 2x A770, 2026-12-23)
+
+Conditions: AOT Release `acm-g10`, oneDNN 2026.1, `PF_PREFIX_CACHE=0`,
+`--ctx 65536`/`131072`, `--max-slots 1 --engram-ram-mb 65536
+--layer-map 0-19:gpu.0,20-39:gpu.1`, greedy `--temp 0 --top-k 1`, repeat 2.
+Prompts are repetitions of a 12.5 KB architecture paragraph; actual token
+counts are from `[prefill] N/N`.
+
+| context | tokens | KV tier | warm prefill | notes |
+|---|---:|---|---:|---|
+| 3.5k | 3,508 | f16 | 2239 tok/s | |
+| 64k | 63,144 | f16 (policy) | **1526 tok/s** | KV 1280 MB total; i8 1382 tok/s (−9.4%) |
+| 128k default (per-layer selector) | 126,288 | i8 (policy) | **1232 tok/s** | KV 1280 MB; driver free 673/475 MB; fits |
+| 128k staged selector | 126,288 | i8 | 907 tok/s | old automatic path; host D2H/full H2D costs ~37 s |
+
+The 128k staged-vs-per-layer difference is the largest long-context win:
+per-layer selector pools are 40 MB/card and still fit beside the full-residency
+expert bank and committed i8 KV, so the automatic crossover is now 48 MB/card
+(~>155k context); `PF_QSA_PF_STAGED=0/1` still forces the choice. At 64k,
+QSA sparse selection + attention is ~42% of prefill wall (selection grows
+linearly with depth ~10 ms/chunk at 3k to ~148 ms/chunk at 62k; sparse
+attention ~225 ms/chunk once selection saturates). Routed expert gate/up +
+down are ~25% of 64k segtime, HC ~12%, GDN ~11%; i8 KV's direct-attention
+path is ~9% slower than f16 at the same 64k depth.
