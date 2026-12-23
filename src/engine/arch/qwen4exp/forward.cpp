@@ -444,10 +444,13 @@ void engine::q4_alloc() {
         q4x_.qsa.max_seq = max_seq;
         // Choose the selector-state layout by context depth.  The per-(layer,
         // slot) f16 pools are the fast path but their size grows with ctx; at
-        // 128k they are ~42 MB/card and do not fit beside the committed i8 KV
-        // and the full-residency expert bank.  The staged form keeps one pool
-        // per device (host-authoritative) for ~8 MB.  Measured on 2x A770:
-        // 64k per-layer (21 MB/card) is 602 tok/s, 128k needs staged.
+        // 128k they are ~40 MB/card and still fit on 2x A770 beside the
+        // committed i8 KV and the full-residency expert bank (engine-owned
+        // +~137 MB/card, driver free 475-673 MB).  The staged form keeps one
+        // pool per device (host-authoritative) for ~8 MB but serializes the
+        // selector through host D2H/full-pool H2D.  Measured greedy 2x A770:
+        // 64k per-layer 1526 tok/s; 128k per-layer 1238 vs staged 907 (+36.5%).
+        // Keep staged above ~48 MB/card (~>155k context) for memory headroom.
         {
             const int per = q4_hp(hp).idx_kpool > 1 ? q4_hp(hp).idx_kpool : 4;
             std::vector<int> na;
@@ -468,7 +471,7 @@ void engine::q4_alloc() {
             const size_t pool_bytes = (size_t)maxna * ((size_t)max_seq / (size_t)per + 2)
                                       * (size_t)q4_hp(hp).idx_head_dim * sizeof(sycl::half);
             const int forced = si::env::i32("PF_QSA_PF_STAGED", -1);
-            q4x_.qsa.pf_staged = forced >= 0 ? (forced != 0) : (pool_bytes > (28ull << 20));
+            q4x_.qsa.pf_staged = forced >= 0 ? (forced != 0) : (pool_bytes > (48ull << 20));
             si::logf("[q4] QSA: selector pool %s (per-layer pool %.1f MB/card)\n",
                     q4x_.qsa.pf_staged ? "staged per device (long context)" : "per layer", (double)pool_bytes / 1048576.0);
         }

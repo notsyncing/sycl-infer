@@ -838,6 +838,16 @@ int main(int argc, char ** argv) {
             return serve(e, cfg);
         }
         if (cmd == "gen") {
+            // PF_PROMPT_FILE lets long prompts bypass the command-line size
+            // limit when benchmarking long-context prefill.
+            if (const char * pf = si::env::str("PF_PROMPT_FILE"); pf && *pf) {
+                std::ifstream pff(pf, std::ios::binary);
+                if (!pff) {
+                    si::logf("error: cannot read the prompt file '%s'\n", pf);
+                    return 1;
+                }
+                prompt.assign((std::istreambuf_iterator<char>(pff)), std::istreambuf_iterator<char>());
+            }
             gen_params gp;
             gp.max_tokens = max_tokens;
             gp.temperature = temp;
