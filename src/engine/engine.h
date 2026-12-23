@@ -715,6 +715,11 @@ struct engine {
     // reset): drop its host mirror/pool/ring and any deferred update that names
     // it.  `slot < 0` resets every slot.  No-op when QSA is off.
     void qsa_reset_slot(int slot);
+    // Drop (instead of applying) every deferred QSA update / early copy left
+    // active by an aborted forward, after waiting any queued event.  Used by
+    // the PF_Q4_PP error/cancel path so a stale pending entry cannot write to a
+    // released checkpoint slot or reuse a previous request's step_info.
+    void qsa_discard_pending();
     bool qsa_attention(int a, const layer_t & L, int dev, int n_tok, const step_info * inf, const float * mixed,
                        float * qbuf, const float * kbuf, const float * vbuf, float * attn_out);
     // MTP verify QSA rollback: snapshot the device ring and the verify rows'

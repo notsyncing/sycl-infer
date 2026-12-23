@@ -98,6 +98,10 @@ struct qwen4exp_state {
     // for the two-stage single-sequence prefill pipeline.
     float * q4_pp_res_[2] = {nullptr, nullptr};
     size_t q4_pp_res_elems_ = 0;
+    // Diagnostics / test oracle: how many prefill calls actually took the
+    // two-stage pipeline and how many chunks they ran.
+    uint64_t q4_pp_runs_ = 0;
+    uint64_t q4_pp_chunks_ = 0;
     float * q4_host_mix_ = nullptr;
     float * q4_host_out_ = nullptr;
     float * q4_moe_logits_ = nullptr;

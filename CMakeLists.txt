@@ -968,6 +968,7 @@ si_add_test(test_moe_dpas_ocl tests/backend/gpu/kernels/test_moe_dpas_ocl.cpp)
 si_add_test(test_inkling2_batch tests/engine/test_inkling2_batch.cpp)
 si_add_test(test_inkling2_spec tests/engine/test_inkling2_spec.cpp)
 si_add_test(test_q4_verify tests/engine/test_q4_verify.cpp)
+si_add_test(test_q4_pp tests/engine/test_q4_pp.cpp)
 si_add_test(test_q4exp_mtp_accept tests/engine/test_q4exp_mtp_accept.cpp)
 si_add_test(test_27b_prefill tests/engine/test_27b_prefill.cpp)
 si_add_test(test_multimodal  tests/mm/test_multimodal.cpp)
@@ -1080,6 +1081,7 @@ si_add_test(test_gpu_stages
     tests/backend/gpu/kernels/gdn_stage.cpp
     tests/backend/gpu/kernels/gated_norm_stage.cpp
 )
+si_add_host_test(test_q4_pp_units tests/engine/test_q4_pp_units.cpp)
 
 endif() # NOT SI_ROUTER_ONLY
 
@@ -1092,7 +1094,7 @@ si_add_router_test(test_router_control   tests/router/test_router_control.cpp)
 
 if(BUILD_TESTING)
     if(NOT SI_ROUTER_ONLY)
-        foreach(name IN ITEMS test_response_parser test_request_parse test_response_json test_sampler test_guided test_pc_disk test_pc_ram test_cpu_gdn test_cpu_elementwise_units test_cpu_attn_units test_cpu_gemv_units test_cpu_moe_qsa_units test_cpu_q4_units test_cpu_par_units test_sse_cancel test_control test_hparams test_model_profile test_f16conv test_yarn test_kv_type test_chat_builtin test_chat_deepseek test_quant_synth test_q20_bf16_pack test_w8_layout test_dev_profile test_mm_step test_vision_batch test_pipeline_registry test_pipeline_route test_mineru_layout test_ds41_pc test_gguf_split test_dspark_loader test_arch_ops test_embed_tokenizer test_inkling_vision test_cpu_inkling_units)
+        foreach(name IN ITEMS test_response_parser test_request_parse test_response_json test_sampler test_guided test_pc_disk test_pc_ram test_cpu_gdn test_cpu_elementwise_units test_cpu_attn_units test_cpu_gemv_units test_cpu_moe_qsa_units test_cpu_q4_units test_cpu_par_units test_q4_pp_units test_sse_cancel test_control test_hparams test_model_profile test_f16conv test_yarn test_kv_type test_chat_builtin test_chat_deepseek test_quant_synth test_q20_bf16_pack test_w8_layout test_dev_profile test_mm_step test_vision_batch test_pipeline_registry test_pipeline_route test_mineru_layout test_ds41_pc test_gguf_split test_dspark_loader test_arch_ops test_embed_tokenizer test_inkling_vision test_cpu_inkling_units)
             add_test(NAME ${name} COMMAND ${name})
             set_tests_properties(${name} PROPERTIES LABELS "hermetic;cpu")
         endforeach()
@@ -1258,6 +1260,9 @@ foreach(name IN ITEMS test_ds41_ops test_gpu_stages test_gpu_vs_ref test_forward
                 "0-16:gpu.0,17-39:gpu.1" 128)
             set_tests_properties(test_q4_graph PROPERTIES LABELS "gpu;model-q4exp"
                 ENVIRONMENT "PF_HEAD_U4=0;PF_MOE_DOWN_I8=0")
+            add_test(NAME test_q4_pp COMMAND test_q4_pp "${SI_TEST_Q4_35B_MODEL}")
+            set_tests_properties(test_q4_pp PROPERTIES LABELS "gpu;model-q4exp"
+                ENVIRONMENT "TEST_LAYER_MAP=0-19:gpu.0,20-39:gpu.1;PF_PREFIX_CACHE=1")
         endif()
         if(SI_TEST_INK_MODEL)
             if(NOT EXISTS "${SI_TEST_INK_MODEL}")

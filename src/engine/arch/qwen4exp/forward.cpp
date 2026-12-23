@@ -34,6 +34,7 @@
 #include "engine/prefill_progress.h"
 #include "arch/qwen4exp/accessors.h"
 #include "arch/qwen4exp/hparams.h"
+#include "arch/qwen4exp/pp.h"
 #include "arch/qwen4exp/expert.h"
 #include "device/device_profile.h"
 #include "common/quant.h"
@@ -1240,6 +1241,9 @@ void engine::q4_pc_finalize(const step_info & info, int end_pos) {
     if (st < 0 || (size_t)st >= q4x_.q4_pc_qsa_.size()) {
         return;
     }
+    if (q4x_.q4_ple_hist_ && (size_t)st < q4x_.q4_pc_ple_.size() && !q4x_.q4_pc_ple_[(size_t)st].valid) {
+        return;
+    }
     qwen4exp_state::q4_pc_qsa_state & s = q4x_.q4_pc_qsa_[(size_t)st];
     if ((int)s.pool.size() < attn_layers() || (int)s.ring.size() < attn_layers()) {
         return;
@@ -1266,6 +1270,17 @@ void engine::q4_pc_restore(int slot, int st, int depth_blocks) {
             q4x_.q4_ple_nhist_[slot] = s.nhist;
             for (int j = 0; j < 8; j++) {
                 q4x_.q4_ple_prev_[(size_t)slot * 8 + j] = j < (int)s.prev.size() ? s.prev[(size_t)j] : q4_hp(m.hp).ple_eos;
+            }
+        } else {
+            // A checkpoint without PLE state cannot carry a previous
+            // sequence's history into the resumed suffix: start clean.
+            const int hr = (q4_hp(m.hp).ple_conv - 1) * q4_hp(m.hp).ple_ngram;
+            const int hc_dim = q4_hp(m.hp).hc_mult * m.hp.n_embd;
+            std::memset(q4x_.q4_ple_hist_ + (size_t)slot * hr * hc_dim, 0,
+                        (size_t)hr * hc_dim * sizeof(float));
+            q4x_.q4_ple_nhist_[slot] = 0;
+            for (int j = 0; j < 8; j++) {
+                q4x_.q4_ple_prev_[(size_t)slot * 8 + j] = q4_hp(m.hp).ple_eos;
             }
         }
     }
@@ -1412,105 +1427,117 @@ void engine::q4_prefill_common(const std::vector<int> & toks, int slot, int n, i
     // chunks are in flight: each stage drains its own queue before releasing
     // its parity slot (step_info + pinned boundary residual), and the two
     // stage threads synchronise only on the boundary handoff.
-    if (done == 0 && si::env::i32("PF_Q4_PP", 0) != 0) {
-        int pp_split = 0;
-        bool pp_ok = multi_dev && !cpu_mode && !mm && slot == 0 && state_slots_ == 1
-                     && hp.n_layer >= 2 && backends_.size() == 2 && dev_kind_.size() >= 2
-                     && dev_kind_[0] == 0 && dev_kind_[1] == 0 && !q4x_.q4_verify_on_
-                     && dnnl_for(0) && dnnl_for(1)
-                     && !si::env::flag("PF_Q4_HOSTROUTER")
-                     && si::env::i32("PF_Q4_HIST", 0) == 0
-                     && !si::env::flag("PF_Q4_FFCMP");
-        if (pp_ok) {
-            pp_split = 0;
-            while (pp_split < hp.n_layer && layer_dev_[(size_t)pp_split] == 0) {
-                pp_split++;
-            }
-            if (pp_split <= 0 || pp_split >= hp.n_layer) {
-                pp_ok = false;
-            }
-            for (int il = 0; pp_ok && il < hp.n_layer; il++) {
-                if ((int)layer_dev_[(size_t)il] != (il < pp_split ? 0 : 1)) {
-                    pp_ok = false;
-                }
-                if ((size_t)il >= q4x_.q4_full_.size() || !q4x_.q4_full_[(size_t)il]) {
-                    pp_ok = false;
-                }
-            }
-            if (pp_ok && q4_hp(hp).ple_layer >= 0 && q4_hp(hp).ple_layer >= pp_split) {
-                pp_ok = false;
-            }
-            if (pp_ok && q4x_.q4_bank_layer_.size() < (size_t)hp.n_layer) {
-                pp_ok = false;
-            }
-            if (pp_ok) {
-                // The shared expert must take the on-device oneDNN store for
-                // every layer: a host shared-expert fallback uses the engine's
-                // single q4_host_mix_/q4_moe_sh_/q4_moe_shout_ scratch and is
-                // not stage-safe (and DNNL off is not supported for PP).
-                for (int il = 0; pp_ok && il < hp.n_layer; il++) {
-                    const int dv = layer_dev_[(size_t)il];
-                    const layer_t & L = m.layers[(size_t)il];
-                    dnnl_gemm * D = dnnl_for(dv);
-                    if (!D || !D->has_weight(L.ffn_gate.data) || !D->has_weight(L.ffn_up.data)
-                        || !D->has_weight(L.ffn_down.data)) {
-                        pp_ok = false;
-                    }
-                }
+    if (done == 0) {
+        // Default is auto-on for eligible configurations; PF_Q4_PP=0 disables
+        // it and PF_Q4_PP=1 forces it past the auto-only short-prompt
+        // heuristic.  Every hard safety gate still falls back to the serial
+        // loop below.
+        const q4pp::policy pp_pol = q4pp::parse_policy(si::env::str("PF_Q4_PP"));
+        q4pp::gate_input pp_g;
+        pp_g.multi_dev = multi_dev;
+        pp_g.cpu_mode = cpu_mode;
+        pp_g.mm = mm != nullptr;
+        pp_g.slot = slot;
+        pp_g.state_slots = state_slots_;
+        pp_g.mtp_active = mtp.mtp_on;
+        pp_g.draft_requested = draft_requested_;
+        pp_g.q4_mtp_enabled = q4_mtp_enabled(*this);
+        pp_g.verify_on = q4x_.q4_verify_on_;
+        pp_g.two_gpu = backends_.size() == 2 && dev_kind_.size() >= 2 && dev_kind_[0] == 0
+                       && dev_kind_[1] == 0;
+        pp_g.has_dnnl = (dnnl_for(0) != nullptr) && (dnnl_for(1) != nullptr);
+        pp_g.split = layer_dev_.size() >= (size_t)hp.n_layer
+                         ? q4pp::split_index(layer_dev_.data(), hp.n_layer)
+                         : -1;
+        if (q4_hp(hp).ple_layer >= 0 && pp_g.split > 0 && q4_hp(hp).ple_layer >= pp_g.split) {
+            pp_g.ple_split_ok = false;
+        }
+        pp_g.host_router = si::env::flag("PF_Q4_HOSTROUTER");
+        pp_g.hist = si::env::flag("PF_Q4_HIST");
+        pp_g.ffcmp = si::env::str("PF_Q4_FFCMP") != nullptr;
+        pp_g.no_shgpu = si::env::flag("PF_Q4_NO_SHGPU");
+        pp_g.pref_dev_ids = si::env::i32("PF_Q4_PREF_DEV_IDS", 1) != 0;
+        pp_g.ablation = si::env::flag("PF_Q4_ABL_NOGEMV") || si::env::flag("PF_Q4_ABL_NOMIX")
+                        || si::env::flag("PF_Q4_ABL_NOEXP") || si::env::flag("PF_Q4_ABL_NOSH")
+                        || si::env::flag("PF_Q4_NOPLE");
+        pp_g.all_full_bank = q4x_.q4_bank_layer_.size() >= (size_t)hp.n_layer;
+        for (int il = 0; il < hp.n_layer && pp_g.all_full_bank; il++) {
+            if ((size_t)il >= q4x_.q4_full_.size() || !q4x_.q4_full_[(size_t)il]) {
+                pp_g.all_full_bank = false;
             }
         }
-        if (pp_ok) {
-            int pp_chunk = si::env::i32("PF_Q4_PP_CHUNK", 1024);
-            pp_chunk = (pp_chunk / kMaxT) * kMaxT;
-            if (pp_chunk < kMaxT) {
-                pp_chunk = kMaxT;
+        // The shared expert must take the on-device oneDNN store for every
+        // layer: a host shared-expert fallback uses the engine's single
+        // q4_host_mix_/q4_moe_sh_/q4_moe_shout_ scratch and is not stage-safe
+        // (and DNNL off is not supported for PP).
+        pp_g.all_shared_dnnl = pp_g.has_dnnl && layer_dev_.size() >= (size_t)hp.n_layer;
+        for (int il = 0; il < hp.n_layer && pp_g.all_shared_dnnl; il++) {
+            const int dv = layer_dev_[(size_t)il];
+            const layer_t & L = m.layers[(size_t)il];
+            dnnl_gemm * D = dnnl_for(dv);
+            if (!D || !D->has_weight(L.ffn_gate.data) || !D->has_weight(L.ffn_up.data)
+                || !D->has_weight(L.ffn_down.data)) {
+                pp_g.all_shared_dnnl = false;
             }
-            if (pp_chunk > R) {
-                pp_chunk = R;
-            }
-            // Prefix-cache checkpoints live on the cold chunk grid and a resume
-            // replays the suffix with the same chunk M as the cold run.  Keep
-            // the default chunk (== R == the policy prefill grid); a different
-            // PP chunk falls back to the serial path rather than capturing
-            // states on a grid the cache cannot resume.
-            if (pc_enabled && !(pp_chunk == R && (pc_chunk_tokens() <= 0 || pc_chunk_tokens() == R))) {
-                si::logf("[q4pp] prefix cache requires the cold chunk grid (chunk=%d R=%d grid=%d) - serial fallback\n",
-                        pp_chunk, R, pc_chunk_tokens());
-                pp_ok = false;
-            }
-            if (pp_ok) {
-            struct pp_chunk_t {
-                int off;
-                int len;
-            };
-            std::vector<pp_chunk_t> pchunks;
-            int pp_off = 0;
-            while (n - pp_off >= kMaxT) {
-                const int remn = n - pp_off;
-                const int want = std::min(pp_chunk, (remn / kMaxT) * kMaxT);
-                if (want < kMaxT) {
-                    break;
-                }
-                pchunks.push_back({pp_off, want});
-                pp_off += want;
-            }
+        }
+        int pp_chunk = si::env::i32("PF_Q4_PP_CHUNK", 1024);
+        pp_chunk = (pp_chunk / kMaxT) * kMaxT;
+        if (pp_chunk < kMaxT) {
+            pp_chunk = kMaxT;
+        }
+        if (pp_chunk > R) {
+            pp_chunk = R;
+        }
+        // Prefix-cache checkpoints live on the cold chunk grid and a resume
+        // replays the suffix with the same chunk M as the cold run.  Keep the
+        // default chunk (== R == the policy prefill grid); a different PP
+        // chunk falls back to the serial path rather than capturing states on
+        // a grid the cache cannot resume.
+        pp_g.pc_enabled = pc_enabled;
+        pp_g.pc_grid = pc_chunk_tokens();
+        pp_g.pp_chunk = pp_chunk;
+        pp_g.R = R;
+        const q4pp::gate_result pp_dec = q4pp::evaluate(pp_pol, pp_g, n, kMaxT);
+        if (pp_dec.why == q4pp::reason::pc_grid) {
+            si::logf("[q4pp] prefix cache requires the cold chunk grid (chunk=%d R=%d grid=%d) - serial fallback\n",
+                    pp_chunk, R, pc_chunk_tokens());
+        }
+        if (pp_dec.run) {
+            const int pp_split = pp_g.split;
+            std::vector<q4pp::chunk> pchunks = q4pp::make_chunks(n, pp_chunk, kMaxT);
+            int pp_off = pchunks.empty() ? 0 : pchunks.back().off + pchunks.back().len;
             if (!pchunks.empty()) {
                 const size_t pp_needed = (size_t)pp_chunk * (size_t)hc_dim;
                 if (q4x_.q4_pp_res_elems_ < pp_needed) {
+                    float * nb[2] = {nullptr, nullptr};
                     for (int i = 0; i < 2; i++) {
-                        if (q4x_.q4_pp_res_[i]) {
-                            sycl::free(q4x_.q4_pp_res_[i], q);
-                            q4x_.q4_pp_res_[i] = nullptr;
-                        }
-                    }
-                    for (int i = 0; i < 2; i++) {
-                        q4x_.q4_pp_res_[i] = (float *)sycl::malloc_host(pp_needed * sizeof(float), q);
-                        if (!q4x_.q4_pp_res_[i]) {
+                        nb[i] = (float *)sycl::malloc_host(pp_needed * sizeof(float), q);
+                        if (!nb[i]) {
+                            for (int j = 0; j < i; j++) {
+                                sycl::free(nb[j], q);
+                            }
                             throw std::runtime_error("qwen4exp: PP boundary buffer allocation failed");
                         }
                     }
+                    for (int i = 0; i < 2; i++) {
+                        if (q4x_.q4_pp_res_[i]) {
+                            sycl::free(q4x_.q4_pp_res_[i], q);
+                        }
+                        q4x_.q4_pp_res_[i] = nb[i];
+                    }
                     q4x_.q4_pp_res_elems_ = pp_needed;
                 }
+                q4x_.q4_pp_runs_++;
+                q4x_.q4_pp_chunks_ += pchunks.size();
+                struct pp_mode_guard {
+                    bool & flag;
+                    explicit pp_mode_guard(bool & f) : flag(f) {
+                        flag = true;
+                    }
+                    ~pp_mode_guard() {
+                        flag = false;
+                    }
+                } pp_mode_scope(q4x_.qsa.pp_mode);
                 struct pp_chan {
                     std::mutex mu;
                     std::condition_variable cv;
@@ -1553,7 +1580,6 @@ void engine::q4_prefill_common(const std::vector<int> & toks, int slot, int n, i
                         inf->slot[r] = slot;
                     }
                 };
-                q4x_.qsa.pp_mode = true;
                 bool pp_cancel = false;
                 std::exception_ptr main_err;
                 size_t pp_committed = 0;
@@ -1654,12 +1680,17 @@ void engine::q4_prefill_common(const std::vector<int> & toks, int slot, int n, i
                     chan.cv.notify_all();
                 }
                 worker.join();
-                q4x_.qsa.pp_mode = false;
                 if (main_err || chan.err || pp_cancel) {
                     // Release reservations of chunks that never reached commit;
-                    // committed chunks keep their cache nodes.
+                    // committed chunks keep their cache nodes.  Also drop any
+                    // deferred QSA update an aborted stage left behind and the
+                    // parity step_info pc_active tags, or a later decode/prefill
+                    // could write into a released checkpoint slot.
+                    qsa_discard_pending();
                     pc_release_pending(0);
                     pc_release_pending(1);
+                    d_info->pc_active = 0;
+                    d_info2_->pc_active = 0;
                 } else {
                     // Both stages of the last in-flight chunks are complete now.
                     for (size_t ci = pp_committed; ci < pchunks.size(); ci++) {
@@ -1674,7 +1705,10 @@ void engine::q4_prefill_common(const std::vector<int> & toks, int slot, int n, i
                     std::rethrow_exception(chan.err);
                 }
                 if (pp_cancel) {
-                    si::logf("[q4] prefill cancelled at %d/%d tokens (pipeline)\n", 0, n);
+                    const int cdone = watch
+                                          ? std::max(0, std::min(n, watch->done.load(std::memory_order_relaxed) - start))
+                                          : 0;
+                    si::logf("[q4] prefill cancelled at %d/%d tokens (pipeline)\n", cdone, n);
                     return;
                 }
                 q4x_.q4_hotchk_done_ = true;
@@ -1695,7 +1729,6 @@ void engine::q4_prefill_common(const std::vector<int> & toks, int slot, int n, i
                         pp_s0_sum / 1000.0, pp_s1_sum / 1000.0, pp_s0_sum / pp_n, pp_s1_sum / pp_n,
                         pp_s0_max, pp_s1_max, pp_s0.back(), pp_s1.back(),
                         (double)q4x_.q4_pp_res_elems_ * 4.0 / (1024.0 * 1024.0));
-            }
             }
         }
     }
