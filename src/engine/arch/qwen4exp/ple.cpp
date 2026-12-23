@@ -199,6 +199,87 @@ void engine::q4_ple_gather(int dev, int n_tok, int mode, const step_info * inf_o
             }
         }
         if (!gathered) {
+            // A small engram RAM tier still misses most random 16-gram rows.
+            // The serial loop below then takes a page fault per miss (an mmap
+            // fault holds mmap_lock, so parallel faults collapse to serial SSD
+            // latency).  Resolve the shard fd and pread the miss rows in
+            // parallel into a host buffer first, then let the original in-order
+            // loop dequantize and update the direct-mapped cache exactly as
+            // before.  PF_Q4_PLE_PREAD=0 keeps the old mmap path.
+            static const bool ple_pread = si::env::i32("PF_Q4_PLE_PREAD", 1) != 0;
+            std::vector<uint8_t> pbuf;
+            std::vector<int> pre_idx;
+            std::vector<char> pre_ok;
+            if (ple_pread) {
+                int pfd = -1;
+                off_t pbase_file = 0;
+                for (const auto & sh : m.gguf.shards) {
+                    const uintptr_t sb = (uintptr_t)sh.base, se = sb + sh.size;
+                    const uintptr_t bp = (uintptr_t)base;
+                    if (bp >= sb && bp < se) {
+                        pfd = sh.fd;
+                        pbase_file = (off_t)(bp - sb);
+                        break;
+                    }
+                }
+                pre_idx.assign((size_t)total, -1);
+                std::vector<int> miss_e;
+                // Warm pages are faster through the mmap (no syscall copy); only
+                // rows with a non-resident page are queued for the parallel
+                // pread.  mincore on the row's page range is a few hundred ns.
+                auto row_resident = [&](int32_t row) -> bool {
+                    const uintptr_t a0 = (uintptr_t)(base + (size_t)row * rb) & ~(uintptr_t)4095;
+                    const uintptr_t a1 = ((uintptr_t)(base + (size_t)(row + 1) * rb) + 4095) & ~(uintptr_t)4095;
+                    const size_t np = (size_t)((a1 - a0) >> 12);
+                    if (np == 0) {
+                        return true;
+                    }
+                    std::vector<unsigned char> mv(np);
+                    if (mincore((void *)a0, np * 4096, mv.data()) != 0) {
+                        return false;
+                    }
+                    for (size_t i = 0; i < np; i++) {
+                        if ((mv[i] & 1) == 0) {
+                            return false;
+                        }
+                    }
+                    return true;
+                };
+                for (int e = 0; e < total; e++) {
+                    const int32_t row = ip[e];
+                    const uint32_t slot = (uint32_t)row & cap_mask;
+                    if (tags[slot] != row && pfd >= 0 && !row_resident(row)) {
+                        pre_idx[(size_t)e] = (int)miss_e.size();
+                        miss_e.push_back(e);
+                    }
+                }
+                if (pfd >= 0 && !miss_e.empty()) {
+                    pbuf.resize((size_t)miss_e.size() * rb);
+                    pre_ok.assign(miss_e.size(), 0);
+                    int nthr = si::env::i32("PF_Q4_PLE_THREADS", 16);
+                    if (nthr < 1) nthr = 1;
+                    if (nthr > 16) nthr = 16;
+                    if (nthr > (int)miss_e.size()) nthr = (int)miss_e.size();
+                    auto work = [&](int tid) {
+                        for (int k = tid; k < (int)miss_e.size(); k += nthr) {
+                            const int32_t row = ip[miss_e[(size_t)k]];
+                            if (pread(pfd, pbuf.data() + (size_t)k * rb, rb,
+                                      pbase_file + (off_t)((size_t)row * rb)) == (ssize_t)rb) {
+                                pre_ok[(size_t)k] = 1;
+                            }
+                        }
+                    };
+                    if (nthr <= 1) {
+                        work(0);
+                    } else {
+                        std::vector<std::thread> th;
+                        th.reserve((size_t)nthr);
+                        for (int t = 1; t < nthr; t++) th.emplace_back(work, t);
+                        work(0);
+                        for (auto & x : th) x.join();
+                    }
+                }
+            }
             for (int e = 0; e < total; e++) {
                 const int32_t row = ip[e];
                 const uint32_t slot = (uint32_t)row & cap_mask;
@@ -210,7 +291,12 @@ void engine::q4_ple_gather(int dev, int n_tok, int mode, const step_info * inf_o
                     hits++;
                 } else {
                     const char * src = base + (size_t)row * rb;
-                    dequantize_row(type, src, dst, hd);
+                    const int pk = pre_idx.empty() ? -1 : pre_idx[(size_t)e];
+                    if (pk >= 0 && (size_t)pk < pre_ok.size() && pre_ok[(size_t)pk]) {
+                        dequantize_row(type, (const char *)(pbuf.data() + (size_t)pk * rb), dst, hd);
+                    } else {
+                        dequantize_row(type, src, dst, hd);
+                    }
                     if (dontneed) {
                         const size_t pg = 4096;
                         const size_t a0 = (size_t)src & ~(pg - 1);
