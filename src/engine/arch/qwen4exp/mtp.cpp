@@ -759,9 +759,11 @@ int mtp_run_block(engine & e, q4_mtp_gpu_state & st, int32_t tok, const float * 
         q4_hc_norm_launch(q, st.res, H.norm, st.xn, 1, n_embd, hc, hp.rms_eps);
         mtp_gemv(e, st, dev, st.segs, st.hsegs, H.down, H.dt, H.dK, H.dN, st.xn, hc_dim, st.lo, lr);
         q4_silu_scale_launch(q, st.lo, lr, 1.0f / (float)hc);
-        q4_up_gemv_launch(q, H.up, H.ut, st.lo, lr, st.gate, hc_dim, 1, lr, hc_dim);
-        q4_hc_inject_mix_launch(q, H.inj, H.it, st.xn, hc_dim, st.inj, hc, H.iK, H.iN, st.xn, st.gate, st.mixed, 1,
-                                n_embd, hc);
+        mtp_gemv(e, st, dev, st.segs, st.hsegs, H.up, H.ut, lr, hc_dim, st.lo, lr, st.gate, hc_dim);
+        if (H.inj) {
+            mtp_gemv(e, st, dev, st.segs, st.hsegs, H.inj, H.it, H.iK, H.iN, st.xn, hc_dim, st.inj, hc);
+        }
+        q4_hc_mix_launch(q, st.xn, st.gate, st.mixed, 1, n_embd, hc);
     };
     const bool hcfuse = mtp_hc_fuse_ok(st);
 
@@ -858,7 +860,7 @@ int mtp_run_block(engine & e, q4_mtp_gpu_state & st, int32_t tok, const float * 
                              st.csr_pair);
     }
     pmark(p_csr);
-    static const bool q8moe = si::env::i32("PF_Q4_MTP_Q8MOE", 1) != 0;
+    const bool q8moe = si::env::i32("PF_Q4_MTP_Q8MOE", 1) != 0 && st.gt == 8 && st.ut == 8 && st.dt == 8;
     if (q8moe) {
         // Q8_0 sidecar experts: signed int8 activation tile + native-block
         // dp4a gate/up/down (no per-weight float dequant in the inner loop).
@@ -953,7 +955,7 @@ int mtp_run_block(engine & e, q4_mtp_gpu_state & st, int32_t tok, const float * 
         q4_hc_norm_launch(q, st.res, st.hc_head_norm, st.xn, 1, n_embd, hc, hp.rms_eps);
         mtp_gemv(e, st, dev, st.segs, st.hsegs, st.hc_head_down, st.gt, hc_dim, lr, st.xn, hc_dim, st.lo, lr);
         q4_silu_scale_launch(q, st.lo, lr, 1.0f / (float)hc);
-        q4_up_gemv_launch(q, st.hc_head_up, st.gt, st.lo, lr, st.gate, hc_dim, 1, lr, hc_dim);
+        mtp_gemv(e, st, dev, st.segs, st.hsegs, st.hc_head_up, st.gt, lr, hc_dim, st.lo, lr, st.gate, hc_dim);
         q4_hc_mix_launch(q, st.xn, st.gate, st.hout, 1, n_embd, hc);
     }
     if (dev == 0) {
@@ -1184,9 +1186,11 @@ static void mtp_chain_body(engine & e, q4_mtp_gpu_state & st, int nsp) {
         q4_hc_norm_launch(q, st.res, H.norm, st.xn, 1, n_embd, hc, hp.rms_eps);
         mtp_gemv_g(e, st, dev, H.down, H.dt, H.dK, H.dN, st.xn, hc_dim, st.lo, lr);
         q4_silu_scale_launch(q, st.lo, lr, 1.0f / (float)hc);
-        q4_up_gemv_launch(q, H.up, H.ut, st.lo, lr, st.gate, hc_dim, 1, lr, hc_dim);
-        q4_hc_inject_mix_launch(q, H.inj, H.it, st.xn, hc_dim, st.inj, hc, H.iK, H.iN, st.xn, st.gate, st.mixed, 1,
-                                n_embd, hc);
+        mtp_gemv_g(e, st, dev, H.up, H.ut, lr, hc_dim, st.lo, lr, st.gate, hc_dim);
+        if (H.inj) {
+            mtp_gemv_g(e, st, dev, H.inj, H.it, H.iK, H.iN, st.xn, hc_dim, st.inj, hc);
+        }
+        q4_hc_mix_launch(q, st.xn, st.gate, st.mixed, 1, n_embd, hc);
     };
     const bool hcfuse = mtp_hc_fuse_ok(st);
 
@@ -1259,7 +1263,7 @@ static void mtp_chain_body(engine & e, q4_mtp_gpu_state & st, int nsp) {
         moe_csr_build_launch(q, st.ids, npairs, st.n_expert, st.csr_off, st.csr_cur, st.csr_active, st.csr_nact,
                              st.csr_pair);
     }
-    static const bool q8moe = si::env::i32("PF_Q4_MTP_Q8MOE", 1) != 0;
+    const bool q8moe = si::env::i32("PF_Q4_MTP_Q8MOE", 1) != 0 && st.gt == 8 && st.ut == 8 && st.dt == 8;
     if (q8moe) {
         if (!rt_folded) {
             moe_actq_launch(q, st.mixed, n_embd, 1, n_embd, st.moe_xq, st.moe_asa, st.moe_xs);
@@ -1309,7 +1313,7 @@ static void mtp_chain_body(engine & e, q4_mtp_gpu_state & st, int nsp) {
             q4_hc_norm_launch(q, st.res, st.hc_head_norm, st.xn, 1, n_embd, hc, hp.rms_eps);
             mtp_gemv_g(e, st, dev, st.hc_head_down, st.gt, hc_dim, lr, st.xn, hc_dim, st.lo, lr);
             q4_silu_scale_launch(q, st.lo, lr, 1.0f / (float)hc);
-            q4_up_gemv_launch(q, st.hc_head_up, st.gt, st.lo, lr, st.gate, hc_dim, 1, lr, hc_dim);
+            mtp_gemv_g(e, st, dev, st.hc_head_up, st.gt, lr, hc_dim, st.lo, lr, st.gate, hc_dim);
             q4_hc_mix_launch(q, st.xn, st.gate, st.hout, 1, n_embd, hc);
         }
     }
@@ -2815,9 +2819,11 @@ void q4_mtp_gpu_commit(engine & e, q4_mtp_gpu_state & st, int32_t tok, const flo
         q4_hc_norm_launch(q, st.res, hca2.norm, st.xn, 1, n_embd, hc, hp.rms_eps);
         mtp_gemv(e, st, dev, st.segs, st.hsegs, hca2.down, hca2.dt, hca2.dK, hca2.dN, st.xn, hc_dim, st.lo, lr);
         q4_silu_scale_launch(q, st.lo, lr, 1.0f / (float)hc);
-        q4_up_gemv_launch(q, hca2.up, hca2.ut, st.lo, lr, st.gate, hc_dim, 1, lr, hc_dim);
-        q4_hc_inject_mix_launch(q, hca2.inj, hca2.it, st.xn, hc_dim, st.inj, hc, hca2.iK, hca2.iN, st.xn, st.gate,
-                                st.mixed, 1, n_embd, hc);
+        mtp_gemv(e, st, dev, st.segs, st.hsegs, hca2.up, hca2.ut, lr, hc_dim, st.lo, lr, st.gate, hc_dim);
+        if (hca2.inj) {
+            mtp_gemv(e, st, dev, st.segs, st.hsegs, hca2.inj, hca2.it, hca2.iK, hca2.iN, st.xn, hc_dim, st.inj, hc);
+        }
+        q4_hc_mix_launch(q, st.xn, st.gate, st.mixed, 1, n_embd, hc);
         mtp_gemv(e, st, dev, st.segs, st.hsegs, st.wq, st.gt, n_embd, qdim, st.mixed, n_embd, st.qbuf, qdim);
         mtp_gemv(e, st, dev, st.segs, st.hsegs, st.wk, st.gt, n_embd, kdim, st.mixed, n_embd, st.kbuf, kdim);
         mtp_gemv(e, st, dev, st.segs, st.hsegs, st.wv, st.gt, n_embd, kdim, st.mixed, n_embd, st.vbuf, kdim);

@@ -1579,6 +1579,7 @@ static void q4_gdn_norm_quant_gemv_rows_impl(queue & q, const i8_grp_seg seg, co
     q.submit([&](handler & h) {
         local_accessor<int, 1> xq_s((size_t)M * (size_t)ng * APAD / 4, h);
         local_accessor<uint16_t, 1> asa_s((size_t)M * (size_t)ng, h);
+        local_accessor<uint16_t, 1> meta_s((size_t)RB * (size_t)ng, h);
         h.parallel_for(nd_range<1>((size_t)nwg * TX, TX), [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
             const int lid = (int)it.get_local_id(0);
             const int sg = lid / 32;
@@ -1633,12 +1634,21 @@ static void q4_gdn_norm_quant_gemv_rows_impl(queue & q, const i8_grp_seg seg, co
                     }
                 }
             }
+            // Coalesce the g-major weight-scale plane into SLM once per row
+            // tile (the per-group read seg.wsc[g*sws + row] otherwise gathers
+            // one halfword per 32-row stride, same layout as the M=1 kernel).
+            const int sws = seg.wsc_stride > 0 ? seg.wsc_stride : seg.n_rows;
+            const int rowbase = (int)it.get_group(0) * RB;
+            for (int idx = lid; idx < RB * ng; idx += TX) {
+                const int g = idx / RB;
+                const int rr = rowbase + (idx - g * RB);
+                meta_s[(size_t)idx] = rr < seg.n_rows ? seg.wsc[(size_t)g * (size_t)sws + (size_t)rr] : (uint16_t)0;
+            }
             it.barrier(sycl::access::fence_space::local_space);
-            const int row = (int)it.get_group(0) * RB + sg;
+            const int row = rowbase + sg;
             if (row >= seg.n_rows) {
                 return;
             }
-            const int sws = seg.wsc_stride > 0 ? seg.wsc_stride : seg.n_rows;
             const int8_t * wrow = seg.w8 + (size_t)row * (size_t)K;
             float acc[M];
 #pragma unroll
@@ -1648,7 +1658,7 @@ static void q4_gdn_norm_quant_gemv_rows_impl(queue & q, const i8_grp_seg seg, co
             for (int g = lane; g < ng; g += 32) {
                 const uint4 w0 = *reinterpret_cast<const uint4 *>(wrow + (size_t)g * 32);
                 const uint4 w1 = *reinterpret_cast<const uint4 *>(wrow + (size_t)g * 32 + 16);
-                const float scw = qv_h2f(seg.wsc[(size_t)g * (size_t)sws + (size_t)row]);
+                const float scw = qv_h2f(meta_s[(size_t)g * RB + (size_t)sg]);
 #pragma unroll
                 for (int m = 0; m < M; m++) {
                     const int * xp = xq_i + ((size_t)m * (size_t)ng + (size_t)g) * (APAD / 4);
