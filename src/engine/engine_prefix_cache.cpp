@@ -1180,20 +1180,36 @@ int engine::pc_admit(int slot, const std::vector<int> & prompt, std::vector<int>
     return deep * kBlockSize;
 }
 
+std::vector<std::pair<uint64_t, int32_t>> & engine::pc_pending_group(int tag) {
+    return tag < 0 ? pc_pending_ : pc_pending_pp_[(size_t)(tag & 1)];
+}
+
+void engine::pc_release_pending(int tag) {
+    auto & pending = pc_pending_group(tag);
+    for (auto & p : pending) {
+        pc_state_release(p.second);
+    }
+    pending.clear();
+}
+
 // Reserve checkpoint slots for the block boundaries this forward will complete
 // and fill the kernel snapshot map.  Called from prefill_chunk/prefill_batch
 // before the forward; the map is read by the conv/GDN kernels, which write the
 // state at each marked boundary straight into the checkpoint pool.  pc_commit
-// links the slots to the cache nodes afterwards.
+// links the slots to the cache nodes afterwards.  `tag` (-1 default, 0/1 for
+// the two PF_Q4_PP chunk parities) keeps two in-flight chunks' reservations
+// independent.  `target` names the step_info the forward will read (the q4
+// pipeline has two parity buffers).
 void engine::pc_capture_begin(int slot, const std::vector<int> & toks, int tok_off, int pos0, int n,
-                              bool single_boundary) {
+                              bool single_boundary, int tag, step_info * target) {
     (void)tok_off; // kept for callers that pass a chunk base; hashes are absolute
-    step_info * inf = pf_info_ ? pf_info_ : d_info;
+    step_info * inf = target ? target : (pf_info_ ? pf_info_ : d_info);
+    auto & pending = pc_pending_group(tag);
     // a previous forward's pending reservations (no commit) must not leak
-    for (auto & p : pc_pending_) {
+    for (auto & p : pending) {
         pc_state_release(p.second);
     }
-    pc_pending_.clear();
+    pending.clear();
     inf->pc_active = 0;
     if (!pc_enabled || slot < 0 || slot >= state_slots_) {
         return;
@@ -1313,9 +1329,9 @@ void engine::pc_capture_begin(int slot, const std::vector<int> & toks, int tok_o
         }
         pc_state_stamp[st] = ++pc_clock;
         inf->pc_row_slot[need[k].b % kPcMapLen] = st;
-        pc_pending_.push_back({need[k].h, st});
+        pending.push_back({need[k].h, st});
     }
-    if (pc_pending_.empty()) {
+    if (pending.empty()) {
         return;
     }
     inf->pc_base = d_pc_states;
@@ -1323,13 +1339,15 @@ void engine::pc_capture_begin(int slot, const std::vector<int> & toks, int tok_o
     inf->pc_active = 1;
 }
 
-void engine::pc_commit(int slot, const std::vector<int> & toks, const std::vector<int> & blocks, int done) {
+void engine::pc_commit(int slot, const std::vector<int> & toks, const std::vector<int> & blocks, int done,
+                       int tag) {
     static const bool pcdbg = si::env::flag("PF_PC_DEBUG");
+    auto & pending = pc_pending_group(tag);
     if (!pc_enabled || slot < 0 || slot >= state_slots_) {
-        for (auto & p : pc_pending_) {
+        for (auto & p : pending) {
             pc_state_release(p.second);
         }
-        pc_pending_.clear();
+        pending.clear();
         return;
     }
     pc_slot & ps = pc_slot_[slot];
@@ -1353,8 +1371,8 @@ void engine::pc_commit(int slot, const std::vector<int> & toks, const std::vecto
         ps.registered = i + 1;
     }
     // attach the checkpoints captured by this forward
-    if (pcdbg) si::logf("[pcdbg] attach pending=%zu\n", pc_pending_.size());
-    for (auto & p : pc_pending_) {
+    if (pcdbg) si::logf("[pcdbg] attach pending=%zu\n", pending.size());
+    for (auto & p : pending) {
         auto it = pc_map_.find(p.first);
         const int ni = it == pc_map_.end() ? -1 : it->second;
         if (pcdbg) si::logf("[pcdbg] attach h=%llx ni=%d st=%d\n", (unsigned long long)p.first, ni, p.second);
@@ -1368,7 +1386,7 @@ void engine::pc_commit(int slot, const std::vector<int> & toks, const std::vecto
             pc_state_release(p.second);
         }
     }
-    pc_pending_.clear();
+    pending.clear();
 }
 
 void engine::pc_retire(int slot, const std::vector<int> & blocks) {

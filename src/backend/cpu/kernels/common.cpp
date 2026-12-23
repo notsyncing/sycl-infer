@@ -93,6 +93,8 @@ int detect_threads() {
 // notifies when a worker is known to be asleep.  Every worker is still counted
 // (`remaining_`), so main acks each run and a generation is never skipped; the
 // one-time `ready_` handshake makes the first generation race-free.
+thread_local int g_cpu_par_depth = 0;
+
 class thread_pool {
 public:
     static thread_pool & get() {
@@ -109,6 +111,20 @@ public:
             fn(0);
             return;
         }
+        if (g_cpu_par_depth > 0) {
+            // A nested call from inside a pool job must not touch the shared job
+            // slot; run it on this thread.  PF_Q4_PP also calls par from two
+            // prefill stage threads, which serialise on run_mu_ below.
+            for (int i = 0; i < n; i++) {
+                fn(i);
+            }
+            return;
+        }
+        std::unique_lock<std::mutex> run_lk(run_mu_);
+        struct depth_guard {
+            depth_guard() { ++g_cpu_par_depth; }
+            ~depth_guard() { --g_cpu_par_depth; }
+        } depth_guard_;
         if (nthreads_ <= 1) {
             for (int i = 0; i < n; i++) {
                 fn(i);
@@ -196,9 +212,11 @@ private:
             const std::function<void(int)> * job = job_;
             const int n = n_;
             int i;
+            g_cpu_par_depth++;
             while ((i = next_.fetch_add(1, std::memory_order_relaxed)) < n) {
                 (*job)(i);
             }
+            g_cpu_par_depth--;
             {
                 std::lock_guard<std::mutex> lk(m_);
                 if (--remaining_ == 0) {
@@ -210,6 +228,7 @@ private:
 
     int nthreads_;
     std::vector<std::thread> workers_;
+    std::mutex run_mu_;
     std::mutex m_;
     std::condition_variable cv_, done_cv_, ready_cv_;
     const std::function<void(int)> * job_ = nullptr;

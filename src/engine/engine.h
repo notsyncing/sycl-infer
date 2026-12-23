@@ -646,6 +646,9 @@ struct engine {
                          const float * hist_before, int nhist_before, const int32_t * prev_before,
                          const float * normed);
     void q4_pc_qsa_store(int st, int a, const float * pool, int n_pool, const float * ring);
+    // Mark a checkpoint's QSA extras complete after both PF_Q4_PP stages (or the
+    // serial stage) have finished writing their attention layers.
+    void q4_pc_finalize(const step_info & info, int end_pos);
     // Install a checkpoint's PLE/QSA extras into `slot` (pc_restore_state).
     void q4_pc_restore(int slot, int st, int depth_blocks);
     // QSA: host-side indexer cache/mirror and the sparse attention.  The state
@@ -1362,10 +1365,15 @@ struct engine {
     // snapshots, pc_commit links them to the cache nodes afterwards.
     // `tok_off` is where token position `pos0` lives in `toks`.
     void pc_capture_begin(int slot, const std::vector<int> & toks, int tok_off, int pos0, int n,
-                          bool single_boundary = false);
+                          bool single_boundary = false, int tag = -1, step_info * target = nullptr);
     // register the blocks of the just-prefilled prompt [0, done) as cache nodes
-    // and attach the checkpoint slots captured by the forward
-    void pc_commit(int slot, const std::vector<int> & toks, const std::vector<int> & blocks, int done);
+    // and attach the checkpoint slots captured by the forward.  `tag` selects
+    // the reservation group (default -1; PF_Q4_PP uses 0/1 for the two chunk
+    // parities so two chunks can be in flight before the first is committed).
+    void pc_commit(int slot, const std::vector<int> & toks, const std::vector<int> & blocks, int done,
+                   int tag = -1);
+    // release checkpoint slots reserved by an uncommitted capture group
+    void pc_release_pending(int tag);
     // release a retiring sequence's blocks: cached nodes lose a reference, the
     // rest go back to the pool
     void pc_retire(int slot, const std::vector<int> & blocks);
@@ -1553,8 +1561,11 @@ private:
     std::vector<int32_t> pc_state_free;
     std::vector<uint64_t> pc_state_stamp;
     // checkpoint slots reserved for the *current* forward, linked to nodes by
-    // pc_commit: {node hash, checkpoint slot}
+    // pc_commit: {node hash, checkpoint slot}.  The default group is the single
+    // forward path; groups 0/1 are the in-flight chunk parities of PF_Q4_PP.
     std::vector<std::pair<uint64_t, int32_t>> pc_pending_;
+    std::vector<std::pair<uint64_t, int32_t>> pc_pending_pp_[2];
+    std::vector<std::pair<uint64_t, int32_t>> & pc_pending_group(int tag);
     struct pc_slot {
         uint64_t chain = 0;     // chained hash through the last registered block
         int32_t registered = 0; // number of leading blocks that are cache nodes

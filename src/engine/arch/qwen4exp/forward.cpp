@@ -1104,6 +1104,13 @@ void engine::q4_pc_alloc() {
     }
     q4x_.q4_pc_ple_.resize((size_t)std::max(pc_max_states, 0));
     q4x_.q4_pc_qsa_.resize((size_t)std::max(pc_max_states, 0));
+    // Pre-size the per-attention-layer outer vectors so the two PF_Q4_PP stage
+    // threads can fill disjoint layers of one checkpoint without reallocating
+    // (or resizing) the shared vector under each other.
+    for (auto & s : q4x_.q4_pc_qsa_) {
+        s.pool.resize((size_t)attn_layers());
+        s.ring.resize((size_t)attn_layers());
+    }
 }
 
 void engine::q4_pc_clear(int st) {
@@ -1114,7 +1121,18 @@ void engine::q4_pc_clear(int st) {
         q4x_.q4_pc_ple_[(size_t)st].valid = false;
     }
     if ((size_t)st < q4x_.q4_pc_qsa_.size()) {
-        q4x_.q4_pc_qsa_[(size_t)st].valid = false;
+        qwen4exp_state::q4_pc_qsa_state & s = q4x_.q4_pc_qsa_[(size_t)st];
+        s.valid = false;
+        // Clear the inner rows (keeping the outer layer vectors allocated) so a
+        // later finalize can tell that every attention layer really wrote this
+        // checkpoint, rather than accepting a stale row from the slot's previous
+        // use.
+        for (auto & v : s.pool) {
+            v.clear();
+        }
+        for (auto & v : s.ring) {
+            v.clear();
+        }
     }
 }
 
@@ -1205,15 +1223,32 @@ void engine::q4_pc_qsa_store(int st, int a, const float * pool, int n_pool, cons
     const int id = q4_hp(hp).idx_head_dim;
     const int kp = q4_hp(hp).idx_kpool > 1 ? q4_hp(hp).idx_kpool : 4;
     qwen4exp_state::q4_pc_qsa_state & s = q4x_.q4_pc_qsa_[(size_t)st];
-    if ((int)s.pool.size() < attn_layers()) {
-        s.pool.resize((size_t)attn_layers());
-        s.ring.resize((size_t)attn_layers());
-    }
-    if (a >= (int)s.pool.size()) {
+    if (a >= (int)s.pool.size() || a >= (int)s.ring.size()) {
         return;
     }
     s.pool[(size_t)a].assign(pool, pool + (size_t)std::max(n_pool, 0) * (size_t)id);
     s.ring[(size_t)a].assign(ring, ring + (size_t)kp * (size_t)id);
+    // The validity bit is set by q4_pc_finalize after both pipeline stages
+    // (or the serial forward) have finished; writing it here would race.
+}
+
+void engine::q4_pc_finalize(const step_info & info, int end_pos) {
+    if (!pc_enabled || !q4x_.qsa.on || !info.pc_active || end_pos <= 0 || (end_pos % kBlockSize) != 0) {
+        return;
+    }
+    const int st = info.pc_row_slot[(end_pos / kBlockSize) % kPcMapLen];
+    if (st < 0 || (size_t)st >= q4x_.q4_pc_qsa_.size()) {
+        return;
+    }
+    qwen4exp_state::q4_pc_qsa_state & s = q4x_.q4_pc_qsa_[(size_t)st];
+    if ((int)s.pool.size() < attn_layers() || (int)s.ring.size() < attn_layers()) {
+        return;
+    }
+    for (int a = 0; a < attn_layers(); a++) {
+        if (s.pool[(size_t)a].empty() || s.ring[(size_t)a].empty()) {
+            return;
+        }
+    }
     s.valid = true;
 }
 
@@ -1262,7 +1297,11 @@ void engine::q4_pc_restore(int slot, int st, int depth_blocks) {
             sp->ring.assign((size_t)kp * (size_t)id, 0.f);
             const size_t np = std::min<size_t>((size_t)np_restore, s.pool[(size_t)a].size() / (size_t)id);
             std::memcpy(sp->pool.data(), s.pool[(size_t)a].data(), np * (size_t)id * sizeof(float));
-            std::memcpy(sp->ring.data(), s.ring[(size_t)a].data(), (size_t)kp * (size_t)id * sizeof(float));
+            if (s.ring[(size_t)a].size() >= (size_t)kp * (size_t)id) {
+                std::memcpy(sp->ring.data(), s.ring[(size_t)a].data(), (size_t)kp * (size_t)id * sizeof(float));
+            } else {
+                std::memset(sp->ring.data(), 0, (size_t)kp * (size_t)id * sizeof(float));
+            }
             sp->n_pool = (int)np;
         }
     } else {
@@ -1327,7 +1366,7 @@ void engine::q4_prefill_common(const std::vector<int> & toks, int slot, int n, i
     // the state pool could not recycle its slots and only the first chunk would
     // ever be checkpointed.  Committing here also advances the hash chain so the
     // next chunk's capture sees the preceding blocks as registered.
-    auto pc_capture = [&](int cpos, int cn, bool aligned) {
+    auto pc_capture = [&](int cpos, int cn, bool aligned, step_info * inf, int tag) {
         if (!pc_enabled || slot < 0 || slot >= state_slots_ || !pc_slot_[slot].tracking) {
             return;
         }
@@ -1338,18 +1377,26 @@ void engine::q4_prefill_common(const std::vector<int> & toks, int slot, int n, i
         if (!aligned) {
             return;
         }
-        pc_capture_begin(slot, toks, cpos, cpos, cn, /*single_boundary=*/true);
+        pc_capture_begin(slot, toks, cpos, cpos, cn, /*single_boundary=*/true, tag, inf);
     };
-    auto pc_commit_chunk = [&](int done_abs) {
+    auto pc_commit_chunk = [&](int done_abs, step_info * inf, int tag) {
         if (!pc_enabled || slot < 0 || slot >= state_slots_ || !pc_slot_[slot].tracking) {
             return;
+        }
+        // Both PF_Q4_PP stage threads (or the single serial thread) have
+        // finished writing this chunk's state when commit runs: publish the
+        // QSA checkpoint and clear the per-forward active flag before reusing
+        // the parity step_info.
+        if (inf) {
+            q4_pc_finalize(*inf, done_abs);
+            inf->pc_active = 0;
         }
         const int need_blocks = (done_abs + kBlockSize - 1) / kBlockSize;
         std::vector<int> blocks((size_t)std::max(need_blocks, 1));
         for (int i = 0; i < need_blocks; i++) {
             blocks[(size_t)i] = h_tables[(size_t)slot * (size_t)max_blocks + (size_t)i];
         }
-        pc_commit(slot, toks, blocks, done_abs);
+        pc_commit(slot, toks, blocks, done_abs, tag);
     };
     int done = 0;
     if (watch) {
@@ -1367,7 +1414,7 @@ void engine::q4_prefill_common(const std::vector<int> & toks, int slot, int n, i
     // stage threads synchronise only on the boundary handoff.
     if (done == 0 && si::env::i32("PF_Q4_PP", 0) != 0) {
         int pp_split = 0;
-        bool pp_ok = multi_dev && !cpu_mode && !mm && !pc_enabled && slot == 0 && state_slots_ == 1
+        bool pp_ok = multi_dev && !cpu_mode && !mm && slot == 0 && state_slots_ == 1
                      && hp.n_layer >= 2 && backends_.size() == 2 && dev_kind_.size() >= 2
                      && dev_kind_[0] == 0 && dev_kind_[1] == 0 && !q4x_.q4_verify_on_
                      && dnnl_for(0) && dnnl_for(1)
@@ -1421,6 +1468,17 @@ void engine::q4_prefill_common(const std::vector<int> & toks, int slot, int n, i
             if (pp_chunk > R) {
                 pp_chunk = R;
             }
+            // Prefix-cache checkpoints live on the cold chunk grid and a resume
+            // replays the suffix with the same chunk M as the cold run.  Keep
+            // the default chunk (== R == the policy prefill grid); a different
+            // PP chunk falls back to the serial path rather than capturing
+            // states on a grid the cache cannot resume.
+            if (pc_enabled && !(pp_chunk == R && (pc_chunk_tokens() <= 0 || pc_chunk_tokens() == R))) {
+                si::logf("[q4pp] prefix cache requires the cold chunk grid (chunk=%d R=%d grid=%d) - serial fallback\n",
+                        pp_chunk, R, pc_chunk_tokens());
+                pp_ok = false;
+            }
+            if (pp_ok) {
             struct pp_chunk_t {
                 int off;
                 int len;
@@ -1498,6 +1556,13 @@ void engine::q4_prefill_common(const std::vector<int> & toks, int slot, int n, i
                 q4x_.qsa.pp_mode = true;
                 bool pp_cancel = false;
                 std::exception_ptr main_err;
+                size_t pp_committed = 0;
+                auto pp_commit_chunk = [&](size_t ci) {
+                    const int par = (int)(ci & 1);
+                    step_info * tinf = par ? d_info2_ : d_info;
+                    const int done_abs = start + pchunks[ci].off + pchunks[ci].len;
+                    pc_commit_chunk(done_abs, tinf, par);
+                };
                 std::thread worker([&]() {
                     try {
                         for (size_t k = 0; k < pchunks.size(); k++) {
@@ -1554,10 +1619,18 @@ void engine::q4_prefill_common(const std::vector<int> & toks, int slot, int n, i
                                 break;
                             }
                         }
+                        // Chunk k-2 has completed on this parity: both its stages
+                        // are drained, so commit its checkpoint before reusing
+                        // the parity step_info for chunk k.
+                        if (k >= 2) {
+                            pp_commit_chunk(k - 2);
+                            pp_committed = k - 1;
+                        }
                         const int coff = pchunks[k].off;
                         const int len = pchunks[k].len;
                         step_info * inf = par ? d_info2_ : d_info;
                         fill_pp_inf(inf, coff, len);
+                        pc_capture(start + coff, len, ((start + coff) % CH) == 0, inf, par);
                         const double ts0 = pp_now();
                         q4_forward_impl(2, len, false, 0, pp_split, inf);
                         dev_queue(0).memcpy(q4x_.q4_pp_res_[par], q4x_.q4b_[0].res,
@@ -1582,6 +1655,18 @@ void engine::q4_prefill_common(const std::vector<int> & toks, int slot, int n, i
                 }
                 worker.join();
                 q4x_.qsa.pp_mode = false;
+                if (main_err || chan.err || pp_cancel) {
+                    // Release reservations of chunks that never reached commit;
+                    // committed chunks keep their cache nodes.
+                    pc_release_pending(0);
+                    pc_release_pending(1);
+                } else {
+                    // Both stages of the last in-flight chunks are complete now.
+                    for (size_t ci = pp_committed; ci < pchunks.size(); ci++) {
+                        pp_commit_chunk(ci);
+                    }
+                    pp_committed = pchunks.size();
+                }
                 if (main_err) {
                     std::rethrow_exception(main_err);
                 }
@@ -1610,6 +1695,7 @@ void engine::q4_prefill_common(const std::vector<int> & toks, int slot, int n, i
                         pp_s0_sum / 1000.0, pp_s1_sum / 1000.0, pp_s0_sum / pp_n, pp_s1_sum / pp_n,
                         pp_s0_max, pp_s1_max, pp_s0.back(), pp_s1.back(),
                         (double)q4x_.q4_pp_res_elems_ * 4.0 / (1024.0 * 1024.0));
+            }
             }
         }
     }
@@ -1658,12 +1744,11 @@ void engine::q4_prefill_common(const std::vector<int> & toks, int slot, int n, i
             // exact.  The old `full % CH == 0` rule only captured whole
             // CH-sized chunks, which made the cache miss almost every real
             // prompt (a 381-token prompt captured nothing at all).
-            pc_capture(start + done, full, ((start + done) % CH) == 0);
+            pc_capture(start + done, full, ((start + done) % CH) == 0, inf, -1);
             const bool last = (done + full == n);
             q4_forward(2, full, last);
-            inf->pc_active = 0;
             done += full;
-            pc_commit_chunk(start + done);
+            pc_commit_chunk(start + done, inf, -1);
             pfp.report(done, last);
             if (watch) {
                 watch->done.store(start + done, std::memory_order_relaxed);
@@ -1706,11 +1791,10 @@ void engine::q4_prefill_common(const std::vector<int> & toks, int slot, int n, i
                 inf->pos[r] = 0;
                 inf->slot[r] = slot;
             }
-            pc_capture(start + done, rem, ((start + done) % CH) == 0);
+            pc_capture(start + done, rem, ((start + done) % CH) == 0, inf, -1);
             q4_forward(1, rem, true);
-            inf->pc_active = 0;
             done += rem;
-            pc_commit_chunk(start + done);
+            pc_commit_chunk(start + done, inf, -1);
             pfp.report(done, true);
             if (watch) {
                 watch->done.store(start + done, std::memory_order_relaxed);

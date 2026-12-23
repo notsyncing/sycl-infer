@@ -837,7 +837,7 @@ void engine::qsa_apply_update(int a, const layer_t & L, int n_tok, const int * p
         // cannot be recomputed from a restored prefix, so checkpoint it at each
         // completed 32-token block (the boundary's checkpoint slot is in the
         // forward's step_info).
-        if (pcinf && pcinf->pc_active && (pos + 1) % kBlockSize == 0) {
+        if (pcinf && pcinf->pc_active && !pcinf->mtp_dt && (pos + 1) % kBlockSize == 0) {
             const int st = pcinf->pc_row_slot[((pos + 1) / kBlockSize) % kPcMapLen];
             if (st >= 0) {
                 q4_pc_qsa_store(st, a, sp->pool.data(), sp->n_pool, sp->ring.data());
@@ -2502,9 +2502,14 @@ bool engine::qsa_attention(int a, const layer_t & L, int dev, int n_tok, const s
     // the same algorithm/comparator is what keeps equal (rectified-to-zero)
     // scores selecting the same pools.  `select_row` returns false only for an
     // invalid slot, which the host loop treats as a zero row.
+    // posv/slotv have thread_local storage, so a worker inside par() resolves
+    // its own (empty) vector if the lambda names them.  Bind plain pointers to
+    // this thread's data before the lambda; both PF_Q4_PP stages call here.
+    const int * const posp = posv.data();
+    const int * const slotp = slotv.data();
     auto select_row = [&](int i, std::vector<int> & sel) -> bool {
-        const int pos = posv[(size_t)i];
-        const int slot = slotv[(size_t)i];
+        const int pos = posp[i];
+        const int slot = slotp[i];
         if (slot < 0 || slot >= (int)q4x_.qsa.cache[(size_t)a].size() || !q4x_.qsa.cache[(size_t)a][(size_t)slot]) {
             return false;
         }
@@ -2601,7 +2606,7 @@ bool engine::qsa_attention(int a, const layer_t & L, int dev, int n_tok, const s
             }
             x.hcnt[i] = nsel;
             if (qdbg) {
-                si::logf("[qsa] row=%d pos=%d slot=%d nsel=%d\n", i, posv[(size_t)i], slotv[(size_t)i], nsel);
+                si::logf("[qsa] row=%d pos=%d slot=%d nsel=%d\n", i, posp[i], slotp[i], nsel);
             }
         });
         if (qtime) {

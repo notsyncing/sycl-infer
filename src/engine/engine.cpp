@@ -4879,10 +4879,9 @@ void engine::reset_state() {
     for (auto & s : pc_slot_) {
         s = {};
     }
-    for (auto & p : pc_pending_) {
-        pc_state_release(p.second);
-    }
-    pc_pending_.clear();
+    pc_release_pending(-1);
+    pc_release_pending(0);
+    pc_release_pending(1);
 }
 
 void engine::reset_single() {
