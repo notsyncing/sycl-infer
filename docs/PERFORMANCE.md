@@ -1907,3 +1907,26 @@ linearly with depth ~10 ms/chunk at 3k to ~148 ms/chunk at 62k; sparse
 attention ~225 ms/chunk once selection saturates). Routed expert gate/up +
 down are ~25% of 64k segtime, HC ~12%, GDN ~11%; i8 KV's direct-attention
 path is ~9% slower than f16 at the same 64k depth.
+
+### 5.10 Two-stage chunk prefill pipeline (`PF_Q4_PP`, 2026-12-23)
+
+Opt-in (`PF_Q4_PP=1`, default off) for full-resident oneDNN single-sequence
+two-card prefill: gpu0 runs embed/PLE + layers 0-19 for chunk k+1 while gpu1
+runs layers 20-39 for chunk k; in-flight capped at 2 chunks with two 32 MiB
+pinned boundary buffers (chunk 1024; chunk 512 halves to 16 MiB and costs
++~12-17% from doubled chunk overhead, so 1024 is chosen). QSA flush/state is
+partitioned per stage; prefix-cache capture, MTP/verify, multimodal, host
+router, and non-oneDNN shared fallback stay serial. Warm greedy prefill,
+`PF_PREFIX_CACHE=0`, repeat 2:
+
+| prompt | serial | PP 1024 | speedup | stage0 / stage1 |
+|---|---:|---:|---:|---|
+| 3,508 (4k ctx) | 2242 tok/s | **3326 tok/s** | **1.48x** | 187 / 179 ms avg |
+| 63,144 (64k) | 1529 tok/s | **2974 tok/s** | **1.94x** | 330 / 335 ms avg |
+| 126,288 (128k) | 1238 tok/s | **2396 tok/s** | **1.93x** | 403 / 421 ms avg |
+
+4k/64k greedy outputs are byte-identical serial vs PP; at 128k the first-step
+flip is a near tie (serial margin 0.483, PP 0.510, `max|dlogit|` 2.18).
+Stage balance is within ~1% at 64k and ~4% at 128k; wavefront wall vs max
+stage sum is 0.35-0.41 s (fill/drain + tail). Next extensions: prefix-cache
+capture/commit ordering and arbitrary stage/card count.
