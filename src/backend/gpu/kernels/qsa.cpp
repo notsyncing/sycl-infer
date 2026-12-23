@@ -311,7 +311,7 @@ static void qsa_direct_dispatch(queue & q, const float * qbuf, const void * kpoo
     const KV * vp = (const KV *)vpool;
     const sycl::half * ksc = (const sycl::half *)kscales;
     const sycl::half * vsc = (const sycl::half *)vscales;
-    const bool v2 = si::env::i32("PF_QSA_DIRECT_V2", 0) > 0;
+    const bool v2 = si::env::i32("PF_QSA_DIRECT_V2", 1) > 0;
     const bool order = si::env::i32("PF_QSA_DIRECT_ORDER", 1) > 0;
     if (v2) {
         qsa_direct_impl<KV, true>(q, qbuf, kp, vp, ksc, vsc, partials, src_table, sel, counts, dyn, fixed_count,
@@ -1457,7 +1457,7 @@ void qsa_score_rows_launch(queue & q, const float * qact, const sycl::half * poo
     // work-group and runs the R*P (pool, row) tasks across its 8 warps; the
     // per-head dot keeps the classic lane=k, k+32, k+64, k+96 accumulation
     // order and reduce_over_group call.
-    if (id == 128 && inh == 4 && si::env::i32("PF_QSA_SCORE_TILE", 0) != 0) {
+    if (id == 128 && inh == 4 && si::env::i32("PF_QSA_SCORE_TILE", 2) == 1) {
         constexpr int R = 4;
         constexpr int WG = 256;
         const int nr_tiles = (n_tok + R - 1) / R;
@@ -1517,6 +1517,135 @@ void qsa_score_rows_launch(queue & q, const float * qact, const sycl::half * poo
                                    }
                                    if (lane == 0) {
                                        scores[(size_t)(t0 + rl) * n_pool + (p0 + pl_i)] = s * inv;
+                                   }
+                               }
+                           });
+        });
+        return;
+    }
+    // PF_QSA_SCORE_TILE=2 (default), qwen4exp geometry: R=8 rows x P=64 pools
+    // per work-group (f32 pool tile in SLM converted once per WG, 32 KiB).  A
+    // warp owns one row with its 4-head query row held in registers, 8 lanes
+    // per head (16 contiguous dims per lane, 5-shuffle head/total reduction)
+    // and 2 pools per iteration so the two dependency chains interleave.  The
+    // dot/head-sum reassociation is near-exact, not bit-identical to the scalar
+    // path; PF_QSA_SCORE_TILE=0 restores the scalar baseline, 1 the earlier
+    // half-pool R=4/P=32 tile.
+    if (id == 128 && inh == 4 && si::env::i32("PF_QSA_SCORE_TILE", 2) == 2) {
+        constexpr int R = 8;
+        constexpr int P = 64;
+        constexpr int WG = 256;
+        const int nr_tiles = (n_tok + R - 1) / R;
+        const int np_tiles = (n_pool + P - 1) / P;
+        q.submit([&](handler & h) {
+            local_accessor<float, 1> ps((size_t)P * 128, h);
+            h.parallel_for(nd_range<1>((size_t)nr_tiles * (size_t)np_tiles * WG, WG),
+                           [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+                               const int gid = (int)it.get_group(0);
+                               const int rt = gid / np_tiles;
+                               const int pt = gid % np_tiles;
+                               const int tid = (int)it.get_local_id(0);
+                               const int warp = tid / 32;
+                               const int lane = tid % 32;
+                               const auto sg = it.get_sub_group();
+                               const int t0 = rt * R;
+                               const int p0 = pt * P;
+                               for (int i = tid; i < P * 16; i += WG) {
+                                   const int pp = i / 16;
+                                   const int kk = (i % 16) * 8;
+                                   const int pi = p0 + pp;
+                                   sycl::vec<sycl::half, 8> hv((sycl::half)0.f, (sycl::half)0.f,
+                                                                (sycl::half)0.f, (sycl::half)0.f,
+                                                                (sycl::half)0.f, (sycl::half)0.f,
+                                                                (sycl::half)0.f, (sycl::half)0.f);
+                                   if (pi < n_pool) {
+                                       hv = *reinterpret_cast<const sycl::vec<sycl::half, 8> *>(pool
+                                                                                                 + (size_t)pi * 128
+                                                                                                 + kk);
+                                   }
+                                   const sycl::float4 a((float)hv[0], (float)hv[1], (float)hv[2],
+                                                        (float)hv[3]);
+                                   const sycl::float4 b((float)hv[4], (float)hv[5], (float)hv[6],
+                                                        (float)hv[7]);
+                                   *reinterpret_cast<sycl::float4 *>(&ps[(size_t)pp * 128 + kk]) = a;
+                                   *reinterpret_cast<sycl::float4 *>(&ps[(size_t)pp * 128 + kk + 4]) = b;
+                               }
+                               it.barrier(sycl::access::fence_space::local_space);
+                               const int nr = sycl::min(R, n_tok - t0);
+                               const int np = sycl::min(P, n_pool - p0);
+                               if (warp >= nr) {
+                                   return;
+                               }
+                               const int row = t0 + warp;
+                               const int hl = lane >> 3;
+                               const int sub = lane & 7;
+                               const float * qh = qact + (size_t)row * 512 + (size_t)hl * 128 + sub * 4;
+                               const sycl::float4 q0 = *reinterpret_cast<const sycl::float4 *>(qh);
+                               const sycl::float4 q1 = *reinterpret_cast<const sycl::float4 *>(qh + 32);
+                               const sycl::float4 q2 = *reinterpret_cast<const sycl::float4 *>(qh + 64);
+                               const sycl::float4 q3 = *reinterpret_cast<const sycl::float4 *>(qh + 96);
+                               int p = 0;
+                               for (; p + 1 < np; p += 2) {
+                                   const float * pa = &ps[(size_t)p * 128 + sub * 4];
+                                   const float * pb = &ps[(size_t)(p + 1) * 128 + sub * 4];
+                                   float d0 = 0.f, d1 = 0.f;
+                                   {
+                                       const sycl::float4 a0 = *reinterpret_cast<const sycl::float4 *>(pa);
+                                       const sycl::float4 b0 = *reinterpret_cast<const sycl::float4 *>(pb);
+                                       d0 += kd::dot4(q0, a0);
+                                       d1 += kd::dot4(q0, b0);
+                                   }
+                                   {
+                                       const sycl::float4 a1 = *reinterpret_cast<const sycl::float4 *>(pa + 32);
+                                       const sycl::float4 b1 = *reinterpret_cast<const sycl::float4 *>(pb + 32);
+                                       d0 += kd::dot4(q1, a1);
+                                       d1 += kd::dot4(q1, b1);
+                                   }
+                                   {
+                                       const sycl::float4 a2 = *reinterpret_cast<const sycl::float4 *>(pa + 64);
+                                       const sycl::float4 b2 = *reinterpret_cast<const sycl::float4 *>(pb + 64);
+                                       d0 += kd::dot4(q2, a2);
+                                       d1 += kd::dot4(q2, b2);
+                                   }
+                                   {
+                                       const sycl::float4 a3 = *reinterpret_cast<const sycl::float4 *>(pa + 96);
+                                       const sycl::float4 b3 = *reinterpret_cast<const sycl::float4 *>(pb + 96);
+                                       d0 += kd::dot4(q3, a3);
+                                       d1 += kd::dot4(q3, b3);
+                                   }
+                                   d0 += sycl::permute_group_by_xor(sg, d0, 4);
+                                   d1 += sycl::permute_group_by_xor(sg, d1, 4);
+                                   d0 += sycl::permute_group_by_xor(sg, d0, 2);
+                                   d1 += sycl::permute_group_by_xor(sg, d1, 2);
+                                   d0 += sycl::permute_group_by_xor(sg, d0, 1);
+                                   d1 += sycl::permute_group_by_xor(sg, d1, 1);
+                                   float v0 = (sub == 0 && d0 > 0.f) ? d0 : 0.f;
+                                   float v1 = (sub == 0 && d1 > 0.f) ? d1 : 0.f;
+                                   v0 += sycl::permute_group_by_xor(sg, v0, 8);
+                                   v1 += sycl::permute_group_by_xor(sg, v1, 8);
+                                   v0 += sycl::permute_group_by_xor(sg, v0, 16);
+                                   v1 += sycl::permute_group_by_xor(sg, v1, 16);
+                                   if (lane == 0) {
+                                       scores[(size_t)row * n_pool + p0 + p] = v0 * inv;
+                                       scores[(size_t)row * n_pool + p0 + p + 1] = v1 * inv;
+                                   }
+                               }
+                               for (; p < np; p++) {
+                                   const float * pp = &ps[(size_t)p * 128 + sub * 4];
+                                   const sycl::float4 k0 = *reinterpret_cast<const sycl::float4 *>(pp);
+                                   const sycl::float4 k1 = *reinterpret_cast<const sycl::float4 *>(pp + 32);
+                                   const sycl::float4 k2 = *reinterpret_cast<const sycl::float4 *>(pp + 64);
+                                   const sycl::float4 k3 = *reinterpret_cast<const sycl::float4 *>(pp + 96);
+                                   float d = kd::dot4(q0, k0) + kd::dot4(q1, k1) + kd::dot4(q2, k2)
+                                             + kd::dot4(q3, k3);
+                                   d += sycl::permute_group_by_xor(sg, d, 4);
+                                   d += sycl::permute_group_by_xor(sg, d, 2);
+                                   d += sycl::permute_group_by_xor(sg, d, 1);
+                                   float v = (sub == 0 && d > 0.f) ? d : 0.f;
+                                   v += sycl::permute_group_by_xor(sg, v, 8);
+                                   v += sycl::permute_group_by_xor(sg, v, 16);
+                                   if (lane == 0) {
+                                       scores[(size_t)row * n_pool + p0 + p] = v * inv;
                                    }
                                }
                            });

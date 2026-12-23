@@ -1041,16 +1041,32 @@ static void test_qsa_score_rows(queue & q) {
         float * dqa2 = dev<float>(q, qa2.size());
         sycl::half * dpl2 = dev<sycl::half>(q, ph2.size());
         float * dsc0 = dev<float>(q, (size_t)nt * np), *dsc1 = dev<float>(q, (size_t)nt * np);
+        float * dsc2 = dev<float>(q, (size_t)nt * np), *dsc3 = dev<float>(q, (size_t)nt * np);
         up(q, dqa2, qa2); up(q, dpl2, ph2);
-        unsetenv("PF_QSA_SCORE_TILE");
+        setenv("PF_QSA_SCORE_TILE", "0", 1);
         qsa_score_rows_launch(q, dqa2, dpl2, np, 128, 4, 0.7f, dsc0, nt);
         setenv("PF_QSA_SCORE_TILE", "1", 1);
         qsa_score_rows_launch(q, dqa2, dpl2, np, 128, 4, 0.7f, dsc1, nt);
+        setenv("PF_QSA_SCORE_TILE", "2", 1);
+        qsa_score_rows_launch(q, dqa2, dpl2, np, 128, 4, 0.7f, dsc2, nt);
         unsetenv("PF_QSA_SCORE_TILE");
-        std::vector<float> a((size_t)nt * np), b((size_t)nt * np);
-        dn(q, a, dsc0); dn(q, b, dsc1);
+        qsa_score_rows_launch(q, dqa2, dpl2, np, 128, 4, 0.7f, dsc3, nt);
+        std::vector<float> a((size_t)nt * np), b((size_t)nt * np), c((size_t)nt * np), d((size_t)nt * np);
+        dn(q, a, dsc0); dn(q, b, dsc1); dn(q, c, dsc2); dn(q, d, dsc3);
         check_f32(label, b, a, 1e-5, 1e-3);
-        free(dqa2, q); free(dpl2, q); free(dsc0, q); free(dsc1, q);
+        char lab2[64];
+        std::snprintf(lab2, sizeof(lab2), "%s rowfixed", label);
+        check_f32(lab2, c, a, 1e-4, 2e-3);
+        bool def_eq = true;
+        for (size_t i = 0; i < c.size(); i++) {
+            if (c[i] != d[i]) {
+                def_eq = false;
+                break;
+            }
+        }
+        std::printf("%-32s %s\n", "qsa_score_tile default=2", def_eq ? "OK" : "FAIL");
+        if (!def_eq) g_fail++;
+        free(dqa2, q); free(dpl2, q); free(dsc0, q); free(dsc1, q); free(dsc2, q); free(dsc3, q);
     };
     tiled_case("qsa_score_tile 5x7", 5, 7);
     tiled_case("qsa_score_tile 17x130", 17, 130);
@@ -1251,6 +1267,9 @@ static void test_qsa_direct(queue & q) {
                     cap_blocks, n_rows, 1, nullptr, 0, dt == kv_dtype_t::i8 ? (const void *)d_cks : nullptr,
                     dt == kv_dtype_t::i8 ? (const void *)d_cvs : nullptr, &sc);
         // direct attention reading the same paged rows through src_tab
+        // (classic arithmetic: PF_QSA_DIRECT_V2 defaults on now, so pin the
+        // exact arm explicitly for the gather+attn oracle)
+        setenv("PF_QSA_DIRECT_V2", "0", 1);
         const bool ok = qsa_attn_direct_launch(q, d_q, d_k, d_v, d_ks, d_vs, d_part_dir, d_tab, d_sel, d_counts,
                                                row_stride, nh, nkv, hd, nsp, n_rows, 1.0f / std::sqrt((float)hd));
         std::vector<float> ref((size_t)n_rows * nh * nsp * pstride), dir(ref.size());
@@ -1285,13 +1304,13 @@ static void test_qsa_direct(queue & q) {
         }
         // PF_QSA_DIRECT_V2: classic dot/scale layout with hardware exp and
         // fma new-max against the classic gather+attn oracle; near-exact only
-        // (exp rounding and the fma rescale differ).
+        // (exp rounding and the fma rescale differ).  Explicit =1 pins the
+        // near-exact arm; the default (unset) is asserted equal to it below.
         {
             setenv("PF_QSA_DIRECT_V2", "1", 1);
             const bool ok_v2 = qsa_attn_direct_launch(q, d_q, d_k, d_v, d_ks, d_vs, d_part_dir, d_tab, d_sel, d_counts,
                                                       row_stride, nh, nkv, hd, nsp, n_rows,
                                                       1.0f / std::sqrt((float)hd));
-            unsetenv("PF_QSA_DIRECT_V2");
             std::vector<float> dir2(ref.size());
             q.memcpy(dir2.data(), d_part_dir, dir2.size() * 4).wait();
             double mx2 = 0, mrel2 = 0;
@@ -1312,6 +1331,25 @@ static void test_qsa_direct(queue & q) {
             std::snprintf(lab, sizeof(lab), "qsa_attn_direct_v2 %s", dt == kv_dtype_t::f16 ? "f16" : "i8");
             std::printf("%-32s %s (max|diff|=%.3g rel=%.3g)\n", lab, bad2 ? "FAIL" : "OK", mx2, mrel2);
             if (bad2) g_fail++;
+            unsetenv("PF_QSA_DIRECT_V2");
+            const bool ok_def = qsa_attn_direct_launch(q, d_q, d_k, d_v, d_ks, d_vs, d_part_dir, d_tab, d_sel,
+                                                       d_counts, row_stride, nh, nkv, hd, nsp, n_rows,
+                                                       1.0f / std::sqrt((float)hd));
+            std::vector<float> dir3(ref.size());
+            q.memcpy(dir3.data(), d_part_dir, dir3.size() * 4).wait();
+            bool def_eq = ok_def;
+            for (size_t i = 0; i < ref.size(); i++) {
+                if (dir3[i] != dir2[i]) {
+                    def_eq = false;
+                    break;
+                }
+            }
+            char labd[64];
+            std::snprintf(labd, sizeof(labd), "qsa_attn_direct_v2 default %s",
+                          dt == kv_dtype_t::f16 ? "f16" : "i8");
+            std::printf("%-32s %s\n", labd, def_eq ? "OK" : "FAIL");
+            if (!def_eq) g_fail++;
+            setenv("PF_QSA_DIRECT_V2", "0", 1);
         }
         // Single-row decode form: scalar key count + fill of the scratch
         // step_info, which the qwen4exp decode path uses instead of gather
@@ -1339,6 +1377,7 @@ static void test_qsa_direct(queue & q) {
         if (d_ks) free(d_ks, q); if (d_vs) free(d_vs, q);
         if (d_cks) free(d_cks, q); if (d_cvs) free(d_cvs, q);
         free(d_htab, q); free(d_sc, q);
+        unsetenv("PF_QSA_DIRECT_V2");
     };
     run_dtype(kv_dtype_t::f16, "qsa_attn_direct_launch f16");
     run_dtype(kv_dtype_t::i8, "qsa_attn_direct_launch i8");

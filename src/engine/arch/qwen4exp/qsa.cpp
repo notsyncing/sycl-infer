@@ -1609,7 +1609,7 @@ void engine::qsa_devattn_prefill_run_dev(int a, int dev, int n_tok, int slot, co
     compute_backend & cbe = multi_dev ? *backends_[(size_t)dev] : *be;
     const int W = std::min(d.cap_wave, n_tok);
     const int nsp_fit = std::min(nsp_max, std::max(8, ((nsp_max + W - 1) / W + 7) / 8 * 8));
-    const int nsp = (nsp_env > 0 && nsp_env <= nsp_max) ? nsp_env : nsp_fit;
+    int nsp = (nsp_env > 0 && nsp_env <= nsp_max) ? nsp_env : nsp_fit;
     const bool direct_ok = si::env::i32("PF_QSA_DIRECT", 1) != 0 && hd == 256
                            && kv_k_dtype() == kv_v_dtype()
                            && (kv_k_dtype() == kv_dtype_t::f16 || kv_k_dtype() == kv_dtype_t::i8);
@@ -1649,6 +1649,17 @@ void engine::qsa_devattn_prefill_run_dev(int a, int dev, int n_tok, int slot, co
     const bool flat_req = si::env::i32("PF_QSA_FLAT", 1) != 0;
     const bool flat_ok = flat_req && direct_ok && !q4x_.qsa.pf_staged && nsp <= 256 && (nh % nkv) == 0
                          && (kv_k_dtype() == kv_dtype_t::f16 || (ksc != nullptr && vsc != nullptr));
+    // Flat prefill waves: cap the split count at 4 on cards with a measured
+    // QSA split count so a long-context wave covers up to
+    // pdec_rows*dec_splits/4 rows (480 on the A770, 4x the legacy 60-row wave)
+    // instead of the per-decode-geometry 30+ splits.  At 64k/128k this cut
+    // sparse prefill attention ~14% with the classic direct kernel (fewer
+    // partials/combines and per-warp setup); PF_QSA_PF_NSP overrides, and
+    // other cards keep the legacy split count.
+    if (flat_ok && !(nsp_env > 0 && nsp_env <= nsp_max) && nsp > 4
+        && si::dev::for_queue(q).attn.qsa_dec_nsp > 0) {
+        nsp = 4;
+    }
     int W_run = W;
     if (flat_ok) {
         const int pdec_rows = std::max(state_slots_, 8);
