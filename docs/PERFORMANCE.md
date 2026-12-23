@@ -1930,3 +1930,26 @@ flip is a near tie (serial margin 0.483, PP 0.510, `max|dlogit|` 2.18).
 Stage balance is within ~1% at 64k and ~4% at 128k; wavefront wall vs max
 stage sum is 0.35-0.41 s (fill/drain + tail). Next extensions: prefix-cache
 capture/commit ordering and arbitrary stage/card count.
+
+### 5.11 Long-context QSA / prefix-cache PP / decode updates (2026-12-23)
+
+- QSA long-context selectors: tiled `R=8 x P=64` f32-pool score kernel,
+  flat sparse-prefill split cap (`nsp=4` on A770), hardware-exp/fma direct-v2
+  online softmax. Serial warm prefill: 64k 1538 -> **1751 tok/s (+13.8%)**,
+  128k 1246 -> **1429 tok/s (+14.7%)**; short 992/3098 ~unchanged; 64k/128k
+  generated token identical. With `PF_Q4_PP=1` the new 64k cell is
+  **3392 tok/s** (4k 3331). Unit `test_kernel_units_moe_qsa` and
+  `test_decode_vs_prefill` 8/8 pass; coverage 282/282.
+- `PF_Q4_PP=1` now permits prefix-cache capture on the cold chunk grid with
+  per-parity pending checkpoints, ordered commit after both stages, QSA
+  checkpoint finalize, and a reentrant CPU `par()` pool. Measured cold PP+PC:
+  4k 1227 vs serial 1031 tok/s (1.19x), 64k 1329 vs 755 (1.75x); repeated
+  4k/64k warm hits return correct cached counts/output. Remains opt-in; warm
+  hit paths are unchanged (~0.79 s 4k, ~0.98 s 64k request).
+- Pure decode audit: decode graphs already contain no oneDNN (grouped-int8
+  SYCL GEMV); cold prompt PLE miss page faults were ~7.8 ms/token. New default
+  `PF_Q4_PLE_PREAD=1` resolves non-resident 16-gram rows with parallel pread
+  before the original in-order dequant/cache update: cold prompt gen
+  1.008 -> 0.844 s (24 tokens, -16%), steady step ~25.2 -> 18.7 ms; warm
+  OS-cache path essentially unchanged (0.10 -> 0.13 ms). `bank.cpp` reserves
+  VRAM for MTP draft/verify when MTP is on.
