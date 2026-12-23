@@ -513,6 +513,83 @@ static void test_q4_hc_fused(queue & q) {
 }
 
 // ---------------------------------------------------------------------------
+static void test_q4_hc_nox(queue & q) {
+    // 35B prefill geometry (hc 4, n_embd 2048, hc_dim 8192), 5 tokens so the
+    // token-tiled inject/mix exercises a partial final tile.
+    const int n_tok = 5, hc = 4, n_embd = 2048, hc_dim = hc * n_embd, iN = 4, K = hc_dim;
+    const int ng = hc_dim / 32;
+    const float eps = 1e-5f;
+    std::vector<float> res0((size_t)n_tok * hc_dim), blk((size_t)n_tok * n_embd), inj_old((size_t)n_tok * hc);
+    std::vector<float> nw((size_t)hc_dim), iw((size_t)iN * K), gate((size_t)n_tok * hc_dim);
+    for (size_t i = 0; i < res0.size(); i++) res0[i] = rnd((int)i + 100) * 0.5f;
+    for (size_t i = 0; i < blk.size(); i++) blk[i] = rnd((int)i + 200) * 0.5f;
+    for (size_t i = 0; i < inj_old.size(); i++) inj_old[i] = rnd((int)i + 300);
+    for (size_t i = 0; i < nw.size(); i++) nw[i] = 0.5f + 0.5f * rnd((int)i + 400);
+    for (size_t i = 0; i < iw.size(); i++) iw[i] = rnd((int)i + 500) * 0.1f;
+    for (size_t i = 0; i < gate.size(); i++) gate[i] = rnd((int)i + 600);
+
+    float * d_b = dev<float>(q, blk.size()), *d_inj = dev<float>(q, inj_old.size());
+    float * d_nw = dev<float>(q, nw.size()), *d_iw = dev<float>(q, iw.size());
+    float * d_gate = dev<float>(q, gate.size());
+    float * d_r_ref = dev<float>(q, res0.size()), *d_r_nox = dev<float>(q, res0.size());
+    float * d_xn_ref = dev<float>(q, res0.size());
+    int8_t * d_xq_ref = dev<int8_t>(q, res0.size()), *d_xq_nox = dev<int8_t>(q, res0.size());
+    uint16_t * d_asa_ref = dev<uint16_t>(q, (size_t)n_tok * ng), * d_asa_nox = dev<uint16_t>(q, (size_t)n_tok * ng);
+    float * d_scale = dev<float>(q, (size_t)n_tok * hc);
+    float * d_io_ref = dev<float>(q, (size_t)n_tok * iN), *d_io_nox = dev<float>(q, (size_t)n_tok * iN);
+    float * d_mx_ref = dev<float>(q, (size_t)n_tok * n_embd), *d_mx_nox = dev<float>(q, (size_t)n_tok * n_embd);
+    up(q, d_b, blk); up(q, d_inj, inj_old); up(q, d_nw, nw); up(q, d_iw, iw); up(q, d_gate, gate);
+    up(q, d_r_ref, res0); up(q, d_r_nox, res0);
+
+    setenv("PF_Q4_HCN_WG", "1024", 1);
+    setenv("PF_Q4_INJECT_TOKS", "4", 1);
+    q4_hc_combine_norm_quant_launch(q, d_r_ref, d_b, d_inj, d_nw, d_xn_ref, d_xq_ref, d_asa_ref, n_tok, n_embd, hc,
+                                    eps)
+            .wait();
+    q4_hc_inject_mix_launch(q, d_iw, 0, d_xn_ref, hc_dim, d_io_ref, iN, K, iN, d_xn_ref, d_gate, d_mx_ref, n_tok,
+                            n_embd, hc)
+            .wait();
+    q4_hc_combine_norm_quant_nox_launch(q, d_r_nox, d_b, d_inj, d_nw, d_xq_nox, d_asa_nox, d_scale, n_tok, n_embd, hc,
+                                        eps)
+            .wait();
+    const bool launched = q4_hc_inject_mix_nox_launch(q, d_iw, d_r_nox, d_scale, d_nw, d_io_nox, iN, K, iN, d_gate,
+                                                      d_mx_nox, n_tok, n_embd, hc);
+    q.wait();
+    if (!launched) {
+        fail("q4_hc_nox", "nox inject/mix launcher declined geometry");
+        return;
+    }
+    std::vector<float> r_ref(res0.size()), r_nox(res0.size()), io_ref((size_t)n_tok * iN),
+            io_nox((size_t)n_tok * iN), mx_ref((size_t)n_tok * n_embd), mx_nox((size_t)n_tok * n_embd);
+    std::vector<int8_t> xq_ref(res0.size()), xq_nox(res0.size());
+    std::vector<uint16_t> asa_ref((size_t)n_tok * ng), asa_nox((size_t)n_tok * ng);
+    std::vector<float> scale((size_t)n_tok * hc);
+    down(q, r_ref, d_r_ref); down(q, r_nox, d_r_nox);
+    down(q, io_ref, d_io_ref); down(q, io_nox, d_io_nox);
+    down(q, mx_ref, d_mx_ref); down(q, mx_nox, d_mx_nox);
+    down(q, xq_ref, d_xq_ref); down(q, xq_nox, d_xq_nox);
+    down(q, asa_ref, d_asa_ref); down(q, asa_nox, d_asa_nox);
+    down(q, scale, d_scale);
+    check_f32("q4_hc_nox res", r_nox, r_ref, 0.0, 0.0);
+    check_i8("q4_hc_nox xq", xq_nox, xq_ref);
+    bool asa_ok = true;
+    for (size_t i = 0; i < asa_ref.size(); i++) asa_ok = asa_ok && asa_ref[i] == asa_nox[i];
+    std::printf("%-32s n=%-6zu %s\n", "q4_hc_nox asa", asa_ref.size(), asa_ok ? "OK" : "FAIL");
+    if (!asa_ok) g_fail++;
+    check_f32("q4_hc_nox inject", io_nox, io_ref, 1e-5, 1e-3);
+    check_f32("q4_hc_nox mix", mx_nox, mx_ref, 1e-6, 1e-3);
+    bool scale_ok = true;
+    for (size_t i = 0; i < scale.size(); i++) scale_ok = scale_ok && std::isfinite(scale[i]) && scale[i] > 0.f;
+    std::printf("%-32s n=%-6zu %s\n", "q4_hc_nox scale", scale.size(), scale_ok ? "OK" : "FAIL");
+    if (!scale_ok) g_fail++;
+
+    free(d_b, q); free(d_inj, q); free(d_nw, q); free(d_iw, q); free(d_gate, q);
+    free(d_r_ref, q); free(d_r_nox, q); free(d_xn_ref, q);
+    free(d_xq_ref, q); free(d_xq_nox, q); free(d_asa_ref, q); free(d_asa_nox, q);
+    free(d_scale, q); free(d_io_ref, q); free(d_io_nox, q); free(d_mx_ref, q); free(d_mx_nox, q);
+}
+
+// ---------------------------------------------------------------------------
 static void test_q4_hc_up_mix_inject(queue & q) {
     // 35B geometry: hc 4, low-rank K 256, n_embd 256 (n_embd % 16 == 0), one token.
     const int hc = 4, n_embd = 256, lowr = 256, hc_dim = hc * n_embd, iN = hc;
@@ -2206,6 +2283,7 @@ int main() {
         test_q4_mtp_cat(q);
         test_q4_gemv(q);
         test_q4_hc_fused(q);
+        test_q4_hc_nox(q);
         test_q4_hc_up_mix_inject(q);
         test_q4_hc_combine_down(q);
         test_q4_hc_prequant(q);

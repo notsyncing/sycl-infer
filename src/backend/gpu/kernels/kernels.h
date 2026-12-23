@@ -618,6 +618,14 @@ sycl::event q4_hc_combine_down_launch(sycl::queue & q, const float * residual_in
 sycl::event q4_hc_combine_norm_quant_launch(sycl::queue & q, float * residual, const float * block_out,
                                             const float * inject, const float * norm_w, float * out, int8_t * xq,
                                             uint16_t * asa, int n_tok, int n_embd, int hc, float eps);
+// No-xn prefill variant: same residual/xq/asa as the launcher above, but
+// skips writing the normalized xn and stores the per-(token, stream) RMS
+// scale; q4_hc_inject_mix_nox_launch reconstructs xn on the fly.  Fixed 35B
+// geometry (n_embd 2048, hc 4).
+sycl::event q4_hc_combine_norm_quant_nox_launch(sycl::queue & q, float * residual, const float * block_out,
+                                                const float * inject, const float * norm_w, int8_t * xq,
+                                                uint16_t * asa, float * scale, int n_tok, int n_embd, int hc,
+                                                float eps);
 // Fused HC down from the prequantized activation `xq`/`asa` produced by
 // q4_hc_combine_norm_quant_launch: K = 8192 (hc 4 x n_embd 2048), N = 256,
 // one token, post-silu epilogue.  Bit-identical to the signed-dp4a warp-split
@@ -719,6 +727,15 @@ void q4_ple_bf16_gemv_launch(sycl::queue & q, const void * w_key, const void * w
 sycl::event q4_hc_inject_mix_launch(sycl::queue & q, const void * iw, uint32_t type, const float * ix, int ixs,
                                     float * iout, int ios, int iK, int iN, const float * xn, const float * gate,
                                     float * mixed, int n_tok, int n_embd, int hc);
+// No-xn prefill inject+mix: reads the residual, per-(token,stream) RMS scale
+// and norm weight from q4_hc_combine_norm_quant_nox_launch and reconstructs
+// the normalized activation as (residual * scale) * norm_w.  Same arithmetic
+// and reduction order as q4_hc_inject_mix_launch on the F32 inject path
+// (hc 4, iN 4, iK = hc * n_embd, n_embd multiple of 256).  Returns false
+// outside that geometry.
+bool q4_hc_inject_mix_nox_launch(sycl::queue & q, const void * iw, const float * res, const float * xscale,
+                                 const float * normw, float * iout, int ios, int iK, int iN, const float * gate,
+                                 float * mixed, int n_tok, int n_embd, int hc);
 // One decode launch for the four-stream HC sublayer tail: the dense int8 up
 // GEMV, the Q8_0/F32 inject projection and the stream mix.  Specialized for
 // hc == 4, low-rank K == 256, n_tok == 1 and n_embd % 16 == 0.  `w8`/`wsc` are

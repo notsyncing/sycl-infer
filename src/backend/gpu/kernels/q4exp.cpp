@@ -7,6 +7,7 @@
 #include "gguf.h"
 #include "common/env.h"
 #include "device/device_profile.h"
+#include <stdexcept>
 
 namespace si {
 
@@ -151,10 +152,10 @@ static sycl::event hc_combine_norm_fixed_impl(queue & q, float * residual, const
 // i8_grp_quant_gemv_fast_impl's phase 1 would compute from the normalized xn.
 // The max is exact (order independent) and round/clamp/f16 conversion are
 // elementwise, so xq/asa are bit-identical to combine_norm + quantizer.
-template <int WG, int NEMBD, int HC_T>
+template <int WG, int NEMBD, int HC_T, bool WRITE_XN = true>
 static sycl::event hc_combine_norm_quant_fixed_impl(queue & q, float * residual, const float * block_out,
                                                     const float * inject, const float * w, float * out, int8_t * xq,
-                                                    uint16_t * asa, int n_tok, float eps) {
+                                                    uint16_t * asa, int n_tok, float eps, float * scale_out = nullptr) {
     constexpr int NSG = WG / 32;
     constexpr int ITERS = NEMBD / WG;
     return q.submit([&](handler & h) {
@@ -171,7 +172,10 @@ static sycl::event hc_combine_norm_quant_fixed_impl(queue & q, float * residual,
             const float * br = block_out + (size_t)i * NEMBD;
             const float wgt = 2.0f * si::kd::sigmoid_f(inject[(size_t)i * HC_T + s] / (float)HC_T);
             const float * g = w + (size_t)s * NEMBD;
-            float * orow = out + ((size_t)i * HC_T + s) * NEMBD;
+            float * orow = nullptr;
+            if constexpr (WRITE_XN) {
+                orow = out + ((size_t)i * HC_T + s) * NEMBD;
+            }
             float ss = 0.f;
             for (int k = tid; k < NEMBD; k += WG) {
                 const float x = rr[k] + br[k] * wgt;
@@ -186,13 +190,20 @@ static sycl::event hc_combine_norm_quant_fixed_impl(queue & q, float * residual,
             float tot = (lane < NSG && lane < 32) ? red[lane] : 0.f;
             tot = reduce_over_group(sg, tot, plus<float>());
             const float scale = 1.0f / sycl::sqrt(tot / (float)NEMBD + eps);
+            if constexpr (!WRITE_XN) {
+                if (tid == 0) {
+                    scale_out[g0] = scale;
+                }
+            }
             int8_t * xqr = xq + ((size_t)i * HC_T + s) * NEMBD;
             uint16_t * asar = asa + ((size_t)i * HC_T + s) * (NEMBD / 32);
 #pragma unroll
             for (int iter = 0; iter < ITERS; iter++) {
                 const int k = tid + iter * WG;
                 const float val = rr[k] * scale * g[k];
-                orow[k] = val;
+                if constexpr (WRITE_XN) {
+                    orow[k] = val;
+                }
                 const float mx = reduce_over_group(sg, sycl::fabs(val), sycl::maximum<float>());
                 const float sc = mx > 0.f ? mx / 127.0f : 1.0f;
                 const float inv = 1.0f / sc;
@@ -578,6 +589,34 @@ sycl::event q4_hc_combine_norm_quant_launch(queue & q, float * residual, const f
     }
     // Other geometry: no quantized form; the caller gates on the fixed shape.
     return q4_hc_combine_norm_launch(q, residual, block_out, inject, norm_w, out, n_tok, n_embd, hc, eps);
+}
+
+// Same combine + grouped-int8 quantizer, but skips writing the normalized xn
+// and instead stores the per-(token, stream) RMS scale in `scale`; the HC
+// inject/mix step reconstructs xn as (residual * scale) * norm_w.  Saves the
+// 32 KiB/token xn write (the largest single store in combine) on the prefill
+// geometry.  The residual, xq and asa outputs are bit-identical to
+// q4_hc_combine_norm_quant_launch.  Caller gates n_embd == 2048, hc == 4.
+sycl::event q4_hc_combine_norm_quant_nox_launch(queue & q, float * residual, const float * block_out,
+                                                const float * inject, const float * norm_w, int8_t * xq,
+                                                uint16_t * asa, float * scale, int n_tok, int n_embd, int hc,
+                                                float eps) {
+    const si::dev::profile & hdp = si::dev::for_queue(q);
+    const int want = si::dev::wg_clamped_for_queue(
+            q, si::dev::profile_int(q, "PF_Q4_HCN_WG", hdp.shape.hc_combine_wg));
+    if (n_embd != 2048 || hc != 4) {
+        throw std::runtime_error("q4_hc_combine_norm_quant_nox_launch: unsupported geometry");
+    }
+    if (want >= 1024) {
+        return hc_combine_norm_quant_fixed_impl<1024, 2048, 4, false>(q, residual, block_out, inject, norm_w, nullptr,
+                                                                      xq, asa, n_tok, eps, scale);
+    }
+    if (want >= 512) {
+        return hc_combine_norm_quant_fixed_impl<512, 2048, 4, false>(q, residual, block_out, inject, norm_w, nullptr,
+                                                                     xq, asa, n_tok, eps, scale);
+    }
+    return hc_combine_norm_quant_fixed_impl<256, 2048, 4, false>(q, residual, block_out, inject, norm_w, nullptr, xq,
+                                                                 asa, n_tok, eps, scale);
 }
 
 // HC down from the prequantized activation: the signed-dp4a warp-split kernel
@@ -2111,6 +2150,182 @@ static sycl::event hc_inject_mix_tokb_impl(queue & q, const float * iw, const fl
                            }
                        });
     });
+}
+
+
+// No-xn prefill variant: reads the residual update + per-(token,stream) RMS
+// scale from q4_hc_combine_norm_quant_nox_launch and reconstructs the
+// normalized activation as (residual * scale) * norm_w on the fly, keeping the
+// same token-tiled inject scheduling and exact per-row arithmetic/reduction
+// order as hc_inject_mix_tokb_impl.
+template <int WG, int TOKB, bool V4>
+static sycl::event hc_inject_mix_nox_tokb_impl(queue & q, const float * iw, const float * res, const float * xscale,
+                                               const float * normw, float * iout, int ios, int iK, int iN,
+                                               const float * gate, float * mixed, int n_tok, int n_embd, int hc) {
+    constexpr int NSG = WG / 32;
+    const int n4 = iK >> 2;
+    const int nv = n_embd >> 2;
+    const int mix_per_tok = n_embd / WG;
+    const int ntiles = (n_tok + TOKB - 1) / TOKB;
+    const int full = iN + TOKB * mix_per_tok;
+    const int rem_tok = n_tok - (ntiles - 1) * TOKB;
+    const int total = (ntiles - 1) * full + iN + rem_tok * mix_per_tok;
+    return q.submit([&](handler & h) {
+        local_accessor<float, 1> red((size_t)TOKB * NSG, h);
+        h.parallel_for(nd_range<1>((size_t)total * WG, WG),
+                       [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+                           const int g = (int)it.get_group(0);
+                           const int tid = (int)it.get_local_id(0);
+                           int tok0 = 0, within = 0, tcnt = 0;
+                           const int last_base = (ntiles - 1) * full;
+                           if (g < last_base) {
+                               const int tile = g / full;
+                               within = g - tile * full;
+                               tok0 = tile * TOKB;
+                               tcnt = TOKB;
+                           } else {
+                               tok0 = (ntiles - 1) * TOKB;
+                               within = g - last_base;
+                               tcnt = n_tok - tok0;
+                           }
+                           if (within < iN) {
+                               const int row = within;
+                               const sub_group sg = it.get_sub_group();
+                               const int sgl = (int)sg.get_local_linear_id();
+                               const int sgi = (int)sg.get_group_linear_id();
+                               float a0[TOKB], a1[TOKB], a2[TOKB], a3[TOKB];
+#pragma unroll
+                               for (int t = 0; t < TOKB; t++) {
+                                   a0[t] = 0.f;
+                                   a1[t] = 0.f;
+                                   a2[t] = 0.f;
+                                   a3[t] = 0.f;
+                               }
+                               if constexpr (V4) {
+                                   const float4 * w4 = (const float4 *)(iw + (size_t)row * (size_t)iK);
+                                   const float4 * res4 = (const float4 *)res;
+                                   const float4 * g4 = (const float4 *)normw;
+                                   const int xstride4 = iK >> 2;
+                                   for (int i = tid; i < n4; i += WG) {
+                                       const int s = i / nv;
+                                       const float4 wv = w4[i];
+                                       const float4 gv = g4[i];
+#pragma unroll
+                                       for (int t = 0; t < TOKB; t++) {
+                                           if (t < tcnt) {
+                                               const size_t tok = (size_t)(tok0 + t);
+                                               const float sc = xscale[tok * (size_t)hc + (size_t)s];
+                                               const float4 rv = res4[tok * (size_t)xstride4 + (size_t)i];
+                                               const float x0 = (rv.x() * sc) * gv.x();
+                                               const float x1 = (rv.y() * sc) * gv.y();
+                                               const float x2 = (rv.z() * sc) * gv.z();
+                                               const float x3 = (rv.w() * sc) * gv.w();
+                                               a0[t] += wv.x() * x0;
+                                               a1[t] += wv.y() * x1;
+                                               a2[t] += wv.z() * x2;
+                                               a3[t] += wv.w() * x3;
+                                           }
+                                       }
+                                   }
+                               } else {
+                                   const float * wrow = iw + (size_t)row * (size_t)iK;
+                                   for (int k = tid; k < iK; k += WG) {
+                                       const int s = k / n_embd;
+                                       const float gv = normw[k];
+                                       const float wv = wrow[k];
+#pragma unroll
+                                       for (int t = 0; t < TOKB; t++) {
+                                           if (t < tcnt) {
+                                               const size_t tok = (size_t)(tok0 + t);
+                                               const float sc = xscale[tok * (size_t)hc + (size_t)s];
+                                               const float xv =
+                                                       (res[tok * (size_t)iK + (size_t)k] * sc) * gv;
+                                               a0[t] += wv * xv;
+                                           }
+                                       }
+                                   }
+                               }
+#pragma unroll
+                               for (int t = 0; t < TOKB; t++) {
+                                   if (t < tcnt) {
+                                       float v;
+                                       if constexpr (V4) {
+                                           v = (a0[t] + a1[t]) + (a2[t] + a3[t]);
+                                       } else {
+                                           v = a0[t];
+                                       }
+                                       v = reduce_over_group(sg, v, plus<float>());
+                                       if (sgl == 0) red[(size_t)t * NSG + sgi] = v;
+                                   }
+                               }
+                               it.barrier(sycl::access::fence_space::local_space);
+                               if (tid == 0) {
+#pragma unroll
+                                   for (int t = 0; t < TOKB; t++) {
+                                       if (t < tcnt) {
+                                           float s = red[(size_t)t * NSG];
+                                           for (int i = 1; i < NSG; i++) s += red[(size_t)t * NSG + i];
+                                           iout[(size_t)(tok0 + t) * (size_t)ios + row] = s;
+                                       }
+                                   }
+                               }
+                           } else {
+                               const int rem = within - iN;
+                               const int mt = rem / mix_per_tok;
+                               const int chunk = rem - mt * mix_per_tok;
+                               const int i = tok0 + mt;
+                               const int c = chunk * WG + tid;
+                               float acc = 0.f;
+                               for (int s = 0; s < hc; s++) {
+                                   const size_t o = ((size_t)i * hc + s) * n_embd + c;
+                                   const float sc = xscale[(size_t)i * hc + s];
+                                   const float xv = (res[o] * sc) * normw[(size_t)s * n_embd + c];
+                                   acc += xv * sigmoid_f(gate[o]);
+                               }
+                               mixed[(size_t)i * n_embd + c] = acc / (float)hc;
+                           }
+                       });
+    });
+}
+
+bool q4_hc_inject_mix_nox_launch(queue & q, const void * iw, const float * res, const float * xscale,
+                                 const float * normw, float * iout, int ios, int iK, int iN, const float * gate,
+                                 float * mixed, int n_tok, int n_embd, int hc) {
+    if (!iw || !res || !xscale || !normw || !gate || !mixed || n_tok <= 0 || iN != 4 || hc != 4 || iK != hc * n_embd
+        || n_embd <= 0 || (n_embd % 256) != 0) {
+        return false;
+    }
+    constexpr int WG = 256;
+    const bool v4 =
+            ((iK & 3) == 0) && ((n_embd & 3) == 0) && (((uintptr_t)iw & 15) == 0) && (((uintptr_t)res & 15) == 0)
+            && (((uintptr_t)normw & 15) == 0) && (((uintptr_t)gate & 15) == 0) && (((uintptr_t)mixed & 15) == 0);
+    const float * fw = (const float *)iw;
+    if (v4 && n_tok >= 2) {
+        static const int inject_toks = si::env::i32("PF_Q4_INJECT_TOKS", 4);
+        if (inject_toks == 2) {
+            hc_inject_mix_nox_tokb_impl<WG, 2, true>(q, fw, res, xscale, normw, iout, ios, iK, iN, gate, mixed, n_tok,
+                                                     n_embd, hc);
+            return true;
+        }
+        if (inject_toks == 4) {
+            hc_inject_mix_nox_tokb_impl<WG, 4, true>(q, fw, res, xscale, normw, iout, ios, iK, iN, gate, mixed, n_tok,
+                                                     n_embd, hc);
+            return true;
+        }
+        if (inject_toks == 8) {
+            hc_inject_mix_nox_tokb_impl<WG, 8, true>(q, fw, res, xscale, normw, iout, ios, iK, iN, gate, mixed, n_tok,
+                                                     n_embd, hc);
+            return true;
+        }
+    }
+    if (v4) {
+        hc_inject_mix_nox_tokb_impl<WG, 1, true>(q, fw, res, xscale, normw, iout, ios, iK, iN, gate, mixed, n_tok,
+                                                 n_embd, hc);
+    } else {
+        hc_inject_mix_nox_tokb_impl<WG, 1, false>(q, fw, res, xscale, normw, iout, ios, iK, iN, gate, mixed, n_tok,
+                                                  n_embd, hc);
+    }
+    return true;
 }
 
 // One dispatch for the layer's HC inject and HC mix (see the kernel above).

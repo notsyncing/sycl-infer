@@ -133,6 +133,7 @@ void engine::q4_alloc() {
         const size_t hc_qrows = (size_t)R > vfy_rows ? (size_t)R : vfy_rows;
         b.hc_xq = (int8_t *)dev_alloc_on((int)d, hc_qrows * hc_dim);
         b.hc_asa = (uint16_t *)dev_alloc_on((int)d, hc_qrows * (hc_dim / 32) * sizeof(uint16_t));
+        b.hc_scale = F((size_t)R * (size_t)q4_hp(hp).hc_mult);
         // One barrier/scratch slot per (layer, sublayer): 64 uint32 each.
         b.hc_coop_bar = (uint32_t *)dev_alloc_on((int)d, (size_t)hp.n_layer * 2 * 64 * sizeof(uint32_t));
         const bool cpu_part = multi_dev ? (dev_kind_[(size_t)d] == 1) : cpu_mode;
@@ -145,7 +146,7 @@ void engine::q4_alloc() {
             }
         }
         if (!b.res || !b.res_alt || !b.xn || !b.gate || !b.segs || !b.info_dev || !b.gdn_bg || !b.hc_xq
-            || !b.hc_asa || !b.hc_coop_bar || !b.vfy_xq || !b.vfy_asa) {
+            || !b.hc_asa || !b.hc_scale || !b.hc_coop_bar || !b.vfy_xq || !b.vfy_asa) {
             throw std::runtime_error("qwen4exp: q4 activation allocation failed");
         }
     }
@@ -2450,15 +2451,24 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
     // Fuse the HC up input silu with its activation quantizer (and bind the
     // quantized activation directly to the oneDNN up GEMM).
     static const bool hc_pf_siluq_c = si::env::i32("PF_Q4_HC_SILUQ", 1) != 0;
+    // Prefill combine skips the 32 KiB/token xn write and stores the RMS scale;
+    // inject/mix reconstructs (residual * scale) * norm_w on the fly.
+    static const bool hc_nox_c = si::env::i32("PF_Q4_HC_NOXN", 1) != 0;
     auto hc_pf_geom = [&](int d) {
         return hc_pf_c && !is_cpu(d) && (mode == 2 || (mode == 1 && n_tok > 1)) && n_tok > 1
                && !q4x_.q4_verify_on_ && !cap && hc == 4 && n_embd == 2048 && q4_hp(hp).hc_low_rank == 256
                && hc_dim == 8192;
     };
-    auto hc_mix = [&](int d, const hc_wt & H, float *& inject, hc_ph & ph, bool xn_ready,
+    auto hc_nox_ok = [&](int d, const hc_wt & H, const float * inj_f32) {
+        return hc_nox_c && hc_pf_geom(d) && hcfuse && !is_cpu(d) && H.inject.type == 8 && H.inject.K == hc_dim
+               && H.inject.N == hc && inj_f32 && H.norm && d >= 0 && d < (int)q4x_.q4b_.size()
+               && q4x_.q4b_[(size_t)d].hc_scale;
+    };
+    auto hc_mix = [&](int d, const hc_wt & H, float *& inject, hc_ph & ph, bool xn_ready, bool nox_ready,
                       const float * inj_f32, const uint16_t * down_sc_t, int wslot) {
         qwen4exp_state::q4_bufs & b = buf(d);
         const int lowr = q4_hp(hp).hc_low_rank;
+        bool nox = nox_ready && hc_nox_c && hc_pf_geom(d);
         // Cooperative HC sublayer attempt (shared by the deferred-combine and
         // the down+up-only arms).  All geometry/store gates live in the
         // launcher too; this mirrors the existing fused-path predicates so a
@@ -2572,6 +2582,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             }
             if (p.dev == d) {
                 xn_ready = true;
+                nox = false;
                 ph1(d, tc0, ph.comb, ph.rest);
             }
         }
@@ -2631,6 +2642,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
         }
         if (!xn_ready) {
             double t0 = ph0(d);
+            nox = false;
             if (is_cpu(d)) {
                 cpu_q4_hc_norm(b.res, H.norm, b.xn, nullptr, n_tok, n_embd, hc, hp.rms_eps);
             } else {
@@ -2670,6 +2682,12 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                 if (d >= 0 && d < (int)hc_q_ready.size()) {
                     hc_q_ready[(size_t)d] = 0;
                 }
+            }
+            if (nox && !down_raw) {
+                // The down GEMM declined the prequantized activation; rebuild
+                // xn so the generic down/up/inject fallback has valid input.
+                q4_hc_norm_launch(DQ(d), b.res, wf32(d, H.norm), b.xn, n_tok, n_embd, hc, hp.rms_eps);
+                nox = false;
             }
             if (hcdn_rows && q4x_.q4_verify_on_ && dense_dnnl_dec && !is_cpu(d) && !abl_nogemv && hc == 4
                 && lowr == 256 && n_embd == 2048 && hc_dim == 8192 && H.down.K == hc_dim && H.down.N == lowr
@@ -2878,10 +2896,20 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                 // PF_Q4_PHASE; the sum is unaffected).
                 const bool use_inj_f32 = inj_f32 && H.inject.type == 8 && H.inject.K == hc_dim
                                          && H.inject.N == hc;
-                sycl::event e = q4_hc_inject_mix_launch(
-                        DQ(d), use_inj_f32 ? (const void *)inj_f32 : wptr(d, H.inject.data),
-                        use_inj_f32 ? 0u : H.inject.type, b.xn, hc_dim, b.inj, hc, H.inject.K, H.inject.N, b.xn,
-                        b.gate, b.mixed, n_tok, n_embd, hc);
+                sycl::event e;
+                if (nox && use_inj_f32
+                    && q4_hc_inject_mix_nox_launch(DQ(d), inj_f32, b.res, b.hc_scale, wf32(d, H.norm), b.inj, hc,
+                                                   H.inject.K, H.inject.N, b.gate, b.mixed, n_tok, n_embd, hc)) {
+                    // xn was not written by combine; the kernel reconstructs it.
+                } else {
+                    if (nox) {
+                        q4_hc_norm_launch(DQ(d), b.res, wf32(d, H.norm), b.xn, n_tok, n_embd, hc, hp.rms_eps);
+                    }
+                    e = q4_hc_inject_mix_launch(
+                            DQ(d), use_inj_f32 ? (const void *)inj_f32 : wptr(d, H.inject.data),
+                            use_inj_f32 ? 0u : H.inject.type, b.xn, hc_dim, b.inj, hc, H.inject.K, H.inject.N, b.xn,
+                            b.gate, b.mixed, n_tok, n_embd, hc);
+                }
                 if (hctime) {
                     hc_evs.emplace_back(2, e);
                 }
@@ -2909,9 +2937,13 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
         inject = b.inj;
     };
     auto hc_combine = [&](int d, const float * inject, hc_ph & ph, const float * next_norm_w = nullptr,
-                          bool * xn_ready = nullptr, const wt * next_down = nullptr) {
+                          bool * xn_ready = nullptr, const wt * next_down = nullptr, bool * nox_ready = nullptr,
+                          bool allow_nox = false) {
         qwen4exp_state::q4_bufs & b = buf(d);
         const double t0 = ph0(d);
+        if (nox_ready) {
+            *nox_ready = false;
+        }
         if (!is_cpu(d) && d >= 0 && d < (int)q4x_.q4_hc_coop_comb_on_.size()
             && q4x_.q4_hc_coop_comb_on_[(size_t)d] != 0 && fuse_hcn && fuse_silu && fuse_hcm && hcfuse
             && !fuse_hcd_c && next_norm_w && xn_ready && mode == 0 && n_tok == 1 && dense_dnnl_dec && !abl_nogemv && hc == 4
@@ -2963,9 +2995,19 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                 dnnl_gemm * DF = dnnl_for(d);
                 const void * kf = DF ? dense_weight_key(d, *next_down) : nullptr;
                 if (DF && kf && DF->has_weight(kf)) {
-                    sycl::event e = q4_hc_combine_norm_quant_launch(
-                            DQ(d), b.res, b.block, inject, wf32(d, next_norm_w), b.xn, b.hc_xq, b.hc_asa, n_tok,
-                            n_embd, hc, hp.rms_eps);
+                    sycl::event e;
+                    if (allow_nox && b.hc_scale) {
+                        e = q4_hc_combine_norm_quant_nox_launch(
+                                DQ(d), b.res, b.block, inject, wf32(d, next_norm_w), b.hc_xq, b.hc_asa,
+                                b.hc_scale, n_tok, n_embd, hc, hp.rms_eps);
+                        if (nox_ready) {
+                            *nox_ready = true;
+                        }
+                    } else {
+                        e = q4_hc_combine_norm_quant_launch(
+                                DQ(d), b.res, b.block, inject, wf32(d, next_norm_w), b.xn, b.hc_xq, b.hc_asa, n_tok,
+                                n_embd, hc, hp.rms_eps);
+                    }
                     if (hctime) {
                         hc_evs.emplace_back(3, e);
                     }
@@ -3317,6 +3359,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
         }
     }
     bool carry_xn = false;
+    bool carry_nox = false;
     static bool warned_qsa = false;
     static const int gdn_conv_fast_env = si::env::i32("PF_GDN_CONV_FAST", 1);
     // PF_Q4_GDN_MEGA_MODE: 1 = full three-stage GDN mega-kernel (default),
@@ -3723,9 +3766,10 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
         dbg_stats("res_in", dev, b.res, (size_t)n_tok * hc_dim, hc);
         // ---- token mixer ---------------------------------------------------
         float * inj1 = nullptr;
-        hc_mix(dev, q4_layer(L).hc_attn, inj1, ph_ha, carry_xn, hc_inj_f32_a,
+        hc_mix(dev, q4_layer(L).hc_attn, inj1, ph_ha, carry_xn, carry_nox, hc_inj_f32_a,
                b.hc_down_sc_t.size() > (size_t)il * 2 ? b.hc_down_sc_t[(size_t)il * 2] : nullptr, il * 2);
         carry_xn = false;
+        carry_nox = false;
         seg_mark(2, dev); // HC attn norm/down/up/inject/mix
         dbg_stats("hc_mixed_attn", dev, b.mixed, (size_t)n_tok * n_embd, 0);
         compute_backend & be = BE(dev);
@@ -4368,14 +4412,16 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
         dbg_stats("block_attn", dev, b.block, (size_t)n_tok * n_embd, 0);
         const hc_wt & Hffn = q4_layer(L).hc_ffn;
         bool ffn_xn_ready = false;
-        hc_combine(dev, inj1, ph_ha, (!is_cpu(dev) && fuse_hcn) ? Hffn.norm : nullptr, &ffn_xn_ready, &Hffn.down);
+        bool ffn_nox_ready = false;
+        hc_combine(dev, inj1, ph_ha, (!is_cpu(dev) && fuse_hcn) ? Hffn.norm : nullptr, &ffn_xn_ready, &Hffn.down,
+                   &ffn_nox_ready, hc_nox_ok(dev, Hffn, hc_inj_f32_f));
         seg_mark(4, dev); // HC combine (attention residual)
         dbg_stats("hc_combine1", dev, b.res, (size_t)n_tok * hc_dim, hc);
 
         // ---- FFN: routed bank + shared expert on the host ------------------
         const double tm0 = q4time ? now_ms() : 0.0;
         float * inj2 = nullptr;
-        hc_mix(dev, Hffn, inj2, ph_hf, ffn_xn_ready, hc_inj_f32_f,
+        hc_mix(dev, Hffn, inj2, ph_hf, ffn_xn_ready, ffn_nox_ready, hc_inj_f32_f,
                b.hc_down_sc_t.size() > (size_t)il * 2 + 1 ? b.hc_down_sc_t[(size_t)il * 2 + 1] : nullptr,
                il * 2 + 1);
         seg_mark(5, dev); // HC ffn norm/down/up/inject/mix
@@ -5849,9 +5895,16 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
                 }
             }
             bool next_xn = false;
+            bool next_nox = false;
+            const float * next_inj_f32 =
+                    (next_hc && b.hc_inject_f32.size() > (size_t)(il + 1) * 2)
+                            ? b.hc_inject_f32[(size_t)(il + 1) * 2]
+                            : nullptr;
             hc_combine(dev, inj2, ph_hf, next_hc ? next_hc->norm : nullptr, &next_xn,
-                       next_hc ? &next_hc->down : nullptr);
+                       next_hc ? &next_hc->down : nullptr, &next_nox,
+                       next_hc ? hc_nox_ok(dev, *next_hc, next_inj_f32) : false);
             carry_xn = next_xn;
+            carry_nox = next_nox;
             seg_mark(13, dev); // HC combine (ffn residual)
             dbg_stats("l_last", dev, b.res, (size_t)n_tok * hc_dim, hc);
             continue;

@@ -61,6 +61,10 @@ struct qwen4exp_state {
         // int8 values and f16 per-32-group scales for one token's hc*n_embd.
         int8_t * hc_xq = nullptr;
         uint16_t * hc_asa = nullptr;
+        // Per-(token, stream) RMSNorm scale for the no-xn prefill path: the
+        // combine kernel skips writing xn and the inject/mix kernels recompute
+        // it as (residual * scale) * norm_w.
+        float * hc_scale = nullptr;
         // Per-(layer, sublayer) F32 copy of the Q8_0 HC inject weights
         // ([hc][hc_dim], row-major), indexed il*2 + 0 (attn) / 1 (ffn).
         // Preconverted at setup so the decode fused HC tail can run the exact
