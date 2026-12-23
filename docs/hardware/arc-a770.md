@@ -255,7 +255,7 @@ history archive.
 * **Persistent grids save launch overhead and can improve occupancy, but only
   within the resident ceiling.**  A770 wins: persistent embed grid (128 WGs ×
   256; exact row limit for decode cuts the launch from 8192 to 8 WGs),
-  persistent GDN conv+GEMV grid (64 × 1024, **~4.5% faster per layer**),
+  persistent GDN conv+GEMV grid (128 × 1024; measured ~0.5% decode overall over 64 × 1024, **~4.5% faster per layer** than non-persistent),
   persistent attention QKV fast GEMV (32 × 1024, **~13% faster per layer**),
   HC combine width 1024 (**~1.3× / ~2.1× faster per call** than 512 / 256).
   Device-wide grid barriers need all participating WGs co-resident: the

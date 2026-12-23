@@ -284,7 +284,7 @@ static const profile arc_a770 = {
         // P = 32 one-wave persistent fast GEMV WGs (>=4096-row shapes) and
         // 64-WG persistent GDN conv GEMV.
         .gemv_persist_wgs = 32,
-        .gdn_conv_persist_wgs = 64,
+        .gdn_conv_persist_wgs = 128,
         // Round-12 cooperative HC sublayer (measured on the A770; see
         // docs/PERFORMANCE.md §18): one 32x1024 persistent kernel per HC
         // sublayer, including combine+norm+quant.  Bit-identical, time

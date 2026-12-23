@@ -284,10 +284,10 @@ int main() {
     // The unclaimed card is a copy of the A770 row, new fields included.
     profile_values("unknown", dev::unknown_profile(), 0, 1, 0, 128, 0, 70, 64, 0, 32, 256, 0, 0, 0, 0, 1, 1, 1, 1);
     printf("round-6 decode profile fields\n");
-    decode_profile_values("arc_a770", dev::for_name(a770), 32, 16, 8, 16, 1024, 1, 50, 32, 64, 1024, 32, 1, 1, 0, 64);
+    decode_profile_values("arc_a770", dev::for_name(a770), 32, 16, 8, 16, 1024, 1, 50, 32, 128, 1024, 32, 1, 1, 0, 64);
     decode_profile_values("iris_xe", dev::for_name(iris), 16, 8, 0, 16, 512, 0, 64, 0, 0, 512, 0, 0, 0, 0, 0);
     decode_profile_values("arc_140v", dev::for_name(arc140v), 32, 16, 8, 16, 1024, 0, 64, 0, 0, 512, 0, 0, 0, 0, 0);
-    decode_profile_values("unknown", dev::unknown_profile(), 32, 16, 8, 16, 1024, 1, 50, 32, 64, 1024, 0, 0, 0, 0, 0);
+    decode_profile_values("unknown", dev::unknown_profile(), 32, 16, 8, 16, 1024, 1, 50, 32, 128, 1024, 0, 0, 0, 0, 0);
     // ...with its hardware facts zeroed, so a derived quantity cannot look
     // plausibly right on a card nobody profiled.
     if (dev::unknown_profile().hw.compute_units != 0 || dev::unknown_profile().hw.has_dpas != -1) {

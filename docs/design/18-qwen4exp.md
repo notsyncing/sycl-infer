@@ -377,7 +377,7 @@ reduction-order changes.  Current defaults:
   `i8q_w4` HC down, `i8q_dn` shared down; row tiles default 1, RB knobs
   profile-backed).  Persistent grids: `decode.gemv_persist` for >=4096-row
   grouped-int8 calls (32 WGs on A770, one 1024-thread WG per 16-VE core,
-  quantizes x once per WG), `decode.gdn_conv_persist_wgs=64` for the GDN
+  quantizes x once per WG), `decode.gdn_conv_persist_wgs=128` for the GDN
   qkv+conv GEMV, and the exact persistent `embed_launch` grid
   (`decode.embed_persist`, `shape.embed_wgs=128`, optional exact `max_rows`).
 * **Hyper-connections.** `decode.hcn_fast` + `shape.hc_combine_wg=1024`
