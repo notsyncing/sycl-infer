@@ -143,6 +143,13 @@ void arch_ops_registry::q4_destroy(engine & e) {
         sycl::free(p, e.q);
     }
     e.q4x_.q4_host_usm_.clear();
+    for (float *& p : e.q4x_.q4_pp_res_) {
+        if (p) {
+            sycl::free(p, e.q);
+            p = nullptr;
+        }
+    }
+    e.q4x_.q4_pp_res_elems_ = 0;
     for (auto & pr : e.q4x_.q4_pin_src_) {
         sycl::free(pr.first, e.dev_queue(pr.second));
     }

@@ -30,6 +30,10 @@ struct qsa_state {
     };
     std::vector<std::vector<std::unique_ptr<slot_state>>> cache;
     bool on = false;
+    // PF_Q4_PP: two prefill stages run concurrently on the two cards.  The
+    // timing counters are process-global diagnostics and would race, so
+    // they are suppressed while the pipeline runs.
+    bool pp_mode = false;
     int max_seq = 0;
     // Deferred QSA update (decode while the selector is dense-equivalent).
     // The D2H copies are enqueued per layer and waited once at the end of the

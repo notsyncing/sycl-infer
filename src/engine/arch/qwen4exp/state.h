@@ -94,6 +94,10 @@ struct qwen4exp_state {
     };
     std::vector<q4_bufs> q4b_;
     float * q4_host_res_ = nullptr; // host staging for a partition handoff
+    // PF_Q4_PP: two pinned boundary-residual staging buffers (ping-pong)
+    // for the two-stage single-sequence prefill pipeline.
+    float * q4_pp_res_[2] = {nullptr, nullptr};
+    size_t q4_pp_res_elems_ = 0;
     float * q4_host_mix_ = nullptr;
     float * q4_host_out_ = nullptr;
     float * q4_moe_logits_ = nullptr;

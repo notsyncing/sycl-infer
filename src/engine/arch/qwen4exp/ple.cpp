@@ -24,10 +24,10 @@ namespace si {
 // The 16-gram gather used to be inline in the layer loop, but a replayed
 // command graph cannot carry host work: the conv kernel is recorded reading
 // q4_ple_emb_ by pointer, so the host refreshes it before each replay.
-void engine::q4_ple_gather(int dev, int n_tok, int mode) {
+void engine::q4_ple_gather(int dev, int n_tok, int mode, const step_info * inf_override) {
     (void)dev;
     const hparams & hp = m.hp;
-    const step_info * inf = d_info;
+    const step_info * inf = inf_override ? inf_override : d_info;
     const int n_embd = hp.n_embd;
     auto tok_of = [&](int i) { return inf->tokens[i]; };
     auto slot_of = [&](int i) { return inf->slot[mode == 2 ? i / kMaxT : i]; };

@@ -18,6 +18,8 @@
 #include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
+#include <mutex>
 #include <cstdlib>
 #include <fcntl.h>
 #include <thread>
@@ -583,6 +585,16 @@ void engine::q4_alloc() {
         q4x_.qsa.pending.resize((size_t)attn_layers());
         q4x_.qsa.early_ev.resize((size_t)attn_layers());
         q4x_.qsa.idx_slot.resize((size_t)attn_layers());
+        // PF_Q4_PP runs two prefill stages on two threads; pre-size every
+        // outer QSA vector these per-layer/per-device paths lazily touch so a
+        // concurrent first use never reallocates the vector under the other
+        // thread.  Inner entries are disjoint by layer/device.
+        q4x_.qsa.stage.resize((size_t)attn_layers());
+        q4x_.qsa.aux.resize((size_t)attn_layers());
+        q4x_.qsa.host_stage.resize(nb);
+        q4x_.qsa.idx_dev_buf.resize(nb);
+        q4x_.qsa.dev.resize(nb);
+        q4x_.qsa.handoff.resize(nb);
         si::logf("[q4] QSA: host indexer, top-%d of %d-key pools (ctx %d > %d)\n", q4_hp(hp).idx_top_k, q4_hp(hp).idx_kpool,
                 max_seq, q4_hp(hp).idx_top_k);
    }
@@ -1271,6 +1283,8 @@ void engine::q4_pc_restore(int slot, int st, int depth_blocks) {
 
 void engine::q4_prefill_common(const std::vector<int> & toks, int slot, int n, int start, const mm_prompt * mm,
                                prefill_watch * watch) {
+    const hparams & hp = m.hp;
+    const int hc_dim = q4_hp(hp).hc_mult * hp.n_embd;
     // The CPU kernels do not bound their loops by row_nr, so a partial last row
     // in the mode-2 layout would process padding tokens (and pollute the KV and
     // the GDN state).  Full kMaxT rows go through mode 2; the < kMaxT tail goes
@@ -1343,6 +1357,262 @@ void engine::q4_prefill_common(const std::vector<int> & toks, int slot, int n, i
         watch->done.store(start, std::memory_order_relaxed);
     }
     si::prefill_progress pfp(n, si::env::i32("PF_PF_PROGRESS", 1) != 0);
+    // ---- PF_Q4_PP: two-stage micro-batch prefill pipeline ----------------
+    // The layer map 0-19:gpu.0,20-39:gpu.1 makes the serial forward run the
+    // two halves one after the other (one card idle in each half).  Here
+    // gpu.0 runs chunk k+1's embed + layers [0,split) while gpu.1 runs chunk
+    // k's layers [split,n_layer) (+ the head on the last chunk).  At most two
+    // chunks are in flight: each stage drains its own queue before releasing
+    // its parity slot (step_info + pinned boundary residual), and the two
+    // stage threads synchronise only on the boundary handoff.
+    if (done == 0 && si::env::i32("PF_Q4_PP", 0) != 0) {
+        int pp_split = 0;
+        bool pp_ok = multi_dev && !cpu_mode && !mm && !pc_enabled && slot == 0 && state_slots_ == 1
+                     && hp.n_layer >= 2 && backends_.size() == 2 && dev_kind_.size() >= 2
+                     && dev_kind_[0] == 0 && dev_kind_[1] == 0 && !q4x_.q4_verify_on_
+                     && dnnl_for(0) && dnnl_for(1)
+                     && !si::env::flag("PF_Q4_HOSTROUTER")
+                     && si::env::i32("PF_Q4_HIST", 0) == 0
+                     && !si::env::flag("PF_Q4_FFCMP");
+        if (pp_ok) {
+            pp_split = 0;
+            while (pp_split < hp.n_layer && layer_dev_[(size_t)pp_split] == 0) {
+                pp_split++;
+            }
+            if (pp_split <= 0 || pp_split >= hp.n_layer) {
+                pp_ok = false;
+            }
+            for (int il = 0; pp_ok && il < hp.n_layer; il++) {
+                if ((int)layer_dev_[(size_t)il] != (il < pp_split ? 0 : 1)) {
+                    pp_ok = false;
+                }
+                if ((size_t)il >= q4x_.q4_full_.size() || !q4x_.q4_full_[(size_t)il]) {
+                    pp_ok = false;
+                }
+            }
+            if (pp_ok && q4_hp(hp).ple_layer >= 0 && q4_hp(hp).ple_layer >= pp_split) {
+                pp_ok = false;
+            }
+            if (pp_ok && q4x_.q4_bank_layer_.size() < (size_t)hp.n_layer) {
+                pp_ok = false;
+            }
+            if (pp_ok) {
+                // The shared expert must take the on-device oneDNN store for
+                // every layer: a host shared-expert fallback uses the engine's
+                // single q4_host_mix_/q4_moe_sh_/q4_moe_shout_ scratch and is
+                // not stage-safe (and DNNL off is not supported for PP).
+                for (int il = 0; pp_ok && il < hp.n_layer; il++) {
+                    const int dv = layer_dev_[(size_t)il];
+                    const layer_t & L = m.layers[(size_t)il];
+                    dnnl_gemm * D = dnnl_for(dv);
+                    if (!D || !D->has_weight(L.ffn_gate.data) || !D->has_weight(L.ffn_up.data)
+                        || !D->has_weight(L.ffn_down.data)) {
+                        pp_ok = false;
+                    }
+                }
+            }
+        }
+        if (pp_ok) {
+            int pp_chunk = si::env::i32("PF_Q4_PP_CHUNK", 1024);
+            pp_chunk = (pp_chunk / kMaxT) * kMaxT;
+            if (pp_chunk < kMaxT) {
+                pp_chunk = kMaxT;
+            }
+            if (pp_chunk > R) {
+                pp_chunk = R;
+            }
+            struct pp_chunk_t {
+                int off;
+                int len;
+            };
+            std::vector<pp_chunk_t> pchunks;
+            int pp_off = 0;
+            while (n - pp_off >= kMaxT) {
+                const int remn = n - pp_off;
+                const int want = std::min(pp_chunk, (remn / kMaxT) * kMaxT);
+                if (want < kMaxT) {
+                    break;
+                }
+                pchunks.push_back({pp_off, want});
+                pp_off += want;
+            }
+            if (!pchunks.empty()) {
+                const size_t pp_needed = (size_t)pp_chunk * (size_t)hc_dim;
+                if (q4x_.q4_pp_res_elems_ < pp_needed) {
+                    for (int i = 0; i < 2; i++) {
+                        if (q4x_.q4_pp_res_[i]) {
+                            sycl::free(q4x_.q4_pp_res_[i], q);
+                            q4x_.q4_pp_res_[i] = nullptr;
+                        }
+                    }
+                    for (int i = 0; i < 2; i++) {
+                        q4x_.q4_pp_res_[i] = (float *)sycl::malloc_host(pp_needed * sizeof(float), q);
+                        if (!q4x_.q4_pp_res_[i]) {
+                            throw std::runtime_error("qwen4exp: PP boundary buffer allocation failed");
+                        }
+                    }
+                    q4x_.q4_pp_res_elems_ = pp_needed;
+                }
+                struct pp_chan {
+                    std::mutex mu;
+                    std::condition_variable cv;
+                    bool stop = false;
+                    std::exception_ptr err;
+                    int produced[2] = {-1, -1};
+                    int consumed[2] = {-1, -1};
+                };
+                pp_chan chan;
+                const auto pp_now = [] {
+                    return std::chrono::duration<double, std::milli>(
+                                   std::chrono::steady_clock::now().time_since_epoch())
+                            .count();
+                };
+                const double pp_wall0 = pp_now();
+                std::vector<double> pp_s0(pchunks.size(), 0.0), pp_s1(pchunks.size(), 0.0);
+                auto fill_pp_inf = [&](step_info * inf, int coff, int len) {
+                    const int nch = len / kMaxT;
+                    inf->n_rows = nch;
+                    inf->tpb = kMaxT;
+                    inf->n_real = kMaxT;
+                    inf->pc_active = 0;
+                    inf->mtp_dt = 0;
+                    inf->mtp_dry = 0;
+                    inf->mrope_on = 0;
+                    inf->img_embd = nullptr;
+                    for (int r = 0; r < nch; r++) {
+                        inf->n_real_row[r] = kMaxT;
+                        inf->pos[r] = start + coff + r * kMaxT;
+                        inf->slot[r] = slot;
+                        inf->active[r] = 1;
+                        for (int t = 0; t < kMaxT; t++) {
+                            inf->tokens[r * kMaxT + t] = toks[(size_t)start + coff + r * kMaxT + t];
+                        }
+                    }
+                    for (int r = nch; r < kMaxB; r++) {
+                        inf->n_real_row[r] = 0;
+                        inf->active[r] = 0;
+                        inf->pos[r] = 0;
+                        inf->slot[r] = slot;
+                    }
+                };
+                q4x_.qsa.pp_mode = true;
+                bool pp_cancel = false;
+                std::exception_ptr main_err;
+                std::thread worker([&]() {
+                    try {
+                        for (size_t k = 0; k < pchunks.size(); k++) {
+                            const int par = (int)(k & 1);
+                            {
+                                std::unique_lock<std::mutex> lk(chan.mu);
+                                chan.cv.wait(lk, [&]() { return chan.stop || chan.produced[par] >= (int)k; });
+                                if (chan.stop) {
+                                    return;
+                                }
+                            }
+                            const int coff = pchunks[k].off;
+                            const int len = pchunks[k].len;
+                            step_info * inf = par ? d_info2_ : d_info;
+                            const bool last = (coff + len == n);
+                            const double ts1 = pp_now();
+                            dev_queue(1).memcpy(q4x_.q4b_[1].res, q4x_.q4_pp_res_[par],
+                                                (size_t)len * (size_t)hc_dim * sizeof(float));
+                            q4_forward_impl(2, len, last, 1, pp_split, inf);
+                            const double te1 = pp_now();
+                            if (watch) {
+                                watch->done.store(start + coff + len, std::memory_order_relaxed);
+                            }
+                            pfp.report(coff + len, last);
+                            {
+                                std::lock_guard<std::mutex> lk(chan.mu);
+                                pp_s1[k] = te1 - ts1;
+                                chan.consumed[par] = (int)k;
+                            }
+                            chan.cv.notify_all();
+                        }
+                    } catch (...) {
+                        {
+                            std::lock_guard<std::mutex> lk(chan.mu);
+                            chan.err = std::current_exception();
+                            chan.stop = true;
+                        }
+                        chan.cv.notify_all();
+                    }
+                });
+                try {
+                    for (size_t k = 0; k < pchunks.size(); k++) {
+                        if (watch && watch->cancel && watch->cancel->load(std::memory_order_relaxed)) {
+                            pp_cancel = true;
+                            break;
+                        }
+                        const int par = (int)(k & 1);
+                        {
+                            std::unique_lock<std::mutex> lk(chan.mu);
+                            chan.cv.wait(lk, [&]() {
+                                return chan.stop || chan.consumed[par] >= (int)k - 2;
+                            });
+                            if (chan.stop) {
+                                break;
+                            }
+                        }
+                        const int coff = pchunks[k].off;
+                        const int len = pchunks[k].len;
+                        step_info * inf = par ? d_info2_ : d_info;
+                        fill_pp_inf(inf, coff, len);
+                        const double ts0 = pp_now();
+                        q4_forward_impl(2, len, false, 0, pp_split, inf);
+                        dev_queue(0).memcpy(q4x_.q4_pp_res_[par], q4x_.q4b_[0].res,
+                                            (size_t)len * (size_t)hc_dim * sizeof(float)).wait();
+                        const double te0 = pp_now();
+                        {
+                            std::lock_guard<std::mutex> lk(chan.mu);
+                            pp_s0[k] = te0 - ts0;
+                            chan.produced[par] = (int)k;
+                        }
+                        chan.cv.notify_all();
+                    }
+                } catch (...) {
+                    main_err = std::current_exception();
+                }
+                if (main_err || pp_cancel) {
+                    {
+                        std::lock_guard<std::mutex> lk(chan.mu);
+                        chan.stop = true;
+                    }
+                    chan.cv.notify_all();
+                }
+                worker.join();
+                q4x_.qsa.pp_mode = false;
+                if (main_err) {
+                    std::rethrow_exception(main_err);
+                }
+                if (chan.err) {
+                    std::rethrow_exception(chan.err);
+                }
+                if (pp_cancel) {
+                    si::logf("[q4] prefill cancelled at %d/%d tokens (pipeline)\n", 0, n);
+                    return;
+                }
+                q4x_.q4_hotchk_done_ = true;
+                done = pp_off;
+                const double pp_wall = pp_now() - pp_wall0;
+                double pp_s0_sum = 0.0, pp_s1_sum = 0.0, pp_s0_max = 0.0, pp_s1_max = 0.0;
+                for (size_t k = 0; k < pchunks.size(); k++) {
+                    pp_s0_sum += pp_s0[k];
+                    pp_s1_sum += pp_s1[k];
+                    pp_s0_max = std::max(pp_s0_max, pp_s0[k]);
+                    pp_s1_max = std::max(pp_s1_max, pp_s1[k]);
+                }
+                const double pp_n = (double)std::max<size_t>(1, pchunks.size());
+                si::logf("[q4pp] split=%d+%d chunks=%zu chunk=%d inflight=2 wall=%.3f s "
+                         "sum0=%.3f sum1=%.3f avg0=%.2f avg1=%.2f max0=%.2f max1=%.2f "
+                         "last0=%.2f last1=%.2f ms boundary=2x%.1f MiB\n",
+                        pp_split, hp.n_layer - pp_split, pchunks.size(), pp_chunk, pp_wall / 1000.0,
+                        pp_s0_sum / 1000.0, pp_s1_sum / 1000.0, pp_s0_sum / pp_n, pp_s1_sum / pp_n,
+                        pp_s0_max, pp_s1_max, pp_s0.back(), pp_s1.back(),
+                        (double)q4x_.q4_pp_res_elems_ * 4.0 / (1024.0 * 1024.0));
+            }
+        }
+    }
     while (done < n) {
         if (watch && watch->cancel && watch->cancel->load(std::memory_order_relaxed)) {
             si::logf("[q4] prefill cancelled at %d/%d tokens (chunk boundary)\n", done, n);
@@ -1508,7 +1778,14 @@ void engine::q4_prefill_mm(const mm_prompt & p, int slot) {
 }
 
 void engine::q4_forward(int mode, int n_tok, bool with_head) {
+    q4_forward_impl(mode, n_tok, with_head, -1, 0, nullptr);
+}
+
+void engine::q4_forward_impl(int mode, int n_tok, bool with_head, int pp_stage, int pp_split,
+                             const step_info * inf_arg) {
     kv_scope kv_scope_(kv_k_, kv_v_);
+    const bool pp = pp_stage >= 0;
+    const int pp_my_dev = pp ? (pp_stage == 0 ? 0 : 1) : -1;
     if (mode == 0) {
         q4x_.q4_dec_step_++;
     }
@@ -1529,7 +1806,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             d_info->pc_row_slot[t] = (t + 1 < q4x_.q4_verify_n_) ? t : -1;
         }
     }
-    const step_info * inf = d_info;
+    const step_info * inf = inf_arg ? inf_arg : d_info;
     const int hc = q4_hp(hp).hc_mult;
     const int hc_dim = hc * hp.n_embd;
     const int n_embd = hp.n_embd;
@@ -1551,15 +1828,19 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
     // the replays instead.
     const bool cap = q4_dec_band_;
     const md_phase * cap_ph = cap ? &q4_dec_phases_[(size_t)q4_dec_phase_] : nullptr;
-    const bool cap_embed = !cap || cap_ph->embed;
-    const int il_begin = cap ? cap_ph->l0 : 0;
-    const int il_end = cap ? cap_ph->l1 : hp.n_layer;
+    const bool cap_embed = (!cap || cap_ph->embed) && !(pp && pp_stage != 0);
+    const int il_begin = cap ? cap_ph->l0 : (pp ? (pp_stage == 0 ? 0 : pp_split) : 0);
+    const int il_end = cap ? cap_ph->l1 : (pp ? (pp_stage == 0 ? pp_split : hp.n_layer) : hp.n_layer);
     auto is_cpu = [&](int d) { return multi ? (dev_kind_[(size_t)d] == 1) : cpu_mode; };
     auto DQ = [&](int d) -> sycl::queue & { return dev_queue(d); };
     auto BE = [&](int d) -> compute_backend & { return multi ? *backends_[(size_t)d] : *be; };
     auto buf = [&](int d) -> qwen4exp_state::q4_bufs & { return q4x_.q4b_[(size_t)d]; };
     auto restore_res_ptrs = [&]() {
-        for (auto & bb : q4x_.q4b_) {
+        for (size_t di = 0; di < q4x_.q4b_.size(); di++) {
+            if (pp && (int)di != pp_my_dev) {
+                continue;
+            }
+            auto & bb = q4x_.q4b_[di];
             if (bb.res_swapped) {
                 std::swap(bb.res, bb.res_alt);
                 bb.res_swapped = false;
@@ -1574,7 +1855,13 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
     // keeps each card's workaround.
     const int q4_gs_nd = multi ? (int)backends_.size() : 1;
     const std::vector<char> & q4_gs_on = q4x_.q4_gs_on_;
-    std::fill(q4x_.q4_hc_q_ready_.begin(), q4x_.q4_hc_q_ready_.end(), 0);
+    if (pp) {
+        if (pp_my_dev >= 0 && (size_t)pp_my_dev < q4x_.q4_hc_q_ready_.size()) {
+            q4x_.q4_hc_q_ready_[(size_t)pp_my_dev] = 0;
+        }
+    } else {
+        std::fill(q4x_.q4_hc_q_ready_.begin(), q4x_.q4_hc_q_ready_.end(), 0);
+    }
     auto gs_on_for = [&](int d) { return d >= 0 && d < q4_gs_nd && q4_gs_on[(size_t)d] != 0; };
     // Device mirror of the step_info: the mixer/GDN/attention kernels read
     // their per-token metadata (pos/slot/tpb/active) once per work-group;
@@ -1587,6 +1874,9 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
     const std::vector<char> & q4_gdnpre_on = q4x_.q4_gdnpre_on_;
     const std::vector<char> & q4_hcq_on = q4x_.q4_hcq_on_;
     for (int d = 0; d < q4_gs_nd; d++) {
+        if (pp && d != pp_my_dev) {
+            continue;
+        }
         if (q4_info_on[(size_t)d] && !is_cpu(d) && (!cap || (cap_ph && cap_ph->dev == d))
             && (size_t)d < q4x_.q4b_.size() && q4x_.q4b_[(size_t)d].info_dev) {
             dev_queue(d).memcpy(q4x_.q4b_[(size_t)d].info_dev, inf, sizeof(step_info));
@@ -2368,7 +2658,8 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
     double t_xc = 0, t_head = 0, t_emb = 0, t_cpu_rest = 0;
     int n_gdn_l = 0, n_attn_l = 0;
     static const bool q4time = si::env::flag("PF_Q4_TIME");
-    static const bool qsatime = si::env::flag("PF_QSA_TIME");
+    static const bool qsatime_env = si::env::flag("PF_QSA_TIME");
+    const bool qsatime = qsatime_env && !pp;
     // PF_Q4_STEP_TIME: split the decode wall into host submission (from the
     // forward entry to the last enqueue, before the QSA-flush wait and the final
     // drain) and total.  A graph can only recover the submission half, so this
@@ -2387,8 +2678,10 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
     // this one is taken after the final synchronise.
     const double t_wall0 = qsatime ? now_ms() : 0.0;
     double t_qsa = 0.0;
-    q4x_.qsa.copy_ms = q4x_.qsa.gemv_ms = q4x_.qsa.upd_ms = q4x_.qsa.sel_ms = q4x_.qsa.attn_ms = 0.0;
-    q4x_.qsa.rows = q4x_.qsa.nsel = 0;
+    if (!pp) {
+        q4x_.qsa.copy_ms = q4x_.qsa.gemv_ms = q4x_.qsa.upd_ms = q4x_.qsa.sel_ms = q4x_.qsa.attn_ms = 0.0;
+        q4x_.qsa.rows = q4x_.qsa.nsel = 0;
+    }
     // PF_Q4_UPSTAT: the upload split for this forward (host copy into the
     // staging ring, device-copy enqueues, ring-slot waits, bytes).
     const bool upstat = si::env::flag("PF_Q4_UPSTAT");
@@ -3386,15 +3679,22 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
     // In a recorded phase the layer loop is one contiguous device run, so
     // start `cur_dev` at that run's device and the in-loop handoff never fires
     // (the replay path performs it between graphs).
-    int cur_dev = (cap && il_begin < hp.n_layer) ? (multi ? layer_dev_[(size_t)il_begin] : 0) : d0;
+    int cur_dev = ((cap || pp) && il_begin < hp.n_layer) ? (multi ? layer_dev_[(size_t)il_begin] : 0) : d0;
     // Global attention-layer index of the first layer this call walks.  A
-    // recorded phase that starts mid-stack must address its own KV slices and
-    // QSA cache entries: leaving it at 0 sent dev1's attention layers to dev0's
-    // KV pointers (wrong output, and a slow cross-device read on the split).
+    // recorded phase or a pipeline stage that starts mid-stack must address
+    // its own KV slices and QSA cache entries: leaving it at 0 sent dev1's
+    // attention layers to dev0's KV pointers (wrong output, slow read).
     int attn_idx = 0;
-    if (cap) {
+    if (cap || pp) {
         for (int il = 0; il < il_begin; il++) {
             attn_idx += hp.is_recr(il) ? 0 : 1;
+        }
+    }
+    const int attn_lo = attn_idx;
+    int attn_hi = attn_lo;
+    if (cap || pp) {
+        for (int il = il_begin; il < il_end; il++) {
+            attn_hi += hp.is_recr(il) ? 0 : 1;
         }
     }
     bool carry_xn = false;
@@ -3457,7 +3757,7 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             // The 16-gram gather is host work; a recorded phase skips it and
             // the per-step prologue fills q4_ple_emb_ before the replay.
             if (!cap) {
-                q4_ple_gather(dev, n_tok, mode);
+                q4_ple_gather(dev, n_tok, mode, inf);
                 pl_g0 = plef ? now_ms() : 0.0;
             }
             dbg_stats("ple_emb", dev, q4x_.q4_ple_emb_, (size_t)n_tok * n_embd, 0);
@@ -6128,7 +6428,9 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
         q4_hc_combine_norm_launch(DQ(p.dev), pb.res, p.block, p.inject, p.norm, pb.xn, n_tok, n_embd, hc,
                                   hp.rms_eps);
     }
-    q4x_.q4_hotchk_done_ = true;
+    if (!pp) {
+        q4x_.q4_hotchk_done_ = true;
+    }
     if (pf_layers && si::env::flag("PF_Q4_PF_STATS")) {
         si::logf(
                 "[q4pf] mode=%d n=%d layers=%d act=%d batches=%d upload=%.1f MiB (%.2f s at 2 GB/s)\n", mode, n_tok,
@@ -6224,7 +6526,9 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             // Apply any deferred QSA update before the chunk's device work is
             // drained: the copies were enqueued inside the layer loop, so their
             // event waits return without waiting for the tail of the chunk.
-            if (qsatime) {
+            if (pp) {
+                qsa_flush_range(attn_lo, attn_hi);
+            } else if (qsatime) {
                 t_qsa += qsa_flush();
             } else {
                 qsa_flush();
@@ -6233,8 +6537,11 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
             // still be in flight; the next chunk reuses the host staging ring
             // and the same USM buffers.  Wait, or the driver sees an overwritten
             // copy source (and the second prefill chunk dies inside
-            // urEnqueueUSMMemcpy).
-            if (multi) {
+            // urEnqueueUSMMemcpy).  A pipeline stage only drains its own card:
+            // the other card is running the other stage concurrently.
+            if (pp) {
+                DQ(pp_my_dev).wait();
+            } else if (multi) {
                 sync_all();
             } else {
                 be_of(0).synchronize();
@@ -6503,7 +6810,9 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
         // The deferred QSA update's copies precede the head in the in-order
         // queue, so its event wait returns while the head still runs; the
         // indexer projection and the mirror update then overlap the head.
-        if (qsatime) {
+        if (pp) {
+            qsa_flush_range(attn_lo, attn_hi);
+        } else if (qsatime) {
             t_qsa += qsa_flush();
         } else {
             qsa_flush();

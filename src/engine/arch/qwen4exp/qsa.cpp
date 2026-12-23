@@ -350,7 +350,8 @@ void engine::qsa_early_indexer(int a, const layer_t & L, int dev, int mode, int 
         qsa_idx_dev_ensure(dev, n_tok);
         qsa_state::idx_dev_buf_t & b = q4x_.qsa.idx_dev_buf[(size_t)dev];
         sycl::queue & q = dev_queue(dev);
-        static const bool sel_time = si::env::flag("PF_QSA_SEL_TIME");
+        static const bool sel_time_env = si::env::flag("PF_QSA_SEL_TIME");
+        const bool sel_time = sel_time_env && !q4x_.qsa.pp_mode;
         if (sel_time) {
             q.wait(); // drain the prior layer so the chain timing is its own device span
         }
@@ -728,7 +729,8 @@ void engine::qsa_apply_update(int a, const layer_t & L, int n_tok, const int * p
     const int id = q4_hp(hp).idx_head_dim, inh = q4_hp(hp).idx_n_head;
     const int n_embd = hp.n_embd;
     const int kp = qsa_pool_div(hp);
-    static const bool qtime = si::env::flag("PF_QSA_TIME");
+    static const bool qtime_env = si::env::flag("PF_QSA_TIME");
+    const bool qtime = qtime_env && !q4x_.qsa.pp_mode;
     double q_t0 = qtime ? qsa_now_ms() : 0.0;
 
     // Indexer projections (BF16 weights, host GEMV) for the whole batch.  The
@@ -739,8 +741,10 @@ void engine::qsa_apply_update(int a, const layer_t & L, int n_tok, const int * p
     // token's q is never scored, and the next token computes its own.
     // PF_QSA_IDX_DEV instead supplies iq (already normed+RoPEd) and the raw ik
     // from the device; the ring/pool/mirror update below is unchanged.
-    std::vector<float> & iq = q4x_.qsa.iq_scratch_;
-    std::vector<float> & ik = q4x_.qsa.ik_scratch_;
+    // Per-thread scratch: qsa_flush_range can run for the two prefill stages
+    // concurrently (disjoint layers), and the serial path never shared it.
+    static thread_local std::vector<float> iq;
+    static thread_local std::vector<float> ik;
     if (with_q && !iq_pre) {
         iq.resize((size_t)n_tok * (size_t)inh * (size_t)id);
     }
@@ -1075,13 +1079,29 @@ void engine::qsa_selftest_restore() {
 // event waits return once the copies are done, so the host work runs while the
 // device is still busy.
 double engine::qsa_flush() {
+    return qsa_flush_range(0, (int)q4x_.qsa.pending.size());
+}
+
+double engine::qsa_flush_layer(int a) {
+    return qsa_flush_range(a, a + 1);
+}
+
+double engine::qsa_flush_range(int a_lo, int a_hi) {
     if (!q4x_.qsa.on || q4x_.qsa.pending.empty()) {
         return 0.0;
     }
-    static const bool qtime = si::env::flag("PF_QSA_TIME");
+    const int n_layers = (int)q4x_.qsa.pending.size();
+    a_lo = a_lo < 0 ? 0 : a_lo;
+    a_hi = a_hi > n_layers ? n_layers : a_hi;
+    if (a_lo >= a_hi) {
+        return 0.0;
+    }
+    static const bool qtime_env = si::env::flag("PF_QSA_TIME");
+    const bool qtime = qtime_env && !q4x_.qsa.pp_mode;
     const double t0 = qtime ? qsa_now_ms() : 0.0;
     bool any = false;
-    for (auto & p : q4x_.qsa.pending) {
+    for (int i = a_lo; i < a_hi; i++) {
+        auto & p = q4x_.qsa.pending[(size_t)i];
         if (p.active) {
             any = true;
             if (p.has_ev) {
@@ -1098,7 +1118,8 @@ double engine::qsa_flush() {
     }
     int nact = 0;
     bool par_ok = true;
-    for (auto & p : q4x_.qsa.pending) {
+    for (int i = a_lo; i < a_hi; i++) {
+        auto & p = q4x_.qsa.pending[(size_t)i];
         if (!p.active) {
             continue;
         }
@@ -1115,7 +1136,7 @@ double engine::qsa_flush() {
     if (par_ok && nthr > 1) {
         std::vector<int> ai;
         ai.reserve((size_t)nact);
-        for (int i = 0; i < (int)q4x_.qsa.pending.size(); i++) {
+        for (int i = a_lo; i < a_hi; i++) {
             if (q4x_.qsa.pending[(size_t)i].active) {
                 ai.push_back(i);
             }
@@ -1142,7 +1163,8 @@ double engine::qsa_flush() {
         }
         return qtime ? qsa_now_ms() - t0 : 0.0;
     }
-    for (auto & p : q4x_.qsa.pending) {
+    for (int i = a_lo; i < a_hi; i++) {
+        auto & p = q4x_.qsa.pending[(size_t)i];
         if (!p.active) {
             continue;
         }
@@ -1964,7 +1986,8 @@ bool engine::qsa_attention(int a, const layer_t & L, int dev, int n_tok, const s
     };
 
     static const bool qdbg = std::getenv("PF_Q4_QSADBG") != nullptr;
-    static const bool qtime = si::env::flag("PF_QSA_TIME");
+    static const bool qtime_env = si::env::flag("PF_QSA_TIME");
+    const bool qtime = qtime_env && !q4x_.qsa.pp_mode;
     double q_t0 = qtime ? qsa_now_ms() : 0.0;
     if (qdbg) {
         si::logf("[qsa] enter a=%d n_tok=%d pos0=%d tpb=%d rows=%d\n", a, n_tok, inf->pos[0], inf->tpb,
@@ -1977,8 +2000,8 @@ bool engine::qsa_attention(int a, const layer_t & L, int dev, int n_tok, const s
     // sparse attention, so its copy is skipped while the selector is
     // dense-equivalent.
     bool need = false;
-    std::vector<int> & posv = q4x_.qsa.pos_scratch_;
-    std::vector<int> & slotv = q4x_.qsa.slot_scratch_;
+    static thread_local std::vector<int> posv;
+    static thread_local std::vector<int> slotv;
     posv.resize((size_t)n_tok);
     slotv.resize((size_t)n_tok);
     for (int i = 0; i < n_tok; i++) {
@@ -2177,7 +2200,11 @@ bool engine::qsa_attention(int a, const layer_t & L, int dev, int n_tok, const s
             //    per-layer f16 pools are ~42 MB/card and do not fit, so the host
             //    keeps the pool authoritative and stages the current layer's
             //    pool to one device buffer.
-            qsa_flush();
+            if (q4x_.qsa.pp_mode) {
+                qsa_flush_layer(a);
+            } else {
+                qsa_flush();
+            }
             const int n_pool_vis = (pos0 + n_tok) / kp;
             // Rows with pool count <= n_pool_max are dense-equivalent (topk
             // selects every key without reading scores); skip scoring them.
@@ -2194,7 +2221,8 @@ bool engine::qsa_attention(int a, const layer_t & L, int dev, int n_tok, const s
             sycl::queue & q = dev_queue(dev);
             const int qn = inh * id;
             const int qstride = nh * 2 * hd;
-            static const bool pfsync = si::env::flag("PF_QSA_PF_SYNC");
+            static const bool pfsync_env = si::env::flag("PF_QSA_PF_SYNC");
+            const bool pfsync = pfsync_env && !q4x_.qsa.pp_mode;
             auto phase = [&](double & acc, auto && fn) {
                 const double t0 = (qtime || pfsync) ? qsa_now_ms() : 0.0;
                 fn();
@@ -2364,7 +2392,13 @@ bool engine::qsa_attention(int a, const layer_t & L, int dev, int n_tok, const s
 
     // The sparse path runs inline and reads the mirror: apply any update a
     // preceding dense chunk deferred before the selector sees the pool.
-    qsa_flush();
+    // In the two-stage prefill pipeline only this layer's pending belongs to
+    // this stage's device/thread; the serial path keeps the full flush.
+    if (q4x_.qsa.pp_mode) {
+        qsa_flush_layer(a);
+    } else {
+        qsa_flush();
+    }
     // PF_QSA_PF_SEL_DEV: if the device prefill advanced this slot's pool, bring
     // it back before the host update/selector reads it (idempotent: the first
     // row of a slot clears `ready`).  Rows of a chunk are in ascending order,

@@ -704,6 +704,10 @@ struct engine {
     // attention reads only this buffer, so no per-slot K/V mirror is kept.
     void qsa_gather_positions(int a, int slot, const int32_t * pos, int npos);
     double qsa_flush();
+    // PF_Q4_PP: range-scoped flushes so the two pipeline stages never touch
+    // each other's pending QSA layers; qsa_flush_layer(a) covers layer a.
+    double qsa_flush_range(int a_lo, int a_hi);
+    double qsa_flush_layer(int a);
     // A slot is about to be handed to a new sequence (or the engine is being
     // reset): drop its host mirror/pool/ring and any deferred update that names
     // it.  `slot < 0` resets every slot.  No-op when QSA is off.
@@ -735,6 +739,12 @@ struct engine {
     // mode 0 = decode (n_rows sequences, one token each), mode 2 = prefill
     // (one sequence, n_tok tokens laid out in kMaxT-wide rows)
     void q4_forward(int mode, int n_tok, bool with_head);
+    // PF_Q4_PP stage entry: pp_stage 0 = embed + layers [0, split),
+    // pp_stage 1 = layers [split, n_layer) (+ head when with_head is set);
+    // inf_arg is the per-chunk step_info (stage 0 and stage 1 of the same
+    // chunk share it; the next chunk uses the other parity buffer).
+    void q4_forward_impl(int mode, int n_tok, bool with_head, int pp_stage, int pp_split,
+                         const step_info * inf_arg);
     // Routed-expert gate/up and down dispatch (arch/qwen4exp/expert.cpp).
     void q4_moe_gate_up(const q4_expert_ctx & c, const q4_moe_plan & p, const int32_t * smap,
                         bool * h_quantized = nullptr, bool * h_in_csr = nullptr);
@@ -1473,7 +1483,7 @@ private:
     void q4_replay_decode_graphs(int n_tok);
     void q4_dec_prologue(int n_tok);
     void q4_dec_epilogue(int n_tok);
-    void q4_ple_gather(int dev, int n_tok, int mode);
+    void q4_ple_gather(int dev, int n_tok, int mode, const step_info * inf_override = nullptr);
     void q4_ple_commit(int n_tok);
     void q4_handoff_res(int from, int to, int n_tok);
 
