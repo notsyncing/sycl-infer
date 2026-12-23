@@ -1953,3 +1953,32 @@ capture/commit ordering and arbitrary stage/card count.
   1.008 -> 0.844 s (24 tokens, -16%), steady step ~25.2 -> 18.7 ms; warm
   OS-cache path essentially unchanged (0.10 -> 0.13 ms). `bank.cpp` reserves
   VRAM for MTP draft/verify when MTP is on.
+
+### 5.12 Decode/MTP audit and fixes (2026-12-23)
+
+- **Decode profile (short context, warm):** ~17-19 ms/token (~54-58 tps);
+  HC ~4.0-4.4 ms (cooperative `hc_coop` already fuses down/up/mix/inject),
+  GDN ~5.3 ms (state is fp32: 32*128*128 floats = 2 MiB/layer, 60 MiB total;
+  recurrence core ~1.0 ms, projections already fused), MoE ~4-6 ms (router/
+  shared fusion, u4/cb4 gate+up+SiLU+quant one launch, fused down+weighted
+  reduce; no per-expert launches), attention/QSA ~2.6 ms, head ~1.0 ms,
+  PLE ~0.3-1.2 ms. 64-WG HC and fp16 GDN-state experiments did not pay off.
+  A770 `decode.gdn_conv_persist_wgs` 64 -> **128** is bit-identical and
+  ~0.10 ms/token (~0.5%) faster; default profile and test updated.
+  Grouped-int4 crossbar packing would cut dense weight bytes ~47% but needs
+  re-quantisation from source Q4_K and a second store for prefill (VRAM tight);
+  deferred.
+- **MTP audit (prompt992, max64):** Verify M=5 already uses single-weight-read
+  M-row kernels (`q4_verify_i8_gemv_launch`, fused shared/verify/GDN kernels,
+  split `i8_grp_gemv_rows_multi_launch` head), not looped M=1 GEMV/oneDNN.
+  VBENCH M=5 29.30 ms vs M=1 22.78 ms (+6.5 ms, mostly routed experts);
+  phases at n=5: dense ~18.6, routed/shared/router ~15.5, head 1.47 ms;
+  4 draft steps 12.0 ms.  Root cause of bundled MTP acceptance 0 was the Q5_K
+  draft path treating type 13 as F32 and Q8_0 expert kernels on Q5_K; fixed
+  with `gemv_group` + `q4_hc_mix` and type gating -> bundled acceptance
+  2.15/4; Q8_0 sidecar 3.64/4 gives **111.9 tok/s (2.03x plain 55.1 tok/s)**.
+  `PF_QSA_VFY_DIRECT=1`: verify rows skip dense-masked XMX for direct
+  selected-key attention; depth-3098 verify 50.12 -> **35.98 ms (-28%)**,
+  cycle 60.42 -> 46.24 ms, 16-token output identical to baseline; GDN verify
+  weight-scale staging via SLM is bit-exact.  PLE overlap (<=0.5-2.5 ms) and
+  grouped-int4 (could save ~18% of Q5_K down stream) are low-ROI for now.
