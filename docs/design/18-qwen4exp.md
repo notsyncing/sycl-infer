@@ -794,11 +794,22 @@ KV), `--max-slots 1`, the full 40/40-layer raw expert bank resident, and
 declines the u4 gate/up bank because its ~1.0 GiB extra does not fit beside
 the KV and QSA scratch.  QSA decode selector/attention buffers are allocated
 before the expert bank is sized (allocating them after bank sizing OOMs at
-long context).  MTP does not fit at 1M (the draft device/ring and verify
-buffers do not fit with the full-context KV/QSA/raw bank); the model runs
-plain decode there.  The full 1M prefill is on exact per-token KV, not a
-pooled approximation; pooled main K/V was measured to lose request facts and
-was removed.
+long context).  The split LM head and model-owned MTP draft state are now
+prewarmed **before** the bank is sized so the bank sees their real footprint.
+If the selected/auto KV type (including explicit `--kv-type f32/bf16/f16`)
+leaves too little room for the full bank plus draft, `kv_downgrade_for_mtp()`
+steps K/V down (f32 -> f16 -> i8 -> i4, bf16 -> i8) before bank allocation,
+rebuilding the still-unused KV pool and updating device/PC byte accounting
+(`[kv] MTP memory adaptation ...`; `PF_KV_MTP_ADAPT=0` disables).  At i4 (1M
+context) nothing lower exists: the draft is freed and the model runs plain
+decode with the full bank instead of failing the MTP prewarm.  MTP block
+planning allocates only prompt blocks up front and grows the table per verify
+cycle via `ensure_block_headroom(pos, k+1)` (capped at `max_seq-k-1`), so a
+near-limit prompt no longer over-reserves prompt+max_tokens+k+slack; prompt
+block exhaustion releases partial blocks and retries once after the same KV
+downgrade.  The full 1M prefill is on exact per-token KV, not a pooled
+approximation; pooled main K/V was measured to lose request facts and was
+removed.
 
 ### 6.2 Long-context QSA measurements
 
@@ -1154,8 +1165,14 @@ direct path depth3098 50.12→35.98 ms.  MTP CLI direct path does not enter
 scheduler prefix-cache admission/capture; PC on/off use the same engine path
 in those cells.  Verify buffers at k=4 are 265.3 MiB; draft+verify device
 state is ~1144-1151 MiB sidecar / ~862-983 MiB bundled; snapshot history stores
-n-1 GDN rows, ring growth ~2 KB/position.  A key change or allocation failure
-falls back to plain decode with one log line.
+n-1 GDN rows, ring growth ~2 KB/position.  Startup prewarm runs before the
+bank is sized; an OOM/full-bank shortfall steps KV down before bank allocation
+(updating pool/accounting/PC blob budget), and blocks are grown per verify
+cycle with `ensure_block_headroom`; partial prompt-block allocation is
+released and retried once after the same downgrade.  A key change,
+non-memory init failure, or lowest-tier allocation failure falls back to plain
+decode with one log line; all blocks release through the `block_guard` on every
+return (64k repeat-2 leak fixed).
 
 ## 8. Flags
 
@@ -1236,6 +1253,7 @@ meaningful value reads the raw env with a `-1` sentinel.
 | `--mtp N`, `PF_Q4_MTP_DRAFT=1`, `PF_Q4_MTP_DRAFT_FILE=<sidecar>`, `PF_Q4_MTP_K=N` | off / 4 | opt-in model-owned MTP, sidecar selection, override draft count |
 | `PF_Q4_MTP_QSA=1/0`, `PF_Q4_NOQSA=1` | dense <=2048, QSA above | force QSA / dense for an MTP run |
 | `PF_Q4_MTP_GPU_DEV=1`, `PF_Q4_MTP_CACHE=1`, `PF_Q4_MTP_CAP=0` | device 1, cached, dynamic | draft device, cross-request cache, ring ceiling (0 = grow on demand) |
+| `PF_KV_MTP_ADAPT=0` | on | startup MTP OOM/full-bank fallback may step KV down (f32/bf16/f16 -> i8 -> i4); `0` keeps selected type |
 | `PF_Q4_MTP_CHAIN=0`, `PF_Q4_MTP_CHAIN_GRAPH=0` | on | direct device-input draft chain / no draft command graph |
 | `PF_Q4_MTP_CHUNKED_PREFILL=0`, `PF_Q4_MTP_COMMIT_BATCH=16`, `PF_Q4_MTP_BIG_BATCH=0`, `PF_Q4_MTP_EH_SHARED=0`, `PF_Q4_MTP_COMMIT_PIPE=0` | on / 16 / on / 1 / on | prompt residual capture via chunked prefill, batched staging controls, compact shared-embedding staging, pipelined commits |
 | `PF_Q4_MTP_I8GEMV=0`, `PF_Q4_MTP_Q8MOE=0`, `PF_Q4_MTP_EH_FUSE=0`, `PF_Q4_MTP_ROUTER_FUSE=0`, `PF_Q4_MTP_HC_FUSE=0` | 1 | draft grouped-int8 dense/raw map, Q8_0 routed dp4a, eh_proj fusion, router/shared fusion, HC fusion |
