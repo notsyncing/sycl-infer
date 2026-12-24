@@ -551,6 +551,19 @@ authoritative.
   Grouped-int4 would halve dense grouped-int8 bytes but needs a new kernel +
   source Q4 re-quant; current active weights are dominated by already-4-bit
   experts and dense prefill needs int8 XMX.
+* **Prefix-cache capture must keep the fast device path.** Forcing the host
+  QSA prefill selector and host PLE epilogue whenever `pc_active` was set made
+  128k PC-on cold prefill 1023 tok/s / 124 s vs PC-off 2726 tok/s / 46.9 s;
+  every long prompt also captured 123 boundaries into 8 slots (115 state
+  evictions), repeating O(depth) pool copies.  Fix: run the device selector/PLE
+  during PC capture, snapshot device pools/rings asynchronously to pinned
+  buffers at retained boundaries, and keep only the latest `pc_max_states` grid
+  boundaries.  PC-on cold prefill is now 4k ~1680, 64k ~3219, 128k ~2715 tok/s
+  (vs PC-off 1495/3205/2738 in the same cold-cell comparison; within variance
+  for 64k/128k), 128k warm hit resumes 125,952 tokens in ~1.1 s wall; state
+  evictions drop 115 -> 0.  PC-off is diagnostic only, never an official table
+  condition.
+
 * **PLE and memory.** Cold PLE 16-gram misses were serial mmap page faults
   (~7.8 ms/token, 30% of a cold decode step); `PF_Q4_PLE_PREAD=1` (default)
   uses `mincore` + parallel pread into host buffers then the original in-order
