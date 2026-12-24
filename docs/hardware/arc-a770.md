@@ -416,6 +416,23 @@ Neutral / negative (keep off unless a new measurement overrides):
   2.15/4, 69.8 tok/s (bundled draft staging still slower).  Verify M=5 is
   already single-weight-read M-row kernels (VBENCH 29.30 vs M=1 22.78 ms, the
   +6.5 ms mostly routed experts); do not expect a 5× M=1 GEMV fallback.
+* **MTP sidecar selection and prompt path (2026-12).** `--mtp` now auto-scans
+  the trunk directory for `mtp*.gguf` and prefers Q8_0; `PF_Q4_MTP_DRAFT_FILE`
+  implies MTP, and an explicit bad file errors while a bad auto candidate
+  falls back to the bundled `blk.40` NextN.  The old chunked prompt capture
+  read `q4b_[0].res`, which after the head-single optimization held only the
+  last row; `q4_prefill_text_capture` now copies every chunk's final-layer HC
+  residual from the last device into a pinned buffer (64k stage 51.6 s ->
+  2.86 s, prompt992 sidecar acceptance 3.78/cycle, cycle-only 114.8 tok/s and
+  decode incl stage 109.2 tok/s).  Model-owned MTP prompt prefill is allowed
+  through the two-stage PP pipeline; verify stays serial.  Draft state and
+  split head are prewarmed before the down-int8 store (blanket MTP reserve
+  removed, default 0) and the extra paged KV slice is only for generic
+  `spec.mtp`; `q4_mtp_generate` now retires its paged blocks with a RAII
+  `pc_retire` guard, fixing the 64k repeat-2 `out of KV blocks` leak.  Bundled
+  Q5_K draft dense weights are converted once to grouped-int8 (HC inject to
+  F32), removing the 307 ms/51.6 s raw staging path; draft attention uses the
+  device decode split schedule (draft step ~6-9 ms vs 9-13 ms).
 * **Head split across both cards** is mandatory for the verify readout when
   the decode head split is ready; local partial argmaxes are merged on the
   host with the lowest-index tie rule.  `PF_Q4_MTP_HEAD_SPLIT=0` keeps the

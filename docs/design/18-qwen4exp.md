@@ -958,6 +958,18 @@ diverges from the reference beyond 2048 keys.
 
 ### 7.2 Draft state, cache, graph and staging
 
+* **Sidecar selection, prewarm and memory.** `PF_Q4_MTP_DRAFT_FILE` now
+  implies MTP requested; with `--mtp` / `PF_Q4_MTP_DRAFT=1` and no explicit
+  file, the loader scans the trunk directory for `mtp*.gguf`, prefers Q8_0,
+  validates geometry, and falls back to the bundled `blk.<n>.nextn.*` if an
+  auto candidate is bad (an explicit file still errors).  The split LM head
+  and cached draft/verify state are prewarmed before `q4_build_down_i8()` so
+  the down-int8 store sees their real footprint; `PF_Q4_MTP_MEM_RESERVE_MB`
+  defaults to **0** (A/B only).  The generic extra paged KV slice is allocated
+  only for generic `spec.mtp`, not model-owned qwen4exp MTP (KV stays
+  20 KB/token).  `q4_mtp_generate` owns its paged blocks through an RAII
+  `pc_retire(0, blocks)` guard on every return/exception (fixing the 64k
+  repeat-2 `out of KV blocks` leak).
 * **Cached GPU draft state.** The sidecar/trunk draft block is uploaded once
   to the draft device (`PF_Q4_MTP_GPU_DEV`, default 1) and cached across
   `generate_spec` calls in `qwen4exp_state::q4_mtp_gpu` (`PF_Q4_MTP_CACHE=1`).
@@ -989,11 +1001,16 @@ diverges from the reference beyond 2048 keys.
   H2D seed for the next cycle is waited before replay because graph replay
   does not inherit the prior queue copy's dependency (`ev1.wait()`).
   Per-cycle residual staging falls from 0.33 to 0.06 ms.
-* **Draft dense weights and fusions.** The Q8_0 sidecar's dense matrices
+* **Draft dense weights and fusions.** Sidecar Q8_0 dense matrices
   (`wq/wk/wv/wo`, shared expert gate/up/down, HC down/up, `eh_proj`,
-  `hc_head` down/up) are uploaded as grouped-int8 planes (`w8` row-major int8
-  + g-major f16 `wsc`; `PF_Q4_MTP_I8GEMV=1`), with only activation quantisation
-  at the trunk's 32-group rule; routed experts stay raw Q8_0.  `eh_proj` is
+  `hc_head` down/up) are uploaded losslessly as grouped-int8 planes (`w8`
+  row-major int8 + g-major f16 `wsc`; `PF_Q4_MTP_I8GEMV=1`); bundled Q5_K
+  dense planes are dequantised/re-quantised once to the same layout
+  (`mtp_convert_i8`), and the Q5_K HC inject slice becomes a 128 KB F32 plane.
+  Activation quantisation follows the trunk 32-group rule; routed experts stay
+  raw Q8_0.  Draft dense attention now uses the device decode occupancy
+  schedule (`decode.attn_nsp_depth`, floor 16, cap 64) instead of
+  `(nkv+511)/512`, cutting draft steps from ~9-13 ms to ~6-9 ms.  `eh_proj` is
   the four HC streams as four segments of one `gemv_group`
   (`PF_Q4_MTP_EH_FUSE=1`) or `moe_actq_launch` + `i8_grp_gemv_rows_multi_launch`;
   q/k/v is one 3-segment fast launch; shared gate+up one 2-segment launch.
@@ -1005,11 +1022,14 @@ diverges from the reference beyond 2048 keys.
   `moe_down_q8_0_launch`, `PF_Q4_MTP_Q8MOE=1`); CSR is one
   `moe_csr_build_launch`.  The draft runs at ~530 tok/s (~1.9 ms per draft
   step).
-* **Prompt prefill and draft staging.** The prompt is prefilled by the
-  model's own chunked prefill (`PF_Q4_MTP_CHUNKED_PREFILL=1`; mode-2 multiples
-  of `kMaxT` plus a mode-1 tail, CH 1024) capturing each position's trunk HC
-  residual from `q4b_[0].res` (finite-checked; a non-finite residual falls
-  back to plain decode).  `PF_Q4_MTP_CHUNKED_PREFILL=0` restores the old
+* **Prompt prefill and draft staging.** The prompt is prefilled through
+  `q4_prefill_text_capture`: every chunk copies its **final-layer HC residual**
+  from the last device buffer into a pinned staging buffer and then the host
+  matrix (the old `q4b_[0].res` path only had the last row after the head-single
+  optimization, collapsing prefix acceptance).  The whole prompt is passed at
+  once so model-owned MTP prompt prefill can run the two-stage PP pipeline
+  (PP stage1 worker captures each chunk; verify remains serial).  Residuals are
+  finite-checked; non-finite falls back to plain decode.  `PF_Q4_MTP_CHUNKED_PREFILL=0` restores the old
   token-by-token capture (~53 tok/s) for A/B.  Draft prompt staging runs only
   the KV producer prefix (`eh_proj` + HC attention mixer + q/k/v +
   `qk_norm_rope`; no attention output/FFN/MoE/head).  Staging commits up to
@@ -1119,19 +1139,23 @@ code show first divergences at near ties: 512 dense k=4 idx 10 margin 0.219;
 `PF_Q4_MTP_SELFTEST` saves/restores trunk and QSA state so the plain reference
 starts from the same post-prefill state.
 
-Current measurements (2x A770 AOT `acm-g10`, oneDNN 2026.1, prompt992,
-max64, `PF_PREFIX_CACHE=0`, layer map `0-19/20-39`): plain decode 55.1 tok/s
-(18.14 ms/token); Q8_0 sidecar `--mtp 4` **111.9 tok/s** (3.64/4 accepted,
-2.03x plain); bundled NextN after the Q5_K draft fix **69.8 tok/s** (2.15/4,
-draft staging still slow).  Verify M=5 is ~29.3 ms (M=1 verify path 22.8 ms;
-dense ~18.6, routed/shared/router ~15.5, head 1.5, 4 draft steps ~12.0 ms).
-At depth3098 the verify forward/attention 50.12→35.98 ms with
-`PF_QSA_VFY_DIRECT=1`, but acceptance ~1.0 there so MTP is still slower than
-plain (23.1 vs ~46.5 tok/s).  Full depth/batch tables are in
-[`../PERFORMANCE.md`](../PERFORMANCE.md) §5.  Verify buffers at k=4 are
-265.3 MiB and total draft device state is ~1143-1151 MiB; snapshot history
-stores n-1 GDN rows, ring growth ~2 KB/position.  A key change or ring/verify
-allocation failure falls back to plain decode with one log line.
+Current measurements (2x A770 AOT `acm-g10`, oneDNN 2026.1, PC ON, 128
+generated greedy tokens; full tables in [`../PERFORMANCE.md`](../PERFORMANCE.md)
+§5.3): sidecar auto-detected, acceptance prompt-dependent (e.g. 512/prompt381
+~1.27/cycle, 4k/prompt3508 ~1.21-1.63, 4k/prompt992 **3.78**, 64k ~1.87).
+Prompt992 warm sidecar cycle-only **114.8 tok/s**, e2e decode incl stage
+**109.2 tok/s**; bundled after Q5_K draft conversion 82.7/80.4 tok/s at the
+same prompt.  At 512/4k/64k measured prose MTP is slower than plain decode
+(plain warm 58.6/53.6/53.0 tok/s vs sidecar 47/35/47 cycle-only; acceptance is
+prompt-dependent).  Verify M=5 already uses single-weight-read M-row kernels;
+VBENCH M=5 29.3 ms vs M=1 22.8 ms; 64k repeat-2 now completes after the block
+guard fix, with PP prompt prefill (~21-22 s vs 38-39 s before).  Verify QSA
+direct path depth3098 50.12→35.98 ms.  MTP CLI direct path does not enter
+scheduler prefix-cache admission/capture; PC on/off use the same engine path
+in those cells.  Verify buffers at k=4 are 265.3 MiB; draft+verify device
+state is ~1144-1151 MiB sidecar / ~862-983 MiB bundled; snapshot history stores
+n-1 GDN rows, ring growth ~2 KB/position.  A key change or allocation failure
+falls back to plain decode with one log line.
 
 ## 8. Flags
 
