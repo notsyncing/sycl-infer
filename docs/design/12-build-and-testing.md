@@ -234,6 +234,7 @@ icpx -fsycl -std=c++17 -O2 dev/<tool>.cpp -o dev/<tool> \
 | `test_27b_prefill` | **27B** | GPU | 27B 分卡 prefill 的接线/阈值排查（依次加长 prompt），带 `TEST_LAYER_MAP`/`TEST_DEVICE`/`TEST_FP32`/`TEST_KERNEL_BENCH`/`TEST_SKIP_DECODE`/`STOP_AFTER_LAYER` |
 | `test_decode_vs_prefill` | 0.8B | GPU | **单 token decode 与同序列重新 prefill 必须给出同一预测**；纯 prefill 的测试对解码路径是盲区，这个测试是唯一覆盖 |
 | `test_q4_pp` | **35B** | GPU | qwen4exp 两阶段 PP auto/serial、prefix-cache cold/hit/resume、slot reuse/多 slot、取消清理、fallback gate、PC off/chunk512；`TEST_Q4_PP_BIG=1` 跑 128k PC 验收 |
+| `test_q4_concurrent` | **35B** | GPU | qwen4exp 多行并发 decode（N=8/17/32）：slot/pos 隔离、输出移动、slot reuse、prefix-cache warm resume、长上下文 sparse decode、near-tie margin oracle |
 | `test_sched` | 0.8B | GPU | 调度器的 token 流路径（不走 HTTP）：贪心流、logprobs、`max_tokens`、取消、空 prompt、两个并发序列、prefill oracle，以及**20 行批量 decode 的"每一行都真被算了"判据**——一行若从未被写过，它的 logits 在两步之间**不会动**（`design/04-engine.md` §6.2 的静默漏算就是靠这条抓住的；该用例在旧引擎上亲眼失败过：16/20 行动了，死的那 4 行位移精确为 0） |
 | `test_pc_gpu` | 0.8B | GPU | 磁盘 spill + promote 往返，第二次相同 prompt 从磁盘恢复需与首次 logits 一致 |
 | `test_pc_ram_gpu` | 0.8B | GPU | VRAM→RAM→VRAM 往返；新引擎不得看到陈旧 RAM 条目 |

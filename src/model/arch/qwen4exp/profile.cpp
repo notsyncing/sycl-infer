@@ -18,8 +18,10 @@
 // key_length=128, top_k=2048 and
 // compress_ratios=4 (docs/design/18-qwen4exp.md's QSA table).  The policy and the
 // weight representation are the measured values in that document and AGENTS.md:
-// 1 decode row (2 rows = 0.85x, 208.1 vs 176.5 ms/step on 2x A770 at the 17500 MB
-// bank), whole-prompt server prefill (2.2x: 36.8-41.7 s vs 83.0-92.6 s on a
+// concurrent multi-row decode (max_decode_rows=0, min_decode_batch=3: on the
+// 35B 2 rows break even with two one-row graph steps while N=4/8/16/32 scale
+// aggregate tg 92/140/190/204 tok/s vs ~57 serialized with prefix cache on),
+// whole-prompt server prefill (2.2x: 36.8-41.7 s vs 83.0-92.6 s on a
 // 2412-token prompt), the qwen3vl vision tower (`clip.projector_type =
 // qwen3vl_merger`, projection_dim 2560 = text n_embd), the prefix cache with
 // PLE/QSA state in the checkpoint, the engram cache's 4096 MB default, and the
@@ -45,9 +47,10 @@ const model_profile kQwen4ExpProfile = {
         "Reference GGUF metadata: hyper_connection 4 streams (low_rank is a per-file fact: 320 for the "
         "104 GiB Qwen3.8-Flash-Next, 256 for Qwen4-35B-A3B), indexer 4 heads x 128, "
         "top_k 2048 over pools of 4. Policy and weight values measured in docs/design/18-qwen4exp.md "
-        "and AGENTS.md on 2x A770 (17500 MB bank, f16 KV): one decode row 0.85x for two, whole-prompt "
-        "prefill 2.2x, prefix cache with PLE/QSA checkpoints, the qwen3vl mmproj (projection_dim 2560), "
-        "4096 MB engram default, oneDNN int8 dense store shared by prefill and decode.",
+        "and AGENTS.md on 2x A770 (17500 MB bank, f16 KV): multi-row decode enabled with min batch 3 "
+        "(35B 2 rows break even, N=4/8/16/32 PC-on aggregate tg 92/140/190/204 vs ~57 serialized tok/s), "
+        "whole-prompt prefill 2.2x, prefix cache with PLE/QSA checkpoints, the qwen3vl mmproj "
+        "(projection_dim 2560), 4096 MB engram default, oneDNN int8 dense store shared by prefill and decode.",
 
     .fwd = model_profile::fwd_kind::hc_ple_qsa,
     .vision = model_profile::vision_kind::qwen3vl,
@@ -63,7 +66,8 @@ const model_profile kQwen4ExpProfile = {
     },
 
     .policy = {
-        .max_decode_rows = 1,
+        .max_decode_rows = 0, // engine ceiling (kMaxB): concurrent multi-row decode enabled
+        .min_decode_batch = 3, // 2 rows break even with the one-row graph; >=3 batches win
         .prefill = model_profile::prefill_kind::whole_prompt,
         // qwen4_prefill_common chunks internally at kMaxB*kMaxT (32*32).
         .prefill_chunk = 1024,
@@ -169,10 +173,13 @@ const model_profile kQwen4ExpProfile = {
             "architecture-owned NextN path (mtp_owned) is opt-in via --mtp on the CLI direct path: it "
             "runs the bundled blk.N block on the device (private KV ring), verifies k+1 positions with a "
             "batched forward and rolls the GDN/conv/PLE state back per token.  The verify needs dense "
-            "attention, so an --mtp run disables pooled/indexer QSA and pays the full paged KV.  Two "
-            "decode rows select about twice the distinct experts and batching measured 0.85x (208.1 vs "
-            "176.5 ms/step on 2x A770 at the 17500 MB bank), so the scheduler still decodes one row.  "
-            "The model-owned chunker carries the per-chunk M-RoPE/img_row a multimodal prompt needs.",
+            "attention, so an --mtp run disables pooled/indexer QSA and pays the full paged KV.  "
+            "The scheduler batches decode rows (max_decode_rows = 0) once at least three are ready "
+            "(min_decode_batch = 3): on the 35B two rows break even with two one-row graph steps "
+            "(35.8 vs 34.6 ms/step) while N=4/8/16/32 PC-on aggregate tg scale to 92/140/190/204 tok/s "
+            "against ~57 serialized; the direct M>1 forward uses nat_gemm for dense weights and device "
+            "PLE projections.  The model-owned chunker carries the per-chunk M-RoPE/img_row a "
+            "multimodal prompt needs.",
     },
 
     .moe = model_profile::moe_owner::runtime_bank,

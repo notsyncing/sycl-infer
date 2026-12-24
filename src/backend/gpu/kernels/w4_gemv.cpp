@@ -3503,6 +3503,13 @@ bool nat_gemm_launch(queue & q, int fmt, const void * w0, const void * w1, const
         return e ? atoi(e) : 1;
     }();
     const bool big_all = big_all_env == 1;
+    // nat_gemm_big only instantiates the tested M values {14,16,20,24,28,32};
+    // any other M > 13 would return from the dispatch without launching, and
+    // reporting success would skip the caller's fallback and leave the output
+    // unwritten.  Decline those shapes instead (caller falls back to oneDNN).
+    if (M > 13 && !(M == 14 || M == 16 || M == 20 || M == 24 || M == 28 || M == 32)) {
+        return false;
+    }
     // Without the knob, M > 13 has an instantiation only for u4 (fmt 0) and
     // grouped int8 (fmt 3): the big branch is a no-op for k5/cb4, so reporting
     // success would skip the caller's oneDNN fallback and leave the output

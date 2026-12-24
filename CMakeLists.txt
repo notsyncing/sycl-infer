@@ -963,6 +963,7 @@ si_add_test(test_sched   tests/engine/test_sched.cpp)
 si_add_test(test_capi_rpc tests/server/test_capi_rpc.cpp)
 target_include_directories(test_capi_rpc PRIVATE ${CMAKE_SOURCE_DIR}/research)
 si_add_test(test_q4_batch tests/engine/test_q4_batch.cpp)
+si_add_test(test_q4_concurrent tests/engine/test_q4_concurrent.cpp)
 si_add_test(test_q4_graph tests/engine/test_q4_graph.cpp)
 si_add_test(test_moe_dpas_ocl tests/backend/gpu/kernels/test_moe_dpas_ocl.cpp)
 si_add_test(test_inkling2_batch tests/engine/test_inkling2_batch.cpp)
@@ -1262,6 +1263,9 @@ foreach(name IN ITEMS test_ds41_ops test_gpu_stages test_gpu_vs_ref test_forward
                 ENVIRONMENT "PF_HEAD_U4=0;PF_MOE_DOWN_I8=0")
             add_test(NAME test_q4_pp COMMAND test_q4_pp "${SI_TEST_Q4_35B_MODEL}")
             set_tests_properties(test_q4_pp PROPERTIES LABELS "gpu;model-q4exp"
+                ENVIRONMENT "TEST_LAYER_MAP=0-19:gpu.0,20-39:gpu.1;PF_PREFIX_CACHE=1")
+            add_test(NAME test_q4_concurrent COMMAND test_q4_concurrent "${SI_TEST_Q4_35B_MODEL}")
+            set_tests_properties(test_q4_concurrent PROPERTIES LABELS "gpu;model-q4exp"
                 ENVIRONMENT "TEST_LAYER_MAP=0-19:gpu.0,20-39:gpu.1;PF_PREFIX_CACHE=1")
         endif()
         if(SI_TEST_INK_MODEL)

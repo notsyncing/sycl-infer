@@ -102,9 +102,16 @@ struct model_profile {
     // CLI flag still overrides them for an A/B.
     struct policy_t {
         // Rows one decode forward may carry.  0 = the engine ceiling (kMaxB).
-        // qwen4exp is 1: two rows select ~2x the distinct experts, so the
-        // routed weight read doubles and batching measured 0.85x.
+        // 0 = engine ceiling (concurrent rows enabled).  qwen4exp uses this
+        // with min_decode_batch=3.
         int max_decode_rows = 0;
+        // Minimum ready rows before the scheduler uses a multi-row decode
+        // forward.  Below this, rows decode one at a time (single-row recorded
+        // graph); 1 = always batch.  qwen4exp uses 3: a 2-row direct forward
+        // measured 35.8 ms/step against 34.6 ms for two single-row graph steps
+        // (generic multi-row kernels plus 2x expert sets break even), while
+        // N=4/N=8 aggregate tok/s scale 1.54x/2.5x over the serialized baseline.
+        int min_decode_batch = 1;
         prefill_kind prefill = prefill_kind::chunk32;
         // Cold prefill chunk stride in tokens for a model that chunks its own
         // prefill (0 = no fixed grid; the generic chunker picks by length).

@@ -568,6 +568,24 @@ authoritative.
   Grouped-int4 would halve dense grouped-int8 bytes but needs a new kernel +
   source Q4 re-quant; current active weights are dominated by already-4-bit
   experts and dense prefill needs int8 XMX.
+* **Concurrent decode (2026-12).** qwen4exp's old `max_decode_rows=1` was a
+  profile/scheduler policy, not a state-model limitation: per-row KV/state
+  paths already support distinct slots/positions.  With multi-row decode
+  enabled (`max_decode_rows=0`, `min_decode_batch=3`; dense M>1 uses
+  `nat_gemm` padded to 16/20/24/28/32 and device PLE projections instead of
+  oneDNN small-M), PC-on server aggregate tg scales 57 tok/s serialized ->
+  92/140/190/204 tok/s at N=4/8/16/32; N=8 same-binary speedup 2.06x wall /
+  2.49x tg.  Two rows still stay on the one-row recorded graph (35.8 vs
+  34.6 ms for two graph steps).  Multi-row sparse decode past `idx_top_k`
+  uses host selector/attention (correct, slower).
+* **MTP adaptive KV precision (2026-12).**  MTP draft/verify memory + full
+  bank can exceed device memory (e.g. explicit f32 KV at128k or 1M ctx);
+  startup prewarms split head + draft before bank sizing and steps the unused
+  KV pool down f32/bf16/f16 -> i8 -> i4, rebuilding pool/accounting/PC bytes
+  (`PF_KV_MTP_ADAPT=0` disables).  At i4 if even draft does not fit, draft is
+  freed and plain decode runs.  MTP blocks alloc prompt only and grow per
+  verify cycle (`ensure_block_headroom`), fixing near-context over-reservation
+  and the 64k repeat-2 block leak (`block_guard`/`pc_retire`).
 * **Prefix-cache capture must keep the fast device path.** Forcing the host
   QSA prefill selector and host PLE epilogue whenever `pc_active` was set made
   128k PC-on cold prefill 1023 tok/s / 124 s vs PC-off 2726 tok/s / 46.9 s;

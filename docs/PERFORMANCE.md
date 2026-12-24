@@ -526,21 +526,31 @@ state evictions 0; checkpoint pool `62.8 MB × 8 = 502 MB`; KV pool 320 MB ≤16
 
 Server, `--ctx 1024 --blocks 640 --max-slots N --engram-ram-mb 65536`, PC on,
 unique cold 512-token prompts (first token id distinct per client), 128
-generated tokens/row, all rows `cached=0`:
+generated tokens/row, all rows `cached=0`; 2026-12-24 merged build with
+qwen4exp concurrent decode enabled (`policy.max_decode_rows=0`,
+`min_decode_batch=3`: N=1/2 stay on the one-row recorded graph; N>=3 use one
+multi-row direct forward):
 
 | N | max-slots | down-i8 | batch wall s | pp512 agg | tg128 agg | e2e agg |
 |---:|---:|---:|---:|---:|---:|---:|
-| 1 | 1 | 17 | 2.630 | 2110.5 | 57.42 | 48.67 |
-| 2 | 2 | 17 | 5.338 | 2108.7 | 57.26 | 47.96 |
-| 4 | 4 | 15 | 11.929 | 2033.0 | 52.07 | 42.92 |
-| 8 | 8 | 15 | 24.317 | 2027.3 | 51.90 | 42.11 |
-| 16 | 16 | 13 | 47.807 | 2048.4 | 51.43 | 42.84 |
-| 32 | 32 | 9 | 96.125 | 2021.4 | 51.05 | 42.61 |
+| 1 | 1 | 17 | 2.583 | 2111.3 | 58.15 | 49.55 |
+| 2 | 2 | 17 | 5.105 | 2120.5 | 59.30 | 50.15 |
+| 4 | 4 | 15 | 7.088 | 2096.2 | 92.43 | 72.23 |
+| 8 | 8 | 15 | 10.366 | 2097.2 | 140.27 | 98.78 |
+| 16 | 16 | 13 | 16.869 | 2092.3 | 189.57 | 121.41 |
+| 32 | 32 | 9 | 32.272 | 2065.5 | 204.05 | 126.92 |
 
-**This table is the pre-fix serialized profile** (`policy.max_decode_rows=1`):
-aggregate throughput is flat and latency grows linearly; all 127 decode steps
-per row are `graph n=1`. Concurrent-decode fix is in progress; the table will
-be replaced by the multi-row results once validated.
+Same-binary serialized check (`PF_SCHED_MAX_DECODE=1`, N=8): wall 21.354 s,
+tg 56.42 tok/s, e2e 47.95; batched N=8 is **2.06× wall / 2.49× tg**.
+`min_decode_batch=3` leaves N=1/2 on the one-row graph because a two-row
+direct forward measured 35.8 ms/step vs 34.6 ms for two one-row graph steps;
+N=4/8/16/32 scale aggregate tg 92/140/190/204 vs ~57 serialized. N=32
+includes ramp-up steps decoded 1-row while other prompts prefill, so steady
+state is higher. `test_q4_concurrent` verifies rows/slot isolation/movement,
+slot reuse `max|d|=0`, PC warm resume, long sparse decode past `idx_top_k`;
+flip margins are near-tie (<2; max 0.9911 at 32 rows) and `test_sched` 20-row
+movement passes. Multi-row sparse decode past `idx_top_k` uses host
+selector/attention (correct, slower than single-row device sparse path).
 
 ### 5.3 Decode drafter off/on (MTP, PC on)
 

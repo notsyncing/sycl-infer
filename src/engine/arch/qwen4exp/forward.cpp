@@ -2039,6 +2039,32 @@ void engine::q4_forward(int mode, int n_tok, bool with_head) {
     q4_forward_impl(mode, n_tok, with_head, -1, 0, nullptr);
 }
 
+// nat_gemm_big instantiates M in {14,16,20,24,28,32}; pad an unsupported
+// multi-row M up to the next supported width for the dense batched GEMM (rows
+// beyond n_tok are discarded by every caller).  Keeps mode-0 decode off the
+// oneDNN small-M matmul fallback, whose accumulation differs more at ties.
+static int q4_nat_m_pad(int m) {
+    if (m < 2 || m <= 13) {
+        return m;
+    }
+    if (m == 14 || m == 16 || m == 20 || m == 24 || m == 28 || m == 32) {
+        return m;
+    }
+    if (m < 16) {
+        return 16;
+    }
+    if (m < 20) {
+        return 20;
+    }
+    if (m < 24) {
+        return 24;
+    }
+    if (m < 28) {
+        return 28;
+    }
+    return 32;
+}
+
 void engine::q4_forward_impl(int mode, int n_tok, bool with_head, int pp_stage, int pp_split,
                              const step_info * inf_arg) {
     kv_scope kv_scope_(kv_k_, kv_v_);
@@ -2509,8 +2535,14 @@ void engine::q4_forward_impl(int mode, int n_tok, bool with_head, int pp_stage, 
                     continue;
                 }
                 if (DD && DD->has_weight(key)) {
-                    act_view v = DD->quantize(x, nullptr, xs, 0, nr, w.K, false);
-                    if (v.valid() && DD->gemm(v, key, nullptr, 1.0f, nr, w.K, out, os)) {
+                    // M>1 (multi-row decode / verify): do_split=true writes the
+                    // grouped activation form nat_gemm consumes; on A770 the
+                    // native batched GEMM beats oneDNN small-M matmul and has
+                    // no interop-stream round trip.  M=1 stays grouped GEMV.
+                    const bool split = nr > 1;
+                    const int nr_m = nr > 1 ? q4_nat_m_pad(nr) : nr;
+                    act_view v = DD->quantize(x, nullptr, xs, 0, nr_m, w.K, split, /*need_sums=*/true);
+                    if (v.valid() && DD->gemm(v, key, nullptr, 1.0f, nr_m, w.K, out, os)) {
                         return;
                     }
                 }
@@ -2686,11 +2718,13 @@ void engine::q4_forward_impl(int mode, int n_tok, bool with_head, int pp_stage, 
                     }
                 }
                 if (kh) {
+                    const int m_g = n_tok > 1 ? q4_nat_m_pad(n_tok) : n_tok;
                     if (!mv.valid() || mv_k != w.K) {
-                        mv = DM->quantize(x, nullptr, xs, 0, n_tok, w.K, q4x_.q4_verify_on_);
+                        mv = DM->quantize(x, nullptr, xs, 0, m_g, w.K, q4x_.q4_verify_on_ || n_tok > 1,
+                                          /*need_sums=*/true);
                         mv_k = w.K;
                     }
-                    if (mv.valid() && DM->gemm(mv, kh, nullptr, 1.0f, n_tok, w.K, it[i].out, it[i].os)) {
+                    if (mv.valid() && DM->gemm(mv, kh, nullptr, 1.0f, m_g, w.K, it[i].out, it[i].os)) {
                         continue;
                     }
                 }
@@ -3864,7 +3898,9 @@ void engine::q4_forward_impl(int mode, int n_tok, bool with_head, int pp_stage, 
             // below rewrites it from scratch, so falling through is safe.
         }
         if (!ok) {
-            const bool vsplit = q4x_.q4_verify_on_;
+            // Multi-row decode: same grouped activation form as verify so the
+            // batched shared gate/up/down take nat_gemm instead of oneDNN.
+            const bool vsplit = q4x_.q4_verify_on_ || (mode == 0 && ntok > 1);
             const bool i8_dense = D->has_weight(L.ffn_gate.data) && D->has_weight(L.ffn_up.data)
                                   && D->has_weight(L.ffn_down.data);
             const bool nsums = !i8_dense || vsplit;
@@ -3873,18 +3909,19 @@ void engine::q4_forward_impl(int mode, int n_tok, bool with_head, int pp_stage, 
             if (sh_concat && ntok >= 16 && i8_dense) {
                 ckey = D->weight_concat_token(L.ffn_gate.data, L.ffn_up.data, n_embd, hp.n_ff, hp.n_ff);
             }
-            act_view v = D->quantize(mixed, nullptr, n_embd, 0, ntok, n_embd, vsplit, nsums);
+            const int m_pad = vsplit && ntok > 1 ? q4_nat_m_pad(ntok) : ntok;
+            act_view v = D->quantize(mixed, nullptr, n_embd, 0, m_pad, n_embd, vsplit, nsums);
             if (ckey) {
-                ok = v.valid() && D->gemm(v, ckey, nullptr, 1.0f, ntok, n_embd, A.sh, 2 * hp.n_ff);
+                ok = v.valid() && D->gemm(v, ckey, nullptr, 1.0f, m_pad, n_embd, A.sh, 2 * hp.n_ff);
             } else {
-                ok = v.valid() && D->gemm(v, L.ffn_gate.data, nullptr, 1.0f, ntok, n_embd, A.sh, 2 * hp.n_ff)
-                     && D->gemm(v, L.ffn_up.data, nullptr, 1.0f, ntok, n_embd, A.sh + hp.n_ff, 2 * hp.n_ff);
+                ok = v.valid() && D->gemm(v, L.ffn_gate.data, nullptr, 1.0f, m_pad, n_embd, A.sh, 2 * hp.n_ff)
+                     && D->gemm(v, L.ffn_up.data, nullptr, 1.0f, m_pad, n_embd, A.sh + hp.n_ff, 2 * hp.n_ff);
             }
             if (ok) {
                 act_view vd =
-                    D->quantize(A.sh, A.sh + hp.n_ff, 2 * hp.n_ff, 2 * hp.n_ff, ntok, hp.n_ff, vsplit, nsums);
+                    D->quantize(A.sh, A.sh + hp.n_ff, 2 * hp.n_ff, 2 * hp.n_ff, m_pad, hp.n_ff, vsplit, nsums);
                 ok = vd.valid()
-                     && D->gemm(vd, L.ffn_down.data, nullptr, 1.0f, ntok, hp.n_ff, A.shout, n_embd);
+                     && D->gemm(vd, L.ffn_down.data, nullptr, 1.0f, m_pad, hp.n_ff, A.shout, n_embd);
             }
         }
         if (evs) {
@@ -4054,8 +4091,14 @@ void engine::q4_forward_impl(int mode, int n_tok, bool with_head, int pp_stage, 
             // user enabled PF_Q4_PLEGPU; otherwise the host hgemv2 runs (it is
             // not a kernel) and the per-step prologue reproduces it, so the
             // recorded gate/apply read the same key/value the direct path does.
+            // Multi-row decode: one device GEMM batch replaces n_tok host
+            // hgemv2 passes (the host projection was the per-row growth term).
+            // Distinct from the M=1 opt-in so PF_Q4_PLEGPU_DEC_ROWS=0 restores
+            // the host path for the near-tie A/B.
+            static const bool plegpu_dec_rows = si::env::i32("PF_Q4_PLEGPU_DEC_ROWS", 1) != 0;
             const bool ple_dev = !is_cpu(dev) && !abl_nogemv &&
-                                 (mode == 0 ? (plegpu && n_tok == 1) : (plegpu_pf && n_tok > 1));
+                                 (mode == 0 ? ((plegpu && n_tok == 1) || (plegpu_dec_rows && n_tok > 1))
+                                            : (plegpu_pf && n_tok > 1));
             const bool ple_adev_on = dev >= 0 && dev < (int)q4x_.q4_ple_dev_.size()
                                      && q4x_.q4_ple_dev_[(size_t)dev] != 0;
             const int ple_hr = (q4_hp(hp).ple_conv - 1) * q4_hp(hp).ple_ngram;
@@ -7542,7 +7585,9 @@ void engine::q4_dec_prologue(int n_tok) {
                 && !pxact_cpu && !si::env::flag("PF_Q4_ABL_NOGEMV") && q4x_.q4_ple_raw_
                 && q4x_.q4_ple_raw_dev_ == pdev && q4_layer(pL).ple.key.type == 30
                 && q4_layer(pL).ple.value.type == 30;
-        if (!plegpu_dec && !ple_xact_dev) {
+        static const bool plegpu_dec_rows = si::env::i32("PF_Q4_PLEGPU_DEC_ROWS", 1) != 0;
+        const bool ple_dev_rows = n_tok > 1 && plegpu_dec_rows;
+        if (!plegpu_dec && !ple_xact_dev && !ple_dev_rows) {
             const layer_t & L = pL;
             const wt & a = q4_layer(L).ple.key;
             const wt & b = q4_layer(L).ple.value;

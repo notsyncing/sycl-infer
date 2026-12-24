@@ -43,7 +43,8 @@ static int g_fail = 0;
     } while (0)
 
 static bool same_policy(const model_profile & a, const model_profile & b) {
-    return a.policy.max_decode_rows == b.policy.max_decode_rows && a.policy.prefill == b.policy.prefill
+    return a.policy.max_decode_rows == b.policy.max_decode_rows
+           && a.policy.min_decode_batch == b.policy.min_decode_batch && a.policy.prefill == b.policy.prefill
            && a.policy.prefix_cache == b.policy.prefix_cache && a.policy.auto_layer_map == b.policy.auto_layer_map
            && a.policy.auto_layer_map_one_gpu == b.policy.auto_layer_map_one_gpu
            && a.policy.auto_capacity == b.policy.auto_capacity
@@ -231,7 +232,8 @@ int main() {
     CHECK(q4.policy.kv_tiers[1].min_embd == 2048 && q4.policy.kv_tiers[1].i8_above == 65536
               && q4.policy.kv_tiers[1].i4_above == 262144,
           "qwen4exp 35B (n_embd 2048): >64k i8, >256k i4");
-    CHECK(q4.policy.max_decode_rows == 1, "max_decode_rows is 1 (2 rows measured 0.85x)");
+    CHECK(q4.policy.max_decode_rows == 0, "max_decode_rows is the engine ceiling (multi-row decode)");
+    CHECK(q4.policy.min_decode_batch == 3, "min_decode_batch is 3 (two rows break even with one-row graph)");
     CHECK(q4.policy.prefix_cache, "prefix cache is on (PLE/QSA state is checkpointed)");
     CHECK(q4.policy.prefill == model_profile::prefill_kind::whole_prompt, "prefill is whole_prompt");
     CHECK(q4.policy.auto_layer_map, "auto layer map is on (split GGUF needs per-tensor upload)");

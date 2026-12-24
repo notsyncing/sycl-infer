@@ -661,23 +661,35 @@ void scheduler::loop() {
             std::vector<std::shared_ptr<sequence>> batch;
             // PF_SCHED_MAX_DECODE overrides the cap for tests and A/B runs.
             // The profile's policy.max_decode_rows supplies the default (0 =
-            // the engine ceiling, kMaxB).  qwen4exp declares 1: two rows select
-            // ~20 distinct experts per layer against ~10 each, so the routed-
-            // expert weight read doubles.  Measured on 2x A770, 17500 MB bank,
-            // f16 KV: 2 rows 208.1 ms/step (9.61 tok/s) against 176.5 ms/step
-            // (11.33 tok/s) for the same two sequences decoded one at a time,
-            // i.e. 0.85x.  The batch uploads 2.7x fewer MiB/token and is still
-            // slower, so this is weight-read bound, not H2D.  The one-row cap
-            // serialises qwen4exp's sequences (the scheduler deliberately does
-            // not interleave them): round-robin was measured on the server at
-            // 4.33 tok/s aggregate against 5.79 for one request at a time,
-            // because two live sequences thrash the shared expert bank.
+            // the engine ceiling, kMaxB).  qwen4exp's multi-row direct forward
+            // uses nat_gemm for M>1 dense weights and the device PLE projections:
+            // on 2x A770 (PC on, f16 KV, 35B full-resident bank) N=8 aggregate
+            // tg is ~145 tok/s against ~58 serialized, N=4 ~89 vs ~58, while two
+            // rows measured 35.8 ms/step against 34.6 ms for two one-row graph
+            // steps.  policy.min_decode_batch=3 therefore keeps 1-2 ready rows on
+            // the recorded one-row graph and batches three or more.
             static const int dbg_cap = si::env::i32("PF_SCHED_MAX_DECODE", 0);
             int row_cap = mp.policy.max_decode_rows > 0 ? mp.policy.max_decode_rows : kMaxB;
             if (decode_row_cap > 0) {
                 row_cap = std::min(row_cap, decode_row_cap);
             }
-            const int dec_cap = dbg_cap > 0 ? dbg_cap : row_cap;
+            int dec_cap = dbg_cap > 0 ? dbg_cap : row_cap;
+            const int min_batch = mp.policy.min_decode_batch > 1 ? mp.policy.min_decode_batch : 1;
+            if (min_batch > 1) {
+                int ready = 0;
+                for (auto & s : active) {
+                    if (s->finished || s->cancelled) {
+                        continue;
+                    }
+                    if (s->out_queue_full() || s->prompt_pos < (int)s->prompt.size() || s->recent.empty()) {
+                        continue;
+                    }
+                    ready++;
+                }
+                if (ready > 0 && ready < min_batch) {
+                    dec_cap = std::min(dec_cap, 1);
+                }
+            }
             for (auto & s : active) {
                 if (s->finished) {
                     continue;

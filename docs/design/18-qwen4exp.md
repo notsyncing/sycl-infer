@@ -143,7 +143,7 @@ the resolved profile; `test_model_profile` pins it.
 | `vision` | `qwen3vl` (the `qwen3vl_merger` mmproj) |
 | `residual` | hyper-connections, 4 streams, `low_rank = 0` wildcard (loader fills 320 or 256) |
 | `extras` | PLE on; QSA on, top 2048, pool 4, indexer 4 x 128 |
-| `policy.max_decode_rows` | **1** — the scheduler decodes one row per forward and serialises sequences (2 rows select ~2x distinct experts and measured 0.85x) |
+| `policy.max_decode_rows` / `min_decode_batch` | **0** (engine ceiling `kMaxB`) / **3** — N=1/2 stay on the one-row recorded graph; N>=3 use one multi-row direct forward. PC-on N=4/8/16/32 aggregate tg 92/140/190/204 tok/s vs ~57 serialized (N=8 same-binary serialized 56 tok/s; 2.06x wall/2.49x tg) |
 | `policy.prefill` / `prefill_chunk` | `whole_prompt` / internal 1024-token chunk (`kMaxB*kMaxT`); `prefill_attn_splits = 2` caps dense prefill partials |
 | `policy.prefix_cache` | **true** — checkpoints carry GDN/conv state plus PLE history and QSA pool/ring |
 | `policy.auto_layer_map` / `auto_layer_map_one_gpu` | true / false; `md_split_tiers` = 35B 17/40 layers on gpu.0, 104 GiB even; `md_splits = true` |
@@ -162,7 +162,7 @@ the resolved profile; `test_model_profile` pins it.
 
 The dense trunk uses the shared oneDNN int8 store for prefill and decode
 (`rep.dnnl_int8`); there is no separate raw decode copy.  `spec.why` records
-the declared opt-outs (one decode row, generic MTP off, no DFlash, multimodal
+the declared opt-outs (generic MTP off, no DFlash, multimodal
 chunker); its prose is older than the code's exact-KV QSA and QSA-above-2048
 MTP changes described below.  The MTP attention regime is code policy in
 `q4_mtp_generate` (§7.1), not a profile capability flip.
@@ -1291,7 +1291,7 @@ Current qwen4exp gates and model-free kernel tests:
   fallbacks; `test_model_profile` pins the qwen4exp profile (policy, head
   split, KV tiers, QSA depth, mtp_k/auto_mtp, `spec`) and
   `test_arch_ops` pins the model-owned row (`owns_request_path=false`,
-  `owns_kv_pool=false`, `max_decode_rows=1`, scheduler hooks,
+  `owns_kv_pool=false`, `max_decode_rows=0`, `min_decode_batch=3`, scheduler hooks,
   `prefer_f16_kv`, host argmax).
 * **Graph/engine gates.** `test_q4_graph` reproduces the 35B depth-128 decode
   graph bit-exactly (`max|diff|=0`, 8/8).  `test_q4exp_mtp_accept` measures the
