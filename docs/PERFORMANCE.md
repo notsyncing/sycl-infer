@@ -13,6 +13,10 @@ off/on decode table (MTP/DSpark/DFlash as supported, tok/s).  Missing cells need
 reason; never invent a number.  The full rule is in
 [`../AGENTS.md`](../AGENTS.md#performancemd-is-the-single-latest-measurement-table).
 
+**HARD REQUIREMENT: prefix cache enabled** is the baseline for every official performance
+number; report cold-miss and warm-hit separately. `PF_PREFIX_CACHE=0` is diagnostic-only and may
+never be the condition for a published table or used to hide a prefix-cache regression.
+
 Current numeric refresh scope: **qwen4exp-family** (§5 Qwen4-35B-A3B); other model sections
 retain their last measured tables until their measurement window.  Every number here carries the
 conditions it was taken under: a different `PF_*` switch selects a different kernel, and the
@@ -482,6 +486,10 @@ found the interleaved/blocked M-RoPE discriminator bug recorded in [AGENTS.md](.
 and a 384x384 `WORLD` read `BQ`.
 
 ## 5. Qwen4-35B-A3B (`qwen4exp`)
+
+> **PC-on refresh in progress.** The depth/concurrency/drafter cells below were the last
+> **PC-off diagnostic** matrix. Official tables must be re-measured with prefix cache enabled
+> (default); do not quote the cells below as official until replaced by the PC-on refresh.
 
 Conditions for all cells on this page unless stated: 2x Intel Arc A770 16 GB, AOT Release
 `acm-g10`, oneAPI 2026.2, oneDNN 2026.1, model
