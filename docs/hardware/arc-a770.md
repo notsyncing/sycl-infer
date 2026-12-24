@@ -411,9 +411,11 @@ Neutral / negative (keep off unless a new measurement overrides):
   verify GEMV geometry (bit-identical to SG=8; gdn_pre **~1.09×** and wo
   **~1.21×** faster, ~1% off the verify forward), batched head/argmax, and
   router CSR parallelism improved the verify forward **~2–2.4× over the
-  campaign**; on the 128-token sidecar cell k=4 measures **64.35 tok/s** and
-  at 512 tokens **80.31 tok/s** (current `PERFORMANCE.md` cells; acceptance is
-  prompt-dependent).
+  campaign**.  Current prompt992/max64 cells: Q8_0 sidecar 3.64/4 accepted,
+  **111.9 tok/s** vs plain 55.1 tok/s; bundled NextN after the Q5_K draft fix
+  2.15/4, 69.8 tok/s (bundled draft staging still slower).  Verify M=5 is
+  already single-weight-read M-row kernels (VBENCH 29.30 vs M=1 22.78 ms, the
+  +6.5 ms mostly routed experts); do not expect a 5× M=1 GEMV fallback.
 * **Head split across both cards** is mandatory for the verify readout when
   the decode head split is ready; local partial argmaxes are merged on the
   host with the lowest-index tie rule.  `PF_Q4_MTP_HEAD_SPLIT=0` keeps the
@@ -437,11 +439,12 @@ Neutral / negative (keep off unless a new measurement overrides):
   `idx_top_k = 2048` dense-equivalence budget.  The verify must run the device
   selector same as decode; snapshot the per-layer indexer ring and replay only
   accepted rows on partial accept (`qsa_mtp_verify_rollback`), otherwise
-  rejected speculative keys poison the next pool completion.  At 16k this cut
-  verify time **~1.87×**; the k=4 cycle yields **~56.5 tok/s vs plain ~42.4
-  tok/s (~1.33× on cycles)**.  Staging is linear in prompt depth: total MTP
-  decode is slower than plain for short generations at long prompts;
-  break-even is ~150 tokens at 16k and ~500 at 64k on the measured shape.
+  rejected speculative keys poison the next pool completion.  `PF_QSA_VFY_DIRECT=1`
+  additionally skips dense-masked XMX for the 2–9 verify rows: depth-3098 n=5
+  verify attention/forward **50.12→35.98 ms**, with identical 16-token output.
+  Acceptance at that depth was only ~1.0, so MTP is still slower than plain
+  (23.1 vs ~46.5 tok/s); staging is linear in prompt depth and short
+  generations at long prompts may not break even.
 * **Correctness gate is the margin oracle.**  The target's top1−top2 logit gap
   is recorded at emitted tokens (`PF_SPEC_MARGIN=1`); any difference from the
   plain greedy stream must lie on a step with gap <2 and keep the continuation

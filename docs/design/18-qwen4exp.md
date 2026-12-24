@@ -246,12 +246,15 @@ projections default to the device (`PF_Q4_PLEGPU_PF=1`) and BF16 PLE weights
 use the int8 store (`rep.dense_bf16_int8`).
 
 Dense attention above `idx_top_k` is only reached when QSA is off or a
-prefix-cache/unsupported path falls back; above 2048 keys the shared
-`attn_xmx_launch` path uses oneDNN int8 matmuls.  It receives the host
-`step_info` separately from the device mirror (`info_host`), because host-side
-extent/table decisions must never dereference the device USM mirror; this
-fixed the long-prefill i8-KV crash.  At full prompt length above the QSA budget
-the sparse QSA path replaces dense attention (§5).
+prefix-cache/unsupported path falls back; the shared `attn_xmx_launch` path
+uses oneDNN int8 QKV matmuls and f16 DPAS attention (`PF_XMX_F16_MIN_KEYS=512`,
+`PF_XMX_F16_MIN_M=512`) with a 32x16 tile at 128-GRF occupancy, fused
+softmax+DPAS-A pack (no intermediate p16) and 32x33 SLM padding; dense
+attention measured ~2.08→1.60 ms/layer.  It receives the host `step_info`
+separately from the device mirror (`info_host`), because host-side extent/table
+decisions must never dereference the device USM mirror; this fixed the
+long-prefill i8-KV crash.  At full prompt length above the QSA budget the
+sparse QSA path replaces dense attention (§5).
 
 ### 4.2.1 Two-stage prefill pipeline (`PF_Q4_PP`)
 
