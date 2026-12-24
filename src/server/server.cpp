@@ -28,6 +28,9 @@
 #include <utility>
 #include <vector>
 
+#include <fcntl.h>
+#include <unistd.h>
+
 #include "chat.h"
 #include "chat_util.h"
 #include "engine.h"
@@ -57,6 +60,51 @@ using json = nlohmann::json;
 namespace si {
 
 namespace {
+
+int64_t wall_ns() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+                   std::chrono::system_clock::now().time_since_epoch())
+            .count();
+}
+
+// Optional per-request terminal trace for external verification harnesses
+// (vLLM scheduler-trace schema).  Disabled unless PF_SERVER_TRACE_FILE is set;
+// emitted only from the streaming producers, which own the request id, model,
+// start time and terminal finish reason.
+void emit_server_trace(const sse_session & sc, int64_t started_ns, const char * finish_reason, long long completion_tokens) {
+    const char * path = std::getenv("PF_SERVER_TRACE_FILE");
+    if (!path || !*path) {
+        return;
+    }
+    json row = {{"schema_version", 1},
+                {"source", "vllm::scheduler"},
+                {"request_id", sc.id},
+                {"model", sc.model},
+                {"finish_reasons", json::array({finish_reason})},
+                {"started_at_ns", started_ns},
+                {"finished_at_ns", wall_ns()},
+                {"completion_tokens", completion_tokens}};
+    row["received_at_ns"] = wall_ns();
+    std::string line = row.dump();
+    line.push_back('\n');
+    static std::mutex trace_mu;
+    std::lock_guard<std::mutex> lk(trace_mu);
+    int fd = ::open(path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd < 0) {
+        return;
+    }
+    const char * p = line.data();
+    size_t left = line.size();
+    while (left > 0) {
+        ssize_t n = ::write(fd, p, left);
+        if (n <= 0) {
+            break;
+        }
+        p += n;
+        left -= (size_t)n;
+    }
+    ::close(fd);
+}
 
 // A request may be prepared on the HTTP worker and finished on an SSE producer
 // thread.  std::mutex ownership cannot cross that boundary; this permit holds
@@ -398,6 +446,7 @@ void run_mtp_choice(engine & e, const std::vector<int> & prompt, const gen_param
 void stream_chat_text_choice(std::shared_ptr<sse_session> sc, scheduler & sched, int index, std::vector<int> prompt,
                              const gen_params & gp, const std::vector<std::string> & stops, bool thinking,
                              bool parse_tools, const std::string & tag) {
+    const int64_t trace_start = wall_ns();
     try {
         auto seq = sched.submit(std::move(prompt), gp, stops, 0, false, tag);
         sc->track(seq); // a client disconnect must free the slot too
@@ -455,9 +504,14 @@ void stream_chat_text_choice(std::shared_ptr<sse_session> sc, scheduler & sched,
                                               : (parser.tool_calls().empty() ? seq->finish_reason : "tool_calls");
         sc->q->push("data: " + dump_json(chat_chunk(sc->id, sc->model, sc->created, index, json::object(), finish))
                     + "\n\n");
+        const bool aborted = sc->cancelled();
+        const char * trace_reason =
+                aborted ? "abort" : (finish == "length" ? "length" : "stop");
+        emit_server_trace(*sc, trace_start, trace_reason, seq->n_generated);
         sc->choice_done(seq->prompt_tokens, seq->n_generated, reasoning_tokens, seq->reused);
     } catch (const std::exception &) {
         sse_error(sc, index, "generation failed");
+        emit_server_trace(*sc, trace_start, sc->cancelled() ? "abort" : "stop", 0);
         sc->choice_done(0, 0);
     }
 }
@@ -582,6 +636,7 @@ void stream_completion_text_choice(std::shared_ptr<sse_session> sc, scheduler & 
                                    std::vector<int> prompt, const gen_params & gp,
                                    const std::vector<std::string> & stops, bool echo, const std::string & prompt_text,
                                    const std::string & suffix, const std::string & tag) {
+    const int64_t trace_start = wall_ns();
     try {
         auto send = [&](const std::string & t) {
             if (t.empty()) {
@@ -614,8 +669,12 @@ void stream_completion_text_choice(std::shared_ptr<sse_session> sc, scheduler & 
         send(suffix);
         const std::string finish = sf.stopped ? "stop" : seq->finish_reason;
         sc->q->push("data: " + dump_json(text_chunk(sc->id, sc->model, sc->created, index, "", finish)) + "\n\n");
+        const bool aborted = sc->cancelled();
+        const char * trace_reason = aborted ? "abort" : (finish == "length" ? "length" : "stop");
+        emit_server_trace(*sc, trace_start, trace_reason, seq->n_generated);
         sc->choice_done(seq->prompt_tokens, seq->n_generated, 0, seq->reused);
     } catch (const std::exception &) {
+        emit_server_trace(*sc, trace_start, sc->cancelled() ? "abort" : "stop", 0);
         sc->choice_done(0, 0);
     }
 }
