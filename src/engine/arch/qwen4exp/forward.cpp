@@ -2570,7 +2570,12 @@ void engine::q4_forward_impl(int mode, int n_tok, bool with_head, int pp_stage, 
                     reused = true;
                 }
                 if (!reused) {
-                    v = D->quantize(x, nullptr, xs, 0, nr, w.K, q4x_.q4_verify_on_, q4x_.q4_verify_on_);
+                    // A single prefill tail row goes through gemm's M==1 grouped
+                    // GEMV, which consumes the activation group sums.  Prefill
+                    // otherwise quantizes without them, so include M==1 or the
+                    // tail token reads stale/zero sums and the stream degenerates.
+                    const bool need_sums = q4x_.q4_verify_on_ || nr == 1;
+                    v = D->quantize(x, nullptr, xs, 0, nr, w.K, q4x_.q4_verify_on_, need_sums);
                     if (ac && !cap && v.valid()) {
                         ac->x = x;
                         ac->xs = xs;
@@ -3903,7 +3908,9 @@ void engine::q4_forward_impl(int mode, int n_tok, bool with_head, int pp_stage, 
             const bool vsplit = q4x_.q4_verify_on_ || (mode == 0 && ntok > 1);
             const bool i8_dense = D->has_weight(L.ffn_gate.data) && D->has_weight(L.ffn_up.data)
                                   && D->has_weight(L.ffn_down.data);
-            const bool nsums = !i8_dense || vsplit;
+            // M==1 (a one-token prefill tail) takes gemm's grouped GEMV, which
+            // reads the activation group sums; M>1 prefill does not need them.
+            const bool nsums = !i8_dense || vsplit || ntok == 1;
             static const bool sh_concat = si::env::i32("PF_Q4_SH_CONCAT", 1) != 0;
             const void * ckey = nullptr;
             if (sh_concat && ntok >= 16 && i8_dense) {
@@ -3964,7 +3971,7 @@ void engine::q4_forward_impl(int mode, int n_tok, bool with_head, int pp_stage, 
             return false;
         }
         const bool vsplit = q4x_.q4_verify_on_;
-        const bool nsums = vsplit;
+        const bool nsums = vsplit || ntok == 1;
         act_view vd =
             D->quantize(A.sh, A.sh + hp.n_ff, 2 * hp.n_ff, 2 * hp.n_ff, ntok, hp.n_ff, vsplit, nsums);
         return vd.valid()
@@ -7558,6 +7565,17 @@ void engine::q4_drop_decode_graphs() {
     q4_dec_sparse_ = false;
     q4_dec_pool_cap_ = 0;
     q4_dec_slot_ = -1;
+}
+
+void engine::q4_invalidate_decode_graph() {
+    if (q4_dec_state_ != 1) {
+        return;
+    }
+    static std::mutex mu;
+    std::lock_guard<std::mutex> lk(mu);
+    if (q4_dec_state_ == 1) {
+        q4_drop_decode_graphs();
+    }
 }
 
 void engine::q4_dec_prologue(int n_tok) {

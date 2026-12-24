@@ -238,7 +238,12 @@ The scheduler calls `prefill_text` for the whole remaining prompt
 Dense prefill uses the shared oneDNN int8 dense store and grouped-int8 GEMV
 groups.  `q4_forward` quantizes with `do_split=true` for prefill/verify so
 `dnnl_gemm::gemm` selects the batched `nat_gemm` path; GDN/attention groups
-share activation quantisation.  The HC `up` M>1 fast path through `gemv()` is
+share activation quantisation.  A `mode 1` tail with exactly one token is the
+edge case: `M==1` makes `dnnl_gemm::gemm` select its grouped-GEMV branch, which
+consumes activation group sums.  The dense `gemv()`, shared-expert and
+shared-down quantizers therefore request `need_sums=true` whenever `nr == 1`
+(or `ntok == 1`); otherwise that tail token reads stale sums and the whole
+stream degenerates (regression phase `tail_one` in `test_q4_concurrent`).  The HC `up` M>1 fast path through `gemv()` is
 gated on `hc_low_rank % 256 == 0`: the 35B's K=256 qualifies, while the
 104 GiB file's K=320 must stay on `q4_up_gemv_launch` (routing K=320 through
 the generic M>1 fallback silently corrupts the forward).  PLE prefill
@@ -391,6 +396,14 @@ a `mixed` D2H; `qsa_flush` applies it once and clears the pending entry, so
 the prologue reactivates pending entries on every dense replay and refreshes
 `pos/slot`.  Without that fix a prompt shorter than 2048 that generated past
 the QSA budget reached host selection with a stale pool.
+
+The recorded dense phase also captures pointers into QSA staging, indexer,
+handoff, priority/prefill scratch and PC-cap buffers.  Every reallocation or
+free of one of those buffers calls `q4_invalidate_decode_graph()` first
+(thread-safe, no-op while recording or without a graph); the next one-row
+decode records a fresh graph.  A long prefill that grows `stage.mixed` would
+otherwise leave graph nodes copying into freed pinned USM and Level Zero
+faults inside `q4_replay_decode_graphs` on the following short request.
 
 **Sparse QSA decode graph** (`PF_Q4_DEC_GRAPH_SPARSE`, default on) is the
 recorded form at `pos+1 > idx_top_k` once the device selector is active and

@@ -1503,6 +1503,10 @@ private:
     bool q4_decode_graph_usable(int n_rows, int pos0, int slot0);
     void q4_build_decode_graphs();
     void q4_drop_decode_graphs();
+    // Drop a recorded decode graph before freeing/reallocating any QSA staging
+    // or device buffer whose pointer the graph may have captured.  Thread-safe
+    // and no-op when no graph is recorded; the next decode step re-records it.
+    void q4_invalidate_decode_graph();
     void q4_replay_decode_graphs(int n_tok);
     void q4_dec_prologue(int n_tok);
     void q4_dec_epilogue(int n_tok);

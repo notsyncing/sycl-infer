@@ -163,6 +163,7 @@ void engine::qsa_stage_ensure(int a, int n_tok, bool need_q, bool need_out, int 
             throw std::runtime_error("qwen4exp: QSA staging allocation failed");
         }
         if (p) {
+            q4_invalidate_decode_graph();
             sycl::free(p, qd);
         }
         p = np;
@@ -195,6 +196,7 @@ void engine::qsa_stage_ensure(int a, int n_tok, bool need_q, bool need_out, int 
                 throw std::runtime_error("qwen4exp: QSA staging allocation failed");
             }
             if (p) {
+                q4_invalidate_decode_graph();
                 sycl::free(p, qd);
             }
             p = np;
@@ -271,6 +273,7 @@ void engine::qsa_idx_stage_ensure(int a, int n_tok, int dev) {
             throw std::runtime_error("qwen4exp: QSA indexer staging allocation failed");
         }
         if (p) {
+            q4_invalidate_decode_graph();
             sycl::free(p, qd);
         }
         p = np;
@@ -303,9 +306,11 @@ void engine::qsa_idx_dev_ensure(int dev, int n_tok) {
     const size_t qn = (size_t)n_tok * (size_t)q4_hp(hp).idx_n_head * (size_t)q4_hp(hp).idx_head_dim;
     const size_t kn = (size_t)n_tok * (size_t)q4_hp(hp).idx_head_dim;
     if (b.q) {
+        q4_invalidate_decode_graph();
         sycl::free(b.q, dev_queue(dev));
     }
     if (b.k) {
+        q4_invalidate_decode_graph();
         sycl::free(b.k, dev_queue(dev));
     }
     b.q = (float *)dev_alloc_on(dev, qn * sizeof(float));
@@ -411,6 +416,7 @@ void engine::qsa_idx_slot_ensure(int a, int slot, int dev) {
         return;
     }
     if (p->pool) {
+        q4_invalidate_decode_graph();
         dev_queue(p->dev).wait();
         sycl::free(p->pool, dev_queue(p->dev));
         sycl::free(p->ring, dev_queue(p->dev));
@@ -439,6 +445,7 @@ void engine::qsa_idx_slot_release(int a, int slot) {
     if (slot < 0) {
         for (auto & p : v) {
             if (p && p->pool) {
+                q4_invalidate_decode_graph();
                 dev_queue(p->dev).wait();
                 sycl::free(p->pool, dev_queue(p->dev));
                 sycl::free(p->ring, dev_queue(p->dev));
@@ -452,6 +459,7 @@ void engine::qsa_idx_slot_release(int a, int slot) {
     }
     auto & p = v[(size_t)slot];
     if (p->pool) {
+        q4_invalidate_decode_graph();
         dev_queue(p->dev).wait();
         sycl::free(p->pool, dev_queue(p->dev));
         sycl::free(p->ring, dev_queue(p->dev));
@@ -479,6 +487,7 @@ void engine::qsa_handoff_ensure(int dev, size_t n) {
             h.ev.wait();
             h.ev_valid = false;
         }
+        q4_invalidate_decode_graph();
         sycl::free(h.stage, dev_queue(dev));
     }
     h.stage = (float *)sycl::malloc_host(n * sizeof(float), dev_queue(dev));
@@ -935,6 +944,7 @@ void engine::qsa_mtp_snap_ensure(int a, int dev, int slot, int rows, int pos0, i
     if (sn.pre_ring && (sn.dev != dev || sn.cap_rows < rows)) {
         sycl::queue & oldq = dev_queue(sn.dev < 0 ? 0 : sn.dev);
         oldq.wait();
+        q4_invalidate_decode_graph();
         sycl::free(sn.pre_ring, oldq);
         sycl::free(sn.kraw, oldq);
         sn.pre_ring = nullptr;
@@ -1769,9 +1779,11 @@ void engine::qsa_pf_sel_ensure(int dev, int n_tok, int n_pool) {
     const int rows = std::max(d.cap_rows, rows_want);
     const int pool = std::max(d.cap_sc_pool, pool_want);
     if (d.r_scores) {
+        q4_invalidate_decode_graph();
         sycl::free(d.r_scores, q);
     }
     if (d.r_pools) {
+        q4_invalidate_decode_graph();
         sycl::free(d.r_pools, q);
     }
     d.r_scores = (float *)dev_alloc_on(dev, (size_t)rows * (size_t)pool * sizeof(float));
@@ -1870,6 +1882,7 @@ void engine::qsa_gather_positions(int a, int slot, const int32_t * positions, in
             return;
         }
         if (p) {
+            q4_invalidate_decode_graph();
             sycl::free(p, qd);
         }
         p = (uint8_t *)sycl::malloc_host(need ? need : 1, qd);
@@ -2375,6 +2388,7 @@ bool engine::qsa_attention(int a, const layer_t & L, int dev, int n_tok, const s
                             if (pc.buf) {
                                 sycl::queue & oq = dev_queue(old_dev < 0 ? dev : old_dev);
                                 oq.wait();
+                                q4_invalidate_decode_graph();
                                 sycl::free(pc.buf, oq);
                                 pc.buf = nullptr;
                             }

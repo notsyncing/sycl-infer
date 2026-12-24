@@ -546,6 +546,40 @@ int main(int argc, char ** argv) {
                    long_steps, worst_flips, worst_margin, worst_kl, worst_abs);
         }
 
+        // ---- 5. one-token prefill tail vs decode (32 + 1 tokens) ----
+        // A single remaining token after a full 32-row chunk takes the mode-1
+        // tail with M=1.  Its oneDNN gemv path must quantize activation group
+        // sums for the grouped GEMV, otherwise the last hidden state is wrong
+        // and the stream degenerates (Giraffe long-input load caught this).
+        {
+            const std::vector<int> p33 = syn_prompt(33, 7701, nvoc);
+            const std::vector<int> p32(p33.begin(), p33.begin() + 32);
+            row_blocks rb;
+            e.reset_state();
+            alloc_row_blocks(e, {p33}, 0, rb);
+            prefill_rows(e, {p33}, rb);
+            std::vector<float> pre_log((size_t)nvoc);
+            e.fetch_logits(0, pre_log.data());
+            free_row_blocks(e, rb);
+
+            e.reset_state();
+            alloc_row_blocks(e, {p33}, 1, rb);
+            prefill_rows(e, {p32}, rb);
+            int32_t tok = p33[32], pos = 32, slot = 0;
+            e.decode_batch(&tok, &pos, &slot, 1);
+            std::vector<float> dec_log((size_t)nvoc);
+            e.fetch_logits(0, dec_log.data());
+            free_row_blocks(e, rb);
+
+            const series_stats st = compare_series(dec_log.data(), pre_log.data(), nvoc, 1);
+            printf("[q4conc] phase=tail_one top1_same=%d/%d flips=%d max_flip_margin=%.4g KLmean=%.4g "
+                   "max|d|=%.4g\n",
+                   st.top1_same, st.steps, st.flips, st.max_flip_margin, st.kl_mean, st.max_abs);
+            CHECK(st.nonfinite == 0);
+            CHECK(st.max_flip_margin < 2.0);
+            CHECK(st.max_abs < 4.0);
+        }
+
         if (g_fail) {
             fprintf(stderr, "test_q4_concurrent: %d check(s) failed\n", g_fail);
             return 1;
