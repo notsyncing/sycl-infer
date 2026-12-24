@@ -1059,6 +1059,17 @@ void engine::q4_alloc_banks() {
                 }
             }
         }
+        // Pre-allocation handshake for the MTP memory fallback: do not start
+        // uploading a partial bank when MTP is resident and the full bank can
+        // be restored by stepping the KV precision down; q4_alloc() retries us
+        // after downgrade (or releases the MTP state if i4 still does not fit).
+        if (q4x_.q4_bank_require_full_ && auto_cap && budget_unbounded && R < E) {
+            q4x_.q4_bank_short_ = true;
+            si::logf("[q4] hot bank not full-resident with current KV/MTP (%d/%d slots available) - retrying after "
+                     "memory reclamation\n",
+                     R, E);
+            return;
+        }
         if (R < 8) {
             si::logf("[q4] hot bank: budget too small for 8 slots/layer, all experts stay on the host\n");
             return;

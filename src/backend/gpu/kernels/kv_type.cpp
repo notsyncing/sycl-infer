@@ -39,6 +39,17 @@ static bool parse_name(const char * e, kv_dtype_t & out) {
     return true;
 }
 
+kv_dtype_t kv_dtype_next_lower(kv_dtype_t t) {
+    switch (t) {
+    case kv_dtype_t::f32: return kv_dtype_t::f16;
+    case kv_dtype_t::bf16: return kv_dtype_t::i8;
+    case kv_dtype_t::f16: return kv_dtype_t::i8;
+    case kv_dtype_t::i8: return kv_dtype_t::i4;
+    case kv_dtype_t::i4: return kv_dtype_t::i4;
+    }
+    return kv_dtype_t::i4;
+}
+
 bool kv_dtype_parse(const char * spec, kv_dtype_t & out) {
     return parse_name(spec, out);
 }
@@ -162,6 +173,11 @@ kv_scope::kv_scope(kv_dtype_t k, kv_dtype_t v) {
 kv_scope::~kv_scope() {
     t_kv_k = had_prev_ ? (int)prev_k_ : -1;
     t_kv_v = had_prev_ ? (int)prev_v_ : -1;
+}
+
+void kv_scope::set(kv_dtype_t k, kv_dtype_t v) {
+    t_kv_k = (int)k;
+    t_kv_v = (int)v;
 }
 
 const char * kv_dtype_name(kv_dtype_t t) {

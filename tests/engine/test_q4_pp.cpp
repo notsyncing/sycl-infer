@@ -25,6 +25,7 @@
 //                       hook lives inside the pipeline); this mode asserts one
 //                       PP run when the draft is enabled on two devices.
 //   PF_PREFIX_CACHE     0 disables the prefix-cache sections of this test
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -208,13 +209,27 @@ int main(int argc, char ** argv) {
     const char * chunk_env = si::env::str("PF_Q4_PP_CHUNK");
     const bool alt_chunk = chunk_env && std::atoi(chunk_env) > 0 && std::atoi(chunk_env) != 1024;
     const bool expect_serial = si::env::flag("TEST_Q4_PP_EXPECT_SERIAL");
+    // Model-owned MTP repeat / KV-precision downgrade / block-cleanup mode.
+    // Needs the MTP draft (sidecar auto-detected or PF_Q4_MTP_DRAFT_FILE) and
+    // is separate from the PP matrix because it changes the ambient KV path.
+    const bool mtp_kv = si::env::flag("TEST_Q4_PP_MTP_KV");
+    if (mtp_kv) {
+        setenv("PF_Q4_MTP_DRAFT", "1", 1);
+        if (!si::env::str("PF_Q4_MTP_K")) {
+            setenv("PF_Q4_MTP_K", "4", 1);
+        }
+    }
     try {
         const bool big = si::env::flag("TEST_Q4_PP_BIG");
         engine_config ec;
         ec.model_path = model_path;
         ec.max_seq = big ? 131072 : 4096;
-        ec.n_blocks = big ? 4096 : 512;
-        ec.max_slots = (expect_serial || big) ? 1 : 2;
+        // MTP mode uses exactly the context block cap (128 blocks for 4096
+        // tokens) so the near-context prompt (4060 tokens -> 127 blocks) really
+        // exercises the old prompt+max_tokens+k+slack over-reservation (130
+        // blocks) and the per-cycle ensure_block_headroom growth.
+        ec.n_blocks = big ? 4096 : (mtp_kv ? 128 : 512);
+        ec.max_slots = (expect_serial || big || mtp_kv) ? 1 : 2;
         ec.prefix_cache = -1; // PF_PREFIX_CACHE (default on)
         ec.engram_ram_mb = engine_config::kEngramRamAuto;
         if (const char * em = si::env::str("TEST_ENGRAM_RAM_MB")) {
@@ -225,6 +240,9 @@ int main(int argc, char ** argv) {
         if (si::env::str("TEST_Q4_PP_ENGINE_MT")) {
             ec.mtp_k = 1;
         }
+        if (mtp_kv) {
+            ec.mtp_k = 4;
+        }
         engine e(ec);
 
         const int nvoc = e.m.hp.n_vocab;
@@ -234,6 +252,147 @@ int main(int argc, char ** argv) {
                 "mtp_on=%d mtp_enabled=%d\n",
                 e.m.hp.n_layer, nvoc, (int)pc_on, ec.max_slots, e.state_slots(),
                 (unsigned long long)e.q4x_.q4_pp_runs_, (int)e.mtp.mtp_on, (int)q4_mtp_enabled(e));
+
+        if (mtp_kv) {
+            // ---- model-owned MTP: repeat block cleanup + KV precision fallback ----
+            CHECK(e.mtp.mtp_on);
+            CHECK(q4_mtp_enabled(e));
+            CHECK(!e.q4x_.q4_mtp_no_mem_);
+            CHECK(e.q4x_.q4_mtp_gpu != nullptr);
+            CHECK(e.pool_used_blocks() == 0);
+            // A live block must block the rebuild: the downgrade helper may only
+            // touch an unused pool, so it can never corrupt KV or checkpoint
+            // state after a request has started.
+            const int live = e.alloc_block();
+            CHECK(live >= 0);
+            CHECK(!e.kv_downgrade_for_mtp("test-live-block"));
+            e.free_block(live);
+            CHECK(e.pool_used_blocks() == 0);
+
+            const kv_dtype_t ok0 = e.kv_k_, ov0 = e.kv_v_;
+            const kv_dtype_t nk0 = kv_dtype_next_lower(ok0), nv0 = kv_dtype_next_lower(ov0);
+            const size_t cap0 = e.kv_bytes_cap();
+            const int pcap0 = e.pool_cap;
+            if (nk0 != ok0 || nv0 != ov0) {
+                CHECK(e.kv_downgrade_for_mtp("test-step-1"));
+                CHECK(e.kv_k_ == nk0 && e.kv_v_ == nv0);
+                CHECK(kv_k_dtype() == nk0 && kv_v_dtype() == nv0);
+                CHECK(e.kv_bytes_cap() < cap0);
+                CHECK(e.pool_cap == pcap0);
+                CHECK(e.pool_used_blocks() == 0);
+                const int b = e.alloc_block();
+                CHECK(b >= 0);
+                e.free_block(b);
+                CHECK(e.pool_used_blocks() == 0);
+            }
+            // Repeat MTP prompt near the context cap: old upfront
+            // prompt+max_tokens+k+slack block reservation exceeded the 128-block
+            // pool for a 4060-token prompt at ctx 4096 and false-fell back to
+            // plain decode; ensure_block_headroom grows on demand instead.
+            std::vector<int> pm = make_prompt(4060, 77);
+            gen_params gp{};
+            gp.max_tokens = 32;
+            gp.temperature = 0.f;
+            gp.top_k = 1;
+            auto cb_count = [](int) { return true; };
+            const uint64_t runs0 = e.q4x_.q4_mtp_runs_;
+            const std::vector<int> out1 = q4_mtp_generate(e, pm, gp, cb_count, nullptr);
+            CHECK((int)out1.size() == gp.max_tokens);
+            CHECK(e.q4x_.q4_mtp_runs_ == runs0 + 1);
+            CHECK(!e.q4x_.q4_mtp_no_mem_);
+            CHECK(e.pool_used_blocks() == 0);
+            const std::vector<int> out2 = q4_mtp_generate(e, pm, gp, cb_count, nullptr);
+            CHECK((int)out2.size() == gp.max_tokens);
+            CHECK(e.q4x_.q4_mtp_runs_ == runs0 + 2);
+            CHECK(e.pool_used_blocks() == 0);
+            CHECK(out1 == out2);
+
+            // Continue down to i4 and exercise MTP on the lowest KV tier.
+            const kv_dtype_t ok1 = e.kv_k_, ov1 = e.kv_v_;
+            const kv_dtype_t nk1 = kv_dtype_next_lower(ok1), nv1 = kv_dtype_next_lower(ov1);
+            const size_t cap1 = e.kv_bytes_cap();
+            if (nk1 != ok1 || nv1 != ov1) {
+                CHECK(e.kv_downgrade_for_mtp("test-step-2"));
+                CHECK(e.kv_k_ == nk1 && e.kv_v_ == nv1);
+                CHECK(e.kv_bytes_cap() < cap1);
+                CHECK(e.pool_used_blocks() == 0);
+            }
+            CHECK(!e.kv_downgrade_for_mtp("test-exhausted"));
+            const std::vector<int> ps = make_prompt(384, 5);
+            gen_params gs{};
+            gs.max_tokens = 16;
+            gs.temperature = 0.f;
+            gs.top_k = 1;
+            const uint64_t runs1 = e.q4x_.q4_mtp_runs_;
+            const std::vector<int> outs = q4_mtp_generate(e, ps, gs, cb_count, nullptr);
+            CHECK((int)outs.size() == gs.max_tokens);
+            CHECK(e.q4x_.q4_mtp_runs_ == runs1 + 1);
+            CHECK(e.pool_used_blocks() == 0);
+
+            // Prefix-cache cold capture + warm suffix still works after the
+            // KV rebuild and MTP block cleanup (PC is enabled in this engine).
+            if (pc_on) {
+                env_set("PF_Q4_PP", "0");
+                const int nvoc2 = e.m.hp.n_vocab;
+                std::vector<int> pA = make_prompt(3508, 0);
+                std::vector<int> blocks;
+                const int need = (int)((pA.size() + 31) / 32);
+                e.reset_state();
+                int matched = e.pc_admit(0, pA, blocks);
+                CHECK(matched == 0);
+                while ((int)blocks.size() < need) {
+                    int b = e.alloc_block();
+                    CHECK(b >= 0);
+                    if (b < 0) {
+                        break;
+                    }
+                    blocks.push_back(b);
+                }
+                e.set_table(0, blocks);
+                e.prefill_text(pA, 0, (int)pA.size() - matched, matched);
+                std::vector<float> cold((size_t)nvoc2);
+                e.fetch_logits(0, cold.data());
+                e.pc_commit(0, pA, blocks, (int)pA.size());
+                e.pc_retire(0, blocks);
+                // PC cache nodes keep their cached KV blocks resident (that is
+                // the warm hit), so the pool is not empty after retire; no more
+                // than the request's blocks may be held.
+                CHECK(e.pool_used_blocks() <= need);
+                CHECK(e.pc_nodes() > 0);
+                std::vector<int> blocks2;
+                e.reset_state();
+                matched = e.pc_admit(0, pA, blocks2);
+                CHECK(matched == 3072);
+                while ((int)blocks2.size() < need) {
+                    int b = e.alloc_block();
+                    CHECK(b >= 0);
+                    if (b < 0) {
+                        break;
+                    }
+                    blocks2.push_back(b);
+                }
+                e.set_table(0, blocks2);
+                e.prefill_text(pA, 0, (int)pA.size() - matched, matched);
+                std::vector<float> warm((size_t)nvoc2);
+                e.fetch_logits(0, warm.data());
+                e.pc_retire(0, blocks2);
+                CHECK(e.pool_used_blocks() <= need);
+                double maxd = 0.0;
+                for (int i = 0; i < nvoc2; i++) {
+                    maxd = std::max(maxd, (double)std::fabs(cold[(size_t)i] - warm[(size_t)i]));
+                }
+                fprintf(stderr, "[q4pptest] MTP-mode PC suffix max|d|=%.6g\n", maxd);
+                CHECK(maxd <= 0.25);
+                env_set("PF_Q4_PP", nullptr);
+            }
+            if (g_fail) {
+                fprintf(stderr, "test_q4_pp(mtp-kv): %d check(s) failed\n", g_fail);
+                return 1;
+            }
+            printf("test_q4_pp: MTP repeat/KV downgrade/block cleanup OK (kv %s -> %s -> %s)\n",
+                   kv_dtype_name(ok0), kv_dtype_name(ok1), kv_dtype_name(e.kv_k_));
+            return 0;
+        }
 
         if (big) {
             // Optional long-context acceptance mode: cold PC capture through

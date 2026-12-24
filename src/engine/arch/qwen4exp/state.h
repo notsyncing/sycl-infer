@@ -327,6 +327,20 @@ struct qwen4exp_state {
     // mutable ring instead of re-uploading ~0.9 GB over PCIe.  Freed by
     // q4_destroy (before the queues) via q4_mtp_gpu_cache_free.
     std::unique_ptr<q4_mtp_gpu_state> q4_mtp_gpu;
+    // Startup MTP draft allocation failed (even after any KV precision
+    // downgrade); MTP requests fall back to plain decode without retrying the
+    // same doomed allocation on every request.
+    bool q4_mtp_no_mem_ = false;
+    // Last MTP allocation attempt failed because of device memory, so the
+    // caller may retry after lowering the KV storage precision.
+    bool q4_mtp_mem_fail_ = false;
+    // MTP executions that reached the decode phase (tests/diagnostics).
+    uint64_t q4_mtp_runs_ = 0;
+    // q4_alloc_banks() handshake: when MTP is prewarmed, require a full-resident
+    // bank and avoid allocating a partial one before the KV precision has been
+    // stepped down to fit.
+    bool q4_bank_require_full_ = false;
+    bool q4_bank_short_ = false;
 
     // ---- MTP phase 2: verify/rollback state -------------------------------
     // The verify is a short batched forward (k+1 consecutive positions).  It

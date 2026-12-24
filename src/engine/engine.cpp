@@ -1002,6 +1002,8 @@ engine::engine(const engine_config & cfg)
         // kv_cap_mb < 0 = auto: reserve exactly what max_seq needs (the pool
         // still commits memory lazily in extents, so the extra range is only
         // virtual address space)
+        kv_cap_mb_cfg_ = cfg.kv_cap_mb;
+        kv_blocks_cfg_ = cfg.n_blocks;
         const int cap_blocks = cfg.kv_cap_mb > 0
                                    ? (int)(((int64_t)cfg.kv_cap_mb * 1024 * 1024) / ((int64_t)blk_pair * n_attn))
                                    : (cfg.kv_cap_mb < 0 ? max_blocks : 0);

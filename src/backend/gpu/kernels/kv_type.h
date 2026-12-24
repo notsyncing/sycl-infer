@@ -58,6 +58,9 @@ void kv_dtype_set_kv(kv_dtype_t k, kv_dtype_t v);
 struct kv_scope {
     kv_scope(kv_dtype_t k, kv_dtype_t v);
     ~kv_scope();
+    // Update the active override in place (used when the engine downgrades the
+    // KV storage type at startup after a model-owned MTP draft prewarm fails).
+    void set(kv_dtype_t k, kv_dtype_t v);
     kv_scope(const kv_scope &) = delete;
     kv_scope & operator=(const kv_scope &) = delete;
 
@@ -68,6 +71,9 @@ private:
 };
 // True when K and V may use `k`/`v`: the scale-carrying i4/i8 pair, or equal.
 bool kv_dtype_mix_ok(kv_dtype_t k, kv_dtype_t v);
+// Next lower-precision type used by the startup MTP memory fallback:
+// f32 -> f16 -> i8 -> i4, bf16 -> i8 (no same-size f16 step), i4 stays i4.
+kv_dtype_t kv_dtype_next_lower(kv_dtype_t t);
 
 inline int kv_dtype_bytes(kv_dtype_t t) {
     return t == kv_dtype_t::f32 ? 4 : (t == kv_dtype_t::i8 ? 1 : (t == kv_dtype_t::i4 ? 1 : 2));

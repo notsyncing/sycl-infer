@@ -685,6 +685,7 @@ void engine::kv_release_pool() {
             sx::free_virtual_mem(kv_vbase_v, kv_reserve_bytes_v, q.get_context());
         }
         kv_vbase = kv_vbase_v = 0;
+        d_kpool = d_vpool = nullptr; // these pointed into the virtual reservation
     } else {
         if (d_kpool) {
             sycl::free(d_kpool, q);
@@ -692,15 +693,120 @@ void engine::kv_release_pool() {
         if (d_vpool) {
             sycl::free(d_vpool, q);
         }
-        if (d_kscales) {
-            sycl::free(d_kscales, q);
-        }
-        if (d_vscales) {
-            sycl::free(d_vscales, q);
-        }
-        d_kscales = d_vscales = nullptr;
+        d_kpool = d_vpool = nullptr;
     }
-    d_kpool = d_vpool = nullptr;
+    // The scale planes are ordinary device/host allocations on both layouts;
+    // the old virtual branch left them behind when rebuilding the pool.
+    if (d_kscales) {
+        sycl::free(d_kscales, q);
+    }
+    if (d_vscales) {
+        sycl::free(d_vscales, q);
+    }
+    d_kscales = d_vscales = nullptr;
+}
+
+// Startup-only KV precision fallback for model-owned MTP.  Called after the
+// KV pool exists but before any block/node/forward has been used: the pool is
+// released, K/V step one precision lower in the order produced by
+// kv_dtype_next_lower(), and the pool is rebuilt (accounting and PC byte sizes
+// updated to match).  Returns false at i4, when no block can be freed safely,
+// or when the engine has already used the pool.
+bool engine::kv_downgrade_for_mtp(const char * why) {
+    if (cpu_mode || owns_kv_pool() || kv_bookkeeping_only) {
+        return false;
+    }
+    if (pool_used_blocks() != 0 || !pc_nodes_.empty()) {
+        si::logf("[kv] MTP memory adaptation (%s) refused: KV pool already in use (%d blocks, %zu pc nodes)\n",
+                 why ? why : "MTP", pool_used_blocks(), pc_nodes_.size());
+        return false;
+    }
+    const kv_dtype_t ok = kv_k_dtype(), ov = kv_v_dtype();
+    const kv_dtype_t nk = kv_dtype_next_lower(ok), nv = kv_dtype_next_lower(ov);
+    if (nk == ok && nv == ov) {
+        return false;
+    }
+    if (!kv_dtype_mix_ok(nk, nv)) {
+        return false;
+    }
+    const size_t old_total_cap = kv_bytes_cap();
+    const int ndev = multi_dev ? (int)backends_.size() : 1;
+    if (multi_dev) {
+        // kv_setup() allocated each device's local attention-layer slices with
+        // dev_alloc_on(), so subtract those exact bytes before releasing; the
+        // rebuild adds the new (smaller) pool through the same accounting and
+        // bank/down-int8 sizing sees the true free memory afterwards.
+        std::vector<int> local_attn((size_t)ndev, 0);
+        for (int il = 0; il < m.hp.n_layer; il++) {
+            if (!m.hp.is_recr(il) && layer_dev_[(size_t)il] >= 0 && layer_dev_[(size_t)il] < ndev) {
+                local_attn[(size_t)layer_dev_[(size_t)il]]++;
+            }
+        }
+        if (mtp.mtp_on && mp_ && mp_->spec.mtp && mtp.mtp_dev >= 0 && mtp.mtp_dev < ndev) {
+            local_attn[(size_t)mtp.mtp_dev]++;
+        }
+        const bool old_scales = kv_dtype_has_scales(ok) || kv_dtype_has_scales(ov);
+        for (int d = 0; d < ndev; d++) {
+            if (local_attn[(size_t)d] <= 0 || (size_t)d >= dev_used_bytes_.size()) {
+                continue;
+            }
+            const size_t per_dev = (kv_layer_stride + kv_v_layer_stride) * (size_t)local_attn[(size_t)d]
+                                   + (old_scales ? (kv_scale_stride + kv_v_scale_stride) * (size_t)local_attn[(size_t)d]
+                                                 : 0);
+            dev_used_bytes_[(size_t)d] = dev_used_bytes_[(size_t)d] > per_dev
+                                                 ? dev_used_bytes_[(size_t)d] - per_dev
+                                                 : 0;
+        }
+    }
+    kv_release_pool();
+    free_blocks_ = decltype(free_blocks_){};
+    kv_extents_.clear();
+    extent_used_.clear();
+    block_used_.clear();
+    block_extent_.clear();
+    pc_block_node_.clear();
+    pool_blocks = 0;
+    pool_peak = 0;
+    pool_grows = 0;
+    pool_shrinks = 0;
+    kv_layer_stride = 0;
+    kv_v_layer_stride = 0;
+    kv_scale_stride = 0;
+    kv_v_scale_stride = 0;
+    kv_virtual = false;
+    kv_vbase = kv_vbase_v = 0;
+    kv_reserve_bytes = kv_reserve_bytes_v = 0;
+    kv_k_ = nk;
+    kv_v_ = nv;
+    if (kv_scope_) {
+        kv_scope_->set(nk, nv);
+    }
+    // Recompute the same pool_cap the constructor computed from engine_config
+    // (an explicit --kv-cap-mb is a byte budget, so lower precision gives more
+    // blocks; the default auto cap is one block per 32 tokens).
+    const int n_attn = attn_layers();
+    const size_t blk_pair = kv_block_bytes() + kv_v_block_bytes();
+    const int cap_blocks = kv_cap_mb_cfg_ > 0
+                               ? (int)(((int64_t)kv_cap_mb_cfg_ * 1024 * 1024) / ((int64_t)blk_pair * n_attn))
+                               : (kv_cap_mb_cfg_ < 0 ? max_blocks : 0);
+    pool_cap = std::max(kv_blocks_cfg_, cap_blocks);
+    if (pc_enabled) {
+        pool_cap = std::max(pool_cap, pc_max_states);
+    }
+    pool_initial = kv_blocks_cfg_;
+    n_blocks = pool_cap;
+    if (owns_kv_pool() && !cpu_mode) {
+        n_blocks = 1;
+    }
+    if (pc_enabled && pc_max_states > 0) {
+        pc_vram_bytes = (size_t)pc_max_states *
+                        ((pc_state_floats ? pc_state_floats * 4 : 0) + pc_block_blob_bytes());
+    }
+    kv_setup(n_attn, pool_initial);
+    si::logf("[kv] MTP memory adaptation (%s): KV %s/%s -> %s/%s, pool %d blocks, reservation %.0f -> %.0f MB\n",
+             why ? why : "MTP", kv_dtype_name(ok), kv_dtype_name(ov), kv_dtype_name(nk), kv_dtype_name(nv),
+             pool_cap, (double)old_total_cap / 1048576.0, (double)kv_bytes_cap() / 1048576.0);
+    return true;
 }
 
 void engine::pool_print(const char * tag) const {

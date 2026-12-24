@@ -1983,8 +1983,17 @@ bool q4_mtp_gpu_init(engine & e, q4_mtp_gpu_state & st, int cap, int dev) {
                  cap, st.owned.size(), (double)q4_mtp_gpu_state_bytes(st) / 1048576.0);
         return true;
     } catch (const std::exception & ex) {
+        e.q4x_.q4_mtp_mem_fail_ = true;
         si::logf("[q4mtp] GPU draft init failed on device %d: %s - falling back to plain decode\n", devi, ex.what());
-        q4_mtp_gpu_free(e, st);
+        try {
+            q4_mtp_gpu_free(e, st);
+        } catch (const std::exception & ex2) {
+            // The queue can already be in an error state after an OOM
+            // (UR_RESULT_ERROR_DEVICE_LOST); keep the original failure so the
+            // startup KV fallback or plain decode can still report it cleanly.
+            si::logf("[q4mtp] GPU draft cleanup after failure also raised: %s\n", ex2.what());
+            st = q4_mtp_gpu_state{};
+        }
         return false;
     }
 }
@@ -2225,6 +2234,7 @@ static bool mtp_verify_ensure(engine & e, q4_mtp_gpu_state & st, int rows) {
     const int mv = rows;
     const auto before = st.alloc_dev;
     auto cleanup_failed = [&]() {
+        e.q4x_.q4_mtp_mem_fail_ = true;
         sycl::queue & qq0 = e.dev_queue(0);
         auto fr = [](void * p, sycl::queue & qq) {
             if (p) {
@@ -2399,6 +2409,7 @@ static bool mtp_ring_ensure(engine & e, q4_mtp_gpu_state & st, int cap) {
         if (nt) {
             sycl::free(nt, q);
         }
+        e.q4x_.q4_mtp_mem_fail_ = true;
         si::logf("[q4mtp] draft ring grow to %d positions failed (%.1f MiB) - keeping %d positions\n", cap,
                  (double)(2 * kv_bytes + tab_bytes) / 1048576.0, st.cap);
         return false;
@@ -2474,6 +2485,7 @@ static void mtp_gpu_reset_mutable(engine & e, q4_mtp_gpu_state & st) {
 }
 
 bool q4_mtp_gpu_cache_acquire(engine & e, q4_mtp_gpu_state *& out, int cap, int dev, int verify_rows) {
+    e.q4x_.q4_mtp_mem_fail_ = false;
     auto & slot = e.q4x_.q4_mtp_gpu;
     const std::string key = mtp_cache_key(e, dev);
     if (slot && slot->cache_key == key) {
@@ -3446,7 +3458,7 @@ void q4_mtp_state_load(engine & e, q4_mtp_gpu_state & st) {
 
 std::vector<int> q4_mtp_generate(engine & e, const std::vector<int> & prompt, const gen_params & gp,
                                  const std::function<bool(int)> & cb, std::vector<float> * first_logits) {
-    if (!q4_mtp_enabled(e) || e.cpu_mode || gp.guided) {
+    if (!q4_mtp_enabled(e) || e.cpu_mode || gp.guided || e.q4x_.q4_mtp_no_mem_) {
         return e.generate(prompt, gp, cb, first_logits);
     }
     // --mtp is a greedy speculative path (the accept test is an argmax
@@ -3525,15 +3537,45 @@ std::vector<int> q4_mtp_generate(engine & e, const std::vector<int> & prompt, co
     e.q4x_.qsa.on = want_qsa;
     const int want = std::min(g.max_tokens, std::max(1, e.max_seq - nprompt - k - 3));
     std::vector<int> blocks;
-    const int need = (nprompt + want + k + 4 + kBlockSize - 1) / kBlockSize + 1;
-    for (int i = 0; i < need; i++) {
-        int b = e.alloc_block();
-        if (b < 0) {
-            e.pc_retire(0, blocks);
-            qsa_guard.restore();
-            return e.generate(prompt, gp, cb, first_logits);
+    // Only the prompt blocks are needed up front; verify rows grow the table
+    // on demand (ensure_block_headroom) instead of reserving prompt+max_tokens
+    // +slack blocks.  The old upfront estimate could exceed the context block
+    // cap by k+4+1 blocks for prompts near max_seq, false-failing q4_mtp_generate
+    // into plain decode (or, after a leak, into "out of KV blocks").
+    const int block_limit = (e.max_seq + kBlockSize - 1) / kBlockSize;
+    const int prompt_blocks = (nprompt + kBlockSize - 1) / kBlockSize;
+    if (prompt_blocks > block_limit) {
+        si::logf("[q4mtp] prompt needs %d blocks > KV pool limit %d - plain decode\n", prompt_blocks, block_limit);
+        qsa_guard.restore();
+        return e.generate(prompt, gp, cb, first_logits);
+    }
+    // Block-pool exhaustion retry: if the pool cannot hold the prompt (for
+    // example an explicit --kv-cap-mb byte budget), release the partial
+    // allocation and step the KV type down, which raises the block capacity of
+    // a byte-capped pool, then retry.  Refuses once PC nodes/active blocks
+    // exist, so it cannot corrupt a live cache.
+    for (;;) {
+        blocks.clear();
+        bool alloc_ok = true;
+        for (int i = 0; i < prompt_blocks; i++) {
+            int b = e.alloc_block();
+            if (b < 0) {
+                e.pc_retire(0, blocks);
+                blocks.clear();
+                alloc_ok = false;
+                break;
+            }
+            blocks.push_back(b);
         }
-        blocks.push_back(b);
+        if (alloc_ok) {
+            break;
+        }
+        if (si::env::i32("PF_KV_MTP_ADAPT", 1) != 0 &&
+            e.kv_downgrade_for_mtp("MTP prompt block allocation")) {
+            continue;
+        }
+        qsa_guard.restore();
+        return e.generate(prompt, gp, cb, first_logits);
     }
     e.set_table(0, blocks);
     // Every return/exception after the block allocation must release the block
@@ -3856,6 +3898,7 @@ std::vector<int> q4_mtp_generate(engine & e, const std::vector<int> & prompt, co
         return {};
     }
     int pos = nprompt;
+    e.q4x_.q4_mtp_runs_++;
     const bool chain_on = st.chain_ok && si::env::i32("PF_Q4_MTP_CHAIN", 1) != 0;
     if (chain_on) {
         // Seed the draft device's residual with the trunk residual at the
@@ -3878,7 +3921,12 @@ std::vector<int> q4_mtp_generate(engine & e, const std::vector<int> & prompt, co
         return std::chrono::duration<double, std::milli>(b - a).count();
     };
     std::vector<float> dh((size_t)hc_dim), rr((size_t)hc_dim);
-    while ((int)out.size() < g.max_tokens && pos < e.max_seq - 1) {
+    while ((int)out.size() < g.max_tokens && pos + k < e.max_seq) {
+        if (!e.ensure_block_headroom(blocks, pos, k + 1)) {
+            si::logf("[q4mtp] KV pool exhausted at pos=%d (%d blocks, cap %d) - stopping generation\n", pos,
+                     (int)blocks.size(), block_limit);
+            break;
+        }
         const auto c0 = std::chrono::steady_clock::now();
         cand[0] = tok;
         if (chain_on) {

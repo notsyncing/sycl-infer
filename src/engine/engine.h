@@ -1318,6 +1318,13 @@ struct engine {
     // per-visit KV rings and conv history) sizes that state from this, not from
     // kMaxB, so --max-slots stays the single knob for it.
     int state_slots() const { return state_slots_; }
+    // Startup-only memory adaptation for model-owned MTP: when the selected or
+    // context-tier KV type leaves too little device memory for the draft state
+    // (or a byte-capped pool cannot hold the request), free the unused KV pool,
+    // step K/V down (f32 -> f16 -> i8 -> i4, bf16 -> i8), and rebuild the pool
+    // at the lower precision.  Refuses once any block is live or any
+    // prefix-cache node exists, so it can never corrupt existing KV/state.
+    bool kv_downgrade_for_mtp(const char * why);
     // Lower the concurrent-slot count before the model-owned setup allocates
     // per-slot state.  Used by a model whose per-sequence KV ring is large: the
     // scheduler caps admission at max_slots and the visit buffers at
@@ -1535,6 +1542,8 @@ private:
     bool kv_grow(int want);
     void kv_shrink();
     void kv_release_pool();
+    int kv_cap_mb_cfg_ = -1; // engine_config::kv_cap_mb, kept for pool rebuild
+    int kv_blocks_cfg_ = 512; // engine_config::n_blocks, kept for pool rebuild
     void pool_note_peak() {
         if ((uint64_t)pool_used_blocks() > pool_peak) {
             pool_peak = pool_used_blocks();

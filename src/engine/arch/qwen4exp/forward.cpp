@@ -647,7 +647,79 @@ void engine::q4_alloc() {
         si::logf("[q4] QSA: preallocated device scratch and slot-0 selector pools\n");
     }
     moe_u4_setup_all();
-    q4_alloc_banks();
+    // Allocate the split LM-head half and prewarm the model-owned MTP draft
+    // state (weights + ring + verify buffers) BEFORE the expert bank is sized.
+    // The bank uses the remaining free memory, so prewarming first lets it see
+    // the real permanent footprint; if the full-resident bank would not fit
+    // beside the draft, the KV precision is stepped down before any bank
+    // allocation instead of failing later (a failed device allocation during
+    // the bank upload can surface as an async UR_RESULT_ERROR_DEVICE_LOST).
+    q4_head_split_setup();
+    const bool allow_kv_adapt = si::env::i32("PF_KV_MTP_ADAPT", 1) != 0;
+    bool mtp_prewarmed = false;
+    if (q4_mtp_enabled(*this)) {
+        const int prof_k = (mp_ && mp_->policy.mtp_k > 0) ? mp_->policy.mtp_k : 4;
+        const int k = std::max(1, std::min(8, si::env::i32("PF_Q4_MTP_K", mtp.mtp_k > 0 ? mtp.mtp_k : prof_k)));
+        const int gdev = si::env::i32("PF_Q4_MTP_GPU_DEV", 1);
+        q4x_.q4_mtp_no_mem_ = false;
+        for (;;) {
+            if (q4_mtp_gpu_cache_prewarm(*this, max_seq, gdev, k + 1)) {
+                mtp_prewarmed = true;
+                break;
+            }
+            if (!q4x_.q4_mtp_mem_fail_) {
+                si::logf("[q4mtp] draft prewarm failed at ctx %d (non-memory error)\n", max_seq);
+                break;
+            }
+            if (!allow_kv_adapt) {
+                si::logf("[q4mtp] draft prewarm OOM at ctx %d (PF_KV_MTP_ADAPT=0: keeping KV type %s/%s)\n", max_seq,
+                         kv_dtype_name(kv_k_dtype()), kv_dtype_name(kv_v_dtype()));
+                break;
+            }
+            if (!kv_downgrade_for_mtp("MTP draft prewarm")) {
+                si::logf("[q4mtp] draft prewarm OOM at ctx %d: no lower KV precision available (at %s/%s)\n", max_seq,
+                         kv_dtype_name(kv_k_dtype()), kv_dtype_name(kv_v_dtype()));
+                break;
+            }
+        }
+        if (!mtp_prewarmed) {
+            si::logf("[q4mtp] draft prewarm failed at ctx %d - MTP requests will fall back to plain decode\n",
+                     max_seq);
+            q4x_.q4_mtp_no_mem_ = true;
+        }
+    }
+    // Size the expert bank.  When MTP is prewarmed (and in the auto full-bank
+    // configuration), q4_alloc_banks() returns before allocating anything if
+    // the full-resident bank does not fit; step the KV precision down and
+    // retry, which frees exactly the memory needed without importing partial
+    // expert coverage or touching the already-built MTP state.
+    q4x_.q4_bank_require_full_ = mtp_prewarmed;
+    for (;;) {
+        q4x_.q4_bank_short_ = false;
+        q4_alloc_banks();
+        if (!q4x_.q4_bank_short_) {
+            break;
+        }
+        if (allow_kv_adapt && kv_downgrade_for_mtp("MTP/full expert bank memory")) {
+            continue;
+        }
+        if (mtp_prewarmed) {
+            q4_mtp_gpu_cache_free(*this);
+            mtp_prewarmed = false;
+            q4x_.q4_mtp_no_mem_ = true;
+            q4x_.q4_bank_require_full_ = false;
+            si::logf("[q4mtp] MTP draft disabled: full expert bank does not fit beside it at ctx %d - plain decode\n",
+                     max_seq);
+            continue;
+        }
+        // No MTP allocation left to release and no lower KV precision: accept
+        // the normal auto bank (may be partial on a card that cannot hold it).
+        q4x_.q4_bank_require_full_ = false;
+        q4x_.q4_bank_short_ = false;
+        q4_alloc_banks();
+        break;
+    }
+    q4x_.q4_bank_require_full_ = false;
     {
         // On-demand u4 slot banks are built inside q4_alloc_banks(), after
         // moe_u4_setup_all() has already run; they run the same fused
@@ -669,20 +741,6 @@ void engine::q4_alloc() {
                 moe_bank_scratch_alloc(d, /*need_u4=*/true, /*need_gather=*/false,
                                        xmx3 ? hp.n_embd : hp.n_ff_exp, /*need_corr=*/xmx3);
             }
-        }
-    }
-    // Allocate the split LM-head half before the prefill-only down int8 store,
-    // and prewarm the model-owned MTP draft state (weights + ring + verify
-    // buffers) when MTP was requested.  Both are real permanent allocations:
-    // doing them here lets q4_build_down_i8() see the true free bytes instead of
-    // reserving a blanket 1800 MiB (which starved down-int8 to 9/5 layers).
-    q4_head_split_setup();
-    if (q4_mtp_enabled(*this)) {
-        const int prof_k = (mp_ && mp_->policy.mtp_k > 0) ? mp_->policy.mtp_k : 4;
-        const int k = std::max(1, std::min(8, si::env::i32("PF_Q4_MTP_K", mtp.mtp_k > 0 ? mtp.mtp_k : prof_k)));
-        const int gdev = si::env::i32("PF_Q4_MTP_GPU_DEV", 1);
-        if (!q4_mtp_gpu_cache_prewarm(*this, max_seq, gdev, k + 1)) {
-            si::logf("[q4mtp] draft prewarm failed at ctx %d (will retry lazily)\n", max_seq);
         }
     }
     q4_build_down_i8();

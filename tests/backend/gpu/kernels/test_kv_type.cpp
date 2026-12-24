@@ -91,6 +91,16 @@ int main() {
               !kv_dtype_has_scales(kv_dtype_t::f32),
           "fp types carry no scale plane");
 
+    printf("next lower (MTP startup fallback)\n");
+    check(kv_dtype_next_lower(kv_dtype_t::f32) == kv_dtype_t::f16, "f32 -> f16");
+    check(kv_dtype_next_lower(kv_dtype_t::bf16) == kv_dtype_t::i8, "bf16 -> i8");
+    check(kv_dtype_next_lower(kv_dtype_t::f16) == kv_dtype_t::i8, "f16 -> i8");
+    check(kv_dtype_next_lower(kv_dtype_t::i8) == kv_dtype_t::i4, "i8 -> i4");
+    check(kv_dtype_next_lower(kv_dtype_t::i4) == kv_dtype_t::i4, "i4 stays i4");
+    check(kv_dtype_row_bytes(kv_dtype_t::f16, 256) > kv_dtype_row_bytes(kv_dtype_t::i8, 256) &&
+              kv_dtype_row_bytes(kv_dtype_t::i8, 256) > kv_dtype_row_bytes(kv_dtype_t::i4, 256),
+          "downgrade strictly shrinks rows");
+
     printf("names\n");
     check(!strcmp(kv_dtype_name(kv_dtype_t::f32), "f32"), "name f32");
     check(!strcmp(kv_dtype_name(kv_dtype_t::f16), "f16"), "name f16");
@@ -131,6 +141,10 @@ int main() {
         {
             kv_scope outer(kv_dtype_t::f32, kv_dtype_t::f16);
             check(kv_k_dtype() == kv_dtype_t::f32 && kv_v_dtype() == kv_dtype_t::f16, "outer scope");
+            outer.set(kv_dtype_t::i8, kv_dtype_t::i4);
+            check(kv_k_dtype() == kv_dtype_t::i8 && kv_v_dtype() == kv_dtype_t::i4,
+                  "scope set updates in place");
+            outer.set(kv_dtype_t::f32, kv_dtype_t::f16);
             {
                 kv_scope inner(kv_dtype_t::i4, kv_dtype_t::i8);
                 check(kv_k_dtype() == kv_dtype_t::i4 && kv_v_dtype() == kv_dtype_t::i8, "nested scope");
