@@ -132,6 +132,7 @@ struct sse_session {
     long long completion_tokens = 0;
     long long reasoning_tokens = 0;
     long long cached_tokens = 0;
+    double prefill_ms = 0.0;
     bool include_usage = false;
     bool chat = true;
     std::string id;
@@ -182,13 +183,14 @@ struct sse_session {
             }
         }
     }
-    void choice_done(long long pt, long long ct, long long rt = 0, long long cached = 0) {
+    void choice_done(long long pt, long long ct, long long rt = 0, long long cached = 0, double pf_ms = 0.0) {
         {
             std::lock_guard<std::mutex> lk(m);
             prompt_tokens += pt;
             completion_tokens += ct;
             reasoning_tokens += rt;
             cached_tokens += cached;
+            prefill_ms += pf_ms;
             if (--remaining > 0) {
                 return;
             }

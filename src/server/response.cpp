@@ -16,6 +16,22 @@
 
 namespace si {
 
+#ifndef SI_SERVER_GIT_REV
+#define SI_SERVER_GIT_REV "0000001"
+#endif
+
+const std::string & server_build_fingerprint() {
+    static const std::string fingerprint = std::string("b1-") + SI_SERVER_GIT_REV;
+    return fingerprint;
+}
+
+json prefill_timings_json(long long processed_tokens, long long cached_tokens, double prompt_ms) {
+    if (processed_tokens <= 0 || prompt_ms <= 0.0) {
+        return json();
+    }
+    return {{"prompt_n", processed_tokens}, {"cache_n", cached_tokens}, {"prompt_ms", prompt_ms}};
+}
+
 void lp_tracker::on_token(int id, float lp, const std::vector<std::pair<int, float>> & top) {
     cur_id = id;
     cur_lp = lp;
@@ -57,6 +73,7 @@ json chat_chunk(const std::string & id, const std::string & model, uint64_t crea
     ch.push_back(std::move(choice));
     return {{"id", id},           {"object", "chat.completion.chunk"},
             {"created", created}, {"model", model},
+            {"system_fingerprint", server_build_fingerprint()},
             {"choices", ch}};
 }
 
@@ -68,7 +85,8 @@ json text_chunk(const std::string & id, const std::string & model, uint64_t crea
         choice["logprobs"] = logprobs;
     }
     ch.push_back(std::move(choice));
-    return {{"id", id}, {"object", "text_completion"}, {"created", created}, {"model", model}, {"choices", ch}};
+    return {{"id", id}, {"object", "text_completion"}, {"created", created}, {"model", model},
+            {"system_fingerprint", server_build_fingerprint()}, {"choices", ch}};
 }
 
 std::string sse_usage_frame(const sse_session & sc) {
@@ -76,8 +94,13 @@ std::string sse_usage_frame(const sse_session & sc) {
                {"object", sc.chat ? "chat.completion.chunk" : "text_completion"},
                {"created", sc.created},
                {"model", sc.model},
+               {"system_fingerprint", server_build_fingerprint()},
                {"choices", json::array()},
                {"usage", usage_json(sc.prompt_tokens, sc.completion_tokens, sc.reasoning_tokens, sc.cached_tokens)}};
+    json tj = prefill_timings_json(sc.prompt_tokens - sc.cached_tokens, sc.cached_tokens, sc.prefill_ms);
+    if (!tj.is_null()) {
+        uj["timings"] = std::move(tj);
+    }
     return "data: " + dump_json(uj) + "\n\n";
 }
 

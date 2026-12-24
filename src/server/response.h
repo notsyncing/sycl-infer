@@ -56,6 +56,7 @@ struct choice_out {
     int prompt_tokens = 0;
     int reasoning_tokens = 0; // generated tokens that made up reasoning_content
     int cached_tokens = 0;    // prompt tokens served from the prefix cache
+    double prefill_ms = 0.0;  // server-side prefill forward time for this choice
     // logprobs / best_of scoring; empty unless the request asked for them
     std::vector<sequence::token_out> tokens;
     std::vector<lp_fragment> chat_lp;
@@ -87,6 +88,8 @@ std::string gen_id();
 // sse.h stays free of the JSON chunk helpers, so the frames live here; the
 // session's counters are read to fill the usage frame.
 
+const std::string & server_build_fingerprint();
+json prefill_timings_json(long long processed_tokens, long long cached_tokens, double prompt_ms);
 json chat_chunk(const std::string & id, const std::string & model, uint64_t created, int index, const json & delta,
                 const json & finish_reason, const json & logprobs = json());
 json text_chunk(const std::string & id, const std::string & model, uint64_t created, int index, const std::string & text,

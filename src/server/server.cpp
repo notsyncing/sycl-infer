@@ -61,6 +61,15 @@ namespace si {
 
 namespace {
 
+json with_server_timing(json body, double prefill_ms, long long prompt_tokens, long long cached_tokens) {
+    body["system_fingerprint"] = server_build_fingerprint();
+    json tj = prefill_timings_json(prompt_tokens - cached_tokens, cached_tokens, prefill_ms);
+    if (!tj.is_null()) {
+        body["timings"] = std::move(tj);
+    }
+    return body;
+}
+
 int64_t wall_ns() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(
                    std::chrono::system_clock::now().time_since_epoch())
@@ -321,6 +330,7 @@ void run_text_choice(scheduler & sched, const gen_params & gp, const std::vector
     out.n_gen = seq->n_generated;
     out.prompt_tokens = seq->prompt_tokens;
     out.cached_tokens = seq->reused;
+    out.prefill_ms = seq->pf_ms;
     if (chat && !out.tools.empty()) {
         out.finish = "tool_calls";
     } else {
@@ -502,13 +512,17 @@ void stream_chat_text_choice(std::shared_ptr<sse_session> sc, scheduler & sched,
         parser.finish();
         const std::string finish = sf.stopped ? "stop"
                                               : (parser.tool_calls().empty() ? seq->finish_reason : "tool_calls");
-        sc->q->push("data: " + dump_json(chat_chunk(sc->id, sc->model, sc->created, index, json::object(), finish))
-                    + "\n\n");
+        json final_chunk = chat_chunk(sc->id, sc->model, sc->created, index, json::object(), finish);
+        json tj = prefill_timings_json(seq->prompt_tokens - seq->reused, seq->reused, seq->pf_ms);
+        if (!tj.is_null()) {
+            final_chunk["timings"] = std::move(tj);
+        }
+        sc->q->push("data: " + dump_json(final_chunk) + "\n\n");
         const bool aborted = sc->cancelled();
         const char * trace_reason =
                 aborted ? "abort" : (finish == "length" ? "length" : "stop");
         emit_server_trace(*sc, trace_start, trace_reason, seq->n_generated);
-        sc->choice_done(seq->prompt_tokens, seq->n_generated, reasoning_tokens, seq->reused);
+        sc->choice_done(seq->prompt_tokens, seq->n_generated, reasoning_tokens, seq->reused, seq->pf_ms);
     } catch (const std::exception &) {
         sse_error(sc, index, "generation failed");
         emit_server_trace(*sc, trace_start, sc->cancelled() ? "abort" : "stop", 0);
@@ -668,11 +682,16 @@ void stream_completion_text_choice(std::shared_ptr<sse_session> sc, scheduler & 
         }
         send(suffix);
         const std::string finish = sf.stopped ? "stop" : seq->finish_reason;
-        sc->q->push("data: " + dump_json(text_chunk(sc->id, sc->model, sc->created, index, "", finish)) + "\n\n");
+        json final_chunk = text_chunk(sc->id, sc->model, sc->created, index, "", finish);
+        json tj = prefill_timings_json(seq->prompt_tokens - seq->reused, seq->reused, seq->pf_ms);
+        if (!tj.is_null()) {
+            final_chunk["timings"] = std::move(tj);
+        }
+        sc->q->push("data: " + dump_json(final_chunk) + "\n\n");
         const bool aborted = sc->cancelled();
         const char * trace_reason = aborted ? "abort" : (finish == "length" ? "length" : "stop");
         emit_server_trace(*sc, trace_start, trace_reason, seq->n_generated);
-        sc->choice_done(seq->prompt_tokens, seq->n_generated, 0, seq->reused);
+        sc->choice_done(seq->prompt_tokens, seq->n_generated, 0, seq->reused, seq->pf_ms);
     } catch (const std::exception &) {
         emit_server_trace(*sc, trace_start, sc->cancelled() ? "abort" : "stop", 0);
         sc->choice_done(0, 0);
@@ -1061,12 +1080,13 @@ int serve(engine & e, const server_config & cfg) {
                     ca += out.cached_tokens;
                 }
                 set_json(res, 200,
-                         {{"id", id},
-                          {"object", "chat.completion"},
-                          {"created", created},
-                          {"model", model},
-                          {"choices", choices},
-                          {"usage", usage_json(pu, cu, ru, ca)}});
+                         with_server_timing({{"id", id},
+                                             {"object", "chat.completion"},
+                                             {"created", created},
+                                             {"model", model},
+                                             {"choices", choices},
+                                             {"usage", usage_json(pu, cu, ru, ca)}},
+                                            0.0, pu, ca));
                 return;
             }
 
@@ -1111,16 +1131,17 @@ int serve(engine & e, const server_config & cfg) {
                 choice_out out;
                 run_mtp_choice(e, prompt, gp, stops, true, thinking, parse_tools, out);
                 set_json(res, 200,
-                         {{"id", id},
-                          {"object", "chat.completion"},
-                          {"created", created},
-                          {"model", model},
-                          {"choices", json::array({{{"index", 0},
-                                                    {"message", chat_message_json(out, thinking)},
-                                                    {"finish_reason", out.finish},
-                                                    {"logprobs", nullptr}}})},
-                          {"usage",
-                           usage_json(out.prompt_tokens, out.n_gen, out.reasoning_tokens, out.cached_tokens)}});
+                         with_server_timing({{"id", id},
+                                             {"object", "chat.completion"},
+                                             {"created", created},
+                                             {"model", model},
+                                             {"choices", json::array({{{"index", 0},
+                                                                       {"message", chat_message_json(out, thinking)},
+                                                                       {"finish_reason", out.finish},
+                                                                       {"logprobs", nullptr}}})},
+                                             {"usage",
+                                              usage_json(out.prompt_tokens, out.n_gen, out.reasoning_tokens, out.cached_tokens)}},
+                                            0.0, out.prompt_tokens, out.cached_tokens));
                 return;
             }
             auto sc = std::make_shared<sse_session>();
@@ -1143,6 +1164,7 @@ int serve(engine & e, const server_config & cfg) {
         if (!stream) {
             json choices = json::array();
             long long pu = 0, cu = 0, ru = 0, ca = 0;
+            double pf_ms = 0.0;
             for (int c = 0; c < n; c++) {
                 choice_out out;
                 run_text_choice(sched, gp_for_choice(gp, c), stops, prompt, true, thinking, parse_tools, out, tag);
@@ -1155,14 +1177,16 @@ int serve(engine & e, const server_config & cfg) {
                 cu += out.n_gen;
                 ru += out.reasoning_tokens;
                 ca += out.cached_tokens;
+                pf_ms += out.prefill_ms;
             }
             set_json(res, 200,
-                     {{"id", id},
-                      {"object", "chat.completion"},
-                      {"created", created},
-                      {"model", model},
-                      {"choices", choices},
-                      {"usage", usage_json(pu, cu, ru, ca)}});
+                     with_server_timing({{"id", id},
+                                         {"object", "chat.completion"},
+                                         {"created", created},
+                                         {"model", model},
+                                         {"choices", choices},
+                                         {"usage", usage_json(pu, cu, ru, ca)}},
+                                        pf_ms, pu, ca));
             return;
         }
 
@@ -1257,6 +1281,7 @@ int serve(engine & e, const server_config & cfg) {
         if (!stream) {
             json choices = json::array();
             long long pu = 0, cu = 0, ca = 0;
+            double pf_ms_total = 0.0;
             int index = 0;
             const bool score = best_of > n;
             for (size_t pi = 0; pi < cp.tokens.size(); pi++) {
@@ -1269,6 +1294,7 @@ int serve(engine & e, const server_config & cfg) {
                     }
                     choice_out out;
                     run_text_choice(sched, g, stops, cp.tokens[pi], false, false, false, out, tag);
+                    pf_ms_total += out.prefill_ms;
                     outs.push_back(std::move(out));
                 }
                 if (score) {
@@ -1289,12 +1315,13 @@ int serve(engine & e, const server_config & cfg) {
                 }
             }
             set_json(res, 200,
-                     {{"id", id},
-                      {"object", "text_completion"},
-                      {"created", created},
-                      {"model", model},
-                      {"choices", choices},
-                      {"usage", usage_json(pu, cu, 0, ca)}});
+                     with_server_timing({{"id", id},
+                                         {"object", "text_completion"},
+                                         {"created", created},
+                                         {"model", model},
+                                         {"choices", choices},
+                                         {"usage", usage_json(pu, cu, 0, ca)}},
+                                        pf_ms_total, pu, ca));
             return;
         }
 

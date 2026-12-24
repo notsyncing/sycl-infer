@@ -219,6 +219,16 @@ logprob 只挂载一次、usage 的各计数器——这些此前只能靠驱动
   cached），`prompt_tokens_details.audio_tokens` 与
   `completion_tokens_details.{audio,accepted_prediction,rejected_prediction}_tokens` 恒为 0 占位。
   `/v1/completions` 不做 reasoning 拆分，所以那里 `reasoning_tokens` 传 0（`stream_completion_text_choice`，`server.cpp`）。
+* `system_fingerprint` 是 `b1-<revision>`（`server_build_fingerprint`，`response.cpp`）：revision 由 CMake 在
+  `server.cpp` 上定义 `SI_SERVER_GIT_REV`（`git rev-parse --short=12 HEAD`；无 git 的源树回退
+  `0000001`），所有 chat/completion chunk、usage frame 与非流式顶层响应带同一个值。它是给外部
+  Giraffe prompt-processing-speed 检查的稳定 build 标记（其协议要求 llama.cpp 风格 `b<build>-<rev>`）。
+* `timings` 是每请求 prefill 计时（兼容 llama.cpp `timings`）：`prompt_n = prompt_tokens - cached_tokens`、
+  `cache_n = cached_tokens`、`prompt_ms` = 调度器为该序列累计的 prefill forward 时间（`sequence::pf_ms`）。
+  `scheduler.cpp` 每个 prefill chunk 都累计 `pf_ms`（不再只限 `PF_SRV_TIME`）；流式的最终 choice chunk
+  与 usage chunk、以及非流式 chat/completion 顶层都带 `timings`（多 choice 求和）。多模态/MTP 不走调度器，
+  `prefill_ms=0` 因此只带 `system_fingerprint` 不带 `timings`。Giraffe 的 prefill 检查凭这两个字段
+  识别并计算冷/热 prefill 速率。
 
 ### 2.7 流式 SSE
 
@@ -754,7 +764,9 @@ HTTP API **没有任何鉴权**，而绑定地址一旦不是 loopback 就等于
 | `usage.prompt_tokens_details.cached_tokens` | ✅ | 前缀缓存命中的 prompt token 数（`sequence::reused`）；多模态/MTP 路径恒为 0 |
 | `usage.prompt_tokens_details.audio_tokens` | ✅ | 恒为 0（占位） |
 | `usage.prompt_cache_hit_tokens` / `usage.prompt_cache_miss_tokens` | ✅ | DeepSeek 风格的同义字段（hit = cached，miss = prompt - cached） |
-| `system_fingerprint` / `service_tier` | ❌ | |
+| `system_fingerprint` | ✅ | `b1-<SI_SERVER_GIT_REV>`；流式每个 chunk/usage frame 与非流式响应一致 |
+| `timings` | ✅ | `{prompt_n,cache_n,prompt_ms}`；流式 final chunk/usage frame 与非流式顶层带（多 choice 求和）；多模态/MTP 不带 |
+| `service_tier` | ❌ | |
 
 ### 8.3 `POST /v1/completions` 请求/响应
 

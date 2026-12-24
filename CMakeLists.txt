@@ -21,6 +21,18 @@ endif()
 
 project(sycl-infer LANGUAGES CXX)
 
+# Server build marker for response system_fingerprint (b<build>-<revision>).
+# Giraffe's prompt-processing-speed check requires a consistent self-reported
+# revision marker; keep it scoped to server.cpp so device sources are unaffected.
+execute_process(COMMAND git rev-parse --short=12 HEAD
+                WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+                OUTPUT_VARIABLE SI_GIT_REV OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+if(NOT SI_GIT_REV MATCHES "^[0-9a-f]+$")
+    set(SI_GIT_REV "0000001")
+endif()
+set_source_files_properties(src/server/server.cpp
+                            PROPERTIES COMPILE_DEFINITIONS "SI_SERVER_GIT_REV=\"${SI_GIT_REV}\"")
+
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 # libsycl_infer links the engine core into a shared object, so every core

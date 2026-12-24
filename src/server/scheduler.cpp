@@ -565,8 +565,8 @@ void scheduler::loop() {
                         break;
                     }
                     const auto t_pf1 = std::chrono::steady_clock::now();
+                    s->pf_ms += dms(t_pf0, t_pf1);
                     if (tdbg) {
-                        s->pf_ms += dms(t_pf0, t_pf1);
                         // Per-chunk prefill time: a single long prompt then yields
                         // the marginal prefill throughput at every depth (the
                         // chunk at pos P is pp<n>@P).  Host-only diagnostic.
