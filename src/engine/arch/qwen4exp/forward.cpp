@@ -596,6 +596,7 @@ void engine::q4_alloc() {
         q4x_.qsa.idx_dev_buf.resize(nb);
         q4x_.qsa.dev.resize(nb);
         q4x_.qsa.handoff.resize(nb);
+        q4x_.qsa.pc_cap.resize((size_t)attn_layers());
         si::logf("[q4] QSA: host indexer, top-%d of %d-key pools (ctx %d > %d)\n", q4_hp(hp).idx_top_k, q4_hp(hp).idx_kpool,
                 max_seq, q4_hp(hp).idx_top_k);
    }
@@ -1391,6 +1392,22 @@ void engine::q4_prefill_common(const std::vector<int> & toks, int slot, int n, i
         // end checkpoint (the only resumable one) as the prompt advances.
         if (!aligned) {
             return;
+        }
+        // Keep only the boundaries that survive the fixed checkpoint-slot
+        // budget (the latest pc_max_states grid boundaries of this prompt).
+        // Earlier boundaries would be evicted by later ones before the prompt
+        // finishes, so capturing them only repeats full QSA/PLE/GDN state
+        // snapshots for nothing on a long prompt.
+        if (pc_max_states > 0) {
+            const int grid = pc_chunk_tokens();
+            const int end_pos = cpos + cn;
+            if (grid > 0 && (end_pos % grid) == 0) {
+                const int total_b = (start + n) / grid;
+                const int b = end_pos / grid;
+                if (total_b - b >= pc_max_states) {
+                    return;
+                }
+            }
         }
         pc_capture_begin(slot, toks, cpos, cpos, cn, /*single_boundary=*/true, tag, inf);
     };
@@ -3984,7 +4001,7 @@ void engine::q4_forward_impl(int mode, int n_tok, bool with_head, int pp_stage, 
             // projection path and is covered by PF_Q4_MTP_SELFTEST).  It skips
             // the b.res D2H/H2D round trip (~1 ms).  PF_Q4_PLE_VERIFY=0 is the
             // host-path A/B.
-            const bool ple_adev = ple_devbuf || (ple_adev_on && !is_cpu(dev) && (!inf->pc_active || inf->mtp_dt)
+            const bool ple_adev = ple_devbuf || (ple_adev_on && !is_cpu(dev)
                                   && (!q4x_.q4_verify_on_ || ple_verify));
             if (!ple_adev) {
                 to_host(dev, q4x_.q4_host_res_, b.res, (size_t)n_tok * hc_dim * sizeof(float));
@@ -4099,8 +4116,28 @@ void engine::q4_forward_impl(int mode, int n_tok, bool with_head, int pp_stage, 
                 DQ(dev).memcpy(b.block, q4x_.q4_ple_hist_ + (size_t)ple_slot0 * (size_t)hr * (size_t)hc_dim,
                                (size_t)hr * (size_t)hc_dim * sizeof(float));
                 const int keep = n_tok < hr ? n_tok : hr;
-                const size_t rows = ple_pc ? (size_t)n_tok : (size_t)keep;
-                const size_t off = ple_pc ? 0 : (size_t)(n_tok - keep);
+                int need_from = n_tok - keep;
+                if (ple_pc && inf) {
+                    // Only the rows a captured boundary's history window reads
+                    // need to cross back to the host: the chunk's end boundary
+                    // needs the last `hr` normed rows, not the whole chunk.
+                    const int base_pos = cposs[0];
+                    for (int p = base_pos + kBlockSize; p <= base_pos + n_tok; p += kBlockSize) {
+                        const int st = inf->pc_row_slot[(p / kBlockSize) % kPcMapLen];
+                        if (st >= 0) {
+                            const int cand = p - hr - base_pos;
+                            if (cand < need_from) {
+                                need_from = cand;
+                            }
+                            break;
+                        }
+                    }
+                    if (need_from < 0) {
+                        need_from = 0;
+                    }
+                }
+                const size_t rows = (size_t)(n_tok - need_from);
+                const size_t off = (size_t)need_from;
                 sycl::event cev = DQ(dev).memcpy(q4x_.q4_ple_b_ + off * (size_t)hc_dim,
                                                  b.gate + off * (size_t)hc_dim,
                                                  rows * (size_t)hc_dim * sizeof(float));
@@ -6528,6 +6565,48 @@ void engine::q4_forward_impl(int mode, int n_tok, bool with_head, int pp_stage, 
         }
     }
 
+    // Prefix-cache QSA device snapshots: each attention layer enqueued its
+    // pool/ring D2H copy into its own pinned buffer during the layer loop.
+    // Only the layers in this call's attention range belong to this thread, so
+    // the two PP stages never touch each other's pending state.  Wait every
+    // pending copy before converting: on a single stage all events are on one
+    // in-order queue, and waiting each is needed when a serial forward spans
+    // both devices.
+    if (q4x_.qsa.on && pc_enabled && !q4x_.qsa.pc_cap.empty()) {
+        const int fin_lo = (cap || pp) ? attn_lo : 0;
+        const int fin_hi = (cap || pp) ? attn_hi : attn_layers();
+        bool any_pending = false;
+        for (int a = fin_lo; a < fin_hi && a < (int)q4x_.qsa.pc_cap.size(); a++) {
+            qsa_state::pc_cap_t & pc = q4x_.qsa.pc_cap[(size_t)a];
+            if (pc.pending) {
+                pc.ev.wait();
+                any_pending = true;
+            }
+        }
+        if (any_pending) {
+            for (int a = fin_lo; a < fin_hi && a < (int)q4x_.qsa.pc_cap.size(); a++) {
+                qsa_state::pc_cap_t & pc = q4x_.qsa.pc_cap[(size_t)a];
+                if (!pc.pending) {
+                    continue;
+                }
+                if (pc.st >= 0 && (size_t)pc.st < q4x_.q4_pc_qsa_.size()) {
+                    qwen4exp_state::q4_pc_qsa_state & stt = q4x_.q4_pc_qsa_[(size_t)pc.st];
+                    if (a < (int)stt.pool.size() && a < (int)stt.ring.size()) {
+                        const uint16_t * h16 = reinterpret_cast<const uint16_t *>(pc.buf);
+                        stt.pool[(size_t)a].resize(pc.npo);
+                        for (size_t i = 0; i < pc.npo; i++) {
+                            stt.pool[(size_t)a][i] = ggml_half_to_float(h16[i]);
+                        }
+                        stt.ring[(size_t)a].resize(pc.nr);
+                        for (size_t i = 0; i < pc.nr; i++) {
+                            stt.ring[(size_t)a][i] = ggml_half_to_float(h16[pc.npo + i]);
+                        }
+                    }
+                }
+                pc.pending = false;
+            }
+        }
+    }
     if (hc_pend.pending) {
         // Defensive: a deferred combine that never reached its hc_mix still
         // updates the residual/norm the old path would have written.

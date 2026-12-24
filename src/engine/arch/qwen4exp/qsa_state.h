@@ -136,6 +136,22 @@ struct qsa_state {
         size_t pool_synced_np = 0;
     };
     std::vector<std::vector<std::unique_ptr<idx_slot_dev>>> idx_slot;
+    // Prefix-cache device-pool snapshot staging, one pinned buffer per
+    // attention layer so the per-layer D2H copies can be enqueued without
+    // stalling the prefill pipeline.  q4_forward_impl waits the pending
+    // copies at the end of the forward and converts them into the checkpoint
+    // slot.
+    struct pc_cap_t {
+        sycl::half * buf = nullptr;
+        size_t cap = 0;
+        int dev = -1;
+        bool pending = false;
+        int st = -1;
+        size_t npo = 0;
+        size_t nr = 0;
+        sycl::event ev;
+    };
+    std::vector<pc_cap_t> pc_cap;
     // Per-device pinned handoff staging for the host -> device pool/ring copy
     // that happens once per (layer, slot) at the first sparse decode token.
     struct handoff_t {

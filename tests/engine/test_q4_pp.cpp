@@ -196,11 +196,12 @@ int main(int argc, char ** argv) {
         setenv("PF_Q4_PLEGPU_PF", "0", 1);
         setenv("PF_Q4_PLE_DEV", "0", 1);
     }
-    // A captured chunk forces the host PLE epilogue and disables the device
-    // QSA prefill selector, so a PC-on cold run differs from a no-PC run at
-    // near ties.  Warm PC runs must still reproduce the cold PC run exactly.
-    // A non-default PP chunk changes the dense batch M and thus near-tie logits
-    // even without the prefix cache; compare semantically in that A/B mode.
+    // Prefix-cache capture takes the same device QSA prefill selector and
+    // device PLE epilogue as a no-PC run; checkpoints snapshot the device
+    // pool/ring at retained boundaries.  Warm PC runs must still reproduce the
+    // cold PC run exactly.  A non-default PP chunk changes the dense batch M
+    // and thus near-tie logits even without the prefix cache; compare
+    // semantically in that A/B mode.
     const char * chunk_env = si::env::str("PF_Q4_PP_CHUNK");
     const bool alt_chunk = chunk_env && std::atoi(chunk_env) > 0 && std::atoi(chunk_env) != 1024;
     const bool expect_serial = si::env::flag("TEST_Q4_PP_EXPECT_SERIAL");
@@ -249,6 +250,9 @@ int main(int argc, char ** argv) {
             const run_result warmpp = run_prefill(e, pb, 0, true, true);
             CHECK(warmpp.matched == 125952);
             compare_logits("big warm PP vs big cold PC", cold.log, warmpp.log);
+            // Long prompts capture only the latest checkpoint-window boundaries:
+            // earlier ones would be evicted before the prompt completes.
+            CHECK(e.pc_stat_evict_states == 0);
             size_t extra_floats = 0;
             for (const auto & st : e.q4x_.q4_pc_qsa_) {
                 for (const auto & v : st.pool) {
@@ -396,12 +400,10 @@ int main(int argc, char ** argv) {
             // tracking is enabled through pc_admit; cold run captures checkpoints
             const run_result pcCold = run_prefill(e, pA, 0, true, true);
             CHECK(pcCold.matched == 0);
-            // A captured chunk forces the host PLE epilogue (so its normed rows
-            // can be checkpointed), while a no-PC run uses the device epilogue;
-            // that deterministic near-tie difference is why the cold-PC vs
-            // serial check is strict only with PF_Q4_PLEGPU_PF=0.  Warm PC runs
+            // Prefix-cache capture now runs the same device QSA prefill
+            // selector and device PLE epilogue as a no-PC run; warm PC runs
             // must reproduce the cold PC run exactly.
-            compare_logits("pc cold auto vs serial A", serA.log, pcCold.log, false);
+            compare_logits("pc cold auto vs serial A", serA.log, pcCold.log, !alt_chunk);
             CHECK(e.pc_stat_misses > miss0);
             CHECK(e.pc_stat_hits == hits0);
 

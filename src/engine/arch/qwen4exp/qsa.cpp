@@ -2207,7 +2207,7 @@ bool engine::qsa_attention(int a, const layer_t & L, int dev, int n_tok, const s
         // both i8 and i4 (see qsa_gather_rows_launch), so long-context i4 (the
         // profile's >256k KV tier, including 1M) gets the device path too.
         bool ok = !is_cpu(dev) && devkv0 && hd == 256 && n_tok <= kMaxB * kMaxT
-                  && !(inf && inf->pc_active && !inf->mtp_dt) && !(mtp_v && q4x_.qsa.pf_staged)
+                  && !(mtp_v && q4x_.qsa.pf_staged)
                   && q4_layer(L).idx.q_proj.type == 30 && q4_layer(L).idx.k_proj.type == 30;
         int cslot = -1;
         if (ok) {
@@ -2321,7 +2321,7 @@ bool engine::qsa_attention(int a, const layer_t & L, int dev, int n_tok, const s
                     float * hk = h.stage;
                     q.memcpy(hk, b.k, nk * sizeof(float)).wait();
                     qsa_apply_update(a, L, n_tok, posv.data(), slotv.data(), nullptr, nullptr, false, nullptr, hk,
-                                     nullptr);
+                                     inf);
                     auto & sp = q4x_.qsa.cache[(size_t)a][(size_t)cslot];
                     sycl::half * hp = (sycl::half *)h.stage;
                     if (sp) {
@@ -2348,6 +2348,56 @@ bool engine::qsa_attention(int a, const layer_t & L, int dev, int n_tok, const s
                                                 wf32(dev, q4_layer(L).idx.k_norm), id, kp, hp.n_rot, hp.rope_base,
                                                 hp.rms_eps, n_tok);
                 });
+                // Prefix cache: the device owns the QSA pool/ring on this path.
+                // Snapshot the boundary's exact pool/ring into the checkpoint
+                // slot without falling back to the host selector.  The D2H copy
+                // goes into a per-layer pinned buffer and is not waited here:
+                // q4_forward_impl waits once on the last pending layer's event
+                // after the layer loop, so the prefill pipeline never stalls on
+                // a mid-layer queue drain.
+                if (inf && inf->pc_active && !inf->mtp_dt
+                    && (pos0 + n_tok) % kBlockSize == 0 && n_pool_vis > 0) {
+                    const int st = inf->pc_row_slot[((pos0 + n_tok) / kBlockSize) % kPcMapLen];
+                    if (st >= 0 && (size_t)st < q4x_.q4_pc_qsa_.size()
+                        && a < (int)q4x_.q4_pc_qsa_[(size_t)st].pool.size()
+                        && a < (int)q4x_.q4_pc_qsa_[(size_t)st].ring.size()
+                        && a < (int)q4x_.qsa.pc_cap.size()) {
+                        const size_t npo = (size_t)n_pool_vis * (size_t)id;
+                        const size_t nr = (size_t)kp * (size_t)id;
+                        const size_t need = npo + nr;
+                        qsa_state::pc_cap_t & pc = q4x_.qsa.pc_cap[(size_t)a];
+                        if (pc.pending) {
+                            pc.ev.wait();
+                            pc.pending = false;
+                        }
+                        if (!pc.buf || pc.cap < need || pc.dev != dev) {
+                            const int old_dev = pc.dev;
+                            if (pc.buf) {
+                                sycl::queue & oq = dev_queue(old_dev < 0 ? dev : old_dev);
+                                oq.wait();
+                                sycl::free(pc.buf, oq);
+                                pc.buf = nullptr;
+                            }
+                            const int kp_s = qsa_pool_div(hp);
+                            const size_t full = ((size_t)q4x_.qsa.max_seq / (size_t)kp_s + 2) * (size_t)id
+                                                + (size_t)kp_s * (size_t)id;
+                            pc.buf = (sycl::half *)sycl::malloc_host(full * sizeof(sycl::half), dev_queue(dev));
+                            if (!pc.buf) {
+                                throw std::runtime_error("qwen4exp: QSA PC staging allocation failed");
+                            }
+                            pc.cap = full;
+                            pc.dev = dev;
+                        }
+                        if (npo > 0) {
+                            (void)q.memcpy(pc.buf, sd.pool, npo * sizeof(sycl::half));
+                        }
+                        pc.st = st;
+                        pc.npo = npo;
+                        pc.nr = nr;
+                        pc.ev = q.memcpy(pc.buf + npo, sd.ring, nr * sizeof(sycl::half));
+                        pc.pending = true;
+                    }
+                }
             }
             if (!need) {
                 if (qdbg) {

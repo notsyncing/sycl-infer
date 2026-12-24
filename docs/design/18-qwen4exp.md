@@ -555,16 +555,22 @@ own host state to the same numbered checkpoint slot (`pc_extra_floats`,
   no extra kernel is needed.
 * **QSA indexer pool and ring** — the raw 128-wide indexer keys, which are not
   in the paged KV and cannot be recomputed without the prefix hidden states.
-  `qsa_apply_update` snapshots them at each completed block whose
-  `step_info::pc_row_slot` names a checkpoint; the serialized record carries
-  the pool/ring for every attention layer.
+  The sparse-prefill device selector snapshots its device pool/ring into a
+  per-layer pinned buffer asynchronously (no mid-layer wait), and
+  `q4_forward_impl` converts the pending layers into the checkpoint slot after
+  the layer loop; the host fallback/`qsa_apply_update` path snapshots the host
+  state.  The serialized record carries the pool/ring for every attention
+  layer.  On a long prompt only the latest `pc_max_states` grid boundaries are
+  captured, matching the retained checkpoint window and avoiding repeated
+  snapshot/eviction work for boundaries that would be evicted before the prompt
+  finishes.
 * There is **no host attention mirror**.  The host sparse fallback gathers and
   dequantizes the selected rows from the same paged KV pool the device path
   reads, so a quantized KV type resumes exactly.  Restore calls
   `qsa_reset_slot` and installs the host pool/ring; the device pool is
-  handed off lazily on the first sparse decode.  The capture path keeps the
-  QSA state on the host path (`qsa_attention` skips the device prefill
-  selector while `pc_active` is set without `mtp_dt`).
+  handed off lazily on the first sparse decode.  Prefix-cache capture runs the
+  same device prefill selector, sparse attention, and if available device PLE
+  epilogue as a no-PC run; cold PC prefill therefore matches a no-PC prefill.
 
 The prefix-cache capture/restore is exact for the model-owned extras: a
 warm PP resume (including QSA ring/pool, PLE history and GDN/conv state) was
