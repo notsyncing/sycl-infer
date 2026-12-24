@@ -4060,3 +4060,459 @@ XMX attention at 512 keys, cb4 grouped BN=64/BM=16 env cells (slower than BN=128
 **Benchmark protocol on this box**: the Xe driver does not return GTT after a process exits (clean
 or crash; `MemAvailable` stays ~14-16 GiB), so only the **first** full-residency process after a
 reboot runs correctly.  Measure one cell per boot and reboot between cells.
+
+
+---
+
+# Archived PERFORMANCE.md qwen4exp sections (moved 2026-12-24)
+
+## 5. Qwen4-35B-A3B — the 35B `qwen4exp` variant
+
+`Qwen4-35B-A3B-UD-Q4_K_M` (2 shards, 22.6 GiB, `general.architecture = qwen4exp`): the smaller
+sibling of Qwen3.8-Flash-Next with the same HC + PLE + QSA forward but 40 trunk layers + a
+bundled NextN block (`block_count 41`, `nextn_predict_layers 1`, so `n_layer 40`), `n_embd 2048`,
+16 query / 2 KV heads x 256, hyper-connection 4 streams / low_rank **256**, 256 routed experts
+top-8 (expert_ff 512), and (unlike the 104 GiB file) **merged tensors**: `attn_qkv_gate`,
+`ssm_beta_alpha` and `hc_*_down_inject` are single row-concatenations the loader binds as
+interior-view `wt` slices.  Expert types vary per layer: gate/up IQ4_XS on 0-7, Q4_K on 8-31,
+Q5_K on 32-39; down Q5_K on 0-31 (Q5_1/Q8_0 elsewhere) and Q6_K on the last eight.
+
+**Measured configuration** (2026-12-21, final code): 2 × Arc A770 16 GB, AOT Release
+(`-DSYCL_INFER_AOT=ON`, device image `acm-g10`), oneDNN 2026.1, driver 12.55.8; model
+`/path/to/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf`, layer map
+`0-19:gpu.0,20-39:gpu.1`, env `PF_PREFIX_CACHE=0 PF_MOE_DOWN_I8=0`, KV auto by context
+(**f16 ≤ 64k, i8 > 64k, i4 > 256k**; an explicit `--kv-type` wins).  The depth table uses
+`dev/bench_long <gguf> <depth> 32 1 <layer-map>` (prompt = depth, then 32 greedy decode tokens,
+one process per cell); the MTP cells use `dev/bench_mtp2` (short context) and
+`dev/bench_mtp_long` (depth) with the external Q8_0 sidecar
+`/path/to/mtp-Qwen4-35B-A3B-Q8_0.gguf`.
+
+**Current defaults.**
+
+* **Placement and memory.**  `policy.auto_capacity = true` fills each card's expert bank when no
+  `--moe-vram-mb` is given: at the measured contexts every cell holds **40/40 layers × 256/256
+  experts** resident.  The fused u4 gate/up bank is **capacity-gated** (`policy.u4_expert_bank =
+  true`): it packs on the 35B when the whole expert set fits beside the KV pool, and is declined
+  at 1M i4 KV where the ~1.0 GiB extra does not fit, keeping the raw bank fully resident.  The
+  `--moe-vram-mb` budget is still a ceiling, not a guarantee (`PF_Q4_BANK_RESERVE_MB=128`).
+  Profile `policy.kv_tiers` selects the KV type by context (`n_embd=2048`: f16 ≤ 64k, i8 above
+  64k, i4 above 256k); `--kv-type` overrides.  The profile prefix cache is enabled
+  (`policy.prefix_cache = true`, checkpoints at the 1024-token `kMaxB*kMaxT` chunk boundary,
+  carrying GDN/conv state plus PLE history and QSA pool/ring in host USM); `PF_PREFIX_CACHE=0`
+  is only the benchmark convention.
+* **Scheduler.**  `policy.max_decode_rows = 1`: the scheduler decodes one row per forward and
+  serialises sequences (two rows select roughly twice the distinct experts; a 2-row forward is
+  not a win).
+* **Decode graph.**  `policy.decode_graph = true` records the decode phases
+  (`PF_Q4_DEC_GRAPH=1`); the dense decode graph re-arms the deferred QSA indexer update on
+  every replay, so a dense prompt that crosses the 2048-key boundary keeps the pool current,
+  and the sparse decode path is recorded too (`PF_Q4_DEC_GRAPH_SPARSE`, default on).
+  `attn_xmx` now receives the host `step_info` on the i8-KV long-prefill path (fixes the
+  long-prefill crash).
+* **LM head.**  `policy.head_split = true`: on a two-GPU map the 248320 × 2048 int8 LM head
+  is split across the cards (lower/upper half rows, per-row partial argmax merged on the host,
+  bit-identical to the full-row head).  `PF_HEAD_U4` defaults **off** when this two-GPU split
+  is available and explicit environment values (`PF_HEAD_U4`, `PF_Q4_HEAD_SPLIT`) win.
+* **MTP / NextN.**  Opt-in (`--mtp`; `PF_Q4_MTP_DRAFT=1` for the model-owned draft path), with
+  draft count default `policy.mtp_k = 4` (`--mtp N` / `PF_Q4_MTP_K` override).  An external
+  sidecar is selected with `PF_Q4_MTP_DRAFT_FILE=<mtp-sidecar.gguf>`.  Attention is **dense below
+  `idx_top_k = 2048` keys and QSA above** (mathematically identical in the dense region and no
+  indexer state there); `PF_Q4_MTP_QSA=1` forces QSA, `PF_Q4_MTP_QSA=0` or `PF_Q4_NOQSA=1`
+  forces dense.  The CLI no longer forces `PF_Q4_NOQSA=1` for `--mtp`; the verify chooses
+  dense/QSA from its own key budget.  The draft KV ring is **dynamic**: `PF_Q4_MTP_CAP` defaults to **0** (grow on
+  demand at ~2 KB/position while keeping cached weights); an explicit value sets a hard ceiling
+  and falls back to plain decode with one log line.  Verify state is ensured lazily for the
+  request's `k+1` rows, and prompt staging commits **16 positions per batch** by default
+  (`PF_Q4_MTP_COMMIT_BATCH=16`; `PF_Q4_MTP_BIG_BATCH=0` caps at 8; `PF_Q4_MTP_EH_SHARED=1`
+  stages the compact `eh_proj` activation).
+* **QSA.**  Sparse prefill and decode attend the selected pooled cells through
+  `qsa_attn_direct_launch` (f16 and i8 read the paged KV rows directly; i4 keeps the compact
+  gather; `PF_QSA_DIRECT=0` restores gather + classic attention).  The device selector is used
+  at/above `policy.qsa_sel_dev_depth = 8192` (`PF_QSA_SEL_DEV` overrides).  QSA scratch is lazy:
+  the compact gather pool and per-layer prefill selector scratch are allocated only on the
+  fallback paths, saving **66 MB total** (33 MB/card at 512) and neutral to timing.
+
+### 5.1 By context depth, one stream
+
+Warm cells on the 2026-12-21 final code, conditions above, 32 greedy tokens per cell:
+
+| depth | KV | prefill (tok/s) | decode (tok/s) | stream hash |
+|---:|:--:|---:|---:|---|
+| 512 | f16 | **925.6** best-of-2 warm (mean 742.1 incl. first-rep calibration) | **56.5** best (mean 55.3) | `d9dad41601e82183` |
+| 4 096 | f16 | **895.8** | **49.8** | `f51a32ada66089e0` |
+| 16 384 | f16 | **863.8** | **49.5** | `c75a31cc051bd711` |
+| 65 536 | i8 | **740.0** | **47.6** | `4675731e8260d98c` |
+| 131 072 | i8 | **583.1** | **46.9** | `aba17f1f25f76374` |
+
+Decode is flat across depth (56.5 → 46.9 tok/s from 512 to 128k); the long-context decode
+stream hashes are unchanged from the baseline.  The prefill cells above the 2048-key dense
+boundary include the direct QSA sparse prefill and the Q5_K/Q6_K DP4A expert kernels; the
+long-decode cells include direct
+sparse QSA attention, parallel indexer norm/RoPE, fused per-warp top-k, the recorded sparse
+decode graph and lazy QSA scratch.  The box drifts ~13 % with thermal/load: an earlier
+quiet-window repeat of the same expert-kernel branch measured prefill 4k 910 / 16k 891 / 64k 800
+/ 128k 623 tok/s; compare cells only within one run.
+
+**Prefill expert kernels.**  For one 1024-token chunk the routed-expert kernel time is
+**302.5 ms** (previously 409.8 ms): fused u4/cb4 gate+up **142.1**, raw Q5_K gate/up DP4A
+**55.1**, Q5_K down DP4A **80.1**, Q6_K down DP4A **25.2 ms**.  Q5_K/Q6_K DP4A changes the
+fp32 accumulation order (4k prefill logits cosine 0.9937 / RMS 0.38 vs fp32-SLM; top-1 and the
+32-token stream hashes are unchanged) and is accepted on the near-tie contract (§7.3), not as
+bit-identity.  **Q6_K blocks are 210 bytes, so row starts are only 2-byte aligned**:
+`moe_q6_dp4a.cpp` assembles 16-byte loads from 2-byte loads (`q6_load16`); never use an
+assume-aligned `vload<uint4>` on a Q6_K row.
+
+### 5.2 Long context, QSA and residency
+
+QSA uses **exact per-token KV** (the pooled main K/V experiment was removed): the sparse
+path selects `idx_top_k = 2048` pools of `idx_kpool = 4` indexer keys per query and attends
+the full per-token K/V cells of those pools.  The device selector/attention/gather paths
+support **f16, i8 and i4** KV.  The recorded sparse decode graph keeps the selector state
+across replays, and the dense decode graph repeats its deferred QSA indexer update on every
+replay (fixing a stale pool at the 2048-key boundary).  The i8-KV long-prefill path passes
+the host `step_info` into `attn_xmx`.
+
+Direct sparse attention (`qsa_attn_direct_launch`) reads each selected paged-KV row through
+`dsel`/`src_table` inside the attention warp with the classic arithmetic/split order
+(`max|diff|=0` vs gather + `attn_launch` in `test_kernel_units_moe_qsa`, f16 and i8).  The
+model-free probe at the 16k shape (T=8, nsp=32, 2051 keys, one 1024-token attention layer):
+
+| per attention layer | gather | classic attn | combine | old total | direct | new total |
+|---|---:|---:|---:|---:|---:|---:|
+| f16 | 33.1 ms | 29.4 | 4.7 | 67.2 | 22.7 | **27.4 ms** |
+| i8 | 18.2 ms | 33.9 | 4.7 | 56.8 | 30.5 | **35.1 ms** |
+
+At 1M context the profile selects i4 KV (5120 MiB total), the raw expert bank remains fully
+resident on 2 × 16 GB, and `--max-slots 1` is required because per-slot selector pools grow
+with depth; the u4 gate/up bank does not fit there and is declined.  Below 128k the u4 gate/up
+bank packs normally (for example 20 + 12 layers across the two cards).
+
+### 5.3 MTP / NextN speculative decode
+
+The 35B bundles its NextN block (`blk.40.nextn.*`); an external Q8_0 sidecar is preferred for
+sharper acceptance.  The draft runs on a device K/V ring and the verify runs a batched
+multi-row forward (M-row verify kernels, compact `eh_proj`, 16-position prompt staging) with
+exact GDN/conv/PLE rollback and QSA indexer-ring rollback on partial accepts.  Below 2048 keys
+the verify uses dense attention; above it uses QSA.  The isolated `VBENCH` n=5 verify forward
+is **~28.6–29.2 ms per cycle** on this final kernel family (2 × A770 AOT, external sidecar,
+with `PF_Q4_VERIFY_RTQ`, verify head split and batched argmax enabled; secondary latency —
+the decode rates below are end-to-end).
+
+Short context, 128 tokens, `dev/bench_mtp2`, plain decode **50.4 tok/s**:
+
+| k | MTP tok/s | mean accepted |
+|---:|---:|---:|
+| 1 | 58.98 | 0.76 |
+| 2 | 61.25 | 1.29 |
+| 4 | **64.35** | 1.89 |
+| 6 | 52.92 | 1.95 |
+
+k=4 detail at 128 tokens: **64.35 tok/s** total (including prefill/stage/init), 44 cycles,
+mean accepted 1.89; verify cycle 37.33 ms (draft 6.57, verify 30.36, roll 0.27, resid 0.13 ms;
+secondary latency), verify buffers sized to 5 rows, draft device 1143–1151 MiB (verify
+265.3 MiB).  At 512 tokens, k=4: **80.31 tok/s** vs plain **53.11 tok/s** (**1.51×**), 156
+cycles, mean accepted 2.29, cycle 38.65 ms (draft 7.60, verify 30.70, roll 0.23, resid 0.12 ms;
+secondary latency); steady cycle-only `cycle/(1+acc)` = **85.1 tok/s**.
+
+Long-context MTP, 128 tokens, k=4, corpus prompt, external sidecar, same 2 × A770 config:
+
+| depth | prefill (tok/s) | cycles | mean acc | cycle-only (tok/s) | decode incl. stage/init (tok/s) | total incl. prefill (tok/s) | draft device MiB | hash |
+|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| 4 096 | 864.0 | 49 | 1.65 | ~48.0 | 41.0 | 16.33 | 1150.9 | `4cf3aaafdef4c3af` |
+| 16 384 | 803.1 | 48 | 1.67 | ~47.5 | 34.7 | 5.32 | 1175.0 | `5fe6994cd7403125` |
+
+`cycle-only` is the steady speculative decode rate excluding prompt prefill/staging/init
+(labeled cycle-only; derived from cycle/(1+mean_acc)); `decode incl. stage/init` amortises the
+prompt staging and request init over the 128 generated tokens; `total incl. prefill` amortises
+the prompt prefill too.  One-time staging and init are 182.4 + 203.4 ms at 4k and 731.5 +
+203.5 ms at 16k (secondary latency), linear in depth while the cycle saving is per generated
+token: short generations at long prompts carry that cost, so break-even grows with depth
+(hundreds of tokens).
+
+**Quality contract.**  The speculative path is judged by the margin oracle
+([§7.3](#73-the-quality-criterion-the-margin-oracle)), not byte-identical streams: a flip at a
+near-tie step (top-1 minus top-2 logit below ~2) is allowed, a confident flip is a defect.
+Teacher-forced sidecar acceptance is **137/239 = 57.3 %** (`test_q4exp_mtp_accept`).
+`PF_Q4_MTP_SELFTEST` on the final code: 512 dense k=4 first divergence at idx 10, margin
+0.219; 4k N=128 at idx 111, margin 0.113; 16k N=128 at idx 79, margin 0.185 — all near-tie
+continuations (<2), not confident flips.
+
+**Memory.**  The draft state at k=4 is **1143–1151 MiB** device (previously 1470 MiB with
+fixed 9-row buffers); verify buffers for 5 rows are **265.3 MiB** and snapshot rows are
+`k+1` (`n-1` written), ensured lazily.  The dynamic ring grows on demand (~2 KB/position;
+16k reaches ~1175 MiB) while cached draft weights stay resident; `PF_Q4_MTP_CAP` default 0.
+The lazy QSA scratch saves 66 MB total.
+
+### 5.4 Arc 140V (Lunar Lake), one shared-memory iGPU
+
+The same 35B file on a 31.8 GiB-RAM Arc 140V (64 Xe2 EUs, ~28 GiB shared GTT).  The current
+default is the **raw expert bank with XMX int8 DPAS gate/up** (`moe.dpas_expert=1`, covering
+raw Q4_K and IQ4_XS; Q5_K stays tiled/grouped) and **full residency 40/40 layers**; the u4
+gate/up bank is a dead end here (it hangs SYCL-graph replay and is slower: ~190.8 tok/s
+prefill / ~13.9 tok/s decode vs the raw bank).  Warm end-to-end cell (`--ctx 1024 --max-slots 1
+--moe-vram-mb 26000 --engram-ram-mb 0`, `PF_Q4_PIN_SRC=0 PF_Q4_KEEPCACHE=0
+PF_Q4_STREAM_SRC=1 PF_Q4_FREE_FILLED=1 PF_Q4_PLE_DONTNEED=1 PF_PREFIX_CACHE=0`, clean boot,
+repeat 1 of the same process): **388.8 tok/s prefill** on a 511-token repeated-sentence prompt
+and **~19.2 tok/s decode** (16 greedy tokens).  Repeat 0 is JIT + full-bank upload and is not
+a throughput number; one process per boot because the driver does not return GTT after exit.
+
+The PLE/engram table stays on SSD (`--engram-ram-mb 0`): parallel `pread` (`PF_Q4_PLE_THREADS`,
+default 16) plus `posix_fadvise(DONTNEED)` keeps the table out of the shared pool; the PLE
+block was 59–62 ms per 512-token prefill at 16 threads (486 ms with serial mmap faults).
+`PF_Q4_STREAM_SRC`/`PF_Q4_FREE_FILLED` stage the expert fill without holding source and device
+copies at once.  The `arc_140v` profile records `trust_free_mem=0`, `ple_device=0`,
+`desc_ring=0` and `u4_bank=0` for the Xe2 faults/workarounds (host PLE, blocking copies, aligned
+SB128 loads).  The full campaign log is in the history archive.
+
+### 5.5 Verification
+
+Current gates: `test_kernel_units_moe_qsa` (direct f16/i8 decode/prefill, top-k, indexer,
+dyn), `test_kernel_units_native`, `test_kernel_units_attn2`, `test_kernel_units`,
+`test_kernel_units_moe2` (`PF_SKIP_DPAS=1`), `test_moe_tiled`, `test_q4_ple`, `test_cpu_q4_units`,
+`test_dev_profile` / `test_model_profile` / `test_arch_ops`, `test_q4_graph`
+(`max|diff|=0`, 8/8), `test_decode_vs_prefill` and the mandatory 0.8B suite;
+`ci/check_kernel_coverage.py` 267/267 and `ci/check_arch_boundaries.py` clean.
+
+### 5.6 A770 single-stream prefill round (2026-12-21, supersedes §5.1 prefill column)
+
+Conditions: 2 × Arc A770 16 GB, AOT Release (`acm-g10`), oneDNN 2026.1, same model and
+`--layer-map 0-19:gpu.0,20-39:gpu.1`, **ctx 4096**, `--max-slots 1 --engram-ram-mb 65536`,
+f16 KV, `PF_PREFIX_CACHE=0`, a fixed **992-token** repeated-sentence prompt, warm repeat after
+the first (cold calibration) run, one process per configuration.  This is a single-stream
+prefill cell (not the depth-512/4096 decode table above).  The measured wall fell from
+**1.057 s → 0.712 s** for 992 tokens (**~950 → ~1417 tok/s**, prefill-progress 1406–1417 tok/s,
+best repeat); 24-token greedy output is byte-identical across the round
+(`cff6985f071802d346ca24e550a14278`), and a 2114-token prompt crossing the 2048 QSA boundary
+matches the host-indexer path exactly.
+
+Per-phase (with `PF_Q4_PHASE=1` waits; ms, 992 tokens, ctx 4096; indicative not absolute):
+
+| phase | before | after | note |
+|---|---:|---:|---|
+| PLE (layer 1) | 43.7 | **4.8** | PLE buffers kept on device (`PF_Q4_PLE_DEVBUF=1`): device projections + epilogue, only small history/normed D2H; multi-chunk output identical to `PF_Q4_PLE_DEVBUF=0` |
+| GDN 30 layers | g 41 core 216 gn 8 o 14 | g 38 **core 92** gn 4 o 12 | `gdn_row_kernel` left 1 warp/EU on 512 EUs; A770 profile `gdn_pf_shared=1` + `gdn_cols=1` uses the shared-SLM float4 recurrence (4096 warps) with 8-token q/k staging (`TB=8`, 91.2 ms) and precomputed beta/g in `gdn_conv_launch`; `TB=4` measured 96.4 ms (more barriers), C=2 115 ms |
+| attention 10 layers | g 10.6 core 74.5 rope 2.5 o 6.6 | g 9.8 **core 68.9** rope 1.9 o 4.0 | classic f16 vectorized kernel kept: the 512-EU card wins from its 31k warps; the 16-token tiled f16 GQA8 kernel measured 65.1 ms core vs 59.0 classic at ctx 2048 (10 % slower; `attn_g8_pf=0` on A770, 1 on Iris Xe where it measured 1.45x), HPG-grouped 2/4-head variants measured 807/531 tok/s vs 1337 (env `PF_Q4_ATTN_HPG`, rejected), 2-key unroll 77.8 ms (register pressure, reverted) |
+| HC 80 sublayers | ~117–140 | ~96 | status quo after A/B: vectorized `q4_hc_mix_launch` and `PF_Q4_INJECT4=1` were both slower on A770 (mix 13→20 ms, total 0.730→0.715 s when reverted); left opt-in (`PF_Q4_HCNORM_WG=256` default) |
+| QSA deferred k-proj | 40.1 (copy .3, gemv 33.1, upd 6.7) | **6.7** | dense-equivalent prefill stages `mixed` 8 MB/layer to host and runs a host BF16 GEMV; now device k-only `qsa_indexer_batch_launch` (`inh=0`, per-device `b.k`) → D2H 0.5 MB/layer into staging, host ring/pool update order unchanged; `PF_QSA_DEV_KPF=0` restores host path |
+| final HC + LM head | head phase ~69–73 (incl. qsa flush) | **6.3** | final HC head runs only the last token row with raw Q8_0 f32 GEMV (`q4_up_gemv_launch`); prefill LM head uses the existing lossless Q8_0→int8 grouped GEMV (`i8_grp_quant_gemv_fast_launch`, 1.3 ms); 24-token stream identical |
+| routed experts (incl. other FFN) | ~350 | ~300 (residual) | Q5_K/Q6_K DP4A active-row skip + vector loads; fused u4 gate/up kept (`PF_MOE_U4_FUSE=1`); `PF_MOE_U4_FUSE_SEQ=1` (one weight tile, 14.3 KB SLM, 4 WGs/core, bit-exact) was **slower** (0.746 vs 0.712 s) from extra barriers/staging; `PF_MOE_GRP_BN=32` neutral/slower; `PF_MOE_Q5_DP4A_BM=32`/`PF_MOE_Q6_DP4A_BM=32` slower on A770 (keep 64) |
+
+Hardware context measured on the same card: DP4A peak ~8.5 T-MAC/s, pure-read bandwidth
+320–380 GB/s (D2D copy 433 GB/s), `bench_dp4a_peak` macro-op peak 7.6–8.7 T-MAC/s, ESIMD DPAS
+probe 8.2 T-MAC/s; the oneDNN per-expert u4 path is dominated by ~50 µs fixed cost per call
+(M=32: 33.5 ms/layer; M=128: 37.5 ms/layer) and the repo's DPAS expert path stalled >400 s on
+A770.  The two-card layer map is strictly serial for a single stream (one card active at a
+time), so these cells are per-active-card; real double-card scaling would need tensor
+parallelism/pipelined requests.  The current 1417 tok/s is roughly 2.85 GMAC/token × 1417 =
+4.05 T-MAC/s aggregate on the active card (about 48 % of the measured DP4A peak, ~10 % of
+oneDNN's large-shape XMX capability, and ~17 % of the 1024-token weight-stream bandwidth
+ceiling).  `PF_GDN_PF_SHARED`, `PF_GDN_ROWK`, `PF_QSA_DEV_KPF`, `PF_Q4_PLE_DEVBUF` and
+`PF_MOE_U4_FUSE_SEQ` are the A/B switches; `gdn_pf_shared=1/gdn_cols=1` and
+`attn_g8_pf=0` are pinned in the `arc_a770` profile and `test_dev_profile`.
+
+### 5.7 A770 prefill second round (2026-12-22, measured current code)
+
+Same test conventions as §5.6 (992-token repeated-sentence prompt, warm repeat,
+`--ctx 4096 --max-slots 1 --engram-ram-mb 65536`, layer map `0-19:gpu.0,20-39:gpu.1`,
+f16 KV, `PF_PREFIX_CACHE=0`), AOT `acm-g10`, oneDNN 2026.1:
+
+- **1417 -> 1805 tok/s** (0.712 s -> 0.557 s wall; prefill-progress 1798-1805 tok/s,
+  cold repeat 0.760 s).  24-token greedy md5 with `PF_Q4_DPAS_OCL=0` remains
+  `cff6985f071802d346ca24e550a14278`; with the default OpenCL/L0 DPAS expert path
+  it differs at a near-tie on that prompt (`f62dea79267c7f7fa5f242848cfa569c`) while
+  `test_decode_vs_prefill` passes for both lengths, the layer-0 FFN oracle is cos
+  0.99994, and scalar-ref u4/cb4 samples agree to 2.6e-7 / 8.8e-8 relative.
+- **GDN**: core 76.8 -> 37.3 ms (2.04x) — `gdn_pf_l16_kernel` SLM-stages q/k/v/beta/g,
+  WPW=32 (1024-thread WG, two WGs/head), TB=32 blocks (40.25 KiB SLM/WG), q read after
+  state update; bit-identical (`max|diff|=0`).  Envs: `PF_GDN_PF_L16`, `PF_GDN_PF_STAGE`,
+  `PF_GDN_PF_WPW`, `PF_GDN_PF_TB`.
+- **HC/PLE**: HC 103.6 -> 77.2 ms (−25.5%): prequantized HC down (`combine_norm_quant`
+  + `gemm_i8_csr_nocorr`, `PF_Q4_HC_PF_Q=1`), fused silu+quant up input
+  (`PF_Q4_HC_SILUQ=1`), token-batched inject/mix (`PF_Q4_INJECT_TOKS=4`) with identical
+  md5.  PLE stays ~4.4-5 ms on the device-buffer path.
+- **Attention/QSA**: exact f16 prefill kernel `PF_ATTN_F16V2=2` + prefill-gated
+  unstaged combine (`PF_ATTN_COMBINE_STAGE=0`): dense attn core 76.3 -> 55.8 ms
+  (43.5 ms in the integrated tree), bit-identical.  Default exact set also enables
+  `PF_QSA_IDX_GEMM=1`, `PF_QSA_UPD_BATCH_PAR=1`, `PF_QSA_TOPK_ROWS_FAST=1`; 3107-token
+  sparse chunk −10.2%, tail −50%.  QSA sparse wave default is kMaxB for moderate
+  contexts (`PF_QSA_PF_WAVE`, 1467 -> 1504 tok/s sparse chunk, identical md5; long
+  1M contexts keep 8).  Near-exact opt-ins (`PF_ATTN_F16V2=1`, `PF_QSA_DIRECT_V2=1`,
+  `PF_QSA_SCORE_TILE=1`) remain optional because they flip low-margin routes.
+- **Routed experts (A770 256-GRF OpenCL/L0 DPAS, `arc_a770.moe.dpas_ocl=1`)**:
+  embedded build-time `ocloc` zebin loaded into the SYCL queue's native Level-Zero
+  context; grouped u4/cb4 gate/up with mixed hot-MT4/cold-MT2 tiles, variable pair
+  counts, bank keyed u4 layout unchanged, fused epilogue.  Kernel prototype 10.14 T-MAC/s
+  uniform-32 (vs grouped DP4A ~3.9 T-MAC/s), 5.15 T-MAC/s on routing-like skew;
+  full model warm A/B +6-9.5% (1420 -> 1555 tok/s before other tracks).  The bucket
+  oneDNN u4 prototype (`PF_MOE_BATCH_U4=1`) gives ~25% gate/up on skew but stays
+  opt-in (cold oneDNN shape creation ~80 ms; +3% warm); cb4 Q5_K/Q6_K down and the
+  expert-upload paths are unchanged.
+- Tests: `test_dev_profile`, `test_kernel_units`, `test_kernel_units_attn2`,
+  `test_kernel_units_moe_qsa`, `test_kernel_units_moe2`, `test_moe_tiled`,
+  `test_q4_ple`, `test_moe_dpas_ocl`, `test_moe_batch_units`,
+  `test_decode_vs_prefill` (35B, 65/512 tokens), kernel coverage 271/271,
+  arch boundaries clean.  Rejected: tiled f16 GQA8/HPG grouped/2-key-unroll attention
+  on A770, ESIMD DPAS M>8 tiling (128-GRF spill wall), GDN double-buffer/prefetch/TB4,
+  vectorized HC mix, custom DP4A HC up/down, oneDNN u4 per-expert calls.
+
+### 5.8 A770 prefill third round (2026-12-22, current code)
+
+Same 992-token repeated-sentence prompt and conditions as §5.7, AOT `acm-g10`,
+oneDNN 2026.1, context 4096, f16 KV, `PF_PREFIX_CACHE=0`:
+
+- **Short prompt: 2399 -> 2486-2511 -> 2601 -> 2715 -> 2797 tok/s** (warm prefill
+  0.413 -> ~0.391 -> 0.381 -> 0.365 -> 0.355 s).  The 3098-token
+  `docs/architecture.md` excerpt measures **2119 -> 2253 -> 2330 tok/s**.
+  Includes: parallel warm-hit PLE gather (`PF_Q4_PLE_HIT_THREADS=8`, PLE 4.4 -> 4.1 ms,
+  bit-identical), dense f16 DPAS attention enabled from 512 keys
+  (`PF_XMX_F16_MIN_KEYS=512`; greedy flips only at near ties, step0/step1 margins
+  0.02/0.08; output max|dlogit| ~2, cos 0.987), parallel deferred QSA host
+  pool/ring update across attention layers (`PF_QSA_UPD_THREADS=8`, greedy output
+  identical to 1/8/10 threads; +~20 tok/s wall), and a predecoded signed-int8
+  Q6_K down store for the OCL DPAS prefill path (`PF_Q4_DN_I8`, 2176 MiB on
+  device 1, 3.9 s setup): down 66.2 -> 55.0 ms, expert total 164.3 -> 153.6 ms,
+  greedy output identical on the 992 prompt, layer-39 FFCMP oracle cos 0.999932
+  vs CPU int8 reference.  Extending the same predecoded store to Q5_K fits 18
+  layers at the default 512 MiB reserve (20 at 64 MiB; 4896-5440 MiB device),
+  bringing the short prompt to 2647 tok/s and layer-0 FFCMP cos 0.999939.
+  `forward.cpp` now copies only the last residual row for the prefill head
+  (32 KiB instead of 32 MiB) and skips the unused chunk-end residual copy for
+  non-last chunks, taking short/long to 2715/2253 tok/s with identical greedy
+  outputs.  The f16 DPAS attention path now uses a 32x16 tile at 128-GRF
+  occupancy, fused softmax+DPAS-A pack (no intermediate p16), padded SLM, and a
+  vectorized output kernel: dense per-layer attention 2.07-2.10 -> 1.57-1.62 ms
+  (24% faster; short logits max|diff|=0, unit tests bit-exact), sparse QSA
+  chunk 7.68 -> 6.48 ms.  D2H/H2D residual handoff is pipelined in 4 MiB
+  full-duplex chunks across the two queues, saving another ~7 ms per chunk on
+  the 992 prompt.  `PF_QSA_IDX_GEMM_WG=512` is slightly slower than the 1024
+  default on the 3098-token prompt and stays unset.
+- **GDN DPAS (opt-in `PF_GDN_DPAS`, not shipped):** the WG32 register-state f16 DPAS
+  core is 13.27 ms vs l16 24.6 ms for 30 layers, but device prep is 23.12 ms
+  (prep+kernel 39.76 ms, full prefill -1.8%; 992-token greedy output byte-identical,
+  logits cos 0.9935; flips on the 3091-token prompt are near ties).  The patch is
+  archived in `dev/dpas_grouped/p6_gdn_dpas_integration.patch`; keep default off until
+  prep drops below the ~11 ms core saving.
+- **Validation:** `test_q4_ple` OK, `test_moe_dpas_ocl` incl. new down-int8 unit
+  case OK, kernel coverage 279/279, arch boundaries OK; PLE/QSA changes are
+  bit-identical and dense XMX near-tie evidence is in the logits comparison above.
+
+### History
+
+All earlier qwen4exp campaign logs — decode rounds 1–12, MTP rounds 1–6, long-context QSA
+rounds, the Arc 140V experiments, superseded tables, rejected ideas and their conditions — are
+archived in [history/qwen4exp-performance.md](history/qwen4exp-performance.md).  That file is
+**historical only**; do not quote its numbers as current.  The design-level record is
+[design 18](design/18-qwen4exp.md).
+
+
+### 5.9 Long-context prefill (qwen4exp 35B, 2x A770, 2026-12-23)
+
+Conditions: AOT Release `acm-g10`, oneDNN 2026.1, `PF_PREFIX_CACHE=0`,
+`--ctx 65536`/`131072`, `--max-slots 1 --engram-ram-mb 65536
+--layer-map 0-19:gpu.0,20-39:gpu.1`, greedy `--temp 0 --top-k 1`, repeat 2.
+Prompts are repetitions of a 12.5 KB architecture paragraph; actual token
+counts are from `[prefill] N/N`.
+
+| context | tokens | KV tier | warm prefill | notes |
+|---|---:|---|---:|---|
+| 3.5k | 3,508 | f16 | 2239 tok/s | |
+| 64k | 63,144 | f16 (policy) | **1526 tok/s** | KV 1280 MB total; i8 1382 tok/s (−9.4%) |
+| 128k default (per-layer selector) | 126,288 | i8 (policy) | **1232 tok/s** | KV 1280 MB; driver free 673/475 MB; fits |
+| 128k staged selector | 126,288 | i8 | 907 tok/s | old automatic path; host D2H/full H2D costs ~37 s |
+
+The 128k staged-vs-per-layer difference is the largest long-context win:
+per-layer selector pools are 40 MB/card and still fit beside the full-residency
+expert bank and committed i8 KV, so the automatic crossover is now 48 MB/card
+(~>155k context); `PF_QSA_PF_STAGED=0/1` still forces the choice. At 64k,
+QSA sparse selection + attention is ~42% of prefill wall (selection grows
+linearly with depth ~10 ms/chunk at 3k to ~148 ms/chunk at 62k; sparse
+attention ~225 ms/chunk once selection saturates). Routed expert gate/up +
+down are ~25% of 64k segtime, HC ~12%, GDN ~11%; i8 KV's direct-attention
+path is ~9% slower than f16 at the same 64k depth.
+
+### 5.10 Two-stage chunk prefill pipeline (`PF_Q4_PP`, 2026-12-23)
+
+**Auto-on** (`PF_Q4_PP` unset; `=0` disables, `=1` forces) for eligible full-resident
+oneDNN configurations: gpu0 runs embed/PLE + layers 0-19 for chunk k+1 while
+gpu1 runs layers 20-39 for chunk k; in-flight capped at 2 chunks with two
+32 MiB pinned boundary buffers (chunk 1024; chunk 512 halves to 16 MiB and
+costs +~12-17% from doubled chunk overhead, so 1024 is chosen). QSA
+flush/finalize is partitioned by attention layer, per-parity pending
+prefix-cache checkpoints commit in chunk order, and cancel/error releases
+pending states and clears `pc_active`. MTP/verify, multimodal, host-router,
+non-oneDNN shared fallback, bad layer maps, and prefix-cache non-cold-grid
+chunks still fall back to serial. Warm greedy prefill, `PF_PREFIX_CACHE=0`,
+repeat 2:
+
+| prompt | serial | PP 1024 | speedup | stage0 / stage1 |
+|---|---:|---:|---:|---|
+| 3,508 (4k ctx) | 2242 tok/s | **3326 tok/s** | **1.48x** | 187 / 179 ms avg |
+| 63,144 (64k) | 1529 tok/s | **2974 tok/s** | **1.94x** | 330 / 335 ms avg |
+| 126,288 (128k) | 1238 tok/s | **2396 tok/s** | **1.93x** | 403 / 421 ms avg |
+
+4k/64k greedy outputs are byte-identical serial vs PP; at 128k the first-step
+flip is a near tie (serial margin 0.483, PP 0.510, `max|dlogit|` 2.18).
+Stage balance is within ~1% at 64k and ~4% at 128k; wavefront wall vs max
+stage sum is 0.35-0.41 s (fill/drain + tail).`
+`test_q4_pp` validates serial vs auto/forced PP, prefix-cache cold/hit/resume
+(4k and 128k `TEST_Q4_PP_BIG=1`; deterministic-router logits `max|d|=0`),
+slot reuse/multi-slot, cancellation cleanup, fallback gates, and PC-off/PC-chunk
+paths; `test_q4_pp_units` pins the gate matrix/chunk planner hermetically.
+Server PC-on cold path measured: 4k 2.846 s PP vs 3.522 s serial (1.24x), 64k
+48.289 vs 77.942 (1.61x), 128k 122.544 vs 246.719 (2.01x); 128k PC memory
+fits (KV 1231/1280 MB, device free ~700 MB, checkpoint extras ~1.20 GB, host
+peak RSS 7.1 GB at default engram tier). With PC off, PP is 1.10x e2e at 4k
+(cold first request; repeat1 1.44x) and 1.90-1.94x at 64k, 1.93x at 128k.
+Next extensions: arbitrary stage/card count.
+
+### 5.11 Long-context QSA / prefix-cache PP / decode updates (2026-12-23)
+
+- QSA long-context selectors: tiled `R=8 x P=64` f32-pool score kernel,
+  flat sparse-prefill split cap (`nsp=4` on A770), hardware-exp/fma direct-v2
+  online softmax. Serial warm prefill: 64k 1538 -> **1751 tok/s (+13.8%)**,
+  128k 1246 -> **1429 tok/s (+14.7%)**; short 992/3098 ~unchanged; 64k/128k
+  generated token identical. With `PF_Q4_PP=1` the new 64k cell is
+  **3392 tok/s** (4k 3331). Unit `test_kernel_units_moe_qsa` and
+  `test_decode_vs_prefill` 8/8 pass; coverage 282/282.
+- `PF_Q4_PP=1` now permits prefix-cache capture on the cold chunk grid with
+  per-parity pending checkpoints, ordered commit after both stages, QSA
+  checkpoint finalize, and a reentrant CPU `par()` pool. Measured cold PP+PC:
+  4k 1227 vs serial 1031 tok/s (1.19x), 64k 1329 vs 755 (1.75x); repeated
+  4k/64k warm hits return correct cached counts/output. Remains opt-in; warm
+  hit paths are unchanged (~0.79 s 4k, ~0.98 s 64k request).
+- Pure decode audit: decode graphs already contain no oneDNN (grouped-int8
+  SYCL GEMV); cold prompt PLE miss page faults were ~7.8 ms/token. New default
+  `PF_Q4_PLE_PREAD=1` resolves non-resident 16-gram rows with parallel pread
+  before the original in-order dequant/cache update: cold prompt gen
+  1.008 -> 0.844 s (24 tokens, -16%), steady step ~25.2 -> 18.7 ms; warm
+  OS-cache path essentially unchanged (0.10 -> 0.13 ms). `bank.cpp` reserves
+  VRAM for MTP draft/verify when MTP is on.
+
+### 5.12 Decode/MTP audit and fixes (2026-12-23)
+
+- **Decode profile (short context, warm):** ~17-19 ms/token (~54-58 tps);
+  HC ~4.0-4.4 ms (cooperative `hc_coop` already fuses down/up/mix/inject),
+  GDN ~5.3 ms (state is fp32: 32*128*128 floats = 2 MiB/layer, 60 MiB total;
+  recurrence core ~1.0 ms, projections already fused), MoE ~4-6 ms (router/
+  shared fusion, u4/cb4 gate+up+SiLU+quant one launch, fused down+weighted
+  reduce; no per-expert launches), attention/QSA ~2.6 ms, head ~1.0 ms,
+  PLE ~0.3-1.2 ms. 64-WG HC and fp16 GDN-state experiments did not pay off.
+  A770 `decode.gdn_conv_persist_wgs` 64 -> **128** is bit-identical and
+  ~0.10 ms/token (~0.5%) faster; default profile and test updated.
+  Grouped-int4 crossbar packing would cut dense weight bytes ~47% but needs
+  re-quantisation from source Q4_K and a second store for prefill (VRAM tight);
+  deferred.
+- **MTP audit (prompt992, max64):** Verify M=5 already uses single-weight-read
+  M-row kernels (`q4_verify_i8_gemv_launch`, fused shared/verify/GDN kernels,
+  split `i8_grp_gemv_rows_multi_launch` head), not looped M=1 GEMV/oneDNN.
+  VBENCH M=5 29.30 ms vs M=1 22.78 ms (+6.5 ms, mostly routed experts);
+  phases at n=5: dense ~18.6, routed/shared/router ~15.5, head 1.47 ms;
+  4 draft steps 12.0 ms.  Root cause of bundled MTP acceptance 0 was the Q5_K
+  draft path treating type 13 as F32 and Q8_0 expert kernels on Q5_K; fixed
+  with `gemv_group` + `q4_hc_mix` and type gating -> bundled acceptance
+  2.15/4; Q8_0 sidecar 3.64/4 gives **111.9 tok/s (2.03x plain 55.1 tok/s)**.
+  `PF_QSA_VFY_DIRECT=1`: verify rows skip dense-masked XMX for direct
+  selected-key attention; depth-3098 verify 50.12 -> **35.98 ms (-28%)**,
+  cycle 60.42 -> 46.24 ms, 16-token output identical to baseline; GDN verify
+  weight-scale staging via SLM is bit-exact.  PLE overlap (<=0.5-2.5 ms) and
+  grouped-int4 (could save ~18% of Q5_K down stream) are low-ROI for now.

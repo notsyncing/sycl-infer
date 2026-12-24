@@ -529,7 +529,7 @@ authoritative.
   adjacent attention/MoE projections is the only larger structural lever.
 * **Two-stage PP pipeline.** Two contiguous stages (20/20 layers) with
   in-flight 2 chunks and 2x32 MiB pinned boundary buffers cut 4k 1.48× and
-  64k/128k ~1.93×; stage balance is within 1–4%. 512-token chunks are
+  64k/128k 1.96×; stage balance is within 1–4%. 512-token chunks are
   12–17% slower from extra routing/quant/PLE/launch overhead and lower expert
   M; 1024 is the operating point. Boundary copies pipeline full-duplex in
   4 MiB chunks (~7 ms saved per chunk). Auto-on requires the hard gates in
@@ -537,7 +537,7 @@ authoritative.
 * **QSA long-context selector/attention.** The new score kernel (R=8 x P=64,
   f32 pool tile in SLM once per WG), flat sparse split cap nsp=4 on A770, and
   direct-v2 hardware exp/fma online softmax give 64k 1538 -> 1751 tok/s and 128k
-  1246 -> 1429 tok/s serial (+14–15%). At 64k the post-opt split is sparse
+  1246 -> 1429 tok/s serial (+14–15%; with PP auto: 64k 3404, 128k 2798 tok/s). At 64k the post-opt split is sparse
   attention ~29%, selector ~6%, routed experts ~33%, HC ~14%, GDN ~13%.
   Selector pools are f16; int8 selector is a quality-sensitive approximation,
   not a drop-in layout change. GQA SLM sharing (2/4/8 heads) and contiguous
