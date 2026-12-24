@@ -486,6 +486,76 @@ Neutral / negative (keep off unless a new measurement overrides):
   path for i8/f16 long prefill and must read host `step_info` for `max_nkv`,
   slot table and `Mtot`; the engine's device mirror is for kernels.  Passing
   `info_host` explicitly fixed a long i8-KV prefill crash (4663adb).
+* **Per-layer vs staged selector pool (2026-12 update).** Per-layer QSA pools
+  are ~40 MB/card at 128k and still fit with the full-resident bank and i8 KV;
+  the automatic staged crossover was raised from 28 to **48 MB/card** (~>155k
+  context). At 128k, per-layer is **1232 tok/s** vs staged **907 tok/s
+  (+36.5%)**; the staged path's host D2H + full-pool H2D and per-tile selection
+  dominate. Keep `PF_QSA_PF_STAGED=0/1` as the forced A/B.
+
+### 4.10 Recent qwen4exp hardware lessons (2026-12)
+
+These are the current A770 measurements; where an older cell in §4.5–§4.7
+differs (pre-2026-12 builds), this section and `docs/PERFORMANCE.md` §5 are
+authoritative.
+
+* **Dense oneDNN int8 XMX vs custom OpenCL DPAS.** Large dense shapes (shared
+  expert gate/up/down, HC) are faster on oneDNN int8 XMX (shared gate/up
+  ~18.4–19.4 T-MAC/s) than the OpenCL DPAS prototype (6.5–7.1 T-MAC/s).
+  Routed experts are different: u4/cb4 + Q5/Q6 native stores with small
+  per-expert M (~32) are faster in the grouped OpenCL int8 DPAS kernel; its
+  effective rate is ~7–10 T-MAC/s (core-only ~14). Do not replace oneDNN dense
+  with the expert kernel or vice versa.
+* **MoE tile/register facts.** The u4/cb4 gate/up kernel uses MT=4/NT=4
+  (32-row tile) and unpacks weights once per 32 rows; MT8/NT2 and MT4/NT8 were
+  slower from register pressure/spills. `-cl-fast-relaxed-math` helps only
+  marginally; f16-DPAS u4 (B scaled in f16) is slower (~7.8 vs ~9.6 T-MAC/s).
+  Packed int4 cannot simply truncate int8: it needs source Q4_K nibble/scale
+  handling and register unpack, and a second store for prefill is VRAM-tight.
+* **f16 DPAS attention.** The 32x16 tile at 128-GRF occupancy with fused
+  softmax + DPAS-A pack (no intermediate p16) and 32x33 SLM padding cut dense
+  attention ~2.08 -> ~1.60 ms/layer (~24%); `PF_XMX_F16_MIN_KEYS=512` enables
+  it for the 992-token prompt (short prompt +4%). Keep the exact/direct fallback
+  for verify rows (`PF_QSA_VFY_DIRECT=1` skips dense XMX for M<=9; depth-3098
+  verify 50.12 -> 35.98 ms).
+* **HC is residual-bandwidth bound.** Prefill HC is near its DRAM floor
+  (~69–70 ms/992 tokens measured): combine+norm+quant ~25 ms, mix/inject
+  ~19 ms, down/up oneDNN ~31 ms. No-xn (`PF_Q4_HC_NOXN=1`) and inject-combine
+  (`PF_Q4_HC_INJCOMB=1`) save ~4–5 ms/chunk; cooperative decode HC already
+  fuses down/up/mix/inject, and a 64-WG variant was slower. Fusing HC into
+  adjacent attention/MoE projections is the only larger structural lever.
+* **Two-stage PP pipeline.** Two contiguous stages (20/20 layers) with
+  in-flight 2 chunks and 2x32 MiB pinned boundary buffers cut 4k 1.48× and
+  64k/128k ~1.93×; stage balance is within 1–4%. 512-token chunks are
+  12–17% slower from extra routing/quant/PLE/launch overhead and lower expert
+  M; 1024 is the operating point. Boundary copies pipeline full-duplex in
+  4 MiB chunks (~7 ms saved per chunk). Auto-on requires the hard gates in
+  design 18 §4.2.1; a 2-stage pipeline maxes at `2M/(M+1)` (1.6x for 4 chunks).
+* **QSA long-context selector/attention.** The new score kernel (R=8 x P=64,
+  f32 pool tile in SLM once per WG), flat sparse split cap nsp=4 on A770, and
+  direct-v2 hardware exp/fma online softmax give 64k 1538 -> 1751 tok/s and 128k
+  1246 -> 1429 tok/s serial (+14–15%). At 64k the post-opt split is sparse
+  attention ~29%, selector ~6%, routed experts ~33%, HC ~14%, GDN ~13%.
+  Selector pools are f16; int8 selector is a quality-sensitive approximation,
+  not a drop-in layout change. GQA SLM sharing (2/4/8 heads) and contiguous
+  8-dim warp loads were slower.
+* **Decode weight/bandwidth picture.** Warm plain decode is ~17–19 ms/token
+  (~54–58 tps), with no oneDNN in the recorded graph (3 pure-SYCL phases):
+  HC ~4.0–4.4 ms, GDN ~5.3 ms, MoE ~4–6 ms, attention ~2.6 ms, head ~1.0 ms,
+  PLE ~0.3–1.2 ms. GDN state is fp32 (2 MiB/layer, 60 MiB total); recurrence
+  core is only ~1 ms, so fp16 state is not worth rollback/quality risk.
+  Persistent GDN conv+GEMV grid 128 WGs beats 64 by ~0.5% (bit-identical).
+  Grouped-int4 would halve dense grouped-int8 bytes but needs a new kernel +
+  source Q4 re-quant; current active weights are dominated by already-4-bit
+  experts and dense prefill needs int8 XMX.
+* **PLE and memory.** Cold PLE 16-gram misses were serial mmap page faults
+  (~7.8 ms/token, 30% of a cold decode step); `PF_Q4_PLE_PREAD=1` (default)
+  uses `mincore` + parallel pread into host buffers then the original in-order
+  cache update (cold step ~25.2 -> 18.7 ms, gen -16%; warm unchanged).
+  Down int8 store fits only ~18–20 Q5/Q6 layers at 512 MiB reserve; reserve
+  1800 MiB when MTP is on (`PF_Q4_MTP_MEM_RESERVE_MB`). 128k PC PP measured
+  ~1.20 GB QSA/PLE checkpoint extras, KV 1231/1280 MB, host peak RSS ~7.1 GB
+  at default 4 GiB engram tier.
 
 ### 4.7 Memory and resource budget
 
@@ -601,9 +671,11 @@ Full measurements and reasons are in [PERFORMANCE.md](../PERFORMANCE.md) and the
 history archive; do not re-try without a new measurement that changes the
 conditions.
 
-* **Hand-written DPAS GEMM** — 37× slower than DP4A in a real GEMM; ESIMD DPAS
-  0.18–0.21 T-MAC/s.  Use oneDNN int8 (XMX) for large dense matmuls, not a
-  hand-rolled DPAS kernel.  DPAS for MoE is a Xe2 path, not A770 (`moe.dpas_expert = 0`).
+* **Hand-written ESIMD DPAS GEMM** — 37× slower than DP4A in a real GEMM;
+  ESIMD DPAS 0.18–0.21 T-MAC/s.  Use oneDNN int8 (XMX) for large dense
+  matmuls.  OpenCL `intel_sub_group_i8_i8_matrix_mad_k32` DPAS is the shipped
+  grouped u4/cb4 expert path on A770 (`moe.dpas_ocl=1`); ESIMD remains off
+  (`moe.dpas_expert=0`).
 * **One GEMM/dispatch per expert** — dispatch overhead exceeds the layer's
   compute.  Group over pairs/experts in one kernel.
 * **Fusing gate+up per warp** — register spills; **~25% slower verify**.

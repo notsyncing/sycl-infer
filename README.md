@@ -81,7 +81,7 @@ File format: GGUF, single file or split shards merged into one virtual mapping.
 Architecture detection is exact (`general.architecture`), validated against the
 profile at load. Adding an architecture starts with
 `src/model/arch/<arch>/{load,profile}.cpp` — see
-[`AGENTS.md`](AGENTS.md#add-a-model-architecture) and
+[`AGENTS.md`](AGENTS.md#extending-the-engine) and
 [Design 24](docs/design/24-arch-modules.md).
 
 ## Requirements

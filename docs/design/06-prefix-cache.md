@@ -238,6 +238,15 @@ prompt 都不会在环内别名，捕获不再有 32768-token 的上限（旧实
 
 **无块节点（共享 KV）。** 一个节点可以不拥有 KV 块（`block = -1`）：提交时若该块已被别的节点拥有，就把它登记成无块节点而不是失败。深度、链与检查点照常工作，恢复时无块节点只贡献深度、不进 `blocks`。主 K/V 现在是逐 token 的精确存储，所以这条只对真正共享的块（多个序列指向同一块）有意义。
 
+**两阶段 PP 的有序检查点（`PF_Q4_PP`，auto-on）。** qwen4exp 的两阶段流水线用两个 parity slot（`tag 0/1`）：
+每个 chunk 的 `pc_capture_begin(..., tag, step_info*)` 先在自己的 parity 预留 pending 组，stage0/stage1
+分别写自己负责的层（QSA/GDN/conv/PLE；QSA 的 `q4_pc_qsa_store` 只写数据，`q4_pc_finalize` 在两边都完成后
+校验所有 attention 层并置 `valid`），主线程只在前一 chunk `k-2` 的两个 stage 都 drain 后按 chunk 顺序
+`pc_commit(..., tag)` 并清 `pc_active`；最后两个 chunk 在 worker join 后提交。PC 只允许在 cold chunk 网格
+（`pp_chunk == R == pc_chunk_tokens()`，即 1024；512 chunk 自动回退串行）。取消/异常时释放未提交 pending 组
+并丢弃尚未应用的 QSA deferred 更新（`qsa_discard_pending`）。PC 冷捕获会走 host PLE epilogue 与 host QSA
+selector，冷捕获与 no-PC 是 near-tie 差异；warm resume 必须与冷捕获逐位一致（`test_q4_pp` 覆盖 4k/128k）。
+
 ### 4.4 退休（`pc_retire`，`engine_prefix_cache.cpp:1249-1264`）
 
 准入失败（`scheduler.cpp:152`、`:171`）或序列退休（`scheduler.cpp` 的 `pc_retire` 调用点）时调用。重置 slot tracking；对每个

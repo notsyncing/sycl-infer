@@ -209,13 +209,15 @@ icpx -fsycl -std=c++17 -O2 dev/<tool>.cpp -o dev/<tool> \
 | `test_cpu_gemv_units` | 无 | CPU | `cpu_i8_gemv/gemm`、`cpu_dp4a_gemv/gemm`、qwen4exp down store/grouped down vs dequant 参考（hermetic） |
 | `test_cpu_moe_qsa_units` | 无 | CPU | host MoE 镜像（router/experts/reduce/epilogue）与 QSA bf16 GEMV/score/sparse attention vs 标量参考（hermetic） |
 | `test_cpu_q4_units` | 无 | CPU | Q5_1/Q8_0 原生 down、Q5_1 panel repack、batched int8 expert GEMM、PLE gate/apply vs 标量参考（hermetic） |
+| `test_cpu_par_units` | 无 | CPU | `par()` 线程池从两个并发 stage 线程调用与嵌套调用的可重入性（PP/prefix-cache 并发验证） |
+| `test_q4_pp_units` | 无 | CPU | qwen4exp PP 策略/gate 矩阵/chunk planner 的 hermetic 检查 |
 | `test_w8_layout` | 无 | CPU | SIn 的 128 行分块布局：padded allocation、per-row stride、slab copy 与 blocked 读取（hermetic） |
 | `test_kernel_units` | 无 | GPU | 无模型的 GPU kernel 单测：copy_row、gated_norm、q4 HC/repeat/up/inject、MTP capture/argmax、w4 split、ViT/AT 逐元素、MoE CSR/scatter/reduce、fused HC inject+mix |
 | `test_kernel_units_native` | 无 | GPU | u4/k5/cb4/w2 存储的 GEMV/expand 与 `nat_gemm`，以及 i8-grouped GEMV 的 M 行/多段/融合量化 vs 存储定义（model-free） |
-| `test_kernel_units_moe_qsa` | 无 | GPU | MoE u4 gather/scatter/silu、MTP candidate readout、QSA scratch/gather/score/topk/indexer/idx_update、down correction（model-free） |
+| `test_kernel_units_moe_qsa` | 无 | GPU | MoE u4 gather/scatter/silu、MTP candidate readout、QSA scratch/gather/score/topk/indexer/idx_update、long-context score tile/direct-v2、down correction（model-free） |
 | `test_kernel_units_moe2` | 无 | GPU | 路由专家 bank 的 Q5_1/Q8_0/i8/u4 GEMV、grouped gate/up 与 u4、row GEMV、`w4_grp_quant`、`gemv_mix_q8_f32`、`kv_store_sum`（model-free） |
 | `test_kernel_units_attn2` | 无 | GPU | `gdn_conv`/`gdn_head` vs conv_l2/gdn/gated_norm、DFlash qknorm/attn/combine/sel、`attn_xmx` vs classic（model-free） |
-| `kernel_coverage` | 无 | CPU | `ci/check_kernel_coverage.py`：`kernels.h`/`cpu_types.h` 的 162 个 launcher 全部有单测行（当前 162/162）；测试文件必须存在、注册且提到 launcher；`!integration` 仅保留给确实不可单测的项且必须带理由 |
+| `kernel_coverage` | 无 | CPU | `ci/check_kernel_coverage.py`：`kernels.h`/`cpu_types.h` 的 launcher 全部有单测行（当前 282/282）；测试文件必须存在、注册且提到 launcher；`!integration` 仅保留给确实不可单测的项且必须带理由 |
 | `test_gpu_stages` | 0.8B | GPU | 每个 kernel vs CPU 参考（强制 `PF_DP4A=0`）；调用 rmsnorm/embed/qk_norm_rope/attn/conv/gdn/gated_norm |
 | `test_gemv` | 0.8B | GPU | 每个真实 GGUF 张量的 GEMV vs CPU 反量化参考，多 TB（强制 `PF_DP4A=0`） |
 | `test_dp4a` | 0.8B | GPU | SIn 重排 + DP4A GEMM vs 同量化输入的 CPU 参考，报告相对 fp32 的量化误差 |
@@ -231,6 +233,7 @@ icpx -fsycl -std=c++17 -O2 dev/<tool>.cpp -o dev/<tool> \
 | `test_w4_topk` | **27B** | GPU | 打印 chat prompt 的 top-12 prefill logits（u4 vs int8 对比）；`PF_DUMP_LOGITS=<path>` 落盘整条 logit 向量 |
 | `test_27b_prefill` | **27B** | GPU | 27B 分卡 prefill 的接线/阈值排查（依次加长 prompt），带 `TEST_LAYER_MAP`/`TEST_DEVICE`/`TEST_FP32`/`TEST_KERNEL_BENCH`/`TEST_SKIP_DECODE`/`STOP_AFTER_LAYER` |
 | `test_decode_vs_prefill` | 0.8B | GPU | **单 token decode 与同序列重新 prefill 必须给出同一预测**；纯 prefill 的测试对解码路径是盲区，这个测试是唯一覆盖 |
+| `test_q4_pp` | **35B** | GPU | qwen4exp 两阶段 PP auto/serial、prefix-cache cold/hit/resume、slot reuse/多 slot、取消清理、fallback gate、PC off/chunk512；`TEST_Q4_PP_BIG=1` 跑 128k PC 验收 |
 | `test_sched` | 0.8B | GPU | 调度器的 token 流路径（不走 HTTP）：贪心流、logprobs、`max_tokens`、取消、空 prompt、两个并发序列、prefill oracle，以及**20 行批量 decode 的"每一行都真被算了"判据**——一行若从未被写过，它的 logits 在两步之间**不会动**（`design/04-engine.md` §6.2 的静默漏算就是靠这条抓住的；该用例在旧引擎上亲眼失败过：16/20 行动了，死的那 4 行位移精确为 0） |
 | `test_pc_gpu` | 0.8B | GPU | 磁盘 spill + promote 往返，第二次相同 prompt 从磁盘恢复需与首次 logits 一致 |
 | `test_pc_ram_gpu` | 0.8B | GPU | VRAM→RAM→VRAM 往返；新引擎不得看到陈旧 RAM 条目 |

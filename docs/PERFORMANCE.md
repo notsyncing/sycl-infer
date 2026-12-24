@@ -11,7 +11,7 @@ in [§10](#10-reproducing).
 
 **Adding or changing a measurement?**  Update the table it belongs to **and** every sentence
 that quotes it (the README, a design doc, a code comment) in the same change - the rule is in
-[`../AGENTS.md`](../AGENTS.md#measured-results-and-dead-ends).
+[`../AGENTS.md`](../AGENTS.md#documentation-standards).
 
 ## 1. The measurement conditions
 
@@ -1517,7 +1517,7 @@ moves the numbers, and two stacked GPU jobs make a card drop out with
 measured in the same run — the box drifts ~13 % over hours.
 
 The build these numbers come from is an AOT Release build (`-DSYCL_INFER_AOT=ON`, the device
-image baked for `acm-g10`); see [`../AGENTS.md`](../AGENTS.md#aot-builds-sycl_infer_aot) for the
+image baked for `acm-g10`); see [`../AGENTS.md`](../AGENTS.md#build-and-run) for the
 AOT notes and the JIT-cache trap on this driver.
 
 ## 11. History: superseded cells and builds
