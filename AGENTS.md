@@ -94,6 +94,8 @@ ctest --test-dir build -L gpu --output-on-failure   # needs GPU/model registrati
 2. Update every sentence/doc/README/code comment that quotes the old number in the same change.
 3. Move superseded measurements and dead-end A/B tables to a dedicated history chapter/file under `docs/history/` (currently `docs/history/` holds qwen4exp campaign/design archives; keep history out of the latest sections).
 
+**All published/performance numbers must be measured with prefix cache enabled** (`PF_PREFIX_CACHE` unset/default on). Report cold-miss and warm-hit cells separately; `PF_PREFIX_CACHE=0` is diagnostic-only (A/B, isolation) and must never be the condition for an official performance table. All tables below use prefix-cache-on conditions.
+
 Every model documented in PERFORMANCE.md must have these tables (if a model's prefill is too slow or the machine cannot support a size/context, reduce the set and state the exact reason; never invent a cell):
 
 - **Context depth, one stream**: contexts **512, 4k, 16k, 64k, 128k and the maximum supported context** (can stop at 64k/16k with a reason for very slow models), with **pp** and **tg**, both in **tok/s**. Include the KV tier and whether PP/prefix cache ran.
@@ -117,7 +119,8 @@ Design docs (`docs/design/`) describe **current behavior and current defaults**.
 - **Use an AOT Release build** on the benchmark host (`build-aot`; `acm-g10` for A770). JIT lowers device images per process and compiles oneDNN primitives at first use; short runs spend tens of seconds in startup and the first cell is not representative. Rebuild AOT after kernel changes; `ocloc` lowers at final link.
 - **One process per configuration/cell; heavy jobs serial.** Prefix cache inside one process changes acceptance/throughput; two GPU jobs stacked can cause `UR_RESULT_ERROR_DEVICE_LOST`. Use a GPU lock and a timeout.
 - **Verify the binary/source.** Remote snapshots drift: checksum/touch synced files and make sure the binary was rebuilt. Never pin `ONEAPI_DEVICE_SELECTOR=OPENCL` to "stabilize"; device selection prefers Level Zero and OpenCL has no SYCL Graph support.
-- **Warm prefill** is `repeat 1` (`PF_GEN_REPEAT=2`) after load/calibration; report both warm and cold when relevant. Prefix cache off (`PF_PREFIX_CACHE=0`) for throughput comparisons unless testing prefix-cache behavior.
+- **Prefix cache enabled (default) for every performance cell.** Keep `PF_PREFIX_CACHE` on; distinguish cold miss (capture/cold prefill) and warm hit (resumed prefix) in the caption. `PF_PREFIX_CACHE=0` is allowed only as a labelled diagnostic A/B and never as an official performance number. Verify the binary/source is rebuilt after any prefix-cache/PP change.
+- **Warm prefill** is `repeat 1` (`PF_GEN_REPEAT=2`) after load/calibration; report both warm and cold when relevant.
 - **Best/representative, not mean**, and compare only cells measured in the same run: the box drifts ~13% between days. Difference two runs (`wall(N+128)-wall(N)`) when wall-clock includes load; do not attribute queue time via A/B subtraction on an in-order queue.
 - Do not merge diagnostic stderr into generated text (`2>&1` breaks byte comparisons). `llama-benchy` style tools: first SSE *chunk* arrives before prefill, so prompt-length/first-chunk is not pp; use `prompt_tokens/e2e_ttft` or the engine's prefill events.
 - Report conditions: model, layer map, KV tier, max slots, context, PP/PC/MTP settings, env overrides, prompt token count and date.
