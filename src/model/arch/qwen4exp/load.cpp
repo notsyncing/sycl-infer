@@ -12,11 +12,16 @@
 //
 // The token mixer and the MoE FFN are the same shapes as qwen35moe's; only the
 // gated normalization of the GDN differs (sigmoid, not silu).
+#include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <vector>
+#include "log.h"
 
 #include "arch_util.h"
 #include "arch/qwen4exp/accessors.h"
@@ -276,20 +281,93 @@ void load_qwen4exp(model & m) {
     // block's own quantisation changes.
     const gguf_file * dsrc = &f;
     bool sidecar = false;
-    const bool want_draft = si::env::flag("PF_Q4_MTP_DRAFT");
-    const char * dpath = want_draft ? si::env::str("PF_Q4_MTP_DRAFT_FILE") : nullptr;
-    if (dpath && dpath[0]) {
-        auto sf = std::make_shared<gguf_file>();
-        sf->load(dpath);
-        if (sf->get_u32("qwen4exp.embedding_length") != (uint32_t)hp.n_embd
-            || sf->get_u32("qwen4exp.hyper_connection.count") != (uint32_t)qh.hc_mult
-            || sf->get_u32("qwen4exp.hyper_connection.low_rank") != (uint32_t)qh.hc_low_rank) {
-            throw std::runtime_error("PF_Q4_MTP_DRAFT_FILE: draft geometry does not match the trunk");
+    const char * fenv = si::env::str("PF_Q4_MTP_DRAFT_FILE");
+    std::string dpath_s = (fenv && fenv[0]) ? std::string(fenv) : std::string();
+    const bool explicit_file = !dpath_s.empty();
+    const bool want_draft = si::env::flag("PF_Q4_MTP_DRAFT") || explicit_file;
+    // A requested MTP run prefers the sharper Q8_0 sidecar when it is present
+    // next to the trunk, even if PF_Q4_MTP_DRAFT_FILE was not spelled out.
+    // Explicit PF_Q4_MTP_DRAFT_FILE always wins (and a geometry mismatch is an
+    // error); an auto-detected candidate that fails to load or match falls back
+    // to the bundled blk.<n_layer> block.
+    std::string auto_sidecar_err;
+    if (want_draft && dpath_s.empty() && !f.source_path.empty()) {
+        std::error_code ec;
+        const std::filesystem::path tp(f.source_path);
+        std::filesystem::path dir = tp.parent_path();
+        if (dir.empty()) {
+            dir = ".";
         }
-        MX.draft_file = sf;
-        dsrc = sf.get();
-        sidecar = true;
+        if (std::filesystem::is_directory(dir, ec)) {
+            std::vector<std::string> cands;
+            for (const auto & de : std::filesystem::directory_iterator(dir, ec)) {
+                if (!de.is_regular_file(ec)) {
+                    continue;
+                }
+                const std::string name = de.path().filename().string();
+                std::string low = name;
+                for (char & c : low) {
+                    c = (char)std::tolower((unsigned char)c);
+                }
+                if (low.rfind("mtp", 0) != 0 || low.size() < 8 || low.compare(low.size() - 5, 5, ".gguf") != 0) {
+                    continue;
+                }
+                cands.push_back(de.path().string());
+            }
+            auto score = [](const std::string & name) {
+                std::string low = name;
+                for (char & c : low) {
+                    c = (char)std::tolower((unsigned char)c);
+                }
+                const bool q8 = low.find("q8_0") != std::string::npos || low.find("q8") != std::string::npos;
+                return q8 ? 0 : 1;
+            };
+            std::sort(cands.begin(), cands.end(), [&](const std::string & a, const std::string & b) {
+                const int sa = score(a), sb = score(b);
+                if (sa != sb) {
+                    return sa < sb;
+                }
+                return a < b;
+            });
+            if (!cands.empty()) {
+                dpath_s = cands.front();
+            }
+        }
     }
+    if (want_draft && !dpath_s.empty()) {
+        bool ok = true;
+        std::string err;
+        std::shared_ptr<gguf_file> sf;
+        try {
+            sf = std::make_shared<gguf_file>();
+            sf->load(dpath_s);
+            if (sf->get_u32("qwen4exp.embedding_length") != (uint32_t)hp.n_embd
+                || sf->get_u32("qwen4exp.hyper_connection.count") != (uint32_t)qh.hc_mult
+                || sf->get_u32("qwen4exp.hyper_connection.low_rank") != (uint32_t)qh.hc_low_rank) {
+                err = "draft geometry does not match the trunk";
+                ok = false;
+            }
+        } catch (const std::exception & ex) {
+            err = ex.what();
+            ok = false;
+        }
+        if (!ok) {
+            if (explicit_file) {
+                throw std::runtime_error("PF_Q4_MTP_DRAFT_FILE: " + err);
+            }
+            auto_sidecar_err = err;
+            si::logf("[q4mtp] sidecar candidate %s ignored (%s) - using bundled draft\n", dpath_s.c_str(),
+                     err.c_str());
+            dpath_s.clear();
+        } else {
+            MX.draft_file = sf;
+            MX.draft_path = dpath_s;
+            dsrc = sf.get();
+            sidecar = true;
+            si::logf("[q4mtp] draft sidecar: %s\n", dpath_s.c_str());
+        }
+    }
+    (void)auto_sidecar_err;
     if (want_draft && (sidecar || n_layer_nextn > 0)) {
         const std::string dpre = "blk." + std::to_string(hp.n_layer) + ".";
         if (dsrc->find(dpre + "nextn.eh_proj.weight")) {
@@ -306,6 +384,10 @@ void load_qwen4exp(model & m) {
             MX.draft_head.up = bind_tensor(*dsrc, dpre + "nextn.hc_head_up.weight");
             MX.draft_head.inject = wt{}; // hc_wt::ok() requires inject; the head has none
             MX.has_draft = true;
+            // The model-owned MTP path binds its draft in the extras, not in
+            // model::mtp; advertise it to the generic MTP gates so a requested
+            // --mtp does not print "model has no NextN layer - MTP disabled".
+            m.has_mtp = true;
         }
     }
 }

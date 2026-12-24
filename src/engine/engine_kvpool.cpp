@@ -136,7 +136,7 @@ int engine::attn_layers() const {
     // stored last (index n-1).  Keeping it inside attn_layers() makes the pool
     // sizing, the prefix-cache block blob and its serialize/deserialize loops
     // cover it with no extra plumbing.
-    if (mtp.mtp_on) {
+    if (mtp.mtp_on && mp_ && mp_->spec.mtp) {
         n += 1;
     }
     return n;
@@ -153,7 +153,7 @@ static int main_attn_layers(const hparams & hp) {
 
 void engine::kv_layer_ptrs(int a, const char *& kp, const char *& vp, const char *& ksc, const char *& vsc) const {
     if (multi_dev) {
-        if (mtp.mtp_on && a == main_attn_layers(m.hp)) {
+        if (mtp.mtp_on && mp_ && mp_->spec.mtp && a == main_attn_layers(m.hp)) {
             // the MTP draft layer's KV lives on its own backend (--mtp-device),
             // as that partition's last attention slice
             const size_t md = (mtp.mtp_dev >= 0 && (size_t)mtp.mtp_dev < dev_kpool_.size()) ? (size_t)mtp.mtp_dev : 0;
@@ -219,7 +219,7 @@ std::vector<engine::device_mem_info> engine::device_memory() const {
                 local_attn[(size_t)layer_dev_[(size_t)il]]++;
             }
         }
-        if (mtp.mtp_on && mtp.mtp_dev >= 0 && (size_t)mtp.mtp_dev < local_attn.size()) {
+        if (mtp.mtp_on && mp_ && mp_->spec.mtp && mtp.mtp_dev >= 0 && (size_t)mtp.mtp_dev < local_attn.size()) {
             local_attn[(size_t)mtp.mtp_dev]++;
         }
         for (size_t d = 0; d < local_attn.size(); d++) {
@@ -271,7 +271,7 @@ int engine::attn_dev(int a) const {
     if (!multi_dev) {
         return 0;
     }
-    if (mtp.mtp_on && a == main_attn_layers(m.hp)) {
+    if (mtp.mtp_on && mp_ && mp_->spec.mtp && a == main_attn_layers(m.hp)) {
         return mtp.mtp_dev;
     }
     int na = 0;
@@ -326,7 +326,7 @@ void engine::kv_setup(int n_attn, int initial_blocks) {
                 local_attn[(size_t)layer_dev_[il]]++;
             }
         }
-        if (mtp.mtp_on) {
+        if (mtp.mtp_on && mp_ && mp_->spec.mtp) {
             // the MTP draft layer's KV lives on --mtp-device, after that
             // partition's own attention layers
             const int md = (mtp.mtp_dev >= 0 && mtp.mtp_dev < ndev) ? mtp.mtp_dev : 0;

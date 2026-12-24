@@ -207,9 +207,14 @@ inline gate_result evaluate(policy pol, const gate_input & g, int n, int kMaxT) 
     if (!g.two_gpu) {
         return {false, reason::not_two_gpu};
     }
-    if (g.mtp_active || g.draft_requested || g.q4_mtp_enabled) {
+    // Generic MTP (trunk NextN with a paged KV slice) and DFlash still need the
+    // serial path.  The model-owned qwen4exp MTP is allowed to run the two-stage
+    // pipeline for its PROMPT prefill (q4_prefill_text_capture); the verify is a
+    // separate mode-2 forward and is still gated by verify_on below.
+    if (g.mtp_active || g.draft_requested) {
         return {false, reason::mtp_active};
     }
+    (void)g.q4_mtp_enabled;
     if (g.verify_on) {
         return {false, reason::verify_active};
     }

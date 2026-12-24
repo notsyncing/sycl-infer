@@ -19,8 +19,11 @@
 // Env:
 //   TEST_LAYER_MAP      default 0-19:gpu.0,20-39:gpu.1
 //   TEST_Q4_PP_EXPECT_SERIAL=1  construct with the ambient env and assert the
-//                       PP gate falls back to serial (used for non-DNNL / MTP /
-//                       wrong-map fallback checks)
+//                       PP gate falls back to serial (used for non-DNNL /
+//                       wrong-map fallback checks).  A model-owned qwen4exp MTP
+//                       prompt prefill is now allowed to run PP (the capture
+//                       hook lives inside the pipeline); this mode asserts one
+//                       PP run when the draft is enabled on two devices.
 //   PF_PREFIX_CACHE     0 disables the prefix-cache sections of this test
 #include <atomic>
 #include <chrono>
@@ -281,6 +284,7 @@ int main(int argc, char ** argv) {
             env_set("PF_Q4_PP", "1");
             std::vector<int> p = make_prompt(si::env::flag("TEST_Q4_PP_SHORT") ? 640 : 3508, 0);
             const uint64_t r0 = e.q4x_.q4_pp_runs_;
+            const bool mt_pp = q4_mtp_enabled(e) && e.q4x_.q4b_.size() > 1;
             run_result r;
             if (si::env::flag("TEST_Q4_PP_MM")) {
                 mm_prompt mp;
@@ -312,18 +316,26 @@ int main(int argc, char ** argv) {
             } else {
                 r = run_prefill(e, p, 0, false, true);
             }
-            CHECK(e.q4x_.q4_pp_runs_ == r0);
             CHECK(r.log.size() == (size_t)nvoc);
             bool finite = true;
             for (float v : r.log) {
                 finite = finite && std::isfinite(v);
             }
             CHECK(finite);
+            if (mt_pp) {
+                CHECK(e.q4x_.q4_pp_runs_ == r0 + 1);
+            } else {
+                CHECK(e.q4x_.q4_pp_runs_ == r0);
+            }
             if (g_fail) {
                 fprintf(stderr, "test_q4_pp(expect_serial): %d check(s) failed\n", g_fail);
                 return 1;
             }
-            printf("test_q4_pp: expect_serial fallback OK (no PP run)\n");
+            if (mt_pp) {
+                printf("test_q4_pp: model-owned MTP prompt prefill used PP OK\n");
+            } else {
+                printf("test_q4_pp: expect_serial fallback OK (no PP run)\n");
+            }
             return 0;
         }
 

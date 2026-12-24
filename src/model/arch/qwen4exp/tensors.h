@@ -89,6 +89,9 @@ struct qwen4exp_model_extras : arch_model_extras {
     // Optional sidecar (`PF_Q4_MTP_DRAFT_FILE`): the sharper Q8_0 MTP file.  It
     // owns its own mmap, so the extras keep it alive for the bound pointers.
     std::shared_ptr<gguf_file> draft_file;
+    // Path of the bound draft file (sidecar or trunk); empty for the bundled
+    // trunk block.  Used by the GPU draft cache key and the selection log.
+    std::string draft_path;
     wt draft_eh_proj;
     const float * draft_enorm = nullptr;
     const float * draft_hnorm = nullptr;
@@ -96,7 +99,11 @@ struct qwen4exp_model_extras : arch_model_extras {
     bool has_draft = false;
 
     static bool draft_requested() {
-        return si::env::flag("PF_Q4_MTP_DRAFT");
+        if (si::env::flag("PF_Q4_MTP_DRAFT")) {
+            return true;
+        }
+        const char * f = si::env::str("PF_Q4_MTP_DRAFT_FILE");
+        return f != nullptr && f[0] != '\0';
     }
 
     void visit_device_weights(const std::function<void(const void *)> &cb) const override;

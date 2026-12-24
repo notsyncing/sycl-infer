@@ -992,7 +992,10 @@ engine::engine(const engine_config & cfg)
         for (int il = 0; il < m.hp.n_layer; il++) {
             n_attn += !m.hp.is_recr(il);
         }
-        n_attn += mtp.mtp_on ? 1 : 0; // the MTP layer owns one KV slice too
+        // Only the GENERIC MTP layer (trunk NextN) uses a paged KV slice in the
+        // pool; model-owned MTP (qwen4exp) keeps its draft KV in a private f16
+        // ring, so adding a slice there inflated KV bytes/token 20 -> 22 KB.
+        n_attn += (mtp.mtp_on && mp_ && mp_->spec.mtp) ? 1 : 0;
         const size_t block_bytes = kv_block_bytes();
         // a block holds a K block and a V block, which may differ (--kv-type K:V)
         const size_t blk_pair = block_bytes + kv_v_block_bytes();
@@ -3110,7 +3113,7 @@ void engine::upload_device_weights(int dev) {
     // global tensors (embedding, LM head, output norm) always run on the
     // primary device: only device 0 carries them, which matters because
     // tok_embd + output are ~10 GB for a large-vocab model
-    if (dev == (multi_dev ? mtp.mtp_dev : 0) && mtp.mtp_on) {
+    if (dev == (multi_dev ? mtp.mtp_dev : 0) && mtp.mtp_on && mp_ && mp_->spec.mtp) {
         // the MTP layer's F32 norms ride on its own device; tok_embd stays on
         // device 0 (host USM, reachable from every backend in the context)
         const mtp_layer_t & M = m.mtp;
@@ -3138,7 +3141,7 @@ void engine::upload_device_weights(int dev) {
         if (m.extras) {
             m.extras->visit_device_weights(addp);
         }
-        if (mtp.mtp_on) {
+        if (mtp.mtp_on && mp_ && mp_->spec.mtp) {
             const mtp_layer_t & M = m.mtp;
             addp(M.attn_norm);
             addp(M.post_attn_norm);
@@ -3840,7 +3843,7 @@ bool engine::setup_md_dnnl() {
                 m.page_out_tensor(t);
             }
         };
-        if ((int)d == mtp.mtp_dev && mtp.mtp_on) {
+        if ((int)d == mtp.mtp_dev && mtp.mtp_on && mp_ && mp_->spec.mtp) {
             // The MTP draft layer runs on --mtp-device, so its linears (and the
             // eh_proj input projection) are converted into that partition's
             // oneDNN table, keyed by their host pointers.

@@ -166,6 +166,10 @@ struct q4_mtp_gpu_state {
     const float *hca_norm = nullptr, *hcf_norm = nullptr, *hc_head_norm = nullptr;
     const void *hca_down = nullptr, *hca_up = nullptr, *hca_inject = nullptr;
     const void *hcf_down = nullptr, *hcf_up = nullptr, *hcf_inject = nullptr;
+    // F32 inject planes when the bundled draft's inject is not in a native
+    // q4_up_gemv layout (Q5_K); the i8 dense draft path consumes these and the
+    // batch staging kernel uses hca_inject_f32 directly.
+    const float *hca_inject_f32 = nullptr, *hcf_inject_f32 = nullptr;
     const void *hc_head_down = nullptr, *hc_head_up = nullptr;
     const void *expert_g = nullptr, *expert_u = nullptr, *expert_d = nullptr;
     size_t pg = 0, pu = 0, pd = 0;
@@ -269,6 +273,9 @@ void q4_mtp_gpu_free(engine & e, q4_mtp_gpu_state & st);
 // mutable KV ring/step state; otherwise build it.  `out` is owned by
 // e.q4x_.q4_mtp_gpu and survives until q4_mtp_gpu_cache_free.
 bool q4_mtp_gpu_cache_acquire(engine & e, q4_mtp_gpu_state *& out, int cap, int dev, int verify_rows = 0);
+// Prewarm the cached draft state at engine setup (before q4_build_down_i8) so
+// the down-int8 allocator sees its real footprint instead of a fixed reserve.
+bool q4_mtp_gpu_cache_prewarm(engine & e, int cap, int dev, int verify_rows);
 void q4_mtp_gpu_cache_free(engine & e);
 size_t q4_mtp_gpu_state_bytes(const q4_mtp_gpu_state & st);
 

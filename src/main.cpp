@@ -681,7 +681,7 @@ int main(int argc, char ** argv) {
         // ring rolled back to the accepted prefix (q4_mtp_generate makes that
         // decision once the prompt is known).  PF_Q4_MTP_QSA=1 forces QSA,
         // PF_Q4_MTP_QSA=0 or PF_Q4_NOQSA=1 forces dense.
-        if (cmd == "gen" && mtp_len != 0) {
+        if ((cmd == "gen" || cmd == "serve") && mtp_len != 0) {
             setenv("PF_Q4_MTP_DRAFT", "1", 1);
             if (mtp_len > 0) {
                 char kb[16];

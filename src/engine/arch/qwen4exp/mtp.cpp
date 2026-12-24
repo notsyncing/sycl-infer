@@ -47,6 +47,26 @@
 
 namespace si {
 
+// Draft-step dense attention split count.  The draft block has the same
+// 16-head / head_dim-256 f16 geometry as the trunk decode attention, so use
+// the device profile's decode split schedule (A770: min 16, 16*sqrt(depth/50),
+// capped 64).  The old (nkv+511)/512 schedule gave 2 splits at 1k keys, far
+// below the profile's 64-split occupancy optimum and the verify path's
+// one-split-per-32-keys schedule.
+static int mtp_draft_attn_nsp(const engine & e, int dev, int nkv) {
+    int nsp = std::min(std::max((nkv + 511) / 512, 1), 64);
+    const si::dev::profile & adp = si::dev::for_queue(e.dev_queue(dev));
+    if (adp.decode.attn_nsp_depth != 0 && adp.attn.dec_nsp_depth_base > 0 && adp.attn.dec_nsp_depth_div > 0) {
+        const int ddiv = std::max(1, adp.attn.dec_nsp_depth_div);
+        int kk = (int)std::lround(std::sqrt(std::max(1, nkv) / (double)ddiv));
+        if (kk < 1) {
+            kk = 1;
+        }
+        nsp = std::max(std::max(1, adp.attn.dec_nsp_min), adp.attn.dec_nsp_depth_base * kk);
+    }
+    return std::max(1, std::min(nsp, 64));
+}
+
 namespace {
 
 constexpr int kDraftBlk = 32; // = kCpuBlk in backend/cpu/kernels/common.h
@@ -502,23 +522,54 @@ static void mtp_head_gemv(engine & e, q4_mtp_gpu_state & st, const float * x, in
 }
 
 // Grouped-int8 dense weights (PF_Q4_MTP_I8GEMV).  A Q8_0 block is
-// {f16 d; int8 qs[32]}, so the conversion is lossless: qs -> w8 row-major int8
-// and d -> the g-major f16 scale plane the shared i8 GEMV kernels read.
-static void mtp_convert_q8(const wt & w, std::vector<int8_t> & w8, std::vector<uint16_t> & wsc) {
+// {f16 d; int8 qs[32]}, so that conversion is lossless: qs -> w8 row-major int8
+// and d -> the g-major f16 scale plane the shared i8 GEMV kernels read.  The
+// bundled draft block's dense weights are Q5_K (the sidecar is all Q8_0); a
+// Q5_K plane cannot feed the grouped-int8 draft/verify kernels directly, which
+// left the bundled path on the per-token raw staging (307 ms at 381 tokens,
+// 51.6 s at 64k!) and the slow raw draft block.  Dequantize the row and
+// re-quantize symmetrically per 32-value group into the same w8/wsc layout
+// (same 8-bit precision the prefill down store uses, near-tie contract).
+static void mtp_convert_i8(const wt & w, std::vector<int8_t> & w8, std::vector<uint16_t> & wsc) {
     const int ng = w.K / 32;
     w8.resize((size_t)w.N * (size_t)w.K);
     wsc.resize((size_t)ng * (size_t)w.N);
     const char * src = (const char *)w.data;
-    const size_t rb = (size_t)ng * 34;
+    if (w.type == 8) {
+        const size_t rb = (size_t)ng * 34;
+        for (int n = 0; n < w.N; n++) {
+            const char * row = src + (size_t)n * rb;
+            int8_t * dst = w8.data() + (size_t)n * (size_t)w.K;
+            for (int g = 0; g < ng; g++) {
+                const char * blk = row + (size_t)g * 34;
+                std::memcpy(dst + (size_t)g * 32, blk + 2, 32);
+                uint16_t dbits;
+                std::memcpy(&dbits, blk, 2);
+                wsc[(size_t)g * (size_t)w.N + (size_t)n] = dbits;
+            }
+        }
+        return;
+    }
+    const size_t rb = quant_row_bytes(w.type, w.K);
+    std::vector<float> rowbuf((size_t)w.K);
     for (int n = 0; n < w.N; n++) {
         const char * row = src + (size_t)n * rb;
+        dequantize_row(w.type, (const char *)row, rowbuf.data(), w.K);
         int8_t * dst = w8.data() + (size_t)n * (size_t)w.K;
         for (int g = 0; g < ng; g++) {
-            const char * blk = row + (size_t)g * 34;
-            std::memcpy(dst + (size_t)g * 32, blk + 2, 32);
-            uint16_t dbits;
-            std::memcpy(&dbits, blk, 2);
-            wsc[(size_t)g * (size_t)w.N + (size_t)n] = dbits;
+            const float * x = rowbuf.data() + (size_t)g * 32;
+            float amax = 0.f;
+            for (int i = 0; i < 32; i++) {
+                amax = std::max(amax, std::fabs(x[i]));
+            }
+            const float sc = amax > 0.f ? amax / 127.0f : 0.f;
+            const float inv = amax > 0.f ? 127.0f / amax : 0.f;
+            for (int i = 0; i < 32; i++) {
+                int qi = (int)std::lround(x[i] * inv);
+                qi = std::max(-127, std::min(127, qi));
+                dst[(size_t)g * 32 + (size_t)i] = (int8_t)qi;
+            }
+            wsc[(size_t)g * (size_t)w.N + (size_t)n] = ggml_float_to_half(sc);
         }
     }
 }
@@ -811,7 +862,7 @@ int mtp_run_block(engine & e, q4_mtp_gpu_state & st, int32_t tok, const float * 
         st.info->pc_active = 0;
         st.info->mrope_on = 0;
         const int nkv = pos + 1;
-        const int nsp = std::min(std::max((nkv + 511) / 512, 1), 64);
+        const int nsp = mtp_draft_attn_nsp(e, dev, nkv);
         kv_scope ks(kv_dtype_t::f16, kv_dtype_t::f16);
         be.qk_norm_rope(st.qbuf, st.kbuf, st.vbuf, st.q_norm, st.k_norm, st.kv_k, st.kv_v, st.tables, st.info,
                         st.n_head, st.n_head_kv, st.head_dim, st.n_rot, st.rope_base, e.rope_freqs_for(dev), 1.0f,
@@ -1474,7 +1525,7 @@ static int mtp_chain_step(engine & e, q4_mtp_gpu_state & st, int32_t tok, int po
     st.h_fields[0] = pos;
     st.h_fields[1] = tok;
     const int nkv = pos + 1;
-    const int nsp = std::min(std::max((nkv + 511) / 512, 1), 64);
+    const int nsp = mtp_draft_attn_nsp(e, st.dev, nkv);
     sycl::queue & q = e.dev_queue(st.dev);
     mtp_draft_graph_entry * en = (si::env::i32("PF_Q4_MTP_CHAIN_GRAPH", 1) != 0)
                                      ? mtp_chain_get_graph(e, st, nsp)
@@ -1672,15 +1723,15 @@ bool q4_mtp_gpu_init(engine & e, q4_mtp_gpu_state & st, int cap, int dev) {
 
     // Weights (the draft block lives outside model::layers, so nothing else
     // has uploaded them).
-    const auto dense_q8 = [](const wt & w) {
-        return w.data && w.type == 8 && w.K > 0 && w.N > 0 && (w.K % 32) == 0;
+    const auto dense_ok = [](const wt & w) {
+        return w.data && w.K > 0 && w.N > 0 && (w.K % 32) == 0 && quant_row_bytes(w.type, w.K) > 0;
     };
     const bool want_i8 = si::env::i32("PF_Q4_MTP_I8GEMV", 1) != 0 && st.hc == 4 && (st.n_embd % 32) == 0
-                         && (st.low_rank % 32) == 0 && (st.n_ff % 32) == 0 && dense_q8(L.wq) && dense_q8(L.wk)
-                         && dense_q8(L.wv) && dense_q8(L.wo) && dense_q8(L.ffn_gate) && dense_q8(L.ffn_up)
-                         && dense_q8(L.ffn_down) && dense_q8(X.hc_attn.down) && dense_q8(X.hc_attn.up)
-                         && dense_q8(X.hc_ffn.down) && dense_q8(X.hc_ffn.up) && dense_q8(MX.draft_eh_proj)
-                         && dense_q8(MX.draft_head.down) && dense_q8(MX.draft_head.up) && L.wq.K == st.n_embd
+                         && (st.low_rank % 32) == 0 && (st.n_ff % 32) == 0 && dense_ok(L.wq) && dense_ok(L.wk)
+                         && dense_ok(L.wv) && dense_ok(L.wo) && dense_ok(L.ffn_gate) && dense_ok(L.ffn_up)
+                         && dense_ok(L.ffn_down) && dense_ok(X.hc_attn.down) && dense_ok(X.hc_attn.up)
+                         && dense_ok(X.hc_ffn.down) && dense_ok(X.hc_ffn.up) && dense_ok(MX.draft_eh_proj)
+                         && dense_ok(MX.draft_head.down) && dense_ok(MX.draft_head.up) && L.wq.K == st.n_embd
                          && L.wk.K == st.n_embd && L.wv.K == st.n_embd && L.wo.K == st.n_head * st.head_dim
                          && L.ffn_gate.K == st.n_embd && L.ffn_up.K == st.n_embd && L.ffn_down.K == st.n_ff
                          && X.hc_attn.down.K == st.hc_dim && X.hc_attn.up.K == st.low_rank
@@ -1690,7 +1741,7 @@ bool q4_mtp_gpu_init(engine & e, q4_mtp_gpu_state & st, int cap, int dev) {
     st.i8_dense = want_i8;
     const int cb_req = si::env::i32("PF_Q4_MTP_COMMIT_BATCH", 16);
     const bool cb_geom = st.i8_dense && cb_req > 1 && st.hc == 4 && st.n_embd == 2048 && st.low_rank == 256
-                         && st.hc_dim == 8192 && X.hc_attn.inject.type == 8 && X.hc_attn.inject.K == st.hc_dim
+                         && st.hc_dim == 8192 && X.hc_attn.inject.data && X.hc_attn.inject.K == st.hc_dim
                          && X.hc_attn.inject.N == st.hc && si::dev::wg_clamped_for_queue(q, 512) >= 512;
     const bool cb_eh_shared = cb_geom && si::env::i32("PF_Q4_MTP_EH_SHARED", 1) != 0 && (st.n_embd % 32) == 0;
     const bool cb_big = cb_geom && si::env::i32("PF_Q4_MTP_BIG_BATCH", 1) != 0 && cb_req > 8;
@@ -1725,7 +1776,7 @@ bool q4_mtp_gpu_init(engine & e, q4_mtp_gpu_state & st, int cap, int dev) {
     auto up_i8 = [&](const wt & w, q4_mtp_i8w & dst) {
         std::vector<int8_t> w8;
         std::vector<uint16_t> wsc;
-        mtp_convert_q8(w, w8, wsc);
+        mtp_convert_i8(w, w8, wsc);
         dst.w8 = (const int8_t *)up.up(w8.data(), w8.size());
         dst.wsc = (const uint16_t *)up.up(wsc.data(), wsc.size() * sizeof(uint16_t));
         dst.K = w.K;
@@ -1770,6 +1821,34 @@ bool q4_mtp_gpu_init(engine & e, q4_mtp_gpu_state & st, int cap, int dev) {
     st.hcf_inject = up.wt(X.hc_ffn.inject);
     st.hca_inject_wt = X.hc_attn.inject;
     st.hcf_inject_wt = X.hc_ffn.inject;
+    if (st.i8_dense) {
+        // q4_up_gemv only understands Q8_0(8)/bf16(30)/Q5_1(7)/F32; the bundled
+        // draft's HC inject slice is Q5_K.  Dequantize it once to a tiny F32
+        // plane [4][8192] (128 KB) so the grouped-int8 draft path and the batch
+        // staging kernel can consume it without mislabelling Q5_K as F32.
+        auto inj_f32 = [&](const wt & w, const float *& dst) {
+            if (w.type == 8 || w.type == 30 || w.type == 7) {
+                return;
+            }
+            std::vector<float> f((size_t)w.N * (size_t)w.K);
+            const size_t rb = quant_row_bytes(w.type, w.K);
+            for (int n = 0; n < w.N; n++) {
+                dequantize_row(w.type, (const char *)w.data + (size_t)n * rb,
+                               f.data() + (size_t)n * (size_t)w.K, w.K);
+            }
+            dst = (const float *)up.up(f.data(), f.size() * sizeof(float));
+        };
+        inj_f32(X.hc_attn.inject, st.hca_inject_f32);
+        inj_f32(X.hc_ffn.inject, st.hcf_inject_f32);
+        if (st.hca_inject_f32) {
+            st.hca_inject = st.hca_inject_f32;
+            st.hca_inject_wt.type = 0;
+        }
+        if (st.hcf_inject_f32) {
+            st.hcf_inject = st.hcf_inject_f32;
+            st.hcf_inject_wt.type = 0;
+        }
+    }
     st.eh_proj_wt = MX.draft_eh_proj;
     if (cb_max > 1) {
         // Batched prompt staging scratch: the draft attention prefix runs as
@@ -1804,31 +1883,29 @@ bool q4_mtp_gpu_init(engine & e, q4_mtp_gpu_state & st, int cap, int dev) {
         st.cb_qkv_xs = mtp_f32(e, st, devi, (size_t)T * ng_emb);
         std::vector<uint16_t> wst((size_t)st.low_rank * ng_dn);
         {
-            const wt & dw = X.hc_attn.down;
-            const size_t rb = (size_t)ng_dn * 34;
+            // Row-major [N][ng] weight scales for the M-row HC down kernel; the
+            // grouped-int8 planes store the transposed g-major plane, so derive
+            // the scales from the same conversion instead of assuming Q8_0.
+            std::vector<int8_t> dummy8;
+            std::vector<uint16_t> gsc;
+            mtp_convert_i8(X.hc_attn.down, dummy8, gsc);
             for (int n = 0; n < st.low_rank; n++) {
-                const char * row = (const char *)dw.data + (size_t)n * rb;
                 for (size_t g = 0; g < ng_dn; g++) {
-                    uint16_t bits;
-                    std::memcpy(&bits, row + g * 34, 2);
-                    wst[(size_t)n * ng_dn + g] = bits;
+                    wst[(size_t)n * ng_dn + g] = gsc[g * (size_t)st.low_rank + (size_t)n];
                 }
             }
             st.cb_dn_wsc_t = (uint16_t *)up.up(wst.data(), wst.size() * sizeof(uint16_t));
         }
-        std::vector<float> if32((size_t)st.hc * (size_t)st.hc_dim);
-        {
+        if (st.hca_inject_f32) {
+            st.cb_inj_f32 = const_cast<float *>(st.hca_inject_f32);
+        } else {
+            std::vector<float> if32((size_t)st.hc * (size_t)st.hc_dim);
             const wt & iw = X.hc_attn.inject;
-            const size_t rb = (size_t)ng_dn * 34;
+            const size_t rb = quant_row_bytes(iw.type, st.hc_dim);
             for (int n = 0; n < st.hc; n++) {
                 const char * row = (const char *)iw.data + (size_t)n * rb;
-                for (size_t g = 0; g < ng_dn; g++) {
-                    const block_q8_0 * q8 = (const block_q8_0 *)(row + g * 34);
-                    const float sc = ggml_half_to_float(q8->d);
-                    for (int i = 0; i < 32; i++) {
-                        if32[(size_t)n * (size_t)st.hc_dim + g * 32 + (size_t)i] = sc * (float)q8->qs[i];
-                    }
-                }
+                dequantize_row(iw.type, (const char *)row, if32.data() + (size_t)n * (size_t)st.hc_dim,
+                               st.hc_dim);
             }
             st.cb_inj_f32 = (float *)up.up(if32.data(), if32.size() * sizeof(float));
         }
@@ -2272,8 +2349,8 @@ static bool mtp_verify_ensure(engine & e, q4_mtp_gpu_state & st, int rows) {
 }
 
 static std::string mtp_cache_key(engine & e, int dev) {
-    const char * path = si::env::str("PF_Q4_MTP_DRAFT_FILE");
     const qwen4exp_model_extras & MX = q4_model(e.m);
+    const char * path = MX.draft_path.empty() ? si::env::str("PF_Q4_MTP_DRAFT_FILE") : MX.draft_path.c_str();
     char buf[192];
     std::snprintf(buf, sizeof(buf), "|dev=%d|embd=%d|hc=%d|lr=%d|layer=%p|i8=%d", dev, e.m.hp.n_embd,
                   q4_hp(e.m.hp).hc_mult, q4_hp(e.m.hp).hc_low_rank, (const void *)MX.draft_layer.get(),
@@ -2430,6 +2507,11 @@ bool q4_mtp_gpu_cache_acquire(engine & e, q4_mtp_gpu_state *& out, int cap, int 
     out = ns.get();
     slot = std::move(ns);
     return true;
+}
+
+bool q4_mtp_gpu_cache_prewarm(engine & e, int cap, int dev, int verify_rows) {
+    q4_mtp_gpu_state * st = nullptr;
+    return q4_mtp_gpu_cache_acquire(e, st, cap, dev, verify_rows);
 }
 
 void q4_mtp_gpu_cache_free(engine & e) {
@@ -3447,12 +3529,30 @@ std::vector<int> q4_mtp_generate(engine & e, const std::vector<int> & prompt, co
     for (int i = 0; i < need; i++) {
         int b = e.alloc_block();
         if (b < 0) {
+            e.pc_retire(0, blocks);
             qsa_guard.restore();
             return e.generate(prompt, gp, cb, first_logits);
         }
         blocks.push_back(b);
     }
     e.set_table(0, blocks);
+    // Every return/exception after the block allocation must release the block
+    // table: q4_mtp_generate owns its blocks for the whole call, and leaking
+    // them filled the 2048-block 64k pool after one repeat ("out of KV
+    // blocks" on the second).  release() is called before a plain fallback so
+    // generate() can allocate its own blocks.
+    struct block_guard {
+        engine & e;
+        std::vector<int> & blocks;
+        bool live = true;
+        void release() {
+            if (live) {
+                e.pc_retire(0, blocks);
+                live = false;
+            }
+        }
+        ~block_guard() { release(); }
+    } bguard{e, blocks};
 
     // Prompt prefill: capture every position's raw HC residual and teach the
     // draft block the prefix.  The default path is the model's own chunked
@@ -3480,48 +3580,18 @@ std::vector<int> q4_mtp_generate(engine & e, const std::vector<int> & prompt, co
             q4_mtp_capture_residual(e, hres + (size_t)t * hc_dim);
         }
     } else {
-        // Chunked prefill through the model's own forward: one mode-2 batch
-        // (a multiple of kMaxT) reads each weight once, then the <kMaxT tail
-        // through mode 1, capturing every position's residual from device 0.
-        // This replaces nprompt single-token decode forwards (~19 ms each).
-        // Optional pinned chunk buffer: a pageable-D2H of the residual runs at
-        // ~4 GB/s; our own pinned destination + host memcpy is ~3x faster and
-        // costs at most CH*hc_dim*4 = 32 MiB of pinned host memory.
-        float * cap_pin = nullptr;
-        if (si::env::i32("PF_Q4_MTP_PIN_CAP", 0) != 0) {
-            try {
-                cap_pin = (float *)sycl::malloc_host((size_t)std::min(CH, nprompt) * (size_t)hc_dim * sizeof(float),
-                                                     e.dev_queue(0));
-            } catch (const std::exception &) {
-                cap_pin = nullptr;
-            }
-        }
-        for (int start = 0; start < nprompt;) {
-            const int avail = nprompt - start;
-            const int cap = std::min(CH, avail);
-            const int full = (cap / kMaxT) * kMaxT;
-            const int n = full > 0 ? full : avail;
-            const auto tp0 = std::chrono::steady_clock::now();
-            e.q4_prefill_text(prompt, 0, n, start);
-            e.prefill_flush();
-            e.sync_all();
-            const auto tp1 = std::chrono::steady_clock::now();
-            if (cap_pin) {
-                const size_t nbytes = (size_t)n * (size_t)hc_dim * sizeof(float);
-                e.dev_queue(0).memcpy(cap_pin, e.q4x_.q4b_[0].res, nbytes).wait();
-                std::memcpy(hres + (size_t)start * hc_dim, cap_pin, nbytes);
-            } else {
-                e.dev_queue(0).memcpy(hres + (size_t)start * hc_dim, e.q4x_.q4b_[0].res,
-                                      (size_t)n * hc_dim * sizeof(float)).wait();
-            }
-            const auto tp2 = std::chrono::steady_clock::now();
-            t_pre_fwd += gen_ms(tp0, tp1);
-            t_pre_cap += gen_ms(tp1, tp2);
-            start += n;
-        }
-        if (cap_pin) {
-            sycl::free(cap_pin, e.dev_queue(0));
-        }
+        // Whole-prompt chunked prefill through the model's own forward, with
+        // every chunk's final HC residual captured as it completes.  Passing
+        // the whole prompt (not 1024-token slices) is what lets the two-stage
+        // PP pipeline overlap chunks at long context; the capture hook reads
+        // the final layer device buffer instead of q4b_[0].res (which only has
+        // the last row after the head-single prefill optimization).
+        const auto tp0 = std::chrono::steady_clock::now();
+        e.q4_prefill_text_capture(prompt, nprompt, hres, hc_dim);
+        e.prefill_flush();
+        e.sync_all();
+        const auto tp1 = std::chrono::steady_clock::now();
+        t_pre_fwd += gen_ms(tp0, tp1);
     }
     for (int t = 1; t < nprompt && pref_ok; t++) {
         if (!cpu_q4_all_finite(hres + (size_t)(t - 1) * hc_dim, hc_dim)) {
@@ -3530,6 +3600,7 @@ std::vector<int> q4_mtp_generate(engine & e, const std::vector<int> & prompt, co
         }
     }
     if (!pref_ok) {
+        bguard.release();
         qsa_guard.restore();
         return e.generate(prompt, g, cb, first_logits);
     }
@@ -3663,11 +3734,13 @@ std::vector<int> q4_mtp_generate(engine & e, const std::vector<int> & prompt, co
     if (mtp_cache_on ? !q4_mtp_gpu_cache_acquire(e, st_cached, ring_need, gdev, k + 1)
                      : !q4_mtp_gpu_init(e, st, ring_need, gdev)) {
         si::logf("[q4mtp] draft init for %d positions failed - plain decode\n", ring_need);
+        bguard.release();
         qsa_guard.restore();
         return e.generate(prompt, g, cb, first_logits);
     }
     if (!mtp_cache_on && !mtp_verify_ensure(e, st, k + 1)) {
         q4_mtp_gpu_free(e, st);
+        bguard.release();
         qsa_guard.restore();
         return e.generate(prompt, g, cb, first_logits);
     }
@@ -3745,6 +3818,7 @@ std::vector<int> q4_mtp_generate(engine & e, const std::vector<int> & prompt, co
         }
         if (!mtp_verify_ensure(e, st, vn)) {
             si::logf("[q4mtp] VBENCH: verify buffer allocation failed\n");
+            bguard.release();
             return {};
         }
         auto run_v = [&]() {

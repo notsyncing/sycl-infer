@@ -101,6 +101,10 @@ struct gguf_file {
         size_t size = 0;
         size_t data_offset = 0;
     };
+    // Path passed to load(): the qwen4exp loader uses its directory to find an
+    // optional MTP sidecar next to the trunk when --mtp is requested without an
+    // explicit PF_Q4_MTP_DRAFT_FILE.
+    std::string source_path;
     void * map_base = nullptr;
     size_t map_size = 0;
     size_t data_offset = 0;

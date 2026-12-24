@@ -143,17 +143,25 @@ int main() {
     }
     {
         gate_input g = good_gate();
-        g.mtp_active = true;
+        g.mtp_active = true; // generic trunk NextN still needs serial
         expect_reason(policy::force, g, 3508, reason::mtp_active);
         g = good_gate();
-        g.draft_requested = true;
+        g.draft_requested = true; // DFlash still needs serial
         expect_reason(policy::force, g, 3508, reason::mtp_active);
+        // Model-owned MTP is allowed to run PP for its PROMPT prefill (the
+        // residual capture happens inside the pipeline); its verify is a
+        // separate forward gated by verify_on.
         g = good_gate();
         g.q4_mtp_enabled = true;
-        expect_reason(policy::force, g, 3508, reason::mtp_active);
+        const gate_result rq = evaluate(policy::force, g, 3508, 32);
+        CHECK(rq.run);
     }
     {
         gate_input g = good_gate();
+        g.verify_on = true;
+        expect_reason(policy::force, g, 3508, reason::verify_active);
+        g = good_gate();
+        g.q4_mtp_enabled = true;
         g.verify_on = true;
         expect_reason(policy::force, g, 3508, reason::verify_active);
     }

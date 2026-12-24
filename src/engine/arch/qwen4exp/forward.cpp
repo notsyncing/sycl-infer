@@ -671,6 +671,20 @@ void engine::q4_alloc() {
             }
         }
     }
+    // Allocate the split LM-head half before the prefill-only down int8 store,
+    // and prewarm the model-owned MTP draft state (weights + ring + verify
+    // buffers) when MTP was requested.  Both are real permanent allocations:
+    // doing them here lets q4_build_down_i8() see the true free bytes instead of
+    // reserving a blanket 1800 MiB (which starved down-int8 to 9/5 layers).
+    q4_head_split_setup();
+    if (q4_mtp_enabled(*this)) {
+        const int prof_k = (mp_ && mp_->policy.mtp_k > 0) ? mp_->policy.mtp_k : 4;
+        const int k = std::max(1, std::min(8, si::env::i32("PF_Q4_MTP_K", mtp.mtp_k > 0 ? mtp.mtp_k : prof_k)));
+        const int gdev = si::env::i32("PF_Q4_MTP_GPU_DEV", 1);
+        if (!q4_mtp_gpu_cache_prewarm(*this, max_seq, gdev, k + 1)) {
+            si::logf("[q4mtp] draft prewarm failed at ctx %d (will retry lazily)\n", max_seq);
+        }
+    }
     q4_build_down_i8();
     if (q4_hp(hp).ple_layer >= 0 && q4x_.engram_ram_mb_ > 0 && q4_hp(hp).ple_head_dim > 0) {
         const size_t row_bytes = (size_t)q4_hp(hp).ple_head_dim * sizeof(float) + sizeof(int32_t);
@@ -735,7 +749,6 @@ void engine::q4_alloc() {
     }
     // Prefix-cache extras (PLE history + QSA pool/ring) live in host vectors
     // indexed by the generic checkpoint slot.
-    q4_head_split_setup();
     q4_pc_alloc();
 }
 
@@ -1340,6 +1353,42 @@ void engine::q4_prefill_common(const std::vector<int> & toks, int slot, int n, i
                                prefill_watch * watch) {
     const hparams & hp = m.hp;
     const int hc_dim = q4_hp(hp).hc_mult * hp.n_embd;
+    const bool cap_res_on = q4x_.q4_cap_res_ != nullptr && q4x_.q4_cap_hc_dim_ == hc_dim;
+    // Pinned staging for the MTP residual capture: a device->pageable D2H runs
+    // at ~1 GB/s and stalled the PP stage-1 worker for ~1.9 s over a 64k prompt;
+    // device->pinned + host memcpy cuts that to the PCIe rate.
+    float * cap_pin = nullptr;
+    if (cap_res_on) {
+        cap_pin = (float *)sycl::malloc_host((size_t)kMaxB * (size_t)kMaxT * (size_t)hc_dim * sizeof(float), q);
+    }
+    struct cap_pin_guard {
+        float * p;
+        sycl::queue & qq;
+        ~cap_pin_guard() {
+            if (p) {
+                sycl::free(p, qq);
+            }
+        }
+    } cap_pin_raii{cap_pin, q};
+    auto cap_residual = [&](int rows, int abs_pos) {
+        if (!cap_res_on || rows <= 0) {
+            return;
+        }
+        const int fd = multi_dev ? (int)layer_dev_[(size_t)hp.n_layer - 1] : 0;
+        const float * src = q4x_.q4b_[(size_t)fd].res;
+        float * dst = q4x_.q4_cap_res_ + (size_t)abs_pos * (size_t)hc_dim;
+        const size_t bytes = (size_t)rows * (size_t)hc_dim * sizeof(float);
+        if (multi_dev && fd >= 0 && (size_t)fd < dev_kind_.size() && dev_kind_[(size_t)fd] == 1) {
+            std::memcpy(dst, src, bytes);
+        } else if (cap_pin && bytes <= (size_t)kMaxB * (size_t)kMaxT * (size_t)hc_dim * sizeof(float)) {
+            sycl::queue & qc = multi_dev ? dev_queue(fd) : q;
+            qc.memcpy(cap_pin, src, bytes).wait();
+            std::memcpy(dst, cap_pin, bytes);
+        } else {
+            sycl::queue & qc = multi_dev ? dev_queue(fd) : q;
+            qc.memcpy(dst, src, bytes).wait();
+        }
+    };
     // The CPU kernels do not bound their loops by row_nr, so a partial last row
     // in the mode-2 layout would process padding tokens (and pollute the KV and
     // the GDN state).  Full kMaxT rows go through mode 2; the < kMaxT tail goes
@@ -1456,7 +1505,7 @@ void engine::q4_prefill_common(const std::vector<int> & toks, int slot, int n, i
         pp_g.mm = mm != nullptr;
         pp_g.slot = slot;
         pp_g.state_slots = state_slots_;
-        pp_g.mtp_active = mtp.mtp_on;
+        pp_g.mtp_active = mtp.mtp_on && !(mp_ && mp_->spec.mtp_owned);
         pp_g.draft_requested = draft_requested_;
         pp_g.q4_mtp_enabled = q4_mtp_enabled(*this);
         pp_g.verify_on = q4x_.q4_verify_on_;
@@ -1625,6 +1674,7 @@ void engine::q4_prefill_common(const std::vector<int> & toks, int slot, int n, i
                             dev_queue(1).memcpy(q4x_.q4b_[1].res, q4x_.q4_pp_res_[par],
                                                 (size_t)len * (size_t)hc_dim * sizeof(float));
                             q4_forward_impl(2, len, last, 1, pp_split, inf);
+                            cap_residual(len, start + coff);
                             const double te1 = pp_now();
                             if (watch) {
                                 watch->done.store(start + coff + len, std::memory_order_relaxed);
@@ -1797,6 +1847,7 @@ void engine::q4_prefill_common(const std::vector<int> & toks, int slot, int n, i
             pc_capture(start + done, full, ((start + done) % CH) == 0, inf, -1);
             const bool last = (done + full == n);
             q4_forward(2, full, last);
+            cap_residual(full, start + done);
             done += full;
             pc_commit_chunk(start + done, inf, -1);
             pfp.report(done, last);
@@ -1843,6 +1894,7 @@ void engine::q4_prefill_common(const std::vector<int> & toks, int slot, int n, i
             }
             pc_capture(start + done, rem, ((start + done) % CH) == 0, inf, -1);
             q4_forward(1, rem, true);
+            cap_residual(rem, start + done);
             done += rem;
             pc_commit_chunk(start + done, inf, -1);
             pfp.report(done, true);
@@ -1899,6 +1951,20 @@ void engine::q4_prefill_common(const std::vector<int> & toks, int slot, int n, i
 void engine::q4_prefill_text(const std::vector<int> & toks, int slot, int n, int start, prefill_watch * watch) {
     kv_scope kv_scope_(kv_k_, kv_v_);
     q4_prefill_common(toks, slot, n, start, nullptr, watch);
+}
+
+void engine::q4_prefill_text_capture(const std::vector<int> & toks, int n, float * res_out, int hc_dim) {
+    kv_scope kv_scope_(kv_k_, kv_v_);
+    struct cap_guard {
+        qwen4exp_state & s;
+        ~cap_guard() {
+            s.q4_cap_res_ = nullptr;
+            s.q4_cap_hc_dim_ = 0;
+        }
+    } guard{q4x_};
+    q4x_.q4_cap_res_ = res_out;
+    q4x_.q4_cap_hc_dim_ = hc_dim;
+    q4_prefill_common(toks, 0, n, 0, nullptr, nullptr);
 }
 
 void engine::q4_prefill_mm(const mm_prompt & p, int slot) {

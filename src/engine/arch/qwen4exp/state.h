@@ -98,6 +98,13 @@ struct qwen4exp_state {
     // for the two-stage single-sequence prefill pipeline.
     float * q4_pp_res_[2] = {nullptr, nullptr};
     size_t q4_pp_res_elems_ = 0;
+    // MTP prompt prefill residual capture (q4_prefill_text_capture): when set,
+    // every chunk copies its final HC residual rows to this host buffer at
+    // [absolute token][hc_dim].  The old chunked path read q4b_[0].res, which
+    // after the head-single optimization only held the final row (the rest was
+    // the layer-19 boundary residual), collapsing draft-prefix acceptance.
+    float * q4_cap_res_ = nullptr;
+    int q4_cap_hc_dim_ = 0;
     // Diagnostics / test oracle: how many prefill calls actually took the
     // two-stage pipeline and how many chunks they ran.
     uint64_t q4_pp_runs_ = 0;

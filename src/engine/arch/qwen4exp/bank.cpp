@@ -209,14 +209,14 @@ void engine::q4_build_down_i8() {
         const long cap_mb = (long)si::env::i32("PF_Q4_DN_I8_MB", 0);
         const size_t reserve_b =
                 (size_t)std::max(0, si::env::i32("PF_Q4_DN_I8_RESERVE_MB", 512)) * 1048576ull;
-        // The MTP draft state (weights + KV ring + verify scratch) and the
-        // split LM-head half are allocated after this store.  Filling the last
-        // free bytes with the prefill-only down int8 store leaves no room for
-        // them and the first verify faults with DEVICE_LOST.  Keep a reserve
-        // on the draft device (and one head-half reserve on the other card)
-        // when MTP is on; PF_Q4_MTP_MEM_RESERVE_MB=0 restores the old fill.
+        // The split LM-head half and the model-owned MTP draft state are now
+        // allocated BEFORE this store (q4_alloc prewarms them), so their real
+        // footprint is already reflected in `avail` and no blanket MTP reserve
+        // is needed.  The old 1800 MiB draft reserve starved the down-int8
+        // store from 18 to 9 layers at 512 (14 -> 5 at 64k) and inflated KV
+        // bytes/token.  PF_Q4_MTP_MEM_RESERVE_MB remains as an A/B override.
         const size_t mtp_reserve_b =
-                (mtp.mtp_on ? (size_t)std::max(0, si::env::i32("PF_Q4_MTP_MEM_RESERVE_MB", 1800)) : 0)
+                (mtp.mtp_on ? (size_t)std::max(0, si::env::i32("PF_Q4_MTP_MEM_RESERVE_MB", 0)) : 0)
                 * 1048576ull;
         const int ndev = multi_dev ? (int)backends_.size() : 1;
         std::vector<size_t> avail((size_t)ndev, 0);
@@ -271,7 +271,9 @@ void engine::q4_build_down_i8() {
             size_t rsv = reserve_b;
             if (mtp_reserve_b > 0) {
                 const bool draft_dev = d == (multi_dev ? mtp.mtp_dev : 0);
-                rsv += draft_dev ? mtp_reserve_b : std::min<size_t>(mtp_reserve_b, 512ull * 1048576ull);
+                if (draft_dev) {
+                    rsv += mtp_reserve_b;
+                }
             }
             if (!avail_ok[(size_t)d] || avail[(size_t)d] < nbytes + rsv) {
                 continue;

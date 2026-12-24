@@ -764,6 +764,9 @@ struct engine {
     void q4_prefill_common(const std::vector<int> & toks, int slot, int n, int start, const mm_prompt * mm,
                            prefill_watch * watch = nullptr);
     void q4_prefill_text(const std::vector<int> & toks, int slot, int n, int start, prefill_watch * watch = nullptr);
+    // MTP prompt prefill: same chunked/PP prefill, copying every token's final HC
+    // residual to res_out[np][hc_dim] as each chunk completes.
+    void q4_prefill_text_capture(const std::vector<int> & toks, int n, float * res_out, int hc_dim);
     // Multimodal prefill: runs the whole expanded prompt through the model's
     // own chunker (mode 2 for full kMaxT rows, mode 1 for the tail), keeping
     // the expert bank calibration and the PLE history on the same path as a

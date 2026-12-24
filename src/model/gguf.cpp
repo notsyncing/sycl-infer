@@ -352,6 +352,7 @@ std::vector<std::string> shard_paths(const std::string & path) {
 } // namespace
 
 void gguf_file::load(const std::string & path) {
+    source_path = path;
     std::vector<std::string> paths = shard_paths(path);
     if (paths.size() == 1) {
         size_t size = 0;
