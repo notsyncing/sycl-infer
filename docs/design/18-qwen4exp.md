@@ -387,7 +387,12 @@ path.  Build failure disables the graph and falls back to direct launches.
 
 Per-step host work runs in `q4_dec_prologue`/`q4_dec_epilogue`: the PLE gather
 and persistent staging arrays, conv slot/pos refresh, and the deferred dense
-QSA update flush.  Every device kernel reads a per-device `step_info` mirror
+QSA update flush.  On the head-split graph replay, `q4_head_split_submit`
+blocks on the final mixer D2H (so every phase graph has completed) and
+`q4_dec_epilogue` runs before `sync_all` to overlap the PLE commit and
+deferred QSA flush with the two head GEMVs; `PF_Q4_EPI_OVERLAP=0` restores the
+serialized order (measured 992-token graph: epilogue 0.64 -> 0.00 ms/step,
+total 17.42 -> 17.29 ms/step; identical stream).  Every device kernel reads a per-device `step_info` mirror
 (`q4_bufs::info_dev`); the H2D copy of that mirror is a graph node in the
 recorded phase, so replay reads current `pos/slot/active` without a host-USM
 per-work-group read.  Host-side metadata decisions use the host `step_info`
@@ -1234,6 +1239,7 @@ meaningful value reads the raw env with a `-1` sentinel.
 |---|---|---|
 | `PF_Q4_DEC_GRAPH=0` | profile true | disable the recorded dense decode graph |
 | `PF_Q4_DEC_GRAPH_SPARSE=0` | on | disable the recorded sparse-QSA decode graph |
+| `PF_Q4_EPI_OVERLAP=0` | on | disable overlapping the graph-replay epilogue (PLE commit + QSA flush) with the head-split GEMVs |
 | `PF_Q4_HEAD_SPLIT=0/1`, `PF_HEAD_U4=0/1` | profile split, u4 preferred off | two-GPU int8 LM-head split; explicit env wins |
 | `PF_Q4_HEAD_W4=1` | off | opt-in lossy native-u4 decode head |
 | `PF_Q4_ARGMAX_DEV=0` | architecture host argmax | `arch_ops::device_argmax=false` for qwen4exp; the in-forward device argmax is disabled |

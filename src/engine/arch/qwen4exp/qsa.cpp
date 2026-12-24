@@ -1654,12 +1654,23 @@ void engine::qsa_devattn_prefill_run_dev(int a, int dev, int n_tok, int slot, co
     const bool direct_ok = si::env::i32("PF_QSA_DIRECT", 1) != 0 && hd == 256
                            && kv_k_dtype() == kv_v_dtype()
                            && (kv_k_dtype() == kv_dtype_t::f16 || kv_k_dtype() == kv_dtype_t::i8);
+    // MTP verify has only 2..9 rows.  The dense-masked XMX-f16 path loops the
+    // whole context in 1024-key blocks with a DPAS GEMM + softmax + DPAS PV
+    // per block, so it pays the fixed per-block launch/epilogue cost for a
+    // 40-row tile while the M=2..9 sparse set is ~2/3 of the keys; at depth
+    // 3098 (n=5) it measured 11 ms of attention vs 5-6 ms for the direct
+    // selected-keys kernel.  Skip XMX for the verify rows and use the flat
+    // direct path with its depth-scheduled split count (the prefill large-T
+    // cap of 4 splits leaves only 5*16*4 = 320 warps, under-filling the A770;
+    // nsp_fit is 32 here).  PF_QSA_VFY_DIRECT=0 restores the old path.
+    const bool vfy_direct = q4x_.q4_verify_on_ && n_tok <= 9
+                            && si::env::i32("PF_QSA_VFY_DIRECT", 1) != 0;
     // PF_QSA_XMX_F16: dense-masked f16 DPAS sparse attention (whole chunk, no
     // per-wave partials/sinfo/combine).  Non-staged per-layer selection keeps
     // the whole chunk's sel/counts; fall back to the direct/flat path when
     // disabled, unsupported, or the context bound is too large for dense
     // masking.  Keys not selected for a row are masked in the f32 softmax.
-    if (si::env::i32("PF_QSA_XMX_F16", 1) > 0 && !q4x_.qsa.pf_staged) {
+    if (si::env::i32("PF_QSA_XMX_F16", 1) > 0 && !q4x_.qsa.pf_staged && !vfy_direct) {
         int key_bound = max_blocks * kBlockSize;
         if (g_qsa_prefill_maxnkv > 0 && g_qsa_prefill_maxnkv < key_bound) {
             key_bound = g_qsa_prefill_maxnkv;
@@ -1697,9 +1708,15 @@ void engine::qsa_devattn_prefill_run_dev(int a, int dev, int n_tok, int slot, co
     // sparse prefill attention ~14% with the classic direct kernel (fewer
     // partials/combines and per-warp setup); PF_QSA_PF_NSP overrides, and
     // other cards keep the legacy split count.
-    if (flat_ok && !(nsp_env > 0 && nsp_env <= nsp_max) && nsp > 4
+    if (flat_ok && !(nsp_env > 0 && nsp_env <= nsp_max) && nsp > 4 && !vfy_direct
         && si::dev::for_queue(q).attn.qsa_dec_nsp > 0) {
         nsp = 4;
+    }
+    if (vfy_direct) {
+        const int vn = si::env::i32("PF_QSA_VFY_NSP", 0);
+        if (vn > 0) {
+            nsp = std::min(vn, nsp_max);
+        }
     }
     int W_run = W;
     if (flat_ok) {

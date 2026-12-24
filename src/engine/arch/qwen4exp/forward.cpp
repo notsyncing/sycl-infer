@@ -7731,8 +7731,17 @@ void engine::q4_replay_decode_graphs(int n_tok) {
     const double t2 = st ? now() : 0.0;
     const bool head_split_replay = q4x_.q4_head_split_ && q4x_.q4_head_split_ready_ && !q4x_.q4_verify_on_
                                    && n_tok == 1 && !cpu_mode && !si::env::flag("PF_Q4_DUMP");
+    // The head-split submit blocks on the final mixer D2H, so all phase graphs
+    // have completed when it returns.  The host PLE commit and deferred QSA
+    // flush can then run while the two head GEMVs are in flight, instead of
+    // serializing after sync_all (the direct path already overlaps them).
+    static const bool epi_overlap = si::env::i32("PF_Q4_EPI_OVERLAP", 1) != 0;
+    const bool overlap_epi = head_split_replay && epi_overlap;
     if (head_split_replay) {
         q4_head_split_submit(n_tok);
+        if (overlap_epi) {
+            q4_dec_epilogue(n_tok);
+        }
     }
     if (multi_dev) {
         sync_all();
@@ -7743,7 +7752,9 @@ void engine::q4_replay_decode_graphs(int n_tok) {
         q4_head_split_finish();
     }
     const double t3 = st ? now() : 0.0;
-    q4_dec_epilogue(n_tok);
+    if (!overlap_epi) {
+        q4_dec_epilogue(n_tok);
+    }
     if (st) {
         struct rusage ru1 {};
         getrusage(RUSAGE_THREAD, &ru1);

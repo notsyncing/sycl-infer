@@ -383,6 +383,14 @@ Neutral / negative (keep off unless a new measurement overrides):
   cycle's residual H2D copy must be waited before graph replay; otherwise a
   near-tie divergence appeared after ~300 tokens.  The engine waits the event
   before replay now.
+* **Overlap the host graph epilogue with the head-split GEMVs.**  The
+  head-split submit blocks on the final mixer D2H, so all phase graphs have
+  completed when it returns; running the PLE commit and deferred dense QSA
+  flush between that submit and `sync_all` hides them under the two head
+  GEMVs (`PF_Q4_EPI_OVERLAP`, default on; measured at 992 tokens: epilogue
+  0.64 -> 0.00 ms/step, total 17.42 -> 17.29 ms/step, identical stream).
+  The direct path already overlapped them; the graph replay used to
+  serialize them after the drain.
 * **oneDNN matmuls cannot be recorded** into a SYCL command graph.  Dense
   decode is graphed per contiguous device run only for `n_rows == 1`; verify /
   batched mode-2 paths use direct launches or nat_gemm.  Plan for this when
