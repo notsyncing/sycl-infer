@@ -692,6 +692,73 @@ void engine::q4_alloc() {
             q4x_.q4_mtp_no_mem_ = true;
         }
     }
+    // PF_Q4_PF_SUPER: allocate the layer-major super-chunk staging buffers
+    // before the expert bank is sized, so the bank's free-memory clamp sees
+    // them.  Default off: the flag allocates nothing and the existing path is
+    // untouched byte-for-byte.
+    {
+        const int sup_cfg = si::env::i32("PF_Q4_PF_SUPER", 0);
+        if (sup_cfg >= 2 * kMaxT && !cpu_mode) {
+            const int nd = multi_dev ? (int)backends_.size() : 1;
+            q4x_.q4_super_.assign((size_t)nd, {});
+            bool ok = true;
+            for (int d = 0; d < nd && ok; d++) {
+                if (multi_dev && d < (int)dev_kind_.size() && dev_kind_[(size_t)d] == 1) {
+                    continue;
+                }
+                auto & sb = q4x_.q4_super_[(size_t)d];
+                try {
+                    sb.res = (float *)dev_alloc_on(d, (size_t)sup_cfg * (size_t)hc_dim * sizeof(float));
+                    sb.mixed = (float *)dev_alloc_on(d, (size_t)sup_cfg * (size_t)hp.n_embd * sizeof(float));
+                    sb.routed = (float *)dev_alloc_on(d, (size_t)sup_cfg * (size_t)hp.n_embd * sizeof(float));
+                    sb.wts = (float *)dev_alloc_on(d, (size_t)sup_cfg * (size_t)hp.n_expert_used * sizeof(float));
+                    sb.inj = (float *)dev_alloc_on(d, (size_t)sup_cfg * (size_t)q4_hp(hp).hc_mult * sizeof(float));
+                    sb.ids = (int32_t *)dev_alloc_on(d, (size_t)sup_cfg * (size_t)hp.n_expert_used * sizeof(int32_t));
+                    sb.batch_active = (int32_t *)dev_alloc_on(d, 2 * (size_t)(hp.n_expert + 2) * sizeof(int32_t));
+                    sb.batch_nact = (int32_t *)dev_alloc_on(d, 2 * sizeof(int32_t));
+                } catch (...) {
+                    ok = false;
+                }
+            }
+            if (ok) {
+                q4x_.q4_super_ids_ =
+                        (int32_t *)sycl::malloc_host((size_t)sup_cfg * (size_t)hp.n_expert_used * sizeof(int32_t), q);
+                if (!q4x_.q4_super_ids_) {
+                    ok = false;
+                }
+            }
+            if (ok) {
+                q4x_.q4_super_S_ = sup_cfg;
+                const double mb =
+                        (double)((size_t)sup_cfg * ((size_t)hc_dim + 2 * (size_t)hp.n_embd + (size_t)hp.n_expert_used
+                                                    + (size_t)q4_hp(hp).hc_mult)
+                                  * sizeof(float))
+                        / (1024.0 * 1024.0);
+                si::logf("[q4pfs] super-chunk staging: S=%d %.1f MiB/card + %.0f KiB ids\n", sup_cfg, mb,
+                        (double)(size_t)sup_cfg * (size_t)hp.n_expert_used * 4.0 / 1024.0);
+            } else {
+                si::logf("[q4pfs] super-chunk staging allocation failed - PF_Q4_PF_SUPER disabled\n");
+                for (int d = 0; d < nd; d++) {
+                    auto & sb = q4x_.q4_super_[(size_t)d];
+                    sycl::queue & qd = dev_queue(d);
+                    if (sb.res) sycl::free(sb.res, qd);
+                    if (sb.mixed) sycl::free(sb.mixed, qd);
+                    if (sb.routed) sycl::free(sb.routed, qd);
+                    if (sb.wts) sycl::free(sb.wts, qd);
+                    if (sb.inj) sycl::free(sb.inj, qd);
+                    if (sb.ids) sycl::free(sb.ids, qd);
+                    if (sb.batch_active) sycl::free(sb.batch_active, qd);
+                    if (sb.batch_nact) sycl::free(sb.batch_nact, qd);
+                }
+                if (q4x_.q4_super_ids_) {
+                    sycl::free(q4x_.q4_super_ids_, q);
+                    q4x_.q4_super_ids_ = nullptr;
+                }
+                q4x_.q4_super_.clear();
+                q4x_.q4_super_S_ = 0;
+            }
+        }
+    }
     // Size the expert bank.  When MTP is prewarmed (and in the auto full-bank
     // configuration), q4_alloc_banks() returns before allocating anything if
     // the full-resident bank does not fit; step the KV precision down and
@@ -1547,6 +1614,91 @@ void engine::q4_prefill_common(const std::vector<int> & toks, int slot, int n, i
         watch->done.store(start, std::memory_order_relaxed);
     }
     si::prefill_progress pfp(n, si::env::i32("PF_PF_PROGRESS", 1) != 0);
+    // ---- PF_Q4_PF_SUPER: layer-major super-chunk (experimental) ----------
+    // Off by default.  When enabled and the configuration matches the gated
+    // 104 GiB qwen4exp partial-bank geometry, run up to PF_Q4_PF_SUPER tokens
+    // per layer-major super-chunk: each layer walks all sub-batches through
+    // the existing R-row kernels and uploads each active expert once for the
+    // whole super chunk.  Anything outside the gates falls back to the
+    // existing chunk/PP path with no state changes.
+    if (q4x_.q4_super_S_ > 0) {
+        bool super_ok = true;
+        const char * why = "";
+        const int sup_S = q4x_.q4_super_S_;
+        if (mm) { super_ok = false; why = "multimodal"; }
+        else if (pc_enabled) { super_ok = false; why = "prefix-cache"; }
+        else if (cap_res_on) { super_ok = false; why = "residual-capture"; }
+        else if (q4x_.q4_verify_on_ || (mtp.mtp_on && !(mp_ && mp_->spec.mtp_owned)) || draft_requested_
+                 || q4_mtp_enabled(*this)) { super_ok = false; why = "mtp/verify"; }
+        else if (cpu_mode) { super_ok = false; why = "cpu"; }
+        else if (si::env::flag("PF_Q4_HOSTROUTER") || si::env::i32("PF_Q4_IDS_HOST", 1) == 0
+                 || si::env::flag("PF_Q4_HIST") || si::env::i32("PF_Q4_CAL", 0) != 0
+                 || si::env::str("PF_Q4_FFCMP") != nullptr || si::env::flag("PF_Q4_NO_SHGPU")
+                 || si::env::flag("PF_Q4_ABL_NOGEMV") || si::env::flag("PF_Q4_ABL_NOMIX")
+                 || si::env::flag("PF_Q4_ABL_NOEXP") || si::env::flag("PF_Q4_ABL_NOSH")
+                 || si::env::flag("PF_Q4_NOPLE")) { super_ok = false; why = "diagnostic/ablation env"; }
+        else if (hp.n_embd != 2560 || q4_hp(hp).hc_mult != 4 || q4_hp(hp).hc_low_rank != 320) {
+            super_ok = false; why = "geometry"; }
+        else if (!q4x_.q4_hot_ || q4x_.q4_sm_host_.size() < (size_t)hp.n_layer * (size_t)hp.n_expert) {
+            super_ok = false; why = "no hot bank"; }
+        else if (layer_dev_.size() < (size_t)hp.n_layer || layer_dev_[0] != 0) {
+            super_ok = false; why = "layer map";
+        }
+        else {
+            for (int il = 0; il < hp.n_layer && super_ok; il++) {
+                const int dv = multi_dev ? layer_dev_[(size_t)il] : 0;
+                if (dv < 0 || (multi_dev && (size_t)dv < dev_kind_.size() && dev_kind_[(size_t)dv] == 1)) {
+                    super_ok = false; why = "cpu layer";
+                    break;
+                }
+                if ((size_t)il >= q4x_.q4_bank_layer_.size() || (size_t)il >= q4x_.q4_full_.size()) {
+                    super_ok = false; why = "no bank";
+                    break;
+                }
+                const qwen4exp_state::q4_bank_t & bk = q4x_.q4_bank_layer_[(size_t)il];
+                if (q4x_.q4_full_[(size_t)il] || !bk.g || !bk.u || !bk.d || bk.r <= 0 || !bk.sm || bk.u4
+                    || bk.u4_slots || bk.d_i8) {
+                    super_ok = false; why = "unsupported bank";
+                    break;
+                }
+                if (dv >= (int)q4x_.q4_super_.size() || !q4x_.q4_super_[(size_t)dv].res) {
+                    super_ok = false; why = "no staging";
+                    break;
+                }
+            }
+        }
+        if (!super_ok) {
+            static bool warned = false;
+            if (!warned) {
+                warned = true;
+                si::logf("[q4pfs] super-chunk disabled (%s) - using existing prefill path\n", why);
+            }
+        } else {
+            const int R_sup = std::min(kMaxB * kMaxT, CH);
+            while (done < n) {
+                if (watch && watch->cancel && watch->cancel->load(std::memory_order_relaxed)) {
+                    break;
+                }
+                int total = std::min(sup_S, n - done);
+                total = (total / kMaxT) * kMaxT;
+                if (total <= R_sup) {
+                    break; // one sub-batch: no upload amortization; existing path handles it
+                }
+                q4_super_run(toks, slot, n, start + done, total, watch);
+                if (q4x_.q4_super_cancelled_) {
+                    if (watch) {
+                        watch->done.store(start + done, std::memory_order_relaxed);
+                    }
+                    return;
+                }
+                done += total;
+                if (watch) {
+                    watch->done.store(start + done, std::memory_order_relaxed);
+                }
+                pfp.report(done, done == n);
+            }
+        }
+    }
     // ---- PF_Q4_PP: two-stage micro-batch prefill pipeline ----------------
     // The layer map 0-19:gpu.0,20-39:gpu.1 makes the serial forward run the
     // two halves one after the other (one card idle in each half).  Here
@@ -2039,6 +2191,443 @@ void engine::q4_prefill_mm(const mm_prompt & p, int slot) {
     q4_prefill_common(p.tokens, slot, (int)p.tokens.size(), 0, &p);
 }
 
+void engine::q4_super_moe_layer(int il, int dev, int n_sub, size_t & pf_upb, int & pf_batches, int & pf_act) {
+    const hparams & hp = m.hp;
+    const layer_t & L = m.layers[(size_t)il];
+    qwen4exp_state::q4_bank_t * bank = &q4x_.q4_bank_layer_[(size_t)il];
+    sycl::queue & qd = dev_queue(dev);
+    const int E = hp.n_expert;
+    const int k = hp.n_expert_used;
+    const int n_embd = hp.n_embd;
+    const int n_ff_exp = hp.n_ff_exp;
+    const int R = bank->r;
+    if (R <= 0) {
+        return;
+    }
+    auto & sd = q4x_.q4_super_[(size_t)dev];
+    const int S_take = q4x_.q4_super_S_take_;
+    qd.memset(sd.routed, 0, (size_t)S_take * (size_t)n_embd * sizeof(float));
+
+    // Union of experts selected by any sub-batch token; each is uploaded once
+    // for the whole super chunk.
+    std::vector<uint32_t> freq((size_t)E, 0);
+    for (int b = 0; b < n_sub; b++) {
+        const int off = q4x_.q4_super_off_[(size_t)b];
+        const int len = q4x_.q4_super_len_[(size_t)b];
+        const int32_t * ids = q4x_.q4_super_ids_ + (size_t)off * (size_t)k;
+        for (int p = 0; p < len * k; p++) {
+            const int e = ids[p];
+            if (e >= 0 && e < E) {
+                freq[(size_t)e]++;
+            }
+        }
+    }
+    std::vector<int> act;
+    for (int e = 0; e < E; e++) {
+        if (freq[(size_t)e]) {
+            act.push_back(e);
+        }
+    }
+    std::sort(act.begin(), act.end(), [&](int a, int b) {
+        return freq[(size_t)a] != freq[(size_t)b] ? freq[(size_t)a] > freq[(size_t)b] : a < b;
+    });
+    // Process cold experts first and save the two hottest batches for the end:
+    // the double-buffered bank slots left mapped after the layer are then the
+    // best predictor for a following decode or short tail chunk.
+    std::reverse(act.begin(), act.end());
+    pf_act += (int)act.size();
+    const bool pin = bank->hg && bank->hu && bank->hd;
+    const char * gsrc = pin ? (const char *)bank->hg : (const char *)L.moe.gate_exps.data;
+    const char * usrc = pin ? (const char *)bank->hu : (const char *)L.moe.up_exps.data;
+    const char * dsrc = pin ? (const char *)bank->hd : (const char *)L.moe.down_exps.data;
+    const size_t rgb = L.moe.gate_exps.plane_bytes;
+    const size_t rub = L.moe.up_exps.plane_bytes;
+    const size_t rdb = L.moe.down_exps.plane_bytes;
+    const q4_moe_plan plan = q4_resolve_moe_plan(false, L.moe, *bank, qd);
+    int32_t * const sm_host = q4x_.q4_sm_host_.data() + (size_t)il * (size_t)E;
+    std::vector<int32_t> row((size_t)E, -1);
+    // Upload the layer's routing ids once; each batch builds its CSR from this
+    // device array and the slot map selects the batch (the kernels skip
+    // slot_map < 0), so there is no per-batch host staging hazard.
+    qd.memcpy(sd.ids, q4x_.q4_super_ids_, (size_t)S_take * (size_t)k * sizeof(int32_t));
+    std::vector<int> bstart, bend;
+    {
+        // Double-buffer the bank slots: batch i uses one half, batch i+1's
+        // uploads go to the other half while batch i computes.
+        const int W2 = std::max(1, R / 2);
+        const int cap0 = W2, cap1 = R - W2;
+        int pos = 0, bi = 0;
+        while (pos < (int)act.size()) {
+            const int set = bi & 1;
+            const int cap = set ? cap1 : cap0;
+            const int n = std::min(cap, (int)act.size() - pos);
+            bstart.push_back(pos);
+            bend.push_back(pos + n);
+            pos += n;
+            bi++;
+        }
+    }
+    const size_t nb = bstart.size();
+    if (nb == 0) {
+        return;
+    }
+    const bool have_upq = dev >= 0 && (size_t)dev < q4x_.q4_up_last_ev_.size()
+                          && (size_t)dev < q4x_.q4_up_last_live_.size();
+    std::vector<int32_t> active_h((size_t)E + 2, -1);
+    int32_t nact_h = 0;
+    auto enqueue_upload = [&](size_t bi) -> sycl::event {
+        const int set = (int)(bi & 1);
+        const int W2 = std::max(1, R / 2);
+        const int base = set ? W2 : 0;
+        std::fill(row.begin(), row.end(), -1);
+        for (int j = bstart[bi]; j < bend[bi]; j++) {
+            row[(size_t)act[(size_t)j]] = base + (j - bstart[bi]);
+        }
+        size_t upb = 0;
+        for (int j = bstart[bi]; j < bend[bi]; j++) {
+            const int e = act[(size_t)j];
+            const int sl = base + (j - bstart[bi]);
+            q4_upload_async(dev, (char *)bank->g + (size_t)sl * bank->sg, gsrc + (size_t)e * rgb, bank->sg, pin);
+            q4_upload_async(dev, (char *)bank->u + (size_t)sl * bank->su, usrc + (size_t)e * rub, bank->su, pin);
+            q4_upload_async(dev, (char *)bank->d + (size_t)sl * bank->sd, dsrc + (size_t)e * rdb, bank->sd, pin);
+            upb += bank->sg + bank->su + bank->sd;
+        }
+        pf_upb += upb;
+        int32_t * smp = set ? bank->sm2 : bank->sm;
+        q4_upload_async(dev, smp, row.data(), (size_t)E * sizeof(int32_t), false);
+        const int an = bend[bi] - bstart[bi];
+        for (int j = 0; j < an; j++) {
+            active_h[(size_t)j] = act[(size_t)(bstart[bi] + j)];
+        }
+        active_h[(size_t)an] = -1;
+        nact_h = an;
+        q4_upload_async(dev, sd.batch_active + (set ? (E + 2) : 0), active_h.data(),
+                        (size_t)(an + 1) * sizeof(int32_t), false);
+        q4_upload_async(dev, sd.batch_nact + set, &nact_h, sizeof(int32_t), false);
+        if (have_upq) {
+            sycl::event ev = q4x_.q4_up_last_live_[(size_t)dev] ? q4x_.q4_up_last_ev_[(size_t)dev] : sycl::event();
+            if (q4x_.q4_up_last_live_[(size_t)dev]) {
+                q4x_.q4_up_last_live_[(size_t)dev] = 0;
+            }
+            return ev;
+        }
+        return sycl::event();
+    };
+
+    sycl::event uev = enqueue_upload(0);
+    pf_batches += (int)nb;
+    std::vector<sycl::event> cdone(nb);
+    moe_act & A = moe_as_[(size_t)dev];
+    for (size_t bi = 0; bi < nb; bi++) {
+        if (have_upq) {
+            uev.wait();
+        } else {
+            qd.wait();
+        }
+        const int set = (int)(bi & 1);
+        int32_t * smp = set ? bank->sm2 : bank->sm;
+        // Each sub-batch builds its CSR from the layer's device ids; the slot
+        // map (one of the two halves) makes kernels skip experts not in this
+        // batch.  Gates exclude full-store down paths that ignore the slot map.
+        for (int b = 0; b < n_sub; b++) {
+            const int off = q4x_.q4_super_off_[(size_t)b];
+            const int len = q4x_.q4_super_len_[(size_t)b];
+            const int np = len * k;
+            const int32_t * ids = sd.ids + (size_t)off * (size_t)k;
+            const float * mixed = sd.mixed + (size_t)off * (size_t)n_embd;
+            moe_csr_build_actq_launch(qd, ids, np, E, A.off, A.cur, A.active, A.nact, A.pair, mixed,
+                                      n_embd, len, n_embd, A.xq, A.asa, A.xs);
+            qd.memset(A.acc, 0, (size_t)np * (size_t)n_embd * sizeof(float));
+            qd.memcpy(A.wts, sd.wts + (size_t)off * (size_t)k, (size_t)np * sizeof(float));
+
+            q4_expert_ctx ectx;
+            ectx.q = &qd;
+            ectx.il = il;
+            ectx.dev = dev;
+            ectx.np = np;
+            ectx.n_tok = len;
+            ectx.k = k;
+            const int an_batch = bend[bi] - bstart[bi];
+            ectx.n_act = an_batch;
+            ectx.n_embd = n_embd;
+            ectx.n_ff_exp = n_ff_exp;
+            ectx.n_expert = E;
+            ectx.bank = bank;
+            ectx.moe = &L.moe;
+            ectx.mixed = mixed;
+            ectx.ids_out = ids;
+            ectx.A.xq = A.xq;
+            ectx.A.asa = A.asa;
+            ectx.A.xs = A.xs;
+            ectx.A.h = A.h;
+            ectx.A.gu = A.gu;
+            ectx.A.acc = A.acc;
+            ectx.A.ids = A.ids;
+            ectx.A.off = A.off;
+            ectx.A.pair = A.pair;
+            ectx.A.active = sd.batch_active + (set ? (E + 2) : 0);
+            ectx.A.nact = sd.batch_nact + set;
+            ectx.A.csr_xq = A.csr_xq;
+            ectx.A.csr_asa = A.csr_asa;
+            ectx.A.csr_xs = A.csr_xs;
+            ectx.A.csr_corr = A.csr_corr;
+
+            bool gate_up_quantized = false;
+            bool gate_up_in_csr = false;
+            q4_moe_gate_up(ectx, plan, smp, &gate_up_quantized, &gate_up_in_csr);
+            if (gate_up_in_csr) {
+                ectx.A.xq = A.csr_xq;
+                ectx.A.asa = A.csr_asa;
+                ectx.A.xs = A.csr_xs;
+            }
+            static const bool down_f32_env = si::env::i32("PF_Q4_DOWN_F32", 1) != 0;
+            const bool down_f32 = down_f32_env && !gate_up_quantized && !gate_up_in_csr && len >= 16 && A.h
+                                  && A.csr_xq && A.csr_asa && A.csr_xs && !plan.grp_off
+                                  && (plan.down_type == 13 || plan.down_type == 14)
+                                  && si::dev::profile_flag(qd, "PF_Q4_DPAS_OCL",
+                                                           si::dev::for_queue(qd).moe.dpas_ocl != 0);
+            ectx.down_from_h = down_f32;
+            if (!gate_up_quantized && !down_f32) {
+                moe_actq_launch(qd, A.h, n_ff_exp, np, n_ff_exp, A.xq, A.asa, A.xs);
+            }
+            q4_moe_down(ectx, plan, smp);
+            moe_reduce_launch(qd, A.acc, A.wts, k, len, n_embd, n_embd,
+                              sd.routed + (size_t)off * (size_t)n_embd, n_embd);
+        }
+        cdone[bi] = qd.ext_oneapi_submit_barrier();
+        if (bi + 1 < nb) {
+            if (bi >= 1) {
+                cdone[bi - 1].wait();
+            }
+            uev = enqueue_upload(bi + 1);
+        }
+    }
+    qd.wait();
+    // Leave both halves of the bank mapped: the last two batches occupy
+    // disjoint slot ranges, so merge their maps into one for a following
+    // decode/tail chunk.  This keeps ~R experts resident per layer, and since
+    // the hottest batches are processed last they are the likely next hits.
+    const int W2f = std::max(1, R / 2);
+    std::vector<int32_t> final_row((size_t)E, -1);
+    for (size_t bi = (nb >= 2 ? nb - 2 : 0); bi < nb; bi++) {
+        const int set = (int)(bi & 1);
+        const int base = set ? W2f : 0;
+        for (int j = bstart[bi]; j < bend[bi]; j++) {
+            final_row[(size_t)act[(size_t)j]] = base + (j - bstart[bi]);
+        }
+    }
+    std::memcpy(sm_host, final_row.data(), (size_t)E * sizeof(int32_t));
+    if (have_upq) {
+        q4_upload_async(dev, bank->sm, final_row.data(), (size_t)E * sizeof(int32_t), false);
+        sycl::event ev = q4x_.q4_up_last_live_[(size_t)dev] ? q4x_.q4_up_last_ev_[(size_t)dev] : sycl::event();
+        if (q4x_.q4_up_last_live_[(size_t)dev]) {
+            q4x_.q4_up_last_live_[(size_t)dev] = 0;
+        }
+        ev.wait();
+    } else {
+        q4_upload(dev, bank->sm, final_row.data(), (size_t)E * sizeof(int32_t), false);
+    }
+    q4x_.q4_super_layers_done_++;
+}
+
+void engine::q4_super_run(const std::vector<int> & toks, int slot, int n, int start, int total,
+                          prefill_watch * watch) {
+    const hparams & hp = m.hp;
+    const int hc = q4_hp(hp).hc_mult;
+    const int hc_dim = hc * hp.n_embd;
+    const int n_embd = hp.n_embd;
+    const int k = hp.n_expert_used;
+    const int R_rows = kMaxB * kMaxT;
+    q4x_.q4_super_off_.clear();
+    q4x_.q4_super_len_.clear();
+    int rem = total;
+    int off = 0;
+    while (rem > 0) {
+        const int len = std::min(R_rows, rem);
+        q4x_.q4_super_off_.push_back(off);
+        q4x_.q4_super_len_.push_back(len);
+        off += len;
+        rem -= len;
+    }
+    const int nsub = (int)q4x_.q4_super_off_.size();
+    q4x_.q4_super_S_take_ = total;
+    q4x_.q4_super_cancelled_ = false;
+    q4x_.q4_super_runs_++;
+    q4x_.q4_super_subbatches_ += (uint64_t)nsub;
+    q4x_.q4_super_on_ = true;
+    struct super_guard {
+        qwen4exp_state & s;
+        ~super_guard() {
+            s.q4_super_on_ = false;
+            s.q4_super_phase_ = 0;
+            s.q4_super_il_ = -1;
+        }
+    } guard{q4x_};
+
+    auto fill_inf = [&](int b) {
+        step_info * inf = d_info;
+        const int o = q4x_.q4_super_off_[(size_t)b];
+        const int len = q4x_.q4_super_len_[(size_t)b];
+        const int nrows = len / kMaxT;
+        inf->n_rows = nrows;
+        inf->tpb = kMaxT;
+        inf->n_real = kMaxT;
+        inf->pc_active = 0;
+        inf->mtp_dt = 0;
+        inf->mtp_dry = 0;
+        inf->mrope_on = 0;
+        inf->img_embd = nullptr;
+        for (int r = 0; r < nrows; r++) {
+            inf->n_real_row[r] = kMaxT;
+            inf->pos[r] = start + o + r * kMaxT;
+            inf->slot[r] = slot;
+            inf->active[r] = 1;
+            for (int t = 0; t < kMaxT; t++) {
+                inf->tokens[r * kMaxT + t] = toks[(size_t)start + o + r * kMaxT + t];
+            }
+        }
+        for (int r = nrows; r < kMaxB; r++) {
+            inf->n_real_row[r] = 0;
+            inf->active[r] = 0;
+            inf->pos[r] = 0;
+            inf->slot[r] = slot;
+        }
+    };
+
+    const bool upstat = si::env::flag("PF_Q4_UPSTAT");
+    const double up_c0 = upstat ? q4x_.q4_up_copy_ms_ : 0.0;
+    const double up_e0 = upstat ? q4x_.q4_up_enq_ms_ : 0.0;
+    const double up_w0 = upstat ? q4x_.q4_up_wait_ms_ : 0.0;
+    const size_t up_b0 = upstat ? q4x_.q4_up_bytes_ : 0;
+    const size_t up_n0 = upstat ? q4x_.q4_up_calls_ : 0;
+    const double wall0 = std::chrono::duration<double, std::milli>(
+                                 std::chrono::steady_clock::now().time_since_epoch())
+                                 .count();
+    size_t pf_upb = 0;
+    int pf_batches = 0, pf_act = 0;
+
+    // Embed every sub-batch into its super-chunk residual slice.
+    for (int b = 0; b < nsub; b++) {
+        fill_inf(b);
+        q4x_.q4_super_phase_ = 0;
+        q4x_.q4_super_sub_ = b;
+        q4_forward_impl(2, q4x_.q4_super_len_[(size_t)b], false, -1, 0, d_info);
+        const int o = q4x_.q4_super_off_[(size_t)b];
+        const int len = q4x_.q4_super_len_[(size_t)b];
+        dev_queue(0).memcpy(q4x_.q4_super_[0].res + (size_t)o * (size_t)hc_dim, q4x_.q4b_[0].res,
+                            (size_t)len * (size_t)hc_dim * sizeof(float));
+        dev_queue(0).wait();
+    }
+
+    int prev_dev = -1;
+    for (int il = 0; il < hp.n_layer; il++) {
+        if (watch && watch->cancel && watch->cancel->load(std::memory_order_relaxed)) {
+            si::logf("[q4pfs] cancelled at layer %d/%d\n", il, hp.n_layer);
+            q4x_.q4_super_cancelled_ = true;
+            return;
+        }
+        const int dev = multi_dev ? layer_dev_[(size_t)il] : 0;
+        auto & sd = q4x_.q4_super_[(size_t)dev];
+        if (prev_dev >= 0 && prev_dev != dev) {
+            auto & sp = q4x_.q4_super_[(size_t)prev_dev];
+            dev_queue(prev_dev).wait();
+            const size_t elems = (size_t)total * (size_t)hc_dim;
+            const size_t chunk = (size_t)R_rows * (size_t)hc_dim;
+            for (size_t e0 = 0; e0 < elems; e0 += chunk) {
+                const size_t ne = std::min(chunk, elems - e0);
+                dev_queue(prev_dev).memcpy(q4x_.q4_host_res_, sp.res + e0, ne * sizeof(float)).wait();
+                dev_queue(dev).memcpy(sd.res + e0, q4x_.q4_host_res_, ne * sizeof(float)).wait();
+            }
+        }
+        prev_dev = dev;
+        q4x_.q4_super_il_ = il;
+
+        // Pre-FFN/router for every sub-batch (in token order).
+        for (int b = 0; b < nsub; b++) {
+            fill_inf(b);
+            q4x_.q4_super_sub_ = b;
+            const int o = q4x_.q4_super_off_[(size_t)b];
+            const int len = q4x_.q4_super_len_[(size_t)b];
+            dev_queue(dev).memcpy(q4x_.q4b_[(size_t)dev].res, sd.res + (size_t)o * (size_t)hc_dim,
+                                  (size_t)len * (size_t)hc_dim * sizeof(float));
+            q4x_.q4_super_phase_ = 1;
+            q4_forward_impl(2, len, false, -1, 0, d_info);
+        }
+
+        // Expert-major routed MoE over all sub-batches: upload each active
+        // expert once for this layer, accumulate weighted contributions into
+        // the super-chunk routed-output buffer.
+        const size_t lay_up0 = pf_upb;
+        const int lay_b0 = pf_batches, lay_act0 = pf_act;
+        q4_super_moe_layer(il, dev, nsub, pf_upb, pf_batches, pf_act);
+        dev_queue(dev).wait();
+
+        // Post-FFN (shared expert + HC combine) for every sub-batch.  The last
+        // sub-batch of the last super chunk runs the LM head as usual.
+        const bool last_chunk = (start + total == n);
+        for (int b = 0; b < nsub; b++) {
+            fill_inf(b);
+            q4x_.q4_super_sub_ = b;
+            const int o = q4x_.q4_super_off_[(size_t)b];
+            const int len = q4x_.q4_super_len_[(size_t)b];
+            auto & bb = q4x_.q4b_[(size_t)dev];
+            dev_queue(dev).memcpy(bb.res, sd.res + (size_t)o * (size_t)hc_dim,
+                                  (size_t)len * (size_t)hc_dim * sizeof(float));
+            dev_queue(dev).memcpy(bb.mixed, sd.mixed + (size_t)o * (size_t)n_embd,
+                                  (size_t)len * (size_t)n_embd * sizeof(float));
+            dev_queue(dev).memcpy(bb.inj, sd.inj + (size_t)o * (size_t)hc,
+                                  (size_t)len * (size_t)hc * sizeof(float));
+            dev_queue(dev).memcpy(bb.block, sd.routed + (size_t)o * (size_t)n_embd,
+                                  (size_t)len * (size_t)n_embd * sizeof(float));
+            q4x_.q4_super_phase_ = 2;
+            const bool last = last_chunk && (b == nsub - 1);
+            q4_forward_impl(2, len, last, -1, 0, d_info);
+            dev_queue(dev).memcpy(sd.res + (size_t)o * (size_t)hc_dim, bb.res,
+                                  (size_t)len * (size_t)hc_dim * sizeof(float));
+        }
+        if (si::env::flag("PF_Q4_PF_STATS")) {
+            si::logf("[q4pfs] il=%d dev=%d sub=%d tokens=%d act=%d batches=%d up=%.1f MiB\n", il, dev, nsub,
+                    total, pf_act - lay_act0, pf_batches - lay_b0,
+                    (double)(pf_upb - lay_up0) / (1024.0 * 1024.0));
+        }
+    }
+    // Wait for the final residual copies, but only if no tail chunk will run
+    // (the tail re-embeds and does not read this buffer); keeping it drained
+    // makes the super-chunk boundary deterministic anyway.
+    if (prev_dev >= 0) {
+        dev_queue(prev_dev).wait();
+    }
+    const double wall = std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now().time_since_epoch())
+                                .count()
+                        - wall0;
+    if (si::env::flag("PF_Q4_PF_STATS")) {
+        si::logf("[q4pfs] super S=%d sub=%d layers=%d act=%d batches=%d upload=%.1f MiB wall=%.2f s\n", total, nsub,
+                hp.n_layer, pf_act, pf_batches, (double)pf_upb / (1024.0 * 1024.0), wall / 1000.0);
+    }
+    if (upstat) {
+        const double cms = q4x_.q4_up_copy_ms_ - up_c0;
+        const double mib = (double)(q4x_.q4_up_bytes_ - up_b0) / (1024.0 * 1024.0);
+        double dma = 0.0;
+        for (auto & ev : q4x_.q4_up_prof_) {
+            try {
+                ev.wait();
+                const auto s0 = ev.get_profiling_info<sycl::info::event_profiling::command_start>();
+                const auto s1 = ev.get_profiling_info<sycl::info::event_profiling::command_end>();
+                dma += (double)(s1 - s0) / 1.0e6;
+            } catch (...) {
+                dma = 0.0;
+                break;
+            }
+        }
+        q4x_.q4_up_prof_.clear();
+        const double rate = dma > 0.01 ? mib * 1.048576 / dma : 0.0;
+        si::logf("[q4up] n=%d calls=%zu bytes=%.1f MiB copy=%.2f enq=%.2f wait=%.2f dma=%.2f ms (%.2f GB/s)\n", total,
+                q4x_.q4_up_calls_ - up_n0, mib, cms, q4x_.q4_up_enq_ms_ - up_e0, q4x_.q4_up_wait_ms_ - up_w0, dma,
+                rate);
+    }
+}
+
 void engine::q4_forward(int mode, int n_tok, bool with_head) {
     q4_forward_impl(mode, n_tok, with_head, -1, 0, nullptr);
 }
@@ -2116,9 +2705,16 @@ void engine::q4_forward_impl(int mode, int n_tok, bool with_head, int pp_stage, 
     // the replays instead.
     const bool cap = q4_dec_band_;
     const md_phase * cap_ph = cap ? &q4_dec_phases_[(size_t)q4_dec_phase_] : nullptr;
-    const bool cap_embed = (!cap || cap_ph->embed) && !(pp && pp_stage != 0);
-    const int il_begin = cap ? cap_ph->l0 : (pp ? (pp_stage == 0 ? 0 : pp_split) : 0);
-    const int il_end = cap ? cap_ph->l1 : (pp ? (pp_stage == 0 ? pp_split : hp.n_layer) : hp.n_layer);
+    const bool sup = q4x_.q4_super_on_;
+    const bool sup_embed = sup && q4x_.q4_super_phase_ == 0;
+    const bool sup_pre = sup && q4x_.q4_super_phase_ == 1;
+    const bool sup_post = sup && q4x_.q4_super_phase_ == 2;
+    const bool cap_embed = (!cap || cap_ph->embed) && !(pp && pp_stage != 0)
+                           && (!sup || q4x_.q4_super_phase_ == 0);
+    const int il_begin = sup ? (sup_embed ? 0 : q4x_.q4_super_il_)
+                             : (cap ? cap_ph->l0 : (pp ? (pp_stage == 0 ? 0 : pp_split) : 0));
+    const int il_end = sup ? (sup_embed ? 0 : q4x_.q4_super_il_ + 1)
+                           : (cap ? cap_ph->l1 : (pp ? (pp_stage == 0 ? pp_split : hp.n_layer) : hp.n_layer));
     auto is_cpu = [&](int d) { return multi ? (dev_kind_[(size_t)d] == 1) : cpu_mode; };
     auto DQ = [&](int d) -> sycl::queue & { return dev_queue(d); };
     auto BE = [&](int d) -> compute_backend & { return multi ? *backends_[(size_t)d] : *be; };
@@ -2985,7 +3581,7 @@ void engine::q4_forward_impl(int mode, int n_tok, bool with_head, int pp_stage, 
     }
     // PF_Q4_UPSTAT: the upload split for this forward (host copy into the
     // staging ring, device-copy enqueues, ring-slot waits, bytes).
-    const bool upstat = si::env::flag("PF_Q4_UPSTAT");
+    const bool upstat = si::env::flag("PF_Q4_UPSTAT") && !q4x_.q4_super_on_;
     const double up_c0 = upstat ? q4x_.q4_up_copy_ms_ : 0.0;
     const double up_e0 = upstat ? q4x_.q4_up_enq_ms_ : 0.0;
     const double up_w0 = upstat ? q4x_.q4_up_wait_ms_ : 0.0;
@@ -3262,7 +3858,18 @@ void engine::q4_forward_impl(int mode, int n_tok, bool with_head, int pp_stage, 
             if (is_cpu(d)) {
                 cpu_q4_hc_norm(b.res, H.norm, b.xn, nullptr, n_tok, n_embd, hc, hp.rms_eps);
             } else {
-                sycl::event e = q4_hc_norm_launch(DQ(d), b.res, wf32(d, H.norm), b.xn, n_tok, n_embd, hc, hp.rms_eps);
+                // PF_Q4_PF_SUPER splits the layer so the previous layer's
+                // combine does not precompute this norm; match the fused
+                // combine_norm kernel's work-group width so the reduction
+                // order (and result) is the same as the unchunked path.
+                int wg_ov = 0;
+                if (q4x_.q4_super_on_) {
+                    sycl::queue & qn = DQ(d);
+                    wg_ov = si::dev::profile_int(qn, "PF_Q4_HCN_WG",
+                                                 si::dev::for_queue(qn).shape.hc_combine_wg);
+                }
+                sycl::event e = q4_hc_norm_launch(DQ(d), b.res, wf32(d, H.norm), b.xn, n_tok, n_embd, hc, hp.rms_eps,
+                                                  wg_ov);
                 if (hctime) {
                     hc_evs.emplace_back(0, e);
                 }
@@ -3985,20 +4592,21 @@ void engine::q4_forward_impl(int mode, int n_tok, bool with_head, int pp_stage, 
     // In a recorded phase the layer loop is one contiguous device run, so
     // start `cur_dev` at that run's device and the in-loop handoff never fires
     // (the replay path performs it between graphs).
-    int cur_dev = ((cap || pp) && il_begin < hp.n_layer) ? (multi ? layer_dev_[(size_t)il_begin] : 0) : d0;
+    int cur_dev = ((cap || pp || sup) && il_begin < hp.n_layer) ? (multi ? layer_dev_[(size_t)il_begin] : 0)
+                                                                    : d0;
     // Global attention-layer index of the first layer this call walks.  A
     // recorded phase or a pipeline stage that starts mid-stack must address
     // its own KV slices and QSA cache entries: leaving it at 0 sent dev1's
     // attention layers to dev0's KV pointers (wrong output, slow read).
     int attn_idx = 0;
-    if (cap || pp) {
+    if (cap || pp || sup) {
         for (int il = 0; il < il_begin; il++) {
             attn_idx += hp.is_recr(il) ? 0 : 1;
         }
     }
     const int attn_lo = attn_idx;
     int attn_hi = attn_lo;
-    if (cap || pp) {
+    if (cap || pp || sup) {
         for (int il = il_begin; il < il_end; il++) {
             attn_hi += hp.is_recr(il) ? 0 : 1;
         }
@@ -4038,6 +4646,34 @@ void engine::q4_forward_impl(int mode, int n_tok, bool with_head, int pp_stage, 
             ph1(dev, tx0, t_xc, true);
         }
         qwen4exp_state::q4_bufs & b = buf(dev);
+        if (sup_post) {
+            // PF_Q4_PF_SUPER post-FFN phase: b.res/b.mixed/b.inj/b.block were
+            // loaded by the driver.  b.block already holds the routed-expert
+            // sum accumulated across the layer's expert-major batches; run the
+            // shared expert the same way the two-pass path does, then the FFN
+            // HC combine.  The next layer's norm is recomputed at its hc_mix.
+            moe_act & A = moe_as_[(size_t)dev];
+            sycl::queue & qd = DQ(dev);
+            bool sh_gpu = false;
+            if (!no_shgpu_flag && shared_gemms(dev, L, n_tok, b.mixed, A, nullptr, false, nullptr)) {
+                moe_gate_add_launch(qd, wptr(dev, L.moe.gate_inp_shexp), L.moe.gate_inp_shexp_type, b.mixed, n_embd,
+                                    n_tok, n_embd, A.shout, n_embd, b.block, n_embd);
+                sh_gpu = true;
+            }
+            if (!sh_gpu) {
+                to_host(dev, q4x_.q4_host_mix_, b.mixed, (size_t)n_tok * n_embd * sizeof(float));
+                to_host(dev, q4x_.q4_host_out_, b.block, (size_t)n_tok * n_embd * sizeof(float));
+                hgate_up(L.ffn_gate, L.ffn_up, q4x_.q4_host_mix_, n_embd, q4x_.q4_moe_sh_, 2 * hp.n_ff);
+                hdown(L.ffn_down, q4x_.q4_moe_sh_, 2 * hp.n_ff, q4x_.q4_moe_shout_, n_embd, true);
+                cpu_moe_epilogue(q4x_.q4_host_mix_, n_embd, L.moe.gate_inp_shexp, L.moe.gate_inp_shexp_type, n_tok,
+                                 n_embd, q4x_.q4_moe_shout_, n_embd, q4x_.q4_host_out_, n_embd);
+                from_host(dev, b.block, q4x_.q4_host_out_, (size_t)n_tok * n_embd * sizeof(float));
+            }
+            dbg_stats("ffn_out", dev, b.block, (size_t)n_tok * n_embd, 0);
+            hc_combine(dev, b.inj, ph_hf, nullptr, nullptr);
+            dbg_stats("l_last", dev, b.res, (size_t)n_tok * hc_dim, hc);
+            continue;
+        }
         const float * hc_inj_f32_a =
                 b.hc_inject_f32.size() > (size_t)il * 2 ? b.hc_inject_f32[(size_t)il * 2] : nullptr;
         const float * hc_inj_f32_f =
@@ -5385,6 +6021,30 @@ void engine::q4_forward_impl(int mode, int n_tok, bool with_head, int pp_stage, 
             // exactly one batch, so every pair is still computed once and the
             // arithmetic is unchanged.  PF_Q4_PF_ONEPASS=1 restores the old
             // single pass for the A/B (it drops pairs when act > R).
+            if (sup_pre) {
+                // PF_Q4_PF_SUPER pre-FFN phase: everything through the router
+                // and hc_mix FFN has run for this sub-batch.  Persist the FFN
+                // input, router ids/weights, HC inject vector and the pre-FFN
+                // residual into the super-chunk staging and leave this forward
+                // (the driver runs the expert-major phase after all sub-batches).
+                sycl::queue & qd0 = DQ(dev);
+                if (!ids_host_eff) {
+                    qd0.memcpy(q4x_.q4_moe_ids_, A.ids, (size_t)np * sizeof(int32_t));
+                }
+                qd0.wait();
+                const int sub = q4x_.q4_super_sub_;
+                const int soff = q4x_.q4_super_off_[(size_t)sub];
+                auto & sd = q4x_.q4_super_[(size_t)dev];
+                std::memcpy(q4x_.q4_super_ids_ + (size_t)soff * (size_t)k, q4x_.q4_moe_ids_,
+                            (size_t)n_tok * (size_t)k * sizeof(int32_t));
+                qd0.memcpy(sd.mixed + (size_t)soff * (size_t)n_embd, b.mixed,
+                           (size_t)n_tok * (size_t)n_embd * sizeof(float));
+                qd0.memcpy(sd.wts + (size_t)soff * (size_t)k, A.wts, (size_t)np * sizeof(float));
+                qd0.memcpy(sd.inj + (size_t)soff * (size_t)hc, b.inj, (size_t)n_tok * (size_t)hc * sizeof(float));
+                qd0.memcpy(sd.res + (size_t)soff * (size_t)hc_dim, b.res,
+                           (size_t)n_tok * (size_t)hc_dim * sizeof(float));
+                break;
+            }
             int32_t * sm = nullptr;
             // A full-residency layer holds every expert in a static identity
             // map (bank->sm), so both host LRU blocks below are skipped for it:
@@ -7073,6 +7733,27 @@ void engine::q4_forward_impl(int mode, int n_tok, bool with_head, int pp_stage, 
         }
         if (!pre_head_done) {
             gemv(d0, m.output, head_row, n_embd, d_logits, hp.n_vocab, 1, 0, false, head_single ? 1 : 0);
+        }
+        if (si::env::flag("PF_Q4_HEAD_LOGITS") && !is_cpu(d0)) {
+            std::vector<float> lg((size_t)hp.n_vocab);
+            to_host(d0, lg.data(), d_logits, (size_t)hp.n_vocab * sizeof(float));
+            int bi[5] = {-1, -1, -1, -1, -1};
+            for (int e = 0; e < hp.n_vocab; e++) {
+                for (int j = 0; j < 5; j++) {
+                    if (bi[j] < 0 || lg[(size_t)e] > lg[(size_t)bi[j]]) {
+                        for (int z = 4; z > j; z--) {
+                            bi[z] = bi[z - 1];
+                        }
+                        bi[j] = e;
+                        break;
+                    }
+                }
+            }
+            si::logf("[q4head] prefill logits:");
+            for (int j = 0; j < 5; j++) {
+                si::logf(" %d(%.4f)", bi[j], lg[(size_t)bi[j]]);
+            }
+            si::logf("\n");
         }
         if (head_time && !is_cpu(d0)) {
             htime1 = DQ(d0).ext_oneapi_submit_barrier();

@@ -939,9 +939,12 @@ bool q4_hc_down_quant_rows_launch(queue & q, const int8_t * xq, const uint16_t *
 }
 
 sycl::event q4_hc_norm_launch(queue & q, const float * x, const float * w, float * out, int n_tok, int n_embd,
-                              int hc, float eps) {
+                              int hc, float eps, int wg_override) {
     static const int norm_wg = si::env::i32("PF_Q4_HCNORM_WG", 256);
-    const int want = si::dev::wg_clamped_for_queue(q, norm_wg);
+    const int want = si::dev::wg_clamped_for_queue(q, wg_override > 0 ? wg_override : norm_wg);
+    if (want >= 1024) {
+        return hc_norm_impl<1024>(q, x, w, out, n_tok, n_embd, hc, eps);
+    }
     if (want >= 512) {
         return hc_norm_impl<512>(q, x, w, out, n_tok, n_embd, hc, eps);
     }

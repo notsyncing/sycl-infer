@@ -310,6 +310,40 @@ the cold PC run exactly (validated at 4k and 128k with both f16 and i8 KV).
 The integration test is `test_q4_pp` (`tests/engine/test_q4_pp.cpp`); its
 hermetic gate/chunk planner test is `test_q4_pp_units`.
 
+### 4.2.2 Layer-major super-chunk prefill (`PF_Q4_PF_SUPER`, experimental)
+
+Off by default.  On the 104 GiB partial-bank geometry (`n_embd=2560`,
+`hc_low_rank=320`, all layers in a partial raw bank, layer 0 on `gpu.0`), the
+experimental driver groups up to `PF_Q4_PF_SUPER` tokens (multiples of
+`kMaxT`, split into mode-2 sub-batches of at most `R=1024` tokens) into one
+layer-major super-chunk.  For each layer it walks every sub-batch through the
+existing R-row PLE/GDN/QSA/HC kernels (`q4_forward_impl` pre phase) while
+saving the FFN input, router ids/weights, HC inject vector and pre-FFN
+residual in per-device super staging buffers, then runs the routed experts
+expert-major over all sub-batches and finally runs the post-FFN phase
+(shared expert + HC combine) per sub-batch.  The routing ids live in a device
+buffer and each batch's CSR is built from them with the slot map selecting the
+batch; a compact per-batch active list keeps kernel grids at batch width.  The
+bank slots are split into two halves so the copy queue prefetches batch `b+1`
+into the other half while batch `b` computes.  Each active expert is uploaded
+once for the whole super-chunk; the final merged slot map keeps the two
+hottest batches resident for a following decode or short tail chunk.  The
+next layer's HC norm matches the fused combine-norm kernel's work-group width,
+and routed reduction accumulation is per batch (a documented near-tie
+difference from the single-reduction chunk path).
+
+Staging costs `S * (hc_dim + 2*n_embd + k + hc + k)` floats per card (~240
+MiB/card at S=4096, ~480 MiB/card at S=8192) and is allocated before bank
+sizing so the bank clamp sees it.  Gates: no prefix cache, no MTP/verify, no
+residual capture/MM, no diagnostics/ablations, no `d_i8` full down store, and
+no unsupported bank; anything outside falls back to the existing serial/PP
+path unchanged, and with the flag off no super buffers are allocated.  The
+prefix cache is not captured by this path: with `PF_PREFIX_CACHE` on the
+driver logs one fallback line and runs the existing chunked path (PC-off A/B
+is the measurement mode for the structural experiment).  Cancel is checked at
+layer boundaries and mid-super cancellation returns without advancing the
+prefill cursor.
+
 ### 4.3 Routed-expert prefill
 
 Routed experts use the shared grouped/tiled DP4A machinery over native GGUF
@@ -1268,6 +1302,8 @@ meaningful value reads the raw env with a `-1` sentinel.
 | `PF_Q4_PF_PIPE=0` / `PF_Q4_PF_ONEPASS=1` / `PF_Q4_PF_WMIN=N` | on / off / profile | two-pass prefill prefetch and batching controls |
 | `PF_PREFIX_CACHE=0` / `PF_Q4_PF_STATS=1` | on / off | disable prefix cache / prefill stats |
 | `PF_Q4_PP=0/1` (unset auto) / `PF_Q4_PP_CHUNK=N` | auto / 1024 | two-stage PP pipeline (unset auto when gates pass; 0 serial; 1 force; 512 only PC off) |
+| `PF_Q4_PF_SUPER=N` | 0 (off) | experimental layer-major super-chunk up to N tokens (partial-bank 3.8 geometry; PC-on falls back) |
+| `PF_Q4_HEAD_LOGITS=1` | off | diagnostic: print top-5 prefill head logits (near-tie/margin checks) |
 | `PF_Q4_DN_I8=0` / `PF_Q4_DN_I8_RESERVE_MB=N` / `PF_Q4_MTP_MEM_RESERVE_MB=N` | on / 512 / 1800 | Q5_K/Q6_K down predecoded int8 store and VRAM reserves |
 | `PF_Q4_SH_REUSE=0` / `PF_Q4_CSR_ACTQ_FUSE=0` / `PF_Q4_DOWN_F32=0` | on | shared-prefill activation reuse, fused CSR+actq, fused down quantize+AP pack |
 | `PF_Q4_HC_NOXN=0`, `PF_Q4_HC_INJCOMB=0`, `PF_Q4_HC_MIXQ=1`, `PF_Q4_HC_PF=0`, `PF_Q4_HC_PF_Q=0`, `PF_Q4_HC_SILUQ=0`, `PF_Q4_INJECT_TOKS=N` | on / on / off(opt-in) / on / on / on / 4 | HC prefill no-xn, inject-combine, opt-in quantized mix, fusion knobs |

@@ -579,7 +579,7 @@ void gdn_head_launch(sycl::queue & q, const float * qkv_raw, float * conv_state,
 // buffers are flat [token][hc][n_embd]; `residual` is the stream array and the
 // mixer's output is one n_embd-wide token vector.
 sycl::event q4_hc_norm_launch(sycl::queue & q, const float * x, const float * w, float * out, int n_tok, int n_embd,
-                              int hc, float eps);
+                              int hc, float eps, int wg_override = 0);
 // MTP draft (qwen4exp) NextN input assembly: cat[s] = [emb_norm;
 // hprev_s * rms_global(hprev) * hnorm_s] for every stream s, with one RMS
 // statistic over the whole hc*n_embd hprev residual (the same formula as the

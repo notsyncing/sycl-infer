@@ -759,6 +759,12 @@ struct engine {
     // chunk share it; the next chunk uses the other parity buffer).
     void q4_forward_impl(int mode, int n_tok, bool with_head, int pp_stage, int pp_split,
                          const step_info * inf_arg);
+    // PF_Q4_PF_SUPER: layer-major super-chunk driver and its expert-major MoE
+    // phase.  Runs only when the env flag is set and the configuration passes
+    // the gates; otherwise q4_prefill_common stays on the existing chunk path.
+    void q4_super_run(const std::vector<int> & toks, int slot, int n, int start, int total,
+                      prefill_watch * watch);
+    void q4_super_moe_layer(int il, int dev, int n_sub, size_t & pf_upb, int & pf_batches, int & pf_act);
     // Routed-expert gate/up and down dispatch (arch/qwen4exp/expert.cpp).
     void q4_moe_gate_up(const q4_expert_ctx & c, const q4_moe_plan & p, const int32_t * smap,
                         bool * h_quantized = nullptr, bool * h_in_csr = nullptr);

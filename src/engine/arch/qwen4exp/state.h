@@ -98,6 +98,35 @@ struct qwen4exp_state {
     // for the two-stage single-sequence prefill pipeline.
     float * q4_pp_res_[2] = {nullptr, nullptr};
     size_t q4_pp_res_elems_ = 0;
+    // PF_Q4_PF_SUPER (experimental): layer-major super-chunk over up to
+    // q4_super_S_ tokens.  Per-device residual/FFN-input/routed-output/wts/inj
+    // buffers keep the super-chunk state across layers while each layer runs
+    // all its sub-batches through the existing R-row kernels.  Allocated only
+    // when the env flag is set, so the default path never sees these bytes.
+    struct q4_super_bufs {
+        float * res = nullptr;
+        float * mixed = nullptr;
+        float * routed = nullptr;
+        float * wts = nullptr;
+        float * inj = nullptr;
+        int32_t * ids = nullptr; // device mirror of the layer's routing ids
+        int32_t * batch_active = nullptr; // compact per-batch expert list
+        int32_t * batch_nact = nullptr;
+    };
+    std::vector<q4_super_bufs> q4_super_;
+    int32_t * q4_super_ids_ = nullptr; // host pinned [S * n_expert_used]
+    int q4_super_S_ = 0;
+    bool q4_super_on_ = false;       // true only while a super-chunk driver runs
+    int q4_super_phase_ = 0;         // 0 embed, 1 pre-FFN/router, 2 post-FFN
+    int q4_super_il_ = -1;           // current layer
+    int q4_super_sub_ = 0;           // current sub-batch index
+    int q4_super_S_take_ = 0;        // tokens in this super chunk
+    std::vector<int> q4_super_off_;  // sub-batch starting token offsets
+    std::vector<int> q4_super_len_;  // sub-batch lengths (mode-2 multiples of kMaxT)
+    uint64_t q4_super_runs_ = 0;
+    uint64_t q4_super_subbatches_ = 0;
+    uint64_t q4_super_layers_done_ = 0;
+    bool q4_super_cancelled_ = false;
     // MTP prompt prefill residual capture (q4_prefill_text_capture): when set,
     // every chunk copies its final HC residual rows to this host buffer at
     // [absolute token][hc_dim].  The old chunked path read q4b_[0].res, which
