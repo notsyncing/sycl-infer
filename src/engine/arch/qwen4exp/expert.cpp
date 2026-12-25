@@ -34,6 +34,8 @@ q4_moe_plan q4_resolve_moe_plan(bool dec, const moe_t & moe, const qwen4exp_stat
     }
     p.bank_cb4 = bank.cb4;
     p.bank_q5sb = bank.q5sb;
+    p.u4_down = bank.u4_down;
+    p.cb4_down = bank.cb4_down;
     // XMX/DPAS routed-expert path: per-queue env/profile default, and
     // hard-gated on the device actually having DPAS (Xe-LP cannot even
     // build the kernel).  Resolved once per layer so the inner gate/up
@@ -586,6 +588,7 @@ void engine::q4_moe_gate_up(const q4_expert_ctx & c, const q4_moe_plan & p, cons
                 // Handles both u4 and cb4 banks; falls through unchanged when
                 // the module/device/shape is unsupported.
                 if (!ok && !dec && A.gu && A.h && A.xq && A.asa && A.xs && A.off && A.pair &&
+                    si::w4_group() == 32 &&
                     si::dev::profile_flag(qd, "PF_Q4_DPAS_OCL", si::dev::for_queue(qd).moe.dpas_ocl != 0)) {
                     ok = moe_dpas_ocl_gate_up_layer_launch(
                         qd, ubank, gp, A.off, n_expert, A.pair, A.xq, A.asa, A.xs, A.gu, A.h,
@@ -955,6 +958,86 @@ bool engine::q4_moe_down(const q4_expert_ctx & c, const q4_moe_plan & p, const i
     (void)n_tok;
     (void)k;
     (void)n_expert;
+    if (p.u4_down) {
+        // Uniform 4-bit down store (PF_Q4_U4_ALL): one single-plane 4-bit store
+        // per expert, addressed by expert id (full residency).  Decode uses the
+        // M-row u4/cb4 GEMV with top_k=1 so the pair-id activation/logit rows
+        // match the down contract; prefill/verify use the direct-pair DPAS
+        // kernel when available and the grouped single-plane kernel
+        // (single=true, top_k=1, gate=null) otherwise.  No raw down plane exists
+        // in this mode, so the fused raw tail is skipped and the caller's normal
+        // reduce/gate tail consumes A.acc.
+        if (c.fuse_tail && !c.acc_zeroed && A.acc && np > 0) {
+            qd.memset(A.acc, 0, (size_t)np * (size_t)n_embd * sizeof(float));
+        }
+        const uint8_t * dbank = (const uint8_t *)wptr(dev, c.moe->down_exps.data);
+        const size_t dp = bank->sd;
+        if (!dbank || !dp || !A.acc || np <= 0 || n_embd <= 0 || n_ff_exp <= 0) {
+            si::logf("[q4] uniform down bank unavailable (il=%d dev=%d)\n", il, dev);
+            return false;
+        }
+        bool okd = false;
+        if (dec) {
+            if (!A.xq || !A.asa || !A.xs) {
+                si::logf("[q4] uniform down decode missing activations (il=%d dev=%d)\n", il, dev);
+                return false;
+            }
+            if (p.cb4_down) {
+                moe_cb4_gemv_launch(qd, dbank, dp, nullptr, c.ids_out, np, A.xq, A.asa, A.xs, n_ff_exp,
+                                    n_embd, A.acc, n_embd, nullptr, 1);
+            } else {
+                moe_u4_gemv_launch(qd, dbank, dp, nullptr, c.ids_out, np, A.xq, A.asa, A.xs, n_ff_exp,
+                                   n_embd, A.acc, n_embd, nullptr, 1);
+            }
+            okd = true;
+        } else if (A.off && A.pair && A.active && A.nact && n_act > 0) {
+            // Prefill prefers the A770 direct-pair DPAS u4-down kernel when
+            // available: same single-plane layout, reads weights once per tile,
+            // and can quantize the f32 hidden tile in the AP pack when
+            // down_from_h skipped quant_h.  Fall back to the grouped u4 kernel.
+            if (!p.cb4_down && si::w4_group() == 32 &&
+                si::dev::profile_flag(qd, "PF_Q4_DPAS_OCL",
+                                      si::dev::for_queue(qd).moe.dpas_ocl != 0)) {
+                const float * src_f32 = (c.down_from_h && A.h) ? A.h : nullptr;
+                okd = moe_dpas_ocl_down_u4_layer_launch(
+                        qd, dbank, dp, A.off, n_expert, A.pair, A.xq, A.asa, A.xs, A.acc, n_embd,
+                        np + 512, n_ff_exp, n_embd, np, src_f32, n_ff_exp);
+                if (okd) {
+                    return false;
+                }
+            }
+            if (c.down_from_h && A.h && !p.grp_off) {
+                if (A.csr_xq && A.csr_asa && A.csr_xs) {
+                    moe_actq_launch(qd, A.h, n_ff_exp, np, n_ff_exp, A.csr_xq, A.csr_asa, A.csr_xs);
+                    A.xq = A.csr_xq;
+                    A.asa = A.csr_asa;
+                    A.xs = A.csr_xs;
+                } else {
+                    si::logf("[q4] uniform down prefill cannot quantize h (il=%d dev=%d)\n", il, dev);
+                    return false;
+                }
+            }
+            if (!A.xq || !A.asa || !A.xs) {
+                si::logf("[q4] uniform down prefill missing quantized activations (il=%d dev=%d)\n",
+                         il, dev);
+                return false;
+            }
+            if (p.cb4_down) {
+                okd = moe_grp_cb4_launch(qd, dbank, dp, A.off, A.pair, A.active, A.nact, n_act, A.xq,
+                                         A.asa, A.xs, A.acc, n_embd, n_ff_exp, n_embd, 1, nullptr, 0,
+                                         true, nullptr);
+            } else {
+                okd = moe_grp_u4_launch(qd, dbank, dp, A.off, A.pair, A.active, A.nact, n_act, A.xq,
+                                        A.asa, A.xs, A.acc, n_embd, n_ff_exp, n_embd, 1, nullptr, 0,
+                                        true, nullptr);
+            }
+        }
+        if (!okd) {
+            si::logf("[q4] uniform down dispatch failed (il=%d dec=%d cb4=%d)\n", il, (int)dec,
+                     (int)p.cb4_down);
+        }
+        return false;
+    }
     if (c.fuse_tail && dec && c.wts && c.shared && c.sgate_pre && c.block_out) {
         bool called = false;
         if (p.down_type == 7 && !p.grp_off) {

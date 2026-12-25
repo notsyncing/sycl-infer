@@ -23,6 +23,8 @@ struct q4_moe_plan {
     q4_moe_bank_kind bank_kind = q4_moe_bank_kind::raw;
     bool bank_cb4 = false;
     bool bank_q5sb = false;
+    bool u4_down = false;
+    bool cb4_down = false;
     bool grp_off = false;
     bool grp_up_ok = false;
     bool dpas_cap = false;

@@ -38,6 +38,7 @@
 #include "arch/qwen4exp/expert.h"
 #include "device/device_profile.h"
 #include "common/quant.h"
+#include "common/w4.h"
 #include "common/cpu_isa.h"
 #include "backend/cpu/cpu_types.h"
 
@@ -646,6 +647,9 @@ void engine::q4_alloc() {
         }
         si::logf("[q4] QSA: preallocated device scratch and slot-0 selector pools\n");
     }
+    // PF_Q4_U4_ALL: build the uniform 4-bit gate/up+down device store first;
+    // when it covers a device, moe_u4_setup_all() skips those layers.
+    q4_setup_uniform_all();
     moe_u4_setup_all();
     // Allocate the split LM-head half and prewarm the model-owned MTP draft
     // state (weights + ring + verify buffers) BEFORE the expert bank is sized.
@@ -6050,6 +6054,8 @@ void engine::q4_forward_impl(int mode, int n_tok, bool with_head, int pp_stage, 
                 const bool down_f32 = down_f32_env && mode != 0 && !dec && !gate_up_quantized
                                       && !gate_up_in_csr && !two_pass && n_tok >= 16 && !abl_noexp && A.h
                                       && A.csr_xq && A.csr_asa && A.csr_xs && !moe_plan.grp_off
+                                      && (!moe_plan.u4_down ||
+                                          (!moe_plan.cb4_down && si::w4_group() == 32))
                                       && (moe_plan.down_type == 13 || moe_plan.down_type == 14)
                                       && si::dev::profile_flag(qd, "PF_Q4_DPAS_OCL",
                                                                si::dev::for_queue(qd).moe.dpas_ocl != 0);

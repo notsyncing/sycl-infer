@@ -1786,6 +1786,9 @@ void engine::setup_moe_slots() {
             moe_slot_gb[il] = moe_u4_gplane_[il];
             moe_slot_ub[il] = moe_u4_uplane_[il];
         }
+        if ((size_t)il < moe_u4_down_bank_.size() && moe_u4_down_bank_[il]) {
+            moe_slot_db[il] = moe_u4_dplane_[(size_t)il];
+        }
     }
     if (nRows > nL) {
         moe_slot_gb[nL] = m.mtp.moe.gate_exps.plane_bytes;
@@ -1903,6 +1906,9 @@ bool engine::setup_moe_u4_bank(int dev, dnnl_gemm & D, sycl::queue & qd, bool fo
             continue;
         }
         const moe_t & M = m.layers[(size_t)il].moe;
+        if ((size_t)il < moe_u4_bank_.size() && moe_u4_bank_[(size_t)il]) {
+            continue; // already served by the uniform PF_Q4_U4_ALL store
+        }
         if (!moe_bank_type(M.gate_exps) || !moe_bank_type(M.up_exps) ||
             M.gate_exps.K != M.up_exps.K || M.gate_exps.N != M.up_exps.N) {
             continue;
@@ -2116,6 +2122,9 @@ bool engine::setup_moe_u4_bank(int dev, dnnl_gemm & D, sycl::queue & qd, bool fo
             continue;
         }
         const moe_t & M = m.layers[(size_t)il].moe;
+        if ((size_t)il < moe_u4_bank_.size() && moe_u4_bank_[(size_t)il]) {
+            continue; // already served by the uniform PF_Q4_U4_ALL store
+        }
         const int btype = moe_bank_type(M.gate_exps);
         if (!btype || moe_bank_type(M.up_exps) != btype) {
             continue;

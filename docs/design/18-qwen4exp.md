@@ -911,6 +911,31 @@ forward allocates its own banks:
   experimental, default-off slot-bank path for high-bandwidth links; it packs
   raw gate/up on the CPU during H2D and is bit-identical on the 35B but uses
   a different accumulation order on the 104 GiB raw-dp4a path.
+* **Uniform 4-bit expert store** (`PF_Q4_U4_ALL=1`, default off): builds one
+  per-expert 4-bit plane for both gate/up (fused) and down on each device
+  (`q4_setup_uniform_all`, all-or-nothing per device, capacity-gated like the
+  u4 bank).  IQ4_XS/IQ4_NL keep their native codebook (cb4, G=32); Q4_K keeps
+  its native u4 grid; Q5_K/Q6_K/Q5_1/Q8_0 are re-quantized onto the affine u4
+  grid (`common/w4.cpp` generic pack, ~8.2% relative L2 on sampled Q5_K/Q6_K
+  rows).  The down plane uses the existing single-plane u4 layout: decode runs
+  `moe_u4_gemv_launch`/`moe_cb4_gemv_launch` (`top_k=1`), prefill runs the A770
+  direct-pair DPAS variant `moe_dpas_ocl_down_u4_layer_launch` (or grouped
+  `moe_grp_u4_launch(..., single=true)`), and gate/up keeps the existing u4/cb4
+  decode/OCL/grouped kernels.  Layers are marked full-resident with identity
+  slot maps; `q4_build_down_i8` skips them.  On the 35B this replaces the raw
+  down planes, raw Q5_K gate/up planes and optional down-int8 store:
+  19200 MiB = 18.75 GiB device bytes (12.5 GiB gate/up + 6.25 GiB down) versus
+  18.77 GiB raw routed bytes (0.08% smaller) and 23.2 GiB of default device
+  expert stores + 13-layer down-int8 (~19% smaller); measured `PF_MEM_REPORT`
+  driver-free rises from ~0.6 GiB to ~2.8-3.1 GiB per card.  On one 16 GB card
+  the 19200 MiB store does not fit and the code logs a fallback to the default
+  partial bank (137 of 256 experts/layer).  Measured warm 4302-token prefill
+  ~3.2-3.5k tok/s and 64-token decode ~4-8% faster than baseline on 2x A770;
+  cold prefill cells are noisier but never slower in the final A/B.  Quality
+  (greedy short prompt) keeps the same token stream for 20 steps and diverges
+  only at baseline top1-top2 margins 0.53 / 0.90 (<2 near-tie, allowed); long
+  docs prompt diverges at margin 1.32 (<2).  The ~8% weight re-quantization is
+  an opt-in trade, not a default store.
 * **Q5_K bank** (`policy.bank_q5k`, `PF_Q4_BANK_Q5K=1`): banks the 35B's eight
   Q5_K gate/up layers without a host fallback; without it a 1k-token prefill
   drops from ~856 to 71 tok/s.  The bankable/down-bankable type predicates
@@ -1229,6 +1254,7 @@ meaningful value reads the raw env with a `-1` sentinel.
 | `PF_Q4_BANK_Q5K=0` | profile true | keep Q5_K gate/up layers banked; `=0` reverts to the host path |
 | `PF_Q4_U4BANK=0` | profile true | disable the fused u4 gate/up store (capacity gate still applies) |
 | `PF_Q4_U4_STAGE=1` | off | experimental on-demand u4 slot bank (35B bit-identical; 104 GiB different order) |
+| `PF_Q4_U4_ALL=1` | off | experimental uniform 4-bit gate/up+down device store for all routed experts (35B 18.75 GiB; re-quantizes Q5_K/Q6_K; near-tie stream flips; default off) |
 | `PF_Q4_FULLRES=0` | profile true | disable static identity map / full-residency slot map |
 | `PF_Q4_PERDEV_R=0` | on | single shared R instead of per-device slots/layer |
 | `PF_Q4_PIN_SRC=0` / `PF_Q4_PIN_KEEP=1` | on / off | use pinned source vs mmap staging / keep pinned source after full-residency fill |

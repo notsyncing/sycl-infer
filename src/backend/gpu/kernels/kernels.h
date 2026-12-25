@@ -1492,6 +1492,11 @@ bool moe_dpas_ocl_down_i8_layer_launch(
         int n_expert, const int32_t * pair_dev, const int8_t * tok_xq, const uint16_t * tok_asa,
         const float * tok_xs, float * acc, int out_stride, int rows_total, int K, int N,
         int np, const float * src_f32 = nullptr, int src_f32_stride = 0);
+bool moe_dpas_ocl_down_u4_layer_launch(
+        sycl::queue & q, const uint8_t * bank_d, size_t pd, const int32_t * off_dev,
+        int n_expert, const int32_t * pair_dev, const int8_t * tok_xq, const uint16_t * tok_asa,
+        const float * tok_xs, float * acc, int out_stride, int rows_total, int K, int N,
+        int np, const float * src_f32 = nullptr, int src_f32_stride = 0);
 bool moe_dpas_gate_up_cb4_layer_launch(sycl::queue & q, const uint8_t * bank_g, size_t gp,
                                        const int32_t * active_h, const int32_t * off_h, int nact_h,
                                        const int32_t * pair_dev, const int8_t * tok_xq,

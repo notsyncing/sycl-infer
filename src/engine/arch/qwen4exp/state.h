@@ -279,6 +279,8 @@ struct qwen4exp_state {
         bool u4 = false;         // gate/up come from the u4 bank; .g/.u are sentinels, only .d is real
         bool u4_slots = false;   // gate/up are an on-demand u4 slot bank in .g (packed from raw on upload)
         bool cb4 = false;        // the u4 bank plane is IQ4_XS codebook indices (IQ4_XS layers), not nibbles
+        bool u4_down = false;    // down comes from the uniform per-expert 4-bit bank (PF_Q4_U4_ALL)
+        bool cb4_down = false;   // that down plane is IQ4 codebook indices, not u4 nibbles
     };
     std::vector<q4_bank_t> q4_bank_layer_;
     std::vector<void *> q4_host_usm_; // pinned expert mirrors, freed with sycl::free

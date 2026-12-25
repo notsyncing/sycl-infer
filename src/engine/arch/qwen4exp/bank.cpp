@@ -170,7 +170,8 @@ void engine::q4_build_down_i8() {
         // old `decode_only_bank` exemption built 8 layers (2.2 GiB host RAM,
         // ~2.1 s startup) that the default run never touched.
         if (!eager && il < (int)q4x_.q4_bank_layer_.size() && q4x_.q4_bank_layer_[(size_t)il].g
-            && q4x_.q4_hot_ && q4x_.q4_hot_ready_) {
+            && (q4x_.q4_bank_layer_[(size_t)il].u4_down
+                || (q4x_.q4_hot_ && q4x_.q4_hot_ready_))) {
             continue;
         }
         const int E = L.moe.down_exps.E, N = L.moe.down_exps.N, K = L.moe.down_exps.K;
@@ -256,7 +257,7 @@ void engine::q4_build_down_i8() {
                 continue;
             }
             qwen4exp_state::q4_bank_t & b = q4x_.q4_bank_layer_[(size_t)il];
-            if (!b.d || b.d_i8) {
+            if (!b.d || b.d_i8 || b.u4_down) {
                 continue;
             }
             const int E = T.E, N = T.N, K = T.K;
@@ -624,9 +625,488 @@ void engine::q4_upload_u4(int dev, void * dst, const void * g, const void * u, u
     q4x_.q4_up_live_[idx] = 1;
 }
 
+
+// ---------------------------------------------------------------------------
+// PF_Q4_U4_ALL: uniform 4-bit device store for every routed expert projection.
+//
+// The default bank keeps Q4_K gate/up in a lossless u4/cb4 store and leaves
+// Q5_K/Q6_K gate/up and down in native blocks (with an optional prefill-only
+// int8 down copy).  This builds one 4-bit plane per expert for both gate/up
+// (fused [2N][K/2] + f16 step/off) and down (single [N][K/2] + f16 step/off),
+// matching the existing full-resident u4/cb4 kernels:
+//   * IQ4_XS/IQ4_NL tensors keep their native codebook indices (cb4, group 32);
+//   * Q4_K gate/up keeps its native (step, offset) grid;
+//   * other types (Q5_K/Q6_K/...) are re-quantized onto the affine 4-bit grid
+//     with per-group min/max (W4 detail: common/w4.cpp pack_generic).
+// Both gate/up and down are built together per device, all-or-nothing: if a
+// layer cannot be packed or the bytes do not fit free memory, this returns
+// false for that device and the existing bank/raw path is used unchanged.
+bool engine::q4_setup_uniform_all() {
+    if (!si::env::i32("PF_Q4_U4_ALL", 0)) {
+        return false;
+    }
+    if (!mp_ || !m.hp.is_moe() || m.hp.n_expert <= 0 || cpu_mode) {
+        return false;
+    }
+    if (si::env::i32("PF_Q4_U4_STAGE", 0) || si::env::str("PF_Q4_MIRROR") ||
+        si::env::str("PF_Q4_HOT_LAYERS") || si::env::str("PF_Q4_HOT_ONLY") ||
+        si::env::str("PF_Q4_BANK_LAYER") || si::env::i32("PF_Q4_NOGRP", 0) ||
+        si::env::i32("PF_Q4_NOGRP_DOWN", 0) || si::env::i32("PF_Q4_NOGRP_UP", 0)) {
+        return false;
+    }
+    {
+        const char * bk = si::env::str("PF_Q4_BANK");
+        if (bk && bk[0] == '0') {
+            return false;
+        }
+    }
+    if (!si::env::i32("PF_Q4_FULLRES", mp_->policy.full_residency_slotmap ? 1 : 0)) {
+        return false;
+    }
+    const int G = si::w4_group();
+    if (G != 32 && G != 64 && G != 128) {
+        return false;
+    }
+    const hparams & hp = m.hp;
+    const int nL = hp.n_layer;
+    const size_t nRows = (size_t)nL + (m.mtp.moe.ok() ? 1 : 0);
+    if (moe_u4_bank_.size() < nRows) {
+        moe_u4_bank_.resize(nRows, 0);
+        moe_u4_gplane_.resize(nRows, 0);
+        moe_u4_uplane_.resize(nRows, 0);
+    }
+    if (moe_u4_down_bank_.size() < nRows) {
+        moe_u4_down_bank_.resize(nRows, 0);
+        moe_u4_dplane_.resize(nRows, 0);
+    }
+    auto plane_of = [&](int K, int N, size_t & vb, size_t & sb, size_t & pl) {
+        vb = (size_t)N * (size_t)(K / 2);
+        sb = (size_t)(K / G) * (size_t)N * 2;
+        pl = vb + 2 * sb;
+    };
+    auto pack_kind = [&](uint32_t t, int K, int N) -> uint8_t {
+        if (!t || K <= 0 || N <= 0 || (K % G) != 0) {
+            return 0;
+        }
+        if (t == 23 || t == 20) { // IQ4_XS / IQ4_NL: native codebook at G=32
+            if (G == 32 && (K % 32) == 0 && si::cb4_supported(t)) {
+                return 2;
+            }
+            return 0;
+        }
+        if (t == 0 || t == 1) {
+            return 0; // F32 / F16 are not routed-expert quant stores
+        }
+        if (quant_row_bytes(t, K) == 0) {
+            return 0;
+        }
+        return 1;
+    };
+    auto pack_one = [&](uint32_t t, const void * src, int K, int N, uint8_t kind, si::w4t & u, si::cb4t & c) -> bool {
+        if (kind == 2) {
+            return si::cb4_pack(t, src, K, N, c);
+        }
+        if (t == 12) {
+            if (si::w4_pack(t, src, K, N, u)) {
+                return true;
+            }
+        }
+        return si::w4_pack_any(t, src, K, N, u);
+    };
+    const bool decl_model = mp_ && mp_->policy.u4_expert_bank;
+    const int nd = multi_dev ? (int)backends_.size() : 1;
+    bool any = false;
+    for (int dev = 0; dev < nd; dev++) {
+        sycl::queue & qd = dev_queue(dev);
+        const bool want = si::dev::profile_flag(qd, "PF_Q4_U4BANK",
+                                                decl_model && si::dev::for_queue(qd).caps.u4_bank != 0);
+        if (!want || (multi_dev && dev < (int)dev_kind_.size() && dev_kind_[(size_t)dev] == 1)) {
+            continue;
+        }
+        // Collect this device's routed layers and validate geometry/type before
+        // touching any memory: all-or-nothing per device.
+        struct uni_layer {
+            int il;
+            uint8_t gu_kind, dn_kind;
+        };
+        std::vector<uni_layer> layers;
+        const size_t E = (size_t)hp.n_expert;
+        size_t need = 0, stage_bytes = 0;
+        bool ok = true;
+        for (int il = 0; il < nL; il++) {
+            if (layer_dev_[(size_t)il] != dev) {
+                continue;
+            }
+            const layer_t & L = m.layers[(size_t)il];
+            const moe_t & M = L.moe;
+            if (!M.ok() || M.gate_exps.E != (int32_t)E || M.up_exps.E != (int32_t)E ||
+                M.down_exps.E != (int32_t)E) {
+                ok = false;
+                break;
+            }
+            if (M.gate_exps.type != M.up_exps.type ||
+                M.gate_exps.K != hp.n_embd || M.gate_exps.N != hp.n_ff_exp ||
+                M.up_exps.K != hp.n_embd || M.up_exps.N != hp.n_ff_exp ||
+                M.down_exps.K != hp.n_ff_exp || M.down_exps.N != hp.n_embd) {
+                ok = false;
+                break;
+            }
+            // Keep this in step with forward's gate_ok/down_bankable: a uniform
+            // store for a layer the dispatch will not bank would break the host
+            // fallback's expectation of raw tensors.
+            const uint32_t gt = M.gate_exps.type, dt = M.down_exps.type;
+            const bool g_ok = (gt == 12 || gt == 23 || gt == 13 || gt == 42) &&
+                              (dt == 7 || dt == 8 || dt == 13 || dt == 14 || dt == 23 || dt == 42);
+            if (!g_ok) {
+                ok = false;
+                break;
+            }
+            if ((hp.n_embd % 128) != 0 || (hp.n_ff_exp % 128) != 0) {
+                ok = false;
+                break;
+            }
+            const uint8_t gu = pack_kind(M.gate_exps.type, M.gate_exps.K, M.gate_exps.N);
+            const uint8_t dn = pack_kind(M.down_exps.type, M.down_exps.K, M.down_exps.N);
+            if (!gu || !dn || pack_kind(M.up_exps.type, M.up_exps.K, M.up_exps.N) != gu) {
+                ok = false;
+                break;
+            }
+            size_t vbg, sbg, plg, vbd, sbd, pld;
+            plane_of(M.gate_exps.K, M.gate_exps.N, vbg, sbg, plg);
+            plane_of(M.down_exps.K, M.down_exps.N, vbd, sbd, pld);
+            const size_t gbytes = 2 * plg * E;
+            const size_t dbytes = pld * E;
+            need += gbytes + dbytes;
+            stage_bytes = std::max(stage_bytes, std::max(gbytes, dbytes));
+            layers.push_back({il, gu, dn});
+        }
+        if (!ok || layers.empty() || !stage_bytes) {
+            if (!layers.empty()) {
+                si::logf("[moe] uniform 4-bit store (dev %d): geometry/type not uniformly packable - keeping the "
+                         "default expert path\n", dev);
+            }
+            continue;
+        }
+        // Capacity: the uniform store is the complete expert residency, so no
+        // separate raw hot-bank bytes are reserved for these layers.
+        {
+            size_t avail = 0;
+            try {
+                const sycl::device dv = qd.get_device();
+                const uint64_t total = dv.get_info<sycl::info::device::global_mem_size>();
+                uint64_t freeb = 0;
+                if (dv.has(sycl::aspect::ext_intel_free_memory)) {
+                    freeb = dv.get_info<sycl::ext::intel::info::device::free_memory>();
+                }
+                const size_t own = dev < (int)dev_used_bytes_.size() ? dev_used_bytes_[(size_t)dev] : 0;
+                const size_t own_avail = total > own ? (size_t)(total - own) : 0;
+                const bool clamp_on = si::dev::profile_flag(qd, "PF_Q4_BANK_CLAMP",
+                                                            si::dev::for_queue(qd).caps.trust_free_mem != 0);
+                avail = (freeb && clamp_on) ? (size_t)std::min<uint64_t>(freeb, own_avail) : own_avail;
+            } catch (...) {
+                avail = 0;
+            }
+            const size_t reserve =
+                    (size_t)std::max(0, si::env::i32("PF_Q4_BANK_RESERVE_MB", 128)) * 1048576ull;
+            if (avail && need + reserve > avail) {
+                si::logf("[moe] uniform 4-bit store (dev %d): needs %.0f MiB, only %.0f MiB free after a %zu MiB "
+                         "reserve - keeping the default expert path\n",
+                         dev, (double)need / 1048576.0, (double)avail / 1048576.0, reserve / 1048576);
+                continue;
+            }
+        }
+        uint8_t * stage = sycl::malloc_host<uint8_t>(stage_bytes, qd);
+        if (!stage) {
+            si::logf("[moe] uniform 4-bit store (dev %d): %.1f MiB staging allocation failed - keeping the default "
+                     "expert path\n", dev, (double)stage_bytes / 1048576.0);
+            continue;
+        }
+        auto now = [] {
+            return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        };
+        const double t0 = now();
+        double pack_s = 0.0, copy_s = 0.0;
+        struct built {
+            int il;
+            uint8_t * bg;
+            uint8_t * bd;
+            size_t gplane, dplane;
+            uint8_t gu_kind, dn_kind;
+        };
+        std::vector<built> done;
+        bool failed = false;
+        for (const uni_layer & ul : layers) {
+            const layer_t & L = m.layers[(size_t)ul.il];
+            const moe_t & M = L.moe;
+            const int K = M.gate_exps.K, N = M.gate_exps.N;
+            const int Kd = M.down_exps.K, Nd = M.down_exps.N;
+            const int ng = K / G, ngd = Kd / G;
+            size_t vbg, sbg, plg, vbd, sbd, pld;
+            plane_of(K, N, vbg, sbg, plg);
+            plane_of(Kd, Nd, vbd, sbd, pld);
+            const size_t vb2 = 2 * vbg;
+            const size_t sb2 = (size_t)ng * (size_t)(2 * N) * 2;
+            const size_t gu_plane = vb2 + 2 * sb2;
+            const size_t gu_bytes = gu_plane * E;
+            const size_t dn_bytes = pld * E;
+            const double p0 = now();
+            // ---- fused gate/up ----
+            {
+                std::atomic<int> bad{0};
+                const int NT = 8;
+                std::vector<std::thread> th;
+                th.reserve((size_t)NT);
+                for (int w = 0; w < NT; w++) {
+                    th.emplace_back([&, w] {
+                        si::w4t sg, su;
+                        si::cb4t cg, cu;
+                        for (int e = w; e < (int)E; e += NT) {
+                            if (bad.load(std::memory_order_relaxed)) {
+                                return;
+                            }
+                            if (!pack_one(M.gate_exps.type, M.gate_exps.plane(e), K, N, ul.gu_kind, sg, cg) ||
+                                !pack_one(M.up_exps.type, M.up_exps.plane(e), K, N, ul.gu_kind, su, cu)) {
+                                bad = 1;
+                                return;
+                            }
+                            uint8_t * d = stage + (size_t)e * gu_plane;
+                            uint16_t * sc = reinterpret_cast<uint16_t *>(d + vb2);
+                            uint16_t * of = sc + (size_t)ng * (size_t)(2 * N);
+                            if (ul.gu_kind == 2) {
+                                std::memcpy(d, cg.idx.data(), vbg);
+                                std::memcpy(d + vbg, cu.idx.data(), vbg);
+                                for (int g = 0; g < ng; g++) {
+                                    std::memcpy(sc + (size_t)g * (2 * N), cg.scale.data() + (size_t)g * N,
+                                                (size_t)N * 2);
+                                    std::memcpy(sc + (size_t)g * (2 * N) + N, cu.scale.data() + (size_t)g * N,
+                                                (size_t)N * 2);
+                                    std::memset(of + (size_t)g * (2 * N), 0, (size_t)(2 * N) * 2);
+                                }
+                            } else {
+                                std::memcpy(d, sg.vals.data(), vbg);
+                                std::memcpy(d + vbg, su.vals.data(), vbg);
+                                for (int g = 0; g < ng; g++) {
+                                    std::memcpy(sc + (size_t)g * (2 * N), sg.scale.data() + (size_t)g * N,
+                                                (size_t)N * 2);
+                                    std::memcpy(sc + (size_t)g * (2 * N) + N, su.scale.data() + (size_t)g * N,
+                                                (size_t)N * 2);
+                                    std::memcpy(of + (size_t)g * (2 * N), sg.off.data() + (size_t)g * N,
+                                                (size_t)N * 2);
+                                    std::memcpy(of + (size_t)g * (2 * N) + N, su.off.data() + (size_t)g * N,
+                                                (size_t)N * 2);
+                                }
+                            }
+                        }
+                    });
+                }
+                for (auto & t : th) {
+                    t.join();
+                }
+                if (bad.load()) {
+                    failed = true;
+                    break;
+                }
+            }
+            pack_s += now() - p0;
+            uint8_t * bg = sycl::malloc_device<uint8_t>(gu_bytes, qd);
+            if (!bg) {
+                si::logf("[moe] uniform 4-bit store (dev %d): gate/up %.1f MiB device allocation failed at layer "
+                         "%d\n", dev, (double)gu_bytes / 1048576.0, ul.il);
+                failed = true;
+                break;
+            }
+            const double c0 = now();
+            qd.memcpy(bg, stage, gu_bytes).wait();
+            copy_s += now() - c0;
+            // ---- down ----
+            const double p1 = now();
+            {
+                std::atomic<int> bad{0};
+                const int NT = 8;
+                std::vector<std::thread> th;
+                th.reserve((size_t)NT);
+                for (int w = 0; w < NT; w++) {
+                    th.emplace_back([&, w] {
+                        si::w4t sd;
+                        si::cb4t cd;
+                        for (int e = w; e < (int)E; e += NT) {
+                            if (bad.load(std::memory_order_relaxed)) {
+                                return;
+                            }
+                            if (!pack_one(M.down_exps.type, M.down_exps.plane(e), Kd, Nd, ul.dn_kind, sd, cd)) {
+                                bad = 1;
+                                return;
+                            }
+                            uint8_t * d = stage + (size_t)e * pld;
+                            uint16_t * sc = reinterpret_cast<uint16_t *>(d + vbd);
+                            uint16_t * of = sc + (size_t)ngd * (size_t)Nd;
+                            if (ul.dn_kind == 2) {
+                                std::memcpy(d, cd.idx.data(), vbd);
+                                std::memcpy(sc, cd.scale.data(), (size_t)ngd * (size_t)Nd * 2);
+                                std::memset(of, 0, (size_t)ngd * (size_t)Nd * 2);
+                            } else {
+                                std::memcpy(d, sd.vals.data(), vbd);
+                                std::memcpy(sc, sd.scale.data(), (size_t)ngd * (size_t)Nd * 2);
+                                std::memcpy(of, sd.off.data(), (size_t)ngd * (size_t)Nd * 2);
+                            }
+                        }
+                    });
+                }
+                for (auto & t : th) {
+                    t.join();
+                }
+                if (bad.load()) {
+                    failed = true;
+                    sycl::free(bg, qd);
+                    break;
+                }
+            }
+            pack_s += now() - p1;
+            uint8_t * bd = sycl::malloc_device<uint8_t>(dn_bytes, qd);
+            if (!bd) {
+                sycl::free(bg, qd);
+                si::logf("[moe] uniform 4-bit store (dev %d): down %.1f MiB device allocation failed at layer %d\n",
+                         dev, (double)dn_bytes / 1048576.0, ul.il);
+                failed = true;
+                break;
+            }
+            const double c1 = now();
+            qd.memcpy(bd, stage, dn_bytes).wait();
+            copy_s += now() - c1;
+            done.push_back({ul.il, bg, bd, gu_plane, pld, ul.gu_kind, ul.dn_kind});
+        }
+        sycl::free(stage, qd);
+        if (failed) {
+            for (const built & b : done) {
+                sycl::free(b.bg, qd);
+                sycl::free(b.bd, qd);
+            }
+            continue;
+        }
+        // Commit: flags, weight-map registration, host-page release.
+        if (weight_maps_.size() <= (size_t)dev) {
+            weight_maps_.resize((size_t)dev + 1);
+        }
+        if (dev_used_bytes_.size() <= (size_t)dev) {
+            dev_used_bytes_.resize((size_t)dev + 1, 0);
+        }
+        size_t dev_bytes = 0, gu_bytes_sum = 0, dn_bytes_sum = 0;
+        int nu4 = 0, ncb4 = 0;
+        for (const built & b : done) {
+            const layer_t & L = m.layers[(size_t)b.il];
+            weight_maps_[(size_t)dev][L.moe.gate_exps.data] = b.bg;
+            weight_maps_[(size_t)dev][L.moe.up_exps.data] = b.bg;
+            weight_maps_[(size_t)dev][L.moe.down_exps.data] = b.bd;
+            m.page_out_host(L.moe.gate_exps.data, L.moe.gate_exps.total_bytes());
+            m.page_out_host(L.moe.up_exps.data, L.moe.up_exps.total_bytes());
+            m.page_out_host(L.moe.down_exps.data, L.moe.down_exps.total_bytes());
+            moe_u4_bank_[(size_t)b.il] = b.gu_kind;
+            moe_u4_gplane_[(size_t)b.il] = b.gplane;
+            moe_u4_uplane_[(size_t)b.il] = b.gplane;
+            moe_u4_down_bank_[(size_t)b.il] = b.dn_kind;
+            moe_u4_dplane_[(size_t)b.il] = b.dplane;
+            dev_bytes += (size_t)E * (b.gplane + b.dplane);
+            gu_bytes_sum += (size_t)E * b.gplane;
+            dn_bytes_sum += (size_t)E * b.dplane;
+            if (b.gu_kind == 2 || b.dn_kind == 2) {
+                ncb4++;
+            } else {
+                nu4++;
+            }
+        }
+        dev_used_bytes_[(size_t)dev] += dev_bytes;
+        moe_u4_any_ = true;
+        any = true;
+        si::logf("[moe] uniform 4-bit store (dev %d): %d layers, %.1f MiB (gate/up %.1f + down %.1f; G=%d, %d u4, "
+                 "%d with cb4) packed %.2f s in %.2f s of copies (%.2f s total)\n",
+                 dev, (int)done.size(), (double)dev_bytes / 1048576.0,
+                 (double)gu_bytes_sum / 1048576.0, (double)dn_bytes_sum / 1048576.0, G, nu4, ncb4, pack_s,
+                 copy_s, now() - t0);
+    }
+    return any;
+}
+
 void engine::q4_alloc_banks() {
     const hparams & hp = m.hp;
+    const int E0 = hp.n_expert;
+    // A retry (KV/MTP downgrade) re-enters here after q4_setup_uniform_all has
+    // already built the device stores: release the previous sentinel buffers
+    // before rebuilding the bank-layer table.
+    for (int il = 0; il < (int)q4x_.q4_bank_layer_.size(); il++) {
+        qwen4exp_state::q4_bank_t & b = q4x_.q4_bank_layer_[(size_t)il];
+        if (!b.u4_down) {
+            continue;
+        }
+        const int dv = multi_dev && il < (int)layer_dev_.size() ? layer_dev_[(size_t)il] : 0;
+        if (dv < 0 || dv >= (int)backends_.size()) {
+            continue;
+        }
+        sycl::queue & qd = dev_queue(dv);
+        if (b.g) sycl::free(b.g, qd);
+        if (b.u) sycl::free(b.u, qd);
+        if (b.d) sycl::free(b.d, qd);
+        if (b.sm) sycl::free(b.sm, qd);
+        if (b.sm2) sycl::free(b.sm2, qd);
+    }
     q4x_.q4_bank_layer_.assign((size_t)hp.n_layer, {});
+    // PF_Q4_U4_ALL: layers whose gate/up and down both live in the uniform
+    // per-expert 4-bit device store need no slot array or raw upload here.  Give
+    // them a tiny sentinel so the "layer is banked and resident" guard accepts
+    // them, mark q4_full_ so the forward takes the static identity path, and
+    // keep the down plane stride in b.sd for q4_moe_down.
+    int n_uniform = 0;
+    for (int il = 0; il < hp.n_layer; il++) {
+        const bool ug = (size_t)il < moe_u4_bank_.size() && moe_u4_bank_[(size_t)il] != 0;
+        const bool ud = (size_t)il < moe_u4_down_bank_.size() && moe_u4_down_bank_[(size_t)il] != 0;
+        if (!ug || !ud) {
+            continue;
+        }
+        const int dv = multi_dev && il < (int)layer_dev_.size() ? layer_dev_[(size_t)il] : 0;
+        if (dv < 0 || dv >= (int)backends_.size() ||
+            (multi_dev && dv < (int)dev_kind_.size() && dev_kind_[(size_t)dv] == 1)) {
+            continue;
+        }
+        if (q4x_.q4_full_.size() < (size_t)hp.n_layer) {
+            q4x_.q4_full_.assign((size_t)hp.n_layer, 0);
+        }
+        sycl::queue & qd = dev_queue(dv);
+        qwen4exp_state::q4_bank_t b;
+        b.g = dev_alloc_on(dv, 256);
+        b.u = dev_alloc_on(dv, 256);
+        b.d = dev_alloc_on(dv, 256);
+        b.sm = (int32_t *)dev_alloc_on(dv, (size_t)E0 * sizeof(int32_t));
+        b.sm2 = (int32_t *)dev_alloc_on(dv, (size_t)E0 * sizeof(int32_t));
+        if (!b.g || !b.u || !b.d || !b.sm || !b.sm2) {
+            throw std::runtime_error("qwen4exp: uniform 4-bit bank sentinel allocation failed");
+        }
+        b.r = E0;
+        b.sg = 0;
+        b.su = 0;
+        b.sd = moe_u4_dplane_[(size_t)il];
+        b.u4 = true;
+        b.cb4 = moe_u4_bank_[(size_t)il] == 2;
+        b.u4_down = true;
+        b.cb4_down = moe_u4_down_bank_[(size_t)il] == 2;
+        std::vector<int32_t> mh((size_t)E0);
+        for (int e = 0; e < E0; e++) {
+            mh[(size_t)e] = e;
+        }
+        qd.memcpy(b.sm, mh.data(), mh.size() * sizeof(int32_t)).wait();
+        qd.memcpy(b.sm2, mh.data(), mh.size() * sizeof(int32_t)).wait();
+        q4x_.q4_bank_layer_[(size_t)il] = b;
+        q4x_.q4_full_[(size_t)il] = 1;
+        n_uniform++;
+    }
+    if (n_uniform) {
+        q4x_.q4_hot_ = true;
+        q4x_.q4_hot_ready_ = true;
+        if (n_uniform == hp.n_layer) {
+            q4x_.q4_cal_done_ = true; // no LRU hot set to calibrate
+        }
+        q4x_.q4_hot_r_ = E0;
+        si::logf("[q4] uniform 4-bit expert store: %d/%d layer(s) full-resident in per-expert 4-bit planes "
+                 "(PF_Q4_U4_ALL)\n", n_uniform, hp.n_layer);
+    }
     // Strata's --stream-experts, in its simplest form: every expert lives in a
     // pinned host mirror and the GPU expert kernels read it over PCIe.  A single
     // sycl::malloc_host fails above ~2 GiB on this driver, but one allocation per
@@ -789,6 +1269,9 @@ void engine::q4_alloc_banks() {
                 continue;
             }
             const layer_t & L = m.layers[(size_t)il];
+            if (q4x_.q4_bank_layer_[(size_t)il].u4_down) {
+                continue; // already served by the uniform 4-bit store
+            }
             if (!bankable(L)) {
                 continue;
             }
@@ -814,6 +1297,9 @@ void engine::q4_alloc_banks() {
             }
         }
         if (nd_gpu == 0) {
+            if (n_uniform) {
+                si::logf("[q4] hot expert bank: no raw/hot-bank layers (uniform 4-bit store covers %d)\n", n_uniform);
+            }
             return;
         }
         // Slots per layer, PER DEVICE.  The budget is split evenly, but the
@@ -1138,6 +1624,9 @@ void engine::q4_alloc_banks() {
                 continue;
             }
             layer_t & L = m.layers[(size_t)il];
+            if (q4x_.q4_bank_layer_[(size_t)il].u4_down) {
+                continue; // already served by the uniform 4-bit store
+            }
             if (!bankable(L)) {
                 continue;
             }
@@ -1250,7 +1739,7 @@ void engine::q4_alloc_banks() {
                 // A staged-u4 layer packs into its slot bank on demand; it must
                 // not take the static raw identity upload below (which copies
                 // raw gate/up at the u4 slot stride).  Keep it on the pack path.
-                if (!b.g || b.r < E || b.u4_slots) {
+                if (!b.g || b.r < E || b.u4_slots || b.u4_down) {
                     continue;
                 }
                 const layer_t & L = m.layers[(size_t)il];

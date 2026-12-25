@@ -572,9 +572,15 @@ struct engine {
     // experts (the MTP block is deliberately not banked yet).
     std::vector<uint8_t> moe_u4_bank_;
     std::vector<size_t> moe_u4_gplane_, moe_u4_uplane_;
+    // PF_Q4_U4_ALL: one uniform 4-bit device plane per expert for the routed
+    // down projection too (single-plane w4t/cb4 layout).  Indexed like
+    // moe_u4_bank_; 0 = raw/hot-bank down, 1 = u4, 2 = cb4.
+    std::vector<uint8_t> moe_u4_down_bank_;
+    std::vector<size_t> moe_u4_dplane_;
     bool moe_u4_any_ = false;
     bool moe_u4bank_wanted() const;
     bool setup_moe_u4_bank(int dev, dnnl_gemm & D, sycl::queue & qd, bool force = false);
+    bool q4_setup_uniform_all();
     void moe_u4_setup_all();
     bool moe_u4_bank_ok(int dev, int moe_il) const;
     // gate/up through the bank: per-expert oneDNN u4 GEMM (prefill) or the M=1
