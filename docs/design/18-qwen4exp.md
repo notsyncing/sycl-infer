@@ -622,7 +622,15 @@ reduction-order changes.  Current defaults:
   decode projections to the device (opt-in, not byte-identical); the host
   fallback uses chunked GEMV (`PF_Q4_PLE_CHUNK`) and serial small apply
   loops.  The PLE conv layout is `[kernel][channel]`, tap `k` of channel `c`
-  at `w[k + kern*c]`.
+  at `w[k + kern*c]`.  Prefill PLE gather (26.8 GiB disk-tier table with a
+  4 GiB RAM tier) was the largest dense stage: per-miss `mincore` cost ~80 us
+  (mmap_lock), so the default now queues every RAM-tier miss directly for the
+  parallel pread instead of probing residency (`PF_Q4_PLE_MINCORE=1` restores),
+  dequantizes the pread rows inside the worker threads (`PF_Q4_PLE_PARDEQ=0`
+  disables), and raises `PF_Q4_PLE_THREADS`/`PF_Q4_PLE_MAX_THREADS` default to
+  128.  Same bytes/dequantizer, so output and PC checkpoints are unchanged;
+  measured PLE gather 1.02 s -> 0.36 s per 1024-token chunk (4k super chunk
+  wall ~34.97 -> 30.90 s).
 
 The profile fields and env switches pin measured A770 choices; a change to
 the 104 GiB geometry (`hc_low_rank=320`) or other cards falls back to the

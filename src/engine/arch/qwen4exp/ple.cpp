@@ -74,9 +74,10 @@ void engine::q4_ple_gather(int dev, int n_tok, int mode, const step_info * inf_o
         // Disk-tier engram: each row is a random 4 KB page fault from the SSD.
         // Overlap the faults across host threads instead of faulting one at a
         // time (serial: 8192 x ~75 us = ~610 ms on the 512-token prefill).
-        int nthr = si::env::i32("PF_Q4_PLE_THREADS", 16);
+        int nthr = si::env::i32("PF_Q4_PLE_THREADS", 128);
+        static const int ple_max_thr = si::env::i32("PF_Q4_PLE_MAX_THREADS", 128);
         if (nthr < 1) nthr = 1;
-        if (nthr > 16) nthr = 16;
+        if (nthr > ple_max_thr) nthr = ple_max_thr;
         const size_t rb = quant_row_bytes(q4_model(m).ple_table.type, hd);
         const size_t total = (size_t)n_tok * (size_t)n_heads;
         // The table is an mmap of one shard; resolve its fd and file offset so
@@ -192,6 +193,7 @@ void engine::q4_ple_gather(int dev, int n_tok, int mode, const step_info * inf_o
             // before.  PF_Q4_PLE_PREAD=0 keeps the old mmap path.
             static const bool ple_pread = si::env::i32("PF_Q4_PLE_PREAD", 1) != 0;
             std::vector<uint8_t> pbuf;
+            std::vector<float> pfb;
             std::vector<int> pre_idx;
             std::vector<char> pre_ok;
             if (ple_pread) {
@@ -235,26 +237,40 @@ void engine::q4_ple_gather(int dev, int n_tok, int mode, const step_info * inf_o
                     }
                     return true;
                 };
+                // mincore per miss costs ~80 us (mmap_lock) and was the
+                // dominant PLE gather cost (1.0 s of a 1.0 s 1024-token gather).
+                // Queue every cache miss for the parallel pread instead: a
+                // cached page is a cheap copy, and a cold page is already
+                // handled in parallel.  PF_Q4_PLE_MINCORE=1 restores the old
+                // resident-page filter for A/B.
+                static const bool ple_mincore = si::env::i32("PF_Q4_PLE_MINCORE", 0) != 0;
                 for (int e = 0; e < total; e++) {
                     const int32_t row = ip[e];
                     const uint32_t slot = (uint32_t)row & cap_mask;
-                    if (tags[slot] != row && pfd >= 0 && !row_resident(row)) {
+                    if (tags[slot] != row && pfd >= 0 && (!ple_mincore || !row_resident(row))) {
                         pre_idx[(size_t)e] = (int)miss_e.size();
                         miss_e.push_back(e);
                     }
                 }
                 if (pfd >= 0 && !miss_e.empty()) {
                     pbuf.resize((size_t)miss_e.size() * rb);
+                    pfb.resize((size_t)miss_e.size() * row_floats);
                     pre_ok.assign(miss_e.size(), 0);
-                    int nthr = si::env::i32("PF_Q4_PLE_THREADS", 16);
+                    int nthr = si::env::i32("PF_Q4_PLE_THREADS", 128);
+                    static const int ple_max_thr = si::env::i32("PF_Q4_PLE_MAX_THREADS", 128);
                     if (nthr < 1) nthr = 1;
-                    if (nthr > 16) nthr = 16;
+                    if (nthr > ple_max_thr) nthr = ple_max_thr;
                     if (nthr > (int)miss_e.size()) nthr = (int)miss_e.size();
+                    static const bool ple_pdeq = si::env::i32("PF_Q4_PLE_PARDEQ", 1) != 0;
                     auto work = [&](int tid) {
                         for (int k = tid; k < (int)miss_e.size(); k += nthr) {
                             const int32_t row = ip[miss_e[(size_t)k]];
                             if (pread(pfd, pbuf.data() + (size_t)k * rb, rb,
                                       pbase_file + (off_t)((size_t)row * rb)) == (ssize_t)rb) {
+                                if (ple_pdeq) {
+                                    dequantize_row(type, (const char *)(pbuf.data() + (size_t)k * rb),
+                                                   pfb.data() + (size_t)k * row_floats, (int)row_floats);
+                                }
                                 pre_ok[(size_t)k] = 1;
                             }
                         }
@@ -275,7 +291,12 @@ void engine::q4_ple_gather(int dev, int n_tok, int mode, const step_info * inf_o
                     const char * src = base + (size_t)row * rb;
                     const int pk = pre_idx.empty() ? -1 : pre_idx[(size_t)e];
                     if (pk >= 0 && (size_t)pk < pre_ok.size() && pre_ok[(size_t)pk]) {
-                        dequantize_row(type, (const char *)(pbuf.data() + (size_t)pk * rb), dst, hd);
+                        if (!pfb.empty()) {
+                            std::memcpy(dst, pfb.data() + (size_t)pk * row_floats,
+                                        row_floats * sizeof(float));
+                        } else {
+                            dequantize_row(type, (const char *)(pbuf.data() + (size_t)pk * rb), dst, hd);
+                        }
                     } else {
                         dequantize_row(type, src, dst, hd);
                     }
