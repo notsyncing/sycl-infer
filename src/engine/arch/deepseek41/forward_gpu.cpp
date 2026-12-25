@@ -1990,7 +1990,7 @@ void ds41_gpu_state::moe_batch_rows(int li, int dev, const float * x_rows, float
             cold.push_back(e);
         }
         if (!cold.empty()) {
-            float ratio = 0.4f;
+            float ratio = 0.5f;
             if (const char * rs = si::env::str("PF_DS41_HYBRID_RATIO")) {
                 ratio = (float)atof(rs);
             }

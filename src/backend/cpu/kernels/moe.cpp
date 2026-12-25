@@ -493,74 +493,80 @@ static void moe_experts_grouped_f32(const cpu_moe & M, const float * x, int x_st
         pairs[(size_t)cur[(size_t)e]++] = pr;
     }
     const bool use_tiled = isa().dot_rows6 != nullptr;
-    par(E, [&](int e) {
-        const int b = off[(size_t)e], P = off[(size_t)e + 1] - b;
-        if (P <= 0) {
+    auto decode_row_into = [&](uint32_t ty, const char * wrow, int n, int step, size_t sb, float * dst) {
+        if (ty == 0) {
+            std::memcpy(dst, wrow, (size_t)n * sizeof(float));
             return;
         }
-        thread_local moe_fvec hbuf, rowbuf;
-        thread_local std::vector<float> gv, uv, dv, gtmp;
-        thread_local std::vector<const float *> xp, hp;
-        hbuf.resize((size_t)P * (size_t)hstride);
-        gv.resize((size_t)P);
-        uv.resize((size_t)P);
-        dv.resize((size_t)P);
-        const char * gbase = M.gate_exps.data + (size_t)e * M.gate_exps.plane_bytes;
-        const char * ubase = M.up_exps.data + (size_t)e * M.up_exps.plane_bytes;
-        const char * dbase = M.down_exps.data + (size_t)e * M.down_exps.plane_bytes;
-        if (P >= 3 && use_tiled) {
-            // Four output rows x four token rows: decode each weight row once
-            // into a 4-row L2 tile and run a register-blocked 4xNT dense dot.
-            // Reusing each activation slice across four output rows cuts the
-            // activation L2 traffic that dominated the per-row rowbuf path.
-            rowbuf.resize((size_t)6 * (size_t)row_stride);
-            gtmp.resize((size_t)6 * (size_t)P);
-            xp.resize((size_t)P);
-            hp.resize((size_t)P);
-            for (int p = 0; p < P; p++) {
-                const int tk = pairs[(size_t)b + (size_t)p] / top_k;
-                xp[(size_t)p] = xbase + (size_t)tk * (size_t)xstride;
+        for (int offk = 0; offk < n; offk += step) {
+            decode_sb(ty, wrow + (size_t)(offk / step) * sb, dst + offk);
+        }
+    };
+    moe_fvec hshared;
+    if (use_tiled) {
+        // Task-parallel 6-row tiled GEMM: split every large-P expert into
+        // output-row tasks so all 14 physical cores stay balanced even when
+        // only a few hot experts dominate routing.  Gate/up writes the per-pair
+        // intermediate rows into hshared[pr * hstride]; a barrier (second par)
+        // then runs the down projection row tasks.
+        hshared.resize((size_t)np * (size_t)hstride);
+        std::vector<int> te, ti;
+        for (int e = 0; e < E; e++) {
+            const int P = cnt[(size_t)e];
+            if (P < 3) continue;
+            for (int i0 = 0; i0 < Kd; i0 += 24) {
+                te.push_back(e);
+                ti.push_back(i0);
             }
-            auto decode_row = [&](uint32_t ty, const char * wrow, int n, int step, size_t sb, float * dst) {
-                if (ty == 0) {
-                    std::memcpy(dst, wrow, (size_t)n * sizeof(float));
-                    return;
-                }
-                for (int offk = 0; offk < n; offk += step) {
-                    decode_sb(ty, wrow + (size_t)(offk / step) * sb, dst + offk);
-                }
-            };
-            const float * wp[6];
-            const float * x4[4];
-            float out[24];
-            for (int i0 = 0; i0 < Kd; i0 += 6) {
+        }
+        if (!te.empty()) {
+            par((int)te.size(), [&](int k) {
+                const int e = te[(size_t)k], task_i0 = ti[(size_t)k];
+                const int b = off[(size_t)e], P = cnt[(size_t)e];
+                thread_local moe_fvec rowbuf;
+                thread_local std::vector<float> gtmp;
+                rowbuf.resize((size_t)6 * (size_t)row_stride);
+                gtmp.resize((size_t)6 * (size_t)P);
+                const char * gbase = M.gate_exps.data + (size_t)e * M.gate_exps.plane_bytes;
+                const char * ubase = M.up_exps.data + (size_t)e * M.up_exps.plane_bytes;
+                const float * wp[6];
+                const float * x4[4];
+                float out[24];
+                for (int i0 = task_i0; i0 < std::min(task_i0 + 24, Kd); i0 += 6) {
                 const int nr = std::min(6, Kd - i0);
                 for (int r = 0; r < nr; r++) {
                     wp[r] = rowbuf.data() + (size_t)r * (size_t)row_stride;
-                    decode_row(gt, gbase + (size_t)(i0 + r) * grb, K, gstep, gsb,
-                               rowbuf.data() + (size_t)r * (size_t)row_stride);
+                    decode_row_into(gt, gbase + (size_t)(i0 + r) * grb, K, gstep, gsb,
+                                    rowbuf.data() + (size_t)r * (size_t)row_stride);
                 }
                 for (int r = nr; r < 6; r++) wp[r] = wp[0];
                 for (int t0 = 0; t0 < P; t0 += 4) {
                     const int nt = std::min(4, P - t0);
-                    for (int t = 0; t < nt; t++) x4[t] = xp[(size_t)(t0 + t)];
-                    for (int t = nt; t < 4; t++) x4[t] = xp[(size_t)t0];
+                    for (int t = 0; t < nt; t++) {
+                        const int pr = pairs[(size_t)b + (size_t)t0 + (size_t)t];
+                        x4[t] = xbase + (size_t)(pr / top_k) * (size_t)xstride;
+                    }
+                    for (int t = nt; t < 4; t++) x4[t] = x4[0];
                     isa().dot_rows6(wp, K, x4, nt, out);
                     for (int r = 0; r < nr; r++) {
-                        for (int t = 0; t < nt; t++) gtmp[(size_t)r * (size_t)P + (size_t)t0 + (size_t)t] =
-                            out[r * 4 + t];
+                        for (int t = 0; t < nt; t++) {
+                            gtmp[(size_t)r * (size_t)P + (size_t)t0 + (size_t)t] = out[r * 4 + t];
+                        }
                     }
                 }
                 for (int r = 0; r < nr; r++) {
                     wp[r] = rowbuf.data() + (size_t)r * (size_t)row_stride;
-                    decode_row(ut, ubase + (size_t)(i0 + r) * urb, K, ustep, usb,
-                               rowbuf.data() + (size_t)r * (size_t)row_stride);
+                    decode_row_into(ut, ubase + (size_t)(i0 + r) * urb, K, ustep, usb,
+                                    rowbuf.data() + (size_t)r * (size_t)row_stride);
                 }
                 for (int r = nr; r < 6; r++) wp[r] = wp[0];
                 for (int t0 = 0; t0 < P; t0 += 4) {
                     const int nt = std::min(4, P - t0);
-                    for (int t = 0; t < nt; t++) x4[t] = xp[(size_t)(t0 + t)];
-                    for (int t = nt; t < 4; t++) x4[t] = xp[(size_t)t0];
+                    for (int t = 0; t < nt; t++) {
+                        const int pr = pairs[(size_t)b + (size_t)t0 + (size_t)t];
+                        x4[t] = xbase + (size_t)(pr / top_k) * (size_t)xstride;
+                    }
+                    for (int t = nt; t < 4; t++) x4[t] = x4[0];
                     isa().dot_rows6(wp, K, x4, nt, out);
                     for (int r = 0; r < nr; r++) {
                         for (int t = 0; t < nt; t++) {
@@ -570,37 +576,78 @@ static void moe_experts_grouped_f32(const cpu_moe & M, const float * x, int x_st
                                 ag = std::min(ag, clamp_lim);
                                 au = std::max(-clamp_lim, std::min(clamp_lim, au));
                             }
-                            hbuf[(size_t)(t0 + t) * (size_t)hstride + (size_t)(i0 + r)] = cpu_silu(ag) * au;
+                            const int pr = pairs[(size_t)b + (size_t)t0 + (size_t)t];
+                            hshared[(size_t)pr * (size_t)hstride + (size_t)(i0 + r)] = cpu_silu(ag) * au;
                         }
                     }
                 }
+                }
+            });
+        }
+        te.clear();
+        ti.clear();
+        for (int e = 0; e < E; e++) {
+            const int P = cnt[(size_t)e];
+            if (P < 3) continue;
+            for (int r0 = 0; r0 < K; r0 += 24) {
+                te.push_back(e);
+                ti.push_back(r0);
             }
-            for (int p = 0; p < P; p++) {
-                hp[(size_t)p] = hbuf.data() + (size_t)p * (size_t)hstride;
-            }
-            for (int r0 = 0; r0 < K; r0 += 6) {
+        }
+        if (!te.empty()) {
+            par((int)te.size(), [&](int k) {
+                const int e = te[(size_t)k], task_r0 = ti[(size_t)k];
+                const int b = off[(size_t)e], P = cnt[(size_t)e];
+                thread_local moe_fvec rowbuf;
+                rowbuf.resize((size_t)6 * (size_t)row_stride);
+                const char * dbase = M.down_exps.data + (size_t)e * M.down_exps.plane_bytes;
+                const float * wp[6];
+                const float * x4[4];
+                float out[24];
+                for (int r0 = task_r0; r0 < std::min(task_r0 + 24, K); r0 += 6) {
                 const int nr = std::min(6, K - r0);
                 for (int r = 0; r < nr; r++) {
                     wp[r] = rowbuf.data() + (size_t)r * (size_t)row_stride;
-                    decode_row(dt, dbase + (size_t)(r0 + r) * drb, Kd, dstep, dsb,
-                               rowbuf.data() + (size_t)r * (size_t)row_stride);
+                    decode_row_into(dt, dbase + (size_t)(r0 + r) * drb, Kd, dstep, dsb,
+                                    rowbuf.data() + (size_t)r * (size_t)row_stride);
                 }
                 for (int r = nr; r < 6; r++) wp[r] = wp[0];
                 for (int t0 = 0; t0 < P; t0 += 4) {
                     const int nt = std::min(4, P - t0);
-                    for (int t = 0; t < nt; t++) x4[t] = hp[(size_t)(t0 + t)];
-                    for (int t = nt; t < 4; t++) x4[t] = hp[(size_t)t0];
+                    int prs[4] = {0, 0, 0, 0};
+                    for (int t = 0; t < nt; t++) {
+                        prs[t] = pairs[(size_t)b + (size_t)t0 + (size_t)t];
+                        x4[t] = hshared.data() + (size_t)prs[t] * (size_t)hstride;
+                    }
+                    for (int t = nt; t < 4; t++) x4[t] = x4[0];
                     isa().dot_rows6(wp, Kd, x4, nt, out);
                     for (int r = 0; r < nr; r++) {
                         for (int t = 0; t < nt; t++) {
-                            const int pr = pairs[(size_t)b + (size_t)t0 + (size_t)t];
-                            acc[(size_t)pr * (size_t)acc_stride + (size_t)(r0 + r)] = out[r * 4 + t];
+                            acc[(size_t)prs[t] * (size_t)acc_stride + (size_t)(r0 + r)] = out[r * 4 + t];
                         }
                     }
                 }
-            }
+                }
+            });
+        }
+    }
+    par(E, [&](int e) {
+        const int b = off[(size_t)e], P = off[(size_t)e + 1] - b;
+        if (P <= 0) {
             return;
         }
+        if (use_tiled && P >= 3) {
+            return;
+        }
+        thread_local moe_fvec hbuf, rowbuf;
+        thread_local std::vector<float> gv, uv, dv, gtmp;
+        hbuf.resize((size_t)P * (size_t)hstride);
+        gv.resize((size_t)P);
+        uv.resize((size_t)P);
+        dv.resize((size_t)P);
+        const char * gbase = M.gate_exps.data + (size_t)e * M.gate_exps.plane_bytes;
+        const char * ubase = M.up_exps.data + (size_t)e * M.up_exps.plane_bytes;
+        const char * dbase = M.down_exps.data + (size_t)e * M.down_exps.plane_bytes;
         rowbuf.resize((size_t)row_stride);
         gv.resize((size_t)P);
         uv.resize((size_t)P);

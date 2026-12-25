@@ -669,15 +669,17 @@ Measured with `PF_GEN_REPEAT=2 PF_PREFIX_CACHE=0`:
   vector-decoded into a 64-byte-aligned 6-row tile and multiplied by up to four
   token rows with an explicit AVX-512 6xNT microkernel (unrolled `dot_f32` with
   four accumulators; hoisted vector loads; 64-byte-aligned x/h/row buffers).
-  Synthetic CPU benchmark (i9-10940X, 14 physical threads, weights warm): 32
-  experts / M=201 425 ms -> 111 ms (3.8x, 3.8 GB/s weights, ~0.77 TFLOP/s
-  aggregate), M=64 155 ms -> 55 ms (2.8x), M=16 57 ms -> 39 ms.  The CPU path is
-  still compute-bound at large token groups (3-11 GB/s against a 44-59 GB/s host
-  stream read) and all-CPU cold prefill (11.7 s at PC-on p20) remains slightly
-  slower than the GPU H2D path (11.0 s on the same shared-box window), with
-  `PF_DS41_HYBRID=1` ratio 0.8 at 10.91 s (within noise); `PF_DS41_HYBRID` stays
-  opt-in.  Unit oracle covers the tiled path on IQ2_XXS/XS/S, IQ3_XXS/S and
-  MXFP4 (`test_cpu_ds41_units`).
+  Tiled experts are split into 24-row work items across the 14 physical CPU
+  cores (`cpu_thread_count()` default; hyperthreads are not used for compute),
+  removing the single/hot-expert tail.  Synthetic benchmark (weights warm):
+  32 experts / M=201 425 ms -> 94 ms (4.5x, ~0.90 TFLOP/s aggregate), single
+  expert (same total pair work) 75 ms (~1.13 TFLOP/s); measured 14-physical-core
+  raw AVX-512 peak is ~1.16 TFLOP/s (28-thread HT 1.85 TFLOP/s is not used).
+  Actual PC-on p20 cold prefill on the shared host: all-CPU cold experts 11.22 s
+  vs GPU bank 11.00 s, and `PF_DS41_HYBRID=1` ratio 0.5/0.7 at 10.50 s (4.5%
+  faster than the GPU-only cell in the same window); hybrid ratio default is
+  now 0.5, still opt-in.  Unit oracle covers the tiled path on IQ2_XXS/XS/S,
+  IQ3_XXS/S and MXFP4 (`test_cpu_ds41_units`).
 - decode attention dropped 51 ms -> 33 ms/token with the all-dense stores;
   warm MoE is still dominated by the ~29 GB/prompt expert H2D on this 334.8 GB
   file (bank R=31/384, ~60% decode hit), which is the remaining hardware wall
