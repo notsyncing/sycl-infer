@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "common/env.h"
+#include "common/llama_ppl.h"
 #include "common/score_math.h"
 #include "engine.h"
 #include "json_util.h"
@@ -410,6 +411,18 @@ void print_table(FILE * out, const json & doc) {
             m.value("path", std::string()).c_str(), m.value("architecture", std::string("?")).c_str(),
             m.value("quant", std::string("?")).c_str(), c.value("ctx", 0), c.value("window", 0),
             c.value("chunk_rows", 0), c.value("topk", 0), c.value("max_tokens", 0));
+    if (doc.contains("llama_perplexity")) {
+        const json & lp = doc["llama_perplexity"];
+        fprintf(out,
+                "protocol=llama-perplexity user_ctx=%d ctx=%d stride=%d chunks=%d/%d add_bos=%d bos_id=%d "
+                "stream_tokens=%d text_tokens=%lld scored=%lld nll=%.6f ppl=%.4f +/- %.5f first=%d "
+                "rows_per_chunk=%d\n",
+                lp.value("user_ctx", 0), lp.value("ctx", 0), lp.value("stride", 0), lp.value("chunks", 0),
+                lp.value("chunks_max", 0), lp.value("add_bos", false) ? 1 : 0, lp.value("bos_id", -1),
+                lp.value("token_count", 0), lp.value("text_tokens", (long long)0),
+                lp.value("scored_tokens", (long long)0), lp.value("nll", 0.0), lp.value("ppl", 0.0),
+                lp.value("uncertainty", 0.0), lp.value("first", 0), lp.value("count_per_chunk", 0));
+    }
     fprintf(out, "overall: documents=%lld tokens=%lld scored_tokens=%lld bytes=%lld nll=%.6f ppl=%.6f bpb=%.6f\n",
             o.value("documents", (long long)0), o.value("tokens", (long long)0), o.value("scored_tokens", (long long)0),
             o.value("bytes", (long long)0), o.value("nll", 0.0), o.value("ppl", 0.0), o.value("bpb", 0.0));
@@ -482,6 +495,125 @@ struct cmp_accum {
     double ref_nll = 0.0;
 };
 
+void apply_reference_row(cmp_accum & cmp, ref_data & ref, size_t & ref_cursor, const score::row_stats & st, int target,
+                         int doc_idx, int abs_pos) {
+    if (ref_cursor >= ref.rows.size()) {
+        cmp.token_mismatch++;
+        return;
+    }
+    ref_row & rr = ref.rows[ref_cursor++];
+    cmp.matched++;
+    if (rr.token != target) {
+        cmp.token_mismatch++;
+    }
+    const double dlogp = st.target_logprob - rr.logprob;
+    cmp.sum_abs += std::fabs(dlogp);
+    cmp.sum_signed += dlogp;
+    cmp.max_abs = std::max(cmp.max_abs, std::fabs(dlogp));
+    if (rr.top1 < 0) {
+        rr.top1 = rr.topk.empty() ? -1 : rr.topk[0].id;
+    }
+    const bool flipped = st.top1 != rr.top1;
+    if (!flipped) {
+        cmp.top1_agree++;
+    } else {
+        cmp.flips++;
+        if (rr.has_margin && score::is_near_tie_margin(rr.margin)) {
+            cmp.flips_near++;
+        } else {
+            cmp.flips_conf++;
+        }
+        if (!cmp.have_div) {
+            cmp.have_div = true;
+            cmp.div_doc = doc_idx;
+            cmp.div_pos = abs_pos;
+            cmp.div_ref_top1 = rr.top1;
+            cmp.div_cand_top1 = st.top1;
+        }
+    }
+    if (rr.has_margin) {
+        if (score::is_near_tie_margin(rr.margin)) {
+            cmp.near_positions++;
+        } else {
+            cmp.conf_positions++;
+        }
+    }
+    if (!rr.topk.empty() && !st.topk.empty()) {
+        double kl = 0.0, js = 0.0;
+        if (score::topk_kl_js(st.topk, rr.topk, kl, js)) {
+            cmp.kl_sum += kl;
+            cmp.kl_max = std::max(cmp.kl_max, kl);
+            cmp.js_sum += js;
+            cmp.js_max = std::max(cmp.js_max, js);
+            cmp.kl_positions++;
+        }
+    }
+    cmp.ref_nll += -rr.logprob;
+    cmp.ref_nll_rows++;
+}
+
+json finish_reference_json(ref_data & ref, cmp_accum & cmp, size_t ref_cursor, double cand_nll, double cand_ppl,
+                           double cand_bpb, long long cand_scored, uint64_t cand_bytes) {
+    long long unused = (long long)(ref.rows.size() - std::min(ref.rows.size(), ref_cursor));
+    const double ref_nll = cmp.ref_nll_rows > 0 ? cmp.ref_nll : ref.nll;
+    const long long ref_scored = cmp.ref_nll_rows > 0 ? cmp.ref_nll_rows : ref.scored;
+    const double ref_ppl = ref_scored > 0 ? score::ppl_from_nll(ref_nll, (uint64_t)ref_scored) : 0.0;
+    const uint64_t ref_bytes = ref.has_meta_bytes ? ref.bytes : cand_bytes;
+    const double ref_bpb = score::bpb_from_nll(ref_nll, ref_bytes);
+    const double matched_d = cmp.matched > 0 ? (double)cmp.matched : 1.0;
+    json j = {{"path", ref.path},
+              {"matched", cmp.matched},
+              {"token_mismatch", cmp.token_mismatch},
+              {"reference_unused_rows", unused},
+              {"mean_abs_dlogp", cmp.matched ? cmp.sum_abs / matched_d : 0.0},
+              {"max_abs_dlogp", cmp.max_abs},
+              {"mean_dlogp", cmp.matched ? cmp.sum_signed / matched_d : 0.0},
+              {"top1_agreement", cmp.matched ? (double)cmp.top1_agree / matched_d : 0.0},
+              {"flips", cmp.flips},
+              {"flips_near_tie", cmp.flips_near},
+              {"flips_confident", cmp.flips_conf},
+              {"near_tie_positions", cmp.near_positions},
+              {"confident_positions", cmp.conf_positions},
+              {"near_tie_flip_rate", cmp.near_positions ? (double)cmp.flips_near / (double)cmp.near_positions : 0.0},
+              {"confident_flip_rate", cmp.conf_positions ? (double)cmp.flips_conf / (double)cmp.conf_positions : 0.0},
+              {"candidate",
+               {{"nll", cand_nll},
+                {"ppl", cand_ppl},
+                {"bpb", cand_bpb},
+                {"scored_tokens", cand_scored},
+                {"bytes", (long long)cand_bytes}}},
+              {"reference",
+               {{"nll", ref_nll},
+                {"ppl", ref_ppl},
+                {"bpb", ref_bpb},
+                {"scored_tokens", ref_scored},
+                {"bytes", (long long)ref_bytes}}}};
+    j["nll_delta"] = cand_nll - ref_nll;
+    j["ppl_delta"] = cand_ppl - ref_ppl;
+    j["bpb_delta"] = cand_bpb - ref_bpb;
+    if (ref.has_meta_bytes && ref.bytes != cand_bytes) {
+        j["bytes_mismatch"] = true;
+    }
+    if (cmp.kl_positions > 0) {
+        j["topk_kl"] = {
+            {"mean", cmp.kl_sum / (double)cmp.kl_positions}, {"max", cmp.kl_max}, {"positions", cmp.kl_positions}};
+        j["topk_js"] = {
+            {"mean", cmp.js_sum / (double)cmp.kl_positions}, {"max", cmp.js_max}, {"positions", cmp.kl_positions}};
+    } else {
+        j["topk_kl"] = nullptr;
+        j["topk_js"] = nullptr;
+    }
+    if (cmp.have_div) {
+        j["first_divergence"] = {{"doc", cmp.div_doc},
+                                 {"position", cmp.div_pos},
+                                 {"reference_top1", cmp.div_ref_top1},
+                                 {"candidate_top1", cmp.div_cand_top1}};
+    } else {
+        j["first_divergence"] = nullptr;
+    }
+    return j;
+}
+
 } // namespace
 
 int run_perplexity(engine & e, const perplexity_options & opt, const std::string & model_path) {
@@ -515,6 +647,313 @@ int run_perplexity(engine & e, const perplexity_options & opt, const std::string
         ref_data ref;
         if (!opt.reference.empty()) {
             ref = load_reference(opt.reference);
+        }
+        if (opt.protocol == "llama-perplexity") {
+            if (opt.corpora.size() != 1) {
+                throw std::runtime_error("llama-perplexity protocol needs exactly one raw --corpus file");
+            }
+            const std::string & corpus_path = opt.corpora[0];
+            if (ends_with(corpus_path, ".jsonl") || ends_with(corpus_path, ".ndjson")) {
+                throw std::runtime_error("llama-perplexity protocol accepts a single raw text file, not JSONL");
+            }
+            if (e.tk.add_eos) {
+                throw std::runtime_error("llama-perplexity protocol requires tokenizer add_eos=false");
+            }
+            const std::string raw_text = read_text_file(corpus_path);
+            const uint64_t raw_bytes = raw_text.size();
+            std::string text = raw_text;
+            llama_ppl::strip_llama_prompt_newline(text);
+            std::vector<int> stream = e.tk.encode(text, /*parse_special=*/true);
+            const size_t text_tokens = stream.size();
+            const bool add_bos = e.tk.add_bos;
+            const int bos_id = e.tk.bos_id;
+            stream = llama_ppl::prepend_stream_bos(std::move(stream), add_bos, bos_id);
+            if (opt.max_tokens > 0 && (int)stream.size() > opt.max_tokens) {
+                stream.resize((size_t)opt.max_tokens);
+            }
+            const int user_ctx = opt.user_ctx > 0 ? opt.user_ctx : e.max_seq;
+            llama_ppl::protocol_plan plan;
+            std::string plan_err;
+            if (!llama_ppl::make_plan((int)stream.size(), user_ctx, opt.ppl_stride, opt.chunks, add_bos, bos_id, plan,
+                                      plan_err)) {
+                throw std::runtime_error("llama-perplexity: " + plan_err);
+            }
+            if (e.max_seq < plan.eval_ctx) {
+                throw std::runtime_error("llama-perplexity: engine ctx " + std::to_string(e.max_seq)
+                                         + " is smaller than evaluation ctx " + std::to_string(plan.eval_ctx));
+            }
+
+            std::ofstream flog, ftop;
+            auto open_dump = [](std::ofstream & f, const std::string & path) {
+                if (path.empty()) {
+                    return;
+                }
+                f.open(path, std::ios::binary | std::ios::trunc);
+                if (!f) {
+                    throw std::runtime_error("cannot open dump file '" + path + "'");
+                }
+            };
+            open_dump(flog, opt.dump_logp);
+            open_dump(ftop, opt.dump_topk);
+            auto write_dump_line = [&](const json & j) {
+                if (!j.is_null()) {
+                    const std::string line = dump_json(j) + "\n";
+                    if (flog.is_open()) {
+                        flog << line;
+                    }
+                    if (ftop.is_open()) {
+                        ftop << line;
+                    }
+                }
+            };
+
+            json initial_meta = {{"schema", "sycl-infer-score-v1"},
+                                 {"type", "meta"},
+                                 {"final", false},
+                                 {"command", "perplexity"},
+                                 {"protocol", "llama-perplexity"},
+                                 {"timestamp", (long long)time(nullptr)},
+                                 {"model", model_json(e, model_path)},
+                                 {"build", build_json()},
+                                 {"ctx", plan.eval_ctx},
+                                 {"user_ctx", plan.user_ctx},
+                                 {"stride", plan.stride},
+                                 {"chunks", plan.n_chunk},
+                                 {"add_bos", plan.add_bos},
+                                 {"bos_id", plan.bos_id},
+                                 {"token_count", plan.token_count},
+                                 {"chunk_rows", opt.chunk_rows},
+                                 {"topk", opt.topk},
+                                 {"max_tokens", opt.max_tokens},
+                                 {"corpus", opt.corpora}};
+            write_dump_line(initial_meta);
+
+            cmp_accum cmp;
+            size_t ref_cursor = 0;
+            long long count = 0;
+            double nll_sum = 0.0;
+            double nll2_sum = 0.0;
+            json chunks_detail = json::array();
+            for (int c = 0; c < plan.n_chunk; c++) {
+                const int start = llama_ppl::chunk_start(plan, c);
+                const std::vector<int> input = llama_ppl::chunk_input(plan, stream, c);
+                long long chunk_count = 0;
+                double chunk_nll = 0.0;
+                e.score_tokens(input, opt.chunk_rows, [&](int pos0, int nrows, const float * logits, int vocab) {
+                    for (int r = 0; r < nrows; r++) {
+                        const int j = pos0 + r;
+                        if (!llama_ppl::logit_row_selected(plan, j)) {
+                            continue;
+                        }
+                        const int target_index = start + j + 1;
+                        if (target_index < 0 || target_index >= (int)stream.size()) {
+                            throw std::runtime_error("llama-perplexity: target index out of stream range");
+                        }
+                        const int target = stream[(size_t)target_index];
+                        const score::row_stats st =
+                            score::analyze_row(logits + (size_t)r * (size_t)vocab, vocab, target, opt.topk);
+                        if (!std::isfinite(st.target_logprob)) {
+                            throw std::runtime_error("llama-perplexity: non-finite logprob at chunk "
+                                                     + std::to_string(c) + " row " + std::to_string(j));
+                        }
+                        const double v = -st.target_logprob;
+                        nll_sum += v;
+                        nll2_sum += v * v;
+                        count++;
+                        chunk_count++;
+                        chunk_nll += v;
+                        json row = {{"schema", "sycl-infer-score-v1"},
+                                    {"type", "position"},
+                                    {"protocol", "llama-perplexity"},
+                                    {"doc", 0},
+                                    {"id", corpus_path},
+                                    {"category", "default"},
+                                    {"window", c},
+                                    {"chunk", c},
+                                    {"chunk_start", start},
+                                    {"logits_row", j},
+                                    {"position", target_index},
+                                    {"token", target},
+                                    {"logprob", st.target_logprob},
+                                    {"top1", st.top1},
+                                    {"top1_logprob", st.top1_logprob},
+                                    {"top2_logprob", st.top2_logprob},
+                                    {"margin", st.margin},
+                                    {"topk", topk_json(st.topk)}};
+                        write_dump_line(row);
+                        if (ref.loaded) {
+                            apply_reference_row(cmp, ref, ref_cursor, st, target, 0, target_index);
+                        }
+                    }
+                });
+                chunks_detail.push_back({{"index", c},
+                                         {"start", start},
+                                         {"end", start + plan.eval_ctx},
+                                         {"first_logit", plan.first},
+                                         {"count", chunk_count},
+                                         {"nll", chunk_nll},
+                                         {"ppl_cumulative", std::exp(nll_sum / (double)count)}});
+            }
+            if (count == 0) {
+                throw std::runtime_error("llama-perplexity: no scored tokens");
+            }
+            const double mean = nll_sum / (double)count;
+            const double ppl = std::exp(mean);
+            const double uncertainty = llama_ppl::ppl_uncertainty(nll_sum, nll2_sum, count);
+            const uint64_t bytes = raw_bytes;
+            const double bpb = score::bpb_from_nll(nll_sum, bytes);
+
+            json docs_arr = json::array();
+            docs_arr.push_back({{"index", 0},
+                                {"id", corpus_path},
+                                {"category", "default"},
+                                {"tokens", (long long)plan.token_count},
+                                {"scored_tokens", count},
+                                {"bytes", (long long)bytes},
+                                {"nll", nll_sum},
+                                {"ppl", ppl},
+                                {"bpb", bpb}});
+            json cats = json::array();
+            cats.push_back({{"category", "default"},
+                            {"documents", 1},
+                            {"tokens", (long long)plan.token_count},
+                            {"scored_tokens", count},
+                            {"bytes", (long long)bytes},
+                            {"nll", nll_sum},
+                            {"ppl", ppl},
+                            {"bpb", bpb}});
+            const std::string bos_rule = plan.stride_mode ? "tokenized stream prepended with BOS once when add_bos; v2 "
+                                                            "forward runs the tokenized chunk input "
+                                                            "(matches llama.cpp v2 branch)"
+                                                          : "tokenized stream prepended with BOS once when add_bos; "
+                                                            "every chunk position 0 is replaced by BOS "
+                                                            "in the forward input";
+            const std::string window_rule =
+                plan.stride_mode
+                    ? "llama.cpp v2: chunk start i*stride, calc_chunk=user_ctx+stride/2, last stride tokens scored, "
+                      "fresh engine state per chunk"
+                    : "llama.cpp v1: chunk start i*ctx, logits rows ctx/2..ctx-2 predict tokens ctx/2+1..ctx-1, "
+                      "fresh engine state per chunk";
+            json llama_json = {{"protocol", "llama-perplexity"},
+                               {"ctx", plan.eval_ctx},
+                               {"user_ctx", plan.user_ctx},
+                               {"calc_chunk", plan.eval_ctx},
+                               {"stride", plan.stride},
+                               {"stride_mode", plan.stride_mode},
+                               {"chunks", plan.n_chunk},
+                               {"chunks_max", plan.n_chunk_max},
+                               {"chunks_limit", plan.chunks_limit},
+                               {"add_bos", plan.add_bos},
+                               {"bos_id", plan.bos_id},
+                               {"bos_prepended", add_bos ? 1 : 0},
+                               {"token_count", plan.token_count},
+                               {"text_tokens", (long long)text_tokens},
+                               {"first", plan.first},
+                               {"count_per_chunk", plan.count_per_chunk},
+                               {"count", count},
+                               {"scored_tokens", count},
+                               {"nll", nll_sum},
+                               {"nll2", nll2_sum},
+                               {"nll_mean", mean},
+                               {"ppl", ppl},
+                               {"ppl_std", uncertainty},
+                               {"uncertainty", uncertainty},
+                               {"chunks_detail", chunks_detail}};
+
+            json final_meta = {{"schema", "sycl-infer-score-v1"},
+                               {"type", "meta"},
+                               {"final", true},
+                               {"command", "perplexity"},
+                               {"protocol", "llama-perplexity"},
+                               {"timestamp", (long long)time(nullptr)},
+                               {"model", model_json(e, model_path)},
+                               {"build", build_json()},
+                               {"ctx", plan.eval_ctx},
+                               {"user_ctx", plan.user_ctx},
+                               {"stride", plan.stride},
+                               {"chunks", plan.n_chunk},
+                               {"add_bos", plan.add_bos},
+                               {"bos_id", plan.bos_id},
+                               {"chunk_rows", opt.chunk_rows},
+                               {"topk", opt.topk},
+                               {"max_tokens", opt.max_tokens},
+                               {"corpus_files", opt.corpora},
+                               {"documents", 1},
+                               {"tokens", (long long)plan.token_count},
+                               {"scored_tokens", count},
+                               {"nll", nll_sum},
+                               {"nll2", nll2_sum},
+                               {"ppl", ppl},
+                               {"ppl_std", uncertainty},
+                               {"uncertainty", uncertainty},
+                               {"bpb", bpb},
+                               {"total_bytes", (long long)bytes},
+                               {"llama_perplexity", llama_json}};
+            write_dump_line(final_meta);
+            if (flog.is_open()) {
+                flog.close();
+            }
+            if (ftop.is_open()) {
+                ftop.close();
+            }
+
+            json ref_json = nullptr;
+            if (ref.loaded) {
+                ref_json = finish_reference_json(ref, cmp, ref_cursor, nll_sum, ppl, bpb, count, bytes);
+            }
+            json doc = {{"schema", "sycl-infer-score-v1"},
+                        {"command", "perplexity"},
+                        {"timestamp", (long long)time(nullptr)},
+                        {"model", model_json(e, model_path)},
+                        {"build", build_json()},
+                        {"protocol", "llama-perplexity"},
+                        {"config",
+                         {{"protocol", "llama-perplexity"},
+                          {"ctx", plan.eval_ctx},
+                          {"user_ctx", plan.user_ctx},
+                          {"window", plan.eval_ctx},
+                          {"chunk_rows", opt.chunk_rows},
+                          {"topk", opt.topk},
+                          {"max_tokens", opt.max_tokens},
+                          {"ppl_stride", plan.stride},
+                          {"chunks", opt.chunks},
+                          {"add_bos", plan.add_bos},
+                          {"bos_id", plan.bos_id},
+                          {"bos_rule", bos_rule},
+                          {"window_rule", window_rule},
+                          {"env", env_pf_json()}}},
+                        {"corpus",
+                         {{"files", opt.corpora},
+                          {"documents", 1},
+                          {"tokens", (long long)plan.token_count},
+                          {"scored_tokens", count},
+                          {"bytes", (long long)bytes}}},
+                        {"overall",
+                         {{"documents", 1},
+                          {"tokens", (long long)plan.token_count},
+                          {"scored_tokens", count},
+                          {"bytes", (long long)bytes},
+                          {"nll", nll_sum},
+                          {"ppl", ppl},
+                          {"bpb", bpb},
+                          {"ppl_std", uncertainty},
+                          {"uncertainty", uncertainty}}},
+                        {"documents", docs_arr},
+                        {"categories", cats},
+                        {"llama_perplexity", llama_json},
+                        {"dumps",
+                         {{"logp", opt.dump_logp.empty() ? json(nullptr) : json(opt.dump_logp)},
+                          {"topk", opt.dump_topk.empty() ? json(nullptr) : json(opt.dump_topk)},
+                          {"topk_n", opt.topk}}},
+                        {"reference", ref_json}};
+            if (opt.json) {
+                printf("%s\n", dump_json(doc).c_str());
+                fflush(stdout);
+            } else {
+                print_table(stdout, doc);
+                fflush(stdout);
+            }
+            return 0;
         }
         std::vector<score_doc> docs = load_corpus(opt.corpora);
         const int ctx = e.max_seq;
@@ -621,59 +1060,7 @@ int run_perplexity(engine & e, const perplexity_options & opt, const std::string
                                         {"topk", topk_json(st.topk)}};
                             write_dump_line(row);
                             if (ref.loaded) {
-                                if (ref_cursor >= ref.rows.size()) {
-                                    cmp.token_mismatch++;
-                                    continue;
-                                }
-                                ref_row & rr = ref.rows[ref_cursor++];
-                                cmp.matched++;
-                                if (rr.token != target) {
-                                    cmp.token_mismatch++;
-                                }
-                                const double dlogp = st.target_logprob - rr.logprob;
-                                cmp.sum_abs += std::fabs(dlogp);
-                                cmp.sum_signed += dlogp;
-                                cmp.max_abs = std::max(cmp.max_abs, std::fabs(dlogp));
-                                if (rr.top1 < 0) {
-                                    rr.top1 = rr.topk.empty() ? -1 : rr.topk[0].id;
-                                }
-                                const bool flipped = st.top1 != rr.top1;
-                                if (!flipped) {
-                                    cmp.top1_agree++;
-                                } else {
-                                    cmp.flips++;
-                                    if (rr.has_margin && score::is_near_tie_margin(rr.margin)) {
-                                        cmp.flips_near++;
-                                    } else {
-                                        cmp.flips_conf++;
-                                    }
-                                    if (!cmp.have_div) {
-                                        cmp.have_div = true;
-                                        cmp.div_doc = d.index;
-                                        cmp.div_pos = abs_pos;
-                                        cmp.div_ref_top1 = rr.top1;
-                                        cmp.div_cand_top1 = st.top1;
-                                    }
-                                }
-                                if (rr.has_margin) {
-                                    if (score::is_near_tie_margin(rr.margin)) {
-                                        cmp.near_positions++;
-                                    } else {
-                                        cmp.conf_positions++;
-                                    }
-                                }
-                                if (!rr.topk.empty() && !st.topk.empty()) {
-                                    double kl = 0.0, js = 0.0;
-                                    if (score::topk_kl_js(st.topk, rr.topk, kl, js)) {
-                                        cmp.kl_sum += kl;
-                                        cmp.kl_max = std::max(cmp.kl_max, kl);
-                                        cmp.js_sum += js;
-                                        cmp.js_max = std::max(cmp.js_max, js);
-                                        cmp.kl_positions++;
-                                    }
-                                }
-                                cmp.ref_nll += -rr.logprob;
-                                cmp.ref_nll_rows++;
+                                apply_reference_row(cmp, ref, ref_cursor, st, target, d.index, abs_pos);
                             }
                         }
                     });
@@ -749,69 +1136,8 @@ int run_perplexity(engine & e, const perplexity_options & opt, const std::string
 
         json ref_json = nullptr;
         if (ref.loaded) {
-            long long unused = (long long)(ref.rows.size() - std::min(ref.rows.size(), ref_cursor));
-            const double ref_nll = cmp.ref_nll_rows > 0 ? cmp.ref_nll : ref.nll;
-            const long long ref_scored = cmp.ref_nll_rows > 0 ? cmp.ref_nll_rows : ref.scored;
-            const double cand_nll = overall.nll;
-            const double ref_ppl = ref_scored > 0 ? score::ppl_from_nll(ref_nll, (uint64_t)ref_scored) : 0.0;
-            const uint64_t ref_bytes = ref.has_meta_bytes ? ref.bytes : overall.bytes;
-            const double ref_bpb = score::bpb_from_nll(ref_nll, ref_bytes);
-            const double cand_bpb = overall.bpb();
-            const double matched_d = cmp.matched > 0 ? (double)cmp.matched : 1.0;
-            json j = {
-                {"path", ref.path},
-                {"matched", cmp.matched},
-                {"token_mismatch", cmp.token_mismatch},
-                {"reference_unused_rows", unused},
-                {"mean_abs_dlogp", cmp.matched ? cmp.sum_abs / matched_d : 0.0},
-                {"max_abs_dlogp", cmp.max_abs},
-                {"mean_dlogp", cmp.matched ? cmp.sum_signed / matched_d : 0.0},
-                {"top1_agreement", cmp.matched ? (double)cmp.top1_agree / matched_d : 0.0},
-                {"flips", cmp.flips},
-                {"flips_near_tie", cmp.flips_near},
-                {"flips_confident", cmp.flips_conf},
-                {"near_tie_positions", cmp.near_positions},
-                {"confident_positions", cmp.conf_positions},
-                {"near_tie_flip_rate", cmp.near_positions ? (double)cmp.flips_near / (double)cmp.near_positions : 0.0},
-                {"confident_flip_rate", cmp.conf_positions ? (double)cmp.flips_conf / (double)cmp.conf_positions : 0.0},
-                {"candidate",
-                 {{"nll", cand_nll},
-                  {"ppl", overall.ppl()},
-                  {"bpb", cand_bpb},
-                  {"scored_tokens", (long long)overall.scored},
-                  {"bytes", (long long)overall.bytes}}},
-                {"reference",
-                 {{"nll", ref_nll},
-                  {"ppl", ref_ppl},
-                  {"bpb", ref_bpb},
-                  {"scored_tokens", ref_scored},
-                  {"bytes", (long long)ref_bytes}}}};
-            j["nll_delta"] = cand_nll - ref_nll;
-            j["ppl_delta"] = overall.ppl() - ref_ppl;
-            j["bpb_delta"] = cand_bpb - ref_bpb;
-            if (ref.has_meta_bytes && ref.bytes != overall.bytes) {
-                j["bytes_mismatch"] = true;
-            }
-            if (cmp.kl_positions > 0) {
-                j["topk_kl"] = {{"mean", cmp.kl_sum / (double)cmp.kl_positions},
-                                {"max", cmp.kl_max},
-                                {"positions", cmp.kl_positions}};
-                j["topk_js"] = {{"mean", cmp.js_sum / (double)cmp.kl_positions},
-                                {"max", cmp.js_max},
-                                {"positions", cmp.kl_positions}};
-            } else {
-                j["topk_kl"] = nullptr;
-                j["topk_js"] = nullptr;
-            }
-            if (cmp.have_div) {
-                j["first_divergence"] = {{"doc", cmp.div_doc},
-                                         {"position", cmp.div_pos},
-                                         {"reference_top1", cmp.div_ref_top1},
-                                         {"candidate_top1", cmp.div_cand_top1}};
-            } else {
-                j["first_divergence"] = nullptr;
-            }
-            ref_json = std::move(j);
+            ref_json = finish_reference_json(ref, cmp, ref_cursor, overall.nll, overall.ppl(), overall.bpb(),
+                                             (long long)overall.scored, overall.bytes);
         }
         json doc = {{"schema", "sycl-infer-score-v1"},
                     {"command", "perplexity"},

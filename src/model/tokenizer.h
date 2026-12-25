@@ -33,6 +33,9 @@ struct tokenizer {
     int eos_id = -1; // <|im_end|>
     int eot_id = -1; // <|endoftext|>
     int pad_id = -1;
+    int bos_id = -1;
+    bool add_bos = false;
+    bool add_eos = false;
     int im_start_id = -1, im_end_id = -1, think_id = -1, endthink_id = -1;
 
     void load(const gguf_file & f);

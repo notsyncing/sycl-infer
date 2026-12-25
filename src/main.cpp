@@ -239,6 +239,12 @@ static void usage(const char * prog) {
             "  --dump-logp <file>           JSONL per-position token id + target logprob (+top-k)\n"
             "  --dump-topk <file>           JSONL top-k/all-position dump usable as --reference\n"
             "  --reference <file>           candidate-vs-reference comparison dump\n"
+            "  --protocol <name>            document (default) or llama-perplexity (alias\n"
+            "                               --llama-perplexity); llama protocol is a single raw\n"
+            "                               text file with llama.cpp v1/v2 chunk selection\n"
+            "  --ppl-stride N               llama-perplexity v2 stride (>0 selects v2; effective\n"
+            "                               eval ctx = --ctx + N/2, last N tokens scored/chunk)\n"
+            "  --chunks N                   max chunks (default -1 = all)\n"
             "\n"
             "prefix cache (three LRU tiers; lookups promote, evictions demote\n"
             "VRAM -> RAM -> disk -> dropped):\n"
@@ -382,6 +388,9 @@ int main(int argc, char ** argv) {
     int chunk_rows = 32;
     int score_topk = 20;
     std::string dump_logp, dump_topk, reference;
+    std::string protocol_text = "document";
+    int ppl_stride = 0;
+    int ppl_chunks = -1;
 
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
@@ -476,6 +485,14 @@ int main(int argc, char ** argv) {
             dump_topk = next();
         } else if (a == "--reference") {
             reference = next();
+        } else if (a == "--protocol") {
+            protocol_text = next();
+        } else if (a == "--llama-perplexity") {
+            protocol_text = "llama-perplexity";
+        } else if (a == "--ppl-stride") {
+            ppl_stride = atoi(next().c_str());
+        } else if (a == "--chunks") {
+            ppl_chunks = atoi(next().c_str());
         } else if (a == "--temp") {
             temp = (float)atof(next().c_str());
             sampling_set |= kSampTemperature;
@@ -732,6 +749,32 @@ int main(int argc, char ** argv) {
         ppl_opt.dump_logp = dump_logp;
         ppl_opt.dump_topk = dump_topk;
         ppl_opt.reference = reference;
+        if (protocol_text == "default" || protocol_text == "docs") {
+            ppl_opt.protocol = "document";
+        } else if (protocol_text == "llama") {
+            ppl_opt.protocol = "llama-perplexity";
+        } else {
+            ppl_opt.protocol = protocol_text;
+        }
+        if (ppl_opt.protocol != "document" && ppl_opt.protocol != "llama-perplexity") {
+            si::logf("error: unknown --protocol '%s' (expected document or llama-perplexity)\n",
+                     protocol_text.c_str());
+            return 1;
+        }
+        if (ppl_opt.protocol == "document" && (ppl_stride != 0 || ppl_chunks != -1)) {
+            si::logf("error: --ppl-stride/--chunks require --protocol llama-perplexity\n");
+            return 1;
+        }
+        if (ppl_stride < 0) {
+            si::logf("error: --ppl-stride must be >= 0\n");
+            return 1;
+        }
+        if (ppl_chunks == 0 || ppl_chunks < -1) {
+            si::logf("error: --chunks must be >= 1 or -1 (all)\n");
+            return 1;
+        }
+        ppl_opt.ppl_stride = ppl_stride;
+        ppl_opt.chunks = ppl_chunks;
         if (ppl_opt.max_tokens < 0) {
             si::logf("error: --max-tokens must be >= 0 for perplexity\n");
             return 1;
@@ -753,7 +796,16 @@ int main(int argc, char ** argv) {
 
     const bool ctx_auto = ctx <= 0;
     if (ctx_auto) {
-        ctx = kDefaultCtx;
+        ctx = (cmd == "perplexity" && ppl_opt.protocol == "llama-perplexity") ? 512 : kDefaultCtx;
+    }
+    if (cmd == "perplexity") {
+        ppl_opt.user_ctx = ctx;
+        ppl_opt.ctx = ctx;
+        if (ppl_opt.protocol == "llama-perplexity" && ppl_opt.ppl_stride > 0) {
+            const int eval_ctx = ctx + ppl_opt.ppl_stride / 2;
+            ctx = eval_ctx;
+            ppl_opt.ctx = eval_ctx;
+        }
     }
 
     try {

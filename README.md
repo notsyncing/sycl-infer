@@ -146,13 +146,24 @@ cmake --build build-router-only -j
     --corpus corpus.jsonl --chunk-rows 32 --dump-logp ref.jsonl --json
 ./build/sycl-infer --model /path/to/model.gguf --ctx 4096 perplexity \
     --corpus corpus.jsonl --reference ref.jsonl --json
+
+# llama.cpp llama-perplexity protocol (single raw file, v1 or --ppl-stride v2,
+# --chunks N, GGUF add_bos metadata / -f trailing-newline semantics)
+./build/sycl-infer --model /path/to/model.gguf --ctx 2048 perplexity \
+    --protocol llama-perplexity --corpus wiki.test.raw --chunks 8 --json
+./build/sycl-infer --model /path/to/model.gguf --ctx 2048 perplexity \
+    --llama-perplexity --corpus wiki.test.raw --ppl-stride 512 --chunks 8 --json
 ```
 
 `bench` fails cleanly on unsupported cells (depth <= tg, ctx too small, N > max-slots) and
 reports model/quant/git/AOT/KV/PC/prompt-hash/GPU-memory metadata. `perplexity` windows are
 non-overlapping `--ctx` windows with fresh engine state reset per window; the first token of
-every window is context-only (no automatic BOS). See [Design 29](docs/design/29-bench-score.md)
-for schemas, formulas, dump formats and the top-k KL/JS definition.
+every window is context-only (no automatic BOS). `--protocol llama-perplexity` (alias
+`--llama-perplexity`) matches llama.cpp `llama-perplexity`: single raw file, one trailing newline
+stripped like `-f`, BOS from GGUF metadata, `floor(N/ctx)` chunks, second-half scoring, uncertainty,
+`--chunks`, and `--ppl-stride` v2 (adjusted eval ctx `ctx+stride/2`, last stride tokens/chunk).
+See [Design 29](docs/design/29-bench-score.md) for schemas, formulas, dump formats and the
+top-k KL/JS definition.
 
 Common flags:
 

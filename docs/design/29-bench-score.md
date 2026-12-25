@@ -119,7 +119,11 @@ Illustrative truncated sample（远程 smoke，非性能表数字）：
    `score_head_hidden(d_xnorm, chunk, pos)`；model-owned qwen4exp 走 `arch_ops::score_prefill`
    调 `q4_prefill_text`。scoring 激活时 q4 强制关闭 head_single（HC 最终 mixer 覆盖所有行）、
    强制串行（PP gate 新增 `reason::scoring`，不走两阶段 pipeline）；正常 prefill/decode/MTP/PC
-   路径在 scoring 关闭时没有任何变化。
+   路径在 scoring 关闭时没有任何变化（`score_active_` 仅由 `engine::score_tokens` 在锁内临时
+   置位）。注意：大窗口多 chunk 的 GPU oneDNN 路径在不同进程间可能有极小浮点漂移
+   （实测同命令重复 dump 在 2048-token chunk 上偶发 max|Δlogp| ~0.1–0.4、top-1 相同、
+   PPL 变化 <0.01%）；小窗口/单 chunk 可逐位复现。因此 reference 对比应固定模型、协议、
+   chunk/stride/chunks，并把对比阈值按后端数值噪声理解。
 4. `score_head_hidden` 每 `band_rows`（1..64，默认 32）行做一次 LM head：优先 oneDNN int8/w4 head
    store（按 host key 与 `wkey` 依次尝试），否则逐行 `gemv_group` 回退；每个 band D2H 到 pinned
    host 缓冲后回调，回调消费完即可丢弃，峰值显存为 `band_rows * vocab * 4`（band<=32 复用
@@ -143,6 +147,9 @@ top1/top2/margin、top-k，tie 按 id 升序）、`topk_kl_js`、`split_windows`
 | `--dump-logp <file>` | JSONL；写 meta 头/尾与每个计分位置的完整 row（含 top-k） |
 | `--dump-topk <file>`（别名 `--dump-topk-file`） | 同 schema 的 JSONL（可与 logp 不同文件；不能与 `--dump-logp` 同路径） |
 | `--reference <file>` | 读入一个 dump（`--dump-logp` 或 `--dump-topk` 产生）逐位置对比；同一次 run 生成的 dump 可复用给多个 candidate |
+| `--protocol <name>`（别名 `--llama-perplexity`） | `document`（默认，行为/JSON 与既有完全一致）或 `llama-perplexity`（llama.cpp v1/v2 协议，见 §2.6） |
+| `--ppl-stride N` | 仅 `llama-perplexity`：`N>0` 选 llama.cpp v2；有效 eval ctx = `--ctx + N/2`，每 chunk 评最后 N 个 token |
+| `--chunks N` | 仅 `llama-perplexity`：最多 N 个 chunk（默认 -1 = 全部） |
 | `--json` | stdout 输出 `sycl-infer-score-v1` JSON（失败时 JSON error） |
 
 Dump JSONL 每行：`{"schema":"sycl-infer-score-v1","type":"meta","final":false,...}` 配置头；
@@ -170,6 +177,51 @@ total_bytes`。`--reference` 只依赖 position 行与可选 meta totals；缺 t
   `flips_confident`、`flips_near_tie/confident` 为各自桶内 flip 数与 rate；
 * `first_divergence`：第一个 top1 id 改变的位置 `{doc,position,reference_top1,candidate_top1}`；
   没有则为 null。
+
+### 2.6 `--protocol llama-perplexity`（与 llama.cpp `llama-perplexity` 对齐）
+
+默认 `document` 协议完全不变。`--protocol llama-perplexity`（或 `--llama-perplexity`）复刻
+llama.cpp `tools/perplexity/perplexity.cpp` 的 v1（无/0 stride）与 v2（stride>0）：
+
+* **语料**：仅接受**单个** raw 文本 `--corpus <file>`；多个 corpus 或 `.jsonl`/`.ndjson` 报错。
+  读取原始字节后按 llama.cpp `-f/--file` 的语义**去掉恰好一个尾随 `'\n'`**（`strip_llama_prompt_newline`），
+  再无分段地 tokenize（`parse_special=true`）。`--max-tokens >0` 可在 stream 级别截断（默认 0，不截断）。
+* **tokenizer/BOS**：使用 GGUF tokenizer 元数据 `tokenizer.ggml.add_bos_token`（缺失时遵循
+  llama.cpp 默认：`tokenizer.ggml.model=llama` 或若干 pre 类型为 true，否则 false）与
+  `tokenizer.ggml.bos_token_id`（缺失时 BPE/gpt2 默认 11，其余 1）。`add_bos=true` 时在整条
+  token stream 开头**加一次 BOS**（等同 `common_tokenize(..., add_special=true)`）。`add_eos=true`
+  在 llama.cpp perplexity 中会断言失败，故本协议明确报错。
+* **v1（stride=0）**：要求 `N_tokens >= 2*ctx`，否则干净报错（同 llama.cpp）。`n_chunk_max =
+  floor(N_tokens / ctx)`，`n_chunk = chunks<0 ? n_chunk_max : min(chunks, n_chunk_max)`。
+  每个 chunk：`start=i*ctx`；准备 `cal_chunk=ctx` 的 forward 输入；若 `add_bos` 把输入 position 0
+  替换为 BOS（llama.cpp v1 语义；chunk 0 的 stream[0] 已是 BOS 时等价）；`score_tokens` 调用会
+  重置全部引擎状态/KV/递推态后预填；只取 logits 行 `ctx/2 .. ctx-2`（`first=ctx/2`），目标为
+  原 stream 的 `start + j + 1`，即每 chunk 计 `ctx - first - 1` 个 token。`NLL`/PPL 按这些位置
+  累加；`uncertainty = PPL * sqrt((mean(v^2)-mean(v)^2)/(count-1))`，`v=-log p(target)`（与
+  llama.cpp "Final estimate: PPL = X +/- Y" 公式一致）。
+* **v2（stride>0）**：`eval_ctx = ctx + stride/2`（llama.cpp main 的 context 调整；engine
+  `max_seq` 自动提升到该值），要求 `N_tokens >= 2*eval_ctx` 且 `stride < eval_ctx`。
+  `n_chunk_max = ceil((N_tokens - eval_ctx)/stride)`；`start=i*stride`；只取 logits 行
+  `eval_ctx-stride-1 .. eval_ctx-2`，评最后 `stride` 个 token。forward 输入保持 tokenized
+  chunk 原样（匹配 llama.cpp v2 分支：其 host 侧 BOS 替换发生在 decode 之后，不影响 logits）。
+* **输出**：JSON 顶层仍为 `sycl-infer-score-v1`，新增 `"protocol":"llama-perplexity"` 与
+  `"llama_perplexity": {user_ctx, ctx, calc_chunk, stride, stride_mode, chunks, chunks_max,
+  chunks_limit, add_bos, bos_id, bos_prepended, token_count, text_tokens, first, count_per_chunk,
+  count, scored_tokens, nll, nll2, nll_mean, ppl, ppl_std, uncertainty, chunks_detail[...]}`；
+  `overall` 也带 `ppl_std/uncertainty`；`documents`/`categories` 为单条 raw file 记录。
+  表格首行打印 `protocol=llama-perplexity ... ppl=%.4f +/- %.5f`。默认 `--ctx` 在 llama 协议下
+  为 512（同 llama-perplexity），显式 `--ctx`/`PF_CTX` 覆盖。
+* **dump/reference**：`--dump-logp`/`--dump-topk` 每行额外带 `chunk/chunk_start/logits_row`，
+  `position` 是原 stream 的绝对目标索引（v2 重叠窗口下同 position 可出现多次，按输出顺序对齐；
+  因此 reference 应使用同协议、同 stride/chunks 的 dump）；`--reference` 对比、KL/JS/flips/
+  首分歧继续工作。
+* **对比实测（远程 Qwen3.5-0.8B-Q4_K_M，wiki.test.raw 1,290,590 bytes，SHA256
+  `173c87a53759e0201f33e0ccf978e510c2042d7f2cb78229d9a50d79b9e7dd08`，tokens=297194）**：
+  v1 `-c 2048 -b 2048 --chunks 8` llama `13.7975 ± 0.45551` vs 本工具 `13.7543 ± 0.45357`
+  （ΔPPL −0.0432，count 8184、chunks 8/145 一致）；v2 `--ppl-stride 512 --chunks 8`
+  llama `20.3036`（calc_ctx 2304，count 4096、chunks 8/576）vs 本工具
+  `20.2266 ± 0.95644`（ΔPPL −0.0770）。token 数、BOS/add_bos、chunk 选择、count 与
+  llama header token 逐 token 一致；剩余 PPL 差异来自不同后端量化 GEMM 的数值误差。
 
 ### 2.5 JSON schema (`sycl-infer-score-v1`)
 

@@ -95,6 +95,24 @@ void tokenizer::load(const gguf_file & f) {
             pad_id = -1;
         }
     }
+    const std::string * tmodel_ptr = f.get_str("tokenizer.ggml.model");
+    const std::string tokenizer_model = tmodel_ptr ? *tmodel_ptr : std::string();
+    add_bos = false;
+    if (const gguf_kv * v = f.meta("tokenizer.ggml.add_bos_token")) {
+        add_bos = v->as_u32() != 0;
+    } else if (tokenizer_model == "llama" || pre == "tekken" || pre == "pixtral" || pre == "tekken-num3" ||
+               pre == "chameleon" || pre == "nemotron-3.5-embed") {
+        add_bos = true;
+    }
+    add_eos = false;
+    if (const gguf_kv * v = f.meta("tokenizer.ggml.add_eos_token")) {
+        add_eos = v->as_u32() != 0;
+    }
+    const uint32_t default_bos = tokenizer_model == "gpt2" ? 11u : 1u;
+    bos_id = (int)f.get_u32("tokenizer.ggml.bos_token_id", default_bos);
+    if (bos_id < 0 || bos_id >= n_vocab) {
+        bos_id = -1;
+    }
     im_start_id = tid("<|im_start|>");
     im_end_id = tid("<|im_end|>");
     think_id = tid("<think>");
