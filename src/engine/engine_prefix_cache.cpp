@@ -1201,7 +1201,7 @@ void engine::pc_release_pending(int tag) {
 // independent.  `target` names the step_info the forward will read (the q4
 // pipeline has two parity buffers).
 void engine::pc_capture_begin(int slot, const std::vector<int> & toks, int tok_off, int pos0, int n,
-                              bool single_boundary, int tag, step_info * target) {
+                              bool single_boundary, int tag, step_info * target, int grid_multi) {
     (void)tok_off; // kept for callers that pass a chunk base; hashes are absolute
     step_info * inf = target ? target : (pf_info_ ? pf_info_ : d_info);
     auto & pending = pc_pending_group(tag);
@@ -1301,7 +1301,10 @@ void engine::pc_capture_begin(int slot, const std::vector<int> & toks, int tok_o
         // address as `tok_off + (b-1-first)*kBlockSize` for every caller.
         const int32_t * tk = toks.data() + (size_t)(b - 1) * kBlockSize;
         chain = pc_hash_block(chain, tk);
-        if (single_boundary && b != cap_b) {
+        if (single_boundary && grid_multi == 0 && b != cap_b) {
+            continue;
+        }
+        if (grid_multi > 0 && ((b * kBlockSize) % grid_multi) != 0) {
             continue;
         }
         const int ni = pc_find(chain, tk);

@@ -716,6 +716,19 @@ void engine::q4_alloc() {
                     sb.ids = (int32_t *)dev_alloc_on(d, (size_t)sup_cfg * (size_t)hp.n_expert_used * sizeof(int32_t));
                     sb.batch_active = (int32_t *)dev_alloc_on(d, 2 * (size_t)(hp.n_expert + 2) * sizeof(int32_t));
                     sb.batch_nact = (int32_t *)dev_alloc_on(d, 2 * sizeof(int32_t));
+                    const int R_rows = kMaxB * kMaxT;
+                    const int max_sub = (sup_cfg + R_rows - 1) / R_rows + 1;
+                    const int off_stride = ((hp.n_expert + 1 + 3) / 4) * 4;
+                    sb.max_sub = max_sub;
+                    sb.sub_tok_xq = (int8_t *)dev_alloc_on(
+                        d, (size_t)max_sub * (size_t)R_rows * (size_t)hp.n_embd * sizeof(int8_t));
+                    sb.sub_tok_asa = (uint16_t *)dev_alloc_on(
+                        d, (size_t)max_sub * (size_t)R_rows * (size_t)(hp.n_embd / 32) * sizeof(uint16_t));
+                    sb.sub_tok_xs = (float *)dev_alloc_on(
+                        d, (size_t)max_sub * (size_t)R_rows * (size_t)(hp.n_embd / 32) * sizeof(float));
+                    sb.sub_off = (int32_t *)dev_alloc_on(d, (size_t)max_sub * (size_t)off_stride * sizeof(int32_t));
+                    sb.sub_pair = (int32_t *)dev_alloc_on(
+                        d, (size_t)max_sub * (size_t)R_rows * (size_t)hp.n_expert_used * sizeof(int32_t));
                 } catch (...) {
                     ok = false;
                 }
@@ -749,6 +762,11 @@ void engine::q4_alloc() {
                     if (sb.ids) sycl::free(sb.ids, qd);
                     if (sb.batch_active) sycl::free(sb.batch_active, qd);
                     if (sb.batch_nact) sycl::free(sb.batch_nact, qd);
+                    if (sb.sub_tok_xq) sycl::free(sb.sub_tok_xq, qd);
+                    if (sb.sub_tok_asa) sycl::free(sb.sub_tok_asa, qd);
+                    if (sb.sub_tok_xs) sycl::free(sb.sub_tok_xs, qd);
+                    if (sb.sub_off) sycl::free(sb.sub_off, qd);
+                    if (sb.sub_pair) sycl::free(sb.sub_pair, qd);
                 }
                 if (q4x_.q4_super_ids_) {
                     sycl::free(q4x_.q4_super_ids_, q);
@@ -1384,17 +1402,43 @@ void engine::q4_pc_finalize(const step_info & info, int end_pos) {
     if (st < 0 || (size_t)st >= q4x_.q4_pc_qsa_.size()) {
         return;
     }
+    const bool pcdbg = si::env::flag("PF_Q4_PCDBG");
+    auto dsum = [](const float * p, size_t n) {
+        double s = 0.0;
+        for (size_t i = 0; i < n; i += 17) {
+            s += (double)p[i];
+        }
+        return s;
+    };
     if (q4x_.q4_ple_hist_ && (size_t)st < q4x_.q4_pc_ple_.size() && !q4x_.q4_pc_ple_[(size_t)st].valid) {
+        if (pcdbg) si::logf("[q4pcd] finalize st=%d end=%d PLE INVALID\n", st, end_pos);
         return;
     }
     qwen4exp_state::q4_pc_qsa_state & s = q4x_.q4_pc_qsa_[(size_t)st];
-    if ((int)s.pool.size() < attn_layers() || (int)s.ring.size() < attn_layers()) {
+    int nempty = 0;
+    for (int a = 0; a < attn_layers(); a++) {
+        if (a >= (int)s.pool.size() || a >= (int)s.ring.size() || s.pool[(size_t)a].empty()
+            || s.ring[(size_t)a].empty()) {
+            nempty++;
+        }
+    }
+    if (nempty || (int)s.pool.size() < attn_layers() || (int)s.ring.size() < attn_layers()) {
+        if (pcdbg) si::logf("[q4pcd] finalize st=%d end=%d QSA INVALID nempty=%d sizes=%zu/%zu\n", st, end_pos,
+                             nempty, s.pool.size(), s.ring.size());
         return;
     }
-    for (int a = 0; a < attn_layers(); a++) {
-        if (s.pool[(size_t)a].empty() || s.ring[(size_t)a].empty()) {
-            return;
+    if (pcdbg) {
+        const float * gs = d_pc_states + (size_t)st * pc_state_floats;
+        const qwen4exp_state::q4_pc_ple_state & pl = q4x_.q4_pc_ple_[(size_t)st];
+        double psum = 0, qs = 0, qr = 0;
+        if (pl.valid) for (size_t i = 0; i < pl.hist.size(); i += 17) psum += pl.hist[i];
+        for (int a = 0; a < attn_layers(); a++) {
+            qs += dsum(s.pool[(size_t)a].data(), s.pool[(size_t)a].size());
+            qr += dsum(s.ring[(size_t)a].data(), s.ring[(size_t)a].size());
         }
+        si::logf("[q4pcd] finalize st=%d end=%d PLE valid=%d nhist=%d psum=%.6g first=%.6g | QSA poolsum=%.6g ringsum=%.6g npo0=%zu | GDN sum=%.6g\n",
+                st, end_pos, (int)pl.valid, pl.nhist, psum, pl.valid && !pl.hist.empty() ? pl.hist[0] : 0.f, qs, qr,
+                s.pool[0].size(), dsum(gs, std::min(pc_state_floats, (size_t)4096)));
     }
     s.valid = true;
 }
@@ -1426,6 +1470,22 @@ void engine::q4_pc_restore(int slot, int st, int depth_blocks) {
                 q4x_.q4_ple_prev_[(size_t)slot * 8 + j] = q4_hp(m.hp).ple_eos;
             }
         }
+    }
+    const bool pcdbg = si::env::flag("PF_Q4_PCDBG");
+    if (pcdbg) {
+        double ps = 0.0;
+        if (st >= 0 && (size_t)st < q4x_.q4_pc_ple_.size() && q4x_.q4_pc_ple_[(size_t)st].valid) {
+            const auto & hv = q4x_.q4_pc_ple_[(size_t)st].hist;
+            for (size_t i = 0; i < hv.size(); i += 17) ps += (double)hv[i];
+        }
+        const float * gs = st >= 0 ? d_pc_states + (size_t)st * pc_state_floats : nullptr;
+        double gsum = 0.0;
+        if (gs) for (size_t i = 0; i < std::min(pc_state_floats, (size_t)4096); i += 17) gsum += gs[i];
+        si::logf("[q4pcd] restore st=%d depth=%d PLE psum=%.6g first=%.6g | GDN sum=%.6g\n", st, depth_blocks, ps,
+                (st >= 0 && q4x_.q4_pc_ple_[(size_t)st].valid && !q4x_.q4_pc_ple_[(size_t)st].hist.empty())
+                        ? q4x_.q4_pc_ple_[(size_t)st].hist[0]
+                        : 0.f,
+                gsum);
     }
     if (!q4x_.qsa.on) {
         return;
@@ -1472,6 +1532,16 @@ void engine::q4_pc_restore(int slot, int st, int depth_blocks) {
                 q4x_.qsa.cache[(size_t)a][(size_t)slot].reset();
             }
         }
+    }
+    if (pcdbg && st >= 0 && (size_t)st < q4x_.q4_pc_qsa_.size() && q4x_.q4_pc_qsa_[(size_t)st].valid) {
+        const auto & qs = q4x_.q4_pc_qsa_[(size_t)st];
+        double ps = 0, rs = 0;
+        for (int a = 0; a < (int)qs.pool.size(); a++) {
+            for (size_t i = 0; i < qs.pool[(size_t)a].size(); i += 17) ps += (double)qs.pool[(size_t)a][i];
+            for (size_t i = 0; i < qs.ring[(size_t)a].size(); i += 17) rs += (double)qs.ring[(size_t)a][i];
+        }
+        si::logf("[q4pcd] restore QSA valid=1 poolsum=%.6g ringsum=%.6g npo0=%zu\n", ps, rs,
+                qs.pool.empty() ? (size_t)0 : qs.pool[0].size());
     }
     // The main K/V needs no restore: the host attention reads the restored
     // paged blocks and the device attention gathers from them.  Only the
@@ -1626,7 +1696,13 @@ void engine::q4_prefill_common(const std::vector<int> & toks, int slot, int n, i
         const char * why = "";
         const int sup_S = q4x_.q4_super_S_;
         if (mm) { super_ok = false; why = "multimodal"; }
-        else if (pc_enabled) { super_ok = false; why = "prefix-cache"; }
+        else if (pc_enabled) {
+            const int grid = pc_chunk_tokens();
+            const bool tracking = slot >= 0 && slot < state_slots_ && pc_slot_[slot].tracking;
+            if (tracking && (!d_pc_states || grid <= 0 || grid != R || (start % grid) != 0)) {
+                super_ok = false; why = "prefix-cache grid";
+            }
+        }
         else if (cap_res_on) { super_ok = false; why = "residual-capture"; }
         else if (q4x_.q4_verify_on_ || (mtp.mtp_on && !(mp_ && mp_->spec.mtp_owned)) || draft_requested_
                  || q4_mtp_enabled(*this)) { super_ok = false; why = "mtp/verify"; }
@@ -1680,17 +1756,63 @@ void engine::q4_prefill_common(const std::vector<int> & toks, int slot, int n, i
                     break;
                 }
                 int total = std::min(sup_S, n - done);
-                total = (total / kMaxT) * kMaxT;
                 if (total <= R_sup) {
                     break; // one sub-batch: no upload amortization; existing path handles it
                 }
+                // PC-on: capture the 1024-grid sub-batch boundaries inside this
+                // super chunk (the layer-major pass snapshots state exactly when
+                // each layer finishes the sub-batch ending at that boundary).
+                bool sup_pc = false;
+                std::vector<int> pc_targets;
+                if (pc_enabled && slot >= 0 && slot < state_slots_ && pc_slot_[slot].tracking) {
+                    const int grid = pc_chunk_tokens();
+                    if (d_pc_states && grid > 0 && grid == R && ((start + done) % grid) == 0) {
+                        const int chunk_start = start + done;
+                        const int last_b = ((chunk_start + total) / grid);
+                        const int first_b = chunk_start / grid + 1;
+                        const int total_b = (start + n) / grid;
+                        int keep_from = first_b;
+                        if (pc_max_states > 0) {
+                            const int min_b = total_b - pc_max_states + 1;
+                            if (min_b > keep_from) {
+                                keep_from = min_b;
+                            }
+                        }
+                        if (last_b >= keep_from && keep_from >= first_b) {
+                            const int pos0 = (keep_from - 1) * grid;
+                            pc_capture_begin(slot, toks, pos0, pos0, last_b * grid - pos0, /*single_boundary=*/true,
+                                             -1, d_info, grid);
+                            if (d_info->pc_active) {
+                                sup_pc = true;
+                                for (int b = keep_from; b <= last_b; b++) {
+                                    pc_targets.push_back(b * grid);
+                                }
+                            }
+                        }
+                    }
+                }
+                q4x_.q4_super_pc_active_ = sup_pc;
                 q4_super_run(toks, slot, n, start + done, total, watch);
                 if (q4x_.q4_super_cancelled_) {
+                    q4x_.q4_super_pc_active_ = false;
+                    if (sup_pc) {
+                        pc_release_pending(-1);
+                    }
                     if (watch) {
                         watch->done.store(start + done, std::memory_order_relaxed);
                     }
                     return;
                 }
+                if (sup_pc) {
+                    step_info pc_inf = *d_info;
+                    pc_inf.pc_active = 1;
+                    for (int B : pc_targets) {
+                        q4_pc_finalize(pc_inf, B);
+                    }
+                    pc_commit_chunk(start + done + total, &pc_inf, -1);
+                    d_info->pc_active = 0;
+                }
+                q4x_.q4_super_pc_active_ = false;
                 done += total;
                 if (watch) {
                     watch->done.store(start + done, std::memory_order_relaxed);
@@ -2205,6 +2327,7 @@ void engine::q4_super_moe_layer(int il, int dev, int n_sub, size_t & pf_upb, int
         return;
     }
     auto & sd = q4x_.q4_super_[(size_t)dev];
+    const bool use_sacc = si::env::i32("PF_Q4_PF_SUPER_SACC", 1) != 0 && sd.sacc != nullptr;
     const int S_take = q4x_.q4_super_S_take_;
     qd.memset(sd.routed, 0, (size_t)S_take * (size_t)n_embd * sizeof(float));
 
@@ -2250,6 +2373,13 @@ void engine::q4_super_moe_layer(int il, int dev, int n_sub, size_t & pf_upb, int
     // device array and the slot map selects the batch (the kernels skip
     // slot_map < 0), so there is no per-batch host staging hazard.
     qd.memcpy(sd.ids, q4x_.q4_super_ids_, (size_t)S_take * (size_t)k * sizeof(int32_t));
+    const int R_rows = kMaxB * kMaxT;
+    const int off_stride = ((E + 1 + 3) / 4) * 4;
+    const int ne32 = n_embd / 32;
+    if (n_sub > sd.max_sub) {
+        si::logf("[q4pfs] super n_sub=%d exceeds cached buffers max_sub=%d\n", n_sub, sd.max_sub);
+        return;
+    }
     std::vector<int> bstart, bend;
     {
         // Double-buffer the bank slots: batch i uses one half, batch i+1's
@@ -2316,8 +2446,25 @@ void engine::q4_super_moe_layer(int il, int dev, int n_sub, size_t & pf_upb, int
 
     sycl::event uev = enqueue_upload(0);
     pf_batches += (int)nb;
-    std::vector<sycl::event> cdone(nb);
     moe_act & A = moe_as_[(size_t)dev];
+    // Build each sub-batch's CSR and token-activation quantization exactly
+    // once per layer; every expert batch reuses the cached off/pair + xq/asa/xs
+    // and only the compact batch expert list varies.
+    for (int b = 0; b < n_sub; b++) {
+        const int off = q4x_.q4_super_off_[(size_t)b];
+        const int len = q4x_.q4_super_len_[(size_t)b];
+        const int np = len * k;
+        const int32_t * ids = sd.ids + (size_t)off * (size_t)k;
+        const float * mixed = sd.mixed + (size_t)off * (size_t)n_embd;
+        int8_t * tq = sd.sub_tok_xq + (size_t)b * (size_t)R_rows * (size_t)n_embd;
+        uint16_t * ta = sd.sub_tok_asa + (size_t)b * (size_t)R_rows * (size_t)ne32;
+        float * tx = sd.sub_tok_xs + (size_t)b * (size_t)R_rows * (size_t)ne32;
+        int32_t * toff = sd.sub_off + (size_t)b * (size_t)off_stride;
+        int32_t * tpair = sd.sub_pair + (size_t)b * (size_t)R_rows * (size_t)k;
+        moe_csr_build_actq_launch(qd, ids, np, E, toff, A.cur, A.active, A.nact, tpair, mixed, n_embd, len, n_embd,
+                                  tq, ta, tx);
+    }
+    std::vector<sycl::event> cdone(nb);
     for (size_t bi = 0; bi < nb; bi++) {
         if (have_upq) {
             uev.wait();
@@ -2326,19 +2473,19 @@ void engine::q4_super_moe_layer(int il, int dev, int n_sub, size_t & pf_upb, int
         }
         const int set = (int)(bi & 1);
         int32_t * smp = set ? bank->sm2 : bank->sm;
-        // Each sub-batch builds its CSR from the layer's device ids; the slot
-        // map (one of the two halves) makes kernels skip experts not in this
-        // batch.  Gates exclude full-store down paths that ignore the slot map.
+        // Cached per-sub-batch CSR + token activation; the slot map (one of
+        // the two halves) makes kernels skip experts not in this batch.
         for (int b = 0; b < n_sub; b++) {
             const int off = q4x_.q4_super_off_[(size_t)b];
             const int len = q4x_.q4_super_len_[(size_t)b];
             const int np = len * k;
             const int32_t * ids = sd.ids + (size_t)off * (size_t)k;
             const float * mixed = sd.mixed + (size_t)off * (size_t)n_embd;
-            moe_csr_build_actq_launch(qd, ids, np, E, A.off, A.cur, A.active, A.nact, A.pair, mixed,
-                                      n_embd, len, n_embd, A.xq, A.asa, A.xs);
-            qd.memset(A.acc, 0, (size_t)np * (size_t)n_embd * sizeof(float));
-            qd.memcpy(A.wts, sd.wts + (size_t)off * (size_t)k, (size_t)np * sizeof(float));
+            int8_t * tq = sd.sub_tok_xq + (size_t)b * (size_t)R_rows * (size_t)n_embd;
+            uint16_t * ta = sd.sub_tok_asa + (size_t)b * (size_t)R_rows * (size_t)ne32;
+            float * tx = sd.sub_tok_xs + (size_t)b * (size_t)R_rows * (size_t)ne32;
+            const int32_t * toff = sd.sub_off + (size_t)b * (size_t)off_stride;
+            const int32_t * tpair = sd.sub_pair + (size_t)b * (size_t)R_rows * (size_t)k;
 
             q4_expert_ctx ectx;
             ectx.q = &qd;
@@ -2356,15 +2503,21 @@ void engine::q4_super_moe_layer(int il, int dev, int n_sub, size_t & pf_upb, int
             ectx.moe = &L.moe;
             ectx.mixed = mixed;
             ectx.ids_out = ids;
-            ectx.A.xq = A.xq;
-            ectx.A.asa = A.asa;
-            ectx.A.xs = A.xs;
+            ectx.A.xq = tq;
+            ectx.A.asa = ta;
+            ectx.A.xs = tx;
             ectx.A.h = A.h;
             ectx.A.gu = A.gu;
-            ectx.A.acc = A.acc;
+            if (use_sacc) {
+                ectx.A.acc = sd.sacc + (size_t)off * (size_t)k * (size_t)n_embd;
+                ectx.acc_zeroed = true;
+            } else {
+                ectx.A.acc = A.acc;
+                qd.memset(A.acc, 0, (size_t)np * (size_t)n_embd * sizeof(float));
+            }
             ectx.A.ids = A.ids;
-            ectx.A.off = A.off;
-            ectx.A.pair = A.pair;
+            ectx.A.off = toff;
+            ectx.A.pair = tpair;
             ectx.A.active = sd.batch_active + (set ? (E + 2) : 0);
             ectx.A.nact = sd.batch_nact + set;
             ectx.A.csr_xq = A.csr_xq;
@@ -2389,10 +2542,19 @@ void engine::q4_super_moe_layer(int il, int dev, int n_sub, size_t & pf_upb, int
             ectx.down_from_h = down_f32;
             if (!gate_up_quantized && !down_f32) {
                 moe_actq_launch(qd, A.h, n_ff_exp, np, n_ff_exp, A.xq, A.asa, A.xs);
+                ectx.A.xq = A.xq;
+                ectx.A.asa = A.asa;
+                ectx.A.xs = A.xs;
+            } else if (!gate_up_in_csr && !gate_up_quantized) {
+                ectx.A.xq = A.xq;
+                ectx.A.asa = A.asa;
+                ectx.A.xs = A.xs;
             }
             q4_moe_down(ectx, plan, smp);
-            moe_reduce_launch(qd, A.acc, A.wts, k, len, n_embd, n_embd,
-                              sd.routed + (size_t)off * (size_t)n_embd, n_embd);
+            if (!use_sacc) {
+                moe_reduce_launch(qd, A.acc, sd.wts + (size_t)off * (size_t)k, k, len, n_embd, n_embd,
+                                  sd.routed + (size_t)off * (size_t)n_embd, n_embd);
+            }
         }
         cdone[bi] = qd.ext_oneapi_submit_barrier();
         if (bi + 1 < nb) {
@@ -2400,6 +2562,17 @@ void engine::q4_super_moe_layer(int il, int dev, int n_sub, size_t & pf_upb, int
                 cdone[bi - 1].wait();
             }
             uev = enqueue_upload(bi + 1);
+        }
+    }
+    // Each sub-batch's pair outputs were written exactly once across all
+    // expert batches; reduce in the baseline j order once per sub-batch.
+    if (use_sacc) {
+        for (int b = 0; b < n_sub; b++) {
+            const int off = q4x_.q4_super_off_[(size_t)b];
+            const int len = q4x_.q4_super_len_[(size_t)b];
+            moe_reduce_launch(qd, sd.sacc + (size_t)off * (size_t)k * (size_t)n_embd,
+                              sd.wts + (size_t)off * (size_t)k, k, len, n_embd, n_embd,
+                              sd.routed + (size_t)off * (size_t)n_embd, n_embd);
         }
     }
     qd.wait();
@@ -2443,7 +2616,16 @@ void engine::q4_super_run(const std::vector<int> & toks, int slot, int n, int st
     int rem = total;
     int off = 0;
     while (rem > 0) {
-        const int len = std::min(R_rows, rem);
+        int len;
+        if (rem >= kMaxT) {
+            const int full = (rem / kMaxT) * kMaxT;
+            len = std::min(R_rows, full);
+            if (len <= 0) {
+                len = rem;
+            }
+        } else {
+            len = rem; // mode-1 tail sub-batch (< kMaxT)
+        }
         q4x_.q4_super_off_.push_back(off);
         q4x_.q4_super_len_.push_back(len);
         off += len;
@@ -2464,36 +2646,87 @@ void engine::q4_super_run(const std::vector<int> & toks, int slot, int n, int st
         }
     } guard{q4x_};
 
-    auto fill_inf = [&](int b) {
+    auto fill_inf = [&](int b, bool for_pre = false) {
         step_info * inf = d_info;
         const int o = q4x_.q4_super_off_[(size_t)b];
         const int len = q4x_.q4_super_len_[(size_t)b];
-        const int nrows = len / kMaxT;
-        inf->n_rows = nrows;
-        inf->tpb = kMaxT;
-        inf->n_real = kMaxT;
-        inf->pc_active = 0;
+        inf->pc_active = (for_pre && q4x_.q4_super_pc_active_) ? 1 : 0;
         inf->mtp_dt = 0;
         inf->mtp_dry = 0;
         inf->mrope_on = 0;
         inf->img_embd = nullptr;
-        for (int r = 0; r < nrows; r++) {
-            inf->n_real_row[r] = kMaxT;
-            inf->pos[r] = start + o + r * kMaxT;
-            inf->slot[r] = slot;
-            inf->active[r] = 1;
+        if (len < kMaxT) {
+            // mode-1 tail: one row of len (< kMaxT) real tokens.
+            inf->n_rows = 1;
+            inf->tpb = kMaxT;
+            inf->n_real = len;
+            inf->n_real_row[0] = len;
+            inf->pos[0] = start + o;
+            inf->slot[0] = slot;
+            inf->active[0] = 1;
             for (int t = 0; t < kMaxT; t++) {
-                inf->tokens[r * kMaxT + t] = toks[(size_t)start + o + r * kMaxT + t];
+                inf->tokens[t] = t < len ? toks[(size_t)start + o + t] : 0;
             }
-        }
-        for (int r = nrows; r < kMaxB; r++) {
-            inf->n_real_row[r] = 0;
-            inf->active[r] = 0;
-            inf->pos[r] = 0;
-            inf->slot[r] = slot;
+            for (int r = 1; r < kMaxB; r++) {
+                inf->n_real_row[r] = 0;
+                inf->active[r] = 0;
+                inf->pos[r] = 0;
+                inf->slot[r] = slot;
+            }
+        } else {
+            const int nrows = len / kMaxT;
+            inf->n_rows = nrows;
+            inf->tpb = kMaxT;
+            inf->n_real = kMaxT;
+            for (int r = 0; r < nrows; r++) {
+                inf->n_real_row[r] = kMaxT;
+                inf->pos[r] = start + o + r * kMaxT;
+                inf->slot[r] = slot;
+                inf->active[r] = 1;
+                for (int t = 0; t < kMaxT; t++) {
+                    inf->tokens[r * kMaxT + t] = toks[(size_t)start + o + r * kMaxT + t];
+                }
+            }
+            for (int r = nrows; r < kMaxB; r++) {
+                inf->n_real_row[r] = 0;
+                inf->active[r] = 0;
+                inf->pos[r] = 0;
+                inf->slot[r] = slot;
+            }
         }
     };
 
+    // Allocate the per-sub-batch accumulator for this chunk size lazily (so
+    // the bank sizing at startup does not see it and a short prompt does not
+    // pay for an 8K buffer).
+    const bool use_sacc = si::env::i32("PF_Q4_PF_SUPER_SACC", 1) != 0;
+    const size_t sacc_need = use_sacc ? (size_t)total * (size_t)k * (size_t)n_embd : 0;
+    for (int d = 0; d < (int)q4x_.q4_super_.size(); d++) {
+        auto & sb = q4x_.q4_super_[(size_t)d];
+        if (!sb.res || !use_sacc) {
+            continue;
+        }
+        if (sb.sacc && sb.sacc_n >= sacc_need) {
+            continue;
+        }
+        if (sb.sacc) {
+            sycl::free(sb.sacc, dev_queue(d));
+            sb.sacc = nullptr;
+            sb.sacc_n = 0;
+        }
+        try {
+            sb.sacc = (float *)dev_alloc_on(d, sacc_need * sizeof(float));
+            sb.sacc_n = sb.sacc ? sacc_need : 0;
+        } catch (...) {
+            sb.sacc = nullptr;
+            sb.sacc_n = 0;
+        }
+        if (!sb.sacc) {
+            si::logf("[q4pfs] super sacc allocation failed for %zu rows on dev %d\n", (size_t)total * (size_t)k, d);
+            q4x_.q4_super_cancelled_ = true;
+            return;
+        }
+    }
     const bool upstat = si::env::flag("PF_Q4_UPSTAT");
     const double up_c0 = upstat ? q4x_.q4_up_copy_ms_ : 0.0;
     const double up_e0 = upstat ? q4x_.q4_up_enq_ms_ : 0.0;
@@ -2511,7 +2744,8 @@ void engine::q4_super_run(const std::vector<int> & toks, int slot, int n, int st
         fill_inf(b);
         q4x_.q4_super_phase_ = 0;
         q4x_.q4_super_sub_ = b;
-        q4_forward_impl(2, q4x_.q4_super_len_[(size_t)b], false, -1, 0, d_info);
+        const int slen = q4x_.q4_super_len_[(size_t)b];
+        q4_forward_impl(slen < kMaxT ? 1 : 2, slen, false, -1, 0, d_info);
         const int o = q4x_.q4_super_off_[(size_t)b];
         const int len = q4x_.q4_super_len_[(size_t)b];
         dev_queue(0).memcpy(q4x_.q4_super_[0].res + (size_t)o * (size_t)hc_dim, q4x_.q4b_[0].res,
@@ -2544,14 +2778,14 @@ void engine::q4_super_run(const std::vector<int> & toks, int slot, int n, int st
 
         // Pre-FFN/router for every sub-batch (in token order).
         for (int b = 0; b < nsub; b++) {
-            fill_inf(b);
+            fill_inf(b, true);
             q4x_.q4_super_sub_ = b;
             const int o = q4x_.q4_super_off_[(size_t)b];
             const int len = q4x_.q4_super_len_[(size_t)b];
             dev_queue(dev).memcpy(q4x_.q4b_[(size_t)dev].res, sd.res + (size_t)o * (size_t)hc_dim,
                                   (size_t)len * (size_t)hc_dim * sizeof(float));
             q4x_.q4_super_phase_ = 1;
-            q4_forward_impl(2, len, false, -1, 0, d_info);
+            q4_forward_impl(len < kMaxT ? 1 : 2, len, false, -1, 0, d_info);
         }
 
         // Expert-major routed MoE over all sub-batches: upload each active
@@ -2580,8 +2814,8 @@ void engine::q4_super_run(const std::vector<int> & toks, int slot, int n, int st
             dev_queue(dev).memcpy(bb.block, sd.routed + (size_t)o * (size_t)n_embd,
                                   (size_t)len * (size_t)n_embd * sizeof(float));
             q4x_.q4_super_phase_ = 2;
-            const bool last = last_chunk && (b == nsub - 1);
-            q4_forward_impl(2, len, last, -1, 0, d_info);
+            const bool last = last_chunk && (b == nsub - 1) && (q4x_.q4_super_il_ == hp.n_layer - 1);
+            q4_forward_impl(len < kMaxT ? 1 : 2, len, last, -1, 0, d_info);
             dev_queue(dev).memcpy(sd.res + (size_t)o * (size_t)hc_dim, bb.res,
                                   (size_t)len * (size_t)hc_dim * sizeof(float));
         }
@@ -2883,6 +3117,15 @@ void engine::q4_forward_impl(int mode, int n_tok, bool with_head, int pp_stage, 
                 si::logf("[q4] L%-2d   stream%d rms=%.6g\n", q4_il, s, std::sqrt(q / (double)per));
             }
         }
+    };
+    auto sdbg1 = [&](const char * tag, int d, const float * p, size_t n) {
+        if (!si::env::flag("PF_Q4_SDBG")) return;
+        std::vector<float> h(n);
+        to_host(d, h.data(), p, n * sizeof(float));
+        double ss = 0, sm = 0;
+        for (size_t i = 0; i < n; i++) { ss += (double)h[i] * h[i]; sm += (double)h[i] * (double)((int)(i & 4095) - 2048); }
+        si::logf("[q4s] L%-2d n=%-4d %-8s rms=%.7g sum=%.7g first=%.6g\n", q4_il, n_tok, tag,
+                std::sqrt(ss / (double)n), sm, h[0]);
     };
     auto tok_of = [&](int i) -> int32_t {
         // step_info::tokens is flat for a prefill (row*kMaxT + t) and one entry
@@ -4670,8 +4913,13 @@ void engine::q4_forward_impl(int mode, int n_tok, bool with_head, int pp_stage, 
                 from_host(dev, b.block, q4x_.q4_host_out_, (size_t)n_tok * n_embd * sizeof(float));
             }
             dbg_stats("ffn_out", dev, b.block, (size_t)n_tok * n_embd, 0);
+            sdbg1("precomb", dev, b.block, (size_t)n_tok * (size_t)n_embd);
+            sdbg1("precomb_m", dev, b.mixed, (size_t)n_tok * (size_t)n_embd);
+            sdbg1("prein", dev, b.inj, (size_t)n_tok * (size_t)hc);
+            sdbg1("preres", dev, b.res, (size_t)n_tok * (size_t)hc_dim);
             hc_combine(dev, b.inj, ph_hf, nullptr, nullptr);
             dbg_stats("l_last", dev, b.res, (size_t)n_tok * hc_dim, hc);
+            sdbg1("postres", dev, b.res, (size_t)n_tok * (size_t)hc_dim);
             continue;
         }
         const float * hc_inj_f32_a =
@@ -7398,8 +7646,12 @@ void engine::q4_forward_impl(int mode, int n_tok, bool with_head, int pp_stage, 
         // already performs its own copy, so the only thing this line ever did
         // correctly was duplicate it.
         dbg_stats("ffn_out", dev, b.block, (size_t)n_tok * n_embd, 0);
+        sdbg1("precomb", dev, b.block, (size_t)n_tok * (size_t)n_embd);
+        sdbg1("precomb_m", dev, b.mixed, (size_t)n_tok * (size_t)n_embd);
+        sdbg1("preres", dev, b.res, (size_t)n_tok * (size_t)hc_dim);
         hc_combine(dev, inj2, ph_hf, nullptr, nullptr);
         dbg_stats("l_last", dev, b.res, (size_t)n_tok * hc_dim, hc);
+        sdbg1("postres", dev, b.res, (size_t)n_tok * (size_t)hc_dim);
         if (q4time) {
             t_moe += now_ms() - tm0;
         }

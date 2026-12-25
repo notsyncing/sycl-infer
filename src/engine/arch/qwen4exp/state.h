@@ -112,6 +112,19 @@ struct qwen4exp_state {
         int32_t * ids = nullptr; // device mirror of the layer's routing ids
         int32_t * batch_active = nullptr; // compact per-batch expert list
         int32_t * batch_nact = nullptr;
+        // Per-sub-batch CSR + token-activation cache, built once per layer and
+        // reused across all expert batches (np row scale stays at 1024 tokens).
+        int max_sub = 0;
+        int8_t * sub_tok_xq = nullptr;
+        uint16_t * sub_tok_asa = nullptr;
+        float * sub_tok_xs = nullptr;
+        int32_t * sub_off = nullptr;
+        int32_t * sub_pair = nullptr;
+        // Lazy per-sub-batch expert output accumulator (total_tokens * k rows),
+        // so each sub-batch is reduced once in the same j order as the chunk
+        // path: exact baseline arithmetic and PC cold/warm parity.
+        float * sacc = nullptr;
+        size_t sacc_n = 0;
     };
     std::vector<q4_super_bufs> q4_super_;
     int32_t * q4_super_ids_ = nullptr; // host pinned [S * n_expert_used]
@@ -127,6 +140,7 @@ struct qwen4exp_state {
     uint64_t q4_super_subbatches_ = 0;
     uint64_t q4_super_layers_done_ = 0;
     bool q4_super_cancelled_ = false;
+    bool q4_super_pc_active_ = false;
     // MTP prompt prefill residual capture (q4_prefill_text_capture): when set,
     // every chunk copies its final HC residual rows to this host buffer at
     // [absolute token][hc_dim].  The old chunked path read q4b_[0].res, which

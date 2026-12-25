@@ -1392,7 +1392,8 @@ struct engine {
     // snapshots, pc_commit links them to the cache nodes afterwards.
     // `tok_off` is where token position `pos0` lives in `toks`.
     void pc_capture_begin(int slot, const std::vector<int> & toks, int tok_off, int pos0, int n,
-                          bool single_boundary = false, int tag = -1, step_info * target = nullptr);
+                          bool single_boundary = false, int tag = -1, step_info * target = nullptr,
+                          int grid_multi = 0);
     // register the blocks of the just-prefilled prompt [0, done) as cache nodes
     // and attach the checkpoint slots captured by the forward.  `tag` selects
     // the reservation group (default -1; PF_Q4_PP uses 0/1 for the two chunk

@@ -333,16 +333,39 @@ and routed reduction accumulation is per batch (a documented near-tie
 difference from the single-reduction chunk path).
 
 Staging costs `S * (hc_dim + 2*n_embd + k + hc + k)` floats per card (~240
-MiB/card at S=4096, ~480 MiB/card at S=8192) and is allocated before bank
-sizing so the bank clamp sees it.  Gates: no prefix cache, no MTP/verify, no
-residual capture/MM, no diagnostics/ablations, no `d_i8` full down store, and
-no unsupported bank; anything outside falls back to the existing serial/PP
-path unchanged, and with the flag off no super buffers are allocated.  The
-prefix cache is not captured by this path: with `PF_PREFIX_CACHE` on the
-driver logs one fallback line and runs the existing chunked path (PC-off A/B
-is the measurement mode for the structural experiment).  Cancel is checked at
-layer boundaries and mid-super cancellation returns without advancing the
-prefill cursor.
+MiB/card at S=4096, ~480 MiB/card at S=8192) plus per-sub-batch CSR/activation
+cache (`max_sub * (1024*n_embd + 1024*n_embd/32*2 + 1024*n_embd/32*4 +
+(E+1)*4 + 1024*k*4)` bytes, ~16 MiB at S=4096 / ~28 MiB at S=8192), allocated
+before bank sizing so the bank clamp sees them.  The remaining `< kMaxT` tail
+is folded into the super chunk as a mode-1 sub-batch, so prompt1k/4k have no
+separate tail upload and the final layer's head runs once on the last token.
+Each sub-batch's CSR and token-activation quantization are built once per
+layer and reused across all expert batches (previously rebuilt per batch); the
+routed output accumulator is a lazy per-sub-batch buffer (`total_tokens * k *
+n_embd` floats, ~146 MiB/card for 1k, 430 MiB/card for 4k, 800 MiB/card for a
+full 8K chunk) allocated after the bank, so each sub-batch is reduced once in
+the baseline `j = 0..k-1` order with no per-batch memset or reduce;
+`PF_Q4_PF_SUPER_SACC=0` restores the old per-batch shared-`A.acc` path for A/B.
+
+Gates: MTP/verify, residual capture/MM, diagnostics/ablations, `d_i8`
+full-store down, unsupported bank, or a non-grid-aligned prefix start fall
+back to the existing serial/PP path unchanged; with the flag off no super
+buffers are allocated.  Prefix cache: when tracking is active and the chunk
+grid equals `R=1024` and `start % grid == 0`, `pc_capture_begin(grid_multi)`
+takes checkpoints at every 1024-token sub-batch boundary inside the super
+chunk (bounded by `pc_max_states`) and commits at the chunk end; every layer's
+GDN/conv snapshot, PLE history and QSA pool/ring are captured when that
+layer finishes the sub-batch ending at the boundary.  `q4_pc_finalize` and
+`q4_pc_restore` checks (PLE/QSA/GDN checksums) show the checkpoint state is
+restored exactly, and warm resume from a 1024 boundary works (one request hit
+1024 cached tokens and ran the 400-token suffix).  Limitation: the greedy
+stream is not bit-identical between cold super and warm chunk replay because
+the cold super layer-major MoE accumulation order and router near-ties differ
+from the normal chunk path (observed top-1 flips when baseline top1-top2
+margin is <~2; the 4k confident `17/4` answer is unchanged).  Exact PC stream
+parity would need a canonical expert accumulation order across both paths.
+Cancel is checked at layer boundaries and mid-super cancellation returns
+without advancing the prefill cursor.
 
 ### 4.3 Routed-expert prefill
 
@@ -1302,7 +1325,8 @@ meaningful value reads the raw env with a `-1` sentinel.
 | `PF_Q4_PF_PIPE=0` / `PF_Q4_PF_ONEPASS=1` / `PF_Q4_PF_WMIN=N` | on / off / profile | two-pass prefill prefetch and batching controls |
 | `PF_PREFIX_CACHE=0` / `PF_Q4_PF_STATS=1` | on / off | disable prefix cache / prefill stats |
 | `PF_Q4_PP=0/1` (unset auto) / `PF_Q4_PP_CHUNK=N` | auto / 1024 | two-stage PP pipeline (unset auto when gates pass; 0 serial; 1 force; 512 only PC off) |
-| `PF_Q4_PF_SUPER=N` | 0 (off) | experimental layer-major super-chunk up to N tokens (partial-bank 3.8 geometry; PC-on falls back) |
+| `PF_Q4_PF_SUPER=N` | 0 (off) | experimental layer-major super-chunk up to N tokens (partial-bank 3.8 geometry; PC-on captures 1024-grid checkpoints) |
+| `PF_Q4_PF_SUPER_SACC=0` | 1 | A/B only: old per-batch shared-acc zero+reduce instead of the lazy per-sub-batch accumulator |
 | `PF_Q4_HEAD_LOGITS=1` | off | diagnostic: print top-5 prefill head logits (near-tie/margin checks) |
 | `PF_Q4_DN_I8=0` / `PF_Q4_DN_I8_RESERVE_MB=N` / `PF_Q4_MTP_MEM_RESERVE_MB=N` | on / 512 / 1800 | Q5_K/Q6_K down predecoded int8 store and VRAM reserves |
 | `PF_Q4_SH_REUSE=0` / `PF_Q4_CSR_ACTQ_FUSE=0` / `PF_Q4_DOWN_F32=0` | on | shared-prefill activation reuse, fused CSR+actq, fused down quantize+AP pack |
