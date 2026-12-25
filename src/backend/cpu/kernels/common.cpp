@@ -1632,6 +1632,315 @@ __attribute__((target("avx512f,avx512bw,avx512vl,avx512vnni,fma"))) float qgemv_
     return 0.f;
 }
 
+// Decode one IQ2/IQ3/MXFP4 weight row into the compact multi-token cache.  The
+// 64-value chunk layout matches qgemv_vnni_row's dpbusd lane order exactly:
+// signed int8 grid values (64 bytes), 16 int32 correction lanes
+// (-128 * sum of each 4-byte lane's signed weights, so dpbusd against unsigned
+// x+128 activations yields sum(x*w) directly without a per-row sign flip), and
+// four fp32 scales applied to four 16-value lanes.  IQ2_XS/IQ2_S use their two
+// half-group scales per 32 values; the other formats repeat their 32-value
+// scale into both halves.  One decode per weight row is amortised over every
+// token of the expert, so a P>=3 prefill never re-decodes a weight tile per
+// token tile.
+__attribute__((target("avx512f,avx512bw,avx512vl,avx512dq,avx512vnni"), always_inline)) inline void vnni_store_chunk(
+    uint8_t * dst, int32_t * corr_out, int c, __m512i wu, uint64_t sm) {
+    const __m512i zero_i = _mm512_setzero_si512();
+    const __m512i sw = _mm512_mask_sub_epi8(wu, (__mmask64)sm, zero_i, wu);
+    _mm512_storeu_si512((void *)(dst + (size_t)c * 64), sw);
+    const __m512i sum = _mm512_dpbusd_epi32(zero_i, _mm512_set1_epi8(1), sw);
+    _mm512_storeu_si512((void *)(corr_out + (size_t)c * 16),
+                        _mm512_mullo_epi32(sum, _mm512_set1_epi32(-128)));
+}
+
+__attribute__((target("avx512f,avx512bw,avx512vl,avx512dq,avx512vnni"))) void qgemv_vnni_decode_avx512(
+    uint32_t type, const char * wrow, int K, uint8_t * dst) {
+    int32_t * corr_out = (int32_t *)(dst + vnni_corr_off(K));
+    float * scale_out = (float *)(dst + vnni_scale_off(K));
+    const int nblocks = K / 256;
+    if (type == 16) {
+        const block_iq2_xxs * blk = (const block_iq2_xxs *)wrow;
+        for (int b = 0; b < nblocks; b++) {
+            const float d = ggml_half_to_float(blk[b].d);
+            const uint8_t * qs = (const uint8_t *)blk[b].qs;
+            for (int ibp = 0; ibp < 4; ibp++) {
+                uint64_t sm = 0;
+                float db[2];
+                uint32_t qidx[2];
+                for (int j = 0; j < 2; j++) {
+                    const int ib = 2 * ibp + j;
+                    const uint8_t * base = qs + ib * 8;
+                    uint32_t aux1;
+                    std::memcpy(&aux1, base + 4, 4);
+                    std::memcpy(&qidx[j], base, 4);
+                    db[j] = d * (0.5f + (float)(aux1 >> 28)) * 0.25f;
+                    for (int l = 0; l < 4; l++) {
+                        const int gi = 4 * j + l;
+                        const uint8_t sg = ksigns_iq2xs[(aux1 >> (7 * l)) & 127u];
+                        sm |= (uint64_t)sg << (8 * gi);
+                    }
+                }
+                const uint64_t idx8 = (uint64_t)qidx[0] | ((uint64_t)qidx[1] << 32);
+                const __m512i idx = _mm512_cvtepu8_epi64(_mm_cvtsi64_si128((long long)idx8));
+                const __m512i wu = _mm512_i64gather_epi64(idx, iq2xxs_grid, 8);
+                const int c = b * 4 + ibp;
+                vnni_store_chunk(dst, corr_out, c, wu, sm);
+                scale_out[c * 4 + 0] = db[0];
+                scale_out[c * 4 + 1] = db[0];
+                scale_out[c * 4 + 2] = db[1];
+                scale_out[c * 4 + 3] = db[1];
+            }
+        }
+        return;
+    }
+    if (type == 18) {
+        const block_iq3_xxs * blk = (const block_iq3_xxs *)wrow;
+        for (int b = 0; b < nblocks; b++) {
+            const float d = ggml_half_to_float(blk[b].d);
+            const uint8_t * qs = blk[b].qs;
+            const uint8_t * ss = qs + 64;
+            for (int ibp = 0; ibp < 4; ibp++) {
+                uint64_t sm = 0;
+                float db[2];
+                for (int j = 0; j < 2; j++) {
+                    const int ib = 2 * ibp + j;
+                    uint32_t aux;
+                    std::memcpy(&aux, ss + ib * 4, 4);
+                    db[j] = d * (0.5f + (float)(aux >> 28)) * 0.5f;
+                    for (int l = 0; l < 4; l++) {
+                        const uint8_t sg = ksigns_iq2xs[(aux >> (7 * l)) & 127u];
+                        sm |= (uint64_t)sg << (8 * (4 * j + l));
+                    }
+                }
+                const __m128i qbytes = _mm_loadu_si128((const __m128i *)(qs + ibp * 16));
+                const __m512i idx = _mm512_cvtepu8_epi32(qbytes);
+                const __m512i wu = _mm512_i32gather_epi32(idx, iq3xxs_grid, 4);
+                const int c = b * 4 + ibp;
+                vnni_store_chunk(dst, corr_out, c, wu, sm);
+                scale_out[c * 4 + 0] = db[0];
+                scale_out[c * 4 + 1] = db[0];
+                scale_out[c * 4 + 2] = db[1];
+                scale_out[c * 4 + 3] = db[1];
+            }
+        }
+        return;
+    }
+    if (type == 21) {
+        const block_iq3_s * blk = (const block_iq3_s *)wrow;
+        for (int b = 0; b < nblocks; b++) {
+            const float d = ggml_half_to_float(blk[b].d);
+            const uint8_t * qs = blk[b].qs;
+            const uint8_t * qh = blk[b].qh;
+            const uint8_t * signs = blk[b].signs;
+            for (int p = 0; p < 4; p++) {
+                uint64_t sm;
+                std::memcpy(&sm, signs + p * 8, 8);
+                const float db1 = d * (1.f + 2.f * (float)(blk[b].scales[p] & 0xf));
+                const float db2 = d * (1.f + 2.f * (float)(blk[b].scales[p] >> 4));
+                const __m128i qbytes = _mm_loadu_si128((const __m128i *)(qs + p * 16));
+                __m512i idx = _mm512_cvtepu8_epi32(qbytes);
+                const __mmask16 hi = (__mmask16)((uint16_t)qh[p * 2] | ((uint16_t)qh[p * 2 + 1] << 8));
+                idx = _mm512_mask_or_epi32(idx, hi, idx, _mm512_set1_epi32(256));
+                const __m512i wu = _mm512_i32gather_epi32(idx, iq3s_grid, 4);
+                const int c = b * 4 + p;
+                vnni_store_chunk(dst, corr_out, c, wu, sm);
+                scale_out[c * 4 + 0] = db1;
+                scale_out[c * 4 + 1] = db1;
+                scale_out[c * 4 + 2] = db2;
+                scale_out[c * 4 + 3] = db2;
+            }
+        }
+        return;
+    }
+    if (type == 17) {
+        const block_iq2_xs * blk = (const block_iq2_xs *)wrow;
+        for (int b = 0; b < nblocks; b++) {
+            const float d = ggml_half_to_float(blk[b].d);
+            const uint16_t * qs = blk[b].qs;
+            for (int ibp = 0; ibp < 4; ibp++) {
+                const __m128i qv = _mm_loadu_si128((const __m128i *)(qs + 8 * ibp));
+                const __m128i gidx = _mm_and_si128(qv, _mm_set1_epi16(0x1ff));
+                const __m512i idx = _mm512_cvtepu16_epi64(gidx);
+                const __m512i wu = _mm512_i64gather_epi64(idx, iq2xs_grid, 8);
+                uint64_t sm = 0;
+                for (int j = 0; j < 8; j++) {
+                    const uint16_t q = qs[8 * ibp + j];
+                    const uint8_t sg = ksigns_iq2xs[q >> 9];
+                    sm |= (uint64_t)sg << (8 * j);
+                }
+                const int ib0 = 2 * ibp, ib1 = ib0 + 1;
+                const float db0a = d * (0.5f + (float)(blk[b].scales[ib0] & 0xf)) * 0.25f;
+                const float db1a = d * (0.5f + (float)(blk[b].scales[ib0] >> 4)) * 0.25f;
+                const float db0b = d * (0.5f + (float)(blk[b].scales[ib1] & 0xf)) * 0.25f;
+                const float db1b = d * (0.5f + (float)(blk[b].scales[ib1] >> 4)) * 0.25f;
+                const int c = b * 4 + ibp;
+                vnni_store_chunk(dst, corr_out, c, wu, sm);
+                scale_out[c * 4 + 0] = db0a;
+                scale_out[c * 4 + 1] = db1a;
+                scale_out[c * 4 + 2] = db0b;
+                scale_out[c * 4 + 3] = db1b;
+            }
+        }
+        return;
+    }
+    if (type == 22) {
+        const block_iq2_s * blk = (const block_iq2_s *)wrow;
+        for (int b = 0; b < nblocks; b++) {
+            const float d = ggml_half_to_float(blk[b].d);
+            const uint8_t * qs = blk[b].qs;
+            for (int ibp = 0; ibp < 4; ibp++) {
+                const uint8_t * q = qs + ibp * 8;
+                uint64_t idx8[8];
+                for (int j = 0; j < 2; j++) {
+                    const int ib = 2 * ibp + j;
+                    const uint8_t qhb = blk[b].qh[ib];
+                    for (int l = 0; l < 4; l++) {
+                        idx8[4 * j + l] = (uint64_t)q[4 * j + l] |
+                                          (uint64_t)((qhb << (8 - 2 * l)) & 0x300);
+                    }
+                }
+                const __m512i idx = _mm512_loadu_si512((const void *)idx8);
+                const __m512i wu = _mm512_i64gather_epi64(idx, iq2s_grid, 8);
+                uint64_t sm;
+                std::memcpy(&sm, qs + 32 + ibp * 8, 8);
+                const int ib0 = 2 * ibp, ib1 = ib0 + 1;
+                const float db0a = d * (0.5f + (float)(blk[b].scales[ib0] & 0xf)) * 0.25f;
+                const float db1a = d * (0.5f + (float)(blk[b].scales[ib0] >> 4)) * 0.25f;
+                const float db0b = d * (0.5f + (float)(blk[b].scales[ib1] & 0xf)) * 0.25f;
+                const float db1b = d * (0.5f + (float)(blk[b].scales[ib1] >> 4)) * 0.25f;
+                const int c = b * 4 + ibp;
+                vnni_store_chunk(dst, corr_out, c, wu, sm);
+                scale_out[c * 4 + 0] = db0a;
+                scale_out[c * 4 + 1] = db1a;
+                scale_out[c * 4 + 2] = db0b;
+                scale_out[c * 4 + 3] = db1b;
+            }
+        }
+        return;
+    }
+    if (type == 39) {
+        static const uint8_t magtab_s[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, 1, 2, 3, 4, 6, 8, 12};
+        const __m512i magtab = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i *)magtab_s));
+        const __m512i signbit = _mm512_set1_epi8(0x08);
+        const block_mxfp4 * blk = (const block_mxfp4 *)wrow;
+        for (int b = 0; b < nblocks; b++) {
+            for (int p = 0; p < 4; p++) {
+                const block_mxfp4 & a = blk[b * 8 + 2 * p];
+                const block_mxfp4 & cblk = blk[b * 8 + 2 * p + 1];
+                const float d0 = mxfp4_e8m0_to_fp32_half(a.e) * 0.5f;
+                const float d1 = mxfp4_e8m0_to_fp32_half(cblk.e) * 0.5f;
+                const __m128i qa = _mm_loadu_si128((const __m128i *)a.qs);
+                const __m128i qc = _mm_loadu_si128((const __m128i *)cblk.qs);
+                const __m128i la = _mm_and_si128(qa, _mm_set1_epi8(0x0f));
+                const __m128i ha = _mm_and_si128(_mm_srli_epi16(qa, 4), _mm_set1_epi8(0x0f));
+                const __m128i lc = _mm_and_si128(qc, _mm_set1_epi8(0x0f));
+                const __m128i hc = _mm_and_si128(_mm_srli_epi16(qc, 4), _mm_set1_epi8(0x0f));
+                __m512i idx = _mm512_castsi128_si512(la);
+                idx = _mm512_inserti32x4(idx, ha, 1);
+                idx = _mm512_inserti32x4(idx, lc, 2);
+                idx = _mm512_inserti32x4(idx, hc, 3);
+                const __m512i wu = _mm512_shuffle_epi8(magtab, idx);
+                const __mmask64 sm = _mm512_test_epi8_mask(idx, signbit);
+                const int c = b * 4 + p;
+                vnni_store_chunk(dst, corr_out, c, wu, (uint64_t)sm);
+                scale_out[c * 4 + 0] = d0;
+                scale_out[c * 4 + 1] = d0;
+                scale_out[c * 4 + 2] = d1;
+                scale_out[c * 4 + 3] = d1;
+            }
+        }
+        return;
+    }
+}
+
+__attribute__((target("avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,fma"), always_inline)) inline __m512 vnni_scale4_vec(
+    const float * s4) {
+    const __m512 mini = _mm512_castps128_ps512(_mm_loadu_ps(s4));
+    const __m512i idx = _mm512_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3);
+    return _mm512_permutexvar_ps(idx, mini);
+}
+
+__attribute__((target("avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,fma"), always_inline)) inline __m512 vnni_pair_vec(
+    float s0, float s1) {
+    return _mm512_mask_blend_ps((__mmask16)0xFF00u, _mm512_set1_ps(s0), _mm512_set1_ps(s1));
+}
+
+template <int NQ>
+__attribute__((target("avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,fma"))) void qgemv_vnni_rows4_pass(
+    const uint8_t * const * rows, int K, const int8_t * const * x8, const float * const * xm, int t_off,
+    float * out) {
+    const uint8_t * wgt[4];
+    const int32_t * corr[4];
+    const float * wsc[4];
+    const size_t corr_off = vnni_corr_off(K);
+    const size_t scale_off = vnni_scale_off(K);
+    for (int r = 0; r < 4; r++) {
+        wgt[r] = rows[r];
+        corr[r] = (const int32_t *)(rows[r] + corr_off);
+        wsc[r] = (const float *)(rows[r] + scale_off);
+    }
+    __m512 acc[4][NQ];
+    for (int r = 0; r < 4; r++) {
+        for (int t = 0; t < NQ; t++) {
+            acc[r][t] = _mm512_setzero_ps();
+        }
+    }
+    const __m512i signbit80 = _mm512_set1_epi8((char)0x80);
+    const int nchunks = K / 64;
+    for (int c = 0; c < nchunks; c++) {
+        const size_t co = (size_t)c * 64;
+        const int g = c * 2;
+        // Token-outer order keeps the four decoded weight vectors live and
+        // computes each token's unsigned activation and scale once per chunk.
+        // Signed weights + precomputed -128*sum(w) lane corrections let each
+        // dpbusd start from the correction vector (loaded straight into the
+        // accumulator), so there is no sign flip or zeroing per row/token.
+        // Passing at most two tokens keeps 4*NQ fp32 accumulators (<=8) plus
+        // four weight vectors in registers without spilling.
+        __m512i wu[4];
+        __m512 wsc16[4];
+        for (int r = 0; r < 4; r++) {
+            wu[r] = _mm512_loadu_si512((const void *)(wgt[r] + co));
+            wsc16[r] = vnni_scale4_vec(wsc[r] + (size_t)c * 4);
+        }
+        for (int t = 0; t < NQ; t++) {
+            const __m512i xv = _mm512_loadu_si512((const void *)(x8[t] + co));
+            const __m512i xu = _mm512_xor_si512(xv, signbit80);
+            const __m512 xscale = vnni_pair_vec(xm[t][g], xm[t][g + 1]);
+            for (int r = 0; r < 4; r++) {
+                __m512i dots = _mm512_loadu_si512((const void *)(corr[r] + (size_t)c * 16));
+                dots = _mm512_dpbusd_epi32(dots, xu, wu[r]);
+                const __m512 sc = _mm512_mul_ps(wsc16[r], xscale);
+                acc[r][t] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dots), sc, acc[r][t]);
+            }
+        }
+    }
+    for (int r = 0; r < 4; r++) {
+        for (int t = 0; t < NQ; t++) {
+            out[r * 4 + t_off + t] = _mm512_reduce_add_ps(acc[r][t]);
+        }
+    }
+}
+
+__attribute__((target("avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,fma"))) void qgemv_vnni_rows4_avx512(
+    const uint8_t * const * rows, int K, const int8_t * const * x8, const float * const * xm, int nt, float * out) {
+    switch (nt) {
+    case 1:
+        qgemv_vnni_rows4_pass<1>(rows, K, x8, xm, 0, out);
+        break;
+    case 2:
+        qgemv_vnni_rows4_pass<2>(rows, K, x8, xm, 0, out);
+        break;
+    case 3:
+        qgemv_vnni_rows4_pass<2>(rows, K, x8, xm, 0, out);
+        qgemv_vnni_rows4_pass<1>(rows, K, x8 + 2, xm + 2, 2, out);
+        break;
+    default:
+        qgemv_vnni_rows4_pass<2>(rows, K, x8, xm, 0, out);
+        qgemv_vnni_rows4_pass<2>(rows, K, x8 + 2, xm + 2, 2, out);
+        break;
+    }
+}
+
 __attribute__((target("avx512f,avx512bw,avx512vl,avx512dq"))) float qgemv_sb_avx512(uint32_t type, const char * w,
                                                                                  const float * x) {
     switch (type) {
@@ -1716,16 +2025,22 @@ struct isa_table : cpu_isa_dispatch {
             qdequant_sb = qdequant_sb_avx512;
             dot_rows6 = dot_rows6_avx512;
             qgemv_vnni_row = cpu_features_of().avx512vnni ? qgemv_vnni_row_avx512 : nullptr;
+            qgemv_vnni_decode = cpu_features_of().avx512vnni ? qgemv_vnni_decode_avx512 : nullptr;
+            qgemv_vnni_rows4 = cpu_features_of().avx512vnni ? qgemv_vnni_rows4_avx512 : nullptr;
         } else if (cpu_best_isa() != cpu_isa::scalar) {
             qgemv_sb = qgemv_sb_avx2;
             qdequant_sb = qdequant_sb_avx2;
             dot_rows6 = nullptr;
             qgemv_vnni_row = nullptr;
+            qgemv_vnni_decode = nullptr;
+            qgemv_vnni_rows4 = nullptr;
         } else {
             qgemv_sb = nullptr;
             qdequant_sb = nullptr;
             dot_rows6 = nullptr;
             qgemv_vnni_row = nullptr;
+            qgemv_vnni_decode = nullptr;
+            qgemv_vnni_rows4 = nullptr;
         }
     }
 };

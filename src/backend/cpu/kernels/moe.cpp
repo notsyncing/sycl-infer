@@ -431,6 +431,7 @@ struct moe_aligned_alloc {
     bool operator!=(const moe_aligned_alloc<U, Align> &) const noexcept { return false; }
 };
 using moe_fvec = std::vector<float, moe_aligned_alloc<float, 64>>;
+using moe_bvec = std::vector<uint8_t, moe_aligned_alloc<uint8_t, 64>>;
 
 static void moe_experts_grouped_f32(const cpu_moe & M, const float * x, int x_stride, int n_tok, int top_k,
                                     const int32_t * ids, const int * slots, float * acc, int acc_stride,
@@ -493,8 +494,14 @@ static void moe_experts_grouped_f32(const cpu_moe & M, const float * x, int x_st
         pairs[(size_t)cur[(size_t)e]++] = pr;
     }
     const bool use_tiled = isa().dot_rows6 != nullptr;
-    const bool use_vnni_small = use_tiled && n_tok <= 2 && isa().qgemv_vnni_row != nullptr
-                                && cpu_vnni_type(gt) && cpu_vnni_type(ut) && cpu_vnni_type(dt);
+    const bool vnni_types = isa().qgemv_vnni_row != nullptr
+                            && cpu_vnni_type(gt) && cpu_vnni_type(ut) && cpu_vnni_type(dt);
+    const bool use_vnni_small = use_tiled && n_tok <= 2 && vnni_types;
+    const char * vnni_pf_env = std::getenv("PF_DS41_VNNI_PREFILL");
+    const bool vnni_pf_on = !(vnni_pf_env && vnni_pf_env[0] == '0');
+    const bool use_vnni_prefill = use_tiled && n_tok >= 3 && vnni_pf_on && vnni_types
+                                  && (K % 256) == 0 && (Kd % 256) == 0
+                                  && isa().qgemv_vnni_decode != nullptr && isa().qgemv_vnni_rows4 != nullptr;
     auto quant_act = [](const float * src, int stride, int n, int8_t * dst, float * meta) {
         const int G = n / 32;
         for (int g = 0; g < G; g++) {
@@ -529,12 +536,21 @@ static void moe_experts_grouped_f32(const cpu_moe & M, const float * x, int x_st
         hshared.resize((size_t)np * (size_t)hstride);
         std::vector<int8_t> vx8, vh8;
         std::vector<float> vxm, vhm;
-        if (use_vnni_small) {
+        if (use_vnni_small || use_vnni_prefill) {
+            // Token-major Q8 activation: quantized once per layer, shared by
+            // every active expert task (gate/up and down both index tokens).
             vx8.resize((size_t)n_tok * (size_t)K);
             vxm.resize((size_t)n_tok * (size_t)(K / 32));
-            for (int t = 0; t < n_tok; t++) {
-                quant_act(xbase + (size_t)t * xstride, 1, K, vx8.data() + (size_t)t * K,
-                          vxm.data() + (size_t)t * (K / 32));
+            if (n_tok <= 2) {
+                for (int t = 0; t < n_tok; t++) {
+                    quant_act(xbase + (size_t)t * xstride, 1, K, vx8.data() + (size_t)t * K,
+                              vxm.data() + (size_t)t * (K / 32));
+                }
+            } else {
+                par(n_tok, [&](int t) {
+                    quant_act(xbase + (size_t)t * xstride, 1, K, vx8.data() + (size_t)t * K,
+                              vxm.data() + (size_t)t * (K / 32));
+                });
             }
             vh8.resize((size_t)np * (size_t)Kd);
             vhm.resize((size_t)np * (size_t)(Kd / 32));
@@ -548,7 +564,85 @@ static void moe_experts_grouped_f32(const cpu_moe & M, const float * x, int x_st
                 ti.push_back(i0);
             }
         }
-        if (!te.empty()) {
+        if (!te.empty() && use_vnni_prefill) {
+            // Multi-token VNNI prefill: decode four weight rows once into the
+            // compact signed-weight / lane-correction / scale cache, then apply
+            // them to all P tokens in tiles of up to four with dpbusd and
+            // delayed fp32 lanes.  The 24-row task split matches the float path.
+            const size_t dstride = vnni_decoded_row_stride(K);
+            par((int)te.size(), [&](int k) {
+                const int e = te[(size_t)k], task_i0 = ti[(size_t)k];
+                const int b = off[(size_t)e], P = cnt[(size_t)e];
+                thread_local moe_bvec decbuf;
+                thread_local std::vector<float> gtmp;
+                decbuf.resize((size_t)4 * dstride);
+                gtmp.resize((size_t)4 * (size_t)P);
+                const char * gbase = M.gate_exps.data + (size_t)e * M.gate_exps.plane_bytes;
+                const char * ubase = M.up_exps.data + (size_t)e * M.up_exps.plane_bytes;
+                const uint8_t * decp[4];
+                const int8_t * x8p[4];
+                const float * xmp[4];
+                float out[16];
+                for (int i0 = task_i0; i0 < std::min(task_i0 + 24, Kd); i0 += 4) {
+                    const int nr = std::min(4, Kd - i0);
+                    for (int r = 0; r < nr; r++) {
+                        uint8_t * d = decbuf.data() + (size_t)r * dstride;
+                        isa().qgemv_vnni_decode(gt, gbase + (size_t)(i0 + r) * grb, K, d);
+                        decp[r] = d;
+                    }
+                    for (int r = nr; r < 4; r++) decp[r] = decp[0];
+                    for (int t0 = 0; t0 < P; t0 += 4) {
+                        const int nt = std::min(4, P - t0);
+                        for (int t = 0; t < nt; t++) {
+                            const int tok = pairs[(size_t)b + (size_t)t0 + (size_t)t] / top_k;
+                            x8p[t] = vx8.data() + (size_t)tok * K;
+                            xmp[t] = vxm.data() + (size_t)tok * (K / 32);
+                        }
+                        for (int t = nt; t < 4; t++) {
+                            x8p[t] = x8p[0];
+                            xmp[t] = xmp[0];
+                        }
+                        isa().qgemv_vnni_rows4(decp, K, x8p, xmp, nt, out);
+                        for (int r = 0; r < nr; r++) {
+                            for (int t = 0; t < nt; t++) {
+                                gtmp[(size_t)r * (size_t)P + (size_t)t0 + (size_t)t] = out[r * 4 + t];
+                            }
+                        }
+                    }
+                    for (int r = 0; r < nr; r++) {
+                        uint8_t * d = decbuf.data() + (size_t)r * dstride;
+                        isa().qgemv_vnni_decode(ut, ubase + (size_t)(i0 + r) * urb, K, d);
+                        decp[r] = d;
+                    }
+                    for (int r = nr; r < 4; r++) decp[r] = decp[0];
+                    for (int t0 = 0; t0 < P; t0 += 4) {
+                        const int nt = std::min(4, P - t0);
+                        for (int t = 0; t < nt; t++) {
+                            const int tok = pairs[(size_t)b + (size_t)t0 + (size_t)t] / top_k;
+                            x8p[t] = vx8.data() + (size_t)tok * K;
+                            xmp[t] = vxm.data() + (size_t)tok * (K / 32);
+                        }
+                        for (int t = nt; t < 4; t++) {
+                            x8p[t] = x8p[0];
+                            xmp[t] = xmp[0];
+                        }
+                        isa().qgemv_vnni_rows4(decp, K, x8p, xmp, nt, out);
+                        for (int r = 0; r < nr; r++) {
+                            for (int t = 0; t < nt; t++) {
+                                float ag = gtmp[(size_t)r * (size_t)P + (size_t)t0 + (size_t)t];
+                                float au = out[r * 4 + t];
+                                if (clamp_lim > 0.f) {
+                                    ag = std::min(ag, clamp_lim);
+                                    au = std::max(-clamp_lim, std::min(clamp_lim, au));
+                                }
+                                const int pr = pairs[(size_t)b + (size_t)t0 + (size_t)t];
+                                hshared[(size_t)pr * (size_t)hstride + (size_t)(i0 + r)] = cpu_silu(ag) * au;
+                            }
+                        }
+                    }
+                }
+            });
+        } else if (!te.empty()) {
             par((int)te.size(), [&](int k) {
                 const int e = te[(size_t)k], task_i0 = ti[(size_t)k];
                 const int b = off[(size_t)e], P = cnt[(size_t)e];
@@ -721,6 +815,19 @@ static void moe_experts_grouped_f32(const cpu_moe & M, const float * x, int x_st
                 }
             }
         }
+        if (use_vnni_prefill) {
+            // hshared barrier completed in the gate/up par calls above; each
+            // active multi-token pair's intermediate row is quantized once and
+            // reused by every down-projection row task.
+            par(np, [&](int pr) {
+                const int e = ids[pr];
+                if (e < 0 || e >= E || cnt[(size_t)e] < 3) {
+                    return;
+                }
+                quant_act(hshared.data() + (size_t)pr * (size_t)hstride, 1, Kd,
+                          vh8.data() + (size_t)pr * Kd, vhm.data() + (size_t)pr * (Kd / 32));
+            });
+        }
         te.clear();
         ti.clear();
         for (int e = 0; e < E; e++) {
@@ -731,7 +838,48 @@ static void moe_experts_grouped_f32(const cpu_moe & M, const float * x, int x_st
                 ti.push_back(r0);
             }
         }
-        if (!te.empty()) {
+        if (!te.empty() && use_vnni_prefill) {
+            const size_t dstride_d = vnni_decoded_row_stride(Kd);
+            par((int)te.size(), [&](int k) {
+                const int e = te[(size_t)k], task_r0 = ti[(size_t)k];
+                const int b = off[(size_t)e], P = cnt[(size_t)e];
+                thread_local moe_bvec decbuf;
+                decbuf.resize((size_t)4 * dstride_d);
+                const char * dbase = M.down_exps.data + (size_t)e * M.down_exps.plane_bytes;
+                const uint8_t * decp[4];
+                const int8_t * h8p[4];
+                const float * hmp[4];
+                float out[16];
+                for (int r0 = task_r0; r0 < std::min(task_r0 + 24, K); r0 += 4) {
+                    const int nr = std::min(4, K - r0);
+                    for (int r = 0; r < nr; r++) {
+                        uint8_t * d = decbuf.data() + (size_t)r * dstride_d;
+                        isa().qgemv_vnni_decode(dt, dbase + (size_t)(r0 + r) * drb, Kd, d);
+                        decp[r] = d;
+                    }
+                    for (int r = nr; r < 4; r++) decp[r] = decp[0];
+                    for (int t0 = 0; t0 < P; t0 += 4) {
+                        const int nt = std::min(4, P - t0);
+                        int prs[4] = {0, 0, 0, 0};
+                        for (int t = 0; t < nt; t++) {
+                            prs[t] = pairs[(size_t)b + (size_t)t0 + (size_t)t];
+                            h8p[t] = vh8.data() + (size_t)prs[t] * Kd;
+                            hmp[t] = vhm.data() + (size_t)prs[t] * (Kd / 32);
+                        }
+                        for (int t = nt; t < 4; t++) {
+                            h8p[t] = h8p[0];
+                            hmp[t] = hmp[0];
+                        }
+                        isa().qgemv_vnni_rows4(decp, Kd, h8p, hmp, nt, out);
+                        for (int r = 0; r < nr; r++) {
+                            for (int t = 0; t < nt; t++) {
+                                acc[(size_t)prs[t] * (size_t)acc_stride + (size_t)(r0 + r)] = out[r * 4 + t];
+                            }
+                        }
+                    }
+                }
+            });
+        } else if (!te.empty()) {
             par((int)te.size(), [&](int k) {
                 const int e = te[(size_t)k], task_r0 = ti[(size_t)k];
                 const int b = off[(size_t)e], P = cnt[(size_t)e];

@@ -54,7 +54,31 @@ struct cpu_isa_dispatch {
     void (*dot_rows6)(const float * const * w, int K, const float * const * xs, int NT, float * out);
     // one-row VNNI int8 dot against token-major Q8 activation (x8[K], xm[K/32])
     float (*qgemv_vnni_row)(uint32_t type, const char * wrow, int K, const int8_t * x8, const float * xm);
+    // Decode one IQ2/IQ3/MXFP4 row into the compact multi-token cache described
+    // below; qgemv_vnni_rows4 then dots four decoded rows against up to four
+    // token-major Q8 activations (out[r*4+t]); both null without AVX-512 VNNI.
+    void (*qgemv_vnni_decode)(uint32_t type, const char * wrow, int K, uint8_t * dst);
+    void (*qgemv_vnni_rows4)(const uint8_t * const * rows, int K, const int8_t * const * x8,
+                             const float * const * xm, int nt, float * out);
 };
+// Compact decoded weight row for the multi-token AVX-512 VNNI path:
+//   [0, K)                 signed 8-bit grid values (64 values/chunk)
+//   [vnni_corr_off, ...)   16 int32 per 64-value chunk: -128 * the sum of
+//                          each 4-byte lane's signed weights, so dpbusd against
+//                          unsigned (x+128) activations yields sum(x*w) directly
+//   [vnni_scale_off, ...)  four fp32 weight scales per 64-value chunk
+//                          (one per 16-value block; 16-value blocks make the
+//                          IQ2_XS/IQ2_S two-half scales uniform with IQ2/IQ3/MXFP4)
+// Planes and row stride are 64-byte aligned.
+inline size_t vnni_corr_off(int K) {
+    return (size_t)K;
+}
+inline size_t vnni_scale_off(int K) {
+    return ((size_t)K + (size_t)(K / 64) * 64 + 63) & ~(size_t)63;
+}
+inline size_t vnni_decoded_row_stride(int K) {
+    return (vnni_scale_off(K) + (size_t)(K / 16) * 4 + 63) & ~(size_t)63;
+}
 const cpu_isa_dispatch & isa();
 // Types for which isa().qgemv_sb has a fused AVX2 dequant+dot path.  IQ2/IQ3 and
 // MXFP4 are shared host formats, not model-private code.
