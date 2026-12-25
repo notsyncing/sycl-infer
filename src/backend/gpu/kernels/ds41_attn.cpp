@@ -369,7 +369,7 @@ void ds41_fp4_round_launch(queue & q, float * v, int n, int block, bool e4m3_sca
 }
 
 void ds41_indexer_score_launch(queue & q, const float * qi, const float * ik, const float * w,
-                               float * score, int n_rows, int n_head, int hdim) {
+                               float * score, int n_rows, int n_head, int hdim, float wscale) {
     if (!qi || !ik || !w || !score || n_rows <= 0 || n_head <= 0 || hdim <= 0) {
         return;
     }
@@ -395,7 +395,183 @@ void ds41_indexer_score_launch(queue & q, const float * qi, const float * ik, co
                                    acc += sycl::permute_group_by_xor(sg, acc, off);
                                }
                                if (lane == 0 && acc > 0.f) {
-                                   mine = sycl::fma(acc, w[hh], mine);
+                                   mine = sycl::fma(acc, w[hh] * wscale, mine);
+                               }
+                           }
+                           if (lane == 0) {
+                               part[sub] = mine;
+                           }
+                           it.barrier();
+                           if (tid == 0) {
+                               float s = 0.f;
+                               for (int i = 0; i < nsub; i++) {
+                                   s += part[i];
+                               }
+                               score[row] = s;
+                           }
+                       });
+    });
+}
+
+
+// ---------------------------------------------------------------- fp4 cache packing
+size_t ds41_fp4_row_bytes(int K, int block) {
+    const int nblk = (K + block - 1) / block;
+    return (size_t)(K / 2) + (size_t)nblk * 2;
+}
+
+namespace {
+
+inline void fp4_scale_and_quant(float v, float s, uint8_t & code) {
+    const float x = sycl::fmax(-6.f, sycl::fmin(6.f, v / s));
+    float a = sycl::fabs(x);
+    int best = 0;
+    float bd = 1e30f;
+    for (int i = 0; i < 8; i++) {
+        const float d = sycl::fabs(a - kE2M1[i]);
+        if (d < bd) {
+            bd = d;
+            best = i;
+        }
+    }
+    if (best < 7 && sycl::fabs(a - kE2M1[best + 1]) == bd && (best & 1)) {
+        best++;
+    }
+    if (x < 0.f) {
+        best |= 8;
+    }
+    code = (uint8_t)best;
+}
+
+inline float fp4_decode_code(uint8_t code, float s) {
+    return kE2M1[code & 7] * ((code & 8) ? -s : s);
+}
+
+// E4M3 and power-of-two scales have at most 3 mantissa bits, so their top 16
+// float bits are exact as bf16.  Storing bf16 avoids the f16 exponent floor
+// (the indexer's pow2 rule reaches 2^-126) while costing the same 2 bytes.
+inline void fp4_store_scale(uint8_t * p, float s) {
+    union {
+        float f;
+        uint32_t u;
+    } v;
+    v.f = s;
+    const uint16_t h = (uint16_t)(v.u >> 16);
+    p[0] = (uint8_t)(h & 255u);
+    p[1] = (uint8_t)(h >> 8);
+}
+
+inline float fp4_load_scale(const uint8_t * p) {
+    union {
+        float f;
+        uint32_t u;
+    } v;
+    v.u = ((uint32_t)p[0] | ((uint32_t)p[1] << 8)) << 16;
+    return v.f;
+}
+
+} // namespace
+
+void ds41_fp4_pack_row_launch(queue & q, const float * v, int K, int block, bool e4m3_scale,
+                              uint8_t * row) {
+    if (!v || !row || K <= 0 || block <= 0) {
+        return;
+    }
+    const int nblk = (K + block - 1) / block;
+    const size_t sc_off = (size_t)(K / 2);
+    q.parallel_for(range<1>((size_t)nblk), [=](id<1> ib) {
+        const int b = (int)ib[0];
+        const int i0 = b * block;
+        const int m = (block < K - i0) ? block : (K - i0);
+        float amax = 0.f;
+        for (int i = 0; i < m; i++) {
+            amax = sycl::fmax(amax, sycl::fabs(v[i0 + i]));
+        }
+        float s;
+        if (e4m3_scale) {
+            amax = sycl::fmax(amax, 6.f * pow2f(-9));
+            s = e4m3_val(amax / 6.f);
+        } else {
+            amax = sycl::fmax(amax, 6.f * pow2f(-126));
+            const float qv = amax / 6.f;
+            union {
+                float f;
+                uint32_t u;
+            } bits;
+            bits.f = qv;
+            const uint32_t u = bits.u;
+            const int E = (int)((u >> 23) & 0xffu) - 127;
+            const bool pow2 = (u & 0x007fffffu) == 0;
+            s = pow2f(pow2 ? E : E + 1);
+        }
+        fp4_store_scale(row + sc_off + (size_t)b * 2, s);
+        for (int j = 0; j < m; j += 2) {
+            uint8_t c0 = 0, c1 = 0;
+            fp4_scale_and_quant(v[i0 + j], s, c0);
+            if (j + 1 < m) {
+                fp4_scale_and_quant(v[i0 + j + 1], s, c1);
+            }
+            row[(size_t)(i0 + j) / 2] = (uint8_t)((c0 & 15) | ((c1 & 15) << 4));
+        }
+    });
+}
+
+void ds41_gather_fp4_launch(queue & q, const uint8_t * packed, size_t row_bytes, int K, int block,
+                            const int32_t * sel, int n_sel, float * out) {
+    if (!packed || !sel || !out || n_sel <= 0 || K <= 0 || block <= 0) {
+        return;
+    }
+    const size_t sc_off = (size_t)(K / 2);
+    q.parallel_for(range<2>((size_t)n_sel, (size_t)K), [=](id<2> ix) {
+        const int i = (int)ix[0];
+        const int k = (int)ix[1];
+        const int64_t row_id = sel[i];
+        if (row_id < 0) {
+            out[(size_t)i * (size_t)K + (size_t)k] = 0.f;
+            return;
+        }
+        const uint8_t * r = packed + (size_t)row_id * row_bytes;
+        const uint8_t byte = r[(size_t)k / 2];
+        const uint8_t code = (k & 1) ? (uint8_t)(byte >> 4) : (uint8_t)(byte & 15);
+        const float s = fp4_load_scale(r + sc_off + ((size_t)k / (size_t)block) * 2);
+        out[(size_t)i * (size_t)K + (size_t)k] = fp4_decode_code(code, s);
+    });
+}
+
+void ds41_indexer_score_fp4_launch(queue & q, const float * qi, const uint8_t * ik,
+                                   size_t row_bytes, int hdim, int block, const float * w, float * score,
+                                   int n_rows, int n_head, float wscale) {
+    if (!qi || !ik || !w || !score || n_rows <= 0 || n_head <= 0 || hdim <= 0 || block <= 0) {
+        return;
+    }
+    const size_t sc_off = (size_t)(hdim / 2);
+    const int nsub = kAttnNSub;
+    q.submit([&](handler & h) {
+        local_accessor<float, 1> part(nsub, h);
+        h.parallel_for(nd_range<1>((size_t)n_rows * kAttnWG, kAttnWG),
+                       [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+                           const int row = (int)it.get_group(0);
+                           const int tid = (int)it.get_local_id(0);
+                           const int lane = tid % 32;
+                           const int sub = tid / 32;
+                           const uint8_t * kr = ik + (size_t)row * row_bytes;
+                           float mine = 0.f;
+                           for (int hh = sub; hh < n_head; hh += nsub) {
+                               const float * qh = qi + (size_t)hh * (size_t)hdim;
+                               float acc = 0.f;
+                               for (int d = lane; d < hdim; d += 32) {
+                                   const uint8_t byte = kr[(size_t)d / 2];
+                                   const uint8_t code = (d & 1) ? (uint8_t)(byte >> 4) : (uint8_t)(byte & 15);
+                                   const float sc = fp4_load_scale(kr + sc_off + ((size_t)d / (size_t)block) * 2);
+                                   const float kval = fp4_decode_code(code, sc);
+                                   acc = sycl::fma(qh[d], kval, acc);
+                               }
+                               const sub_group sg = it.get_sub_group();
+                               for (int off = 16; off > 0; off >>= 1) {
+                                   acc += sycl::permute_group_by_xor(sg, acc, off);
+                               }
+                               if (lane == 0 && acc > 0.f) {
+                                   mine = sycl::fma(acc, w[hh] * wscale, mine);
                                }
                            }
                            if (lane == 0) {

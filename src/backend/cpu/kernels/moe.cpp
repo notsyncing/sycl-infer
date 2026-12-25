@@ -338,8 +338,9 @@ static void moe_experts_grouped_i8(const cpu_moe & M, const float * x, int x_str
 // whose expert is not resident when `slots` is non-null.  The weights are NOT
 // applied: the reduction multiplies, so this is the unweighted expert output.
 void cpu_moe_experts(const cpu_moe & M, const float * x, int x_stride, int n_tok, int top_k, const int32_t * ids,
-                     const int * slots, float * acc, int acc_stride, bool fast_f32) {
-    if (fast_f32 && !slots && M.down_i8 && n_tok >= 8 && M.gate_exps.type == 12 && M.up_exps.type == 12) {
+                     const int * slots, float * acc, int acc_stride, bool fast_f32, float clamp_lim) {
+    if (clamp_lim <= 0.f && fast_f32 && !slots && M.down_i8 && n_tok >= 8 && M.gate_exps.type == 12
+        && M.up_exps.type == 12) {
         moe_experts_grouped_i8(M, x, x_stride, n_tok, top_k, ids, acc, acc_stride);
         return;
     }
@@ -392,6 +393,10 @@ void cpu_moe_experts(const cpu_moe & M, const float * x, int x_stride, int n_tok
                     a += (double)rowbuf[(size_t)k] * xr[(size_t)k];
                 }
                 au = (float)a;
+            }
+            if (clamp_lim > 0.f) {
+                ag = std::min(ag, clamp_lim);
+                au = std::max(-clamp_lim, std::min(clamp_lim, au));
             }
             h[(size_t)pr * n_ff + i] = cpu_silu(ag) * au;
         }

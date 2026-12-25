@@ -32,6 +32,11 @@
 #include <sycl/sycl.hpp>
 
 #include "ds41_ops.h"
+#include "ds41_attn.h"
+#include "ds41_iq2.h"
+#include "ds41_iq2_tables.h"
+#include "ds41_mxfp4.h"
+#include "quant.h"
 #include "arch/deepseek41/dense_store.h"
 
 using namespace si;
@@ -910,6 +915,243 @@ static void test_gemv_rows(sycl::queue & q) {
     sycl::free(dseg, q);
 }
 
+
+// MXFP4 raw GEMV: random 17-byte blocks with varied E8M0 exponents and a
+// non-multiple-of-8 output row count.  Compares M=1/3/8 and an expert-plane
+// offset against the host quant.h dequantizer + scalar dot.
+static void test_mxfp4(sycl::queue & q) {
+    printf("[mxfp4] raw type-39 GEMV vs host dequantizer (M=1/3/8, N=19 tail)\n");
+    const int K = 128, N = 19, E = 3;
+    const int row_bytes = (K / 32) * 17;
+    const size_t plane = (size_t)N * (size_t)row_bytes;
+    std::mt19937 rr(9173);
+    std::vector<uint8_t> hw((size_t)E * plane);
+    for (size_t i = 0; i < hw.size(); i += 17) {
+        hw[i] = (uint8_t)(125 + (rr() % 5)); // exponents 2^-3 .. 2^1
+        for (int j = 1; j < 17; j++) {
+            hw[i + (size_t)j] = (uint8_t)(rr() & 255);
+        }
+    }
+    std::vector<float> hx((size_t)8 * (K + 7));
+    std::normal_distribution<float> nd(0.f, 1.f);
+    for (float & v : hx) {
+        v = nd(rr);
+    }
+    const int xs = K + 7, ys = N + 5;
+    auto ref_one = [&](int expert, int m, int n) {
+        const uint8_t * row = hw.data() + (size_t)expert * plane + (size_t)n * (size_t)row_bytes;
+        std::vector<float> w(K);
+        for (int b = 0; b < K / 32; b++) {
+            dequantize_block_mxfp4((const block_mxfp4 *)(row + (size_t)b * 17), w.data() + (size_t)b * 32);
+        }
+        float acc = 0.f;
+        for (int k = 0; k < K; k++) {
+            acc += w[(size_t)k] * hx[(size_t)m * xs + (size_t)k];
+        }
+        return acc;
+    };
+    uint8_t * dw = dev_upload(q, hw);
+    float * dy = dev_alloc<float>(q, (size_t)8 * ys);
+    q.memset(dy, 0, (size_t)8 * ys * sizeof(float)).wait();
+    for (int M : {1, 3, 8}) {
+        q.memset(dy, 0, (size_t)8 * ys * sizeof(float)).wait();
+        // rows 0..M-1 are compared only for M=1; for M=3/8 choose a contiguous
+        // slice of the reference rows by reordering hx below instead.
+        std::vector<float> hxs((size_t)M * xs);
+        for (int m = 0; m < M; m++) {
+            std::memcpy(hxs.data() + (size_t)m * xs, hx.data() + (size_t)m * xs, (size_t)xs * sizeof(float));
+        }
+        float * dxm = dev_upload(q, hxs);
+        ds41_mxfp4_gemv_launch(q, dw, K, N, /*expert=*/1, plane, dxm, dy, M, xs, ys);
+        q.wait();
+        std::vector<float> got((size_t)M * ys, 0.f);
+        q.memcpy(got.data(), dy, got.size() * sizeof(float)).wait();
+        double maxd = 0.0, peak = 0.0;
+        for (int m = 0; m < M; m++) {
+            for (int n = 0; n < N; n++) {
+                const double a = ref_one(1, m, n);
+                const double b = got[(size_t)m * ys + (size_t)n];
+                maxd = std::max(maxd, std::fabs(a - b));
+                peak = std::max(peak, std::fabs(a));
+            }
+        }
+        char tag[64];
+        snprintf(tag, sizeof(tag), "mxfp4 M=%d", M);
+        Metrics mt{maxd, peak > 0 ? maxd / peak : maxd, peak};
+        report(tag, mt);
+        ok(peak > 0.f, "mxfp4 output written");
+        ok(mt.rel_peak <= 1e-5, "mxfp4 GEMV within 1e-5 of host dequant");
+        sycl::free(dxm, q);
+    }
+    sycl::free(dw, q);
+    sycl::free(dy, q);
+}
+
+
+// Large-context candidate blocks: >16384 blocks (the small SLM kernel's cap),
+// so this exercises the global-bmax/radix-select path used by a 1M ratio-1
+// layer-20 cache.  Checks the newest partial block is pinned and the kept
+// count equals topk.
+static void test_cand_big(sycl::queue & q) {
+    printf("[cand_big] >16384 blocks via global bmax + radix select\n");
+    const int block = 8, nb = 17000, nvis = nb * block, topk = 1024;
+    std::vector<float> hs((size_t)nvis);
+    std::mt19937 rr(5150);
+    std::uniform_real_distribution<float> ud(0.f, 1.f);
+    for (float & v : hs) v = ud(rr);
+    float * ds = dev_upload(q, hs);
+    float * dbmax = dev_alloc<float>(q, (size_t)nb);
+    int32_t * dids = dev_alloc<int32_t>(q, (size_t)nb);
+    uint8_t * dkeep = dev_alloc<uint8_t>(q, (size_t)nb);
+    int * dnb = dev_alloc<int>(q, 1);
+    ds41_cand_blocks_big_launch(q, ds, nvis, block, topk, dbmax, dids, dkeep, dnb);
+    q.wait();
+    std::vector<int> hnb = dev_download(q, dnb, 1);
+    std::vector<uint8_t> keep = dev_download(q, dkeep, (size_t)nb);
+    int cnt = 0;
+    for (uint8_t v : keep) cnt += (v != 0);
+    ok(hnb[0] == nb, "cand_big nb");
+    ok(cnt == topk, "cand_big keeps topk blocks");
+    ok(keep[(size_t)nb - 1] != 0, "cand_big pins the newest block");
+    sycl::free(ds, q);
+    sycl::free(dbmax, q);
+    sycl::free(dids, q);
+    sycl::free(dkeep, q);
+    sycl::free(dnb, q);
+}
+
+
+// Packed FP4 compressed cache: pack -> gather must reproduce the rounded fp32
+// row bit-exactly (the f16 scale is exact for E4M3/power-of-two scales), and
+// the packed indexer score must match a dot against the decoded keys.
+static void test_fp4_cache(sycl::queue & q) {
+    printf("[fp4_cache] pack/gather vs fp4_round, packed indexer score\n");
+    const int K = 64, block = 16, N = 5;
+    const size_t rb = ds41_fp4_row_bytes(K, block);
+    std::mt19937 rr(2211);
+    std::normal_distribution<float> nd(0.f, 1.5f);
+    std::vector<float> hv((size_t)N * K), hround;
+    for (float & v : hv) v = nd(rr);
+    for (int row = 0; row < N; row++) {
+        std::vector<float> tmp(K);
+        for (int k = 0; k < K; k++) tmp[(size_t)k] = hv[(size_t)row * K + (size_t)k];
+        float * dt = dev_upload(q, tmp);
+        ds41_fp4_round_launch(q, dt, K, block, true);
+        std::vector<float> r = dev_download(q, dt, (size_t)K);
+        sycl::free(dt, q);
+        hround.insert(hround.end(), r.begin(), r.end());
+    }
+    std::vector<uint8_t> packed((size_t)N * rb);
+    for (int row = 0; row < N; row++) {
+        float * dv = dev_upload(q, std::vector<float>(hv.begin() + (size_t)row * K,
+                                                      hv.begin() + (size_t)(row + 1) * K));
+        uint8_t * dp = dev_alloc<uint8_t>(q, rb);
+        ds41_fp4_pack_row_launch(q, dv, K, block, true, dp);
+        q.memcpy(packed.data() + (size_t)row * rb, dp, rb).wait();
+        sycl::free(dv, q);
+        sycl::free(dp, q);
+    }
+    std::vector<int32_t> sel = {3, 0, 4};
+    int32_t * dsel = dev_upload(q, sel);
+    uint8_t * dpacked = dev_upload(q, packed);
+    float * dout = dev_alloc<float>(q, (size_t)sel.size() * K);
+    ds41_gather_fp4_launch(q, dpacked, rb, K, block, dsel, (int)sel.size(), dout);
+    std::vector<float> got = dev_download(q, dout, (size_t)sel.size() * K);
+    int bad = 0;
+    for (size_t i = 0; i < sel.size(); i++) {
+        for (int k = 0; k < K; k++) {
+            const float want = hround[(size_t)sel[i] * K + (size_t)k];
+            if (std::fabs(want - got[i * (size_t)K + (size_t)k]) > 1e-7f * std::max(1.f, std::fabs(want))) {
+                bad++;
+            }
+        }
+    }
+    ok(bad == 0, "packed FP4 gather matches fp4_round row");
+    // Packed indexer score against decoded keys.
+    const int nh = 2, hd = K, nrows = N;
+    std::vector<float> qi((size_t)nh * hd), w((size_t)nh);
+    for (float & v : qi) v = nd(rr) * 0.2f;
+    for (float & v : w) v = 0.5f + std::fabs(nd(rr));
+    float * dqi = dev_upload(q, qi);
+    float * dw = dev_upload(q, w);
+    float * dsc = dev_alloc<float>(q, (size_t)nrows);
+    ds41_indexer_score_fp4_launch(q, dqi, dpacked, rb, hd, block, dw, dsc, nrows, nh);
+    std::vector<float> sc = dev_download(q, dsc, (size_t)nrows);
+    int sbad = 0;
+    for (int r2 = 0; r2 < nrows; r2++) {
+        double want = 0;
+        for (int hh = 0; hh < nh; hh++) {
+            double dot = 0;
+            for (int k = 0; k < hd; k++) {
+                dot += (double)qi[(size_t)hh * hd + (size_t)k] * (double)hround[(size_t)r2 * K + (size_t)k];
+            }
+            if (dot > 0) want += dot * (double)w[(size_t)hh];
+        }
+        if (std::fabs(want - sc[(size_t)r2]) > 1e-4 * std::max(1.0, std::fabs(want))) sbad++;
+    }
+    ok(sbad == 0, "packed indexer score matches decoded keys");
+    sycl::free(dsel, q);
+    sycl::free(dpacked, q);
+    sycl::free(dout, q);
+    sycl::free(dqi, q);
+    sycl::free(dw, q);
+    sycl::free(dsc, q);
+}
+
+
+// Raw IQ3_XXS / IQ3_S GEMV against the host quant.h dequantizer.  The raw
+// kernels are used by the ds41 expert bank for the IQ3 expert planes; this
+// catches codebook, sign and scale-layout regressions.
+static void test_iq3_raw(sycl::queue & q) {
+    printf("[iq3_raw] IQ3_XXS(type18)/IQ3_S(type21) raw GEMV vs host dequant\n");
+    ds41_iq2_tables htab{};
+    std::memcpy(htab.xxs, ds41_iq2xxs_grid, sizeof(htab.xxs));
+    std::memcpy(htab.xs, ds41_iq2xs_grid, sizeof(htab.xs));
+    std::memcpy(htab.s, ds41_iq2s_grid, sizeof(htab.s));
+    std::memcpy(htab.iq3xxs, ds41_iq3xxs_grid, sizeof(htab.iq3xxs));
+    std::memcpy(htab.iq3s, ds41_iq3s_grid, sizeof(htab.iq3s));
+    std::memcpy(htab.signs, ds41_ksigns_iq2xs, sizeof(htab.signs));
+    ds41_iq2_tables * dtab = sycl::malloc_device<ds41_iq2_tables>(1, q);
+    q.memcpy(dtab, &htab, sizeof(htab)).wait();
+    std::mt19937 rr(9317);
+    for (uint32_t ty : {18u, 21u}) {
+        const int K = 256, N = 3;
+        const int bb = (int)ds41_iq2_block_bytes(ty);
+        std::vector<uint8_t> hw((size_t)N * (size_t)bb);
+        for (int n = 0; n < N; n++) {
+            uint8_t * bp = hw.data() + (size_t)n * (size_t)bb;
+            uint16_t one = 0x3c00; // f16 1.0
+            std::memcpy(bp, &one, 2);
+            for (int i = 2; i < bb; i++) bp[i] = (uint8_t)rr();
+        }
+        std::vector<float> hx((size_t)K), hwref((size_t)K);
+        std::normal_distribution<float> nd(0.f, 1.f);
+        for (float & v : hx) v = nd(rr);
+        uint8_t * dw = dev_upload(q, hw);
+        float * dx = dev_upload(q, hx);
+        float * dy = dev_alloc<float>(q, (size_t)N);
+        ds41_iq2_gemv_launch(q, dw, K, N, ty, 0, 0, dx, dy, 1, 0, 0, dtab);
+        std::vector<float> got = dev_download(q, dy, (size_t)N);
+        double maxd = 0, peak = 0;
+        for (int n = 0; n < N; n++) {
+            dequantize_row(ty, hw.data() + (size_t)n * (size_t)bb, hwref.data(), K);
+            double want = 0;
+            for (int k = 0; k < K; k++) want += (double)hwref[(size_t)k] * (double)hx[(size_t)k];
+            maxd = std::max(maxd, std::fabs(want - got[(size_t)n]));
+            peak = std::max(peak, std::fabs(want));
+        }
+        char tag[64];
+        snprintf(tag, sizeof(tag), "iq3 type=%u", ty);
+        Metrics mt{maxd, peak > 0 ? maxd / peak : maxd, peak};
+        report(tag, mt);
+        ok(mt.rel_peak <= 2e-5, "raw IQ3 GEMV matches host dequant");
+        sycl::free(dw, q);
+        sycl::free(dx, q);
+        sycl::free(dy, q);
+    }
+    sycl::free(dtab, q);
+}
+
 int main() {
     try {
         sycl::queue q(sycl::gpu_selector_v, sycl::property::queue::in_order{});
@@ -922,6 +1164,10 @@ int main() {
         test_gather_window(q);
         test_engram(q);
         test_gemv_rows(q);
+        test_mxfp4(q);
+        test_cand_big(q);
+        test_fp4_cache(q);
+        test_iq3_raw(q);
         printf("\nds41 ops: %d checks, %d failures\n", g_checks, g_failures);
         return g_failures ? 1 : 0;
     } catch (const std::exception & ex) {

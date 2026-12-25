@@ -16,6 +16,8 @@
 
 #include <sycl/sycl.hpp>
 
+#include "ds41_new_keys.h"
+
 namespace si {
 
 // One query row, one layer.
@@ -59,6 +61,8 @@ void ds41_fp4_round_launch(sycl::queue & q, float * v, int n, int block, bool e4
 //   w     [n_head]
 //   score [n_rows]
 void ds41_indexer_score_launch(sycl::queue & q, const float * qi, const float * ik, const float * w,
-                               float * score, int n_rows, int n_head, int hdim);
+                               float * score, int n_rows, int n_head, int hdim, float wscale = 1.f);
+
+
 
 } // namespace si

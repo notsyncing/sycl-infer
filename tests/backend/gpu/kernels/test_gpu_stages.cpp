@@ -18,5 +18,6 @@ int main(int argc, char ** argv) {
     stage_conv(env);
     stage_gdn(env);
     stage_gated_norm(env);
+    stage_ds41_new_keys(env);
     return env.finish("test_gpu_stages");
 }

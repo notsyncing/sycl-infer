@@ -54,6 +54,8 @@
 
 #include "engine.h"
 #include "arch/deepseek41/forward.h"
+#include "arch/deepseek41/engram_cache.h"
+#include "arch/deepseek41/exec_plan.h"
 #include "prefix_cache.h"
 #include "sampler.h"
 #include "common/env.h"
@@ -449,6 +451,7 @@ struct Ctx {
     float freq_win[32];
     float freq_comp[32];
     int rd = 64;
+    ds41_engram_cache engram_cache;
 
     const float * W(const wt & w) { return dense.get(w); }
 };
@@ -698,16 +701,20 @@ static void apply_engram_rows(Ctx & c, int li, std::vector<float> & h, int T,
     const int ncol = d.ple_n_heads;
     const int hd = d.ple_head_dim; // 256
 
-    // Gather the 24 rows a token needs.
-    const wt & tab = ds41_model(*c.m).ple_table;
-    const size_t rb = ggml_row_bytes(tab.type, (uint64_t)tab.K);
-    const char * base = (const char *)tab.data;
+    // Gather the 24 rows a token needs through the shared RAM/pread cache.
     std::vector<float> ev((size_t)T * ncol * hd, 0.f);
-    for (int t = 0; t < T; t++) {
-        for (int col = 0; col < ncol; col++) {
-            int row = rows[(size_t)t * ncol + col];
-            float * dst = ev.data() + ((size_t)t * ncol + col) * hd;
-            dequant_row_local(tab.type, base + (size_t)row * rb, dst, hd);
+    if (c.engram_cache.ready()) {
+        c.engram_cache.gather(rows.data(), T * ncol, ev.data());
+    } else {
+        const wt & tab = ds41_model(*c.m).ple_table;
+        const size_t rb = ggml_row_bytes(tab.type, (uint64_t)tab.K);
+        const char * base = (const char *)tab.data;
+        for (int t = 0; t < T; t++) {
+            for (int col = 0; col < ncol; col++) {
+                int row = rows[(size_t)t * ncol + col];
+                float * dst = ev.data() + ((size_t)t * ncol + col) * hd;
+                dequant_row_local(tab.type, base + (size_t)row * rb, dst, hd);
+            }
         }
     }
     if (g_eng_bf16) {
@@ -1850,21 +1857,27 @@ static void attention_one(Ctx & c, int li, const float * x, DecState & st, float
     std::memcpy(o_out, y.data(), sizeof(float) * (size_t)dim);
 }
 
-// One token through the whole trunk.  `want_logits` is false for all but the
-// last prompt token, which skips the (129280-wide) head on the prompt pass.
-static void forward_one(Ctx & c, int tok, DecState & st, std::vector<float> * logits,
-                        bool want_logits) {
+// One token through [l0, l1).  The encoder half of a prompt prefill calls this
+// with l0=0, l1=prune_layer+1 and keeps only the trailing window of h/pre plus
+// the candidate mask for the second (decoder) pass.  Decode calls l0=0,
+// l1=n_layer.  `push_hist` is true only for an encoder pass; the decoder half
+// has no Engram layer.
+static void forward_layers_range(Ctx & c, int tok, DecState & st, int l0, int l1, bool push_hist,
+                                 const float * init_h, const float * init_pre, std::vector<float> * out_h,
+                                 std::vector<float> * out_pre, std::vector<float> * logits, bool want_logits) {
     const hparams & hp = *c.hp;
     const ds41_hparams & d = *c.d;
     const int dim = hp.n_embd, hc = d.hc_mult;
     const int T = 1;
     const bool is_img = g_mm.img_row && st.pos < g_mm.n_tok && g_mm.img_row[st.pos] >= 0;
 
-    dec_push_token(c, st, tok);
-
-    // embedding: h[s][e] = dequant(tok_embd[tok])
     std::vector<float> h((size_t)hc * (size_t)dim);
-    {
+    std::vector<float> pre((size_t)hc, 0.f);
+    if (l0 == 0) {
+        if (push_hist) {
+            dec_push_token(c, st, tok);
+        }
+        // embedding: h[s][e] = dequant(tok_embd[tok])
         const wt & te = c.m->tok_embd;
         const size_t rb = ggml_row_bytes(te.type, (uint64_t)te.K);
         const char * base = (const char *)te.data;
@@ -1883,16 +1896,21 @@ static void forward_one(Ctx & c, int tok, DecState & st, std::vector<float> * lo
         for (int s = 1; s < hc; s++) {
             std::memcpy(h.data() + (size_t)s * (size_t)dim, row, sizeof(float) * (size_t)dim);
         }
+        pre[0] = 1.f;
+    } else {
+        if (init_h) {
+            std::memcpy(h.data(), init_h, sizeof(float) * (size_t)hc * (size_t)dim);
+        }
+        if (init_pre) {
+            std::memcpy(pre.data(), init_pre, sizeof(float) * (size_t)hc);
+        }
     }
-    std::vector<float> pre((size_t)hc, 0.f);
-    pre[0] = 1.f;
 
     Fwd fw{&c, &hp, &d, 1, {}};
-
     std::vector<float> res, mix_x, x, o, y;
     std::vector<float> a_pre, a_post, a_comb, f_pre, f_post, f_comb;
 
-    for (int li = 0; li < hp.n_layer; li++) {
+    for (int li = l0; li < l1; li++) {
         const layer_t & L = c.m->layers[(size_t)li];
         if (d.is_ple[li] && !is_img) {
             std::vector<int> rows;
@@ -1934,6 +1952,12 @@ static void forward_one(Ctx & c, int tok, DecState & st, std::vector<float> * lo
     }
     st.pos++;
 
+    if (out_h) {
+        *out_h = h;
+    }
+    if (out_pre) {
+        *out_pre = pre;
+    }
     if (!want_logits) {
         return;
     }
@@ -1947,6 +1971,14 @@ static void forward_one(Ctx & c, int tok, DecState & st, std::vector<float> * lo
     linear(c, Wh, head.N, head.K, xn.data(), 1, dim, logits->data(), head.N);
 }
 
+// One token through the whole trunk.  `want_logits` is false for all but the
+// last prompt token, which skips the (129280-wide) head on the prompt pass.
+static void forward_one(Ctx & c, int tok, DecState & st, std::vector<float> * logits,
+                        bool want_logits) {
+    forward_layers_range(c, tok, st, 0, c.hp->n_layer, true, nullptr, nullptr, nullptr, nullptr, logits,
+                         want_logits);
+}
+
 // A ds41-specific, in-process prefix cache.  The engine's tiered prefix cache is
 // keyed on the paged KV pool, which this forward does not use; the reusable
 // state here is the window ring + compressed caches + DSA candidate mask +
@@ -1957,10 +1989,11 @@ static void forward_one(Ctx & c, int tok, DecState & st, std::vector<float> * lo
 // hits even when the prompt as a whole is new.
 //
 // A snapshot is taken at the prompt end and every `PF_DS41_PC_EVERY` tokens
-// (default 16) during it.  Total bytes are bounded (default 512 MiB,
+// (default 32) during it.  Total bytes are bounded (default 512 MiB,
 // `PF_DS41_PC_MB`), evicting least-recently-used snapshots; a state larger than
 // a quarter of the cap is skipped, so a long-context slice cannot pin the
-// process.  `PF_DS41_PC=0` disables lookups and stores (the cold-run A/B).
+// process.  `PF_PREFIX_CACHE=0` (master) or `PF_DS41_PC=0` disables lookups
+// and stores (the cold-run A/B).
 struct PcPayload {
     DecState st;
     std::vector<float> logits;
@@ -1976,12 +2009,16 @@ static ds41_prefix_cache<PcPayload> & pc_cache() {
     return c;
 }
 static bool pc_enabled() {
+    const char * master = si::env::str("PF_PREFIX_CACHE");
+    if (master && atoi(master) == 0) {
+        return false;
+    }
     const char * v = si::env::str("PF_DS41_PC");
     return v == nullptr || (v[0] != '\0' && !(v[0] == '0' && v[1] == '\0'));
 }
 static int pc_every() {
-    const int n = si::env::i32("PF_DS41_PC_EVERY", 16);
-    return n > 0 ? n : 16;
+    const int n = si::env::i32("PF_DS41_PC_EVERY", 32);
+    return n > 0 ? n : 32;
 }
 static size_t pc_state_bytes(const DecState & st) {
     size_t b = st.win.size() * sizeof(float) + st.win_at.size() * sizeof(int) + st.sel.size() * sizeof(int)
@@ -2028,12 +2065,87 @@ static void pc_store(uint64_t h, int consumed, const DecState & st, const std::v
     }
 }
 
+// Encoder/decoder prompt prefill for the host reference.  Layers 0..prune are
+// evaluated for every prompt token; the trailing window of hidden/pre state and
+// the layer-20 candidate masks are then replayed through layers prune+1..39.
+// This mirrors the GPU path and llama.cpp's sliced ubatch, and removes the
+// upper half's weights and DSA index sources from the O(prompt) prefill work.
+struct Ds41TailRow {
+    std::vector<float> h;
+    std::vector<float> pre;
+    std::vector<uint8_t> cand;
+    int cand_nb = 0, cand_clen = 0;
+    bool has_cand = false;
+    std::vector<int> sel;
+    int sel_k = 0;
+};
+
+static void forward_prompt_pruned(Ctx & c, const std::vector<int> & ids, DecState & st,
+                                  std::vector<float> & logits) {
+    const hparams & hp = *c.hp;
+    const ds41_hparams & d = *c.d;
+    const ds41_prefill_plan plan = ds41_make_prefill_plan(hp, d, true);
+    const int keep = plan.keep_rows;
+    const int dim = hp.n_embd, hc = d.hc_mult;
+    std::vector<Ds41TailRow> ring((size_t)keep);
+    logits.clear();
+    for (size_t i = 0; i < ids.size(); i++) {
+        Ds41TailRow & t = ring[i % (size_t)keep];
+        forward_layers_range(c, ids[i], st, 0, plan.prune_layer + 1, true, nullptr, nullptr, &t.h, &t.pre,
+                             nullptr, false);
+        t.cand = st.cand;
+        t.cand_nb = st.cand_nb;
+        t.cand_clen = st.cand_clen;
+        t.has_cand = st.has_cand;
+        t.sel = st.sel;
+        t.sel_k = st.sel_k;
+    }
+    const int n = (int)ids.size();
+    const int tail_n = std::min(n, keep);
+    const int first = n - tail_n;
+    const int prompt_end = st.pos;
+    for (int j = 0; j < tail_n; j++) {
+        const int pos = first + j;
+        Ds41TailRow & t = ring[(size_t)pos % (size_t)keep];
+        st.pos = pos;
+        st.cand = t.cand;
+        st.cand_nb = t.cand_nb;
+        st.cand_clen = t.cand_clen;
+        st.has_cand = t.has_cand;
+        st.sel = t.sel;
+        st.sel_k = t.sel_k;
+        const bool last = (j + 1 == tail_n);
+        forward_layers_range(c, ids[(size_t)pos], st, plan.prune_layer + 1, hp.n_layer, false, t.h.data(),
+                             t.pre.data(), nullptr, nullptr, &logits, last);
+    }
+    st.pos = prompt_end;
+    (void)dim;
+    (void)hc;
+}
+
 // Forward ids[begin..] on a state whose chain hash for [0..begin) is `chain`
 // (ds41_pc_seed() when begin == 0).  Takes the prompt-end snapshot with the
 // logits, plus one without logits at every `pc_every` boundary.
 static void forward_prompt_range(Ctx & c, const std::vector<int> & ids, size_t begin, uint64_t chain, DecState & st,
                                  std::vector<float> & logits, bool pc_on) {
     logits.clear();
+    const ds41_prefill_plan plan = ds41_make_prefill_plan(*c.hp, *c.d, g_mm.img_row == nullptr);
+    // The pruned prefill keeps only the trailing window of the decoder half, so
+    // it cannot emit the 32-token prefix-cache checkpoints the host cache is
+    // required to provide.  Keep the full per-token path whenever PC is on;
+    // the encoder/decoder split remains the PC-off diagnostic path (the GPU
+    // forward has its own prompt snapshot).
+    if (plan.enabled && begin == 0 && !pc_on && !ids.empty()) {
+        forward_prompt_pruned(c, ids, st, logits);
+        uint64_t h = chain;
+        for (int id : ids) {
+            h = ds41_pc_step(h, id);
+        }
+        if (pc_on) {
+            pc_store(h, (int)ids.size(), st, logits);
+        }
+        return;
+    }
     const size_t every = (size_t)pc_every();
     const std::vector<float> no_logits;
     for (size_t i = begin; i < ids.size(); i++) {
@@ -2093,6 +2205,17 @@ std::vector<int> ds41_generate(model & m, tokenizer & tk, const std::vector<int>
     const float bs = d.yarn_beta_slow > 0.f ? d.yarn_beta_slow : 1.f;
     build_freqs(c.freq_comp, hp.n_rot, d.compress_rope_base > 0.f ? d.compress_rope_base : 160000.f, orig, factor,
                 bf, bs);
+    {
+        size_t em_mb = m.prof ? m.prof->policy.engram_ram_mb_default : 0;
+        if (const char * es = si::env::str("PF_DS41_ENGRAM_MB")) {
+            const long v = atol(es);
+            if (v >= 0) {
+                em_mb = (size_t)v;
+            }
+        }
+        c.engram_cache.init(m, ds41_model(m).ple_table, d.ple_head_dim, em_mb,
+                            si::env::i32("PF_DS41_ENGRAM_THREADS", 16));
+    }
 
     g_mm = MmView{};
     if (mm && !mm->embd.empty() && !mm->img_row.empty()) {

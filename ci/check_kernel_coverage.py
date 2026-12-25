@@ -21,7 +21,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GPU_HDR = os.path.join(ROOT, "src/backend/gpu/kernels/kernels.h")
 # Model-owned kernel headers that declare launchers outside kernels.h.  The map
 # and this gate must know them too, or a new subsystem's kernels are invisible.
-GPU_EXTRA_HDRS = [os.path.join(ROOT, "src/backend/gpu/kernels/inkling2_moe.h")]
+GPU_EXTRA_HDRS = [os.path.join(ROOT, "src/backend/gpu/kernels/inkling2_moe.h"),
+                  os.path.join(ROOT, "src/backend/gpu/kernels/ds41_mxfp4.h"),
+                  os.path.join(ROOT, "src/backend/gpu/kernels/ds41_new_keys.h")]
 CPU_HDR = os.path.join(ROOT, "src/backend/cpu/cpu_types.h")
 MAP = os.path.join(ROOT, "ci/kernel_test_map.txt")
 CMAKE = os.path.join(ROOT, "CMakeLists.txt")

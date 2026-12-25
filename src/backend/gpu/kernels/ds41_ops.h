@@ -10,6 +10,8 @@
 
 #include <sycl/sycl.hpp> // IWYU pragma: keep
 
+#include "ds41_new_keys.h"
+
 namespace si {
 
 // In-place E4M3 rounding with one power-of-two scale per `block` values

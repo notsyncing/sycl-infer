@@ -36,6 +36,7 @@ const char * ggml_type_name(uint32_t t) {
     case GGML_TYPE_IQ3_S: return "IQ3_S";
     case GGML_TYPE_IQ4_XS: return "IQ4_XS";
     case GGML_TYPE_BF16: return "BF16";
+    case GGML_TYPE_MXFP4: return "MXFP4";
     default: return "?";
     }
 }
@@ -50,7 +51,8 @@ size_t ggml_blck_size(uint32_t t) {
     case GGML_TYPE_Q5_0:
     case GGML_TYPE_Q5_1:
     case GGML_TYPE_Q8_0:
-    case GGML_TYPE_Q8_1: return 32;
+    case GGML_TYPE_Q8_1:
+    case GGML_TYPE_MXFP4: return 32;
     case GGML_TYPE_Q2_K:
     case GGML_TYPE_Q3_K:
     case GGML_TYPE_Q4_K:
@@ -94,6 +96,7 @@ size_t ggml_type_size(uint32_t t) {
     case GGML_TYPE_IQ4_NL: return 2 + 16; // 2 + 16
     case GGML_TYPE_IQ3_S: return 2 + 64 + 32 + 8 + 4; // 2 + QK_K/4 + QK_K/8 + QK_K/32 + 4
     case GGML_TYPE_IQ4_XS: return 2 + 2 + 128 + 4; // 2 + 2 + QK_K/2 + QK_K/64
+    case GGML_TYPE_MXFP4: return 1 + 16; // E8M0 scale + 16 B packed E2M1
     case GGML_TYPE_Q2_0: return 2 + 16; // QK2_0 = 64 values, 2 bits each
     case GGML_TYPE_NVFP4: return 4 + 32; // 4 UE4M3 sub-block scales + 32 B E2M1 codes
     default: throw std::runtime_error("unsupported ggml type size");

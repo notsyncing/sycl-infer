@@ -58,7 +58,7 @@ inline float iq2_h2f(uint16_t h) {
 template <uint32_t QT, int MMAX>
 void iq2_gemv_group_impl(queue & q, const char * wbase, int K, int N, int M, int x_stride, int y_stride,
                          const float * dx, float * dy, const ds41_iq2_tables * tab) {
-    constexpr int BB = (QT == 16) ? 66 : ((QT == 17) ? 74 : 82);
+    constexpr int BB = (QT == 16) ? 66 : ((QT == 17) ? 74 : ((QT == 22) ? 82 : ((QT == 18) ? 98 : 110)));
     constexpr int ROWS = kDs41Iq2RowsPerWg;
     constexpr int WG = ROWS * 32;
     const int nblocks = K / kDs41Iq2QK;
@@ -100,18 +100,8 @@ void iq2_gemv_group_impl(queue & q, const char * wbase, int K, int N, int M, int
                 uint8_t signs;
                 float db;
                 if constexpr (QT == 16) { // IQ2_XXS
-                    // 8 bytes per sub-block: 4 grid bytes, then 4 bytes packed
-                    // as 4 x 7-bit signs + a 4-bit sub-block scale.  Load the
-                    // two words whole: byte-at-a-time assembly emitted five
-                    // loads per lane and dominated this type's time.
                     uint32_t gw;
                     uint32_t sw;
-                    // A 66-byte block makes these two words 2-byte aligned on
-                    // even super-blocks and 4-byte aligned on odd ones.  sb is
-                    // warp-uniform, so this branch is not divergent.  The
-                    // unaligned single 32-bit loads measured 76 us on the
-                    // 2x2304 x 5120 cell; two aligned halves per word measure
-                    // 45.7 and this parity split 40.3.
                     if (sb & 1) {
                         __builtin_memcpy(&gw, qs + 8 * ib, 4);
                         __builtin_memcpy(&sw, qs + 8 * ib + 4, 4);
@@ -127,6 +117,19 @@ void iq2_gemv_group_impl(queue & q, const char * wbase, int K, int N, int M, int
                     gi = (int)((gw >> (8 * l)) & 0xffu);
                     signs = tab->signs[(sw >> (7 * l)) & 127u];
                     db = d * (0.5f + (float)(sw >> 28)) * 0.25f;
+                } else if constexpr (QT == 18) { // IQ3_XXS
+                    uint32_t aux;
+                    __builtin_memcpy(&aux, qs + 64 + 4 * ib, 4);
+                    const uint8_t * gp = qs + 8 * ib + 2 * l;
+                    gi = ((int)gp[0]) | (((int)gp[1]) << 8);
+                    // Two 8-value grids split into 4+4 values, one sign pattern.
+                    signs = tab->signs[(aux >> (7 * l)) & 127u];
+                    db = d * (0.5f + (float)(aux >> 28)) * 0.5f;
+                } else if constexpr (QT == 21) { // IQ3_S
+                    gi = 0;
+                    signs = qs[72 + ib * 4 + l];
+                    const uint8_t sc = qs[104 + (ib >> 1)];
+                    db = d * (1.f + 2.f * (float)((ib & 1) ? (sc >> 4) : (sc & 0xf)));
                 } else if constexpr (QT == 17) { // IQ2_XS
                     // One u16 per group: 9-bit grid index, 7-bit sign index.
                     // 8 sub-block scale bytes follow the 64 code bytes.
@@ -148,17 +151,40 @@ void iq2_gemv_group_impl(queue & q, const char * wbase, int K, int N, int M, int
                     db = d * (0.5f + (float)nib) * 0.25f;
                 }
 
-                const uint64_t g =
-                    (QT == 16) ? tab->xxs[gi] : ((QT == 17) ? tab->xs[gi] : tab->s[gi]);
                 const int xoff = sb * kDs41Iq2QK + 8 * lane;
 
                 // The lane's 8 grid values and signs do not depend on the
                 // batch row, so decode them once and reuse them across M.
                 float wv[8];
-#pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    float v = (float)((g >> (8 * j)) & 0xFFu);
-                    wv[j] = (signs & (1u << j)) ? -v : v;
+                if constexpr (QT == 18) {
+                    const uint32_t g1 = tab->iq3xxs[gi & 255];
+                    const uint32_t g2 = tab->iq3xxs[(gi >> 8) & 255];
+                    for (int j = 0; j < 4; j++) {
+                        float v = (float)((g1 >> (8 * j)) & 0xFFu);
+                        wv[j] = (signs & (1u << j)) ? -v : v;
+                        const float v2 = (float)((g2 >> (8 * j)) & 0xFFu);
+                        wv[j + 4] = (signs & (1u << (j + 4))) ? -v2 : v2;
+                    }
+                } else if constexpr (QT == 21) {
+                    const uint8_t qhb = qs[64 + ib];
+                    const uint8_t * gp = qs + ib * 8 + 2 * l;
+                    const int g1i = (int)gp[0] | ((int)(((unsigned)qhb << (8 - 2 * l)) & 256));
+                    const int g2i = (int)gp[1] | ((int)(((unsigned)qhb << (7 - 2 * l)) & 256));
+                    const uint32_t g1 = tab->iq3s[g1i & 511];
+                    const uint32_t g2 = tab->iq3s[g2i & 511];
+                    for (int j = 0; j < 4; j++) {
+                        float v = (float)((g1 >> (8 * j)) & 0xFFu);
+                        wv[j] = (signs & (1u << j)) ? -v : v;
+                        const float v2 = (float)((g2 >> (8 * j)) & 0xFFu);
+                        wv[j + 4] = (signs & (1u << (j + 4))) ? -v2 : v2;
+                    }
+                } else {
+                    const uint64_t g =
+                        (QT == 16) ? tab->xxs[gi] : ((QT == 17) ? tab->xs[gi] : tab->s[gi]);
+                    for (int j = 0; j < 8; ++j) {
+                        float v = (float)((g >> (8 * j)) & 0xFFu);
+                        wv[j] = (signs & (1u << j)) ? -v : v;
+                    }
                 }
                 // Two 16-byte activation loads instead of eight scalar loads.
                 // At a fixed lane the 8 values are contiguous and 32-byte
@@ -215,7 +241,7 @@ void iq2_gemv_group_impl(queue & q, const char * wbase, int K, int N, int M, int
 template <uint32_t QT, int MMAX>
 void iq2_gemv_value_impl(queue & q, const char * wbase, int K, int N, int M, int x_stride, int y_stride,
                          const float * dx, float * dy, const ds41_iq2_tables * tab) {
-    constexpr int BB = (QT == 16) ? 66 : ((QT == 17) ? 74 : 82);
+    constexpr int BB = (QT == 16) ? 66 : ((QT == 17) ? 74 : ((QT == 22) ? 82 : ((QT == 18) ? 98 : 110)));
     constexpr int ROWS = kDs41Iq2RowsPerWg;
     constexpr int WG = ROWS * 32;
     const int nblocks = K / kDs41Iq2QK;
@@ -336,8 +362,10 @@ void iq2_dispatch_m(queue & q, const char * wbase, int K, int N, int M, int x_st
         iq2_dispatch_one<QT, 2>(q, wbase, K, N, M, x_stride, y_stride, dx, dy, tab, variant);
     } else if (M <= 4) {
         iq2_dispatch_one<QT, 4>(q, wbase, K, N, M, x_stride, y_stride, dx, dy, tab, variant);
-    } else {
+    } else if (M <= 8) {
         iq2_dispatch_one<QT, 8>(q, wbase, K, N, M, x_stride, y_stride, dx, dy, tab, variant);
+    } else {
+        iq2_dispatch_one<QT, 16>(q, wbase, K, N, M, x_stride, y_stride, dx, dy, tab, variant);
     }
 }
 
@@ -354,7 +382,7 @@ void ds41_iq2_gemv_launch(queue & q, const void * w_row_base, int K, int N_out, 
     }
     const size_t bb = ds41_iq2_block_bytes(type);
     if (bb == 0) {
-        throw std::invalid_argument("ds41_iq2: type is not IQ2_XXS/IQ2_XS/IQ2_S");
+        throw std::invalid_argument("ds41_iq2: type is not IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S");
     }
     if (d_tables == nullptr) {
         throw std::invalid_argument("ds41_iq2: a device ds41_iq2_tables blob is required");
@@ -362,8 +390,8 @@ void ds41_iq2_gemv_launch(queue & q, const void * w_row_base, int K, int N_out, 
     if (M < 1) {
         M = 1;
     }
-    if (M > 8) {
-        throw std::invalid_argument("ds41_iq2: M must be <= 8");
+    if (M > 16) {
+        throw std::invalid_argument("ds41_iq2: M must be <= 16");
     }
     if (x_stride == 0) {
         x_stride = K;
@@ -386,6 +414,8 @@ void ds41_iq2_gemv_launch(queue & q, const void * w_row_base, int K, int N_out, 
     case 16: iq2_dispatch_m<16>(q, w, K, N_out, M, x_stride, y_stride, d_x, d_y, d_tables, variant); break;
     case 17: iq2_dispatch_m<17>(q, w, K, N_out, M, x_stride, y_stride, d_x, d_y, d_tables, variant); break;
     case 22: iq2_dispatch_m<22>(q, w, K, N_out, M, x_stride, y_stride, d_x, d_y, d_tables, variant); break;
+    case 18: iq2_dispatch_m<18>(q, w, K, N_out, M, x_stride, y_stride, d_x, d_y, d_tables, 0); break;
+    case 21: iq2_dispatch_m<21>(q, w, K, N_out, M, x_stride, y_stride, d_x, d_y, d_tables, 0); break;
     default: break;
     }
 }

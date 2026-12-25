@@ -545,6 +545,39 @@ void ds41_cand_blocks_launch(queue & q, const float * score, int n_vis, int bloc
 
 // ---------------------------------------------------------------- candidate mask
 // In place: anything outside a kept block becomes -inf.
+
+void ds41_cand_blocks_big_launch(queue & q, const float * score, int n_vis, int block, int topk_blocks,
+                                 float * bmax, int32_t * ids, uint8_t * keep, int * nb) {
+    const int nblk = (n_vis > 0 && block > 0) ? (n_vis + block - 1) / block : 0;
+    if (nb) {
+        q.single_task([=]() { *nb = nblk; });
+    }
+    if (!score || !bmax || !ids || !keep || n_vis <= 0 || block <= 0 || nblk <= 0) {
+        return;
+    }
+    q.parallel_for(range<1>((size_t)nblk), [=](id<1> ib) {
+        const int b = (int)ib[0];
+        const int hi = n_vis < (b + 1) * block ? n_vis : (b + 1) * block;
+        float m = -INFINITY;
+        for (int c = b * block; c < hi; c++) {
+            m = sycl::fmax(m, score[c]);
+        }
+        bmax[b] = (b == (n_vis - 1) / block) ? INFINITY : m;
+    });
+    const int take = topk_blocks < nblk ? topk_blocks : nblk;
+    q.memset(keep, 0, (size_t)nblk);
+    if (take <= 0) {
+        return;
+    }
+    ds41_select_launch(q, bmax, nblk, take, ids);
+    q.parallel_for(range<1>((size_t)take), [=](id<1> i) {
+        const int b = ids[i];
+        if (b >= 0 && b < nblk) {
+            keep[b] = 1;
+        }
+    });
+}
+
 void ds41_cand_mask_launch(queue & q, float * score, const uint8_t * keep, int n_vis, int block) {
     if (!score || !keep || n_vis <= 0 || block <= 0) {
         return;

@@ -1,10 +1,11 @@
 #pragma once
-// DeepSeek-V4.1-Flash's opt-in batched dense-prefill helpers.
+// DeepSeek-V4.1-Flash's batched dense-prefill helpers.
 //
-// PF_DS41_BATCH_PF selects the chunk size (0 = the unchanged per-token loop,
-// 8/16/32 = the opt-in layer-major path).  Only dense linears are batched;
-// RoPE/window/compressor/indexer/MLA, router top-k, routed experts, Engram's
-// host hash and the head stay per token (the head runs once per prompt).
+// PF_DS41_BATCH_PF selects the chunk size (default 128, 8/16/32/64/128; 0 restores
+// the legacy per-token loop).  Only dense linears are batched; RoPE/window/
+// compressor/indexer/MLA, routed experts, Engram's cached gather and the head
+// stay per token (the head runs once per prompt).  The router, selector and
+// candidate blocks are device-side.
 //
 // The dense store's oneDNN instance is the SAME decode instance, widened from
 // cap_M=2 to cap_M=8 when the knob is on: 8 is nat_gemm's batched M window, and
@@ -21,9 +22,9 @@
 namespace si {
 
 // The sub-batch M used by both the store's cap_M and the row GEMM.
-constexpr int kDs41BatchGemvM = 8;
+constexpr int kDs41BatchGemvM = 128;
 
-// PF_DS41_BATCH_PF, validated: 0 (off, default), 8, 16 or 32.
+// PF_DS41_BATCH_PF, validated: 0 (off), 8, 16, 32, 64 or 128 (default).
 int ds41_batch_pf_m();
 
 // out[m][out_stride + n] = alpha * W[n][k]*x[m][x_stride + k] + residual[m][n].

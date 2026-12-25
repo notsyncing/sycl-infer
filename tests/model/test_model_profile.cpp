@@ -347,9 +347,13 @@ int main() {
     CHECK(ds.policy.prefix_cache, "deepseek41 checkpoints its window + compressed state");
     CHECK(ds.policy.prefill == model_profile::prefill_kind::whole_prompt, "deepseek41 prefill is whole_prompt");
     CHECK(ds.policy.auto_layer_map && ds.policy.md_splits, "deepseek41 takes the per-tensor map and keeps splits");
-    CHECK(ds.policy.engram_ram_mb_default == 8192u, "deepseek41 engram default is 8192 MiB");
+    CHECK(ds.policy.engram_ram_mb_default == 32768u, "deepseek41 engram default is 32768 MiB");
     CHECK(ds.policy.keep_file_cache, "deepseek41 keeps the shard page cache");
     CHECK(ds.policy.kv_type && *ds.policy.kv_type, "deepseek41 names its model-owned KV type");
+    CHECK(std::string(ds.policy.kv_type).find("fp4") != std::string::npos,
+          "deepseek41 KV type is the packed fp4 compressed cache");
+    CHECK(ds.spec.why && std::string(ds.spec.why).find("DSpark") != std::string::npos,
+          "deepseek41 pins the DSpark capacity/rollback opt-out reason");
     CHECK(ds.rep.arch_dnnl_int8, "deepseek41 declares its arch-owned oneDNN int8 store");
     CHECK(ds.residual.hyper && ds.residual.streams == 4 && ds.residual.low_rank == 24,
           "deepseek41 mHC is 4 streams / 24 mix outputs");

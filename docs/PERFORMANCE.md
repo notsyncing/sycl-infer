@@ -678,9 +678,11 @@ dominates and does not amortise over the batch the way the weight pass does.
 
 ### 6.4 DeepSeek-V4.1-Flash (deepseek41)
 
-The reference file is `DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XS` (40 layers, 64x512 MLA,
-group-shared compressed KV, 384 experts top-6, Engram).  It does **not** fit the 2x16 GB cards:
-155 GiB of text weights plus a 110 GiB Engram table.  The measured path is therefore the host
+The measurements below use `DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XS` (40 layers, 64x512 MLA,
+group-shared compressed KV, 384 experts top-6, Engram); the 1214 `UD-Q2_K_XL` file has the same
+core geometry (311.8 GiB total, 185.7 GiB trunk + 126.1 GiB Engram, IQ2/IQ3 + 7 MXFP4 expert
+planes and a 7.4 GiB DSpark sidecar) and has **not been measured** on this platform.  The 1017
+file does **not** fit the 2x16 GB cards: 155 GiB of text weights plus a 110 GiB Engram table.  The measured path is therefore the host
 forward (CPU backend, i9-10940X, 28 threads), with the vision tower on the A770; the GPU engine
 path and its numbers are in [design/23-deepseek41.md](design/23-deepseek41.md) and are added
 here once its benchmark is recorded.
@@ -734,9 +736,11 @@ and ~5.00 tok/s steady (hit 58.0 %).  Decode, differenced over 64 forward-only
 tokens from an 80-token prompt: **7.35 tok/s** at 18000 MB.  The dense
 projections sum to **28.8 ms of per-token component work** (sum of per-call microbench times
 over 40 layers: `wq_a` 0.117, `wq_b` 0.125, `wkv` 0.024, `wo_a` 8x0.027, `wo_b` 0.123, shared
-ffn 0.113 ms per layer), against an `attn` phase that also contains the MLA core.  The batched-dense
+ffn 0.113 ms per layer), against an `attn` phase that also contains the MLA core.  The old batched-dense
 alternative, its per-shape oneDNN microbench and the 1.15-1.18x ceiling are in
-`design/23-deepseek41.md` ("Batched prefill + oneDNN dense"); no batched prefill is implemented.
+`design/23-deepseek41.md`; the current forward now has a chunked layer-major prefill
+(`PF_DS41_BATCH_PF=8|16|32`, default 32) with the encoder/decoder split and no fresh
+measurement table in this window.
 The pre-dense-store cells are in [§11](#11-history-superseded-cells-and-builds).
 
 **GPU path (dense k5 stores).**  ctx 512, `--device gpu --layer-map 0-19:gpu.0,20-39:gpu.1
@@ -752,8 +756,9 @@ allocated; text-only 19000 is the measured max).  Correctness on the same build:
 does not amortize because 384 experts with top-6 leave ~1 pair per expert over a chunk.  The
 A770 does have XMX and the current oneDNN (3.13.2) uses it: `jit:xe_hp:gemm:any` measures 41-44
 T-MAC/s plain s8 / 22-30 grouped at M=512 here; the per-token M=1 walk cannot use it for prefill
-without a chunked forward (see design/23-deepseek41.md's Phase 2 note), and the MoE's IQ2 format
-blocks s8/u4 without tripling the bank footprint.
+without a chunked forward; the rewrite adds `forward_chunk` with `PF_DS41_BATCH_PF` plus the
+encoder/decoder split (see design/23-deepseek41.md), and the MoE's IQ2/MXFP4 format blocks
+s8/u4 without tripling the bank footprint.
 
 **Dense oneDNN stores.**  The dense Q5_K linears ran at 110 GB/s through the raw fp32-dequant
 GEMV (`gemv_dec_vec_kernel<13>`).  They now use the native k5 store (0.75 B/w, exact values, 249

@@ -376,6 +376,7 @@ add_library(sycl_infer_core STATIC
     src/backend/gpu/kernels/ds41_attn.cpp
     src/backend/gpu/kernels/ds41_hc.cpp
     src/backend/gpu/kernels/ds41_iq2.cpp
+    src/backend/gpu/kernels/ds41_mxfp4.cpp
     src/backend/gpu/kernels/ds41_ops.cpp
     src/backend/gpu/kernels/at.cpp
     src/backend/gpu/kernels/q4exp.cpp
@@ -423,6 +424,7 @@ add_library(sycl_infer_core STATIC
     src/engine/arch/deepseek41/forward_host.cpp
     src/engine/arch/deepseek41/forward_gpu.cpp
     src/engine/arch/deepseek41/dense_store.cpp
+    src/engine/arch/deepseek41/engram_cache.cpp
     src/engine/arch/deepseek41/runtime.cpp
     src/engine/arch/inkling2/runtime.cpp
     src/engine/arch/inkling2/forward_host.cpp
@@ -1001,6 +1003,7 @@ si_add_test(test_cpu_inkling_units tests/backend/cpu/kernels/test_cpu_inkling_un
 si_add_test(test_cpu_gemv_units tests/backend/cpu/kernels/test_cpu_gemv_units.cpp)
 si_add_test(test_cpu_moe_qsa_units tests/backend/cpu/kernels/test_cpu_moe_qsa_units.cpp)
 si_add_test(test_cpu_q4_units tests/backend/cpu/kernels/test_cpu_q4_units.cpp)
+si_add_test(test_cpu_ds41_units tests/backend/cpu/kernels/test_cpu_ds41_units.cpp)
 si_add_test(test_cpu_par_units tests/backend/cpu/kernels/test_cpu_par_units.cpp)
 si_add_test(test_forward     tests/backend/gpu/test_forward.cpp)
 si_add_test(test_gpu_vs_ref  tests/backend/gpu/test_gpu_vs_ref.cpp)
@@ -1064,6 +1067,7 @@ si_add_host_test(test_mineru_layout
 # ds41's model-owned prefix cache: the prefix hashing and LRU bookkeeping are
 # header-only, so this needs no GGUF and no GPU.
 si_add_host_test(test_ds41_pc tests/engine/test_ds41_pc.cpp)
+si_add_test(test_ds41_plan tests/engine/test_ds41_plan.cpp)
 
 # Split-GGUF loading, including a metadata-only shard (n_tensors == 0, header ends
 # at EOF).  gguf.cpp is SYCL-free, so this stays a host test: no GPU, no model.
@@ -1093,6 +1097,7 @@ si_add_test(test_gpu_stages
     tests/backend/gpu/kernels/conv_stage.cpp
     tests/backend/gpu/kernels/gdn_stage.cpp
     tests/backend/gpu/kernels/gated_norm_stage.cpp
+    tests/backend/gpu/kernels/ds41_new_stage.cpp
 )
 si_add_host_test(test_q4_pp_units tests/engine/test_q4_pp_units.cpp)
 
@@ -1107,7 +1112,7 @@ si_add_router_test(test_router_control   tests/router/test_router_control.cpp)
 
 if(BUILD_TESTING)
     if(NOT SI_ROUTER_ONLY)
-        foreach(name IN ITEMS test_response_parser test_request_parse test_response_json test_sampler test_guided test_pc_disk test_pc_ram test_cpu_gdn test_cpu_elementwise_units test_cpu_attn_units test_cpu_gemv_units test_cpu_moe_qsa_units test_cpu_q4_units test_cpu_par_units test_q4_pp_units test_sse_cancel test_control test_hparams test_model_profile test_f16conv test_yarn test_kv_type test_chat_builtin test_chat_deepseek test_quant_synth test_q20_bf16_pack test_w8_layout test_dev_profile test_mm_step test_vision_batch test_pipeline_registry test_pipeline_route test_mineru_layout test_ds41_pc test_gguf_split test_dspark_loader test_arch_ops test_embed_tokenizer test_inkling_vision test_cpu_inkling_units)
+        foreach(name IN ITEMS test_response_parser test_request_parse test_response_json test_sampler test_guided test_pc_disk test_pc_ram test_cpu_gdn test_cpu_elementwise_units test_cpu_attn_units test_cpu_gemv_units test_cpu_moe_qsa_units test_cpu_q4_units test_cpu_ds41_units test_cpu_par_units test_q4_pp_units test_sse_cancel test_control test_hparams test_model_profile test_f16conv test_yarn test_kv_type test_chat_builtin test_chat_deepseek test_quant_synth test_q20_bf16_pack test_w8_layout test_dev_profile test_mm_step test_vision_batch test_pipeline_registry test_pipeline_route test_mineru_layout test_ds41_pc test_ds41_plan test_gguf_split test_dspark_loader test_arch_ops test_embed_tokenizer test_inkling_vision test_cpu_inkling_units)
             add_test(NAME ${name} COMMAND ${name})
             set_tests_properties(${name} PROPERTIES LABELS "hermetic;cpu")
         endforeach()

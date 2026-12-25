@@ -24,8 +24,11 @@ namespace si {
 
 int ds41_batch_pf_m() {
     static const int m = [] {
-        const int v = si::env::i32("PF_DS41_BATCH_PF", 0);
-        return (v == 8 || v == 16 || v == 32) ? v : 0;
+        const int v = si::env::i32("PF_DS41_BATCH_PF", 128);
+        if (v == 0) {
+            return 0;
+        }
+        return (v == 8 || v == 16 || v == 32 || v == 64 || v == 128) ? v : 128;
     }();
     return m;
 }
@@ -106,7 +109,8 @@ bool engine::setup_ds41_dense_store() {
     // (k5 only) vs 125.0 (with the 80 int8 stores) ms/token, i.e. no time win
     // here - the Q8_0 projections are 372 MB of a 6.3 GB dense stream - so the
     // default keeps the raw Q8_0 GEMV and its exact weights.
-    const bool add_q8 = si::env::flag("PF_DS41_DENSE_Q8");
+    const bool add_q8 = si::env::i32("PF_DS41_DENSE_Q8", 1) != 0;
+    const bool add_q6 = si::env::i32("PF_DS41_DENSE_Q6", 1) != 0;
     // Diagnostic bisection: PF_DS41_DENSE_ONLY=wq_b,wo_a,... registers only the
     // named groups (the others keep their raw upload and GEMV), so a store that
     // changes the stream can be isolated to one tensor class.
@@ -150,13 +154,31 @@ bool engine::setup_ds41_dense_store() {
             }
         }
     };
-    auto reg_i8 = [&](int dev, const wt & t) {
+    // Every dense tensor with a oneDNN-convertible type goes through the
+    // int8 store.  Earlier this only registered Q5_K (k5) and, when the
+    // PF_DS41_DENSE_Q8 A/B was set, wq_a/wkv.  The 1214 dense mix is 5.35 GB
+    // Q8_0 + 2.27 GB Q6_K + float tensors: leaving the Q8_0/Q6_K projections on
+    // the raw per-row GEMV made prefill read them once per token.  A Q8_0
+    // int8 store has the same byte size as the GGUF rows; Q6_K adds ~30%
+    // (2.94 GB vs 2.27 GB).  PF_DS41_DENSE_Q8=0 / PF_DS41_DENSE_Q6=0 isolate
+    // the two groups as an A/B.
+    auto reg_generic = [&](int dev, const void * key, const void * host_data, uint32_t type, int K, int N,
+                           const char * tag) {
         dnnl_gemm * D = dnnl_for(dev);
-        if (!D || !t.data || t.type != 8 || t.K <= 0 || t.N <= 0) {
+        if (!D || !key || !host_data || !want(tag)) {
             return;
         }
-        if (D->add_weight(t.data, t.data, t.type, t.K, t.N, /*eager=*/false, /*lazy=*/true)) {
-            const uint64_t b = (uint64_t)t.K * (uint64_t)t.N + 2ull * (uint64_t)(t.K / 32) * (uint64_t)t.N;
+        if (type == 13) {
+            return; // handled by the native k5 store below
+        }
+        if ((type == 8 && !add_q8) || (type == 14 && !add_q6)) {
+            return;
+        }
+        if (type != 8 && type != 14) {
+            return;
+        }
+        if (!D->has_weight(key) && D->add_weight(key, host_data, type, K, N, /*eager=*/false, /*lazy=*/true)) {
+            const uint64_t b = (uint64_t)K * (uint64_t)N + 2ull * (uint64_t)(K / 32) * (uint64_t)N;
             n_i8++;
             bytes += b;
             if ((size_t)dev < dev_bytes.size()) {
@@ -173,9 +195,17 @@ bool engine::setup_ds41_dense_store() {
         const ds41_layer & D = ds41_layer_of(L);
         if (want("wq_b")) {
             reg_k5(dev, D.wq_b.data, D.wq_b.data, D.wq_b.type, D.wq_b.K, D.wq_b.N);
+            reg_generic(dev, D.wq_b.data, D.wq_b.data, D.wq_b.type, D.wq_b.K, D.wq_b.N, "wq_b");
+        }
+        if (want("wq_a")) {
+            reg_generic(dev, D.wq_a.data, D.wq_a.data, D.wq_a.type, D.wq_a.K, D.wq_a.N, "wq_a");
+        }
+        if (want("wkv")) {
+            reg_generic(dev, D.wkv.data, D.wkv.data, D.wkv.type, D.wkv.K, D.wkv.N, "wkv");
         }
         if (want("wo_b")) {
             reg_k5(dev, D.wo_b.data, D.wo_b.data, D.wo_b.type, D.wo_b.K, D.wo_b.N);
+            reg_generic(dev, D.wo_b.data, D.wo_b.data, D.wo_b.type, D.wo_b.K, D.wo_b.N, "wo_b");
         }
         // wo_a is one tensor holding out_group_count stacked groups; the GEMV
         // is called once per group with a byte offset into it, so each group is
@@ -188,19 +218,23 @@ bool engine::setup_ds41_dense_store() {
             for (int g = 0; g < out_g; g++) {
                 const char * key = (const char *)D.wo_a.data + (size_t)g * (size_t)out_rank * row_b;
                 reg_k5(dev, key, key, D.wo_a.type, gsz, out_rank);
+                reg_generic(dev, key, key, D.wo_a.type, gsz, out_rank, "wo_a");
             }
         }
         if (want("ffn")) {
             reg_k5(dev, L.ffn_gate.data, L.ffn_gate.data, L.ffn_gate.type, L.ffn_gate.K, L.ffn_gate.N);
+            reg_generic(dev, L.ffn_gate.data, L.ffn_gate.data, L.ffn_gate.type, L.ffn_gate.K, L.ffn_gate.N,
+                        "ffn");
             reg_k5(dev, L.ffn_up.data, L.ffn_up.data, L.ffn_up.type, L.ffn_up.K, L.ffn_up.N);
+            reg_generic(dev, L.ffn_up.data, L.ffn_up.data, L.ffn_up.type, L.ffn_up.K, L.ffn_up.N, "ffn");
             reg_k5(dev, L.ffn_down.data, L.ffn_down.data, L.ffn_down.type, L.ffn_down.K, L.ffn_down.N);
+            reg_generic(dev, L.ffn_down.data, L.ffn_down.data, L.ffn_down.type, L.ffn_down.K, L.ffn_down.N,
+                        "ffn");
         }
         if (want("engram") && D.engram_kv.data) {
             reg_k5(dev, D.engram_kv.data, D.engram_kv.data, D.engram_kv.type, D.engram_kv.K, D.engram_kv.N);
-        }
-        if (add_q8) {
-            reg_i8(dev, D.wq_a);
-            reg_i8(dev, D.wkv);
+            reg_generic(dev, D.engram_kv.data, D.engram_kv.data, D.engram_kv.type, D.engram_kv.K,
+                        D.engram_kv.N, "engram");
         }
     }
     // The LM head runs on the primary device.  A tied head shares token_embd's

@@ -6,7 +6,7 @@ what the engine implements, which files own each part, and the facts that fail
 silently if changed.  The reference math is DeepSeek's `inference/model.py`, as
 ported by the torch oracle used during bring-up; the GGUF metadata is the file.
 
-## Geometry (reference file `DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XS`)
+## Geometry (reference file `DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL`)
 
 | item | value |
 |---|---|
@@ -23,7 +23,9 @@ ported by the torch oracle used during bring-up; the GGUF metadata is the file.
 | MoE | 384 routed experts, top-6, FFN 2304; 1 shared expert; `expert_weights_scale 1.5` |
 | gating | `sqrt(softplus(logits))`; bias added to **selection only**; `w/(Σw+1e-20)·1.5` |
 | SwiGLU | one-sided clamp: `min(gate,10)`, `clamp(up,-10,10)` |
-| Engram | layers 1 and 14; n-gram 4, 8 heads per n-gram (24 columns), 256-wide rows |
+| Engram | layers 1 and 14; n-gram 4, 8 heads per n-gram (24 columns), 256-wide rows; 1214 table is 126 GiB Q5_K (135 GB), not IQ4_NL |
+| Routed experts | 1214 `UD-Q2_K_XL` is **not Q2_K**: IQ2_XXS/XS/S + IQ3_XXS/S + **MXFP4** (type 39, 7 down planes, 15.7 GiB) |
+| DSpark | 1214 ships a separate 7.4 GiB Q8_0 sidecar (`dspark.target_layers=[37,38,39]`); no ds41 DSpark draft forward is wired yet |
 | RMSNorm eps | **1e-20** everywhere |
 | vision | separate mmproj, `clip.projector_type = deepseek41v`, projection 5120 |
 
@@ -43,7 +45,9 @@ window-only.
 | `src/model/arch/deepseek41/tensors.h` | `ds41_layer` (per-layer MLA / compressor / indexer / Engram / mHC tensor views) and `ds41_model_extras` (Engram token map + table), held in `layer_t::extras` / `model::extras` |
 | `src/model/arch/deepseek41/accessors.h` | `ds41_layer_of(L)` / `ds41_model(m)` pimpl accessors |
 | `src/model/model.h` | `hparams::arch` (base `arch_hparams`) and the generic `layer_t::extras` / `model::extras` slots |
-| `src/engine/arch/deepseek41/forward_host.cpp` | validated host forward (mHC, MLA, compressed KV, DSA, Engram, MoE), incremental `DecState`, prefix cache |
+| `src/engine/arch/deepseek41/forward_host.cpp` | validated host forward (mHC, MLA, compressed KV, DSA, Engram, MoE), incremental `DecState`, prefix cache; encoder/decoder prompt split |
+| `src/engine/arch/deepseek41/engram_cache.{h,cpp}` | direct-mapped host RAM tier for the 126 GiB Engram table, pread on misses, parallel gather |
+| `src/engine/arch/deepseek41/exec_plan.h` | hermetic prefill schedule: last KV owner = prune layer, trailing sliding-window decoder rows |
 | `src/engine/arch/deepseek41/forward_gpu.cpp` | the 2×A770 GPU forward (same semantics, device kernels) |
 | `src/engine/arch/deepseek41/forward.h` | the forward entry points (`ds41_generate`, `ds41_gpu_*`); includes them only from the architecture's own TUs |
 | `src/engine/arch/deepseek41/runtime.cpp` | the `arch_ops` hooks (setup, setup_weights, dense_store, destroy, generate) |
@@ -54,6 +58,7 @@ window-only.
 | `src/backend/gpu/kernels/ds41_attn.{h,cpp}` | MLA attention, compressor, RoPE, fp4, indexer score |
 | `src/backend/gpu/kernels/ds41_hc.{h,cpp}` | mHC mixes/pre/post |
 | `src/backend/gpu/kernels/ds41_ops.{h,cpp}` | fp8 round, swiglu clamp, router, select, candidates, gather, window write, Engram apply |
+| `src/backend/gpu/kernels/ds41_mxfp4.{h,cpp}` | raw ggml MXFP4 (type 39) GEMV, M=1..8, with a model-free unit test |
 | `src/mm/vision.cpp` | `deepseek41v` tower + 3×3 merge projector + sentinels |
 | `src/server/chat.cpp` | `render_chat_deepseek` structural fallback (minja cannot parse the template) |
 
@@ -70,7 +75,7 @@ Per layer, in order:
 
 1. **Engram** (layers 1, 14): 24 columns from a rolling xor of the last 4 mapped
    token ids (`row = rolling % vocab[col] + off[col]`), 24 rows of 256 gathered
-   from the 110 GiB IQ4_NL table, `engram_kv` 6144→25600, four keys + one value,
+   from the 126 GiB Q5_K table (read through the RAM/pread tier), `engram_kv` 6144→25600, four keys + one value,
    signed-sqrt gate, added to all four streams.  Skipped for image rows.
 2. **mHC attn**: `mixes = (flat·fnᵀ)·rsqrt(mean(flat²)+1e-20)`; pre/post/C as
    above; Sinkhorn = softmax over the 4 destinations, `+eps`, one column pass,
@@ -97,6 +102,23 @@ RoPE: ratio-0 layers use the model base with no scaling; ratio>0 layers use
 `compress_rope_freq_base` + YaRN (factor 16, orig 65536, β 32/1) with the net
 mscale cancelled to 1.0.  RMSNorm is always `1e-20`.
 
+### Prefill schedule: encoder/decoder split
+
+The 40-layer stack is not run as 40 layers over every prompt token.  Layers
+0..20 (through the last KV-source owner) build the window + compressed caches
+for the whole prompt.  Layers 21..39 only read the 128-token sliding window and
+layer 20's ratio-1 cache, so they are run only on the trailing `sliding_window`
+tokens (plus each decoded token).  `exec_plan.h` computes the split: the prune
+layer is the last KV source (20), pruning is disabled for an output-less ubatch,
+if the candidate source lies above it, or if an Engram layer lies above it.  On
+the 1214 file this removes ~19/40 of the prefill weights and, more importantly,
+five of the eight O(N^2) DSA index sources from the prompt pass.  The GPU
+`forward_chunk()` saves the tail h/pre and layer-20 candidate masks, then runs
+layers 21..39 on the tail with the true positions (matching llama.cpp's sliced
+ubatch, including its boundary masking: raw-window entries older than the kept
+tail are absent).  The host reference uses the same two-pass split in
+`forward_prompt_range()`; decode still runs all 40 layers.
+
 ## Host implementation and measurements
 
 `src/engine/arch/deepseek41/forward_host.cpp` is a scalar/AVX f32 implementation: it dequantizes the dense
@@ -114,7 +136,7 @@ time.  Measured on the 2×A770 box, CPU backend:
 
 The golden prompt's second token differs from llama.cpp (a near-tie between two
 "." tokens and EOS); it is a numerics boundary, not a forward error.  All GGUF
-dequantizers (IQ2_XXS/XS/S, IQ3_XXS, IQ4_NL, Q5_K, Q8_0) are bit-identical to
+dequantizers (IQ2_XXS/XS/S, IQ3_XXS, IQ4_NL, Q5_K, Q8_0, MXFP4) are bit-identical to
 llama.cpp on the real tensors; IQ3_XXS was missing at first and its stale buffer
 was masking the issue.
 
@@ -248,8 +270,12 @@ a **decode-only** `dnnl_gemm(q, 2, 8192)` per GPU partition and registers:
 * **k5** (`add_weight_k5`, exact native Q5_K values, 0.75 B/w) for `wq_b`,
   `wo_a` (one store per group - see the invariant), `wo_b`, the shared
   `ffn_gate/up/down`, `engram_kv` and the untied LM head;
-* **int8** (`add_weight`) for Q8_0 (`wq_a`, `wkv`) behind `PF_DS41_DENSE_Q8=1`;
-  it measured neutral (124.3 vs 125.0 ms/token) and is off by default.
+* **int8** (`add_weight`, int8 oneDNN store) for **every** Q8_0 and Q6_K dense
+  tensor (`wq_a`, `wq_b`, `wkv`, `wo_a` per group, `wo_b`, shared FFN, `engram_kv`).
+  The 1214 dense mix is 5.35 GB Q8_0 + 2.27 GB Q6_K; leaving them on the raw
+  per-row GEMV made prefill read dense weights once per token.  `PF_DS41_DENSE_Q8`
+  / `PF_DS41_DENSE_Q6` (both default 1) remain A/B switches; Q8_0's int8 store is
+  byte-neutral, Q6_K adds ~0.7 GB.
 
 `gemv1` (`src/engine/arch/deepseek41/forward_gpu.cpp`) takes `wkey(dev, t.data)` - the device pointer
 for an uploaded tensor, the host pointer (the store's key) for a converted one
@@ -257,7 +283,9 @@ for an uploaded tensor, the host pointer (the store's key) for a converted one
 `gemv_group_launch`.  A converted tensor skips its raw device upload via the
 existing oneDNN skip rule, now also gated on `ds41x_.dense_store`.
 
-**Why the stores are decode-only.** `dnnl_gemm`'s prefill scratch is
+**Historical decode-only sizing (superseded).** The prefill instance now uses
+`kDs41BatchGemvM = 128` for the chunked path; the old note follows for the
+record. `dnnl_gemm`'s prefill scratch is
 `cap_M=1024, cap_K=32768` (360 MB/card) and `add_weight_k5` allocates a `K*N`
 int8 expansion scratch for the M>1 path - 662 MB for the head alone.  With
 `cap_m=2` the row scratch is ~1 MB, and `impl::decode_only` makes `add_weight_k5`
@@ -511,20 +539,23 @@ stays neutral (the in-situ `PF_DS41_DENSE_Q8` A/B measured **136.1 vs 135.1 /
 on wq_a -- so a store's isolated GEMV win does not survive the pipeline), and
 treat the layer-major walk as a prefill-throughput project, not a quick win.
 
-**Opt-in implementation (default off).** `PF_DS41_BATCH_PF=8|16|32` selects the
-layer-major prefill described above (`forward_chunk` in `forward_gpu.cpp`);
-`0` (the default) keeps the per-token `forward_token` loop untouched.  The
-batchable dense linears (wq_a/wq_b/wkv/8x wo_a/wo_b, the shared FFN gate/up/
-down and, when registered, the Q8_0 stores) go through `ds41_gemv_rows`, which
-uses the *same* decode `dnnl_gemm` instance widened from `cap_M=2` to `8` (the
-`nat_gemm_launch` window) and falls back to `gemv_group_launch` for any store
-or shape it cannot serve.  Larger chunks are 8-row sub-batches, so there is no
-second weight copy and no head expansion scratch.  The head still runs once per
-prompt; RoPE/window/compressor/indexer/MLA, the router's host partial_sort, the
+**Implementation note (current).** `PF_DS41_BATCH_PF=8|16|32|64|128` selects
+the layer-major prefill (`forward_chunk` in `forward_gpu.cpp`); default **128**,
+`0` restores the per-token loop.  The encoder half is layers 0..20 and the
+decoder half layers 21..39 only over the trailing 128-token window (see the
+prefill schedule section).  Dense linears go through the same per-device
+`dnnl_gemm` store with `cap_M = kDs41BatchGemvM = 128`; the shared FFN and the
+all-dense Q8_0/Q6_K stores are batched.  The routed experts use the raw IQ2/IQ3
+GEMV (`ds41_iq2_gemv_launch` now handles types 16/17/22/18/21 with device
+codebooks), MXFP4 raw (`ds41_mxfp4_gemv_launch`) and grouped M<=16 execution for
+chunks >=64 tokens; the router/indexer/selection/candidate kernels are device
+side.  The head still runs once per prompt; RoPE/window/compressor/indexer/MLA
+are per token in the chunk path.
 routed experts and Engram's host gather stay per token.  The oracle is first-
 step logits within `1e-5` relative plus reference-prompt text, not stream
 equality.  **A770 measurement (AOT Release, 2 cards): 1.21-1.23x prefill, but
-REJECTED for default-on.** 234-token prefill is 110.66 -> 89.6-90.0 ms/token;
+now the default chunked path (with the encoder/decoder split above); the old
+batched-dense-only measurement was 234-token prefill 110.66 -> 89.6-90.0 ms/token, and it was originally rejected for default-on.**
 bank hit and VRAM do not change.  First-step logits differ by rel 0.38-0.55 and
 natural prompts diverge materially (a poem at char 84, a story at char 219).
 A per-layer dump locates the first deviation at layer 0 `wo_b` (k5 batched GEMM
@@ -548,7 +579,7 @@ bug; the switch stays off and the `1e-5` oracle above is not met.
 * **Router bias affects selection only, not the weights**; `sqrt(softplus)`, not
   softmax; `w/(Σ+1e-20)`, not the usual 6.1e-5 clamp.
 * **SwiGLU clamp is one-sided** on the gate.
-* **Engram's table is 110 GiB**: never upload it; read rows on demand, skip it
+* **Engram's 1214 table is 126 GiB Q5_K**: never upload it; read rows through the host cache/pread tier, skip it
   for image rows.
 * **The chat transition is `<|Assistant|>` + `<think>` / `</think>`**; a bare
   assistant marker leaves chat-mode image prompts with an unclosed think block
@@ -577,7 +608,8 @@ bug; the switch stays off and the `1e-5` oracle above is not met.
 ## Tests
 
 Hermetic: `test_model_profile`, `test_hparams`, `test_mm_step`,
-`test_chat_builtin`, `test_chat_deepseek`, `test_ds41_pc`.
+`test_chat_builtin`, `test_chat_deepseek`, `test_ds41_pc`, `test_ds41_plan` (encoder/decoder
+schedule), and `test_ds41_ops` (includes the MXFP4 raw GEMV case).
 GPU stage tests/probes: `dev/ds41_iq2_probe`, `dev/ds41_attn_probe`,
 `dev/ds41_ops_probe`, `dev/ds41_vision`.
 Model-backed: `dev/ds41_gen` (golden ids), `dev/test_ds41_pc` (prefix reuse),
@@ -602,3 +634,27 @@ against.  The current numbers are in `docs/PERFORMANCE.md` §6.4 and in
   because the bank hit rate is prompt-dependent.  The conclusions that survive
   are current: the MoE is 75-83 % of the prefill and the dense projections are
   ~29 ms/token.
+
+
+### Current rewrite status (2026-12-25)
+
+AOT Release on the i9-10940X + 2x A770 host with the 1214 UD-Q2_K_XL file now
+loads and runs (`--layer-map 0-19:gpu.0,20-39:gpu.1 --moe-vram-mb 16000`).
+Measured with `PF_GEN_REPEAT=2 PF_PREFIX_CACHE=0`:
+- short prompt p20 (257 tokens) warm prefill+1 decode: 65.3 s -> 12.6 s after all
+  Q8_0/Q6_K dense oneDNN int8 stores, grouped M<=16 raw IQ2/IQ3/MXFP4 expert
+  execution, packed FP4 compressed caches and the encoder/decoder split;
+  `PF_DS41_PF_TIME=1` phase split is MoE ~8.8 s, attention ~2.2 s, prep ~0.6 s.
+- decode attention dropped 51 ms -> 33 ms/token with the all-dense stores;
+  warm MoE is still dominated by the ~29 GB/prompt expert H2D on this 334.8 GB
+  file (bank R=31/384, ~60% decode hit), which is the remaining hardware wall
+  for the GPU-bank-only path.
+- `PF_DS41_DENSE_Q8=0 PF_DS41_DENSE_Q6=0` restores the old raw dense GEMV for
+  A/B; `PF_DS41_DENSE_STORE=0` disables the oneDNN stores entirely.
+- `PF_DS41_IQ2` raw GEMV now covers IQ3_XXS (type 18) and IQ3_S (type 21), with
+  a host-dequant correctness test in `test_ds41_ops`; `PF_DS41_SPLIT` defaults
+  to 0 (non-split bank measured ~2x faster on decode than cross-card split).
+- Engram table reads use `POSIX_FADV_RANDOM` and `DONTNEED` after misses
+  (`PF_DS41_ENGRAM_DONTNEED=0` A/B) so the 126 GiB table does not evict the
+  185.7 GiB trunk from page cache; prefetch is opt-in
+  (`PF_DS41_ENGRAM_PREFETCH=1`).

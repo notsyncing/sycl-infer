@@ -195,7 +195,8 @@ struct cpu_moe {
 void cpu_moe_route(const float * x, int x_stride, const void * gate_inp, uint32_t gp_type, int n_tok, int n_embd,
                    int n_expert, int top_k, float * logits, int32_t * ids, float * wts, bool fast_f32 = false);
 void cpu_moe_experts(const cpu_moe & M, const float * x, int x_stride, int n_tok, int top_k, const int32_t * ids,
-                     const int * slots, float * acc, int acc_stride, bool fast_f32 = false);
+                     const int * slots, float * acc, int acc_stride, bool fast_f32 = false,
+                     float clamp_lim = 0.f);
 // One routed expert for ONE token on the host, in the same int8 form as the
 // device's grouped expert kernels: the activation uses cpu_xq's per-32 group
 // scale rule (the one moe_actq_launch writes), gate/up/down read the weight

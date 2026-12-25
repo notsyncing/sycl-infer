@@ -74,6 +74,82 @@ struct block_q2_0 {
 };
 static_assert(sizeof(block_q2_0) == 18, "q2_0 size");
 
+static inline float ggml_half_to_float(uint16_t h);
+
+// Q2_K (ggml type 10): 256 values as 16 groups of 16, each group carrying a
+// 4-bit scale and a 4-bit min in `scales`, plus 2-bit codes in `qs`.  The
+// 2-bit value is unsigned 0..3; the dequant is `d*sc*q - dmin*min`.  The
+// Unsloth dynamic 2-bit files may put Q2_K on selected tensors even when the
+// name is IQ2; the host must decode it rather than silently fall through.
+struct block_q2_K {
+    uint8_t scales[QK_K / 16];
+    uint8_t qs[QK_K / 4];
+    uint16_t d;
+    uint16_t dmin;
+};
+static_assert(sizeof(block_q2_K) == 84, "q2_K size");
+
+static inline void dequantize_block_q2_K(const block_q2_K * x, float * y) {
+    const float d = ggml_half_to_float(x->d);
+    const float min = ggml_half_to_float(x->dmin);
+    const uint8_t * q = x->qs;
+    int is = 0;
+    for (int n = 0; n < QK_K; n += 128) {
+        int shift = 0;
+        for (int j = 0; j < 4; ++j) {
+            uint8_t sc = x->scales[is++];
+            float dl = d * (sc & 0xF);
+            float ml = min * (sc >> 4);
+            for (int l = 0; l < 16; ++l) {
+                *y++ = dl * (float)((q[l] >> shift) & 3) - ml;
+            }
+            sc = x->scales[is++];
+            dl = d * (sc & 0xF);
+            ml = min * (sc >> 4);
+            for (int l = 0; l < 16; ++l) {
+                *y++ = dl * (float)((q[l + 16] >> shift) & 3) - ml;
+            }
+            shift += 2;
+        }
+        q += 32;
+    }
+}
+
+// MXFP4 (ggml type 39): 32 values, one E8M0 power-of-two block scale and 16
+// bytes of packed E2M1 codes.  The low nibble of qs[j] is element j and the
+// high nibble is element j+16; the E8M0 scale is the codebook's half-step
+// (2^(e-128)), matching ggml's dequantize_row_mxfp4 exactly.
+#define QK_MXFP4 32
+struct block_mxfp4 {
+    uint8_t e;
+    uint8_t qs[QK_MXFP4 / 2];
+};
+static_assert(sizeof(block_mxfp4) == 17, "mxfp4 size");
+
+static inline float mxfp4_e8m0_to_fp32_half(uint8_t x) {
+    uint32_t bits;
+    if (x < 2) {
+        bits = 0x00200000u << x;
+    } else {
+        bits = (uint32_t)(x - 1) << 23;
+    }
+    float result;
+    std::memcpy(&result, &bits, sizeof(float));
+    return result;
+}
+
+static inline void dequantize_block_mxfp4(const block_mxfp4 * b, float * y) {
+    static const float k[16] = {
+        0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f,
+        0.f, -0.5f, -1.f, -1.5f, -2.f, -3.f, -4.f, -6.f,
+    };
+    const float d = mxfp4_e8m0_to_fp32_half(b->e);
+    for (int j = 0; j < QK_MXFP4 / 2; ++j) {
+        y[j] = k[b->qs[j] & 0xF] * d;
+        y[j + QK_MXFP4 / 2] = k[b->qs[j] >> 4] * d;
+    }
+}
+
 // NVFP4 (ggml type 40): 64 values, four UE4M3 sub-block scales and 32 bytes of
 // packed E2M1 codes.  This is ModelOpt's three-level format; the block carries
 // the first two levels and the caller applies the per-tensor (here: per-expert)
@@ -1240,6 +1316,18 @@ static inline void dequantize_row(uint32_t type, const void * data, float * y, i
             dequantize_block_q2_0(p + i, y + i * QK2_0);
         }
     } break;
+    case 10: { // Q2_K
+        auto * p = (const block_q2_K *)data;
+        for (int64_t i = 0; i < n / QK_K; i++) {
+            dequantize_block_q2_K(p + i, y + i * QK_K);
+        }
+    } break;
+    case 39: { // MXFP4
+        auto * p = (const block_mxfp4 *)data;
+        for (int64_t i = 0; i < n / QK_MXFP4; i++) {
+            dequantize_block_mxfp4(p + i, y + i * QK_MXFP4);
+        }
+    } break;
     case 40: { // NVFP4 (block scale only; a per-tensor scale is applied by the caller)
         auto * p = (const block_nvfp4 *)data;
         for (int64_t i = 0; i < n / QK_NVFP4; i++) {
@@ -1269,6 +1357,8 @@ static inline size_t quant_row_bytes(uint32_t type, int64_t n) {
     case 16: return (size_t)(n / QK_K) * sizeof(block_iq2_xxs);
     case 21: return (size_t)(n / QK_K) * sizeof(block_iq3_s);
     case 23: return (size_t)(n / QK_K) * sizeof(block_iq4_xs);
+    case 10: return (size_t)(n / QK_K) * sizeof(block_q2_K);
+    case 39: return (size_t)(n / QK_MXFP4) * sizeof(block_mxfp4);
     case 42: return (size_t)(n / QK2_0) * sizeof(block_q2_0);
     case 40: return (size_t)(n / QK_NVFP4) * sizeof(block_nvfp4);
     case 0: return (size_t)n * 4;

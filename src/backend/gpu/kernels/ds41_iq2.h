@@ -52,6 +52,8 @@ inline constexpr size_t ds41_iq2_block_bytes(uint32_t type) {
     case 16: return 2 + 32 * 2;              // IQ2_XXS: f16 d + 8 x (4 grid + 4 sign/scale) bytes
     case 17: return 2 + 32 * 2 + 8;          // IQ2_XS: + 8 sub-block scales
     case 22: return 2 + 64 + 8 + 8;          // IQ2_S: f16 d + 64 qs + qh[8] + scales[8]
+    case 18: return 2 + 3 * 32;              // IQ3_XXS: f16 d + qs[64] + signs/scales[32]
+    case 21: return 2 + 64 + 8 + 32 + 4;     // IQ3_S: f16 d + qs[64] + qh[8] + signs[32] + scales[4]
     default: return 0;
     }
 }
@@ -70,7 +72,7 @@ inline constexpr int kDs41Iq2RowsPerWg = 8; // 8 sub-groups of 32 lanes = 256 th
 //   plane_bytes  bytes per expert; 0 = derive as N_out * (K/256) * block_bytes
 //   d_x          device input activations, M rows of K floats
 //   d_y          device output, M rows of N_out floats
-//   M            rows to batch (1..8); the weights are read once for all M rows
+//   M            rows to batch (1..16); the weights are read once for all M rows
 //   x_stride     floats between x rows (0 = K)
 //   y_stride     floats between y rows (0 = N_out)
 //   d_tables     device copy of the IQ2 codebook blob (must be non-null)

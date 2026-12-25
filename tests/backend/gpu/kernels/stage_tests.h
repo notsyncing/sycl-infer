@@ -10,3 +10,4 @@ void stage_attn(si::stage_env & env);
 void stage_conv(si::stage_env & env);
 void stage_gdn(si::stage_env & env);
 void stage_gated_norm(si::stage_env & env);
+void stage_ds41_new_keys(si::stage_env & env);

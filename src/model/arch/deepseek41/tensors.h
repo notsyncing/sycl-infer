@@ -57,7 +57,7 @@ struct ds41_model_extras : arch_model_extras {
     // The vocab -> n-gram-id map the Engram hash uses (a GGUF metadata array,
     // not a tensor).  Host-only.
     std::vector<int32_t> engram_token_map;
-    // The Engram table (110 GiB): gathered on the host, never uploaded.
+    // The Engram table (126 GiB Q5_K in the 1214 file): gathered on the host, never uploaded.
     wt ple_table;
 
     // The Engram table is gathered on the host on every run, so the flag does

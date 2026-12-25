@@ -94,6 +94,11 @@ PF_DS41_NOQ                    # internal or experimental knob - not in public A
 PF_DS41_PC                     # internal or experimental knob - not in public A/B docs
 PF_DS41_PC_EVERY               # internal or experimental knob - not in public A/B docs
 PF_DS41_PC_MB                  # internal or experimental knob - not in public A/B docs
+PF_DS41_ENGRAM_MB               # internal or experimental knob - not in public A/B docs
+PF_DS41_ENGRAM_THREADS          # internal or experimental knob - not in public A/B docs
+PF_DS41_ENGRAM_PREAD            # internal or experimental knob - not in public A/B docs
+PF_DS41_ENGRAM_PREFETCH         # internal or experimental knob - not in public A/B docs
+PF_DS41_HYBRID                  # internal or experimental knob - not in public A/B docs
 PF_DS41_THREADS                # internal or experimental knob - not in public A/B docs
 PF_KVSTORE_SUM                 # internal or experimental knob - not in public A/B docs
 PF_MOE_ABL_QG                  # internal or experimental knob - not in public A/B docs
@@ -165,3 +170,8 @@ PF_Q4_PLE_DEV
 PF_Q4_ATTN_NSP_MIN
 PF_Q4_DNNL_DEC
 PF_Q4_AUTO_BANK
+PF_DS41_PF_TIME                  # internal or experimental knob - not in public A/B docs
+PF_DS41_DENSE_Q8                 # internal or experimental knob - not in public A/B docs
+PF_DS41_DENSE_Q6                 # internal or experimental knob - not in public A/B docs
+PF_DS41_DENSE_ONLY               # internal or experimental knob - not in public A/B docs
+PF_DS41_ENGRAM_DONTNEED          # internal or experimental knob - not in public A/B docs
