@@ -3,9 +3,11 @@
 // clamp applied through the generic cpu_moe_experts entry point.
 #include <cmath>
 #include <cstdio>
+#include <random>
 #include <vector>
 
 #include "backend/cpu/cpu_types.h"
+#include "backend/cpu/kernels/common.h"
 
 using namespace si;
 
@@ -14,6 +16,48 @@ static void chk(bool c, const char * m) {
     if (!c) {
         g_fail++;
         printf("FAIL: %s\n", m);
+    }
+}
+
+
+// Fused AVX2 superblock dot for the shared IQ2/IQ3/MXFP4 formats must match the
+// host quant.h dequantizer + scalar dot.
+static void test_qgemv_blocks() {
+    if (isa().qgemv_sb == nullptr) return;
+    std::mt19937 rr(4411);
+    const int K = 512;
+    for (uint32_t ty : {16u, 17u, 18u, 21u, 22u, 39u}) {
+        const int bb = sb_bytes(ty);
+        std::vector<uint8_t> hw((size_t)(K / 256) * (size_t)bb);
+        for (int b = 0; b < K / 256; b++) {
+            uint8_t * bp = hw.data() + (size_t)b * (size_t)bb;
+            uint16_t one = 0x3c00;
+            std::memcpy(bp, &one, 2);
+            for (int i = 2; i < bb; i++) bp[i] = (uint8_t)rr();
+            if (ty == 39) {
+                for (int m = 0; m < 8; m++) bp[(size_t)m * 17] = 127;
+            }
+        }
+        std::vector<float> x(K), ref(256), wref(K);
+        std::normal_distribution<float> nd(0.f, 1.f);
+        for (float & v : x) v = nd(rr);
+        // one superblock at a time; sb_bytes type39 is 8 blocks.
+        double maxd = 0, peak = 0;
+        for (int b = 0; b < K / 256; b++) {
+            const char * bp = (const char *)hw.data() + (size_t)b * (size_t)bb;
+            const float got = isa().qgemv_sb(ty, bp, x.data() + b * 256);
+            float tmp[256];
+            const int n = dequant_sb(ty, bp, tmp);
+            double want = 0;
+            for (int i = 0; i < n; i++) want += (double)tmp[i] * (double)x[b * 256 + i];
+            maxd = std::max(maxd, std::fabs(want - got));
+            peak = std::max(peak, std::fabs(want));
+            (void)ref; (void)wref;
+        }
+        if (maxd > 2e-5 * std::max(1.0, peak)) {
+            printf("FAIL qgemv_sb type=%u max|diff|=%.3g rel=%.3g\n", ty, maxd, maxd / std::max(1.0, peak));
+            g_fail++;
+        }
     }
 }
 
@@ -58,6 +102,7 @@ int main() {
         for (int k = 0; k < ff; k++) want += d[(size_t)n * ff + k] * h[(size_t)k];
         maxd = std::max(maxd, (double)std::fabs(want - out[(size_t)n]));
     }
+    test_qgemv_blocks();
     chk(maxd < 1e-5, "shared cpu_moe_experts clamp matches scalar reference");
     printf("cpu_ds41_units (shared cpu_moe_experts clamp): %s (max|diff|=%.3g)\n", g_fail ? "FAIL" : "ok", maxd);
     return g_fail ? 1 : 0;

@@ -505,12 +505,169 @@ __attribute__((target("avx2,fma"))) float q8_0_dot_sb(const block_q8_0 * w, cons
     return hsum256(acc);
 }
 
+
+__attribute__((target("avx2,fma"))) inline float dot8_avx2(const float * w, const float * x) {
+    return hsum256(_mm256_mul_ps(_mm256_loadu_ps(w), _mm256_loadu_ps(x)));
+}
+
+// Eight 4-bit/8-bit codebook values in a 64-bit word -> 8 signed floats scaled
+// by db, multiplied by the 8 activation values and accumulated.  Sign pattern
+// `sg` has bit j for lane j (the same mapping as kmask_iq2xs[j] = 1<<j).
+__attribute__((target("avx2,fma"))) inline __m256 iq8_fma(uint64_t g, uint8_t sg, float db, const float * x,
+                                                         __m256 acc) {
+    const __m256i lane = _mm256_setr_epi32(1, 2, 4, 8, 16, 32, 64, 128);
+    const __m256i sgi = _mm256_set1_epi32((int)sg);
+    const __m256i neg = _mm256_cmpeq_epi32(_mm256_and_si256(sgi, lane), lane);
+    const __m256i wi = _mm256_cvtepu8_epi32(_mm_cvtsi64_si128((long long)g));
+    __m256 wf0 = _mm256_cvtepi32_ps(wi);
+    wf0 = _mm256_castsi256_ps(_mm256_xor_si256(_mm256_castps_si256(wf0),
+                                               _mm256_and_si256(neg, _mm256_set1_epi32((int)0x80000000u))));
+    const __m256 wf = _mm256_mul_ps(wf0, _mm256_set1_ps(db));
+    return _mm256_fmadd_ps(wf, _mm256_loadu_ps(x), acc);
+}
+
+__attribute__((target("avx2,fma"))) inline __m256 iq8_2x4_fma(uint32_t g1, uint32_t g2, uint8_t sg, float db,
+                                                              const float * x, __m256 acc) {
+    const __m256i lane = _mm256_setr_epi32(1, 2, 4, 8, 16, 32, 64, 128);
+    const __m256i sgi = _mm256_set1_epi32((int)sg);
+    const __m256i neg = _mm256_cmpeq_epi32(_mm256_and_si256(sgi, lane), lane);
+    const __m128i a = _mm_cvtepu8_epi32(_mm_cvtsi32_si128((int)g1));
+    const __m128i b = _mm_cvtepu8_epi32(_mm_cvtsi32_si128((int)g2));
+    const __m256i wi = _mm256_set_m128i(b, a);
+    __m256 wf0 = _mm256_cvtepi32_ps(wi);
+    wf0 = _mm256_castsi256_ps(_mm256_xor_si256(_mm256_castps_si256(wf0),
+                                               _mm256_and_si256(neg, _mm256_set1_epi32((int)0x80000000u))));
+    const __m256 wf = _mm256_mul_ps(wf0, _mm256_set1_ps(db));
+    return _mm256_fmadd_ps(wf, _mm256_loadu_ps(x), acc);
+}
+
+// Fused per-superblock dot for the IQ2/IQ3 codebooks and MXFP4.  The weights
+// are decoded once and immediately multiplied by the 8 activation values; no
+// full float row is materialised.  All codebooks and sign tables are the same
+// shared ggml/quant.h tables the host dequantizer uses.
+__attribute__((target("avx2,fma"))) float iq2_xxs_dot_sb(const block_iq2_xxs * blk, const float * x) {
+    const float d = ggml_half_to_float(blk->d);
+    const uint8_t * qsb = (const uint8_t *)blk->qs;
+    __m256 acc = _mm256_setzero_ps();
+    for (int ib = 0; ib < 8; ib++) {
+        uint32_t aux[2];
+        std::memcpy(aux, qsb + 8 * ib, sizeof(aux));
+        const uint8_t * aux8 = (const uint8_t *)aux;
+        const float db = d * (0.5f + (float)(aux[1] >> 28)) * 0.25f;
+        for (int l = 0; l < 4; l++) {
+            const uint8_t sg = ksigns_iq2xs[(aux[1] >> (7 * l)) & 127u];
+            acc = iq8_fma(iq2xxs_grid[aux8[l]], sg, db, x + ib * 32 + l * 8, acc);
+        }
+    }
+    return hsum256(acc);
+}
+
+__attribute__((target("avx2,fma"))) float iq2_xs_dot_sb(const block_iq2_xs * blk, const float * x) {
+    const float d = ggml_half_to_float(blk->d);
+    __m256 acc = _mm256_setzero_ps();
+    for (int ib = 0; ib < 8; ib++) {
+        const float db0 = d * (0.5f + (float)(blk->scales[ib] & 0xf)) * 0.25f;
+        const float db1 = d * (0.5f + (float)(blk->scales[ib] >> 4)) * 0.25f;
+        for (int l = 0; l < 4; l++) {
+            const uint16_t q = blk->qs[4 * ib + l];
+            const uint8_t sg = ksigns_iq2xs[q >> 9];
+            acc = iq8_fma(iq2xs_grid[q & 511], sg, (l >> 1) ? db1 : db0, x + ib * 32 + l * 8, acc);
+        }
+    }
+    return hsum256(acc);
+}
+
+__attribute__((target("avx2,fma"))) float iq2_s_dot_sb(const block_iq2_s * blk, const float * x) {
+    const float d = ggml_half_to_float(blk->d);
+    const uint8_t * qs = blk->qs;
+    const uint8_t * qh = blk->qh;
+    const uint8_t * signs = blk->qs + 32;
+    __m256 acc = _mm256_setzero_ps();
+    for (int ib = 0; ib < 8; ib++) {
+        const float db0 = d * (0.5f + (float)(blk->scales[ib] & 0xf)) * 0.25f;
+        const float db1 = d * (0.5f + (float)(blk->scales[ib] >> 4)) * 0.25f;
+        for (int l = 0; l < 4; l++) {
+            const uint64_t g = iq2s_grid[qs[l] | ((qh[ib] << (8 - 2 * l)) & 0x300)];
+            acc = iq8_fma(g, signs[l], (l >> 1) ? db1 : db0, x + ib * 32 + l * 8, acc);
+        }
+        qs += 4;
+        signs += 4;
+    }
+    return hsum256(acc);
+}
+
+__attribute__((target("avx2,fma"))) float iq3_xxs_dot_sb(const block_iq3_xxs * blk, const float * x) {
+    const float d = ggml_half_to_float(blk->d);
+    const uint8_t * qs = blk->qs;
+    const uint8_t * ss = blk->qs + 64;
+    __m256 acc = _mm256_setzero_ps();
+    for (int ib = 0; ib < 8; ib++) {
+        uint32_t aux;
+        std::memcpy(&aux, ss + 4 * ib, 4);
+        const float db = d * (0.5f + (float)(aux >> 28)) * 0.5f;
+        for (int l = 0; l < 4; l++) {
+            const uint8_t sg = ksigns_iq2xs[(aux >> (7 * l)) & 127u];
+            const uint32_t g1 = iq3xxs_grid[qs[8 * ib + 2 * l]];
+            const uint32_t g2 = iq3xxs_grid[qs[8 * ib + 2 * l + 1]];
+            acc = iq8_2x4_fma(g1, g2, sg, db, x + ib * 32 + l * 8, acc);
+        }
+    }
+    return hsum256(acc);
+}
+
+__attribute__((target("avx2,fma"))) float iq3_s_dot_sb(const block_iq3_s * blk, const float * x) {
+    const float d = ggml_half_to_float(blk->d);
+    const uint8_t * qs = blk->qs;
+    const uint8_t * qh = blk->qh;
+    const uint8_t * signs = blk->signs;
+    __m256 acc = _mm256_setzero_ps();
+    for (int ib = 0; ib < 8; ib++) {
+        const float db = d * (1.f + 2.f * (float)((ib & 1) ? (blk->scales[ib >> 1] >> 4)
+                                                          : (blk->scales[ib >> 1] & 0xf)));
+        for (int l = 0; l < 4; l++) {
+            const int g1i = (int)qs[ib * 8 + 2 * l] | (((int)qh[ib] << (8 - 2 * l)) & 256);
+            const int g2i = (int)qs[ib * 8 + 2 * l + 1] | (((int)qh[ib] << (7 - 2 * l)) & 256);
+            acc = iq8_2x4_fma(iq3s_grid[g1i & 511], iq3s_grid[g2i & 511], signs[ib * 4 + l], db,
+                              x + ib * 32 + l * 8, acc);
+        }
+    }
+    return hsum256(acc);
+}
+
+__attribute__((target("avx2,fma"))) float mxfp4_dot_sb(const block_mxfp4 * blk, const float * x) {
+    static const float k[16] = {
+        0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f,
+        0.f, -0.5f, -1.f, -1.5f, -2.f, -3.f, -4.f, -6.f,
+    };
+    float acc = 0.f;
+    for (int b = 0; b < 8; b++) {
+        const block_mxfp4 & m = blk[b];
+        const float d = mxfp4_e8m0_to_fp32_half(m.e);
+        float wv[32];
+        for (int j = 0; j < 16; j++) {
+            wv[j] = k[m.qs[j] & 0xf] * d;
+            wv[j + 16] = k[m.qs[j] >> 4] * d;
+        }
+        acc += dot8_avx2(wv, x + b * 32);
+        acc += dot8_avx2(wv + 8, x + b * 32 + 8);
+        acc += dot8_avx2(wv + 16, x + b * 32 + 16);
+        acc += dot8_avx2(wv + 24, x + b * 32 + 24);
+    }
+    return acc;
+}
+
 __attribute__((target("avx2,fma"))) float qgemv_sb_avx2(uint32_t type, const char * w, const float * x) {
     switch (type) {
     case 12: return q4k_dot_sb((const block_q4_K *)w, x);
     case 13: return q5k_dot_sb((const block_q5_K *)w, x);
     case 14: return q6k_dot_sb((const block_q6_K *)w, x);
     case 8: return q8_0_dot_sb((const block_q8_0 *)w, x);
+    case 16: return iq2_xxs_dot_sb((const block_iq2_xxs *)w, x);
+    case 17: return iq2_xs_dot_sb((const block_iq2_xs *)w, x);
+    case 18: return iq3_xxs_dot_sb((const block_iq3_xxs *)w, x);
+    case 21: return iq3_s_dot_sb((const block_iq3_s *)w, x);
+    case 22: return iq2_s_dot_sb((const block_iq2_s *)w, x);
+    case 39: return mxfp4_dot_sb((const block_mxfp4 *)w, x);
     default: return 0.0f;
     }
 }
@@ -594,10 +751,15 @@ int sb_bytes(uint32_t type) {
     case 13: return 176;
     case 14: return 210;
     case 20: return 8 * 18; // 8 IQ4_NL blocks per 256-value superblock
-    case 21: return 110;
     case 23: return 136;
     case 42: return 4 * 18; // 4 Q2_0 blocks per 256-value superblock
     case 8: return 8 * 34; // 8 Q8_0 blocks per 256-value superblock
+    case 16: return 66;    // IQ2_XXS
+    case 17: return 74;    // IQ2_XS
+    case 18: return 98;    // IQ3_XXS
+    case 21: return 110;   // IQ3_S
+    case 22: return 82;    // IQ2_S
+    case 39: return 8 * 17; // 8 MXFP4 blocks per 256 values
     case 7: return 8 * 24; // 8 Q5_1 blocks per 256-value superblock
     case 1:
     case 30: return 256 * 2; // f16 / bf16
@@ -650,8 +812,25 @@ int dequant_sb(uint32_t type, const char * p, float * dst) {
             dequantize_block_iq4_nl((const block_iq4_nl *)(p + b * 18), dst + b * 32);
         }
         return 256;
+    case 16:
+        dequantize_block_iq2_xxs((const block_iq2_xxs *)p, dst);
+        return 256;
+    case 17:
+        dequantize_block_iq2_xs((const block_iq2_xs *)p, dst);
+        return 256;
+    case 18:
+        dequantize_block_iq3_xxs((const block_iq3_xxs *)p, dst);
+        return 256;
     case 21:
         dequantize_block_iq3_s((const block_iq3_s *)p, dst);
+        return 256;
+    case 22:
+        dequantize_block_iq2_s((const block_iq2_s *)p, dst);
+        return 256;
+    case 39:
+        for (int b = 0; b < 8; b++) {
+            dequantize_block_mxfp4((const block_mxfp4 *)(p + b * 17), dst + b * 32);
+        }
         return 256;
     case 23:
         dequantize_block_iq4_xs((const block_iq4_xs *)p, dst);
@@ -684,7 +863,7 @@ void gemv_row(uint32_t type, const char * wrow, const float * x, const float * u
     const bool need_act = (up != nullptr);
     // the fused single-pass dot only knows the K-quant/native types; the
     // IQ/Q3_K formats fall back to dequantize + fp32 dot
-    const bool fused = (isa().qgemv_sb != nullptr) && (type == 12 || type == 13 || type == 14 || type == 8);
+    const bool fused = (isa().qgemv_sb != nullptr) && cpu_fused_gemv_type(type);
     for (int off = 0; off < K; off += step) {
         const char * wp = wrow + (size_t)(off / step) * bytes;
         const float * xr;

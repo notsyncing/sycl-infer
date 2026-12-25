@@ -497,7 +497,7 @@ struct ds41_gpu_state {
     bool split_exp = false;
     int split_c0 = 0;
     bool hybrid_cold = false;
-    std::vector<float> hybrid_x, hybrid_y, hybrid_tmp;
+    std::vector<float> hybrid_x, hybrid_y, hybrid_tmp, hybrid_acc;
     int expert_card(int e) const { return split_exp && e >= split_c0 ? 1 : 0; }
     bank & bank_of(int li, int c) { return banks[(size_t)li * (size_t)ndev + (size_t)c]; }
     // routing frequency from the prompt, used to calibrate the resident set
@@ -652,6 +652,17 @@ struct ds41_gpu_state {
         const bank & B = banks[(size_t)li * (size_t)ndev + (size_t)c];
         return B.e_slot[(size_t)iexp] >= 0 ? B.e_slot[(size_t)iexp] : -1;
     }
+    int bank_free_count(int li, int card) const {
+        const int c = card >= 0 ? card : dev_of_layer(li);
+        const bank & B = banks[(size_t)li * (size_t)ndev + (size_t)c];
+        int n = 0;
+        for (int v : B.e_slot) {
+            if (v < 0) {
+                n++;
+            }
+        }
+        return n;
+    }
     void engram_apply(int li, int dev, float * h);
     void engram_rows(int li, const int64_t * hist, int hist_n, int32_t * rows) const;
 
@@ -712,6 +723,7 @@ ds41_gpu_state::ds41_gpu_state(engine & en)
         hybrid_x.assign((size_t)dim, 0.f);
         hybrid_y.assign((size_t)dim, 0.f);
         hybrid_tmp.assign((size_t)dim, 0.f);
+        hybrid_acc.assign((size_t)topk * (size_t)dim, 0.f);
     }
     {
         float ratio = 0.34f;
@@ -1736,49 +1748,36 @@ void ds41_gpu_state::moe(int li, int dev, const float * x, float * y, bool do_sh
         route_one(li, x, dev, ids, wts);
     }
 
-    // Cold-expert hybrid tier (PF_DS41_HYBRID=1): an expert absent from the
-    // GPU bank is evaluated on the CPU from the host mmap instead of copying
-    // its three quantized planes over PCIe; only the 20 KB output is uploaded.
+    // Cold-expert hybrid tier (PF_DS41_HYBRID=1).  Fill any free bank slots
+    // first (so a short prompt/decode does not start with an empty bank), then
+    // evaluate the remaining cold experts together on the CPU from the host
+    // mmap while the GPU executes the hot experts.  Only the 20 KB result is
+    // uploaded.  One batched cpu_moe_experts call handles all cold experts of
+    // this layer/token, avoiding six per-layer pool wakeups.
     bool cold[16] = {};
-    bool any_cold = false;
+    int cold_ids[16];
+    float cold_w[16];
+    int ncold = 0;
     if (hybrid_cold) {
+        int free_slots = split_exp ? 0 : bank_free_count(li, dev);
         for (int j = 0; j < topk; j++) {
             const int card = split_exp ? expert_card(ids[j]) : dev;
-            if (bank_peek(li, ids[j], card) < 0) {
-                cold[j] = true;
-                any_cold = true;
+            if (bank_peek(li, ids[j], card) >= 0) {
+                continue;
             }
+            if (free_slots > 0 && !split_exp) {
+                free_slots--; // run_expert will fill this free slot
+                continue;
+            }
+            cold[j] = true;
+            cold_ids[ncold] = ids[j];
+            cold_w[ncold] = wts[j];
+            ncold++;
         }
-        if (any_cold) {
+        if (ncold > 0) {
             q.memcpy(hybrid_x.data(), x, (size_t)dim * sizeof(float)).wait();
-            std::fill(hybrid_y.begin(), hybrid_y.end(), 0.f);
-            const moe_t & LM = m.layers[(size_t)li].moe;
-            cpu_moe cm{};
-            cm.gate_exps = {(const char *)LM.gate_exps.data, LM.gate_exps.type, LM.gate_exps.K, LM.gate_exps.N,
-                            LM.gate_exps.plane_bytes};
-            cm.up_exps = {(const char *)LM.up_exps.data, LM.up_exps.type, LM.up_exps.K, LM.up_exps.N,
-                          LM.up_exps.plane_bytes};
-            cm.down_exps = {(const char *)LM.down_exps.data, LM.down_exps.type, LM.down_exps.K, LM.down_exps.N,
-                            LM.down_exps.plane_bytes};
-            cm.n_expert = LM.gate_exps.E;
-            cm.top_k = 1;
-            cm.n_ff_exp = LM.gate_exps.N;
-            cm.n_embd = dim;
-            for (int j = 0; j < topk; j++) {
-                if (!cold[j]) {
-                    continue;
-                }
-                int32_t eid = ids[j];
-                cpu_moe_experts(cm, hybrid_x.data(), dim, 1, 1, &eid, nullptr, hybrid_tmp.data(), dim, true, lim);
-                const float wj = wts[j];
-                for (int i = 0; i < dim; i++) {
-                    hybrid_y[(size_t)i] += wj * hybrid_tmp[(size_t)i];
-                }
-            }
-            q.memcpy(t.cpu_y, hybrid_y.data(), (size_t)dim * sizeof(float));
         }
     }
-
     // One expert's three GEMVs + clamp, on `card`'s queue, into `out`.  The
     // types come from that card's bank for this layer (both cards hold the same
     // per-layer type facts; only the resident ids differ).
@@ -1808,6 +1807,33 @@ void ds41_gpu_state::moe(int li, int dev, const float * x, float * y, bool do_sh
         }
     };
 
+    auto cpu_cold_add = [&]() {
+        if (ncold <= 0) {
+            return;
+        }
+        std::fill(hybrid_y.begin(), hybrid_y.end(), 0.f);
+        const moe_t & LM = m.layers[(size_t)li].moe;
+        cpu_moe cm{};
+        cm.gate_exps = {(const char *)LM.gate_exps.data, LM.gate_exps.type, LM.gate_exps.K, LM.gate_exps.N,
+                        LM.gate_exps.plane_bytes};
+        cm.up_exps = {(const char *)LM.up_exps.data, LM.up_exps.type, LM.up_exps.K, LM.up_exps.N,
+                      LM.up_exps.plane_bytes};
+        cm.down_exps = {(const char *)LM.down_exps.data, LM.down_exps.type, LM.down_exps.K, LM.down_exps.N,
+                        LM.down_exps.plane_bytes};
+        cm.n_expert = LM.gate_exps.E;
+        cm.top_k = ncold;
+        cm.n_ff_exp = LM.gate_exps.N;
+        cm.n_embd = dim;
+        cpu_moe_experts(cm, hybrid_x.data(), dim, 1, ncold, cold_ids, nullptr, hybrid_acc.data(), dim, true, lim);
+        for (int r = 0; r < ncold; r++) {
+            const float w = cold_w[r];
+            const float * er = hybrid_acc.data() + (size_t)r * (size_t)dim;
+            for (int i = 0; i < dim; i++) {
+                hybrid_y[(size_t)i] += w * er[i];
+            }
+        }
+        q.memcpy(t.cpu_y, hybrid_y.data(), (size_t)dim * sizeof(float));
+    };
     if (!split_exp) {
         for (int j = 0; j < topk; j++) {
             if (cold[j]) {
@@ -1816,7 +1842,8 @@ void ds41_gpu_state::moe(int li, int dev, const float * x, float * y, bool do_sh
             run_expert(dev, ids[j], x, t.acc);
             yadd_launch(q, y, t.acc, wts[j], dim);
         }
-        if (any_cold) {
+        cpu_cold_add();
+        if (ncold > 0) {
             yadd_launch(q, y, t.cpu_y, 1.f, dim);
         }
     } else {
@@ -1867,7 +1894,8 @@ void ds41_gpu_state::moe(int li, int dev, const float * x, float * y, bool do_sh
                                                            : t.premote + (size_t)j * (size_t)dim;
             yadd_launch(q, y, acc, wts[j], dim);
         }
-        if (any_cold) {
+        cpu_cold_add();
+        if (ncold > 0) {
             yadd_launch(q, y, t.cpu_y, 1.f, dim);
         }
     }

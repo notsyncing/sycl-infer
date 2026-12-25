@@ -64,6 +64,39 @@ static inline void moe_dequant_expert_row(const cpu_moe_wt & t, size_t e, int r,
     dequantize_row(t.type, p, dst, K);
 }
 
+// Fused row dot for the host cold-expert tier.  For the shared K-quant/IQ/
+// MXFP4 formats this decodes each 256-value superblock inside AVX2 and dots it
+// immediately (no full float row buffer); other formats keep the dequant+dot
+// fallback.  `fast_f32=false` preserves the double-precision oracle path.
+static inline float moe_expert_row_dot(const cpu_moe_wt & t, size_t e, int r, const float * x, int K,
+                                       float * rowbuf, bool fast_f32) {
+    const char * p = t.data + e * t.plane_bytes + (size_t)r * quant_row_bytes(t.type, K);
+    if (fast_f32 && isa().qgemv_sb != nullptr && cpu_fused_gemv_type(t.type)) {
+        float out = 0.f;
+        gemv_row(t.type, p, x, nullptr, K, 1.f, nullptr, &out);
+        return out;
+    }
+    if (t.type == 0) {
+        if (fast_f32) {
+            return dot_f32(x, (const float *)p, K);
+        }
+        double a = 0;
+        for (int k = 0; k < K; k++) {
+            a += (double)((const float *)p)[k] * (double)x[k];
+        }
+        return (float)a;
+    }
+    dequantize_row(t.type, p, rowbuf, K);
+    if (fast_f32) {
+        return dot_f32(rowbuf, x, K);
+    }
+    double a = 0;
+    for (int k = 0; k < K; k++) {
+        a += (double)rowbuf[k] * (double)x[k];
+    }
+    return (float)a;
+}
+
 // ---- the router ----------------------------------------------------------------
 // logits = gate_inp @ x, softmax, top-k, renormalise.
 // `logits` is scratch of n_tok*n_expert floats (it may be null if the caller only
@@ -376,24 +409,8 @@ void cpu_moe_experts(const cpu_moe & M, const float * x, int x_stride, int n_tok
         }
         const size_t eo = (size_t)e;
         for (int i = i0; i < i0 + B && i < n_ff; i++) {
-            moe_dequant_expert_row(M.gate_exps, eo, i, rowbuf.data(), K);
-            float ag = fast_f32 ? dot_f32(rowbuf.data(), xr.data(), K) : (float)0.0;
-            if (!fast_f32) {
-                double a = 0;
-                for (int k = 0; k < K; k++) {
-                    a += (double)rowbuf[(size_t)k] * xr[(size_t)k];
-                }
-                ag = (float)a;
-            }
-            moe_dequant_expert_row(M.up_exps, eo, i, rowbuf.data(), K);
-            float au = fast_f32 ? dot_f32(rowbuf.data(), xr.data(), K) : (float)0.0;
-            if (!fast_f32) {
-                double a = 0;
-                for (int k = 0; k < K; k++) {
-                    a += (double)rowbuf[(size_t)k] * xr[(size_t)k];
-                }
-                au = (float)a;
-            }
+            float ag = moe_expert_row_dot(M.gate_exps, eo, i, xr.data(), K, rowbuf.data(), fast_f32);
+            float au = moe_expert_row_dot(M.up_exps, eo, i, xr.data(), K, rowbuf.data(), fast_f32);
             if (clamp_lim > 0.f) {
                 ag = std::min(ag, clamp_lim);
                 au = std::max(-clamp_lim, std::min(clamp_lim, au));
@@ -420,16 +437,8 @@ void cpu_moe_experts(const cpu_moe & M, const float * x, int x_stride, int n_tok
         }
         const size_t eo = (size_t)e;
         for (int r = r0; r < r0 + B && r < K; r++) {
-            moe_dequant_expert_row(M.down_exps, eo, r, rowbuf.data(), Kd);
-            float ad = fast_f32 ? dot_f32(rowbuf.data(), hr.data(), Kd) : (float)0.0;
-            if (!fast_f32) {
-                double a = 0;
-                for (int k = 0; k < Kd; k++) {
-                    a += (double)rowbuf[(size_t)k] * hr[(size_t)k];
-                }
-                ad = (float)a;
-            }
-            acc[(size_t)pr * acc_stride + r] = ad;
+            acc[(size_t)pr * acc_stride + r] =
+                moe_expert_row_dot(M.down_exps, eo, r, hr.data(), Kd, rowbuf.data(), fast_f32);
         }
     });
 }

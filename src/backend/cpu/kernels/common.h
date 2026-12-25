@@ -50,6 +50,25 @@ struct cpu_isa_dispatch {
     float (*qgemv_sb)(uint32_t type, const char * w, const float * x);
 };
 const cpu_isa_dispatch & isa();
+// Types for which isa().qgemv_sb has a fused AVX2 dequant+dot path.  IQ2/IQ3 and
+// MXFP4 are shared host formats, not model-private code.
+inline bool cpu_fused_gemv_type(uint32_t type) {
+    switch (type) {
+    case 8:  // Q8_0
+    case 12: // Q4_K
+    case 13: // Q5_K
+    case 14: // Q6_K
+    case 16: // IQ2_XXS
+    case 17: // IQ2_XS
+    case 18: // IQ3_XXS
+    case 21: // IQ3_S
+    case 22: // IQ2_S
+    case 39: // MXFP4
+        return true;
+    default:
+        return false;
+    }
+}
 inline float dot_f32(const float * a, const float * b, int n) {
     return isa().dot_f32(a, b, n);
 }
