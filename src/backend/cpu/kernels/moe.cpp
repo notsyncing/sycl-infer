@@ -407,11 +407,55 @@ static bool moe_group_profitable(const cpu_moe & M, int n_tok, int top_k, const 
     return nact >= 2 * nuniq; // average group >= 2 tokens/expert
 }
 
+template <class T, size_t Align>
+struct moe_aligned_alloc {
+    using value_type = T;
+    template <class U>
+    struct rebind {
+        using other = moe_aligned_alloc<U, Align>;
+    };
+    moe_aligned_alloc() noexcept = default;
+    template <class U>
+    moe_aligned_alloc(const moe_aligned_alloc<U, Align> &) noexcept {}
+    T * allocate(size_t n) {
+        void * p = nullptr;
+        if (posix_memalign(&p, Align, std::max<size_t>(1, n) * sizeof(T)) != 0 || !p) {
+            throw std::bad_alloc();
+        }
+        return (T *)p;
+    }
+    void deallocate(T * p, size_t) noexcept { std::free(p); }
+    template <class U>
+    bool operator==(const moe_aligned_alloc<U, Align> &) const noexcept { return true; }
+    template <class U>
+    bool operator!=(const moe_aligned_alloc<U, Align> &) const noexcept { return false; }
+};
+using moe_fvec = std::vector<float, moe_aligned_alloc<float, 64>>;
+
 static void moe_experts_grouped_f32(const cpu_moe & M, const float * x, int x_stride, int n_tok, int top_k,
                                     const int32_t * ids, const int * slots, float * acc, int acc_stride,
                                     float clamp_lim) {
     const int K = M.n_embd, Kd = M.n_ff_exp, E = M.n_expert;
     const int np = n_tok * top_k;
+    // dot_rows4 reads both weight and activation rows as full 64-byte vectors;
+    // an unaligned vector<float> crosses two cache lines on every load.  Copy
+    // the token rows to a 64-byte-aligned, 16-float-padded matrix (a few MB,
+    // negligible next to the expert planes) so every row load is aligned.
+    int xstride = x_stride;
+    const float * xbase = x;
+    moe_fvec xa;
+    const bool x_aligned = ((uintptr_t)x & 63u) == 0 && ((size_t)x_stride * sizeof(float) & 63u) == 0;
+    if (!x_aligned) {
+        xstride = (x_stride + 15) & ~15;
+        xa.resize((size_t)n_tok * (size_t)xstride);
+        for (int t = 0; t < n_tok; t++) {
+            std::memcpy(xa.data() + (size_t)t * (size_t)xstride, x + (size_t)t * (size_t)x_stride,
+                        (size_t)std::abs(x_stride) * sizeof(float));
+        }
+        xbase = xa.data();
+    }
+    const int hstride = (Kd + 15) & ~15;
+    const int row_stride = (std::max(K, Kd) + 15) & ~15;
     const uint32_t gt = M.gate_exps.type, ut = M.up_exps.type, dt = M.down_exps.type;
     const size_t grb = quant_row_bytes(gt, K);
     const size_t urb = quant_row_bytes(ut, K);
@@ -448,54 +492,222 @@ static void moe_experts_grouped_f32(const cpu_moe & M, const float * x, int x_st
         }
         pairs[(size_t)cur[(size_t)e]++] = pr;
     }
+    const bool use_tiled = isa().dot_rows4 != nullptr;
     par(E, [&](int e) {
         const int b = off[(size_t)e], P = off[(size_t)e + 1] - b;
         if (P <= 0) {
             return;
         }
-        thread_local std::vector<float> hbuf, gv, uv, dv;
-        hbuf.resize((size_t)P * (size_t)Kd);
+        thread_local moe_fvec hbuf, rowbuf;
+        thread_local std::vector<float> gv, uv, dv, gtmp;
+        thread_local std::vector<const float *> xp, hp;
+        hbuf.resize((size_t)P * (size_t)hstride);
         gv.resize((size_t)P);
         uv.resize((size_t)P);
         dv.resize((size_t)P);
-        float sbuf[256];
         const char * gbase = M.gate_exps.data + (size_t)e * M.gate_exps.plane_bytes;
         const char * ubase = M.up_exps.data + (size_t)e * M.up_exps.plane_bytes;
         const char * dbase = M.down_exps.data + (size_t)e * M.down_exps.plane_bytes;
-        for (int i = 0; i < Kd; i++) {
+        if (P >= 3 && use_tiled) {
+            // Four output rows x four token rows: decode each weight row once
+            // into a 4-row L2 tile and run a register-blocked 4xNT dense dot.
+            // Reusing each activation slice across four output rows cuts the
+            // activation L2 traffic that dominated the per-row rowbuf path.
+            rowbuf.resize((size_t)4 * (size_t)row_stride);
+            gtmp.resize((size_t)4 * (size_t)P);
+            xp.resize((size_t)P);
+            hp.resize((size_t)P);
             for (int p = 0; p < P; p++) {
-                gv[(size_t)p] = 0.f;
-                uv[(size_t)p] = 0.f;
+                const int tk = pairs[(size_t)b + (size_t)p] / top_k;
+                xp[(size_t)p] = xbase + (size_t)tk * (size_t)xstride;
             }
-            const char * gw = gbase + (size_t)i * grb;
-            if (gt == 0) {
-                for (int p = 0; p < P; p++) {
-                    const int tk = pairs[(size_t)b + (size_t)p] / top_k;
-                    gv[(size_t)p] = dot_f32((const float *)gw, x + (size_t)tk * (size_t)x_stride, K);
+            auto decode_row = [&](uint32_t ty, const char * wrow, int n, int step, size_t sb, float * dst) {
+                if (ty == 0) {
+                    std::memcpy(dst, wrow, (size_t)n * sizeof(float));
+                    return;
                 }
-            } else {
-                for (int offk = 0; offk < K; offk += gstep) {
-                    const int n = decode_sb(gt, gw + (size_t)(offk / gstep) * gsb, sbuf);
-                    for (int p = 0; p < P; p++) {
-                        const int tk = pairs[(size_t)b + (size_t)p] / top_k;
-                        gv[(size_t)p] += dot_f32(sbuf, x + (size_t)tk * (size_t)x_stride + offk, n);
+                for (int offk = 0; offk < n; offk += step) {
+                    decode_sb(ty, wrow + (size_t)(offk / step) * sb, dst + offk);
+                }
+            };
+            const float * wp[4];
+            const float * x4[4];
+            float out[16];
+            for (int i0 = 0; i0 < Kd; i0 += 4) {
+                const int nr = std::min(4, Kd - i0);
+                for (int r = 0; r < nr; r++) {
+                    wp[r] = rowbuf.data() + (size_t)r * (size_t)row_stride;
+                    decode_row(gt, gbase + (size_t)(i0 + r) * grb, K, gstep, gsb,
+                               rowbuf.data() + (size_t)r * (size_t)row_stride);
+                }
+                for (int r = nr; r < 4; r++) wp[r] = wp[0];
+                for (int t0 = 0; t0 < P; t0 += 4) {
+                    const int nt = std::min(4, P - t0);
+                    for (int t = 0; t < nt; t++) x4[t] = xp[(size_t)(t0 + t)];
+                    for (int t = nt; t < 4; t++) x4[t] = xp[(size_t)t0];
+                    isa().dot_rows4(wp, K, x4, nt, out);
+                    for (int r = 0; r < nr; r++) {
+                        for (int t = 0; t < nt; t++) gtmp[(size_t)r * (size_t)P + (size_t)t0 + (size_t)t] =
+                            out[r * 4 + t];
+                    }
+                }
+                for (int r = 0; r < nr; r++) {
+                    wp[r] = rowbuf.data() + (size_t)r * (size_t)row_stride;
+                    decode_row(ut, ubase + (size_t)(i0 + r) * urb, K, ustep, usb,
+                               rowbuf.data() + (size_t)r * (size_t)row_stride);
+                }
+                for (int r = nr; r < 4; r++) wp[r] = wp[0];
+                for (int t0 = 0; t0 < P; t0 += 4) {
+                    const int nt = std::min(4, P - t0);
+                    for (int t = 0; t < nt; t++) x4[t] = xp[(size_t)(t0 + t)];
+                    for (int t = nt; t < 4; t++) x4[t] = xp[(size_t)t0];
+                    isa().dot_rows4(wp, K, x4, nt, out);
+                    for (int r = 0; r < nr; r++) {
+                        for (int t = 0; t < nt; t++) {
+                            float ag = gtmp[(size_t)r * (size_t)P + (size_t)t0 + (size_t)t];
+                            float au = out[r * 4 + t];
+                            if (clamp_lim > 0.f) {
+                                ag = std::min(ag, clamp_lim);
+                                au = std::max(-clamp_lim, std::min(clamp_lim, au));
+                            }
+                            hbuf[(size_t)(t0 + t) * (size_t)hstride + (size_t)(i0 + r)] = cpu_silu(ag) * au;
+                        }
                     }
                 }
             }
-            const char * uw = ubase + (size_t)i * urb;
-            if (ut == 0) {
-                for (int p = 0; p < P; p++) {
-                    const int tk = pairs[(size_t)b + (size_t)p] / top_k;
-                    uv[(size_t)p] = dot_f32((const float *)uw, x + (size_t)tk * (size_t)x_stride, K);
+            for (int p = 0; p < P; p++) {
+                hp[(size_t)p] = hbuf.data() + (size_t)p * (size_t)hstride;
+            }
+            for (int r0 = 0; r0 < K; r0 += 4) {
+                const int nr = std::min(4, K - r0);
+                for (int r = 0; r < nr; r++) {
+                    wp[r] = rowbuf.data() + (size_t)r * (size_t)row_stride;
+                    decode_row(dt, dbase + (size_t)(r0 + r) * drb, Kd, dstep, dsb,
+                               rowbuf.data() + (size_t)r * (size_t)row_stride);
                 }
-            } else {
-                for (int offk = 0; offk < K; offk += ustep) {
-                    const int n = decode_sb(ut, uw + (size_t)(offk / ustep) * usb, sbuf);
-                    for (int p = 0; p < P; p++) {
-                        const int tk = pairs[(size_t)b + (size_t)p] / top_k;
-                        uv[(size_t)p] += dot_f32(sbuf, x + (size_t)tk * (size_t)x_stride + offk, n);
+                for (int r = nr; r < 4; r++) wp[r] = wp[0];
+                for (int t0 = 0; t0 < P; t0 += 4) {
+                    const int nt = std::min(4, P - t0);
+                    for (int t = 0; t < nt; t++) x4[t] = hp[(size_t)(t0 + t)];
+                    for (int t = nt; t < 4; t++) x4[t] = hp[(size_t)t0];
+                    isa().dot_rows4(wp, Kd, x4, nt, out);
+                    for (int r = 0; r < nr; r++) {
+                        for (int t = 0; t < nt; t++) {
+                            const int pr = pairs[(size_t)b + (size_t)t0 + (size_t)t];
+                            acc[(size_t)pr * (size_t)acc_stride + (size_t)(r0 + r)] = out[r * 4 + t];
+                        }
                     }
                 }
+            }
+            return;
+        }
+        rowbuf.resize((size_t)row_stride);
+        gv.resize((size_t)P);
+        uv.resize((size_t)P);
+        dv.resize((size_t)P);
+        if (P == 1) {
+            // One token: the fused AVX2/AVX-512 row dot decodes weights in
+            // registers; materialising a full float row would write 20 KB to
+            // decode 1.5 KB of IQ2, so skip the row buffer entirely.
+            const int pr = pairs[(size_t)b];
+            const float * xr = xbase + (size_t)(pr / top_k) * (size_t)xstride;
+            for (int i = 0; i < Kd; i++) {
+                float ag = moe_expert_row_dot(M.gate_exps, (size_t)e, i, xr, K, rowbuf.data(), true);
+                float au = moe_expert_row_dot(M.up_exps, (size_t)e, i, xr, K, rowbuf.data(), true);
+                if (clamp_lim > 0.f) {
+                    ag = std::min(ag, clamp_lim);
+                    au = std::max(-clamp_lim, std::min(clamp_lim, au));
+                }
+                hbuf[(size_t)i] = cpu_silu(ag) * au;
+            }
+            for (int r = 0; r < K; r++) {
+                acc[(size_t)pr * (size_t)acc_stride + (size_t)r] =
+                    moe_expert_row_dot(M.down_exps, (size_t)e, r, hbuf.data(), Kd, rowbuf.data(), true);
+            }
+            return;
+        }
+        if (P == 2) {
+            // Two tokens: decode each superblock once into a 1 KB scratch and
+            // dot both tokens; this avoids writing the 20 KB full row buffer
+            // when the reuse is only 2x.
+            const int pr0 = pairs[(size_t)b], pr1 = pairs[(size_t)b + 1];
+            const float * x0 = xbase + (size_t)(pr0 / top_k) * (size_t)xstride;
+            const float * x1 = xbase + (size_t)(pr1 / top_k) * (size_t)xstride;
+            float sbuf[256];
+            for (int i = 0; i < Kd; i++) {
+                gv[0] = gv[1] = uv[0] = uv[1] = 0.f;
+                const char * gw = gbase + (size_t)i * grb;
+                if (gt == 0) {
+                    gv[0] = dot_f32((const float *)gw, x0, K);
+                    gv[1] = dot_f32((const float *)gw, x1, K);
+                } else {
+                    for (int offk = 0; offk < K; offk += gstep) {
+                        const int n = decode_sb(gt, gw + (size_t)(offk / gstep) * gsb, sbuf);
+                        gv[0] += dot_f32(sbuf, x0 + offk, n);
+                        gv[1] += dot_f32(sbuf, x1 + offk, n);
+                    }
+                }
+                const char * uw = ubase + (size_t)i * urb;
+                if (ut == 0) {
+                    uv[0] = dot_f32((const float *)uw, x0, K);
+                    uv[1] = dot_f32((const float *)uw, x1, K);
+                } else {
+                    for (int offk = 0; offk < K; offk += ustep) {
+                        const int n = decode_sb(ut, uw + (size_t)(offk / ustep) * usb, sbuf);
+                        uv[0] += dot_f32(sbuf, x0 + offk, n);
+                        uv[1] += dot_f32(sbuf, x1 + offk, n);
+                    }
+                }
+                for (int p = 0; p < 2; p++) {
+                    float ag = gv[(size_t)p], au = uv[(size_t)p];
+                    if (clamp_lim > 0.f) {
+                        ag = std::min(ag, clamp_lim);
+                        au = std::max(-clamp_lim, std::min(clamp_lim, au));
+                    }
+                    hbuf[(size_t)p * (size_t)hstride + (size_t)i] = cpu_silu(ag) * au;
+                }
+            }
+            for (int r = 0; r < K; r++) {
+                dv[0] = dv[1] = 0.f;
+                const char * dw = dbase + (size_t)r * drb;
+                const float * h0 = hbuf.data();
+                const float * h1 = hbuf.data() + hstride;
+                if (dt == 0) {
+                    dv[0] = dot_f32((const float *)dw, h0, Kd);
+                    dv[1] = dot_f32((const float *)dw, h1, Kd);
+                } else {
+                    for (int offk = 0; offk < Kd; offk += dstep) {
+                        const int n = decode_sb(dt, dw + (size_t)(offk / dstep) * dsb, sbuf);
+                        dv[0] += dot_f32(sbuf, h0 + offk, n);
+                        dv[1] += dot_f32(sbuf, h1 + offk, n);
+                    }
+                }
+                acc[(size_t)pr0 * (size_t)acc_stride + (size_t)r] = dv[0];
+                acc[(size_t)pr1 * (size_t)acc_stride + (size_t)r] = dv[1];
+            }
+            return;
+        }
+        // >=3 tokens: decode the whole row once and run the full-row AVX dot
+        // per token (one call per token instead of one per superblock).
+        auto decode_row = [&](uint32_t ty, const char * wrow, int n, int step, size_t sb) -> const float * {
+            if (ty == 0) {
+                return (const float *)wrow;
+            }
+            for (int offk = 0; offk < n; offk += step) {
+                decode_sb(ty, wrow + (size_t)(offk / step) * sb, rowbuf.data() + offk);
+            }
+            return rowbuf.data();
+        };
+        for (int i = 0; i < Kd; i++) {
+            const float * gw = decode_row(gt, gbase + (size_t)i * grb, K, gstep, gsb);
+            for (int p = 0; p < P; p++) {
+                const int tk = pairs[(size_t)b + (size_t)p] / top_k;
+                gv[(size_t)p] = dot_f32(gw, xbase + (size_t)tk * (size_t)xstride, K);
+            }
+            const float * uw = decode_row(ut, ubase + (size_t)i * urb, K, ustep, usb);
+            for (int p = 0; p < P; p++) {
+                const int tk = pairs[(size_t)b + (size_t)p] / top_k;
+                uv[(size_t)p] = dot_f32(uw, xbase + (size_t)tk * (size_t)xstride, K);
             }
             for (int p = 0; p < P; p++) {
                 float ag = gv[(size_t)p], au = uv[(size_t)p];
@@ -503,29 +715,15 @@ static void moe_experts_grouped_f32(const cpu_moe & M, const float * x, int x_st
                     ag = std::min(ag, clamp_lim);
                     au = std::max(-clamp_lim, std::min(clamp_lim, au));
                 }
-                hbuf[(size_t)p * (size_t)Kd + (size_t)i] = cpu_silu(ag) * au;
+                hbuf[(size_t)p * (size_t)hstride + (size_t)i] = cpu_silu(ag) * au;
             }
         }
         for (int r = 0; r < K; r++) {
-            for (int p = 0; p < P; p++) {
-                dv[(size_t)p] = 0.f;
-            }
-            const char * dw = dbase + (size_t)r * drb;
-            if (dt == 0) {
-                for (int p = 0; p < P; p++) {
-                    dv[(size_t)p] = dot_f32((const float *)dw, hbuf.data() + (size_t)p * (size_t)Kd, Kd);
-                }
-            } else {
-                for (int offk = 0; offk < Kd; offk += dstep) {
-                    const int n = decode_sb(dt, dw + (size_t)(offk / dstep) * dsb, sbuf);
-                    for (int p = 0; p < P; p++) {
-                        dv[(size_t)p] += dot_f32(sbuf, hbuf.data() + (size_t)p * (size_t)Kd + offk, n);
-                    }
-                }
-            }
+            const float * dw = decode_row(dt, dbase + (size_t)r * drb, Kd, dstep, dsb);
             for (int p = 0; p < P; p++) {
                 const int pr = pairs[(size_t)b + (size_t)p];
-                acc[(size_t)pr * (size_t)acc_stride + (size_t)r] = dv[(size_t)p];
+                acc[(size_t)pr * (size_t)acc_stride + (size_t)r] =
+                    dot_f32(dw, hbuf.data() + (size_t)p * (size_t)hstride, Kd);
             }
         }
     });

@@ -665,6 +665,17 @@ Measured with `PF_GEN_REPEAT=2 PF_PREFIX_CACHE=0`:
   by the CPU backend and is covered by `test_cpu_ds41_units`.  With prefix
   cache on, `PF_DS41_HYBRID=1` measured 10.379 s cold (+1 decode) vs 10.529 s
   default on the shared host (neutral within noise); keep it opt-in.
+- CPU grouped-expert kernel (2026-12-25): four 256-value weight rows are
+  vector-decoded into a 64-byte-aligned 4-row tile and multiplied by up to four
+  token rows with an explicit AVX-512 4xNT microkernel (unrolled `dot_f32` with
+  four accumulators; hoisted vector loads; 64-byte-aligned x/h/row buffers).
+  Synthetic CPU benchmark (i9-10940X, 14 physical threads, weights warm, 44 GB/s
+  stream read): 32 experts / M=201 425 ms -> 150 ms (2.8x, 2.8 GB/s weights),
+  M=64 155 ms -> 58 ms (2.7x), M=16 57 ms -> 42 ms.  The CPU path is still
+  compute-bound at large token groups (3-10 GB/s against 44 GB/s host memory)
+  and all-CPU cold prefill (12.7 s at PC-on p20) remains slower than the GPU
+  H2D path (10.5 s), so `PF_DS41_HYBRID` stays opt-in.  Unit oracle covers the
+  tiled path on IQ2_XXS/XS/S, IQ3_XXS/S and MXFP4 (`test_cpu_ds41_units`).
 - decode attention dropped 51 ms -> 33 ms/token with the all-dense stores;
   warm MoE is still dominated by the ~29 GB/prompt expert H2D on this 334.8 GB
   file (bank R=31/384, ~60% decode hit), which is the remaining hardware wall

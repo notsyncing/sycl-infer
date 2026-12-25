@@ -244,13 +244,24 @@ private:
 // ------------------------------------------------------------- SIMD kernels
 __attribute__((target("avx2,fma"))) float dot_f32_avx2(const float * __restrict a, const float * __restrict b,
                                                        int n) {
-    __m256 acc = _mm256_setzero_ps();
+    // Four independent accumulators break the FMA latency chain (the old
+    // single accumulator measured ~4-8 GFLOP/s/core on the multi-token CPU
+    // expert path, far below the AVX2/AVX-512 issue rate).
+    __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+    __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
     int i = 0;
-    for (; i + 8 <= n; i += 8) {
-        acc = _mm256_fmadd_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i), acc);
+    for (; i + 32 <= n; i += 32) {
+        a0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 0), _mm256_loadu_ps(b + i + 0), a0);
+        a1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 8), _mm256_loadu_ps(b + i + 8), a1);
+        a2 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 16), _mm256_loadu_ps(b + i + 16), a2);
+        a3 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 24), _mm256_loadu_ps(b + i + 24), a3);
     }
-    __m128 lo = _mm256_castps256_ps128(acc);
-    __m128 hi = _mm256_extractf128_ps(acc, 1);
+    a0 = _mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3));
+    for (; i + 8 <= n; i += 8) {
+        a0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i), a0);
+    }
+    __m128 lo = _mm256_castps256_ps128(a0);
+    __m128 hi = _mm256_extractf128_ps(a0, 1);
     lo = _mm_add_ps(lo, hi);
     lo = _mm_hadd_ps(lo, lo);
     lo = _mm_hadd_ps(lo, lo);
@@ -263,12 +274,20 @@ __attribute__((target("avx2,fma"))) float dot_f32_avx2(const float * __restrict 
 
 __attribute__((target("avx512f,avx512bw,avx512vl"))) float dot_f32_avx512(const float * __restrict a,
                                                                          const float * __restrict b, int n) {
-    __m512 acc = _mm512_setzero_ps();
+    __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps();
+    __m512 a2 = _mm512_setzero_ps(), a3 = _mm512_setzero_ps();
     int i = 0;
-    for (; i + 16 <= n; i += 16) {
-        acc = _mm512_fmadd_ps(_mm512_loadu_ps(a + i), _mm512_loadu_ps(b + i), acc);
+    for (; i + 64 <= n; i += 64) {
+        a0 = _mm512_fmadd_ps(_mm512_loadu_ps(a + i + 0), _mm512_loadu_ps(b + i + 0), a0);
+        a1 = _mm512_fmadd_ps(_mm512_loadu_ps(a + i + 16), _mm512_loadu_ps(b + i + 16), a1);
+        a2 = _mm512_fmadd_ps(_mm512_loadu_ps(a + i + 32), _mm512_loadu_ps(b + i + 32), a2);
+        a3 = _mm512_fmadd_ps(_mm512_loadu_ps(a + i + 48), _mm512_loadu_ps(b + i + 48), a3);
     }
-    float s = _mm512_reduce_add_ps(acc);
+    a0 = _mm512_add_ps(_mm512_add_ps(a0, a1), _mm512_add_ps(a2, a3));
+    for (; i + 16 <= n; i += 16) {
+        a0 = _mm512_fmadd_ps(_mm512_loadu_ps(a + i), _mm512_loadu_ps(b + i), a0);
+    }
+    float s = _mm512_reduce_add_ps(a0);
     for (; i < n; i++) {
         s += a[i] * b[i];
     }
@@ -1019,6 +1038,242 @@ __attribute__((target("avx512f,avx512bw,avx512vl,avx512dq"))) float mxfp4_dot_sb
     return _mm512_reduce_add_ps(acc);
 }
 
+// Multi-token fused superblock kernels: decode one weight group once into a
+// zmm and FMA it against up to four token rows before advancing.  The old
+// grouped path wrote a 20 KB float row per weight row (192 MB of L1/L2 traffic
+// for a 13 MB expert) and then re-read it per token; on the i9-10940X that
+// left the experts at ~1-2 GB/s against a ~46 GB/s streaming read.  Keeping the
+// decoded weights in registers removes both the rowbuf writes and the per-token
+// L2 traffic.
+#define SI_IQ_FMA_NT(WF, OFF) \
+    for (int tt = 0; tt < NT; tt++) { \
+        acc[tt] = _mm512_fmadd_ps((WF), _mm512_loadu_ps(xp[tt] + (OFF)), acc[tt]); \
+    }
+
+__attribute__((target("avx512f,avx512bw,avx512vl,avx512dq"))) void dot_rows4_4_512(
+    const float * const * wp, int K, const float * const * xs, float * out) {
+    __m512 c00 = _mm512_setzero_ps(), c01 = _mm512_setzero_ps(), c02 = _mm512_setzero_ps(), c03 = _mm512_setzero_ps(), c10 = _mm512_setzero_ps(), c11 = _mm512_setzero_ps(), c12 = _mm512_setzero_ps(), c13 = _mm512_setzero_ps(), c20 = _mm512_setzero_ps(), c21 = _mm512_setzero_ps(), c22 = _mm512_setzero_ps(), c23 = _mm512_setzero_ps(), c30 = _mm512_setzero_ps(), c31 = _mm512_setzero_ps(), c32 = _mm512_setzero_ps(), c33 = _mm512_setzero_ps();
+    int k = 0;
+    for (; k + 16 <= K; k += 16) {
+        const __m512 x0 = _mm512_loadu_ps(xs[0] + k);
+        const __m512 x1 = _mm512_loadu_ps(xs[1] + k);
+        const __m512 x2 = _mm512_loadu_ps(xs[2] + k);
+        const __m512 x3 = _mm512_loadu_ps(xs[3] + k);
+        const __m512 w0 = _mm512_loadu_ps(wp[0] + k);
+        const __m512 w1 = _mm512_loadu_ps(wp[1] + k);
+        const __m512 w2 = _mm512_loadu_ps(wp[2] + k);
+        const __m512 w3 = _mm512_loadu_ps(wp[3] + k);
+        c00 = _mm512_fmadd_ps(w0, x0, c00);
+        c01 = _mm512_fmadd_ps(w0, x1, c01);
+        c02 = _mm512_fmadd_ps(w0, x2, c02);
+        c03 = _mm512_fmadd_ps(w0, x3, c03);
+        c10 = _mm512_fmadd_ps(w1, x0, c10);
+        c11 = _mm512_fmadd_ps(w1, x1, c11);
+        c12 = _mm512_fmadd_ps(w1, x2, c12);
+        c13 = _mm512_fmadd_ps(w1, x3, c13);
+        c20 = _mm512_fmadd_ps(w2, x0, c20);
+        c21 = _mm512_fmadd_ps(w2, x1, c21);
+        c22 = _mm512_fmadd_ps(w2, x2, c22);
+        c23 = _mm512_fmadd_ps(w2, x3, c23);
+        c30 = _mm512_fmadd_ps(w3, x0, c30);
+        c31 = _mm512_fmadd_ps(w3, x1, c31);
+        c32 = _mm512_fmadd_ps(w3, x2, c32);
+        c33 = _mm512_fmadd_ps(w3, x3, c33);
+    }
+    float s00 = _mm512_reduce_add_ps(c00);
+    for (int kk = k; kk < K; kk++) s00 += wp[0][kk] * xs[0][kk];
+    out[0 * 4 + 0] = s00;
+    float s01 = _mm512_reduce_add_ps(c01);
+    for (int kk = k; kk < K; kk++) s01 += wp[0][kk] * xs[1][kk];
+    out[0 * 4 + 1] = s01;
+    float s02 = _mm512_reduce_add_ps(c02);
+    for (int kk = k; kk < K; kk++) s02 += wp[0][kk] * xs[2][kk];
+    out[0 * 4 + 2] = s02;
+    float s03 = _mm512_reduce_add_ps(c03);
+    for (int kk = k; kk < K; kk++) s03 += wp[0][kk] * xs[3][kk];
+    out[0 * 4 + 3] = s03;
+    float s10 = _mm512_reduce_add_ps(c10);
+    for (int kk = k; kk < K; kk++) s10 += wp[1][kk] * xs[0][kk];
+    out[1 * 4 + 0] = s10;
+    float s11 = _mm512_reduce_add_ps(c11);
+    for (int kk = k; kk < K; kk++) s11 += wp[1][kk] * xs[1][kk];
+    out[1 * 4 + 1] = s11;
+    float s12 = _mm512_reduce_add_ps(c12);
+    for (int kk = k; kk < K; kk++) s12 += wp[1][kk] * xs[2][kk];
+    out[1 * 4 + 2] = s12;
+    float s13 = _mm512_reduce_add_ps(c13);
+    for (int kk = k; kk < K; kk++) s13 += wp[1][kk] * xs[3][kk];
+    out[1 * 4 + 3] = s13;
+    float s20 = _mm512_reduce_add_ps(c20);
+    for (int kk = k; kk < K; kk++) s20 += wp[2][kk] * xs[0][kk];
+    out[2 * 4 + 0] = s20;
+    float s21 = _mm512_reduce_add_ps(c21);
+    for (int kk = k; kk < K; kk++) s21 += wp[2][kk] * xs[1][kk];
+    out[2 * 4 + 1] = s21;
+    float s22 = _mm512_reduce_add_ps(c22);
+    for (int kk = k; kk < K; kk++) s22 += wp[2][kk] * xs[2][kk];
+    out[2 * 4 + 2] = s22;
+    float s23 = _mm512_reduce_add_ps(c23);
+    for (int kk = k; kk < K; kk++) s23 += wp[2][kk] * xs[3][kk];
+    out[2 * 4 + 3] = s23;
+    float s30 = _mm512_reduce_add_ps(c30);
+    for (int kk = k; kk < K; kk++) s30 += wp[3][kk] * xs[0][kk];
+    out[3 * 4 + 0] = s30;
+    float s31 = _mm512_reduce_add_ps(c31);
+    for (int kk = k; kk < K; kk++) s31 += wp[3][kk] * xs[1][kk];
+    out[3 * 4 + 1] = s31;
+    float s32 = _mm512_reduce_add_ps(c32);
+    for (int kk = k; kk < K; kk++) s32 += wp[3][kk] * xs[2][kk];
+    out[3 * 4 + 2] = s32;
+    float s33 = _mm512_reduce_add_ps(c33);
+    for (int kk = k; kk < K; kk++) s33 += wp[3][kk] * xs[3][kk];
+    out[3 * 4 + 3] = s33;
+}
+__attribute__((target("avx512f,avx512bw,avx512vl,avx512dq"))) void dot_rows4_3_512(
+    const float * const * wp, int K, const float * const * xs, float * out) {
+    __m512 c00 = _mm512_setzero_ps(), c01 = _mm512_setzero_ps(), c02 = _mm512_setzero_ps(), c10 = _mm512_setzero_ps(), c11 = _mm512_setzero_ps(), c12 = _mm512_setzero_ps(), c20 = _mm512_setzero_ps(), c21 = _mm512_setzero_ps(), c22 = _mm512_setzero_ps(), c30 = _mm512_setzero_ps(), c31 = _mm512_setzero_ps(), c32 = _mm512_setzero_ps();
+    int k = 0;
+    for (; k + 16 <= K; k += 16) {
+        const __m512 x0 = _mm512_loadu_ps(xs[0] + k);
+        const __m512 x1 = _mm512_loadu_ps(xs[1] + k);
+        const __m512 x2 = _mm512_loadu_ps(xs[2] + k);
+        const __m512 w0 = _mm512_loadu_ps(wp[0] + k);
+        const __m512 w1 = _mm512_loadu_ps(wp[1] + k);
+        const __m512 w2 = _mm512_loadu_ps(wp[2] + k);
+        const __m512 w3 = _mm512_loadu_ps(wp[3] + k);
+        c00 = _mm512_fmadd_ps(w0, x0, c00);
+        c01 = _mm512_fmadd_ps(w0, x1, c01);
+        c02 = _mm512_fmadd_ps(w0, x2, c02);
+        c10 = _mm512_fmadd_ps(w1, x0, c10);
+        c11 = _mm512_fmadd_ps(w1, x1, c11);
+        c12 = _mm512_fmadd_ps(w1, x2, c12);
+        c20 = _mm512_fmadd_ps(w2, x0, c20);
+        c21 = _mm512_fmadd_ps(w2, x1, c21);
+        c22 = _mm512_fmadd_ps(w2, x2, c22);
+        c30 = _mm512_fmadd_ps(w3, x0, c30);
+        c31 = _mm512_fmadd_ps(w3, x1, c31);
+        c32 = _mm512_fmadd_ps(w3, x2, c32);
+    }
+    float s00 = _mm512_reduce_add_ps(c00);
+    for (int kk = k; kk < K; kk++) s00 += wp[0][kk] * xs[0][kk];
+    out[0 * 4 + 0] = s00;
+    float s01 = _mm512_reduce_add_ps(c01);
+    for (int kk = k; kk < K; kk++) s01 += wp[0][kk] * xs[1][kk];
+    out[0 * 4 + 1] = s01;
+    float s02 = _mm512_reduce_add_ps(c02);
+    for (int kk = k; kk < K; kk++) s02 += wp[0][kk] * xs[2][kk];
+    out[0 * 4 + 2] = s02;
+    float s10 = _mm512_reduce_add_ps(c10);
+    for (int kk = k; kk < K; kk++) s10 += wp[1][kk] * xs[0][kk];
+    out[1 * 4 + 0] = s10;
+    float s11 = _mm512_reduce_add_ps(c11);
+    for (int kk = k; kk < K; kk++) s11 += wp[1][kk] * xs[1][kk];
+    out[1 * 4 + 1] = s11;
+    float s12 = _mm512_reduce_add_ps(c12);
+    for (int kk = k; kk < K; kk++) s12 += wp[1][kk] * xs[2][kk];
+    out[1 * 4 + 2] = s12;
+    float s20 = _mm512_reduce_add_ps(c20);
+    for (int kk = k; kk < K; kk++) s20 += wp[2][kk] * xs[0][kk];
+    out[2 * 4 + 0] = s20;
+    float s21 = _mm512_reduce_add_ps(c21);
+    for (int kk = k; kk < K; kk++) s21 += wp[2][kk] * xs[1][kk];
+    out[2 * 4 + 1] = s21;
+    float s22 = _mm512_reduce_add_ps(c22);
+    for (int kk = k; kk < K; kk++) s22 += wp[2][kk] * xs[2][kk];
+    out[2 * 4 + 2] = s22;
+    float s30 = _mm512_reduce_add_ps(c30);
+    for (int kk = k; kk < K; kk++) s30 += wp[3][kk] * xs[0][kk];
+    out[3 * 4 + 0] = s30;
+    float s31 = _mm512_reduce_add_ps(c31);
+    for (int kk = k; kk < K; kk++) s31 += wp[3][kk] * xs[1][kk];
+    out[3 * 4 + 1] = s31;
+    float s32 = _mm512_reduce_add_ps(c32);
+    for (int kk = k; kk < K; kk++) s32 += wp[3][kk] * xs[2][kk];
+    out[3 * 4 + 2] = s32;
+}
+__attribute__((target("avx512f,avx512bw,avx512vl,avx512dq"))) void dot_rows4_2_512(
+    const float * const * wp, int K, const float * const * xs, float * out) {
+    __m512 c00 = _mm512_setzero_ps(), c01 = _mm512_setzero_ps(), c10 = _mm512_setzero_ps(), c11 = _mm512_setzero_ps(), c20 = _mm512_setzero_ps(), c21 = _mm512_setzero_ps(), c30 = _mm512_setzero_ps(), c31 = _mm512_setzero_ps();
+    int k = 0;
+    for (; k + 16 <= K; k += 16) {
+        const __m512 x0 = _mm512_loadu_ps(xs[0] + k);
+        const __m512 x1 = _mm512_loadu_ps(xs[1] + k);
+        const __m512 w0 = _mm512_loadu_ps(wp[0] + k);
+        const __m512 w1 = _mm512_loadu_ps(wp[1] + k);
+        const __m512 w2 = _mm512_loadu_ps(wp[2] + k);
+        const __m512 w3 = _mm512_loadu_ps(wp[3] + k);
+        c00 = _mm512_fmadd_ps(w0, x0, c00);
+        c01 = _mm512_fmadd_ps(w0, x1, c01);
+        c10 = _mm512_fmadd_ps(w1, x0, c10);
+        c11 = _mm512_fmadd_ps(w1, x1, c11);
+        c20 = _mm512_fmadd_ps(w2, x0, c20);
+        c21 = _mm512_fmadd_ps(w2, x1, c21);
+        c30 = _mm512_fmadd_ps(w3, x0, c30);
+        c31 = _mm512_fmadd_ps(w3, x1, c31);
+    }
+    float s00 = _mm512_reduce_add_ps(c00);
+    for (int kk = k; kk < K; kk++) s00 += wp[0][kk] * xs[0][kk];
+    out[0 * 4 + 0] = s00;
+    float s01 = _mm512_reduce_add_ps(c01);
+    for (int kk = k; kk < K; kk++) s01 += wp[0][kk] * xs[1][kk];
+    out[0 * 4 + 1] = s01;
+    float s10 = _mm512_reduce_add_ps(c10);
+    for (int kk = k; kk < K; kk++) s10 += wp[1][kk] * xs[0][kk];
+    out[1 * 4 + 0] = s10;
+    float s11 = _mm512_reduce_add_ps(c11);
+    for (int kk = k; kk < K; kk++) s11 += wp[1][kk] * xs[1][kk];
+    out[1 * 4 + 1] = s11;
+    float s20 = _mm512_reduce_add_ps(c20);
+    for (int kk = k; kk < K; kk++) s20 += wp[2][kk] * xs[0][kk];
+    out[2 * 4 + 0] = s20;
+    float s21 = _mm512_reduce_add_ps(c21);
+    for (int kk = k; kk < K; kk++) s21 += wp[2][kk] * xs[1][kk];
+    out[2 * 4 + 1] = s21;
+    float s30 = _mm512_reduce_add_ps(c30);
+    for (int kk = k; kk < K; kk++) s30 += wp[3][kk] * xs[0][kk];
+    out[3 * 4 + 0] = s30;
+    float s31 = _mm512_reduce_add_ps(c31);
+    for (int kk = k; kk < K; kk++) s31 += wp[3][kk] * xs[1][kk];
+    out[3 * 4 + 1] = s31;
+}
+__attribute__((target("avx512f,avx512bw,avx512vl,avx512dq"))) void dot_rows4_1_512(
+    const float * const * wp, int K, const float * const * xs, float * out) {
+    __m512 c00 = _mm512_setzero_ps(), c10 = _mm512_setzero_ps(), c20 = _mm512_setzero_ps(), c30 = _mm512_setzero_ps();
+    int k = 0;
+    for (; k + 16 <= K; k += 16) {
+        const __m512 x0 = _mm512_loadu_ps(xs[0] + k);
+        const __m512 w0 = _mm512_loadu_ps(wp[0] + k);
+        const __m512 w1 = _mm512_loadu_ps(wp[1] + k);
+        const __m512 w2 = _mm512_loadu_ps(wp[2] + k);
+        const __m512 w3 = _mm512_loadu_ps(wp[3] + k);
+        c00 = _mm512_fmadd_ps(w0, x0, c00);
+        c10 = _mm512_fmadd_ps(w1, x0, c10);
+        c20 = _mm512_fmadd_ps(w2, x0, c20);
+        c30 = _mm512_fmadd_ps(w3, x0, c30);
+    }
+    float s00 = _mm512_reduce_add_ps(c00);
+    for (int kk = k; kk < K; kk++) s00 += wp[0][kk] * xs[0][kk];
+    out[0 * 4 + 0] = s00;
+    float s10 = _mm512_reduce_add_ps(c10);
+    for (int kk = k; kk < K; kk++) s10 += wp[1][kk] * xs[0][kk];
+    out[1 * 4 + 0] = s10;
+    float s20 = _mm512_reduce_add_ps(c20);
+    for (int kk = k; kk < K; kk++) s20 += wp[2][kk] * xs[0][kk];
+    out[2 * 4 + 0] = s20;
+    float s30 = _mm512_reduce_add_ps(c30);
+    for (int kk = k; kk < K; kk++) s30 += wp[3][kk] * xs[0][kk];
+    out[3 * 4 + 0] = s30;
+}
+__attribute__((target("avx512f,avx512bw,avx512vl,avx512dq"))) void dot_rows4_avx512(
+    const float * const * w, int K, const float * const * xs, int NT, float * out) {
+    switch (NT) {
+    case 1: dot_rows4_1_512(w, K, xs, out); break;
+    case 2: dot_rows4_2_512(w, K, xs, out); break;
+    case 3: dot_rows4_3_512(w, K, xs, out); break;
+    default: dot_rows4_4_512(w, K, xs, out); break;
+    }
+}
+
 __attribute__((target("avx512f,avx512bw,avx512vl,avx512dq"))) float qgemv_sb_avx512(uint32_t type, const char * w,
                                                                                  const float * x) {
     switch (type) {
@@ -1101,12 +1356,15 @@ struct isa_table : cpu_isa_dispatch {
         if (cpu_best_isa() == cpu_isa::avx512 && cpu_features_of().avx512f && cpu_features_of().avx512bw) {
             qgemv_sb = qgemv_sb_avx512;
             qdequant_sb = qdequant_sb_avx512;
+            dot_rows4 = dot_rows4_avx512;
         } else if (cpu_best_isa() != cpu_isa::scalar) {
             qgemv_sb = qgemv_sb_avx2;
             qdequant_sb = qdequant_sb_avx2;
+            dot_rows4 = nullptr;
         } else {
             qgemv_sb = nullptr;
             qdequant_sb = nullptr;
+            dot_rows4 = nullptr;
         }
     }
 };

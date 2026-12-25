@@ -114,6 +114,66 @@ static void test_grouped_multi_token(const cpu_moe & M, const std::vector<float>
     chk(zeros, "grouped CPU experts zero skipped slots");
 }
 
+
+// Grouped tiled path over real IQ2/IQ3/MXFP4 blocks must match the scalar
+// per-pair oracle for P=3/4/5 (4-row x NT microkernel plus tail).
+static void test_tiled_quant_grouped() {
+    const int dim = 512, ff = 256;
+    const uint32_t types[] = {16, 17, 18, 21, 22, 39};
+    for (uint32_t ty : types) {
+        auto make_plane = [&](int rows, int K) {
+            const size_t rb = quant_row_bytes(ty, K);
+            const size_t sb = rb * 256 / (size_t)K; // bytes per 256-value block
+            std::vector<char> v((size_t)rows * rb);
+            for (size_t off = 0; off < v.size(); off += sb) {
+                for (size_t j = 0; j < sb; j++) {
+                    v[off + j] = (char)((off * 7 + j * 13 + 5) & 0x3f);
+                }
+                if (ty == 39) {
+                    for (int b = 0; b < 8; b++) v[off + (size_t)b * 17] = (char)127;
+                } else {
+                    uint16_t d = 0x3c00;
+                    std::memcpy(v.data() + off, &d, 2);
+                }
+            }
+            return v;
+        };
+        std::vector<char> g = make_plane(ff, dim);
+        std::vector<char> u = make_plane(ff, dim);
+        std::vector<char> d = make_plane(dim, ff);
+        cpu_moe M{};
+        const size_t pg = (size_t)ff * quant_row_bytes(ty, dim);
+        const size_t pd = (size_t)dim * quant_row_bytes(ty, ff);
+        M.gate_exps = {g.data(), ty, dim, ff, pg};
+        M.up_exps = {u.data(), ty, dim, ff, pg};
+        M.down_exps = {d.data(), ty, ff, dim, pd};
+        M.n_expert = 1;
+        M.top_k = 1;
+        M.n_ff_exp = ff;
+        M.n_embd = dim;
+        for (int n_tok : {3, 4, 5}) {
+            std::vector<float> x((size_t)n_tok * dim);
+            for (int t = 0; t < n_tok; t++) {
+                for (int i = 0; i < dim; i++) x[(size_t)t * dim + i] = 0.03f * (float)((t + 1) * (i % 17) - 8);
+            }
+            std::vector<int32_t> ids(n_tok, 0);
+            std::vector<float> got((size_t)n_tok * dim, 0.f), ref((size_t)n_tok * dim, 0.f);
+            cpu_moe_experts(M, x.data(), dim, n_tok, 1, ids.data(), nullptr, got.data(), dim, true, 1.25f);
+            cpu_moe_experts(M, x.data(), dim, n_tok, 1, ids.data(), nullptr, ref.data(), dim, false, 1.25f);
+            double md = 0, pk = 0;
+            for (size_t i = 0; i < got.size(); i++) {
+                md = std::max(md, (double)std::fabs(got[i] - ref[i]));
+                pk = std::max(pk, (double)std::fabs(ref[i]));
+            }
+            const double tol = 2e-3 * std::max(1.0, pk);
+            chk(md <= tol, "tiled grouped quantized experts match scalar oracle");
+            if (md > tol) {
+                printf("tiled grouped type=%u n_tok=%d max|diff|=%.3g peak=%.3g\n", ty, n_tok, md, pk);
+            }
+        }
+    }
+}
+
 int main() {
     const int dim = 8, ff = 6;
     std::vector<float> g((size_t)ff * dim), u((size_t)ff * dim), d((size_t)dim * ff);
@@ -162,6 +222,7 @@ int main() {
         for (int i = 0; i < dim; i++) x4[(size_t)t * dim + i] = 0.07f * (float)((t + 2) * (i - 3));
     }
     test_grouped_multi_token(M, x4, dim, 1.25f);
+    test_tiled_quant_grouped();
     printf("cpu_ds41_units (shared cpu_moe_experts clamp + grouped): %s (max|diff|=%.3g)\n",
            g_fail ? "FAIL" : "ok", maxd);
     return g_fail ? 1 : 0;
