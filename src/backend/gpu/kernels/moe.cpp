@@ -3925,7 +3925,7 @@ static void moe_grp_impl(queue & q, const char * w0, const char * w1, size_t pla
 // group, 8 groups/warp); bit-identical to the 4-value form below, 1.2-1.7x
 // faster on the prefill shapes (K % 256 == 0).
 static void moe_actq_fast8(queue & q, const float * x, int x_stride, int n_rows, int K, int8_t * xq, uint16_t * asa,
-                           float * xs) {
+                           float * xs, const int32_t * ids, const int32_t * slot_map) {
     const int ng = K / 32;
     const int ng8 = ng / 8;
     const int nwarps = n_rows * ng8;
@@ -3940,6 +3940,9 @@ static void moe_actq_fast8(queue & q, const float * x, int x_stride, int n_rows,
             return;
         }
         const int m = warp / ng8;
+        if (ids && slot_map && slot_map[ids[(size_t)m]] < 0) {
+            return;
+        }
         const int gb = (warp - m * ng8) * 8;
         const int g = gb + sub;
         const int k0 = g * 32 + t * 8;
@@ -3996,13 +3999,13 @@ static void moe_actq_fast8(queue & q, const float * x, int x_stride, int n_rows,
 }
 
 void moe_actq_launch(queue & q, const float * x, int x_stride, int n_rows, int K, int8_t * xq, uint16_t * asa,
-                     float * xs) {
+                     float * xs, const int32_t * ids, const int32_t * slot_map) {
     const int ng = K / 32;
     static const bool fast = si::env::i32("PF_Q4_FAST_ACTQ", 1) != 0;
     if (fast && x && xq && asa && xs && n_rows >= 16 && K > 0 && (K % 128) == 0 && (x_stride % 4) == 0
         && (((uintptr_t)x & 15) == 0) && (((uintptr_t)xq & 3) == 0)) {
         if ((K % 256) == 0) {
-            moe_actq_fast8(q, x, x_stride, n_rows, K, xq, asa, xs);
+            moe_actq_fast8(q, x, x_stride, n_rows, K, xq, asa, xs, ids, slot_map);
             return;
         }
         const int ng4 = ng / 4;
@@ -4019,6 +4022,9 @@ void moe_actq_launch(queue & q, const float * x, int x_stride, int n_rows, int K
                 return;
             }
             const int m = warp / ng4;
+            if (ids && slot_map && slot_map[ids[(size_t)m]] < 0) {
+                return;
+            }
             const int gb = (warp - m * ng4) * 4;
             const int g = gb + sub;
             const int k0 = g * 32 + t * 4;
@@ -4071,6 +4077,9 @@ void moe_actq_launch(queue & q, const float * x, int x_stride, int n_rows, int K
     q.parallel_for(nd_range<1>((size_t)n_rows * (size_t)ng * 32, 32), [=](nd_item<1> it) {
         const int gid = (int)it.get_group(0);
         const int m = gid / ng, g = gid - m * ng;
+        if (ids && slot_map && slot_map[ids[(size_t)m]] < 0) {
+            return;
+        }
         const int lane = (int)it.get_local_id(0);
         const float * xr = x + (size_t)m * (size_t)x_stride + (size_t)g * 32;
         const float v = xr[lane];
@@ -4729,7 +4738,15 @@ bool moe_grp_gate_up_launch(queue & q, const void * gbank, const void * ubank, c
     // PF_MOE_FLAT_DEC=1 restores the flat grid on a decode for the A/B.
     const si::dev::profile & dp = si::dev::for_queue(q);
     const bool flat_dec = si::dev::profile_flag(q, "PF_MOE_FLAT_DEC", dp.moe.flat_dec != 0);
-    const bool flat = dec ? flat_dec : si::dev::profile_flag(q, "PF_MOE_FLAT", dp.moe.flat != 0);
+    bool flat = dec ? flat_dec : si::dev::profile_flag(q, "PF_MOE_FLAT", dp.moe.flat != 0);
+    // A compact active batch (e.g. the super-chunk expert-major path) with a
+    // large whole-chunk n_pairs would size the flat grid from all pairs and
+    // rescan the expert prefix per work-group; the looped grid is indexed by
+    // the active list and launches only the active experts' column blocks.
+    if (flat && !dec && n_act_max > 0 && n_expert > 0 && n_act_max * 2 <= n_expert
+        && n_pairs > n_act_max * 32) {
+        flat = false;
+    }
     static const int persist_env = si::env::i32("PF_MOE_PERSIST", 0);
     const char * g = (const char *)gbank, * u = (const char *)ubank;
 #define SI_MOE_GRP_GU(QT)                                                                                                   \

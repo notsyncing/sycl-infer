@@ -1756,6 +1756,14 @@ void engine::q4_prefill_common(const std::vector<int> & toks, int slot, int n, i
                     break;
                 }
                 int total = std::min(sup_S, n - done);
+                // Leave the < kMaxT remainder to the normal tail path: it
+                // keeps the super chunk on the canonical mode-2 sub-batch grid
+                // (PC cold/warm stream parity) and avoids a tiny mode-1
+                // sub-batch.
+                const int tmod = total % kMaxT;
+                if (tmod > 0) {
+                    total -= tmod;
+                }
                 if (total <= R_sup) {
                     break; // one sub-batch: no upload amortization; existing path handles it
                 }
@@ -1787,6 +1795,22 @@ void engine::q4_prefill_common(const std::vector<int> & toks, int slot, int n, i
                                 for (int b = keep_from; b <= last_b; b++) {
                                     pc_targets.push_back(b * grid);
                                 }
+                                // pc_capture_begin clears only the boundary span
+                                // up to the last grid target; clear the rest of
+                                // this super chunk's span so later sub-batches
+                                // cannot snapshot into a target slot through a
+                                // stale pc_row_slot entry.
+                                std::vector<int> tst;
+                                tst.reserve(pc_targets.size());
+                                for (int B : pc_targets) {
+                                    tst.push_back(d_info->pc_row_slot[(B / kBlockSize) % kPcMapLen]);
+                                }
+                                for (int b = chunk_start / kBlockSize; b <= (chunk_start + total) / kBlockSize; b++) {
+                                    d_info->pc_row_slot[b % kPcMapLen] = -1;
+                                }
+                                for (size_t j = 0; j < pc_targets.size(); j++) {
+                                    d_info->pc_row_slot[(pc_targets[j] / kBlockSize) % kPcMapLen] = tst[j];
+                                }
                             }
                         }
                     }
@@ -1806,6 +1830,17 @@ void engine::q4_prefill_common(const std::vector<int> & toks, int slot, int n, i
                 if (sup_pc) {
                     step_info pc_inf = *d_info;
                     pc_inf.pc_active = 1;
+                    std::vector<int> tst;
+                    tst.reserve(pc_targets.size());
+                    for (int B : pc_targets) {
+                        tst.push_back(pc_inf.pc_row_slot[(B / kBlockSize) % kPcMapLen]);
+                    }
+                    for (int i = 0; i < kPcMapLen; i++) {
+                        pc_inf.pc_row_slot[i] = -1;
+                    }
+                    for (size_t j = 0; j < pc_targets.size(); j++) {
+                        pc_inf.pc_row_slot[(pc_targets[j] / kBlockSize) % kPcMapLen] = tst[j];
+                    }
                     for (int B : pc_targets) {
                         q4_pc_finalize(pc_inf, B);
                     }
@@ -2330,20 +2365,18 @@ void engine::q4_super_moe_layer(int il, int dev, int n_sub, size_t & pf_upb, int
     auto & sd = q4x_.q4_super_[(size_t)dev];
     const bool use_sacc = si::env::i32("PF_Q4_PF_SUPER_SACC", 1) != 0 && sd.sacc != nullptr;
     const int S_take = q4x_.q4_super_S_take_;
-    qd.memset(sd.routed, 0, (size_t)S_take * (size_t)n_embd * sizeof(float));
+    if (!use_sacc) {
+        qd.memset(sd.routed, 0, (size_t)S_take * (size_t)n_embd * sizeof(float));
+    }
 
-    // Union of experts selected by any sub-batch token; each is uploaded once
-    // for the whole super chunk.
+    // Union of experts selected by any token in the super chunk; each is
+    // uploaded once for the whole chunk.
+    const int np_tot = S_take * k;
     std::vector<uint32_t> freq((size_t)E, 0);
-    for (int b = 0; b < n_sub; b++) {
-        const int off = q4x_.q4_super_off_[(size_t)b];
-        const int len = q4x_.q4_super_len_[(size_t)b];
-        const int32_t * ids = q4x_.q4_super_ids_ + (size_t)off * (size_t)k;
-        for (int p = 0; p < len * k; p++) {
-            const int e = ids[p];
-            if (e >= 0 && e < E) {
-                freq[(size_t)e]++;
-            }
+    for (int p = 0; p < np_tot; p++) {
+        const int e = q4x_.q4_super_ids_[p];
+        if (e >= 0 && e < E) {
+            freq[(size_t)e]++;
         }
     }
     std::vector<int> act;
@@ -2448,23 +2481,11 @@ void engine::q4_super_moe_layer(int il, int dev, int n_sub, size_t & pf_upb, int
     sycl::event uev = enqueue_upload(0);
     pf_batches += (int)nb;
     moe_act & A = moe_as_[(size_t)dev];
-    // Build each sub-batch's CSR and token-activation quantization exactly
-    // once per layer; every expert batch reuses the cached off/pair + xq/asa/xs
-    // and only the compact batch expert list varies.
-    for (int b = 0; b < n_sub; b++) {
-        const int off = q4x_.q4_super_off_[(size_t)b];
-        const int len = q4x_.q4_super_len_[(size_t)b];
-        const int np = len * k;
-        const int32_t * ids = sd.ids + (size_t)off * (size_t)k;
-        const float * mixed = sd.mixed + (size_t)off * (size_t)n_embd;
-        int8_t * tq = sd.sub_tok_xq + (size_t)b * (size_t)R_rows * (size_t)n_embd;
-        uint16_t * ta = sd.sub_tok_asa + (size_t)b * (size_t)R_rows * (size_t)ne32;
-        float * tx = sd.sub_tok_xs + (size_t)b * (size_t)R_rows * (size_t)ne32;
-        int32_t * toff = sd.sub_off + (size_t)b * (size_t)off_stride;
-        int32_t * tpair = sd.sub_pair + (size_t)b * (size_t)R_rows * (size_t)k;
-        moe_csr_build_actq_launch(qd, ids, np, E, toff, A.cur, A.active, A.nact, tpair, mixed, n_embd, len, n_embd,
-                                  tq, ta, tx);
-    }
+    // One whole-chunk CSR + token-activation quantization per layer: every
+    // expert batch then runs over all tokens at once, so gate/up/down weight
+    // tiles are read once per batch instead of once per (batch, sub-batch).
+    moe_csr_build_actq_launch(qd, sd.ids, np_tot, E, sd.sub_off, A.cur, A.active, A.nact, sd.sub_pair, sd.mixed,
+                              n_embd, S_take, n_embd, sd.sub_tok_xq, sd.sub_tok_asa, sd.sub_tok_xs);
     std::vector<sycl::event> cdone(nb);
     for (size_t bi = 0; bi < nb; bi++) {
         if (have_upq) {
@@ -2474,19 +2495,16 @@ void engine::q4_super_moe_layer(int il, int dev, int n_sub, size_t & pf_upb, int
         }
         const int set = (int)(bi & 1);
         int32_t * smp = set ? bank->sm2 : bank->sm;
-        // Cached per-sub-batch CSR + token activation; the slot map (one of
-        // the two halves) makes kernels skip experts not in this batch.
-        for (int b = 0; b < n_sub; b++) {
-            const int off = q4x_.q4_super_off_[(size_t)b];
-            const int len = q4x_.q4_super_len_[(size_t)b];
-            const int np = len * k;
-            const int32_t * ids = sd.ids + (size_t)off * (size_t)k;
-            const float * mixed = sd.mixed + (size_t)off * (size_t)n_embd;
-            int8_t * tq = sd.sub_tok_xq + (size_t)b * (size_t)R_rows * (size_t)n_embd;
-            uint16_t * ta = sd.sub_tok_asa + (size_t)b * (size_t)R_rows * (size_t)ne32;
-            float * tx = sd.sub_tok_xs + (size_t)b * (size_t)R_rows * (size_t)ne32;
-            const int32_t * toff = sd.sub_off + (size_t)b * (size_t)off_stride;
-            const int32_t * tpair = sd.sub_pair + (size_t)b * (size_t)R_rows * (size_t)k;
+        {
+            const int32_t * ids = sd.ids;
+            const int np = np_tot;
+            const int len = S_take;
+            const float * mixed = sd.mixed;
+            int8_t * tq = sd.sub_tok_xq;
+            uint16_t * ta = sd.sub_tok_asa;
+            float * tx = sd.sub_tok_xs;
+            const int32_t * toff = sd.sub_off;
+            const int32_t * tpair = sd.sub_pair;
 
             q4_expert_ctx ectx;
             ectx.q = &qd;
@@ -2495,8 +2513,7 @@ void engine::q4_super_moe_layer(int il, int dev, int n_sub, size_t & pf_upb, int
             ectx.np = np;
             ectx.n_tok = len;
             ectx.k = k;
-            const int an_batch = bend[bi] - bstart[bi];
-            ectx.n_act = an_batch;
+            ectx.n_act = bend[bi] - bstart[bi];
             ectx.n_embd = n_embd;
             ectx.n_ff_exp = n_ff_exp;
             ectx.n_expert = E;
@@ -2507,10 +2524,10 @@ void engine::q4_super_moe_layer(int il, int dev, int n_sub, size_t & pf_upb, int
             ectx.A.xq = tq;
             ectx.A.asa = ta;
             ectx.A.xs = tx;
-            ectx.A.h = A.h;
+            ectx.A.h = sd.g_h;
             ectx.A.gu = A.gu;
             if (use_sacc) {
-                ectx.A.acc = sd.sacc + (size_t)off * (size_t)k * (size_t)n_embd;
+                ectx.A.acc = sd.sacc;
                 ectx.acc_zeroed = true;
             } else {
                 ectx.A.acc = A.acc;
@@ -2535,27 +2552,25 @@ void engine::q4_super_moe_layer(int il, int dev, int n_sub, size_t & pf_upb, int
                 ectx.A.xs = A.csr_xs;
             }
             static const bool down_f32_env = si::env::i32("PF_Q4_DOWN_F32", 1) != 0;
-            const bool down_f32 = down_f32_env && !gate_up_quantized && !gate_up_in_csr && len >= 16 && A.h
-                                  && A.csr_xq && A.csr_asa && A.csr_xs && !plan.grp_off
+            const bool down_f32 = down_f32_env && !gate_up_quantized && !gate_up_in_csr && len >= 16 && A.csr_xq
+                                  && A.csr_asa && A.csr_xs && !plan.grp_off
                                   && (plan.down_type == 13 || plan.down_type == 14)
                                   && si::dev::profile_flag(qd, "PF_Q4_DPAS_OCL",
                                                            si::dev::for_queue(qd).moe.dpas_ocl != 0);
             ectx.down_from_h = down_f32;
             if (!gate_up_quantized && !down_f32) {
-                moe_actq_launch(qd, A.h, n_ff_exp, np, n_ff_exp, A.xq, A.asa, A.xs);
-                ectx.A.xq = A.xq;
-                ectx.A.asa = A.asa;
-                ectx.A.xs = A.xs;
+                // Quantize only pairs whose expert is in this batch; the down
+                // kernels skip the rest via the slot map.
+                moe_actq_launch(qd, sd.g_h, n_ff_exp, np, n_ff_exp, sd.g_pxq, sd.g_pasa, sd.g_pxs, ids, smp);
+                ectx.A.xq = sd.g_pxq;
+                ectx.A.asa = sd.g_pasa;
+                ectx.A.xs = sd.g_pxs;
             } else if (!gate_up_in_csr && !gate_up_quantized) {
                 ectx.A.xq = A.xq;
                 ectx.A.asa = A.asa;
                 ectx.A.xs = A.xs;
             }
             q4_moe_down(ectx, plan, smp);
-            if (!use_sacc) {
-                moe_reduce_launch(qd, A.acc, sd.wts + (size_t)off * (size_t)k, k, len, n_embd, n_embd,
-                                  sd.routed + (size_t)off * (size_t)n_embd, n_embd);
-            }
         }
         cdone[bi] = qd.ext_oneapi_submit_barrier();
         if (bi + 1 < nb) {
@@ -2565,17 +2580,9 @@ void engine::q4_super_moe_layer(int il, int dev, int n_sub, size_t & pf_upb, int
             uev = enqueue_upload(bi + 1);
         }
     }
-    // Each sub-batch's pair outputs were written exactly once across all
-    // expert batches; reduce in the baseline j order once per sub-batch.
-    if (use_sacc) {
-        for (int b = 0; b < n_sub; b++) {
-            const int off = q4x_.q4_super_off_[(size_t)b];
-            const int len = q4x_.q4_super_len_[(size_t)b];
-            moe_reduce_launch(qd, sd.sacc + (size_t)off * (size_t)k * (size_t)n_embd,
-                              sd.wts + (size_t)off * (size_t)k, k, len, n_embd, n_embd,
-                              sd.routed + (size_t)off * (size_t)n_embd, n_embd);
-        }
-    }
+    // The per-sub-batch accumulator is reduced in the post-FFN phase
+    // together with the shared expert (same fused launch as the chunk path),
+    // so routed+shared arithmetic is identical there.
     qd.wait();
     // Leave both halves of the bank mapped: the last two batches occupy
     // disjoint slot ranges, so merge their maps into one for a following
@@ -2728,6 +2735,71 @@ void engine::q4_super_run(const std::vector<int> & toks, int slot, int n, int st
             return;
         }
     }
+    // Whole-chunk routed pair buffers for the expert-major phase.
+    {
+        const int n_ff_exp = hp.n_ff_exp;
+        const int ngff = n_ff_exp / 32;
+        const size_t np_tot = (size_t)total * (size_t)k;
+        const size_t h_need = np_tot * (size_t)n_ff_exp;
+        const size_t xq_need = h_need;
+        const size_t meta_need = np_tot * (size_t)ngff;
+        for (int d = 0; d < (int)q4x_.q4_super_.size(); d++) {
+            auto & sb = q4x_.q4_super_[(size_t)d];
+            if (!sb.res) {
+                continue;
+            }
+            bool ok = true;
+            if (!sb.g_h || sb.g_h_n < h_need) {
+                if (sb.g_h) sycl::free(sb.g_h, dev_queue(d));
+                sb.g_h = nullptr;
+                sb.g_h_n = 0;
+                try {
+                    sb.g_h = (float *)dev_alloc_on(d, h_need * sizeof(float));
+                    sb.g_h_n = sb.g_h ? h_need : 0;
+                } catch (...) {
+                    ok = false;
+                }
+            }
+            if (ok && (!sb.g_pxq || sb.g_pxq_n < xq_need)) {
+                if (sb.g_pxq) sycl::free(sb.g_pxq, dev_queue(d));
+                sb.g_pxq = nullptr;
+                sb.g_pxq_n = 0;
+                try {
+                    sb.g_pxq = (int8_t *)dev_alloc_on(d, xq_need * sizeof(int8_t));
+                    sb.g_pxq_n = sb.g_pxq ? xq_need : 0;
+                } catch (...) {
+                    ok = false;
+                }
+            }
+            if (ok && (!sb.g_pasa || sb.g_pasa_n < meta_need)) {
+                if (sb.g_pasa) sycl::free(sb.g_pasa, dev_queue(d));
+                sb.g_pasa = nullptr;
+                sb.g_pasa_n = 0;
+                try {
+                    sb.g_pasa = (uint16_t *)dev_alloc_on(d, meta_need * sizeof(uint16_t));
+                    sb.g_pasa_n = sb.g_pasa ? meta_need : 0;
+                } catch (...) {
+                    ok = false;
+                }
+            }
+            if (ok && (!sb.g_pxs || sb.g_pxs_n < meta_need)) {
+                if (sb.g_pxs) sycl::free(sb.g_pxs, dev_queue(d));
+                sb.g_pxs = nullptr;
+                sb.g_pxs_n = 0;
+                try {
+                    sb.g_pxs = (float *)dev_alloc_on(d, meta_need * sizeof(float));
+                    sb.g_pxs_n = sb.g_pxs ? meta_need : 0;
+                } catch (...) {
+                    ok = false;
+                }
+            }
+            if (!ok || !sb.g_h || !sb.g_pxq || !sb.g_pasa || !sb.g_pxs) {
+                si::logf("[q4pfs] super global pair allocation failed on dev %d\n", d);
+                q4x_.q4_super_cancelled_ = true;
+                return;
+            }
+        }
+    }
     const bool upstat = si::env::flag("PF_Q4_UPSTAT");
     const double up_c0 = upstat ? q4x_.q4_up_copy_ms_ : 0.0;
     const double up_e0 = upstat ? q4x_.q4_up_enq_ms_ : 0.0;
@@ -2754,6 +2826,12 @@ void engine::q4_super_run(const std::vector<int> & toks, int slot, int n, int st
         dev_queue(0).wait();
     }
 
+    const bool pftime = si::env::flag("PF_Q4_PF_TIME");
+    auto now_ms_f = []() {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch())
+                .count();
+    };
+    double t_pre = 0.0, t_moe = 0.0, t_post = 0.0;
     int prev_dev = -1;
     for (int il = 0; il < hp.n_layer; il++) {
         if (watch && watch->cancel && watch->cancel->load(std::memory_order_relaxed)) {
@@ -2777,6 +2855,7 @@ void engine::q4_super_run(const std::vector<int> & toks, int slot, int n, int st
         prev_dev = dev;
         q4x_.q4_super_il_ = il;
 
+        const double t_l0 = pftime ? now_ms_f() : 0.0;
         // Pre-FFN/router for every sub-batch (in token order).
         for (int b = 0; b < nsub; b++) {
             fill_inf(b, true);
@@ -2789,6 +2868,10 @@ void engine::q4_super_run(const std::vector<int> & toks, int slot, int n, int st
             q4_forward_impl(len < kMaxT ? 1 : 2, len, false, -1, 0, d_info);
         }
 
+        if (pftime) {
+            t_pre += now_ms_f() - t_l0;
+        }
+        const double t_l1 = pftime ? now_ms_f() : 0.0;
         // Expert-major routed MoE over all sub-batches: upload each active
         // expert once for this layer, accumulate weighted contributions into
         // the super-chunk routed-output buffer.
@@ -2796,6 +2879,10 @@ void engine::q4_super_run(const std::vector<int> & toks, int slot, int n, int st
         const int lay_b0 = pf_batches, lay_act0 = pf_act;
         q4_super_moe_layer(il, dev, nsub, pf_upb, pf_batches, pf_act);
         dev_queue(dev).wait();
+        if (pftime) {
+            t_moe += now_ms_f() - t_l1;
+        }
+        const double t_l2 = pftime ? now_ms_f() : 0.0;
 
         // Post-FFN (shared expert + HC combine) for every sub-batch.  The last
         // sub-batch of the last super chunk runs the LM head as usual.
@@ -2806,19 +2893,25 @@ void engine::q4_super_run(const std::vector<int> & toks, int slot, int n, int st
             const int o = q4x_.q4_super_off_[(size_t)b];
             const int len = q4x_.q4_super_len_[(size_t)b];
             auto & bb = q4x_.q4b_[(size_t)dev];
+            const bool use_sacc = si::env::i32("PF_Q4_PF_SUPER_SACC", 1) != 0 && sd.sacc != nullptr;
             dev_queue(dev).memcpy(bb.res, sd.res + (size_t)o * (size_t)hc_dim,
                                   (size_t)len * (size_t)hc_dim * sizeof(float));
             dev_queue(dev).memcpy(bb.mixed, sd.mixed + (size_t)o * (size_t)n_embd,
                                   (size_t)len * (size_t)n_embd * sizeof(float));
             dev_queue(dev).memcpy(bb.inj, sd.inj + (size_t)o * (size_t)hc,
                                   (size_t)len * (size_t)hc * sizeof(float));
-            dev_queue(dev).memcpy(bb.block, sd.routed + (size_t)o * (size_t)n_embd,
-                                  (size_t)len * (size_t)n_embd * sizeof(float));
+            if (!use_sacc) {
+                dev_queue(dev).memcpy(bb.block, sd.routed + (size_t)o * (size_t)n_embd,
+                                      (size_t)len * (size_t)n_embd * sizeof(float));
+            }
             q4x_.q4_super_phase_ = 2;
             const bool last = last_chunk && (b == nsub - 1) && (q4x_.q4_super_il_ == hp.n_layer - 1);
             q4_forward_impl(len < kMaxT ? 1 : 2, len, last, -1, 0, d_info);
             dev_queue(dev).memcpy(sd.res + (size_t)o * (size_t)hc_dim, bb.res,
                                   (size_t)len * (size_t)hc_dim * sizeof(float));
+        }
+        if (pftime) {
+            t_post += now_ms_f() - t_l2;
         }
         if (si::env::flag("PF_Q4_PF_STATS")) {
             si::logf("[q4pfs] il=%d dev=%d sub=%d tokens=%d act=%d batches=%d up=%.1f MiB\n", il, dev, nsub,
@@ -2836,6 +2929,10 @@ void engine::q4_super_run(const std::vector<int> & toks, int slot, int n, int st
                                 std::chrono::steady_clock::now().time_since_epoch())
                                 .count()
                         - wall0;
+    if (pftime) {
+        si::logf("[q4pfs] time pre=%.2f moe=%.2f post=%.2f s tal=%.2f s\n", t_pre / 1000.0, t_moe / 1000.0,
+                t_post / 1000.0, wall / 1000.0);
+    }
     if (si::env::flag("PF_Q4_PF_STATS")) {
         si::logf("[q4pfs] super S=%d sub=%d layers=%d act=%d batches=%d upload=%.1f MiB wall=%.2f s\n", total, nsub,
                 hp.n_layer, pf_act, pf_batches, (double)pf_upb / (1024.0 * 1024.0), wall / 1000.0);
@@ -4103,14 +4200,28 @@ void engine::q4_forward_impl(int mode, int n_tok, bool with_head, int pp_stage, 
                 cpu_q4_hc_norm(b.res, H.norm, b.xn, nullptr, n_tok, n_embd, hc, hp.rms_eps);
             } else {
                 // PF_Q4_PF_SUPER splits the layer so the previous layer's
-                // combine does not precompute this norm; match the fused
-                // combine_norm kernel's work-group width so the reduction
-                // order (and result) is the same as the unchunked path.
+                // combine does not precompute this norm.  Match the exact
+                // path the chunked forward would take for this layer: a fused
+                // combine_norm (profile WG) only when the previous layer could
+                // precompute the next layer's attention norm (same device, not
+                // crossing into the PLE layer); standalone default WG
+                // otherwise (layer 0, device split, PLE layer, fuse_hcn=0).
                 int wg_ov = 0;
-                if (q4x_.q4_super_on_) {
-                    sycl::queue & qn = DQ(d);
-                    wg_ov = si::dev::profile_int(qn, "PF_Q4_HCN_WG",
-                                                 si::dev::for_queue(qn).shape.hc_combine_wg);
+                if (q4x_.q4_super_on_ && fuse_hcn) {
+                    const int cur_il = q4x_.q4_super_il_;
+                    if (cur_il > 0) {
+                        const layer_t & LC = m.layers[(size_t)cur_il];
+                        const int pdev = multi ? layer_dev_[(size_t)(cur_il - 1)] : 0;
+                        const bool ple_next = (cur_il == q4_hp(hp).ple_layer) && q4_layer(LC).ple.ok()
+                                              && !si::env::flag("PF_Q4_NOPLE");
+                        const bool pre_fused = (pdev == d) && !ple_next && q4_layer(LC).hc_attn.ok()
+                                               && q4_layer(LC).hc_attn.norm;
+                        if (pre_fused) {
+                            sycl::queue & qn = DQ(d);
+                            wg_ov = si::dev::profile_int(qn, "PF_Q4_HCN_WG",
+                                                         si::dev::for_queue(qn).shape.hc_combine_wg);
+                        }
+                    }
                 }
                 sycl::event e = q4_hc_norm_launch(DQ(d), b.res, wf32(d, H.norm), b.xn, n_tok, n_embd, hc, hp.rms_eps,
                                                   wg_ov);
@@ -4898,13 +5009,81 @@ void engine::q4_forward_impl(int mode, int n_tok, bool with_head, int pp_stage, 
             // HC combine.  The next layer's norm is recomputed at its hc_mix.
             moe_act & A = moe_as_[(size_t)dev];
             sycl::queue & qd = DQ(dev);
+            auto & sd = q4x_.q4_super_[(size_t)dev];
+            const int sub = q4x_.q4_super_sub_;
+            const int soff = q4x_.q4_super_off_[(size_t)sub];
+            const int k = hp.n_expert_used;
+            const bool use_sacc =
+                    si::env::i32("PF_Q4_PF_SUPER_SACC", 1) != 0 && sd.sacc != nullptr;
+            const bool sgate_fused = n_tok >= 16; // mirrors pf_tail_ok's n_tok >= 16 gate
+            const float * sacc_ptr =
+                    use_sacc ? sd.sacc + (size_t)soff * (size_t)k * (size_t)n_embd : nullptr;
+            const float * wts_ptr = sd.wts + (size_t)soff * (size_t)k;
+            bool routed_done = !use_sacc; // non-sacc path loaded routed b.block in the driver
             bool sh_gpu = false;
-            if (!no_shgpu_flag && shared_gemms(dev, L, n_tok, b.mixed, A, nullptr, false, nullptr)) {
-                moe_gate_add_launch(qd, wptr(dev, L.moe.gate_inp_shexp), L.moe.gate_inp_shexp_type, b.mixed, n_embd,
-                                    n_tok, n_embd, A.shout, n_embd, b.block, n_embd);
+            if (use_sacc && !sgate_fused) {
+                moe_reduce_launch(qd, sacc_ptr, wts_ptr, k, n_tok, n_embd, n_embd, b.block, n_embd);
+                routed_done = true;
+            }
+            // Mirror the chunked forward's shared-expert choice: sub-batches
+            // whose own active-expert count fits the bank are single-pass
+            // (shared_prefill_gu/down reusing the cached token activation);
+            // larger sub-batches are two-pass (shared_gemms).
+            bool single_pass_sub = false;
+            if (use_sacc && sgate_fused && n_tok >= 16 && si::env::i32("PF_Q4_SH_REUSE", 1) != 0
+                && !no_shgpu_flag && !abl_nosh && !is_cpu(dev) && !q4x_.q4_verify_on_) {
+                const int E = hp.n_expert;
+                const int Rlay = (size_t)il < q4x_.q4_bank_layer_.size()
+                                         ? q4x_.q4_bank_layer_[(size_t)il].r
+                                         : 0;
+                std::vector<char> seen((size_t)E, 0);
+                const int32_t * idsh = q4x_.q4_super_ids_ + (size_t)soff * (size_t)k;
+                int act_sub = 0;
+                for (int p = 0; p < n_tok * k; p++) {
+                    const int e = idsh[p];
+                    if (e >= 0 && e < E && !seen[(size_t)e]) {
+                        seen[(size_t)e] = 1;
+                        act_sub++;
+                    }
+                }
+                single_pass_sub = act_sub <= Rlay;
+            }
+            static const bool fused_sacc_env = si::env::i32("PF_Q4_PF_SACC_FUSED", 1) != 0;
+            const bool fused_sacc = use_sacc && sgate_fused && fused_sacc_env;
+            if (use_sacc && !fused_sacc && !routed_done) {
+                qd.memset(b.block, 0, (size_t)n_tok * (size_t)n_embd * sizeof(float));
+                moe_reduce_launch(qd, sacc_ptr, wts_ptr, k, n_tok, n_embd, n_embd, b.block, n_embd);
+                routed_done = true;
+            }
+            bool sh_ok = false;
+            if (single_pass_sub) {
+                const int ne32 = n_embd / 32;
+                int8_t * tq = sd.sub_tok_xq + (size_t)soff * (size_t)n_embd;
+                uint16_t * ta = sd.sub_tok_asa + (size_t)soff * (size_t)ne32;
+                float * tx = sd.sub_tok_xs + (size_t)soff * (size_t)ne32;
+                if (shared_prefill_gu(dev, L, n_tok, A, tq, ta, tx)) {
+                    sh_ok = shared_prefill_down(dev, L, n_tok, A);
+                }
+            }
+            if (!sh_ok && !no_shgpu_flag) {
+                sh_ok = shared_gemms(dev, L, n_tok, b.mixed, A, nullptr, false, nullptr);
+            }
+            if (sh_ok) {
+                if (fused_sacc) {
+                    moe_reduce_launch(qd, sacc_ptr, wts_ptr, k, n_tok, n_embd, n_embd, b.block, n_embd,
+                                      sd.routed + soff, A.shout, n_embd);
+                    routed_done = true;
+                } else {
+                    moe_gate_add_launch(qd, wptr(dev, L.moe.gate_inp_shexp), L.moe.gate_inp_shexp_type, b.mixed,
+                                        n_embd, n_tok, n_embd, A.shout, n_embd, b.block, n_embd);
+                }
                 sh_gpu = true;
             }
             if (!sh_gpu) {
+                if (!routed_done) {
+                    qd.memset(b.block, 0, (size_t)n_tok * (size_t)n_embd * sizeof(float));
+                    moe_reduce_launch(qd, sacc_ptr, wts_ptr, k, n_tok, n_embd, n_embd, b.block, n_embd);
+                }
                 to_host(dev, q4x_.q4_host_mix_, b.mixed, (size_t)n_tok * n_embd * sizeof(float));
                 to_host(dev, q4x_.q4_host_out_, b.block, (size_t)n_tok * n_embd * sizeof(float));
                 hgate_up(L.ffn_gate, L.ffn_up, q4x_.q4_host_mix_, n_embd, q4x_.q4_moe_sh_, 2 * hp.n_ff);
@@ -6292,6 +6471,16 @@ void engine::q4_forward_impl(int mode, int n_tok, bool with_head, int pp_stage, 
                 qd0.memcpy(sd.inj + (size_t)soff * (size_t)hc, b.inj, (size_t)n_tok * (size_t)hc * sizeof(float));
                 qd0.memcpy(sd.res + (size_t)soff * (size_t)hc_dim, b.res,
                            (size_t)n_tok * (size_t)hc_dim * sizeof(float));
+                // Reuse the routed-output buffer for the precomputed shared
+                // gate pre-activations (only used in the sacc path, where the
+                // routed buffer is otherwise idle until the fused reduce).
+                qd0.memcpy(sd.routed + (size_t)soff, b.lo, (size_t)n_tok * sizeof(float));
+                if (si::env::flag("PF_Q4_SDBG")) {
+                    std::vector<float> hlo((size_t)n_tok);
+                    qd0.memcpy(hlo.data(), b.lo, (size_t)n_tok * sizeof(float)).wait();
+                    si::logf("[q4s] L%-2d sub=%d lo=%.6g %.6g %.6g\n", q4_il, sub, hlo[0], n_tok > 1 ? hlo[1] : 0.f,
+                            n_tok > 2 ? hlo[2] : 0.f);
+                }
                 break;
             }
             int32_t * sm = nullptr;

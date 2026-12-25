@@ -1158,7 +1158,8 @@ void moe_down_launch(sycl::queue & q, const void * dbank, const int32_t * slot_m
 // One 32-lane group per (row, group), i.e. the same shape as
 // `act_quant_grp_launch`, so the two paths agree on what an activation is.
 void moe_actq_launch(sycl::queue & q, const float * x, int x_stride, int n_rows, int K, int8_t * xq,
-                     uint16_t * asa, float * xs);
+                     uint16_t * asa, float * xs, const int32_t * ids = nullptr,
+                     const int32_t * slot_map = nullptr);
 // silu(gate) * up for every routed pair: one launch, both banks read in the
 // same pass so the activation row is fetched once.  Returns false when the
 // geometry or a quant type is outside what the dp4a path implements, and the

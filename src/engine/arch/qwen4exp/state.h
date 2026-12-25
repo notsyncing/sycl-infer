@@ -125,6 +125,16 @@ struct qwen4exp_state {
         // path: exact baseline arithmetic and PC cold/warm parity.
         float * sacc = nullptr;
         size_t sacc_n = 0;
+        // Whole super-chunk routed pair buffers (S*k rows): gate/up f32
+        // hidden tile and active-pair quantized hidden for the down channel.
+        float * g_h = nullptr;
+        size_t g_h_n = 0;
+        int8_t * g_pxq = nullptr;
+        size_t g_pxq_n = 0;
+        uint16_t * g_pasa = nullptr;
+        size_t g_pasa_n = 0;
+        float * g_pxs = nullptr;
+        size_t g_pxs_n = 0;
     };
     std::vector<q4_super_bufs> q4_super_;
     int32_t * q4_super_ids_ = nullptr; // host pinned [S * n_expert_used]

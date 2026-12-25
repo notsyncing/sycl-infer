@@ -322,30 +322,39 @@ saving the FFN input, router ids/weights, HC inject vector and pre-FFN
 residual in per-device super staging buffers, then runs the routed experts
 expert-major over all sub-batches and finally runs the post-FFN phase
 (shared expert + HC combine) per sub-batch.  The routing ids live in a device
-buffer and each batch's CSR is built from them with the slot map selecting the
-batch; a compact per-batch active list keeps kernel grids at batch width.  The
-bank slots are split into two halves so the copy queue prefetches batch `b+1`
-into the other half while batch `b` computes.  Each active expert is uploaded
-once for the whole super-chunk; the final merged slot map keeps the two
-hottest batches resident for a following decode or short tail chunk.  The
-next layer's HC norm matches the fused combine-norm kernel's work-group width,
-and routed reduction accumulation is per batch (a documented near-tie
-difference from the single-reduction chunk path).
+buffer and one whole-chunk CSR/activation quantization is built per layer
+over all `S` tokens (contiguous FFN inputs); each expert batch runs gate/up,
+active-pair `quant_h` and down over the whole chunk at once, so weight tiles
+are read once per batch instead of once per (batch, sub-batch).  A compact
+per-batch active list keeps grids at batch width, and the grouped gate/up
+launcher automatically switches from the flat grid to the active-indexed looped
+grid when the active batch is a small subset (`2*active <= E` with a large
+whole-chunk `n_pairs`), avoiding the flat grid's all-pair sizing and expert
+prefix scan.  The bank slots are split into two halves so the copy queue
+prefetches batch `b+1` into the other half while batch `b` computes.  Each
+active expert is uploaded once for the whole super-chunk; the final merged
+slot map keeps the two hottest batches resident for a following decode or
+short tail chunk.
 
 Staging costs `S * (hc_dim + 2*n_embd + k + hc + k)` floats per card (~240
-MiB/card at S=4096, ~480 MiB/card at S=8192) plus per-sub-batch CSR/activation
-cache (`max_sub * (1024*n_embd + 1024*n_embd/32*2 + 1024*n_embd/32*4 +
-(E+1)*4 + 1024*k*4)` bytes, ~16 MiB at S=4096 / ~28 MiB at S=8192), allocated
-before bank sizing so the bank clamp sees them.  The remaining `< kMaxT` tail
-is folded into the super chunk as a mode-1 sub-batch, so prompt1k/4k have no
-separate tail upload and the final layer's head runs once on the last token.
-Each sub-batch's CSR and token-activation quantization are built once per
-layer and reused across all expert batches (previously rebuilt per batch); the
-routed output accumulator is a lazy per-sub-batch buffer (`total_tokens * k *
-n_embd` floats, ~146 MiB/card for 1k, 430 MiB/card for 4k, 800 MiB/card for a
-full 8K chunk) allocated after the bank, so each sub-batch is reduced once in
-the baseline `j = 0..k-1` order with no per-batch memset or reduce;
-`PF_Q4_PF_SUPER_SACC=0` restores the old per-batch shared-`A.acc` path for A/B.
+MiB/card at S=4096, ~480 MiB/card at S=8192) plus the whole-chunk CSR/token
+activation cache (`S*n_embd + S*n_embd/32*(2+4) + (E+1)*4 + S*k*4` bytes,
+~16 MiB at S=4096 / ~28 MiB at S=8192), allocated before bank sizing so the
+bank clamp sees them.  The `< kMaxT` remainder is left to the normal tail path
+(it keeps the super chunk on the canonical mode-2 grid and avoids a tiny
+mode-1 sub-batch).  Lazy per-chunk routed buffers allocated after the bank:
+the f32 accumulator (`S*k*n_embd` floats: ~146 MiB/card for 1k, 430 MiB for
+4k, 800 MiB for a full 8K chunk) plus the f32 gate/up hidden tile and
+active-pair quantized hidden (`S*k*n_ff_exp` f32 + int8 + meta: ~142 MiB for
+4k, ~270 MiB for 8K).  Each sub-batch is reduced once in the post-FFN phase
+with the same fused routed+shared `sgate_pre = b.lo` launch as the chunk path
+(`b.lo` saved through the idle routed buffer); `PF_Q4_PF_SUPER_SACC=0` restores
+the old per-batch shared-`A.acc` A/B path and `PF_Q4_PF_SACC_FUSED=0` disables
+the fused reduce.  Together with the per-layer HC norm work-group match (fused
+combine_norm WG only when the chunked forward would have fused the next norm)
+and the single-pass `shared_prefill_gu/down` mirror for sub-batches whose own
+active set fits the bank, the super path reproduces the chunked prefill's exact
+routed/shared/HC arithmetic.
 
 Gates: MTP/verify, residual capture/MM, diagnostics/ablations, `d_i8`
 full-store down, unsupported bank, or a non-grid-aligned prefix start fall
@@ -354,17 +363,18 @@ buffers are allocated.  Prefix cache: when tracking is active and the chunk
 grid equals `R=1024` and `start % grid == 0`, `pc_capture_begin(grid_multi)`
 takes checkpoints at every 1024-token sub-batch boundary inside the super
 chunk (bounded by `pc_max_states`) and commits at the chunk end; every layer's
-GDN/conv snapshot, PLE history and QSA pool/ring are captured when that
-layer finishes the sub-batch ending at the boundary.  `q4_pc_finalize` and
-`q4_pc_restore` checks (PLE/QSA/GDN checksums) show the checkpoint state is
-restored exactly, and warm resume from a 1024 boundary works (one request hit
-1024 cached tokens and ran the 400-token suffix).  Limitation: the greedy
-stream is not bit-identical between cold super and warm chunk replay because
-the cold super layer-major MoE accumulation order and router near-ties differ
-from the normal chunk path (observed top-1 flips when baseline top1-top2
-margin is <~2; the 4k confident `17/4` answer is unchanged).  Exact PC stream
-parity would need a canonical expert accumulation order across both paths.
+GDN/conv snapshot, PLE history and QSA pool/ring are captured when that layer
+finishes the sub-batch ending at the boundary.  The super span's
+`pc_row_slot` entries outside the selected grid targets are cleared before the
+pre/batch calls so later sub-batches cannot snapshot into a target slot through
+a stale map entry, and the finalize/commit copy has the same map cleared.  PC
+state checksums (PLE/QSA/GDN) match the normal chunk path exactly.  Verified
+PC-on stream parity: `17/4` cold/warm/warm bit-identical logits with 4096
+cached tokens on the 4k prompt (warm 194-token suffix), and prompt1k cold and
+two 1024-resumed requests all emit the same `\n\nd path is` stream (small
+logit drift is the same QSA snapshot/run variation the normal PC path shows).
 Cancel is checked at layer boundaries and mid-super cancellation returns
+without advancing the prefill cursor.Cancel is checked at layer boundaries and mid-super cancellation returns
 without advancing the prefill cursor.
 
 ### 4.3 Routed-expert prefill
@@ -1326,7 +1336,9 @@ meaningful value reads the raw env with a `-1` sentinel.
 | `PF_PREFIX_CACHE=0` / `PF_Q4_PF_STATS=1` | on / off | disable prefix cache / prefill stats |
 | `PF_Q4_PP=0/1` (unset auto) / `PF_Q4_PP_CHUNK=N` | auto / 1024 | two-stage PP pipeline (unset auto when gates pass; 0 serial; 1 force; 512 only PC off) |
 | `PF_Q4_PF_SUPER=N` | 0 (off) | experimental layer-major super-chunk up to N tokens (partial-bank 3.8 geometry; PC-on captures 1024-grid checkpoints) |
-| `PF_Q4_PF_SUPER_SACC=0` | 1 | A/B only: old per-batch shared-acc zero+reduce instead of the lazy per-sub-batch accumulator |
+| `PF_Q4_PF_SUPER_SACC=0` | 1 | A/B only: old per-batch shared-acc zero+reduce instead of the lazy per-chunk accumulator |
+| `PF_Q4_PF_SACC_FUSED=0` | 1 | A/B only: separate routed-only reduce + `moe_gate_add_launch` instead of the fused sgate/shared reduce |
+| `PF_Q4_PF_TIME=1` | off | diagnostic: per-super-chunk host phase timing (pre/moe/post) |
 | `PF_Q4_HEAD_LOGITS=1` | off | diagnostic: print top-5 prefill head logits (near-tie/margin checks) |
 | `PF_Q4_DN_I8=0` / `PF_Q4_DN_I8_RESERVE_MB=N` / `PF_Q4_MTP_MEM_RESERVE_MB=N` | on / 512 / 1800 | Q5_K/Q6_K down predecoded int8 store and VRAM reserves |
 | `PF_Q4_SH_REUSE=0` / `PF_Q4_CSR_ACTQ_FUSE=0` / `PF_Q4_DOWN_F32=0` | on | shared-prefill activation reuse, fused CSR+actq, fused down quantize+AP pack |
