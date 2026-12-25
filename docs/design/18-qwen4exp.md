@@ -1048,6 +1048,19 @@ forward allocates its own banks:
   (thinking); the `prefill` check stays inconclusive as before (timings not
   recognized in that config).  The ~8% weight re-quantization is an opt-in
   trade, not a default store.
+  Broader validation: document-mode perplexity on 9422 scored tokens
+  (docs/code/math) gave PPL +0.47% and BPB +0.43% with 4 confident (>=2) flips
+  in docs and none in code/math; aligned `--protocol llama-perplexity` on
+  wiki.test.raw (`--ctx 2048 --chunks 8`, count 8184, no BOS) gives OFF->ON PPL
+  5.3362 +/- 0.1468 -> 5.4594 +/- 0.1513 (+2.31%), NLL +186.78
+  (+0.02282/token), BPB 0.015319->0.015528 (+1.36%), top-1 agreement 0.9187,
+  flips 655 near-tie (<2) + 10 confident (>=2, 0.25% of 3943 confident
+  positions), mean/max |dlogp| 0.177/4.399, top-k KL 0.043/3.589 (mean/max),
+  JS 0.0098/0.452, token mismatch 0, first divergence position 1030
+  (211388->695); OFF-vs-OFF and ON-vs-ON were bit-exact in this run (no
+  backend drift).  Aligned wiki evaluates harder/formatting-heavy text and
+  strengthens the quality concern, so the ~8% re-quantization remains an
+  opt-in trade, not a default store.
 * **Q5_K bank** (`policy.bank_q5k`, `PF_Q4_BANK_Q5K=1`): banks the 35B's eight
   Q5_K gate/up layers without a host fallback; without it a 1k-token prefill
   drops from ~856 to 71 tok/s.  The bankable/down-bankable type predicates
