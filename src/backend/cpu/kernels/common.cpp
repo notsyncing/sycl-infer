@@ -1410,6 +1410,120 @@ __attribute__((target("avx512f,avx512bw,avx512vl,avx512dq"))) void dot_rows6_avx
     }
 }
 
+// AVX-512 VNNI row GEMV for IQ2_XXS (16), IQ3_XXS (18), IQ3_S (21).
+// Activation is token-major Q8 (x8[g*32+i], xm[g] f16-rounded scale, same
+// rounding as cpu_xq).  A 64-value chunk packs two 32-value activation groups:
+// dpbusd produces 16 int32 dwords (8 per group), which are converted to fp32
+// and scaled per group, then accumulated into a 16-lane fp32 accumulator; only
+// one horizontal reduction at the end of the whole row.  Weight grid bytes are
+// unsigned magnitudes (0..62); the sign mask negates the signed activation
+// bytes instead, matching dpbusd's unsigned-weight x signed-activation rule.
+__attribute__((target("avx512f,avx512bw,avx512vl,avx512dq"))) inline __m512 vnni_scale_pair(float s0, float s1) {
+    return _mm512_mask_blend_ps((__mmask16)0xFF00u, _mm512_set1_ps(s0), _mm512_set1_ps(s1));
+}
+
+__attribute__((target("avx512f,avx512bw,avx512vl,avx512vnni,fma"))) float qgemv_vnni_row_avx512(
+    uint32_t type, const char * wrow, int K, const int8_t * x8, const float * xm) {
+    __m512 acc = _mm512_setzero_ps();
+    const __m512i zero_i = _mm512_setzero_si512();
+    const int nblocks = K / 256;
+    if (type == 16) {
+        const block_iq2_xxs * blk = (const block_iq2_xxs *)wrow;
+        for (int b = 0; b < nblocks; b++) {
+            const float d = ggml_half_to_float(blk[b].d);
+            const uint8_t * qs = (const uint8_t *)blk[b].qs;
+            for (int ibp = 0; ibp < 4; ibp++) {
+                uint64_t sm = 0;
+                float db[2];
+                uint32_t qidx[2];
+                for (int j = 0; j < 2; j++) {
+                    const int ib = 2 * ibp + j;
+                    const uint8_t * base = qs + ib * 8;
+                    uint32_t aux1;
+                    std::memcpy(&aux1, base + 4, 4);
+                    std::memcpy(&qidx[j], base, 4);
+                    db[j] = d * (0.5f + (float)(aux1 >> 28)) * 0.25f;
+                    for (int l = 0; l < 4; l++) {
+                        const int gi = 4 * j + l;
+                        const uint8_t sg = ksigns_iq2xs[(aux1 >> (7 * l)) & 127u];
+                        sm |= (uint64_t)sg << (8 * gi);
+                    }
+                }
+                const uint64_t idx8 = (uint64_t)qidx[0] | ((uint64_t)qidx[1] << 32);
+                const __m512i idx = _mm512_cvtepu8_epi64(_mm_cvtsi64_si128((long long)idx8));
+                const __m512i wu = _mm512_i64gather_epi64(idx, iq2xxs_grid, 8);
+                const int g0 = b * 8 + 2 * ibp;
+                const __m512i xv = _mm512_loadu_si512((const void *)(x8 + (size_t)g0 * 32));
+                const __m512i xf = _mm512_mask_sub_epi8(xv, (__mmask64)sm, zero_i, xv);
+                const __m512i dots = _mm512_dpbusd_epi32(zero_i, wu, xf);
+                const __m512 sc = vnni_scale_pair(db[0] * xm[g0], db[1] * xm[g0 + 1]);
+                acc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dots), sc, acc);
+            }
+        }
+        return _mm512_reduce_add_ps(acc);
+    }
+    if (type == 18) {
+        const block_iq3_xxs * blk = (const block_iq3_xxs *)wrow;
+        for (int b = 0; b < nblocks; b++) {
+            const float d = ggml_half_to_float(blk[b].d);
+            const uint8_t * qs = blk[b].qs;
+            const uint8_t * ss = qs + 64;
+            for (int ibp = 0; ibp < 4; ibp++) {
+                uint64_t sm = 0;
+                float db[2];
+                for (int j = 0; j < 2; j++) {
+                    const int ib = 2 * ibp + j;
+                    uint32_t aux;
+                    std::memcpy(&aux, ss + ib * 4, 4);
+                    db[j] = d * (0.5f + (float)(aux >> 28)) * 0.5f;
+                    for (int l = 0; l < 4; l++) {
+                        const uint8_t sg = ksigns_iq2xs[(aux >> (7 * l)) & 127u];
+                        sm |= (uint64_t)sg << (8 * (4 * j + l));
+                    }
+                }
+                const __m128i qbytes = _mm_loadu_si128((const __m128i *)(qs + ibp * 16));
+                const __m512i idx = _mm512_cvtepu8_epi32(qbytes);
+                const __m512i wu = _mm512_i32gather_epi32(idx, iq3xxs_grid, 4);
+                const int g0 = b * 8 + 2 * ibp;
+                const __m512i xv = _mm512_loadu_si512((const void *)(x8 + (size_t)g0 * 32));
+                const __m512i xf = _mm512_mask_sub_epi8(xv, (__mmask64)sm, zero_i, xv);
+                const __m512i dots = _mm512_dpbusd_epi32(zero_i, wu, xf);
+                const __m512 sc = vnni_scale_pair(db[0] * xm[g0], db[1] * xm[g0 + 1]);
+                acc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dots), sc, acc);
+            }
+        }
+        return _mm512_reduce_add_ps(acc);
+    }
+    if (type == 21) {
+        const block_iq3_s * blk = (const block_iq3_s *)wrow;
+        for (int b = 0; b < nblocks; b++) {
+            const float d = ggml_half_to_float(blk[b].d);
+            const uint8_t * qs = blk[b].qs;
+            const uint8_t * qh = blk[b].qh;
+            const uint8_t * signs = blk[b].signs;
+            for (int p = 0; p < 4; p++) {
+                uint64_t sm;
+                std::memcpy(&sm, signs + p * 8, 8);
+                const float db1 = d * (1.f + 2.f * (float)(blk[b].scales[p] & 0xf));
+                const float db2 = d * (1.f + 2.f * (float)(blk[b].scales[p] >> 4));
+                const __m128i qbytes = _mm_loadu_si128((const __m128i *)(qs + p * 16));
+                __m512i idx = _mm512_cvtepu8_epi32(qbytes);
+                const __mmask16 hi = (__mmask16)((uint16_t)qh[p * 2] | ((uint16_t)qh[p * 2 + 1] << 8));
+                idx = _mm512_mask_or_epi32(idx, hi, idx, _mm512_set1_epi32(256));
+                const __m512i wu = _mm512_i32gather_epi32(idx, iq3s_grid, 4);
+                const int g0 = b * 8 + 2 * p;
+                const __m512i xv = _mm512_loadu_si512((const void *)(x8 + (size_t)g0 * 32));
+                const __m512i xf = _mm512_mask_sub_epi8(xv, (__mmask64)sm, zero_i, xv);
+                const __m512i dots = _mm512_dpbusd_epi32(zero_i, wu, xf);
+                const __m512 sc = vnni_scale_pair(db1 * xm[g0], db2 * xm[g0 + 1]);
+                acc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dots), sc, acc);
+            }
+        }
+        return _mm512_reduce_add_ps(acc);
+    }
+    return 0.f;
+}
+
 __attribute__((target("avx512f,avx512bw,avx512vl,avx512dq"))) float qgemv_sb_avx512(uint32_t type, const char * w,
                                                                                  const float * x) {
     switch (type) {
@@ -1493,14 +1607,17 @@ struct isa_table : cpu_isa_dispatch {
             qgemv_sb = qgemv_sb_avx512;
             qdequant_sb = qdequant_sb_avx512;
             dot_rows6 = dot_rows6_avx512;
+            qgemv_vnni_row = cpu_features_of().avx512vnni ? qgemv_vnni_row_avx512 : nullptr;
         } else if (cpu_best_isa() != cpu_isa::scalar) {
             qgemv_sb = qgemv_sb_avx2;
             qdequant_sb = qdequant_sb_avx2;
             dot_rows6 = nullptr;
+            qgemv_vnni_row = nullptr;
         } else {
             qgemv_sb = nullptr;
             qdequant_sb = nullptr;
             dot_rows6 = nullptr;
+            qgemv_vnni_row = nullptr;
         }
     }
 };

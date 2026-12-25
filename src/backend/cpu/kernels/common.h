@@ -52,6 +52,8 @@ struct cpu_isa_dispatch {
     int (*qdequant_sb)(uint32_t type, const char * w, float * y);
     // 6 weight rows x NT token rows dense fp32 dot (tiled GEMM microkernel)
     void (*dot_rows6)(const float * const * w, int K, const float * const * xs, int NT, float * out);
+    // one-row VNNI int8 dot against token-major Q8 activation (x8[K], xm[K/32])
+    float (*qgemv_vnni_row)(uint32_t type, const char * wrow, int K, const int8_t * x8, const float * xm);
 };
 const cpu_isa_dispatch & isa();
 // Types for which isa().qgemv_sb has a fused AVX2 dequant+dot path.  IQ2/IQ3 and
@@ -72,6 +74,9 @@ inline bool cpu_fused_gemv_type(uint32_t type) {
     default:
         return false;
     }
+}
+inline bool cpu_vnni_type(uint32_t type) {
+    return type == 16 || type == 18 || type == 21;
 }
 inline float dot_f32(const float * a, const float * b, int n) {
     return isa().dot_f32(a, b, n);

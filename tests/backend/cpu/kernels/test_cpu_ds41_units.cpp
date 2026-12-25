@@ -134,6 +134,9 @@ static void test_tiled_quant_grouped() {
                 } else {
                     uint16_t d = 0x3c00;
                     std::memcpy(v.data() + off, &d, 2);
+                    if (ty == 21) {
+                        for (int sb4 = 0; sb4 < 4; sb4++) v[off + 106 + sb4] = 0x11;
+                    }
                 }
             }
             return v;
@@ -151,7 +154,7 @@ static void test_tiled_quant_grouped() {
         M.top_k = 1;
         M.n_ff_exp = ff;
         M.n_embd = dim;
-        for (int n_tok : {3, 4, 5}) {
+        for (int n_tok : {1, 2, 3, 4, 5}) {
             std::vector<float> x((size_t)n_tok * dim);
             for (int t = 0; t < n_tok; t++) {
                 for (int i = 0; i < dim; i++) x[(size_t)t * dim + i] = 0.03f * (float)((t + 1) * (i % 17) - 8);
@@ -165,7 +168,7 @@ static void test_tiled_quant_grouped() {
                 md = std::max(md, (double)std::fabs(got[i] - ref[i]));
                 pk = std::max(pk, (double)std::fabs(ref[i]));
             }
-            const double tol = 2e-3 * std::max(1.0, pk);
+            const double tol = (n_tok <= 2 ? 6e-2 : 2e-3) * std::max(1.0, pk);
             chk(md <= tol, "tiled grouped quantized experts match scalar oracle");
             if (md > tol) {
                 printf("tiled grouped type=%u n_tok=%d max|diff|=%.3g peak=%.3g\n", ty, n_tok, md, pk);

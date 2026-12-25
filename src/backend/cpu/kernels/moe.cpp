@@ -493,6 +493,23 @@ static void moe_experts_grouped_f32(const cpu_moe & M, const float * x, int x_st
         pairs[(size_t)cur[(size_t)e]++] = pr;
     }
     const bool use_tiled = isa().dot_rows6 != nullptr;
+    const bool use_vnni_small = use_tiled && n_tok <= 2 && isa().qgemv_vnni_row != nullptr
+                                && cpu_vnni_type(gt) && cpu_vnni_type(ut) && cpu_vnni_type(dt);
+    auto quant_act = [](const float * src, int stride, int n, int8_t * dst, float * meta) {
+        const int G = n / 32;
+        for (int g = 0; g < G; g++) {
+            float mx = 0.f;
+            for (int i = 0; i < 32; i++) mx = std::max(mx, std::fabs(src[(size_t)g * 32 + i]));
+            const float sc = mx > 0.f ? mx / 127.f : 1.f;
+            const float inv = mx > 0.f ? 127.f / mx : 0.f;
+            int8_t * d = dst + (size_t)g * 32;
+            for (int i = 0; i < 32; i++) {
+                const float v = src[(size_t)g * 32 + i] * inv;
+                d[i] = (int8_t)std::max(-127.f, std::min(127.f, std::round(v)));
+            }
+            if (meta) meta[g] = ggml_half_to_float(ggml_float_to_half(mx > 0.f ? sc : 0.f));
+        }
+    };
     auto decode_row_into = [&](uint32_t ty, const char * wrow, int n, int step, size_t sb, float * dst) {
         if (ty == 0) {
             std::memcpy(dst, wrow, (size_t)n * sizeof(float));
@@ -510,6 +527,18 @@ static void moe_experts_grouped_f32(const cpu_moe & M, const float * x, int x_st
         // intermediate rows into hshared[pr * hstride]; a barrier (second par)
         // then runs the down projection row tasks.
         hshared.resize((size_t)np * (size_t)hstride);
+        std::vector<int8_t> vx8, vh8;
+        std::vector<float> vxm, vhm;
+        if (use_vnni_small) {
+            vx8.resize((size_t)n_tok * (size_t)K);
+            vxm.resize((size_t)n_tok * (size_t)(K / 32));
+            for (int t = 0; t < n_tok; t++) {
+                quant_act(xbase + (size_t)t * xstride, 1, K, vx8.data() + (size_t)t * K,
+                          vxm.data() + (size_t)t * (K / 32));
+            }
+            vh8.resize((size_t)np * (size_t)Kd);
+            vhm.resize((size_t)np * (size_t)(Kd / 32));
+        }
         std::vector<int> te, ti;
         for (int e = 0; e < E; e++) {
             const int P = cnt[(size_t)e];
@@ -607,10 +636,19 @@ static void moe_experts_grouped_f32(const cpu_moe & M, const float * x, int x_st
                 const char * ubase = M.up_exps.data + (size_t)e * M.up_exps.plane_bytes;
                 if (P == 1) {
                     const int pr = pairs[(size_t)b];
-                    const float * xr = xbase + (size_t)(pr / top_k) * (size_t)xstride;
+                    const int tok = pr / top_k;
+                    const float * xr = xbase + (size_t)tok * (size_t)xstride;
+                    const int8_t * xr8 = use_vnni_small ? vx8.data() + (size_t)tok * K : nullptr;
+                    const float * xrm = use_vnni_small ? vxm.data() + (size_t)tok * (K / 32) : nullptr;
                     for (int i = i0; i < i0 + nr; i++) {
-                        float ag = moe_expert_row_dot(M.gate_exps, (size_t)e, i, xr, K, rowbuf.data(), true);
-                        float au = moe_expert_row_dot(M.up_exps, (size_t)e, i, xr, K, rowbuf.data(), true);
+                        float ag, au;
+                        if (use_vnni_small) {
+                            ag = isa().qgemv_vnni_row(gt, gbase + (size_t)i * grb, K, xr8, xrm);
+                            au = isa().qgemv_vnni_row(ut, ubase + (size_t)i * urb, K, xr8, xrm);
+                        } else {
+                            ag = moe_expert_row_dot(M.gate_exps, (size_t)e, i, xr, K, rowbuf.data(), true);
+                            au = moe_expert_row_dot(M.up_exps, (size_t)e, i, xr, K, rowbuf.data(), true);
+                        }
                         if (clamp_lim > 0.f) {
                             ag = std::min(ag, clamp_lim);
                             au = std::max(-clamp_lim, std::min(clamp_lim, au));
@@ -621,11 +659,22 @@ static void moe_experts_grouped_f32(const cpu_moe & M, const float * x, int x_st
                     const int pr0 = pairs[(size_t)b], pr1 = pairs[(size_t)b + 1];
                     const float * x0 = xbase + (size_t)(pr0 / top_k) * (size_t)xstride;
                     const float * x1 = xbase + (size_t)(pr1 / top_k) * (size_t)xstride;
+                    const int tok0 = pr0 / top_k, tok1 = pr1 / top_k;
+                    const int8_t * x8a = use_vnni_small ? vx8.data() + (size_t)tok0 * K : nullptr;
+                    const int8_t * x8b = use_vnni_small ? vx8.data() + (size_t)tok1 * K : nullptr;
+                    const float * xma = use_vnni_small ? vxm.data() + (size_t)tok0 * (K / 32) : nullptr;
+                    const float * xmb = use_vnni_small ? vxm.data() + (size_t)tok1 * (K / 32) : nullptr;
                     float sbuf[256];
                     for (int i = i0; i < i0 + nr; i++) {
                         float g0 = 0.f, g1 = 0.f, u0 = 0.f, u1 = 0.f;
                         const char * gw = gbase + (size_t)i * grb;
-                        if (gt == 0) {
+                        if (use_vnni_small) {
+                            g0 = isa().qgemv_vnni_row(gt, gw, K, x8a, xma);
+                            g1 = isa().qgemv_vnni_row(gt, gw, K, x8b, xmb);
+                            const char * uw0 = ubase + (size_t)i * urb;
+                            u0 = isa().qgemv_vnni_row(ut, uw0, K, x8a, xma);
+                            u1 = isa().qgemv_vnni_row(ut, uw0, K, x8b, xmb);
+                        } else if (gt == 0) {
                             g0 = dot_f32((const float *)gw, x0, K);
                             g1 = dot_f32((const float *)gw, x1, K);
                         } else {
@@ -635,15 +684,17 @@ static void moe_experts_grouped_f32(const cpu_moe & M, const float * x, int x_st
                                 g1 += dot_f32(sbuf, x1 + offk, n);
                             }
                         }
-                        const char * uw = ubase + (size_t)i * urb;
-                        if (ut == 0) {
-                            u0 = dot_f32((const float *)uw, x0, K);
-                            u1 = dot_f32((const float *)uw, x1, K);
-                        } else {
-                            for (int offk = 0; offk < K; offk += ustep) {
-                                const int n = decode_sb(ut, uw + (size_t)(offk / ustep) * usb, sbuf);
-                                u0 += dot_f32(sbuf, x0 + offk, n);
-                                u1 += dot_f32(sbuf, x1 + offk, n);
+                        if (!use_vnni_small) {
+                            const char * uw = ubase + (size_t)i * urb;
+                            if (ut == 0) {
+                                u0 = dot_f32((const float *)uw, x0, K);
+                                u1 = dot_f32((const float *)uw, x1, K);
+                            } else {
+                                for (int offk = 0; offk < K; offk += ustep) {
+                                    const int n = decode_sb(ut, uw + (size_t)(offk / ustep) * usb, sbuf);
+                                    u0 += dot_f32(sbuf, x0 + offk, n);
+                                    u1 += dot_f32(sbuf, x1 + offk, n);
+                                }
                             }
                         }
                         if (clamp_lim > 0.f) {
@@ -657,6 +708,18 @@ static void moe_experts_grouped_f32(const cpu_moe & M, const float * x, int x_st
                     }
                 }
             });
+        }
+        if (use_vnni_small) {
+            for (int e = 0; e < E; e++) {
+                const int P = cnt[(size_t)e];
+                if (P != 1 && P != 2) continue;
+                const int b = off[(size_t)e];
+                for (int p = 0; p < P; p++) {
+                    const int pr = pairs[(size_t)b + (size_t)p];
+                    quant_act(hshared.data() + (size_t)pr * (size_t)hstride, 1, Kd,
+                              vh8.data() + (size_t)pr * Kd, vhm.data() + (size_t)pr * (Kd / 32));
+                }
+            }
         }
         te.clear();
         ti.clear();
@@ -724,19 +787,29 @@ static void moe_experts_grouped_f32(const cpu_moe & M, const float * x, int x_st
                 if (P == 1) {
                     const int pr = pairs[(size_t)b];
                     const float * hr = hshared.data() + (size_t)pr * (size_t)hstride;
+                    const int8_t * h8p = use_vnni_small ? vh8.data() + (size_t)pr * Kd : nullptr;
+                    const float * hmp = use_vnni_small ? vhm.data() + (size_t)pr * (Kd / 32) : nullptr;
                     for (int r = r0; r < r0 + nr; r++) {
                         acc[(size_t)pr * (size_t)acc_stride + (size_t)r] =
-                            moe_expert_row_dot(M.down_exps, (size_t)e, r, hr, Kd, rowbuf.data(), true);
+                            use_vnni_small ? isa().qgemv_vnni_row(dt, dbase + (size_t)r * drb, Kd, h8p, hmp)
+                                           : moe_expert_row_dot(M.down_exps, (size_t)e, r, hr, Kd, rowbuf.data(), true);
                     }
                 } else {
                     const int pr0 = pairs[(size_t)b], pr1 = pairs[(size_t)b + 1];
                     const float * h0 = hshared.data() + (size_t)pr0 * (size_t)hstride;
                     const float * h1 = hshared.data() + (size_t)pr1 * (size_t)hstride;
+                    const int8_t * h8a = use_vnni_small ? vh8.data() + (size_t)pr0 * Kd : nullptr;
+                    const int8_t * h8b = use_vnni_small ? vh8.data() + (size_t)pr1 * Kd : nullptr;
+                    const float * hma = use_vnni_small ? vhm.data() + (size_t)pr0 * (Kd / 32) : nullptr;
+                    const float * hmb = use_vnni_small ? vhm.data() + (size_t)pr1 * (Kd / 32) : nullptr;
                     float sbuf[256];
                     for (int r = r0; r < r0 + nr; r++) {
                         float d0 = 0.f, d1 = 0.f;
                         const char * dw = dbase + (size_t)r * drb;
-                        if (dt == 0) {
+                        if (use_vnni_small) {
+                            d0 = isa().qgemv_vnni_row(dt, dw, Kd, h8a, hma);
+                            d1 = isa().qgemv_vnni_row(dt, dw, Kd, h8b, hmb);
+                        } else if (dt == 0) {
                             d0 = dot_f32((const float *)dw, h0, Kd);
                             d1 = dot_f32((const float *)dw, h1, Kd);
                         } else {

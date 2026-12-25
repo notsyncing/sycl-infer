@@ -686,6 +686,18 @@ Measured with `PF_GEN_REPEAT=2 PF_PREFIX_CACHE=0`:
   P=1 dropped 9.5 ms -> 2.4 ms (4x); six active experts still cap at ~7.4 GB/s
   weight throughput because fused IQ codebook decode, not core count, is the
   limit -- closing that needs the INT8/VNNI kernel, not more threads.
+- VNNI decode kernel (2026-12-25): P=1/P=2 small groups on AVX-512-VNNI now
+  quantize each token (`per-32` int8 + f16-rounded scale) and run
+  `qgemv_vnni_row` for IQ2_XXS (16), IQ3_XXS (18), IQ3_S (21).  A 64-value
+  chunk packs two 32-value groups, uses unsigned grid-magnitude x sign-flipped
+  signed activation in `dpbusd`, keeps 16 dword lanes, multiplies by the two
+  combined scales in fp32 and accumulates; one horizontal reduce per row.
+  Weight grid lookups use `_mm512_i32gather_epi32`/`_i64gather_epi64` and sign
+  masks are read as uint64.  Synthetic decode throughput rose from ~7.4 GB/s
+  (fused fp32) to 12-19 GB/s on types 16/18/21 (type16 18.6 GB/s, type18/21
+  12-13 GB/s; scalar lookup/scale work still dominates, not the dpbusd unit).
+  Still below the 30+ GB/s target and far from 60 GB/s; next step is reducing
+  scalar grid/sign assembly (vectorized codebook lookup/accumulation).
 - decode attention dropped 51 ms -> 33 ms/token with the all-dense stores;
   warm MoE is still dominated by the ~29 GB/prompt expert H2D on this 334.8 GB
   file (bank R=31/384, ~60% decode hit), which is the remaining hardware wall
