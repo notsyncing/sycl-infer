@@ -28,7 +28,7 @@ int ds41_batch_pf_m() {
         if (v == 0) {
             return 0;
         }
-        return (v == 8 || v == 16 || v == 32 || v == 64 || v == 128) ? v : 128;
+        return (v == 8 || v == 16 || v == 32 || v == 64 || v == 128 || v == 256) ? v : 128;
     }();
     return m;
 }

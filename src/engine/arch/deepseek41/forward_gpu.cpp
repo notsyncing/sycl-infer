@@ -40,10 +40,18 @@
 //                      cards' bank budgets (defaults split --moe-vram-mb by the
 //                      same ratio).  PF_DS41_ABL=nomoe|noattn|nohead is a
 //                      wrong-output timing ablation.
-//   PF_DS41_BATCH_PF=8|16|32  layer-major prefill chunk (default 32; 0 selects
-//                      the legacy per-token loop).  Prompt prefill runs the
-//                      encoder layers over all prompt chunks and the decoder
-//                      layers only over the trailing 128-token window.
+//   PF_DS41_BATCH_PF=8|16|32|64|128|256  layer-major prefill chunk (default
+//                      128; 0 selects the legacy per-token loop).  256 lets a
+//                      ~200-token prompt prefill the encoder in one chunk; it
+//                      costs ~65 MB extra device scratch.  Prompt prefill runs
+//                      the encoder layers over all prompt chunks and the
+//                      decoder layers only over the trailing 128-token window.
+//   PF_DS41_HYBRID=1   host cold-expert tier (single-token + prefill).  In a
+//                      batched prefill the cold experts are split by token
+//                      group size between CPU and GPU upload (ratio default
+//                      0.4, PF_DS41_HYBRID_RATIO overrides); grouped CPU
+//                      experts reuse one vectorized weight decode across all
+//                      tokens of the group (see cpu_moe_experts).
 
 #include <algorithm>
 #include <array>
@@ -403,6 +411,7 @@ struct ds41_gpu_state {
         float *compact = nullptr;
         int32_t *sel = nullptr;
         float *cpu_y = nullptr;
+        float *hb_y = nullptr; // [max_rows][dim] batched cold-expert CPU result
         int32_t *sel_rows = nullptr; // [max_rows][idx_k] selection per layer-major token
         uint8_t *cand_keep = nullptr; // [max_rows][max_blocks] candidate masks
         int *cand_nb_dev = nullptr;
@@ -498,6 +507,7 @@ struct ds41_gpu_state {
     int split_c0 = 0;
     bool hybrid_cold = false;
     std::vector<float> hybrid_x, hybrid_y, hybrid_tmp, hybrid_acc;
+    std::vector<float> hybrid_bx, hybrid_by, hybrid_bacc;
     int expert_card(int e) const { return split_exp && e >= split_c0 ? 1 : 0; }
     bank & bank_of(int li, int c) { return banks[(size_t)li * (size_t)ndev + (size_t)c]; }
     // routing frequency from the prompt, used to calibrate the resident set
@@ -838,6 +848,9 @@ ds41_gpu_state::ds41_gpu_state(engine & en)
             t.r_bias = alloc_dev<float>(i, (size_t)E, "router bias");
             t.sel_rows = alloc_dev<int32_t>(i, maxr * (size_t)idx_k, "selection rows");
             t.cpu_y = alloc_dev<float>(i, (size_t)dim, "cold expert add");
+            if (hybrid_cold) {
+                t.hb_y = alloc_dev<float>(i, maxr * (size_t)dim, "batch cold expert add");
+            }
             const size_t maxb = (size_t)((max_seq + std::max(1, d.cand_block) - 1) / std::max(1, d.cand_block) + 2);
             t.cand_keep = alloc_dev<uint8_t>(i, maxr * maxb, "candidate keep");
             t.cand_nb_dev = alloc_dev<int>(i, maxr, "candidate nb");
@@ -1928,8 +1941,9 @@ void ds41_gpu_state::moe_batch_rows(int li, int dev, const float * x_rows, float
             route_freq[(size_t)li][(size_t)rids[i]]++;
         }
     }
+    const int np = M * topk;
     std::vector<int> cnt((size_t)E, 0);
-    for (int i = 0; i < M * topk; i++) {
+    for (int i = 0; i < np; i++) {
         cnt[(size_t)rids[i]]++;
     }
     std::vector<int> off((size_t)E + 1, 0);
@@ -1937,8 +1951,8 @@ void ds41_gpu_state::moe_batch_rows(int li, int dev, const float * x_rows, float
         off[(size_t)e + 1] = off[(size_t)e] + cnt[(size_t)e];
     }
     std::vector<int> cur(off.begin(), off.end() - 1);
-    std::vector<int> gtok((size_t)M * (size_t)topk);
-    std::vector<float> gwt((size_t)M * (size_t)topk);
+    std::vector<int> gtok((size_t)np);
+    std::vector<float> gwt((size_t)np);
     for (int tk = 0; tk < M; tk++) {
         for (int r = 0; r < topk; r++) {
             const int e = rids[(size_t)tk * (size_t)topk + (size_t)r];
@@ -1947,9 +1961,74 @@ void ds41_gpu_state::moe_batch_rows(int li, int dev, const float * x_rows, float
             gwt[(size_t)p] = rwts[(size_t)tk * (size_t)topk + (size_t)r];
         }
     }
+    // Cold-expert prefill hybrid (PF_DS41_HYBRID=1).  As in single-token moe(),
+    // fill free bank slots first, but send the much larger prefill cold set to
+    // the CPU from the host mmap instead of streaming every expert plane over
+    // PCIe.  The CPU runs grouped multi-token experts while the GPU computes
+    // the resident experts, then only the M*dim output is copied back.
+    std::vector<int> cpu_e((size_t)E, 0);
+    std::vector<int32_t> cpu_mask((size_t)E, -1);
+    int ncpu = 0;
+    if (hybrid_cold) {
+        int free_slots = bank_free_count(li, dev);
+        std::vector<int> cold;
+        for (int e = 0; e < E; e++) {
+            if (cnt[(size_t)e] <= 0 || bank_peek(li, e, dev) >= 0) {
+                continue;
+            }
+            if (free_slots > 0) {
+                free_slots--;
+                continue;
+            }
+            cold.push_back(e);
+        }
+        if (!cold.empty()) {
+            float ratio = 0.4f;
+            if (const char * rs = si::env::str("PF_DS41_HYBRID_RATIO")) {
+                ratio = (float)atof(rs);
+            }
+            ratio = std::max(0.f, std::min(1.f, ratio));
+            // CPU cost scales with the number of token pairs of an expert;
+            // H2D cost is constant per expert.  Offload the *smallest* groups
+            // so both PCIe and host cores work concurrently instead of making
+            // one side the serial critical path.
+            std::sort(cold.begin(), cold.end(), [&](int a, int b) {
+                return cnt[(size_t)a] != cnt[(size_t)b] ? cnt[(size_t)a] < cnt[(size_t)b] : a < b;
+            });
+            const int ncpu_e = (int)std::ceil((double)ratio * (double)cold.size());
+            for (int j = 0; j < ncpu_e; j++) {
+                const int e = cold[(size_t)j];
+                cpu_e[(size_t)e] = 1;
+                cpu_mask[(size_t)e] = 0;
+                ncpu += cnt[(size_t)e];
+            }
+        }
+    }
+    std::thread cpu_th;
+    if (ncpu > 0) {
+        hybrid_bx.resize((size_t)M * (size_t)dim);
+        q.memcpy(hybrid_bx.data(), x_rows, (size_t)M * (size_t)dim * sizeof(float)).wait();
+        hybrid_bacc.resize((size_t)np * (size_t)dim);
+        const moe_t & LM = m.layers[(size_t)li].moe;
+        cpu_moe cm{};
+        cm.gate_exps = {(const char *)LM.gate_exps.data, LM.gate_exps.type, LM.gate_exps.K, LM.gate_exps.N,
+                        LM.gate_exps.plane_bytes};
+        cm.up_exps = {(const char *)LM.up_exps.data, LM.up_exps.type, LM.up_exps.K, LM.up_exps.N,
+                      LM.up_exps.plane_bytes};
+        cm.down_exps = {(const char *)LM.down_exps.data, LM.down_exps.type, LM.down_exps.K, LM.down_exps.N,
+                        LM.down_exps.plane_bytes};
+        cm.n_expert = LM.gate_exps.E;
+        cm.top_k = topk;
+        cm.n_ff_exp = LM.gate_exps.N;
+        cm.n_embd = dim;
+        cpu_th = std::thread([this, &cm, M, &rids, &cpu_mask, lim]() {
+            cpu_moe_experts(cm, hybrid_bx.data(), dim, M, topk, rids, cpu_mask.data(), hybrid_bacc.data(), dim,
+                            true, lim);
+        });
+    }
     for (int e = 0; e < E; e++) {
         const int g = cnt[(size_t)e];
-        if (g <= 0) {
+        if (g <= 0 || (hybrid_cold && cpu_e[(size_t)e])) {
             continue;
         }
         const int slot = bank_slot(li, e, dev);
@@ -1985,6 +2064,30 @@ void ds41_gpu_state::moe_batch_rows(int li, int dev, const float * x_rows, float
                 const float w = gwt[(size_t)off[(size_t)e] + (size_t)s + (size_t)r];
                 yadd_launch(q, y_rows + (size_t)tk * (size_t)dim, t.gbuf_y + (size_t)r * (size_t)dim, w, dim);
             }
+        }
+    }
+    if (ncpu > 0) {
+        cpu_th.join();
+        hybrid_by.resize((size_t)M * (size_t)dim);
+        std::fill(hybrid_by.begin(), hybrid_by.end(), 0.f);
+        for (int tk = 0; tk < M; tk++) {
+            float * out = hybrid_by.data() + (size_t)tk * (size_t)dim;
+            for (int r = 0; r < topk; r++) {
+                const int pr = tk * topk + r;
+                const int e = rids[(size_t)pr];
+                if (!cpu_e[(size_t)e]) {
+                    continue;
+                }
+                const float w = rwts[(size_t)pr];
+                const float * er = hybrid_bacc.data() + (size_t)pr * (size_t)dim;
+                for (int i = 0; i < dim; i++) {
+                    out[i] += w * er[i];
+                }
+            }
+        }
+        q.memcpy(t.hb_y, hybrid_by.data(), (size_t)M * (size_t)dim * sizeof(float));
+        for (int tk = 0; tk < M; tk++) {
+            yadd_launch(q, y_rows + (size_t)tk * (size_t)dim, t.hb_y + (size_t)tk * (size_t)dim, 1.f, dim);
         }
     }
     // Shared FFN is added last, matching moe(..., shared_acc) add order.
