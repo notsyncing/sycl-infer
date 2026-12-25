@@ -1421,6 +1421,12 @@ __attribute__((target("avx512f,avx512bw,avx512vl,avx512dq"))) void dot_rows6_avx
 __attribute__((target("avx512f,avx512bw,avx512vl,avx512dq"))) inline __m512 vnni_scale_pair(float s0, float s1) {
     return _mm512_mask_blend_ps((__mmask16)0xFF00u, _mm512_set1_ps(s0), _mm512_set1_ps(s1));
 }
+__attribute__((target("avx512f,avx512bw,avx512vl,avx512dq"))) inline __m512 vnni_scale4(float s0, float s1, float s2,
+                                                                                              float s3) {
+    const __m512 mini = _mm512_castps128_ps512(_mm_set_ps(s3, s2, s1, s0));
+    const __m512i idx = _mm512_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3);
+    return _mm512_permutexvar_ps(idx, mini);
+}
 
 __attribute__((target("avx512f,avx512bw,avx512vl,avx512vnni,fma"))) float qgemv_vnni_row_avx512(
     uint32_t type, const char * wrow, int K, const int8_t * x8, const float * xm) {
@@ -1516,6 +1522,72 @@ __attribute__((target("avx512f,avx512bw,avx512vl,avx512vnni,fma"))) float qgemv_
                 const __m512i xf = _mm512_mask_sub_epi8(xv, (__mmask64)sm, zero_i, xv);
                 const __m512i dots = _mm512_dpbusd_epi32(zero_i, wu, xf);
                 const __m512 sc = vnni_scale_pair(db1 * xm[g0], db2 * xm[g0 + 1]);
+                acc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dots), sc, acc);
+            }
+        }
+        return _mm512_reduce_add_ps(acc);
+    }
+    if (type == 17) {
+        const block_iq2_xs * blk = (const block_iq2_xs *)wrow;
+        for (int b = 0; b < nblocks; b++) {
+            const float d = ggml_half_to_float(blk[b].d);
+            const uint16_t * qs = blk[b].qs;
+            for (int ibp = 0; ibp < 4; ibp++) {
+                const __m128i qv = _mm_loadu_si128((const __m128i *)(qs + 8 * ibp));
+                const __m128i gidx = _mm_and_si128(qv, _mm_set1_epi16(0x1ff));
+                const __m512i idx = _mm512_cvtepu16_epi64(gidx);
+                const __m512i wu = _mm512_i64gather_epi64(idx, iq2xs_grid, 8);
+                uint64_t sm = 0;
+                for (int j = 0; j < 8; j++) {
+                    const uint16_t q = qs[8 * ibp + j];
+                    const uint8_t sg = ksigns_iq2xs[q >> 9];
+                    sm |= (uint64_t)sg << (8 * j);
+                }
+                const int ib0 = 2 * ibp, ib1 = ib0 + 1;
+                const float db0a = d * (0.5f + (float)(blk[b].scales[ib0] & 0xf)) * 0.25f;
+                const float db1a = d * (0.5f + (float)(blk[b].scales[ib0] >> 4)) * 0.25f;
+                const float db0b = d * (0.5f + (float)(blk[b].scales[ib1] & 0xf)) * 0.25f;
+                const float db1b = d * (0.5f + (float)(blk[b].scales[ib1] >> 4)) * 0.25f;
+                const int g0 = b * 8 + 2 * ibp;
+                const __m512i xv = _mm512_loadu_si512((const void *)(x8 + (size_t)g0 * 32));
+                const __m512i xf = _mm512_mask_sub_epi8(xv, (__mmask64)sm, zero_i, xv);
+                const __m512i dots = _mm512_dpbusd_epi32(zero_i, wu, xf);
+                const __m512 sc = vnni_scale4(db0a * xm[g0], db1a * xm[g0], db0b * xm[g0 + 1],
+                                              db1b * xm[g0 + 1]);
+                acc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dots), sc, acc);
+            }
+        }
+        return _mm512_reduce_add_ps(acc);
+    }
+    if (type == 39) {
+        static const uint8_t magtab_s[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, 1, 2, 3, 4, 6, 8, 12};
+        const __m512i magtab = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i *)magtab_s));
+        const __m512i m0f = _mm512_set1_epi8(0x0f);
+        const __m512i signbit = _mm512_set1_epi8(0x08);
+        const block_mxfp4 * blk = (const block_mxfp4 *)wrow;
+        for (int b = 0; b < nblocks; b++) {
+            for (int p = 0; p < 4; p++) {
+                const block_mxfp4 & a = blk[b * 8 + 2 * p];
+                const block_mxfp4 & c = blk[b * 8 + 2 * p + 1];
+                const float d0 = mxfp4_e8m0_to_fp32_half(a.e) * 0.5f;
+                const float d1 = mxfp4_e8m0_to_fp32_half(c.e) * 0.5f;
+                const __m128i qa = _mm_loadu_si128((const __m128i *)a.qs);
+                const __m128i qc = _mm_loadu_si128((const __m128i *)c.qs);
+                const __m128i la = _mm_and_si128(qa, _mm_set1_epi8(0x0f));
+                const __m128i ha = _mm_and_si128(_mm_srli_epi16(qa, 4), _mm_set1_epi8(0x0f));
+                const __m128i lc = _mm_and_si128(qc, _mm_set1_epi8(0x0f));
+                const __m128i hc = _mm_and_si128(_mm_srli_epi16(qc, 4), _mm_set1_epi8(0x0f));
+                __m512i idx = _mm512_castsi128_si512(la);
+                idx = _mm512_inserti32x4(idx, ha, 1);
+                idx = _mm512_inserti32x4(idx, lc, 2);
+                idx = _mm512_inserti32x4(idx, hc, 3);
+                const __m512i wu = _mm512_shuffle_epi8(magtab, idx);
+                const __mmask64 sm = _mm512_test_epi8_mask(idx, signbit);
+                const int g0 = b * 8 + 2 * p;
+                const __m512i xv = _mm512_loadu_si512((const void *)(x8 + (size_t)g0 * 32));
+                const __m512i xf = _mm512_mask_sub_epi8(xv, sm, zero_i, xv);
+                const __m512i dots = _mm512_dpbusd_epi32(zero_i, wu, xf);
+                const __m512 sc = vnni_scale_pair(d0 * xm[g0], d1 * xm[g0 + 1]);
                 acc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dots), sc, acc);
             }
         }

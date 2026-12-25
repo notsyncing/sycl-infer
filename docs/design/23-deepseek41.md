@@ -693,11 +693,12 @@ Measured with `PF_GEN_REPEAT=2 PF_PREFIX_CACHE=0`:
   signed activation in `dpbusd`, keeps 16 dword lanes, multiplies by the two
   combined scales in fp32 and accumulates; one horizontal reduce per row.
   Weight grid lookups use `_mm512_i32gather_epi32`/`_i64gather_epi64` and sign
-  masks are read as uint64.  Synthetic decode throughput rose from ~7.4 GB/s
-  (fused fp32) to 12-19 GB/s on types 16/18/21 (type16 18.6 GB/s, type18/21
-  12-13 GB/s; scalar lookup/scale work still dominates, not the dpbusd unit).
-  Still below the 30+ GB/s target and far from 60 GB/s; next step is reducing
-  scalar grid/sign assembly (vectorized codebook lookup/accumulation).
+  masks are read as uint64.  Extended to IQ2_XS (17) and MXFP4 (39, 16-byte `_mm512_shuffle_epi8` magnitude
+  table + nibble sign mask).  Synthetic decode throughput (14 physical cores):
+  MXFP4 27-30 GB/s, IQ2_XS/MXFP4 15 GB/s, IQ3_XXS/IQ3_S 15-17 GB/s, IQ2_XXS
+  11-19 GB/s; still below the 30+ GB/s target for codebook types and far from 60
+  GB/s, with scalar grid/sign/scale work and gather latency remaining the limit
+  rather than dpbusd.  IQ2_S (22) still uses the fp32 fallback.
 - decode attention dropped 51 ms -> 33 ms/token with the all-dense stores;
   warm MoE is still dominated by the ~29 GB/prompt expert H2D on this 334.8 GB
   file (bank R=31/384, ~60% decode hit), which is the remaining hardware wall
