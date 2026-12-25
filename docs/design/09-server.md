@@ -74,7 +74,8 @@ SSE 响应在此之上再加 `Cache-Control: no-cache` 与 `Connection: keep-ali
 | GET | `/v1/models` | OpenAI 列表；id 取 GGUF `general.name`（回退 `model_id`），附 `meta` |
 | GET | `/v1/models/{id}` | 单个模型（`srv.Get(R"(/v1/models/(.+))")`，`server.cpp` 的 `serve`）；id 既可等于 GGUF `general.name` 也可等于 CLI 默认 `model_id`，否则 404 |
 | POST | `/v1/chat/completions` | 流式 + 非流式；reasoning_content、工具调用/结果、`n`、stop、`stream_options.include_usage`、图片输入 |
-| POST | `/v1/completions` | 纯文本补全；string/string[]/token 数组 prompt、`n`、`echo`、`suffix`、流式 + 非流式 |
+| POST | `/v1/completions` | 纯文本补全；string/string[]/token 数组 prompt、`n`、`echo`、`suffix`、流式 + 非流式；非流式 `max_tokens:0` + `prompt_logprobs` 走逐位置 scoring 路径（§9） |
+| POST | `/tokenize`（别名 `/v1/tokenize`） | vLLM 风格 tokenize：`{model?, prompt, add_special_tokens?, return_token_strs?}` → `{count, tokens, max_model_len, token_strs?}`；见 §9 |
 | POST | `/v1/embeddings` | **仅 embedding server**（GGUF BERT 模型，如 BGE-M3）：string/string[] 输入，返回归一化向量；见 [25-embeddings.md](25-embeddings.md) |
 | GET | `/v1/pipelines` | 列出可用 pipeline（见 [22-pipelines.md](22-pipelines.md)）；**模型列表不包含 pipeline**；registry 默认为空 |
 | POST | `/v1/pipelines/{id}/run` | 运行一条 pipeline；专用请求/响应形状，不是 OpenAI 标准端点。MinerU 不在这里，走 `tools/mineru/` 或调用方 |
@@ -86,7 +87,7 @@ pipeline 端点只用于满足 [22-pipelines.md](22-pipelines.md) §2 准入规�
 MinerU 这类纯客户端流程不属于这里。只想做普通 qwen2vl 图片对话的客户端继续用
 `/v1/chat/completions`，自己提供 prompt，拿模型原始输出。
 
-无鉴权，无 `/tokenize`。`/v1/embeddings` 由独立的 embedding server 提供（GGUF BERT 模型），见 [25-embeddings.md](25-embeddings.md)。
+无鉴权。`/tokenize`（及 `/v1/tokenize`）见 §9。`/v1/embeddings` 由独立的 embedding server 提供（GGUF BERT 模型），见 [25-embeddings.md](25-embeddings.md)。
 
 ### 2.4 请求解析
 
@@ -184,6 +185,10 @@ chosen token 的 logprob（`sampler.h:33-51`）。
 | 媒体下载/解码/预处理失败、prompt 装配失败（多模态 try 块） | 解码器给出的 `err` | `server.cpp` 的 `handle_chat` 多模态 try 块 |
 | `best_of < n` | `best_of must be >= n` | `parse_best_of`，`request.cpp` |
 | `stream && best_of > 1` | `best_of is not supported with stream` | `server.cpp` 的 `handle_completion` |
+| `prompt_logprobs` 且 `stream` | `stream is not supported with prompt_logprobs` | `server.cpp` 的 `handle_completion` |
+| `prompt_logprobs` 且 `max_tokens != 0` | `prompt_logprobs requires max_tokens=0` | `server.cpp` 的 `handle_completion` |
+| `prompt_logprobs` 且 `best_of > n` | `best_of is not supported with prompt_logprobs` | `server.cpp` 的 `handle_completion` |
+| `prompt_logprobs` N <0 或 >64 | `'prompt_logprobs' must be between 0 and 64` | `parse_prompt_logprob_request`，`request.cpp` |
 | `prompt 数 × max(n, best_of) > 64`（`kMaxJobs`） | `prompt count * n (or best_of) exceeds the server limit` | `check_prompt`，`request.cpp` |
 
 最后一条在 `if (!stream)` **之前**，所以流式与非流式都受限；流式时 `best_of` 必为 1，上限实际就是
@@ -777,7 +782,9 @@ HTTP API **没有任何鉴权**，而绑定地址一旦不是 loopback 就等于
 | `n` | ✅ | 1..16；多 prompt × n 展开为多个 choice，`index` 顺序编号 |
 | `stream` | ✅ | 流式 completion chunk |
 | `stream_options.include_usage` | ✅ | |
-| `echo` | ✅ | 生成文本前置 prompt 文本 |
+| `echo` | ✅ | 生成文本前置 prompt 文本（`prompt_logprobs` scoring 路径下 `text` 恒为空，符合 vLLM score-reply 契约） |
+| `prompt_logprobs` | ✅ | 整数 N 0..64（bool 兼容 true=1/false=0）；仅非流式 `max_tokens:0`；flow/scoring 语义见 §9 |
+| `return_token_ids` / `return_token_strs` | ✅ | `prompt_logprobs` 路径下 choice 带 `prompt_token_ids`(+`token_ids:[]`) / `prompt_token_strs`；普通生成路径忽略 |
 | `suffix` | ⚠️ | 追加到生成文本末尾（非真正的 insert 语义） |
 | `best_of` | ✅ | 非流式；每个 prompt 生成 `best_of` 条，按 chosen token 的 logprob 之和 `stable_sort` 降序后取 top-`n`；`best_of < n` 或流式且 `best_of>1` 返回 400 |
 | `logprobs` / `logit_bias` | ✅ | completion 用 legacy 数组 `{tokens,token_logprobs,top_logprobs,text_offset}`；prompt 位置（`echo`）不产出 logprob |
@@ -811,10 +818,59 @@ HTTP API **没有任何鉴权**，而绑定地址一旦不是 loopback 就等于
 
 ### 8.6 未提供的端点
 
-`/v1/tokenize`、`/v1/detokenize`、`/v1/audio/*`、`/v1/images/*`、
-`/v1/moderations`、`/v1/files`、`/v1/batches` 均未实现。
+`/v1/detokenize`、`/v1/audio/*`、`/v1/images/*`、
+`/v1/moderations`、`/v1/files`、`/v1/batches` 均未实现。`/tokenize`（别名 `/v1/tokenize`）见 §9。
 
-## 9. C API 面（`--capi-port`）
+## 9. `/tokenize` 与 `/v1/completions` scoring
+
+### 9.1 `POST /tokenize`（别名 `/v1/tokenize`）
+
+请求由 `parse_tokenize_request`（`request.cpp`）解析，响应由 `tokenize_response_json`
+（`response.cpp`）构建：
+
+* 请求：`{"model": <可选, 按 model_id_accepted 校验>, "prompt": "<string 必填>",
+  "add_special_tokens": <bool, 可选, 默认 true>, "return_token_strs": <bool, 可选, 默认 false>}`。
+* 本 tokenizer 从不自动添加 BOS/EOS；prompt 内已有特殊 token 总按 GGUF 词表解析，
+  `add_special_tokens` 仅作兼容接受与类型检查。
+* 响应：`{"count": N, "tokens": [ids...], "max_model_len": max_seq, "token_strs": [...]}`；
+  `token_strs` 仅在 `return_token_strs:true` 时出现，逐 token 为 `token_piece(id)`。
+* 错误：非 JSON/非对象 400；`prompt` 缺失或非字符串 400；未知 `model` 404。
+
+### 9.2 `/v1/completions` 的 `prompt_logprobs` scoring
+
+触发与校验（`parse_prompt_logprob_request`、`completion_zero_max_tokens`，`request.cpp`；
+在 `handle_completion` 中位于普通生成/流式分支之前）：
+
+1. body 含非 null `prompt_logprobs` 时进入 scoring 路径；**没有该字段时既有生成行为完全不变**
+   （包括 `max_tokens:0` 仍按历史规则回退上下文长度）。
+2. 必须非流式（否则 400 `stream is not supported with prompt_logprobs`）、
+   原始 `max_tokens`/`max_completion_tokens` 显式为 0（否则 400
+   `prompt_logprobs requires max_tokens=0`）、`best_of <= n`（否则 400）。
+   `prompt_logprobs` 为整数 0..64（bool true=1/false=0）。
+3. `sched.quiesce(30000)` 停止准入并等所有在途序列退出（超时 503）；RAII guard 保证
+   `unquiesce()`。随后对每个 prompt 调 `engine::score_tokens(tokens, 32, cb)`：该调用持有
+   `engine::mtx`，重置全部引擎状态与块表，使用与 CLI perplexity 相同的逐位置 banded LM-head
+   流式路径（见 [29-bench-score.md](29-bench-score.md) §2.2）。
+4. 每个 prompt 生成 `rows` 长度 = prompt token 数：`rows[0] = null`；row `i>=1` 用位置
+   `i-1` 的 logits 对目标 `prompt_token_ids[i]` 计算 `score::analyze_row`，再由
+   `prompt_logprob_row_json` 构建 `{ "<token id>": {"logprob", "rank", "decoded_token"} }`。
+   target token 永远在 row 中（即使不在 top-N）；另含 top-N（`prompt_logprobs=N`，0 表示只含
+   target）项。非有限或低于 `-9999` 的 logprob 夹到 `-9998`，使 vLLM 形状保持
+   `-9999 < logprob <= 0`。
+5. 每个 `n` choice 输出：`{index, text:"", finish_reason:"length", logprobs:null,
+   prompt_logprobs:[...]}`；`return_token_ids:true` 时加 `prompt_token_ids` 与 `token_ids:[]`；
+   `return_token_strs:true` 时加 `prompt_token_strs`。`echo:true` 时 `text` 仍为 `""`（Giraffe
+   `score-reply` 断言）。
+6. 顶层 `usage` 的 `prompt_tokens` 按 `n` 累加、`completion_tokens=0`、缓存命中 0；`id/object/
+   created/model/system_fingerprint/timings` 由既有响应辅助函数（`with_server_timing`）生成。
+   scoring 失败（如模型 forward 不支持）返回 400 invalid_request_error，不泄漏 500。
+
+`script` 实测：Giraffe `score-reply --preview` 与 live replay（两次重复、`repeats:2`）均
+`outcome: measured`，两次位置得分 `absolute_delta = 0.0`；`/tokenize` 返回 count/tokens/
+token_strs 一致且 token_strs 全非空。`tests/server/test_request_parse.cpp` 与
+`test_response_json.cpp` 覆盖上述纯解析/响应函数并断言无新字段时 `parse_params` 行为不变。
+
+## 10. C API 面（`--capi-port`）
 
 `serve` 还可以开第三个监听面：把 Python 绑定（`python/sycl_infer`）能调用的 C API
 直接暴露给**别的进程**，跑在本 worker 已经加载的模型上。它存在的理由是不重复加载：

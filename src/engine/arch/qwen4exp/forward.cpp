@@ -1845,6 +1845,7 @@ void engine::q4_prefill_common(const std::vector<int> & toks, int slot, int n, i
         pp_g.draft_requested = draft_requested_;
         pp_g.q4_mtp_enabled = q4_mtp_enabled(*this);
         pp_g.verify_on = q4x_.q4_verify_on_;
+        pp_g.scoring = score_active_;
         pp_g.two_gpu = backends_.size() == 2 && dev_kind_.size() >= 2 && dev_kind_[0] == 0
                        && dev_kind_[1] == 0;
         pp_g.has_dnnl = (dnnl_for(0) != nullptr) && (dnnl_for(1) != nullptr);
@@ -2181,7 +2182,7 @@ void engine::q4_prefill_common(const std::vector<int> & toks, int slot, int n, i
             // CH-sized chunks, which made the cache miss almost every real
             // prompt (a 381-token prompt captured nothing at all).
             pc_capture(start + done, full, ((start + done) % CH) == 0, inf, -1);
-            const bool last = (done + full == n);
+            const bool last = (done + full == n) || score_active_;
             q4_forward(2, full, last);
             cap_residual(full, start + done);
             done += full;
@@ -7845,7 +7846,7 @@ void engine::q4_forward_impl(int mode, int n_tok, bool with_head, int pp_stage, 
     // mixer can process that single row instead of all n_tok rows (the head
     // weights output_hc_down/up are globals outside the per-layer int8 store;
     // running their raw GEMV over ~1000 rows cost ~65 ms of a 992-token chunk).
-    const bool head_single = !is_cpu(d0) && mode != 0 && n_tok > 1 && !q4x_.q4_verify_on_;
+    const bool head_single = !score_active_ && !is_cpu(d0) && mode != 0 && n_tok > 1 && !q4x_.q4_verify_on_;
     if (cur_dev != d0) {
         if (head_single) {
             const size_t off = (size_t)(n_tok - 1) * (size_t)hc_dim;
@@ -7920,7 +7921,11 @@ void engine::q4_forward_impl(int mode, int n_tok, bool with_head, int pp_stage, 
     sycl::event htime0, htime1;
     bool head_w4_done = false;
     bool head_split_direct = false;
-    if (mode != 0) {
+    if (score_active_) {
+        // Per-position scoring needs every row's mixed output; the bounded
+        // banded head streams them without materializing the full vocab matrix.
+        score_head_hidden(b0.mixed, n_tok, inf->pos[0]);
+    } else if (mode != 0) {
         // a prefill (mode 1 tail or mode 2 rows) only needs the last token's
         // head; a decode (mode 0) needs one row per sequence below.  The
         // single-row HC head writes its result at b0.mixed row 0.
@@ -8146,7 +8151,7 @@ void engine::q4_forward_impl(int mode, int n_tok, bool with_head, int pp_stage, 
         si::logf("[q4step] n=%d submit=%.2f flush+drain=%.2f total=%.2f cpu=%.2f ms\n", n_tok, t_submit,
                 now_ms() - t_step0 - t_submit, now_ms() - t_step0, cpu_ms);
     }
-    if (head_time && !is_cpu(d0)) {
+    if (head_time && !is_cpu(d0) && !score_active_) {
         try {
             const double hms =
                 (double)(htime1.get_profiling_info<sycl::info::event_profiling::command_end>()

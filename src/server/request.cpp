@@ -21,6 +21,86 @@
 
 namespace si {
 
+bool parse_tokenize_request(const json & body, tokenize_request_body & out, std::string & err) {
+    out = tokenize_request_body{};
+    if (!body.is_object()) {
+        err = "request body must be a JSON object";
+        return false;
+    }
+    if (!body.contains("prompt") || !body["prompt"].is_string()) {
+        err = "'prompt' must be a string";
+        return false;
+    }
+    out.prompt = body["prompt"].get<std::string>();
+    if (body.contains("add_special_tokens") && !body["add_special_tokens"].is_null()) {
+        if (!body["add_special_tokens"].is_boolean()) {
+            err = "'add_special_tokens' must be a boolean";
+            return false;
+        }
+        out.add_special_tokens = body["add_special_tokens"].get<bool>();
+    }
+    if (body.contains("return_token_strs") && !body["return_token_strs"].is_null()) {
+        if (!body["return_token_strs"].is_boolean()) {
+            err = "'return_token_strs' must be a boolean";
+            return false;
+        }
+        out.return_token_strs = body["return_token_strs"].get<bool>();
+    }
+    return true;
+}
+
+bool parse_prompt_logprob_request(const json & body, prompt_logprob_request & out, std::string & err) {
+    out = prompt_logprob_request{};
+    if (!body.is_object() || !body.contains("prompt_logprobs") || body["prompt_logprobs"].is_null()) {
+        return true;
+    }
+    out.present = true;
+    const json & v = body["prompt_logprobs"];
+    long long n = 1;
+    if (v.is_number_integer()) {
+        n = v.get<long long>();
+    } else if (v.is_boolean()) {
+        n = v.get<bool>() ? 1 : 0;
+    } else {
+        err = "'prompt_logprobs' must be an integer";
+        return false;
+    }
+    if (n < 0 || n > 64) {
+        err = "'prompt_logprobs' must be between 0 and 64";
+        return false;
+    }
+    out.top_n = (int)n;
+    if (body.contains("return_token_ids") && !body["return_token_ids"].is_null()) {
+        if (!body["return_token_ids"].is_boolean()) {
+            err = "'return_token_ids' must be a boolean";
+            return false;
+        }
+        out.return_token_ids = body["return_token_ids"].get<bool>();
+    }
+    if (body.contains("return_token_strs") && !body["return_token_strs"].is_null()) {
+        if (!body["return_token_strs"].is_boolean()) {
+            err = "'return_token_strs' must be a boolean";
+            return false;
+        }
+        out.return_token_strs = body["return_token_strs"].get<bool>();
+    }
+    return true;
+}
+
+bool completion_zero_max_tokens(const json & body) {
+    if (!body.is_object()) {
+        return false;
+    }
+    if (body.contains("max_tokens")) {
+        return body["max_tokens"].is_number_integer() && body["max_tokens"].get<long long>() == 0;
+    }
+    if (body.contains("max_completion_tokens")) {
+        return body["max_completion_tokens"].is_number_integer() &&
+               body["max_completion_tokens"].get<long long>() == 0;
+    }
+    return false;
+}
+
 gen_params parse_params(const json & body, int default_max_tokens) {
     gen_params gp;
     auto getf = [&](const char * k, float d) {

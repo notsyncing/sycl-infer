@@ -22,6 +22,7 @@ struct arch_ops_registry {
     static void q4_prefill_mm(engine &, const mm_prompt &, int);
     static void q4_decode_batch(engine &, const int32_t *, const int32_t *, const int32_t *, int);
     static std::vector<float> q4_run_head(engine &);
+    static void q4_score_prefill(engine &, const std::vector<int> &);
     static size_t q4_pc_extra_floats(engine &, int);
     static void q4_pc_serialize(engine &, float *, int, int);
     static void q4_pc_deserialize(engine &, const float *, int, int);

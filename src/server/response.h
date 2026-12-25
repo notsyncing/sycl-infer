@@ -73,6 +73,23 @@ json chat_logprobs_json(const std::vector<lp_fragment> & es, const tokenizer & t
 // completions `logprobs`: legacy parallel arrays over the generated tokens.
 json completion_logprobs_json(const std::vector<sequence::token_out> & toks, const tokenizer & tk);
 
+// ---- prompt scoring / tokenize response shapes -----------------------------
+struct prompt_logprob_entry {
+    int id = -1;
+    double logprob = 0.0;
+    int rank = 0;
+};
+// One `prompt_logprobs` row: a JSON object keyed by token id string.  The
+// target token is always present with its own logprob/rank; `top` are the
+// highest-logprob alternatives (rank 1-based).  Non-finite/very low logprobs
+// are clamped to -9998 so the vLLM-shaped value stays finite in (-9999, 0].
+json prompt_logprob_row_json(int target_id, double target_logprob, int target_rank,
+                             const std::vector<prompt_logprob_entry> & top, const tokenizer * tk = nullptr);
+// `/tokenize` response: count, tokens, max_model_len (+ token_strs when
+// requested).
+json tokenize_response_json(const std::vector<int> & ids, const std::vector<std::string> * pieces,
+                            int max_model_len);
+
 // `usage`, including the prefix-cache hit/miss counts in both the OpenAI
 // `prompt_tokens_details` form and the DeepSeek-style top-level pair.
 json usage_json(long long prompt, long long completion, long long reasoning, long long cached);

@@ -41,6 +41,7 @@ const arch_ops kArchOps[] = {
         .prefill_mm = &arch_ops_registry::q4_prefill_mm,
         .decode_batch = &arch_ops_registry::q4_decode_batch,
         .run_head = &arch_ops_registry::q4_run_head,
+        .score_prefill = &arch_ops_registry::q4_score_prefill,
         .pc_extra_floats = &arch_ops_registry::q4_pc_extra_floats,
         .pc_serialize = &arch_ops_registry::q4_pc_serialize,
         .pc_deserialize = &arch_ops_registry::q4_pc_deserialize,

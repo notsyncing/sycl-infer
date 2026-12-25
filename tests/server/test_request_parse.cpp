@@ -359,8 +359,41 @@ static void test_model_id() {
     check(!si::model_id_accepted("gpt-3.5-turbo", "Qwen3.5-0.8B", "sycl-infer"), "an unknown model is rejected");
 }
 
+static void test_tokenize_and_prompt_logprobs() {
+    printf("tokenize / prompt_logprobs request parsing\n");
+    si::tokenize_request_body tr;
+    std::string err;
+    check(si::parse_tokenize_request(J(R"({"model":"m","prompt":"hi","add_special_tokens":false,"return_token_strs":true})"),
+                                     tr, err),
+          "tokenize request parses");
+    check(tr.prompt == "hi" && !tr.add_special_tokens && tr.return_token_strs, "tokenize fields");
+    check(!si::parse_tokenize_request(J(R"({"prompt":5})"), tr, err), "non-string prompt rejected");
+    check(!si::parse_tokenize_request(J(R"({})"), tr, err), "missing prompt rejected");
+
+    si::prompt_logprob_request plp;
+    err.clear();
+    check(si::parse_prompt_logprob_request(J("{}"), plp, err) && !plp.present, "absent prompt_logprobs");
+    check(si::parse_prompt_logprob_request(J(R"({"prompt_logprobs":1,"return_token_ids":true,"return_token_strs":true})"),
+                                           plp, err),
+          "prompt_logprobs request parses");
+    check(plp.present && plp.top_n == 1 && plp.return_token_ids && plp.return_token_strs, "prompt_logprobs fields");
+    check(!si::parse_prompt_logprob_request(J(R"({"prompt_logprobs":-1})"), plp, err), "negative N rejected");
+    check(!si::parse_prompt_logprob_request(J(R"({"prompt_logprobs":65})"), plp, err), "N > 64 rejected");
+    check(si::parse_prompt_logprob_request(J(R"({"prompt_logprobs":0})"), plp, err) && plp.top_n == 0,
+          "zero N allowed (target only)");
+
+    check(si::completion_zero_max_tokens(J(R"({"max_tokens":0})")), "max_tokens 0 detected");
+    check(si::completion_zero_max_tokens(J(R"({"max_completion_tokens":0})")), "max_completion_tokens 0 detected");
+    check(!si::completion_zero_max_tokens(J(R"({"max_tokens":5})")), "max_tokens 5 is not zero");
+    check(!si::completion_zero_max_tokens(J("{}")), "absent max_tokens is not zero");
+    // The legacy parser still treats <= 0 as "use the default" when no scoring
+    // path took the request: existing server behavior is unchanged.
+    check(si::parse_params(J(R"({"max_tokens":0})")).max_tokens == 256, "generation parse_params unchanged");
+}
+
 int main() {
     test_params();
+    test_tokenize_and_prompt_logprobs();
     test_counts();
     test_stop_and_thinking();
     test_tools();

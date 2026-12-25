@@ -88,6 +88,12 @@ struct arch_ops {
     void (*prefill_mm)(engine &, const mm_prompt &, int slot) = nullptr;
     void (*decode_batch)(engine &, const int32_t *, const int32_t *, const int32_t *, int n_rows) = nullptr;
     std::vector<float> (*run_head)(engine &) = nullptr;
+    // Model-owned per-position logprob scoring.  The hook runs the forward over
+    // the whole token window with engine::score_active_ set so its head path
+    // streams every row through engine::score_head_hidden().  Null on a
+    // model-owned forward means scoring is unsupported (the generic plan keeps
+    // no row here and is handled by engine::score_tokens directly).
+    void (*score_prefill)(engine &, const std::vector<int> &) = nullptr;
 
     // ---- prefix-cache checkpoint extras -----------------------------------
     // The generic checkpoint pool carries only the GDN/conv state; a forward

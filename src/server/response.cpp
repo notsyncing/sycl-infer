@@ -8,6 +8,7 @@
 #include "tokenizer.h"
 
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <memory>
@@ -141,6 +142,59 @@ json chat_logprobs_json(const std::vector<lp_fragment> & es, const tokenizer & t
             {{"token", e.text}, {"logprob", e.logprob}, {"bytes", bytes_json(e.text)}, {"top_logprobs", tops}});
     }
     return {{"content", content}, {"refusal", nullptr}};
+}
+
+json tokenize_response_json(const std::vector<int> & ids, const std::vector<std::string> * pieces,
+                            int max_model_len) {
+    json j;
+    j["count"] = (int)ids.size();
+    j["tokens"] = ids;
+    j["max_model_len"] = max_model_len;
+    if (pieces) {
+        j["token_strs"] = *pieces;
+    }
+    return j;
+}
+
+static double clamp_prompt_logprob(double lp) {
+    if (!std::isfinite(lp) || lp < -9998.0) {
+        return -9998.0;
+    }
+    if (lp > 0.0) {
+        return 0.0;
+    }
+    return lp;
+}
+
+json prompt_logprob_row_json(int target_id, double target_logprob, int target_rank,
+                             const std::vector<prompt_logprob_entry> & top, const tokenizer * tk) {
+    json row = json::object();
+    auto add = [&](int id, double lp, int rank) {
+        if (id < 0) {
+            return;
+        }
+        json e;
+        e["logprob"] = clamp_prompt_logprob(lp);
+        e["rank"] = rank;
+        if (tk) {
+            e["decoded_token"] = tk->token_piece(id);
+        }
+        row[std::to_string(id)] = std::move(e);
+    };
+    bool target_added = false;
+    for (size_t i = 0; i < top.size(); i++) {
+        const prompt_logprob_entry & e = top[i];
+        if (e.id == target_id) {
+            add(e.id, e.logprob, e.rank > 0 ? e.rank : (int)i + 1);
+            target_added = true;
+        } else {
+            add(e.id, e.logprob, e.rank > 0 ? e.rank : (int)i + 1);
+        }
+    }
+    if (!target_added) {
+        add(target_id, target_logprob, target_rank > 0 ? target_rank : 1);
+    }
+    return row;
 }
 
 json completion_logprobs_json(const std::vector<sequence::token_out> & toks, const tokenizer & tk) {

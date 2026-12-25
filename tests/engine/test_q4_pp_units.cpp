@@ -167,6 +167,12 @@ int main() {
     }
     {
         gate_input g = good_gate();
+        g.scoring = true;
+        expect_reason(policy::force, g, 3508, reason::scoring);
+        expect_reason(policy::auto_on, g, 3508, reason::scoring);
+    }
+    {
+        gate_input g = good_gate();
         g.has_dnnl = false;
         expect_reason(policy::force, g, 3508, reason::dnnl_missing);
         g = good_gate();

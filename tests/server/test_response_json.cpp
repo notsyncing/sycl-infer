@@ -186,8 +186,35 @@ static void test_misc() {
     check(b2 == a + 1, "ids increase by one");
 }
 
+static void test_prompt_logprob_json() {
+    printf("tokenize / prompt_logprobs response JSON\n");
+    const std::vector<int> ids = {10, 11, 12};
+    const std::vector<std::string> pieces = {"a", "b", "c"};
+    const json tr = si::tokenize_response_json(ids, &pieces, 4096);
+    check(tr["count"] == 3 && tr["tokens"].size() == 3 && tr["max_model_len"] == 4096, "tokenize response fields");
+    check(tr["token_strs"].size() == 3 && tr["token_strs"][1] == "b", "token_strs present when requested");
+    const json tr2 = si::tokenize_response_json(ids, nullptr, 4096);
+    check(!tr2.contains("token_strs"), "token_strs omitted when not requested");
+
+    std::vector<si::prompt_logprob_entry> top = {{7, -0.25, 1}, {8, -1.5, 2}};
+    const json row = si::prompt_logprob_row_json(9, -3.0, 4, top, nullptr);
+    check(row.contains("7") && row.contains("8") && row.contains("9"), "top and target entries present");
+    check(std::fabs(row["7"]["logprob"].get<double>() + 0.25) < 1e-12, "top logprob");
+    check(row["7"]["rank"] == 1 && row["8"]["rank"] == 2 && row["9"]["rank"] == 4, "ranks carried");
+    check(row["9"]["logprob"].get<double>() == -3.0, "target outside top-k still included");
+    check(!row["9"].contains("decoded_token"), "no decoded_token without tokenizer");
+
+    std::vector<si::prompt_logprob_entry> with_target = {{9, -3.0, 1}, {7, -4.0, 2}};
+    const json row2 = si::prompt_logprob_row_json(9, -3.0, 1, with_target, nullptr);
+    check(row2.size() == 2, "target already in top is not duplicated");
+
+    const json clamped = si::prompt_logprob_row_json(1, -1e300, 1, {}, nullptr);
+    check(clamped["1"]["logprob"].get<double>() == -9998.0, "non-finite/low logprob clamped to -9998");
+}
+
 int main() {
     test_usage();
+    test_prompt_logprob_json();
     test_message();
     test_delta();
     test_lp_tracker();

@@ -54,6 +54,7 @@
 #include "scheduler.h"
 #include "vision.h"
 #include "common/env.h"
+#include "common/score_math.h"
 
 using json = nlohmann::json;
 
@@ -933,6 +934,37 @@ int serve(engine & e, const server_config & cfg) {
         res.set_content("{\"status\":\"ok\"}", "application/json");
     });
 
+    auto handle_tokenize = [&](const httplib::Request & req, httplib::Response & res) {
+        cors(res);
+        json body;
+        try {
+            body = json::parse(req.body);
+        } catch (...) {
+            bad_request(res, "invalid json", "invalid_request_error");
+            return;
+        }
+        if (reject_model(body, res)) {
+            return;
+        }
+        tokenize_request_body tr;
+        std::string err;
+        if (!parse_tokenize_request(body, tr, err)) {
+            bad_request(res, err, "invalid_request_error");
+            return;
+        }
+        const std::vector<int> ids = e.tk.encode(tr.prompt, /*parse_special=*/true);
+        std::vector<std::string> pieces;
+        if (tr.return_token_strs) {
+            pieces.reserve(ids.size());
+            for (int id : ids) {
+                pieces.push_back(e.tk.token_piece(id));
+            }
+        }
+        set_json(res, 200, tokenize_response_json(ids, tr.return_token_strs ? &pieces : nullptr, e.max_seq));
+    };
+    srv.Post("/tokenize", handle_tokenize);
+    srv.Post("/v1/tokenize", handle_tokenize);
+
     // Model discovery stays models-only.  The pipeline table is a separate
     // endpoint; a pipeline id must never appear here or become a model alias.
     pipeline_http_config pcfg;
@@ -1275,6 +1307,120 @@ int serve(engine & e, const server_config & cfg) {
         const long long jobs = (long long)cp.tokens.size() * (long long)std::max(n, best_of);
         if (jobs > kMaxJobs) {
             bad_request(res, "prompt count * n (or best_of) exceeds the server limit", "invalid_request_error");
+            return;
+        }
+
+        prompt_logprob_request plp;
+        {
+            std::string plp_err;
+            if (!parse_prompt_logprob_request(body, plp, plp_err)) {
+                bad_request(res, plp_err, "invalid_request_error");
+                return;
+            }
+        }
+        if (plp.present) {
+            // vLLM score-reply contract: prompt logprobs are a prompt-only
+            // request (max_tokens=0, non-stream).  The engine's scoring path
+            // needs the whole engine state for a deterministic reset, so the
+            // scheduler is closed and drained for the duration of each prompt.
+            if (stream) {
+                bad_request(res, "stream is not supported with prompt_logprobs", "invalid_request_error");
+                return;
+            }
+            if (!completion_zero_max_tokens(body)) {
+                bad_request(res, "prompt_logprobs requires max_tokens=0", "invalid_request_error");
+                return;
+            }
+            if (best_of > n) {
+                bad_request(res, "best_of is not supported with prompt_logprobs", "invalid_request_error");
+                return;
+            }
+            if (!sched.quiesce(30000)) {
+                set_json(res, 503,
+                         {{"error", {{"message", "worker busy: cannot score prompt_logprobs while requests are active"},
+                                     {"type", "server_error"}}}});
+                return;
+            }
+            struct quiesce_guard {
+                scheduler & s;
+                ~quiesce_guard() {
+                    s.unquiesce();
+                }
+            } qguard{sched};
+            json choices = json::array();
+            long long pu = 0, cu = 0, ca = 0;
+            double pf_ms_total = 0.0;
+            int index = 0;
+            try {
+                for (const std::vector<int> & ptoks : cp.tokens) {
+                    const int L = (int)ptoks.size();
+                    const int vocab = e.m.hp.n_vocab;
+                    std::vector<json> rows((size_t)L, json(nullptr));
+                    const auto t0 = std::chrono::steady_clock::now();
+                    e.score_tokens(ptoks, 32, [&](int pos0, int nrows, const float * logits, int v) {
+                        if (v != vocab) {
+                            throw std::runtime_error("prompt_logprobs: vocab mismatch");
+                        }
+                        for (int r = 0; r < nrows; r++) {
+                            const int p = pos0 + r;
+                            if (p + 1 >= L) {
+                                continue;
+                            }
+                            const int target = ptoks[(size_t)p + 1];
+                            const score::row_stats st =
+                                score::analyze_row(logits + (size_t)r * (size_t)vocab, vocab, target, plp.top_n);
+                            if (!std::isfinite(st.target_logprob)) {
+                                throw std::runtime_error("prompt_logprobs: non-finite target logprob");
+                            }
+                            std::vector<prompt_logprob_entry> top;
+                            top.reserve(st.topk.size());
+                            for (size_t i = 0; i < st.topk.size(); i++) {
+                                top.push_back({st.topk[i].id, st.topk[i].logprob, (int)i + 1});
+                            }
+                            rows[(size_t)p + 1] = prompt_logprob_row_json(
+                                target, st.target_logprob, st.target_rank, top, &e.tk);
+                        }
+                    });
+                    pf_ms_total +=
+                        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                    for (int j = 0; j < n; j++) {
+                        json choice = {{"index", index++},
+                                       {"text", ""},
+                                       {"finish_reason", "length"},
+                                       {"logprobs", nullptr}};
+                        json row_arr = json::array();
+                        for (const json & r : rows) {
+                            row_arr.push_back(r);
+                        }
+                        choice["prompt_logprobs"] = std::move(row_arr);
+                        if (plp.return_token_ids) {
+                            choice["prompt_token_ids"] = ptoks;
+                            choice["token_ids"] = json::array();
+                        }
+                        if (plp.return_token_strs) {
+                            std::vector<std::string> strs;
+                            strs.reserve(ptoks.size());
+                            for (int id : ptoks) {
+                                strs.push_back(e.tk.token_piece(id));
+                            }
+                            choice["prompt_token_strs"] = std::move(strs);
+                        }
+                        choices.push_back(std::move(choice));
+                        pu += L;
+                    }
+                }
+            } catch (const std::exception & ex) {
+                bad_request(res, ex.what(), "invalid_request_error");
+                return;
+            }
+            set_json(res, 200,
+                     with_server_timing({{"id", id},
+                                         {"object", "text_completion"},
+                                         {"created", created},
+                                         {"model", model},
+                                         {"choices", choices},
+                                         {"usage", usage_json(pu, cu, 0, ca)}},
+                                        pf_ms_total, pu, ca));
             return;
         }
 

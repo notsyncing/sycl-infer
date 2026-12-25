@@ -50,6 +50,7 @@ enum class reason {
     pc_grid,
     no_chunks,
     short_prompt,
+    scoring,
 };
 
 inline const char * reason_str(reason r) {
@@ -76,6 +77,7 @@ inline const char * reason_str(reason r) {
     case reason::pc_grid: return "pc-chunk-grid-mismatch";
     case reason::no_chunks: return "no-full-row-chunks";
     case reason::short_prompt: return "short-prompt-auto";
+    case reason::scoring: return "scoring-serial";
     }
     return "unknown";
 }
@@ -184,6 +186,7 @@ struct gate_input {
     int pc_grid = 0;
     int pp_chunk = 0;
     int R = 0;
+    bool scoring = false;
 };
 
 struct gate_result {
@@ -217,6 +220,9 @@ inline gate_result evaluate(policy pol, const gate_input & g, int n, int kMaxT) 
     (void)g.q4_mtp_enabled;
     if (g.verify_on) {
         return {false, reason::verify_active};
+    }
+    if (g.scoring) {
+        return {false, reason::scoring};
     }
     if (!g.has_dnnl) {
         return {false, reason::dnnl_missing};

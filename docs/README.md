@@ -40,8 +40,9 @@
 | 25 | [design/24-arch-modules.md](design/24-arch-modules.md) | **架构模块契约**：`src/model/`（文件是什么）与 `src/engine/`（怎么运行）的分层、每架构两层的目录、`kLoaders[]`/`kArchOps[]` 注册表、`arch_hparams`/`arch_layer`/`arch_model_extras` 数据模型、`model_profile` 与 `arch_ops` 的分工、新增 generic-plan / model-owned 架构的步骤，以及边界门禁与 `test_arch_ops` |
 | 26 | [design/25-embeddings.md](design/25-embeddings.md) | **Embedding 模型（GGUF BERT / BGE-M3）**：独立的 SentencePiece tokenizer、GGUF→ONNX 图构建、CPU/GPU/NPU 三后端执行、CLS/mean 池化与 L2 归一化；`/v1/embeddings`、`embed` CLI、`syi_model_embed`，以及 NPU 的 opset1 限制与不变量 |
 | 27 | [design/26-research.md](design/26-research.md) | **Research-only FFN C API**：`sycl_infer_research.h` 与 `research/` 的激活捕获 / top-K pattern / 0-1 相似度三层接口；刻意独立于推理 ABI |
-| 28 | [PERFORMANCE.md](PERFORMANCE.md) | **实测性能表**：prefill / decode 按上下文深度与 batch size 的吞吐，按模型、按投机解码路径；每个数字都带硬件、构建、harness 与复现命令 |
-| 29 | [hardware/arc-a770.md](hardware/arc-a770.md) | **Intel Arc A770（DG2 / Xe-HPG）硬件与调优指南**：架构、缓存/带宽、双卡拓扑、LLM roofline、qwen4exp/MTP/长上下文实测经验、死胡同与 checklist（区分文章事实与仓库实测） |
+| 28 | [design/29-bench-score.md](design/29-bench-score.md) | **Bench CLI、Perplexity/Score 与 HTTP score 契约**：`bench`（pp/tg 深度矩阵、PC cold/warm、并发 N、JSON/表格/元数据）、`perplexity`/`ppl`/`score`（窗口/NLL/PPL/BPB、banded LM-head 流式 logprob、dump/reference 对比 KL/JS/flips/margin 桶）、`/tokenize` 与 `/v1/completions` `prompt_logprobs` |
+| 29 | [PERFORMANCE.md](PERFORMANCE.md) | **实测性能表**：prefill / decode 按上下文深度与 batch size 的吞吐，按模型、按投机解码路径；每个数字都带硬件、构建、harness 与复现命令 |
+| 30 | [hardware/arc-a770.md](hardware/arc-a770.md) | **Intel Arc A770（DG2 / Xe-HPG）硬件与调优指南**：架构、缓存/带宽、双卡拓扑、LLM roofline、qwen4exp/MTP/长上下文实测经验、死胡同与 checklist（区分文章事实与仓库实测） |
 
 面向使用者的说明：
 
@@ -67,6 +68,7 @@
 * 想动 DFlash2 块草稿器（卷积下标、RoPE 宽度、lattice、top-k）→ [design/14-dflash2.md](design/14-dflash2.md)
 * 想动 MoE / 专家切分 / 三级专家缓存 → [design/15-moe-ncmoe.md](design/15-moe-ncmoe.md)
 * 想跑 Qwen3.8-Flash-Next（104 GiB、split GGUF、HC/PLE/QSA、512 专家）→ [design/18-qwen4exp.md](design/18-qwen4exp.md)
+* 想跑基准测试（`bench`）或语料 PPL/score 对比（`perplexity`/`ppl`/`score`、`/tokenize`、`prompt_logprobs`）→ [design/29-bench-score.md](design/29-bench-score.md)
 * 想跑 MinerU2.5 / Qwen2-VL 文档抽取 → [design/21-mineru-qwen2vl.md](design/21-mineru-qwen2vl.md)；当前形态是独立二进制 `sycl-infer-mineru`（`tools/mineru/`）
 * 想在客户端做 MinerU 两步抽取 → 用 qwen2vl 的图片 `/v1/chat/completions`；服务端不内置 MinerU pipeline
 * 想把引擎嵌进自己的 C/C++ 程序、做自动 batching 的批量推理 → [design/19-c-api.md](design/19-c-api.md)、[guides/c-api.md](guides/c-api.md)

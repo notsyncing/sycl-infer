@@ -80,6 +80,34 @@ std::vector<chat_msg> parse_messages(const json & body, std::vector<media_part> 
 // An absent/empty model is accepted: the caller gets the only model.
 bool model_id_accepted(const std::string & requested, const std::string & model_id, const std::string & fallback);
 
+// POST /tokenize request (vLLM-like).  `prompt` must be a string;
+// `add_special_tokens` is accepted for compatibility (this tokenizer never
+// adds automatic BOS/EOS tokens; special tokens present in the text are always
+// parsed) and `return_token_strs` enables the `token_strs` array.
+struct tokenize_request_body {
+    std::string prompt;
+    bool add_special_tokens = true;
+    bool return_token_strs = false;
+};
+bool parse_tokenize_request(const json & body, tokenize_request_body & out, std::string & err);
+
+// `/v1/completions` prompt_logprobs scoring fields.  `present` is false when
+// the request did not name the field (all existing completion behavior is then
+// unchanged).  `top_n` is the number of top alternatives per prompt position
+// (0..64); the target prompt token is always included in its row.
+struct prompt_logprob_request {
+    bool present = false;
+    int top_n = 1;
+    bool return_token_ids = false;
+    bool return_token_strs = false;
+};
+bool parse_prompt_logprob_request(const json & body, prompt_logprob_request & out, std::string & err);
+
+// True when the body explicitly requested zero generated tokens (max_tokens or
+// max_completion_tokens == 0).  The scoring path requires this; the ordinary
+// generation parser keeps its historical <=0 -> default behavior.
+bool completion_zero_max_tokens(const json & body);
+
 // The completions `prompt` in any of its four shapes.
 struct completion_prompts {
     std::vector<std::vector<int>> tokens;

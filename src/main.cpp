@@ -24,6 +24,9 @@
 #include "server.h"
 #include "vision.h"
 #include "common/env.h"
+#include "cli/bench.h"
+#include "cli/perplexity.h"
+#include "json_util.h"
 
 using namespace si;
 
@@ -61,8 +64,11 @@ static void usage(const char * prog) {
             "  gen                          generate once from --prompt\n"
             "  embed                        embed text(s) from --prompt (GGUF BERT encoder,\n"
             "                               e.g. BGE-M3; also selected automatically for serve)\n"
+            "  bench                        deterministic direct-engine benchmark (pp/tg at\n"
+            "                               context depths, PC cold/warm, concurrent batch)\n"
+            "  perplexity                   corpus NLL/PPL/BPB scoring (aliases: ppl, score)\n"
             "\n"
-            "common (both commands):\n"
+            "common (all commands):\n"
             "  --model <gguf>               model path (default: %s)\n"
             "  --device cpu|gpu|auto|npu    compute backend (default auto = PF_DEVICE,\n"
             "                               else gpu); npu is for embedding models\n"
@@ -194,7 +200,8 @@ static void usage(const char * prog) {
             "  --audio <file>               attach audio (repeatable; needs --audio-mmproj)\n"
             "  --max-video-frames N         frames sampled from each video (default 16)\n"
             "  --max-video-side N           video frames above this side are rejected (default 768)\n"
-            "  --max-tokens N               generation limit (default 256)\n"
+            "  --max-tokens N               generation limit (default 256); for perplexity it\n"
+            "                               truncates each document (0/unset = unlimited)\n"
             "  --temp T                     sampling temperature (default: the model profile's\n"
             "                               preset for this mode - thinking vs instruct)\n"
             "  --repeat-penalty P           repetition penalty (1.0 = off; 1.1-1.3 breaks greedy loops)\n"
@@ -207,6 +214,31 @@ static void usage(const char * prog) {
             "  --json-schema FILE           constrain the reply to this JSON Schema\n"
             "                               (guided decoding; forces thinking off)\n"
             "  --json-object                constrain the reply to any JSON object\n"
+            "\n"
+            "bench:\n"
+            "  --json                       machine-readable JSON on stdout (logs stay stderr)\n"
+            "  --pp N[,N...]                prefill token counts (default 512)\n"
+            "  --tg N[,N...]                decode steps per depth cell (default 128)\n"
+            "  --depths D[,D...]            context depths for decode cells (default 512;\n"
+            "                               aliases: --depth)\n"
+            "  --batch N[,N...]             concurrent decode rows N (default 1; alias:\n"
+            "                               --concurrency)\n"
+            "  --sweep                      preset matrix: pp 512, tg 128, depths\n"
+            "                               512,4096,16384,65536,131072, batch 1..32\n"
+            "  --reps N / --warmup N        measured reps / uncounted warmup runs (3 / 1)\n"
+            "  --prefix-cache on|off        override PC policy for the process (alias --pc)\n"
+            "                               (cold and warm cells are reported separately)\n"
+            "\n"
+            "perplexity (aliases: ppl, score):\n"
+            "  --corpus <file>              plain text (blank-line paragraphs) or .jsonl docs\n"
+            "                               (text/category/id); repeatable\n"
+            "  --ctx N                      engine max sequence length and window size\n"
+            "  --chunk-rows N               LM-head scoring band rows, 1..64 (default 32)\n"
+            "  --max-tokens N               truncate each document token list (0 = unlimited)\n"
+            "  --topk N                     top-k entries stored/reported (default 20, 0..64)\n"
+            "  --dump-logp <file>           JSONL per-position token id + target logprob (+top-k)\n"
+            "  --dump-topk <file>           JSONL top-k/all-position dump usable as --reference\n"
+            "  --reference <file>           candidate-vs-reference comparison dump\n"
             "\n"
             "prefix cache (three LRU tiers; lookups promote, evictions demote\n"
             "VRAM -> RAM -> disk -> dropped):\n"
@@ -268,8 +300,10 @@ int main(int argc, char ** argv) {
     std::string device_str = "auto"; // --device, kept as text for the NPU embedding path
     int embed_max_seq = 512;         // --embed-max-seq: fixed axis of the encoder graph
     int ctx = 0; // 0 = auto (kDefaultCtx)
+    bool ctx_explicit = false;
     if (const char * e = si::env::str("PF_CTX")) {
         ctx = atoi(e);
+        ctx_explicit = ctx > 0;
     }
     bool ctx_full = false;   // --ctx full: read the maximum from the GGUF
     int blocks = 0;          // KV blocks committed at startup; 0 = auto
@@ -279,6 +313,7 @@ int main(int argc, char ** argv) {
         kv_cap_mb = atoi(e);
     }
     int max_slots = 16;       // --max-slots: concurrent sequences (recurrent state)
+    bool max_slots_explicit = si::env::str("PF_MAX_SLOTS") != nullptr;
     int moe_resident = 0;      // --moe-resident: experts kept on the device per layer
     size_t moe_vram_mb = 0;     // --moe-vram-mb: device budget for the expert bank
     size_t engram_ram_mb = engine_config::kEngramRamAuto; // --engram-ram-mb: 0 = off, unset = profile default
@@ -292,6 +327,7 @@ int main(int argc, char ** argv) {
         max_slots = atoi(e);
     }
     int max_tokens = 256;
+    bool max_tokens_set = false;
     std::string json_schema_path; // --json-schema: guided decoding
     bool json_object_mode = false; // --json-object
     float temp = 0.7f;
@@ -335,6 +371,17 @@ int main(int argc, char ** argv) {
     int mtp_k = -1;             // -1 absent, -2 requested without N (profile default), >=0 explicit N
     std::string cmd;
     bool bad_arg = false;
+    // bench / perplexity options
+    bool opt_json = false;
+    bool opt_sweep = false;
+    std::string pp_text, tg_text, depths_text, batch_text;
+    int opt_reps = 3;
+    int opt_warmup = 1;
+    int pc_override = -1;
+    std::vector<std::string> corpora;
+    int chunk_rows = 32;
+    int score_topk = 20;
+    std::string dump_logp, dump_topk, reference;
 
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
@@ -354,6 +401,7 @@ int main(int argc, char ** argv) {
             prompt = next();
         } else if (a == "--ctx") {
             std::string v = next();
+            ctx_explicit = true;
             if (v == "full") {
                 ctx_full = true;
             } else {
@@ -389,6 +437,45 @@ int main(int argc, char ** argv) {
             json_object_mode = true;
         } else if (a == "--max-tokens") {
             max_tokens = atoi(next().c_str());
+            max_tokens_set = true;
+        } else if (a == "--json") {
+            opt_json = true;
+        } else if (a == "--pp") {
+            pp_text = next();
+        } else if (a == "--tg") {
+            tg_text = next();
+        } else if (a == "--depths" || a == "--depth") {
+            depths_text = next();
+        } else if (a == "--batch" || a == "--concurrency") {
+            batch_text = next();
+        } else if (a == "--sweep") {
+            opt_sweep = true;
+        } else if (a == "--reps") {
+            opt_reps = atoi(next().c_str());
+        } else if (a == "--warmup") {
+            opt_warmup = atoi(next().c_str());
+        } else if (a == "--prefix-cache" || a == "--pc") {
+            const std::string v = next();
+            if (v == "on" || v == "1") {
+                pc_override = 1;
+            } else if (v == "off" || v == "0") {
+                pc_override = 0;
+            } else {
+                si::logf("error: %s expects on|off\n", a.c_str());
+                return 1;
+            }
+        } else if (a == "--corpus") {
+            corpora.push_back(next());
+        } else if (a == "--chunk-rows") {
+            chunk_rows = atoi(next().c_str());
+        } else if (a == "--topk" || a == "--dump-topk-n") {
+            score_topk = atoi(next().c_str());
+        } else if (a == "--dump-logp") {
+            dump_logp = next();
+        } else if (a == "--dump-topk" || a == "--dump-topk-file") {
+            dump_topk = next();
+        } else if (a == "--reference") {
+            reference = next();
         } else if (a == "--temp") {
             temp = (float)atof(next().c_str());
             sampling_set |= kSampTemperature;
@@ -521,6 +608,7 @@ int main(int argc, char ** argv) {
             // is the cheapest context headroom there is.  The server never hands
             // out a slot index above it.
             max_slots = std::atoi(next().c_str());
+            max_slots_explicit = true;
         } else if (a == "--yarn") {
             yarn = true;
         } else if (a == "--yarn-orig-ctx") {
@@ -572,6 +660,83 @@ int main(int argc, char ** argv) {
         usage(argv[0]);
         return 1;
     }
+    if (cmd == "ppl" || cmd == "score") {
+        cmd = "perplexity";
+    }
+
+    bench_options bench_opt;
+    perplexity_options ppl_opt;
+    bool bench_auto_ctx = false;
+    if (cmd == "bench") {
+        bench_opt.json = opt_json;
+        bench_opt.sweep = opt_sweep;
+        bench_opt.reps = opt_reps;
+        bench_opt.warmup = opt_warmup;
+        if (opt_sweep) {
+            bench_opt.pp = {512};
+            bench_opt.tg = {128};
+            bench_opt.depths = {512, 4096, 16384, 65536, 131072};
+            bench_opt.batch = {1, 2, 4, 8, 16, 32};
+        }
+        auto parse_bad = [&](const std::string & err) {
+            if (opt_json) {
+                printf("%s\n", dump_json({{"schema", "sycl-infer-bench-v1"},
+                                          {"error", {{"message", err}, {"type", "invalid_config"}}}})
+                                         .c_str());
+            }
+            si::logf("error: %s\n", err.c_str());
+            return 1;
+        };
+        std::string lerr;
+        if (!pp_text.empty() && !parse_int_list(pp_text, bench_opt.pp, lerr)) {
+            return parse_bad("--pp: " + lerr);
+        }
+        if (!tg_text.empty() && !parse_int_list(tg_text, bench_opt.tg, lerr)) {
+            return parse_bad("--tg: " + lerr);
+        }
+        if (!depths_text.empty() && !parse_int_list(depths_text, bench_opt.depths, lerr)) {
+            return parse_bad("--depths: " + lerr);
+        }
+        if (!batch_text.empty() && !parse_int_list(batch_text, bench_opt.batch, lerr)) {
+            return parse_bad("--batch: " + lerr);
+        }
+        if (opt_reps < 1) {
+            return parse_bad("--reps must be >= 1");
+        }
+        if (opt_warmup < 0) {
+            return parse_bad("--warmup must be >= 0");
+        }
+        const int req = bench_required_seq(bench_opt, lerr);
+        if (!lerr.empty()) {
+            return parse_bad(lerr);
+        }
+        if (!ctx_full) {
+            if (!ctx_explicit) {
+                ctx = req;
+                bench_auto_ctx = true;
+            } else if (ctx < req) {
+                return parse_bad("requested cells need sequence length " + std::to_string(req) +
+                                 " but --ctx is " + std::to_string(ctx));
+            }
+        }
+        if (!max_slots_explicit) {
+            const int max_batch = *std::max_element(bench_opt.batch.begin(), bench_opt.batch.end());
+            max_slots = std::max(max_slots, std::min(max_batch, kMaxB));
+        }
+    } else if (cmd == "perplexity") {
+        ppl_opt.json = opt_json;
+        ppl_opt.corpora = corpora;
+        ppl_opt.chunk_rows = chunk_rows;
+        ppl_opt.topk = score_topk;
+        ppl_opt.max_tokens = max_tokens_set ? max_tokens : 0;
+        ppl_opt.dump_logp = dump_logp;
+        ppl_opt.dump_topk = dump_topk;
+        ppl_opt.reference = reference;
+        if (ppl_opt.max_tokens < 0) {
+            si::logf("error: --max-tokens must be >= 0 for perplexity\n");
+            return 1;
+        }
+    }
 
     if (ctx_full) {
         try {
@@ -600,7 +765,7 @@ int main(int argc, char ** argv) {
         // sizing (max(512, ceil(ctx/32))), an explicit --blocks is honored as
         // the initial committed size.  --ctx full can name a very large context,
         // so it commits lazily like auto instead of eagerly.
-        const bool lazy_blocks = ctx_auto || ctx_full;
+        const bool lazy_blocks = ctx_auto || ctx_full || bench_auto_ctx;
         const int need_blocks = (ctx + kBlockSize - 1) / kBlockSize;
         int n_blocks = blocks > 0 ? blocks : (lazy_blocks ? 512 : std::max(512, need_blocks));
         if (kv_cap_mb != INT_MIN && n_blocks < need_blocks) {
@@ -719,6 +884,9 @@ int main(int argc, char ** argv) {
             ec.kv_k = (int)kv_k_dtype();
             ec.kv_v = (int)kv_v_dtype();
         }
+        if (pc_override >= 0 && (cmd == "bench" || cmd == "perplexity")) {
+            ec.prefix_cache = pc_override;
+        }
         ec.pc_dir = pc_dir;
         ec.pc_disk_mb = pc_disk_mb;
         ec.pc_mem_mb = pc_mem_mb;
@@ -792,6 +960,20 @@ int main(int argc, char ** argv) {
                 }
             } catch (...) {
             }
+        }
+        if (cmd == "bench") {
+            bench_run_info info;
+            info.model_path = model_path;
+            info.layer_map = layer_map;
+            info.ctx = e.max_seq;
+            info.max_slots = e.max_slots;
+            info.engram_ram_mb = engram_ram_mb;
+            info.prefix_cache_override = pc_override >= 0;
+            info.prefix_cache_value = pc_override;
+            return run_bench(e, bench_opt, info);
+        }
+        if (cmd == "perplexity") {
+            return run_perplexity(e, ppl_opt, model_path);
         }
         if (cmd == "serve") {
             server_config cfg;

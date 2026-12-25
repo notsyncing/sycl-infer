@@ -479,6 +479,10 @@ void arch_ops_registry::q4_prefill_text(engine & e, const std::vector<int> & tok
     e.q4_prefill_text(toks, slot, n, start, watch);
 }
 
+void arch_ops_registry::q4_score_prefill(engine & e, const std::vector<int> & toks) {
+    e.q4_prefill_text(toks, 0, (int)toks.size(), 0, nullptr);
+}
+
 void arch_ops_registry::q4_prefill_mm(engine & e, const mm_prompt & p, int slot) {
     e.q4_prefill_mm(p, slot);
 }

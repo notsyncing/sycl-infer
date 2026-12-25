@@ -1195,6 +1195,25 @@ struct engine {
     // LM head on the last prefill hidden (tests/diagnostics; generate_mtp uses
     // it for the prompt's first token after its multi-batch prefill).
     std::vector<float> run_head();
+    // Per-position logits streaming for perplexity / prompt_logprobs scoring.
+    // `cb(pos0, nrows, logits, vocab)` receives host logits row-major for token
+    // positions [pos0, pos0+nrows) of the scored window (the position index,
+    // not the target index).  Fresh state per call (all slots/KV/recurrent/step
+    // info reset), banded LM head so no full logits matrix is materialized, and
+    // normal prefill/decode/MTP/prefix-cache paths are untouched when no
+    // scoring call is active.
+    using score_logits_fn = std::function<void(int pos0, int nrows, const float * logits, int vocab)>;
+    void score_tokens(const std::vector<int> & tokens, int band_rows, const score_logits_fn & cb);
+    // Run the LM head over a primary-device hidden matrix [nrows][n_embd] in
+    // bands and stream logits rows through score_cb_.  Used by score_tokens and
+    // by a model-owned forward's score_prefill hook.
+    void score_head_hidden(const float * hidden, int nrows, int base_pos);
+    bool score_active_ = false;
+    int score_band_rows_ = 32;
+    score_logits_fn score_cb_;
+    float * d_score_logits_ = nullptr;
+    int d_score_logits_rows_ = 0;
+    float * h_score_logits_ = nullptr;
     // The target's own top1-top2 margin at every token the last generate()
     // call emitted, in emission order.  Empty unless the run was made with
     // margin recording on (engine_config::spec_margins or PF_SPEC_MARGIN=1).

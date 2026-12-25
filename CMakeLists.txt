@@ -419,6 +419,7 @@ add_library(sycl_infer_core STATIC
     # engine: forward execution, graph capture, KV pool, prefix cache
     src/engine/engine.cpp
     src/engine/graph.cpp
+    src/engine/score.cpp
     src/engine/spec/mtp.cpp
     src/engine/spec/dflash.cpp
     src/engine/arch/qwen4exp/forward.cpp
@@ -563,8 +564,17 @@ endif()
 
 # ------------------------------------------------------------------- binaries
 if(NOT SI_ROUTER_ONLY)
-add_executable(sycl-infer src/main.cpp)
+add_executable(sycl-infer src/main.cpp src/cli/bench.cpp src/cli/perplexity.cpp)
 target_link_libraries(sycl-infer PRIVATE sycl_infer_core)
+if(SYCL_INFER_AOT)
+    set(SI_BENCH_AOT_DEFINE 1)
+else()
+    set(SI_BENCH_AOT_DEFINE 0)
+endif()
+target_compile_definitions(sycl-infer PRIVATE
+    "SI_BENCH_GIT_REV=\"${SI_GIT_REV}\""
+    "SI_AOT_BUILD=${SI_BENCH_AOT_DEFINE}"
+    "SI_BUILD_TYPE=\"${CMAKE_BUILD_TYPE}\"")
 
 # The MinerU two-step extraction is a reference/test client, not a server
 # pipeline and not part of sycl-infer: it only uses the public model
@@ -979,6 +989,8 @@ si_add_test(test_sse_cancel     tests/server/test_sse_cancel.cpp)
 si_add_test(test_control         tests/server/test_control.cpp)
 si_add_test(test_url_fetch     tests/server/test_url_fetch.cpp)
 si_add_test(test_sampler tests/engine/test_sampler.cpp)
+si_add_host_test(test_score_math tests/common/test_score_math.cpp)
+si_add_host_test(test_bench_opts tests/common/test_bench_opts.cpp)
 si_add_test(test_guided  tests/engine/test_guided.cpp)
 si_add_test(test_sched   tests/engine/test_sched.cpp)
 si_add_test(test_capi_rpc tests/server/test_capi_rpc.cpp)

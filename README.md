@@ -131,7 +131,28 @@ cmake --build build-router-only -j
 # 27B on two GPUs
 ./build/sycl-infer --model /path/to/Qwen3.8-27B-UD-Q4_K_M.gguf --ctx 4096 \
     --layer-map 0-31:gpu.0,32-63:gpu.1 gen --prompt "Hello"
+
+# direct deterministic benchmark: pp/tg at context depths 512/4k/16k/64k/128k plus
+# concurrent decode N=1..32; PC cold/warm cells are separated, JSON on stdout
+./build/sycl-infer --model /path/to/model.gguf --ctx 131072 bench --json \
+    --pp 512 --tg 128 --depths 512,4096,16384,65536,131072 --batch 1,2,4,8,16,32
+
+# single-cell PC-on bench (logs on stderr, never merge 2>&1 into the JSON)
+./build/sycl-infer --model /path/to/model.gguf --ctx 4096 bench --json --pp 512 --tg 128 --depths 4096
+./build/sycl-infer --model /path/to/model.gguf --ctx 4096 bench --pp 512 --tg 128 --depths 4096 --prefix-cache off
+
+# corpus perplexity / NLL / BPB (aliases: ppl, score), with reusable dump + reference
+./build/sycl-infer --model /path/to/model.gguf --ctx 4096 perplexity \
+    --corpus corpus.jsonl --chunk-rows 32 --dump-logp ref.jsonl --json
+./build/sycl-infer --model /path/to/model.gguf --ctx 4096 perplexity \
+    --corpus corpus.jsonl --reference ref.jsonl --json
 ```
+
+`bench` fails cleanly on unsupported cells (depth <= tg, ctx too small, N > max-slots) and
+reports model/quant/git/AOT/KV/PC/prompt-hash/GPU-memory metadata. `perplexity` windows are
+non-overlapping `--ctx` windows with fresh engine state reset per window; the first token of
+every window is context-only (no automatic BOS). See [Design 29](docs/design/29-bench-score.md)
+for schemas, formulas, dump formats and the top-k KL/JS definition.
 
 Common flags:
 
@@ -173,6 +194,13 @@ them off by default.
 HTTP endpoints:
 
 - `POST /v1/chat/completions`, `POST /v1/completions`
+- `POST /tokenize` (alias `/v1/tokenize`): `{model?, prompt, add_special_tokens?, return_token_strs?}`
+  → `{count, tokens, max_model_len, token_strs?}`
+- `/v1/completions` scoring (vLLM/Giraffe `score-reply` contract): `echo`, `max_tokens:0`,
+  `prompt_logprobs` N, `return_token_ids`, `return_token_strs` on the request; response choice
+  has `text:""`, `prompt_token_ids` and `prompt_logprobs` rows keyed by token id (row 0 null);
+  requires `max_tokens:0` and non-streaming. Existing generation behavior is unchanged when
+  `prompt_logprobs` is absent.
 - `POST /v1/embeddings` (only on an embedding server, see below)
 - `GET /v1/models`, `GET /v1/models/{id}`, `GET /health`
 

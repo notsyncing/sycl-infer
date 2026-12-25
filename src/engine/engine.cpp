@@ -1366,6 +1366,14 @@ engine::~engine() {
     f(d_partials_dec);
     f(d_logits);
     f(d_last_hidden);
+    if (d_score_logits_) {
+        sycl::free(d_score_logits_, dev_queue(0));
+        d_score_logits_ = nullptr;
+    }
+    if (h_score_logits_) {
+        sycl::free(h_score_logits_, q);
+        h_score_logits_ = nullptr;
+    }
     f(d_gdn_state);
     f(d_conv_state);
     f(d_rope_freqs);
@@ -5112,7 +5120,7 @@ void engine::prefill_batch(const std::vector<int> & toks, int start, int n, int 
         throw std::runtime_error("prefill_batch: not supported on the CPU backend");
     }
     static const bool dbg_pfb = si::env::flag("PF_DBG_PFB");
-    if (multi_dev && pf_pipe_ok_) {
+    if (multi_dev && pf_pipe_ok_ && !score_active_) {
         // Pipelined: finish the previous chunk's device-1 phase, then enqueue
         // this chunk's device-0 phase, so the two devices run different chunks
         // at the same time.  The chunk-to-chunk dependency is device-local
