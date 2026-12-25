@@ -584,6 +584,80 @@ static void moe_experts_grouped_f32(const cpu_moe & M, const float * x, int x_st
                 }
             });
         }
+        // P=1/P=2 decode groups: only top-k experts are active per token, so
+        // per-expert tasks leave most of the 14 physical cores idle.  Split
+        // each expert's output rows into 64-row tasks instead (gate/up first,
+        // down after the hshared barrier).
+        std::vector<int> se, si;
+        for (int e = 0; e < E; e++) {
+            const int P = cnt[(size_t)e];
+            if (P != 1 && P != 2) continue;
+            for (int i0 = 0; i0 < Kd; i0 += 64) {
+                se.push_back(e);
+                si.push_back(i0);
+            }
+        }
+        if (!se.empty()) {
+            par((int)se.size(), [&](int k) {
+                const int e = se[(size_t)k], i0 = si[(size_t)k];
+                const int b = off[(size_t)e], P = cnt[(size_t)e], nr = std::min(64, Kd - i0);
+                thread_local moe_fvec rowbuf;
+                rowbuf.resize((size_t)row_stride);
+                const char * gbase = M.gate_exps.data + (size_t)e * M.gate_exps.plane_bytes;
+                const char * ubase = M.up_exps.data + (size_t)e * M.up_exps.plane_bytes;
+                if (P == 1) {
+                    const int pr = pairs[(size_t)b];
+                    const float * xr = xbase + (size_t)(pr / top_k) * (size_t)xstride;
+                    for (int i = i0; i < i0 + nr; i++) {
+                        float ag = moe_expert_row_dot(M.gate_exps, (size_t)e, i, xr, K, rowbuf.data(), true);
+                        float au = moe_expert_row_dot(M.up_exps, (size_t)e, i, xr, K, rowbuf.data(), true);
+                        if (clamp_lim > 0.f) {
+                            ag = std::min(ag, clamp_lim);
+                            au = std::max(-clamp_lim, std::min(clamp_lim, au));
+                        }
+                        hshared[(size_t)pr * (size_t)hstride + (size_t)i] = cpu_silu(ag) * au;
+                    }
+                } else {
+                    const int pr0 = pairs[(size_t)b], pr1 = pairs[(size_t)b + 1];
+                    const float * x0 = xbase + (size_t)(pr0 / top_k) * (size_t)xstride;
+                    const float * x1 = xbase + (size_t)(pr1 / top_k) * (size_t)xstride;
+                    float sbuf[256];
+                    for (int i = i0; i < i0 + nr; i++) {
+                        float g0 = 0.f, g1 = 0.f, u0 = 0.f, u1 = 0.f;
+                        const char * gw = gbase + (size_t)i * grb;
+                        if (gt == 0) {
+                            g0 = dot_f32((const float *)gw, x0, K);
+                            g1 = dot_f32((const float *)gw, x1, K);
+                        } else {
+                            for (int offk = 0; offk < K; offk += gstep) {
+                                const int n = decode_sb(gt, gw + (size_t)(offk / gstep) * gsb, sbuf);
+                                g0 += dot_f32(sbuf, x0 + offk, n);
+                                g1 += dot_f32(sbuf, x1 + offk, n);
+                            }
+                        }
+                        const char * uw = ubase + (size_t)i * urb;
+                        if (ut == 0) {
+                            u0 = dot_f32((const float *)uw, x0, K);
+                            u1 = dot_f32((const float *)uw, x1, K);
+                        } else {
+                            for (int offk = 0; offk < K; offk += ustep) {
+                                const int n = decode_sb(ut, uw + (size_t)(offk / ustep) * usb, sbuf);
+                                u0 += dot_f32(sbuf, x0 + offk, n);
+                                u1 += dot_f32(sbuf, x1 + offk, n);
+                            }
+                        }
+                        if (clamp_lim > 0.f) {
+                            g0 = std::min(g0, clamp_lim);
+                            g1 = std::min(g1, clamp_lim);
+                            u0 = std::max(-clamp_lim, std::min(clamp_lim, u0));
+                            u1 = std::max(-clamp_lim, std::min(clamp_lim, u1));
+                        }
+                        hshared[(size_t)pr0 * (size_t)hstride + (size_t)i] = cpu_silu(g0) * u0;
+                        hshared[(size_t)pr1 * (size_t)hstride + (size_t)i] = cpu_silu(g1) * u1;
+                    }
+                }
+            });
+        }
         te.clear();
         ti.clear();
         for (int e = 0; e < E; e++) {
@@ -630,13 +704,61 @@ static void moe_experts_grouped_f32(const cpu_moe & M, const float * x, int x_st
                 }
             });
         }
+        se.clear();
+        si.clear();
+        for (int e = 0; e < E; e++) {
+            const int P = cnt[(size_t)e];
+            if (P != 1 && P != 2) continue;
+            for (int r0 = 0; r0 < K; r0 += 64) {
+                se.push_back(e);
+                si.push_back(r0);
+            }
+        }
+        if (!se.empty()) {
+            par((int)se.size(), [&](int k) {
+                const int e = se[(size_t)k], r0 = si[(size_t)k];
+                const int b = off[(size_t)e], P = cnt[(size_t)e], nr = std::min(64, K - r0);
+                thread_local moe_fvec rowbuf;
+                rowbuf.resize((size_t)row_stride);
+                const char * dbase = M.down_exps.data + (size_t)e * M.down_exps.plane_bytes;
+                if (P == 1) {
+                    const int pr = pairs[(size_t)b];
+                    const float * hr = hshared.data() + (size_t)pr * (size_t)hstride;
+                    for (int r = r0; r < r0 + nr; r++) {
+                        acc[(size_t)pr * (size_t)acc_stride + (size_t)r] =
+                            moe_expert_row_dot(M.down_exps, (size_t)e, r, hr, Kd, rowbuf.data(), true);
+                    }
+                } else {
+                    const int pr0 = pairs[(size_t)b], pr1 = pairs[(size_t)b + 1];
+                    const float * h0 = hshared.data() + (size_t)pr0 * (size_t)hstride;
+                    const float * h1 = hshared.data() + (size_t)pr1 * (size_t)hstride;
+                    float sbuf[256];
+                    for (int r = r0; r < r0 + nr; r++) {
+                        float d0 = 0.f, d1 = 0.f;
+                        const char * dw = dbase + (size_t)r * drb;
+                        if (dt == 0) {
+                            d0 = dot_f32((const float *)dw, h0, Kd);
+                            d1 = dot_f32((const float *)dw, h1, Kd);
+                        } else {
+                            for (int offk = 0; offk < Kd; offk += dstep) {
+                                const int n = decode_sb(dt, dw + (size_t)(offk / dstep) * dsb, sbuf);
+                                d0 += dot_f32(sbuf, h0 + offk, n);
+                                d1 += dot_f32(sbuf, h1 + offk, n);
+                            }
+                        }
+                        acc[(size_t)pr0 * (size_t)acc_stride + (size_t)r] = d0;
+                        acc[(size_t)pr1 * (size_t)acc_stride + (size_t)r] = d1;
+                    }
+                }
+            });
+        }
     }
     par(E, [&](int e) {
         const int b = off[(size_t)e], P = off[(size_t)e + 1] - b;
         if (P <= 0) {
             return;
         }
-        if (use_tiled && P >= 3) {
+        if (use_tiled) {
             return;
         }
         thread_local moe_fvec hbuf, rowbuf;
@@ -787,7 +909,8 @@ void cpu_moe_experts(const cpu_moe & M, const float * x, int x_stride, int n_tok
         moe_experts_grouped_i8(M, x, x_stride, n_tok, top_k, ids, acc, acc_stride);
         return;
     }
-    if (fast_f32 && moe_group_profitable(M, n_tok, top_k, ids, slots)) {
+    if (fast_f32 && moe_group_types_ok(M)
+        && (isa().dot_rows6 != nullptr || moe_group_profitable(M, n_tok, top_k, ids, slots))) {
         moe_experts_grouped_f32(M, x, x_stride, n_tok, top_k, ids, slots, acc, acc_stride, clamp_lim);
         return;
     }

@@ -680,6 +680,12 @@ Measured with `PF_GEN_REPEAT=2 PF_PREFIX_CACHE=0`:
   faster than the GPU-only cell in the same window); hybrid ratio default is
   now 0.5, still opt-in.  Unit oracle covers the tiled path on IQ2_XXS/XS/S,
   IQ3_XXS/S and MXFP4 (`test_cpu_ds41_units`).
+- P=1/P=2 CPU decode routing is now row-split across all physical cores: each
+  active expert's gate/up and down rows are 64-row tasks (hshared barrier
+  between phases) instead of one task per top-k expert.  Synthetic single-expert
+  P=1 dropped 9.5 ms -> 2.4 ms (4x); six active experts still cap at ~7.4 GB/s
+  weight throughput because fused IQ codebook decode, not core count, is the
+  limit -- closing that needs the INT8/VNNI kernel, not more threads.
 - decode attention dropped 51 ms -> 33 ms/token with the all-dense stores;
   warm MoE is still dominated by the ~29 GB/prompt expert H2D on this 334.8 GB
   file (bank R=31/384, ~60% decode hit), which is the remaining hardware wall
