@@ -25,7 +25,7 @@ ported by the torch oracle used during bring-up; the GGUF metadata is the file.
 | SwiGLU | one-sided clamp: `min(gate,10)`, `clamp(up,-10,10)` |
 | Engram | layers 1 and 14; n-gram 4, 8 heads per n-gram (24 columns), 256-wide rows; 1214 table is 126 GiB Q5_K (135 GB), not IQ4_NL |
 | Routed experts | 1214 `UD-Q2_K_XL` is **not Q2_K**: IQ2_XXS/XS/S + IQ3_XXS/S + **MXFP4** (type 39, 7 down planes, 15.7 GiB) |
-| DSpark | 1214 ships a separate 7.4 GiB Q8_0 sidecar (`dspark.target_layers=[37,38,39]`); no ds41 DSpark draft forward is wired yet |
+| DSpark | 1214 ships a separate 7.4 GiB Q8_0-dense + MXFP4-expert sidecar (`dspark.target_layers=[37,38,39]`, 3 stages, `block_size=5`, noise token 128799, 128 experts top-3, Markov rank 256); wired through the model-owned GPU forward (opt-in `--spec-type dspark`), see **DSpark draft sidecar** below |
 | RMSNorm eps | **1e-20** everywhere |
 | vision | separate mmproj, `clip.projector_type = deepseek41v`, projection 5120 |
 
@@ -41,6 +41,8 @@ window-only.
 |---|---|
 | `src/model/arch/deepseek41/load.cpp` | loader; binds MLA, compressor, indexer, mHC, MoE, Engram; fills `hparams::arch` (a `ds41_hparams`) |
 | `src/model/arch/deepseek41/profile.cpp` | model profile: `fwd = deepseek41`, `vision = deepseek41v`, policy |
+| `src/model/arch/deepseek41/dspark_hp.h`, `draft_plan.h/.cpp` | pure DSpark sidecar geometry, target-fact cross-check and contiguous per-card peak assignment |
+| `src/model/arch/deepseek41/draft_model.h/.cpp` | DSV4.1 DSpark sidecar loader/bindings (`fc`/`enc.output_norm`, MLA/mHC/MoE stages, MXFP4 experts, BF16 `markov_w1/w2`, `conf_proj`) |
 | `src/model/arch/deepseek41/hparams.h` | `ds41_hparams : arch_hparams` (sources resolved to `kv_src_of`/`topk_src_of`), attached as `hparams::arch` and read through `ds41_hp(hp)` |
 | `src/model/arch/deepseek41/tensors.h` | `ds41_layer` (per-layer MLA / compressor / indexer / Engram / mHC tensor views) and `ds41_model_extras` (Engram token map + table), held in `layer_t::extras` / `model::extras` |
 | `src/model/arch/deepseek41/accessors.h` | `ds41_layer_of(L)` / `ds41_model(m)` pimpl accessors |
@@ -49,7 +51,7 @@ window-only.
 | `src/engine/arch/deepseek41/engram_cache.{h,cpp}` | direct-mapped host RAM tier for the 126 GiB Engram table; batched io_uring+O_DIRECT aligned reads on misses with pread/mmap fallback, parallel gather, optional prefetch |
 | `src/engine/arch/deepseek41/exec_plan.h` | hermetic prefill schedule: last KV owner = prune layer, trailing sliding-window decoder rows |
 | `src/engine/arch/deepseek41/exec_merge.h` | hermetic cross-chunk routing merge schedule: env parse, device/host row budget, macro-group partition, route aggregation, CPU/GPU cold-expert split |
-| `src/engine/arch/deepseek41/forward_gpu.cpp` | the 2×A770 GPU forward (same semantics, device kernels) |
+| `src/engine/arch/deepseek41/forward_gpu.cpp` | the 2×A770 GPU forward (same semantics, device kernels), cross-chunk routing merge, target-tap capture, 3-stage DSpark block forward, batched verify + rollback, draft-ring prefix snapshot |
 | `src/engine/arch/deepseek41/forward.h` | the forward entry points (`ds41_generate`, `ds41_gpu_*`); includes them only from the architecture's own TUs |
 | `src/engine/arch/deepseek41/runtime.cpp` | the `arch_ops` hooks (setup, setup_weights, dense_store, destroy, generate) |
 | `src/engine/arch/deepseek41/state.h` | the composed runtime state (GPU handle + dense-store flag) |
@@ -619,6 +621,136 @@ runs `forward_range_merged()` layer-major over the group's chunks:
   deterministic CPU/GPU cold split over merged token counts.
 
 
+### DSpark draft sidecar (2026-12-25)
+
+The 1214 package ships `dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf` next to the
+trunk.  It is a `dflash` GGUF, but not the base/Inkling/Mistral DSpark layout:
+the loader (`draft_model.cpp`) checks its own `dflash` metadata (3 stages,
+width 5120, 64 query / 1 KV head x 512, `q_lora=1280`, 8 output groups x 1024,
+window 128, `rope.dimension_count=64`, base 10000, rms eps 1e-20, 128 routed
+experts top-3 with MXFP4 type-39 planes, shared expert, sqrt-softplus gating,
+`block_size=5`, `sample_from_anchor=1`, 4-stream single-pass mHC, `markov_rank`
+256) and rejects `compress_ratios!=0`, `sample_from_anchor=0`, f_rnn/joint/mask
+embedding layouts or shapes that disagree with the target.  The target facts
+`deepseek41.dspark.{block_size,noise_token_id,markov_rank,target_layers,
+expert_count,expert_used_count}` must agree with the sidecar; the trunk's
+`noise_token_id=128799` matches the sidecar's tokenizer mask id.  The sidecar has
+no embedding or LM head of its own: the block uses the target's token embedding
+(noise rows) and the target's untied head.
+
+`draft_plan.cpp` validates the pure geometry and assigns contiguous stage ranges
+to the GPU partitions by minimising the peak per-card weight bytes; the global
+`fc`/`markov_w2`/norms stay on device 0 (the head's card).  On the 2-card build
+the 3 equal stages plan as `0` -> gpu0 and `1,2` -> gpu1; the actual uploaded
+weight + ring + scratch bytes are subtracted from each card's bank budget
+before `ds41_gpu_state` sizes the expert bank.  The MXFP4 expert planes (6.7
+GiB of the 7.4 GiB sidecar) are read directly from the sidecar mmap on host
+cores by default through the shared CPU grouped-expert kernel (`cpu_moe_experts`),
+so the drafter's GPU reserve is only 330/358 MiB and the trunk bank stays at
+R=30 with `--moe-vram-mb 16000` (156 MiB free).  `PF_DS41_DSPARK_GPU_EXPERTS=1`
+uploads the expert planes instead (reserve 2626/4949 MiB) and needs a lower
+bank budget (`--moe-vram-mb 12000` or less on the 16 GiB cards).  The host CPU
+routed pass overlaps the GPU shared FFN in each stage.  `PF_DS41_DSPARK_DEV=0|1`
+forces one card for A/B; `--spec-draft-device` / `--mtp-device` sets it.
+
+**Target taps and seed.**  The forward records the mean of the 4 mHC streams
+entering target layers 37, 38, 39 into a 128-position host ring, only while a
+speculative prompt/verify is capturing.  After prompt prefill and after each
+verify commit, committed positions are seeded only: `main_x = rms(fc @
+concat(taps), enc.output_norm)` then per stage `rms(wkv @ main_x, kv_norm)`,
+RoPE at the absolute position (last 64 dims), fp8 block-32 rounding, and a write
+into that stage's private 128-slot main-KV ring.  The ring is never modified by
+drafting; an attention block reads the ring rows with positions `max(0,p0-128)`
+through `p0-1` plus the whole block (all `block_size` rows, non-causal) and the
+per-head attention sink.  The block input is `[anchor, noise x (block_size-1)]`
+from the target embedding.  Each stage runs single-pass mHC: attention input
+uses the carried previous ffn pre-mix (stream 0 for stage 0), ffn input uses this
+stage's attention pre-mix, and the final collapse uses the last ffn pre-mix;
+dense projections are batched over the 5 rows, routed experts grouped by expert
+with MXFP4 GEMV, shared expert added after the routed sum.  The output path is
+`rms(xh, output_norm) @ trunk_head + markov_w2 @ markov_w1[prev]`, chained
+through the draft tokens (`prev` starts at the anchor), then `conf_proj` on
+`[xh, markov_w1[prev]]` for the optional confidence cut.
+
+**Verify and rollback.**  The draft block runs all 5 block rows; it returns up
+to `min(block_size, 4)` drafts by default (measured best on the bank-limited
+2x16 GiB box; `PF_DS41_DSPARK_NMAX=5` selects the full block, the env also
+accepts 1..16).  The target verifies
+`[anchor, drafts...]` in one `forward_range` (M=2..6) with the batched
+`moe_batch_rows` group path and captures the target taps for all rows.  Row `j`'s
+greedy target argmax decides acceptance; `keep=j+1` rows stay committed
+(anchor + accepted drafts), the correction token is row `j`, and the next cycle
+anchors on it.  If the block is only partially accepted, `verify_commit` saves
+the pre-block state in `verify_begin` and restores only the rejected tail:
+window slots (per layer, per position), compressor ring snapshots plus per-row
+ring-slot logs for ratio-2 owners, `clen`/`ik_rows` for completed accepted
+groups, the Engram history, and `pos`; accepted rows keep their cache writes.
+The draft ring is then seeded from the kept rows' taps only.  Full acceptance
+leaves `forward_range`'s state as-is.  Accepted/bonus tokens are emitted in order
+and the target margins are recorded for the `spec_oracle` test.
+
+**Prefix cache and slots.**  `pc_capture` drains every device queue before
+copying the host logits vector: `forward_chunk` enqueues the prompt head's D2H
+without a wait, so the old capture raced the copy and a warm restore replayed
+stale prompt logits (plain prefix resume diverged at token 0; the sidecar path
+masked it because seeding waited on device 0).  `pc_capture`/`pc_restore`
+include the three private draft rings (kv + positions) alongside the target
+window/compressed caches/history, so a warm prefix hit restores speculative drafting instead of
+drafting with stale rings; if a snapshot lacks the draft rings, `pc_restore`
+drops it and re-prefills.  `reset_state()` resets the rings, positions and tap
+ring; partial-prompt resume seeds only the newly forwarded tail, using the
+restored ring for the older positions.  The ds41 forward is single-sequence
+(`owns_request_path`, no generic KV pool/slots); plan/slot state safety means
+the target and drafter rings stay aligned at every commit/rollback.
+
+**Selection and environment.**  `--spec-type dspark` enables it; the sidecar path
+is `--spec-draft-model` or `PF_DS41_DSPARK_DRAFT`, otherwise the CLI auto-detects
+the first `dspark*.gguf` next to the trunk.  `PF_DS41_DSPARK=1` (or a path value)
+enables it without `--spec-type`.  `PF_DS41_DSPARK_DEV` selects the forced
+device (default auto balanced split), `PF_DS41_DSPARK_GPU_EXPERTS=1` uploads the
+MXFP4 expert planes instead of reading them on host cores, `PF_DS41_DSPARK_NMAX` caps drafts per
+cycle (default 4, max `block_size`), `PF_DS41_DSPARK_PMIN` cuts drafts whose
+confidence is below the value (default 0 = keep all; measured confidences were
+below 0.5 on the smoke prompt so 0.5 truncated every draft), `PF_DS41_DSPARK_STATS=1` logs rounds/offered/accepted,
+and `PF_DS41_DSPARK_DEBUG=1` logs stage/verify/rollback boundaries.  It requires
+an all-GPU layer map and `PF_DS41_BATCH_PF>0` (batched verify); without GPU state
+the host forward stays plain and an explicit sidecar request fails loudly.
+Greedy (`temperature 0` or `top_k 1`) only; non-greedy and multimodal requests
+run the plain target path while still seeding/restoring draft rings for the
+prefix snapshot.
+
+**Measured (2026-12-26, 2x Arc A770 16 GiB, i9-10940X 14C, AOT Release
+acm-g10, 1214 trunk + `dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf`, layer map
+`0-19:gpu.0,20-39:gpu.1`, ctx 512, max-slots 1, `--moe-vram-mb 16000`,
+`PF_PREFIX_CACHE=1` (cold capture), CPU draft experts default, `--temp 0
+--top-k 1 --top-p 1`).**  Each CLI cell is one process; the shared host was
+also running other jobs during these windows and its 178 GiB routed-expert
+shards are page-cache/disk-backed, so numbers are smoke-grade (absolute decode
+times drift with host load/page cache; same-window plain/spec pairs are the
+comparison).
+
+| prompt (tokens) | path | decode | acceptance | paper/phase notes |
+|---|---|---|---|---|
+| fox (8) | plain | 5.33 tok/s (6000 ms / 32), prefill 2182 ms | - | bank hit 76.9%, miss 27245 MiB |
+| fox (8) | spec nmax=4 | 4.83 tok/s (6632 ms / 32), prefill 2198 ms | 3.43/4 = 85.7% (24/28), 7 rounds | verify 5893 ms (35 rows), draft 719 ms, seed 19 ms; bank hit 56.5%, miss 35792 MiB |
+| fox (8) | spec nmax=5 | 3.85 tok/s (8310 ms / 32), prefill 2192 ms | 4.14/5 = 82.9% (29/35), 7 rounds | verify 7422 ms (42 rows), draft 866 ms; bank hit 56.2%, miss 39007 MiB |
+| fox (8) | plain (nmax5 window) | 5.07 tok/s (6313 ms / 32), prefill 2176 ms | - | bank hit 76.9%, miss 27245 MiB |
+| prose (15) | plain | 3.77 tok/s (8495 ms / 32), prefill 4040 ms | - | bank hit 65.2%, miss 48421 MiB (ran after spec, warmer pages) |
+| prose (15) | spec nmax=4 | 0.78 tok/s (40958 ms / 32), prefill 17309 ms | 0.78/4 = 19.4% (14/72), 18 rounds | verify 38923 ms (90 rows), draft 1989 ms; bank hit 62.8%, miss 76731 MiB (ran cold before plain) |
+
+`test_ds41_spec` (fox, 24 tokens, same config) passes with `diff=0` on every
+compared token: spec vs plain median margins 6.128 vs 6.121 (undecided 4%/4%),
+and spec warm prefix hit `cached=8` `diff=0`; plain prefix resume also `diff=0`
+after the `pc_capture` logits-drain fix described below.  The prose row shows
+the structural limit: when acceptance is ~20%, the verify computes ~2.8 target
+rows per emitted token (90 rows for 31 emitted) and is slower than plain
+regardless of warm pages.  On a larger-VRAM deployment (or full expert
+residency) the batched verify's shared weight reads would make the same
+acceptance profile a win; on this 16 GiB bank-limited box the drafter is
+correct and opt-in, not a default throughput win.
+
+
+
 ## Invariants and gotchas
 
 * **RoPE rotates the LAST 64 of 512 dims**, not the first.
@@ -667,6 +799,10 @@ Hermetic: `test_model_profile`, `test_hparams`, `test_mm_step`,
 schedule and cross-chunk routing merge planning), and `test_ds41_ops` (includes the MXFP4 raw GEMV case).
 GPU stage tests/probes: `dev/ds41_iq2_probe`, `dev/ds41_attn_probe`,
 `dev/ds41_ops_probe`, `dev/ds41_vision`.
+Hermetic DSpark: `test_ds41_dspark_model` (synthetic DSV4.1 sidecar metadata/geometry,
+MXFP4 expert plane accounting, target-fact rejections, two-device/forced plan).
+GPU/model DSpark: `test_ds41_spec` (near-tie margin oracle against plain greedy,
+plain + sidecar prefix-cache warm hit).
 Model-backed: `dev/ds41_gen` (golden ids), `dev/test_ds41_pc` (prefix reuse),
 `dev/bench_ds41` (prefill/decode).
 

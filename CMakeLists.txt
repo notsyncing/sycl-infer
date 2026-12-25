@@ -405,6 +405,8 @@ add_library(sycl_infer_core STATIC
     src/model/arch/qwen2vl/profile.cpp
     src/model/arch/deepseek41/load.cpp
     src/model/arch/deepseek41/profile.cpp
+    src/model/arch/deepseek41/draft_plan.cpp
+    src/model/arch/deepseek41/draft_model.cpp
     src/model/arch/inkling2/load.cpp
     src/model/arch/inkling2/profile.cpp
     src/model/dflash.cpp
@@ -1002,6 +1004,7 @@ si_add_test(test_q4_graph tests/engine/test_q4_graph.cpp)
 si_add_test(test_moe_dpas_ocl tests/backend/gpu/kernels/test_moe_dpas_ocl.cpp)
 si_add_test(test_inkling2_batch tests/engine/test_inkling2_batch.cpp)
 si_add_test(test_inkling2_spec tests/engine/test_inkling2_spec.cpp)
+si_add_test(test_ds41_spec tests/engine/test_ds41_spec.cpp)
 si_add_test(test_q4_verify tests/engine/test_q4_verify.cpp)
 si_add_test(test_q4_pp tests/engine/test_q4_pp.cpp)
 si_add_test(test_q4exp_mtp_accept tests/engine/test_q4exp_mtp_accept.cpp)
@@ -1042,6 +1045,7 @@ si_add_test(test_w4          tests/model/test_w4.cpp)
 si_add_test(test_w4_ls       tests/model/test_w4_ls.cpp)
 si_add_test(test_hparams     tests/model/test_hparams.cpp)
 si_add_test(test_dspark_loader tests/model/test_dspark_loader.cpp)
+si_add_test(test_ds41_dspark_model tests/model/test_ds41_dspark_model.cpp)
 si_add_test(test_model_profile tests/model/test_model_profile.cpp)
 si_add_test(test_f16conv     tests/model/test_f16conv.cpp)
 si_add_test(test_yarn        tests/common/test_yarn.cpp)

@@ -77,6 +77,7 @@ int main() {
         CHECK(ds->dense_store != nullptr, "deepseek41 has a dense_store hook");
         CHECK(!ds->md_dnnl, "deepseek41 declines the generic md oneDNN partition");
         CHECK(ds->generate != nullptr, "deepseek41 generate");
+        CHECK(ds->draft_setup != nullptr, "deepseek41 owns its DSpark draft loader");
         CHECK(ds->setup != nullptr, "deepseek41 setup");
         CHECK(ds->setup_weights != nullptr, "deepseek41 setup_weights");
         CHECK(ds->destroy != nullptr, "deepseek41 destroy");

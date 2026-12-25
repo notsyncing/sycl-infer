@@ -341,7 +341,8 @@ int main() {
     CHECK(ds.fwd == model_profile::fwd_kind::deepseek41, "deepseek41 uses its own forward");
     CHECK(ds.vision == model_profile::vision_kind::deepseek41v,
           "deepseek41 mmproj uses the deepseek41v tower");
-    CHECK(ds.spec.multimodal && !ds.spec.mtp && !ds.spec.dflash, "deepseek41 declares MM only");
+    CHECK(ds.spec.multimodal && !ds.spec.mtp && ds.spec.dflash,
+          "deepseek41 declares MM and the opt-in DSpark sidecar");
     CHECK(!ds.spec.mm_owned_prefill, "deepseek41 does not own a generic mm prefill chunker");
     CHECK(ds.policy.max_decode_rows == 1, "deepseek41 caps a decode at one row");
     CHECK(ds.policy.prefix_cache, "deepseek41 checkpoints its window + compressed state");
@@ -352,8 +353,9 @@ int main() {
     CHECK(ds.policy.kv_type && *ds.policy.kv_type, "deepseek41 names its model-owned KV type");
     CHECK(std::string(ds.policy.kv_type).find("fp4") != std::string::npos,
           "deepseek41 KV type is the packed fp4 compressed cache");
-    CHECK(ds.spec.why && std::string(ds.spec.why).find("DSpark") != std::string::npos,
-          "deepseek41 pins the DSpark capacity/rollback opt-out reason");
+    CHECK(ds.spec.why && std::string(ds.spec.why).find("DSpark") != std::string::npos &&
+              std::string(ds.spec.why).find("rollback") != std::string::npos,
+          "deepseek41 documents the DSpark sidecar and its batched verify/rollback");
     CHECK(ds.rep.arch_dnnl_int8, "deepseek41 declares its arch-owned oneDNN int8 store");
     CHECK(ds.residual.hyper && ds.residual.streams == 4 && ds.residual.low_rank == 24,
           "deepseek41 mHC is 4 streams / 24 mix outputs");

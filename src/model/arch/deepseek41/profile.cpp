@@ -126,14 +126,22 @@ const model_profile kDeepseek41Profile = {
 
     .spec = {
         .mtp = false,
-        .dflash = false,
+        .dflash = true,
         .multimodal = true,
         .mm_owned_prefill = false,
         .why =
-            "The 1214 package's DSpark sidecar is a separate 7.4 GiB Q8_0 3-layer 128-expert draft "
-            "model plus target-tap injection; on a 2x16 GiB deployment the packed trunk bank plus 1M "
-            "compressed cache leaves no room for its weights, and the model-owned forward has no "
-            "batched verify/rollback state for a draft block, so MTP/DFlash stay declared off.  The "
+            "The 1214 package's DSpark sidecar is a separate 7.4 GiB Q8_0/MXFP4 3-layer 128-expert "
+            "DSpark draft model, wired opt-in via --spec-type dspark / --spec-draft-model.  "
+            "Measured on 2x16 GiB at --moe-vram-mb 16000 with prefix cache on: keeping the 6.7 GiB "
+            "of MXFP4 experts on host cores (default) reserves 330/358 MiB of GPU memory and keeps "
+            "bank R=30, while uploading them reserves 2626/4949 MiB and requires a smaller bank.  "
+            "The model-owned forward taps layers 37..39, runs the 3-layer DSpark block and verifies it "
+            "with a batched target forward and state rollback.  The fox continuation accepted 3.43/4 "
+            "drafts (85.7%) at 4.83 tok/s vs 5.33 tok/s plain "
+            "(nmax=4; 4.14/5 at 3.85 tok/s with nmax=5), and prose accepted 0.78/4 (0.78 tok/s vs "
+            "3.77 plain): the target verify's extra rows and expert-bank misses make it opt-in, "
+            "not a default win on this bank-limited box.  MTP stays declared off (the 1214 trunk "
+            "has no NextN block).  "
             "forward owns the request path: the compressed caches are per-sequence streams and the "
             "trunk is 185.7 GiB against 2x16 GiB of VRAM, so one sequence is the honest unit until a "
             "multi-stream cache exists - which is also why there is one decode row and no concurrent "

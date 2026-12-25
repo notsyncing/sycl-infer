@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <climits>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <cstring>
 #include <string>
@@ -129,7 +130,7 @@ static void usage(const char * prog) {
             "  --yarn-attn-factor A         override the derived attention\n"
             "                               temperature (default 1 + 0.1*log10(f))\n"
             "  --mmproj <mmproj.gguf>       vision projector needed by --image/--video\n"
-            "  --spec-type T                 speculative decoding: none | mtp | dflash2\n"
+            "  --spec-type T                 speculative decoding: none | mtp | dflash2 | dspark\n"
             "                               (default none; env PF_SPEC_TYPE).  mtp runs\n"
             "                               the model's own NextN head autoregressively:\n"
             "                               qwen35 uses the trunk's nextn block on a\n"
@@ -141,11 +142,15 @@ static void usage(const char * prog) {
             "                               drafter (needs --spec-draft-model).  Both are\n"
             "                               greedy-only (temperature 0 / top_k 1) and\n"
             "                               single-sequence; anything else decodes plainly.\n"
-            "                               DFlash2: docs/design/14-dflash2.md.\n"
+            "                               DFlash2: docs/design/14-dflash2.md.  dspark\n"
+            "                               selects DeepSeek-V4.1-Flash's DSpark sidecar\n"
+            "                               (auto-detected dspark*.gguf next to the trunk,\n"
+            "                               or PF_DS41_DSPARK_DRAFT / --spec-draft-model).\n"
             "                               qwen4exp MTP is a short-context win (k=4 ~1.47x\n"
             "                               at 256); dense below 2048 keys, QSA above (PF_Q4_MTP_QSA=0|1).\n"
-            "  --spec-draft-model <gguf>    DFlash/DFlash2 drafter GGUF (--spec-type\n"
-            "                               dflash2).  It reads the target's hidden states\n"
+            "  --spec-draft-model <gguf>    DFlash/DFlash2/DSpark drafter GGUF\n"
+            "                               (--spec-type dflash2|dspark).  It reads the\n"
+            "                               target's hidden states\n"
             "                               at the layers its `dflash.target_layers` names\n"
             "                               and keeps its own K/V ring; one block forward\n"
             "                               proposes up to `dflash.block_size`-1 tokens.\n"
@@ -374,6 +379,7 @@ int main(int argc, char ** argv) {
     std::string spec_draft;     // DFlash/DFlash2 drafter GGUF
     int spec_nmax = 0;          // draft tokens per cycle (0 = the type's default)
     int spec_dev = 0;           // device partition the draft runs on
+    bool spec_dev_set = false;  // --spec-draft-device / --mtp-device was named
     int mtp_k = -1;             // -1 absent, -2 requested without N (profile default), >=0 explicit N
     std::string cmd;
     bool bad_arg = false;
@@ -560,8 +566,8 @@ int main(int argc, char ** argv) {
             expert_link_skew = false;
         } else if (a == "--spec-type") {
             const std::string v = next();
-            if (v != "none" && v != "mtp" && v != "dflash2" && v != "dflash") {
-                si::logf("error: --spec-type expects none|mtp|dflash2\n");
+            if (v != "none" && v != "mtp" && v != "dflash2" && v != "dflash" && v != "dspark") {
+                si::logf("error: --spec-type expects none|mtp|dflash2|dspark\n");
                 return 1;
             }
             spec_type = v;
@@ -571,6 +577,7 @@ int main(int argc, char ** argv) {
             spec_nmax = std::atoi(next().c_str());
         } else if (a == "--spec-draft-device") {
             spec_dev = std::atoi(next().c_str());
+            spec_dev_set = true;
         } else if (a == "--mtp") {
             // The draft length is optional: a bare `--mtp` uses the model
             // profile's measured optimum and never swallows the next flag
@@ -588,6 +595,7 @@ int main(int argc, char ** argv) {
             }
         } else if (a == "--mtp-device") {
             spec_dev = std::atoi(next().c_str());
+            spec_dev_set = true;
         } else if (a == "--moe-resident") {
             // ncmoe-style split: keep only N experts per layer on the device and
             // compute the rest on the host.  0 (the default) keeps every expert
@@ -828,6 +836,9 @@ int main(int argc, char ** argv) {
             setenv("PF_MTP_DEV", std::to_string(spec_dev).c_str(), 1);
             setenv("PF_DFLASH_DEV", std::to_string(spec_dev).c_str(), 1);
         }
+        if (spec_dev_set) {
+            setenv("PF_DS41_DSPARK_DEV", std::to_string(spec_dev).c_str(), 1);
+        }
         // --spec-type selects the drafter; a dflash2 run without a drafter GGUF
         // is an error rather than a silent plain decode
         std::string stype = spec_type;
@@ -836,14 +847,59 @@ int main(int argc, char ** argv) {
                 stype = e;
             }
         }
+        if (stype.empty()) {
+            if (const char * e = si::env::str("PF_DS41_DSPARK")) {
+                // PF_DS41_DSPARK=1 autodetects a dspark*.gguf sidecar next to
+                // the trunk; a value that is not a boolean is the sidecar path.
+                if (std::strcmp(e, "0") == 0 || std::strcmp(e, "off") == 0) {
+                    // explicitly off
+                } else if (std::strcmp(e, "1") == 0 || std::strcmp(e, "on") == 0) {
+                    stype = "dspark";
+                } else {
+                    stype = "dspark";
+                    if (spec_draft.empty()) {
+                        spec_draft = e;
+                    }
+                }
+            }
+        }
         if (mtp_k != -1 && stype.empty()) {
             stype = "mtp"; // legacy --mtp
         }
         if (stype == "dflash") {
             stype = "dflash2";
         }
+        if (stype == "dspark" && spec_draft.empty()) {
+            if (const char * e = si::env::str("PF_DS41_DSPARK_DRAFT")) {
+                spec_draft = e;
+            } else {
+                namespace fs = std::filesystem;
+                std::error_code ec;
+                const fs::path trunk(model_path);
+                const fs::path dir = trunk.has_parent_path() ? trunk.parent_path() : fs::path(".");
+                std::vector<std::string> cands;
+                for (const auto & ent : fs::directory_iterator(dir, ec)) {
+                    if (!ent.is_regular_file(ec)) {
+                        continue;
+                    }
+                    const std::string name = ent.path().filename().string();
+                    if (ent.path().extension() == ".gguf" && name.rfind("dspark", 0) == 0) {
+                        cands.push_back(ent.path().string());
+                    }
+                }
+                std::sort(cands.begin(), cands.end());
+                if (!cands.empty()) {
+                    spec_draft = cands.front();
+                }
+            }
+        }
         if (stype == "dflash2" && spec_draft.empty()) {
             si::logf("error: --spec-type dflash2 needs --spec-draft-model <drafter.gguf>\n");
+            return 1;
+        }
+        if (stype == "dspark" && spec_draft.empty()) {
+            si::logf("error: --spec-type dspark needs --spec-draft-model <sidecar.gguf> "
+                     "or a dspark*.gguf sidecar next to the trunk (PF_DS41_DSPARK_DRAFT)\n");
             return 1;
         }
         if (stype != "none" && stype.empty()) {
@@ -858,6 +914,9 @@ int main(int argc, char ** argv) {
             mtp_len = (mtp_k >= 0) ? mtp_k : (spec_nmax > 0 ? spec_nmax : -1);
         } else if (stype == "dflash2") {
             draft_k = spec_nmax;
+        }
+        if (stype == "dspark" && spec_nmax > 0) {
+            setenv("PF_DS41_DSPARK_NMAX", std::to_string(spec_nmax).c_str(), 1);
         }
         // Embedding models (GGUF `bert`, e.g. BGE-M3) are bidirectional
         // encoders with no LM head or KV cache: route them to the dedicated
@@ -948,7 +1007,7 @@ int main(int argc, char ** argv) {
         ec.layer_map = layer_map;
         ec.expert_link_skew = expert_link_skew;
         ec.mtp_k = mtp_len;
-        ec.draft_path = stype == "dflash2" ? spec_draft : std::string();
+        ec.draft_path = (stype == "dflash2" || stype == "dspark") ? spec_draft : std::string();
         ec.draft_k = draft_k;
         ec.draft_dev = spec_dev;
         // The engine construction is the STARTUP: loading the GGUF, uploading

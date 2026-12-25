@@ -36,6 +36,21 @@ void arch_ops_registry::ds41_setup(engine & e) {
             }
         }
     }
+    if (e.ds41x_.dspark_requested && !e.ds41x_.gpu) {
+        throw std::runtime_error("[dspark] --spec-type dspark needs the ds41 GPU forward "
+                                 "(all-GPU --layer-map and --device gpu); selected forward is the host fallback");
+    }
+}
+
+void arch_ops_registry::ds41_draft_setup(engine & e, const std::string & path) {
+    // The model-owned GPU forward owns the drafter end to end: it captures the
+    // target's layer input taps, keeps its own 128-position main-KV rings and
+    // verifies a block with the target's batched forward + rollback.  Store the
+    // request here; ds41_gpu_create loads/plans/uploads it before sizing the
+    // expert bank so the drafter's weight bytes are reserved per card.
+    e.ds41x_.dspark_requested = true;
+    e.ds41x_.draft_path = path;
+    si::logf("[dspark] %s: sidecar %s scheduled for the ds41 GPU forward\n", e.mp_->key, path.c_str());
 }
 
 void arch_ops_registry::ds41_setup_weights(engine & e, bool has_gpu) {

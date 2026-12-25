@@ -98,6 +98,8 @@
 #include "arch/deepseek41/engram_cache.h"
 #include "arch/deepseek41/exec_merge.h"
 #include "arch/deepseek41/exec_plan.h"
+#include "arch/deepseek41/draft_model.h"
+#include "arch/deepseek41/draft_plan.h"
 #include "arch/deepseek41/forward.h"
 #include "arch/deepseek41/accessors.h"
 #include "arch/deepseek41/hparams.h"
@@ -299,6 +301,23 @@ void build_freqs(float * fr, int rd, float base, int orig, float factor, float b
     }
 }
 
+// Mean of the hc streams of a row (the target feature a DSpark drafter reads
+// at its target layers).  out[r][e] = (1/hc) * sum_s h[r][s][e].
+void hc_mean_launch(queue & q, const float * h, float * out, int rows, int hc, int dim) {
+    if (!h || !out || rows <= 0 || hc <= 0 || dim <= 0) {
+        return;
+    }
+    q.parallel_for(range<1>((size_t)rows * (size_t)dim), [=](id<1> i) {
+        const int r = (int)i[0] / dim;
+        const int e = (int)i[0] % dim;
+        float acc = 0.f;
+        for (int s = 0; s < hc; s++) {
+            acc += h[((size_t)r * (size_t)hc + (size_t)s) * (size_t)dim + (size_t)e];
+        }
+        out[(size_t)r * (size_t)dim + (size_t)e] = acc / (float)hc;
+    });
+}
+
 } // namespace
 
 // ===========================================================================
@@ -385,6 +404,8 @@ struct ds41_copy_crew {
 // ===========================================================================
 // State
 // ===========================================================================
+struct ds41_dspark_gpu;
+
 struct ds41_gpu_state {
     engine & e;
     model & m;
@@ -422,6 +443,7 @@ struct ds41_gpu_state {
         float *score = nullptr, *qi = nullptr, *iw = nullptr, *ikproj = nullptr, *rowo = nullptr;
         float *compact = nullptr;
         int32_t *sel = nullptr;
+        float *tapbuf = nullptr; // [max_rows][dim] target-tap mean capture
         float *cpu_y = nullptr;
         float *hb_y = nullptr; // [max_rows][dim] batched cold-expert CPU result
         int32_t *sel_rows = nullptr; // [max_rows][idx_k] selection per layer-major token
@@ -583,6 +605,9 @@ struct ds41_gpu_state {
         pc_logits.clear();
         pc_layers.clear();
         pc_srcs.clear();
+        pc_dspark = false;
+        pc_dring_kv.clear();
+        pc_dring_pos.clear();
     }
     std::vector<int32_t> r_ids_host;
     std::vector<float> r_wts_host;
@@ -601,6 +626,41 @@ struct ds41_gpu_state {
     // small host-side copies of tensors the host reads
     std::vector<float> router_bias, router_bias_vl;
     const float * router_bias_p = nullptr, *router_bias_vl_p = nullptr;
+
+    // ---- DSpark sidecar state (null when no drafter was requested) --------
+    std::unique_ptr<ds41_dspark_gpu> dspark;
+    bool dspark_on = false;
+    int dspark_nmax = 0; // cap on drafts per cycle (0 = sidecar block_size)
+    // target-feature capture: per-layer row of streams' mean, kept in a
+    // 128-position host ring keyed by absolute position; the draft ring is
+    // seeded from it for committed tokens only.
+    int tap_n = 0;
+    int tap_stride = 0; // tap_n * dim
+    int tap_slot_of_layer[64];
+    std::vector<float> tap_host; // [W][tap_stride]
+    std::vector<int32_t> tap_pos; // [W]
+    std::vector<float> tap_stage; // host staging for one batch capture [tap_n][maxM][dim]
+    int tap_maxm = 0;
+    bool tap_pending = false;
+    bool tap_capture = false;
+    // Verify (batched target forward + rollback) state for one draft cycle.
+    bool verify_active = false;
+    int verify_pos0 = 0, verify_M = 0, verify_row = 0;
+    std::vector<std::vector<float>> v_win_old;
+    std::vector<std::vector<int32_t>> v_winpos_old;
+    struct vsrc_save {
+        int clen = 0, ring_n = 0, ik_rows = 0;
+        std::vector<float> rkv, rsc;
+    };
+    std::vector<vsrc_save> v_src_old;
+    std::vector<std::vector<float>> v_ring_k, v_ring_g;
+    int64_t v_hist[8] = {0};
+    int v_hist_n = 0;
+    // prefix snapshot of the drafter's main-KV rings (restored with the target
+    // caches so a warm prefix hit keeps speculative drafting usable).
+    std::vector<std::vector<float>> pc_dring_kv;
+    std::vector<std::vector<int32_t>> pc_dring_pos;
+    bool pc_dspark = false;
 
     // host staging
     float *hstage = nullptr, *pstage = nullptr, *sstage = nullptr;
@@ -657,6 +717,16 @@ struct ds41_gpu_state {
     }
 
     void reset_state();
+    void init_dspark();
+    void reset_dspark();
+    void capture_taps_layer(int li, int dev, const float * h, int M, int pos_base);
+    void finish_taps(int M, int pos_base);
+    void seed_draft_range(int p_start, int p_end);
+    std::vector<int> draft_block(int anchor, int pos0, std::vector<float> * conf_out);
+    void draft_cpu_moe(int il, const float * x_host, float * y_host, const int32_t * rids, const float * rwts);
+    void verify_begin(const int * toks, int M, int pos0, std::vector<int> & hrows,
+                      std::vector<float> & margins);
+    void verify_commit(int keep, int pos0, int M, const int * toks);
 
     // dense GEMV (raw GGUF type) and group form
     void gemv_calls(int dev, uint32_t type, std::vector<gemv_seg> & segs);
@@ -710,6 +780,87 @@ struct ds41_gpu_state {
     void head_rows(int dev, const float * h, const float * pre);
 
     void route_one(int li, const float * x, int dev, int32_t * ids, float * wts);
+};
+
+// Device-side DSpark drafter: the uploaded sidecar weights, per-stage private
+// main-KV rings and the block-forward scratch.  The target forward owns the
+// target-tap capture and the verify/rollback; this struct is driven by
+// ds41_gpu_state::draft_block / seed_draft_range.
+struct ds41_dspark_gpu {
+    struct wref {
+        const void * p = nullptr;
+        uint32_t t = 0;
+    };
+    struct layer_dev {
+        int dev = -1;
+        wref wq_a, wq_b, wkv, wo_a, wo_b, ffn_gate, ffn_up, ffn_down, gate_inp;
+        const void * ge = nullptr, * ue = nullptr, * de = nullptr;
+        size_t ge_pb = 0, ue_pb = 0, de_pb = 0;
+        uint32_t gt = 0, ut = 0, dt = 0;
+        const float * attn_norm = nullptr, * q_a_norm = nullptr, * kv_norm = nullptr;
+        const float * attn_sinks = nullptr, * ffn_norm = nullptr;
+        const float * hc_attn_fn = nullptr, * hc_attn_base = nullptr, * hc_attn_scale = nullptr;
+        const float * hc_ffn_fn = nullptr, * hc_ffn_base = nullptr, * hc_ffn_scale = nullptr;
+        const float * exp_bias = nullptr;
+        float clamp_exp = 10.f, clamp_shexp = 10.f;
+        float * ring_kv = nullptr;   // [ring][D]
+        int32_t * ring_pos = nullptr; // [ring]
+    };
+    struct layer_scratch {
+        int dev = -1;
+        float *h = nullptr, *res = nullptr, *x = nullptr, *qr = nullptr;
+        float *qb = nullptr, *kv = nullptr, *ob = nullptr, *og = nullptr;
+        float *y = nullptr, *sfn = nullptr;
+        float *sh_g = nullptr, *sh_u = nullptr, *sh_h = nullptr;
+        float *a_pre = nullptr, *a_post = nullptr, *a_comb = nullptr;
+        float *f_pre = nullptr, *f_post = nullptr, *f_comb = nullptr;
+        float *pre_cur = nullptr; // [T][hc] attention pre-mix carried across stages
+        float *mixes = nullptr, *parts = nullptr;
+        float *moe_x = nullptr, *moe_g = nullptr, *moe_u = nullptr, *moe_h = nullptr, *moe_y = nullptr;
+        float *r_logits = nullptr, *r_wts = nullptr;
+        int32_t * r_ids = nullptr;
+        float *col = nullptr; // [T][dim] collapsed output on the last stage
+        float *seed_x = nullptr; // [ring][dim] main_x for stages off device 0
+        float *seed_kv = nullptr; // [ring][D]
+    };
+    std::unique_ptr<ds41_dspark_model> model;
+    ds41_dspark_plan plan;
+    int n_layer = 0, n_target = 0, dim = 0, ff_exp = 0, ff_shexp = 0;
+    int H = 0, D = 0, n_rot = 0, rot_off = 0, q_lora = 0, out_g = 0, out_rank = 0;
+    int E = 0, topk = 0, rank = 0, W = 0, T = 0, n_vocab = 0;
+    float expert_scale = 1.f, rms_eps = 1e-20f, sinkhorn_eps = 1e-6f;
+    int sinkhorn_iters = 20, hc = 0;
+    std::vector<layer_dev> layer;
+    std::vector<layer_scratch> scr;
+    // Global (device 0) sidecar tensors: fc, enc/output norms, markov_w2.
+    wref fc;
+    const void * markov_w2 = nullptr;
+    uint32_t markov_w2_type = 0;
+    const float * enc_norm = nullptr, * output_norm = nullptr;
+    const float * markov_w2_bias = nullptr; // device copy on dev 0
+    const float * conf_proj = nullptr; // host F32 [dim+rank]
+    const float * conf_bias = nullptr;
+    // Global scratch on device 0.
+    float * seed_in = nullptr, * seed_main = nullptr; // [W][n_target*dim], [W][dim]
+    float * xh0 = nullptr, * xn = nullptr; // [T][dim]
+    float * logits_row = nullptr, * mbias = nullptr; // [n_vocab]
+    float * mvec = nullptr; // [rank]
+    // host staging / mirrors for small per-draft control values
+    std::vector<float> hstage, pstage, xstage;
+    std::vector<int32_t> r_ids_host;
+    std::vector<float> r_wts_host;
+    std::vector<float> mrow; // [rank]
+    std::vector<float> xh_host; // [T][dim]
+    std::vector<float> logits_host_row; // [n_vocab]
+    // Routed draft experts are read straight from the sidecar mmap on the CPU
+    // by default: they are 6.7 GiB of MXFP4 (15 pairs/stage) and keeping them
+    // off the 16 GiB cards leaves the trunk bank almost intact.  Uploading them
+    // is available with PF_DS41_DSPARK_GPU_EXPERTS=1 when the budget is lower.
+    bool cpu_experts = true;
+    std::vector<float> cpu_x, cpu_y, cpu_d;
+    size_t bytes_dev[8] = {0};
+    int forced_dev = -1;
+    bool ready = false;
 };
 
 ds41_gpu_state::ds41_gpu_state(engine & en)
@@ -1087,6 +1238,10 @@ ds41_gpu_state::ds41_gpu_state(engine & en)
         }
     }
 
+    // Load/place/upload the DSpark sidecar before the expert bank is sized so
+    // its per-card weight + scratch bytes are subtracted from the bank budget.
+    init_dspark();
+
     // ---- routed-expert bank ----------------------------------------------
     // banks[li*ndev + c]: without the split only the owning card is allocated;
     // with PF_DS41_SPLIT each card holds the experts whose id it owns, so the
@@ -1116,6 +1271,9 @@ ds41_gpu_state::ds41_gpu_state(engine & en)
     }
     for (int c = 0; c < ndev; c++) {
         card_reserve[c] += 512ULL * 1024 * 1024;
+        if (dspark_on && dspark) {
+            card_reserve[c] += dspark->bytes_dev[(size_t)c];
+        }
     }
     if (split_exp) {
         // The id ratio (split_c0, by link speed) is NOT the budget ratio: card 0
@@ -1406,6 +1564,980 @@ void ds41_gpu_state::rms_rows(int dev, const float * x, const void * w, float * 
 // ===========================================================================
 // Sequence state
 // ===========================================================================
+// ===========================================================================
+// DSpark sidecar: load, place, upload and allocate the drafter
+// ===========================================================================
+void ds41_gpu_state::init_dspark() {
+    if (!e.ds41x_.dspark_requested || e.ds41x_.draft_path.empty()) {
+        return;
+    }
+    const std::string & path = e.ds41x_.draft_path;
+    if (batch_m <= 0) {
+        si::logf("[dspark] PF_DS41_BATCH_PF=0 disables the batched target verify; plain decode\n");
+        return;
+    }
+    auto G = std::make_unique<ds41_dspark_gpu>();
+    G->model = std::make_unique<ds41_dspark_model>();
+    G->model->load(path, dim, hp.n_vocab);
+    const ds41_dspark_hp & h = G->model->hp;
+    const ds41_dspark_model & DM = *G->model;
+
+    ds41_dspark_target_facts tf;
+    tf.n_layer = hp.n_layer;
+    tf.n_embd = hp.n_embd;
+    tf.n_vocab = hp.n_vocab;
+    auto kv_int = [&](const char * k, int def) -> int {
+        const gguf_kv * v = m.gguf.meta(k);
+        if (!v) {
+            return def;
+        }
+        return v->type == 5 ? (int)v->i64 : (int)v->u64;
+    };
+    tf.has_dspark = m.gguf.meta("deepseek41.dspark.block_size") != nullptr;
+    tf.block_size = kv_int("deepseek41.dspark.block_size", -1);
+    tf.noise_token_id = kv_int("deepseek41.dspark.noise_token_id", -1);
+    tf.markov_rank = kv_int("deepseek41.dspark.markov_rank", -1);
+    tf.expert_count = kv_int("deepseek41.dspark.expert_count", -1);
+    tf.expert_used = kv_int("deepseek41.dspark.expert_used_count", -1);
+    if (const gguf_kv * tl = m.gguf.meta("deepseek41.dspark.target_layers")) {
+        if (tl->is_arr()) {
+            tf.n_target = std::min<int>((int)tl->arr.size(), 16);
+            for (int i = 0; i < tf.n_target; i++) {
+                tf.target_layers[i] = (int)tl->arr[(size_t)i].i64;
+            }
+        }
+    }
+    auto fail = [&](const std::string & w) {
+        throw std::runtime_error("[dspark] " + w);
+    };
+    if (!ds41_dspark_check_target(h, tf, nullptr)) {
+        std::string why;
+        ds41_dspark_check_target(h, tf, &why);
+        fail(why);
+    }
+    // The draft stages reuse the target's MLA geometry and RoPE tables; a
+    // sidecar whose head/rope/window disagree would silently run the wrong
+    // attention math, so refuse it at startup instead of drafting noise.
+    if (h.n_head != H || h.n_rot != n_rot || h.head_dim != D || h.q_lora_rank != q_lora ||
+        h.out_group_count != out_g || h.out_lora_rank != out_rank || h.sliding_window != W) {
+        fail("sidecar MLA geometry (heads/head_dim/n_rot/q_lora/out groups/window) disagrees with the target");
+    }
+    if (h.hc_mult != hc) {
+        fail("sidecar hyper_connection.count disagrees with the target mHC stream count");
+    }
+    if (std::fabs(h.rope_base - hp.rope_base) > 1e-3f) {
+        fail("sidecar rope.freq_base disagrees with the target ratio-0 RoPE base");
+    }
+    if ((dim % 256) != 0 || (h.n_ff_exp % 256) != 0 || (h.n_ff_shexp % 256) != 0) {
+        fail("draft dense GEMV requires embedding/FFN widths divisible by 256");
+    }
+    int forced = -1;
+    if (const char * dv = si::env::str("PF_DS41_DSPARK_DEV")) {
+        if (std::strcmp(dv, "auto") != 0 && dv[0] != '\0') {
+            forced = atoi(dv);
+        }
+    }
+    if (forced >= ndev) {
+        fail("PF_DS41_DSPARK_DEV out of range");
+    }
+    for (int d = 0; d < ndev; d++) {
+        if (e.dev_kind_[(size_t)d] != 0) {
+            fail("the DSpark forward needs an all-GPU --layer-map");
+        }
+    }
+    std::string why;
+    if (!ds41_dspark_make_plan(h, tf, ndev, forced, DM.layer_bytes, DM.global_bytes, &G->plan, &why)) {
+        fail(why);
+    }
+    // Measured best on the 2x16 GiB bank-limited box: 4 drafts (M=5 verify
+    // rows) balances acceptance against target rows/cycle better than the full
+    // block_size=5; the full block remains reachable with PF_DS41_DSPARK_NMAX=5.
+    dspark_nmax = std::min(h.block_size, 4);
+    if (const char * nm = si::env::str("PF_DS41_DSPARK_NMAX")) {
+        const int v = atoi(nm);
+        if (v > 0) {
+            dspark_nmax = std::min(v, h.block_size);
+        }
+    }
+    G->forced_dev = forced;
+    G->n_layer = h.n_layer;
+    G->n_target = h.n_target;
+    G->dim = h.n_embd;
+    G->ff_exp = h.n_ff_exp;
+    G->ff_shexp = h.n_ff_shexp;
+    G->H = h.n_head;
+    G->D = h.head_dim;
+    G->n_rot = h.n_rot;
+    G->rot_off = h.rot_off;
+    G->q_lora = h.q_lora_rank;
+    G->out_g = h.out_group_count;
+    G->out_rank = h.out_lora_rank;
+    G->E = h.n_expert;
+    G->topk = h.n_expert_used;
+    G->rank = h.markov_rank;
+    G->W = h.sliding_window;
+    G->T = h.block_size;
+    G->n_vocab = hp.n_vocab;
+    G->expert_scale = h.expert_scale;
+    G->rms_eps = h.rms_eps;
+    G->sinkhorn_iters = h.hc_sinkhorn;
+    G->sinkhorn_eps = h.hc_eps;
+    G->hc = h.hc_mult;
+    G->conf_proj = DM.conf_proj;
+    G->conf_bias = DM.conf_bias;
+
+    auto dalloc_b = [&](int dev, size_t nbytes, const char * what) -> uint8_t * {
+        if (nbytes == 0) {
+            return nullptr;
+        }
+        uint8_t * p = alloc_dev<uint8_t>(dev, nbytes, what);
+        G->bytes_dev[(size_t)dev] += nbytes;
+        if ((size_t)dev < e.dev_used_bytes_.size()) {
+            e.dev_used_bytes_[(size_t)dev] += (uint64_t)nbytes;
+        }
+        return p;
+    };
+    auto up_bytes = [&](int dev, const void * src, size_t nbytes, const char * what) -> const void * {
+        uint8_t * p = dalloc_b(dev, nbytes, what);
+        if (p && src && nbytes) {
+            Q(dev).memcpy((void *)p, src, nbytes);
+        }
+        return p;
+    };
+    auto wt_bytes = [](const wt & w) -> size_t {
+        return ggml_row_bytes(w.type, (uint64_t)w.K) * (size_t)std::max(0, w.N);
+    };
+    auto up_wt = [&](int dev, const wt & w, const char * what) -> ds41_dspark_gpu::wref {
+        return {up_bytes(dev, w.data, wt_bytes(w), what), w.type};
+    };
+    auto up_f32 = [&](int dev, const float * p, size_t n, const char * what) -> const float * {
+        return (const float *)up_bytes(dev, p, n * sizeof(float), what);
+    };
+    auto dfloat = [&](int dev, size_t n, const char * what) -> float * {
+        return (float *)dalloc_b(dev, n * sizeof(float), what);
+    };
+    auto di32 = [&](int dev, size_t n, const char * what) -> int32_t * {
+        return (int32_t *)dalloc_b(dev, n * sizeof(int32_t), what);
+    };
+
+    const int gd = G->plan.global_dev; // 0: the target LM head / output norm live here
+    G->fc = up_wt(gd, DM.fc, "dspark fc");
+    G->markov_w2 = up_bytes(gd, DM.markov_w2.data, wt_bytes(DM.markov_w2), "dspark markov_w2");
+    G->markov_w2_type = DM.markov_w2.type;
+    if (DM.markov_w2_bias) {
+        G->markov_w2_bias = up_f32(gd, DM.markov_w2_bias, (size_t)hp.n_vocab, "dspark markov_w2 bias");
+    }
+    G->enc_norm = up_f32(gd, DM.enc_norm, (size_t)dim, "dspark enc norm");
+    G->output_norm = up_f32(gd, DM.output_norm, (size_t)dim, "dspark output norm");
+
+    G->layer.resize((size_t)h.n_layer);
+    G->scr.resize((size_t)h.n_layer);
+    bool all_type39 = true;
+    for (int il = 0; il < h.n_layer; il++) {
+        if (DM.layers[(size_t)il].gate_exps.type != 39 || DM.layers[(size_t)il].up_exps.type != 39 ||
+            DM.layers[(size_t)il].down_exps.type != 39) {
+            all_type39 = false;
+        }
+    }
+    const bool want_gpu_experts = si::env::i32("PF_DS41_DSPARK_GPU_EXPERTS", 0) != 0;
+    if (!want_gpu_experts && !all_type39) {
+        fail("CPU DSpark experts require MXFP4 (type 39) sidecar experts; set PF_DS41_DSPARK_GPU_EXPERTS=1");
+    }
+    G->cpu_experts = !want_gpu_experts;
+    const int kparts = (int)ds41_hc_mix_partials(h.hc_mult);
+    const size_t T = (size_t)h.block_size;
+    const size_t W = (size_t)h.sliding_window;
+    const size_t hc_b = (size_t)h.hc_mult * (size_t)dim;
+    const size_t qb_b = (size_t)h.n_head * (size_t)h.head_dim;
+    const size_t og_b = (size_t)h.out_group_count * (size_t)h.out_lora_rank;
+    const size_t hc_mix_b = (size_t)(2 + h.hc_mult) * (size_t)h.hc_mult;
+    for (int il = 0; il < h.n_layer; il++) {
+        const ds41_dspark_layer & L = DM.layers[(size_t)il];
+        ds41_dspark_gpu::layer_dev & D = G->layer[(size_t)il];
+        const int dev = G->plan.layer_dev[il];
+        D.dev = dev;
+        D.wq_a = up_wt(dev, L.wq_a, "dspark wq_a");
+        D.wq_b = up_wt(dev, L.wq_b, "dspark wq_b");
+        D.wkv = up_wt(dev, L.wkv, "dspark wkv");
+        D.wo_a = up_wt(dev, L.wo_a, "dspark wo_a");
+        D.wo_b = up_wt(dev, L.wo_b, "dspark wo_b");
+        D.ffn_gate = up_wt(dev, L.ffn_gate, "dspark ffn gate");
+        D.ffn_up = up_wt(dev, L.ffn_up, "dspark ffn up");
+        D.ffn_down = up_wt(dev, L.ffn_down, "dspark ffn down");
+        D.gate_inp = up_wt(dev, L.gate_inp, "dspark gate inp");
+        if (!G->cpu_experts) {
+            D.ge = up_bytes(dev, L.gate_exps.data, L.gate_exps.plane_bytes * (size_t)L.gate_exps.E, "dspark gate exps");
+            D.ue = up_bytes(dev, L.up_exps.data, L.up_exps.plane_bytes * (size_t)L.up_exps.E, "dspark up exps");
+            D.de = up_bytes(dev, L.down_exps.data, L.down_exps.plane_bytes * (size_t)L.down_exps.E, "dspark down exps");
+        }
+        D.ge_pb = L.gate_exps.plane_bytes;
+        D.ue_pb = L.up_exps.plane_bytes;
+        D.de_pb = L.down_exps.plane_bytes;
+        D.gt = L.gate_exps.type;
+        D.ut = L.up_exps.type;
+        D.dt = L.down_exps.type;
+        D.attn_norm = up_f32(dev, L.attn_norm, (size_t)dim, "dspark attn norm");
+        D.q_a_norm = up_f32(dev, L.q_a_norm, (size_t)h.q_lora_rank, "dspark q_a norm");
+        D.kv_norm = up_f32(dev, L.kv_norm, (size_t)h.head_dim, "dspark kv norm");
+        D.attn_sinks = up_f32(dev, L.attn_sinks, (size_t)h.n_head, "dspark sinks");
+        D.ffn_norm = up_f32(dev, L.ffn_norm, (size_t)dim, "dspark ffn norm");
+        D.hc_attn_fn = (const float *)up_bytes(dev, L.hc_attn_fn.data, wt_bytes(L.hc_attn_fn), "dspark hc attn fn");
+        D.hc_attn_base = up_f32(dev, L.hc_attn_base, hc_mix_b, "dspark hc attn base");
+        D.hc_attn_scale = up_f32(dev, L.hc_attn_scale, 3, "dspark hc attn scale");
+        D.hc_ffn_fn = (const float *)up_bytes(dev, L.hc_ffn_fn.data, wt_bytes(L.hc_ffn_fn), "dspark hc ffn fn");
+        D.hc_ffn_base = up_f32(dev, L.hc_ffn_base, hc_mix_b, "dspark hc ffn base");
+        D.hc_ffn_scale = up_f32(dev, L.hc_ffn_scale, 3, "dspark hc ffn scale");
+        D.exp_bias = up_f32(dev, L.exp_probs_b, (size_t)h.n_expert, "dspark exp bias");
+        D.clamp_exp = L.clamp_exp;
+        D.clamp_shexp = L.clamp_shexp;
+        D.ring_kv = dfloat(dev, W * (size_t)h.head_dim, "dspark main-KV ring");
+        D.ring_pos = di32(dev, W, "dspark ring positions");
+        Q(dev).memset(D.ring_pos, 0xff, W * sizeof(int32_t));
+
+        ds41_dspark_gpu::layer_scratch & S = G->scr[(size_t)il];
+        S.dev = dev;
+        S.h = dfloat(dev, T * hc_b, "dspark h");
+        S.res = dfloat(dev, T * hc_b, "dspark res");
+        S.x = dfloat(dev, T * (size_t)dim, "dspark x");
+        S.qr = dfloat(dev, T * (size_t)h.q_lora_rank, "dspark qr");
+        S.qb = dfloat(dev, T * qb_b, "dspark qb");
+        S.kv = dfloat(dev, T * (size_t)h.head_dim, "dspark kv");
+        S.ob = dfloat(dev, T * qb_b, "dspark ob");
+        S.og = dfloat(dev, T * og_b, "dspark og");
+        S.y = dfloat(dev, T * (size_t)dim, "dspark y");
+        S.sfn = dfloat(dev, T * (size_t)dim, "dspark sfn");
+        S.sh_g = dfloat(dev, T * (size_t)h.n_ff_shexp, "dspark sh g");
+        S.sh_u = dfloat(dev, T * (size_t)h.n_ff_shexp, "dspark sh u");
+        S.sh_h = dfloat(dev, T * (size_t)h.n_ff_shexp, "dspark sh h");
+        S.a_pre = dfloat(dev, T * (size_t)h.hc_mult, "dspark a_pre");
+        S.a_post = dfloat(dev, T * (size_t)h.hc_mult, "dspark a_post");
+        S.a_comb = dfloat(dev, T * (size_t)h.hc_mult * (size_t)h.hc_mult, "dspark a_comb");
+        S.f_pre = dfloat(dev, T * (size_t)h.hc_mult, "dspark f_pre");
+        S.f_post = dfloat(dev, T * (size_t)h.hc_mult, "dspark f_post");
+        S.f_comb = dfloat(dev, T * (size_t)h.hc_mult * (size_t)h.hc_mult, "dspark f_comb");
+        S.pre_cur = dfloat(dev, T * (size_t)h.hc_mult, "dspark pre_cur");
+        S.mixes = dfloat(dev, T * hc_mix_b, "dspark mixes");
+        S.parts = dfloat(dev, T * (size_t)kparts, "dspark mix partials");
+        const size_t moe_rows = T * (size_t)h.n_expert_used;
+        if (!G->cpu_experts) {
+            S.moe_x = dfloat(dev, moe_rows * (size_t)dim, "dspark moe x");
+            S.moe_g = dfloat(dev, moe_rows * (size_t)h.n_ff_exp, "dspark moe g");
+            S.moe_u = dfloat(dev, moe_rows * (size_t)h.n_ff_exp, "dspark moe u");
+            S.moe_h = dfloat(dev, moe_rows * (size_t)h.n_ff_exp, "dspark moe h");
+        }
+        S.moe_y = dfloat(dev, T * (size_t)dim, "dspark moe y");
+        S.r_logits = dfloat(dev, T * (size_t)h.n_expert, "dspark router logits");
+        S.r_wts = dfloat(dev, T * (size_t)h.n_expert_used, "dspark router wts");
+        S.r_ids = di32(dev, T * (size_t)h.n_expert_used, "dspark router ids");
+        S.col = dfloat(dev, (G->cpu_experts ? T : T * (size_t)h.n_expert_used) * (size_t)dim,
+                       "dspark collapsed hidden");
+        S.seed_x = dfloat(dev, W * (size_t)dim, "dspark seed x");
+        S.seed_kv = dfloat(dev, W * (size_t)h.head_dim, "dspark seed kv");
+    }
+    G->seed_in = dfloat(gd, W * (size_t)h.n_target * (size_t)dim, "dspark seed in");
+    G->seed_main = dfloat(gd, W * (size_t)dim, "dspark seed main");
+    G->xh0 = dfloat(gd, T * (size_t)dim, "dspark xh");
+    G->xn = dfloat(gd, T * (size_t)dim, "dspark xn");
+    G->logits_row = dfloat(gd, (size_t)hp.n_vocab, "dspark logits row");
+    G->mbias = dfloat(gd, (size_t)hp.n_vocab, "dspark markov bias");
+    G->mvec = dfloat(gd, (size_t)h.markov_rank, "dspark markov vec");
+    G->hstage.resize(T * hc_b);
+    G->pstage.resize(T * (size_t)h.hc_mult);
+    G->xstage.resize(W * (size_t)dim);
+    G->r_ids_host.resize(T * (size_t)h.n_expert_used);
+    G->r_wts_host.resize(T * (size_t)h.n_expert_used);
+    if (G->cpu_experts) {
+        const size_t P = T * (size_t)h.n_expert_used;
+        G->cpu_x.resize(T * (size_t)dim);
+        G->cpu_y.resize(T * (size_t)dim);
+        G->cpu_d.resize(P * (size_t)dim);
+    }
+    G->mrow.resize((size_t)h.markov_rank);
+    G->xh_host.resize(T * (size_t)dim);
+    G->logits_host_row.resize((size_t)hp.n_vocab);
+
+    // Target-tap capture scratch on each device that owns a target layer.
+    tap_n = h.n_target;
+    tap_stride = tap_n * dim;
+    for (int i = 0; i < 64; i++) {
+        tap_slot_of_layer[i] = -1;
+    }
+    for (int i = 0; i < h.n_target; i++) {
+        const int li = h.target_layers[i];
+        if (li < 0 || li >= hp.n_layer) {
+            fail("target tap layer out of range");
+        }
+        if (d.is_ple[li]) {
+            fail("target tap layer is an Engram layer (unsupported)");
+        }
+        if (li < 64) {
+            tap_slot_of_layer[li] = i;
+        }
+    }
+    tap_host.assign((size_t)W * (size_t)tap_stride, 0.f);
+    tap_pos.assign((size_t)W, -1);
+    const size_t maxr = (size_t)std::max(batch_m, (int)W);
+    tap_maxm = (int)maxr;
+    tap_stage.assign((size_t)tap_n * maxr * (size_t)dim, 0.f);
+    std::vector<bool> tap_alloc((size_t)ndev, false);
+    for (int i = 0; i < h.n_target; i++) {
+        const int li = h.target_layers[i];
+        const int dev = dev_of_layer(li);
+        if (dev < 0 || dev >= ndev) {
+            fail("target tap layer maps to no GPU device");
+        }
+        if (!tap_alloc[(size_t)dev]) {
+            DV(dev).tapbuf = (float *)dalloc_b(dev, maxr * (size_t)dim * sizeof(float), "dspark tap capture");
+            tap_alloc[(size_t)dev] = true;
+        }
+    }
+    // Queue the remaining uploads and fail loudly if any device allocation was
+    // rejected before we hand the plan to the bank sizing.
+    for (int d = 0; d < ndev; d++) {
+        Q(d).wait();
+    }
+    std::string plan_txt;
+    for (int il = 0; il < h.n_layer; il++) {
+        plan_txt += (il ? "," : "");
+        plan_txt += std::to_string(G->plan.layer_dev[il]);
+    }
+    si::logf("[dspark] %s: %s loaded: %d stages block=%d ring=%d taps=[%d,%d,%d] markov=%d; "
+             "stage->gpu [%s] experts=%s, reserve %.0f/%.0f MiB (gpu0/gpu1)\n",
+             e.mp_ ? e.mp_->key : "deepseek41", path.c_str(), h.n_layer, h.block_size, h.sliding_window,
+             h.target_layers[0], h.target_layers[std::min(1, h.n_target - 1)],
+             h.target_layers[h.n_target - 1], h.markov_rank, plan_txt.c_str(),
+             G->cpu_experts ? "cpu" : "gpu",
+             (double)G->bytes_dev[0] / 1048576.0, ndev > 1 ? (double)G->bytes_dev[1] / 1048576.0 : 0.0);
+    G->ready = true;
+    dspark = std::move(G);
+    dspark_on = true;
+}
+
+void ds41_gpu_state::capture_taps_layer(int li, int dev, const float * h, int M, int pos_base) {
+    (void)pos_base;
+    if (!dspark_on || !tap_capture || !dspark || M <= 0 || M > tap_maxm) {
+        return;
+    }
+    if (li < 0 || li >= 64) {
+        return;
+    }
+    const int slot = tap_slot_of_layer[li];
+    if (slot < 0) {
+        return;
+    }
+    hc_mean_launch(Q(dev), h, DV(dev).tapbuf, M, hc, dim);
+    Q(dev).memcpy(tap_stage.data() + ((size_t)slot * (size_t)tap_maxm) * (size_t)dim, DV(dev).tapbuf,
+                  (size_t)M * (size_t)dim * sizeof(float));
+    tap_pending = true;
+}
+
+void ds41_gpu_state::finish_taps(int M, int pos_base) {
+    if (!dspark_on || !tap_capture || !tap_pending || M <= 0 || M > tap_maxm) {
+        tap_pending = false;
+        return;
+    }
+    for (int d = 0; d < ndev; d++) {
+        Q(d).wait();
+    }
+    const int W = dspark->W;
+    for (int slot = 0; slot < tap_n; slot++) {
+        const float * src = tap_stage.data() + ((size_t)slot * (size_t)tap_maxm) * (size_t)dim;
+        for (int r = 0; r < M; r++) {
+            const int pos = pos_base + r;
+            if (pos < 0) {
+                continue;
+            }
+            const int rs = pos % W;
+            std::memcpy(tap_host.data() + (size_t)rs * (size_t)tap_stride + (size_t)slot * (size_t)dim,
+                        src + (size_t)r * (size_t)dim, (size_t)dim * sizeof(float));
+            tap_pos[(size_t)rs] = pos;
+        }
+    }
+    tap_pending = false;
+}
+
+void ds41_gpu_state::seed_draft_range(int p_start, int p_end) {
+    if (!dspark_on || !dspark || !dspark->ready) {
+        return;
+    }
+    ds41_dspark_gpu & G = *dspark;
+    if (p_end <= p_start) {
+        return;
+    }
+    if (p_start < p_end - G.W) {
+        p_start = p_end - G.W;
+    }
+    const int nfeat = G.n_target * dim;
+    std::vector<int> positions;
+    std::vector<float> in_host;
+    positions.reserve((size_t)(p_end - p_start));
+    in_host.reserve((size_t)(p_end - p_start) * (size_t)nfeat);
+    int missing = 0;
+    for (int p = p_start; p < p_end; p++) {
+        const int rs = p % G.W;
+        if (rs < 0 || rs >= (int)tap_pos.size() || tap_pos[(size_t)rs] != p) {
+            missing++;
+            continue;
+        }
+        positions.push_back(p);
+        const float * row = tap_host.data() + (size_t)rs * (size_t)tap_stride;
+        in_host.insert(in_host.end(), row, row + nfeat);
+    }
+    if (missing > 0 && si::env::i32("PF_DS41_DSPARK_DEBUG", 0) != 0) {
+        si::logf("[dspark] seed %d..%d: %d positions without captured target taps\n", p_start, p_end, missing);
+    }
+    const int n = (int)positions.size();
+    if (n <= 0) {
+        return;
+    }
+    const int gd = G.plan.global_dev;
+    static const bool dbg_seed = si::env::flag("PF_DS41_DSPARK_DEBUG");
+    if (dbg_seed) {
+        si::logf("[dspark] seed %d..%d (%d positions, %d missing)\n", p_start, p_end, n, missing);
+    }
+    Q(gd).memcpy(G.seed_in, in_host.data(), (size_t)n * (size_t)nfeat * sizeof(float));
+    gemv1_rows(gd, G.fc.p, G.fc.t, nfeat, G.dim, G.seed_in, nfeat, G.seed_main, G.dim, n);
+    rmsnorm_launch(Q(gd), G.seed_main, G.enc_norm, G.seed_main, n, G.dim, G.rms_eps);
+    std::vector<float> main_host((size_t)n * (size_t)G.dim);
+    Q(gd).memcpy(main_host.data(), G.seed_main, main_host.size() * sizeof(float)).wait();
+    for (int il = 0; il < G.n_layer; il++) {
+        const ds41_dspark_gpu::layer_dev & D = G.layer[(size_t)il];
+        ds41_dspark_gpu::layer_scratch & S = G.scr[(size_t)il];
+        const int dev = D.dev;
+        sycl::queue & q = Q(dev);
+        const float * xin = G.seed_main;
+        if (dev != gd) {
+            q.memcpy(S.seed_x, main_host.data(), main_host.size() * sizeof(float));
+            xin = S.seed_x;
+        }
+        gemv1_rows(dev, D.wkv.p, D.wkv.t, G.dim, G.D, xin, G.dim, S.seed_kv, G.D, n);
+        rmsnorm_launch(q, S.seed_kv, D.kv_norm, S.seed_kv, n, G.D, G.rms_eps);
+        for (int r = 0; r < n; r++) {
+            float * kv = S.seed_kv + (size_t)r * (size_t)G.D;
+            ds41_rope_launch(q, kv, 1, G.D, G.rot_off, G.n_rot, positions[(size_t)r], 0, DV(dev).fwin, false);
+            fp8_round_launch(q, kv, G.D);
+            ds41_window_write_launch(q, kv, D.ring_kv, D.ring_pos, positions[(size_t)r], G.W, G.D);
+        }
+    }
+}
+
+std::vector<int> ds41_gpu_state::draft_block(int anchor, int pos0, std::vector<float> * conf_out) {
+    std::vector<int> drafts;
+    if (!dspark_on || !dspark || !dspark->ready || dspark_nmax <= 0) {
+        return drafts;
+    }
+    ds41_dspark_gpu & G = *dspark;
+    const ds41_dspark_model & DM = *G.model;
+    static const bool dbg = si::env::flag("PF_DS41_DSPARK_DEBUG");
+    const int T = G.T;
+    const int n_topk = G.topk;
+    if (dbg) {
+        si::logf("[dspark] draft_block anchor=%d pos0=%d\n", anchor, pos0);
+    }
+    const int nd = std::min(dspark_nmax, T);
+    if (anchor < 0 || anchor >= G.n_vocab) {
+        return drafts;
+    }
+    const int gd = G.plan.global_dev;
+    const size_t hrow_b = (size_t)hc * (size_t)dim;
+    const size_t qb_b = (size_t)H * (size_t)D;
+    const size_t og_b = (size_t)out_g * (size_t)out_rank;
+    const size_t hc_mix_b = (size_t)(2 + hc) * (size_t)hc;
+    const size_t comb_b = (size_t)hc * (size_t)hc;
+    const int kparts = (int)ds41_hc_mix_partials(hc);
+    const float kq_scale = 1.f / std::sqrt((float)D);
+
+    // Block embeddings: [anchor, noise x (block_size-1)] from the target's
+    // shared token embedding table (dequantized on the host, replicated to hc).
+    const wt & te = m.tok_embd;
+    const size_t te_rb = ggml_row_bytes(te.type, (uint64_t)te.K);
+    const char * te_base = (const char *)wp(0, te.data);
+    std::vector<float> emb((size_t)T * (size_t)dim);
+    for (int t = 0; t < T; t++) {
+        const int id = (t == 0) ? anchor : DM.hp.noise_token_id;
+        if (id < 0 || id >= G.n_vocab) {
+            throw std::runtime_error("[dspark] noise token id out of vocabulary");
+        }
+        dequantize_row(te.type, te_base + (size_t)id * te_rb, emb.data() + (size_t)t * (size_t)dim, dim);
+    }
+    for (int t = 0; t < T; t++) {
+        float * hrow = G.hstage.data() + (size_t)t * hrow_b;
+        const float * erow = emb.data() + (size_t)t * (size_t)dim;
+        for (int s = 0; s < hc; s++) {
+            std::memcpy(hrow + (size_t)s * (size_t)dim, erow, (size_t)dim * sizeof(float));
+        }
+    }
+    std::vector<float> pre_init((size_t)T * (size_t)hc, 0.f);
+    for (int t = 0; t < T; t++) {
+        pre_init[(size_t)t * (size_t)hc] = 1.f;
+    }
+    {
+        ds41_dspark_gpu::layer_scratch & S0 = G.scr[0];
+        const int dev0 = G.layer[0].dev;
+        Q(dev0).memcpy(S0.h, G.hstage.data(), (size_t)T * hrow_b * sizeof(float));
+        Q(dev0).memcpy(S0.pre_cur, pre_init.data(), pre_init.size() * sizeof(float));
+    }
+    std::vector<int> rids((size_t)T * (size_t)n_topk);
+    std::vector<float> rwts((size_t)T * (size_t)n_topk);
+
+    for (int il = 0; il < G.n_layer; il++) {
+        const ds41_dspark_gpu::layer_dev & LD = G.layer[(size_t)il];
+        ds41_dspark_gpu::layer_scratch & S = G.scr[(size_t)il];
+        const int dev = LD.dev;
+        sycl::queue & q = Q(dev);
+        devbuf & dv = DV(dev);
+        if (il > 0) {
+            ds41_dspark_gpu::layer_scratch & P = G.scr[(size_t)(il - 1)];
+            const int pdev = G.layer[(size_t)(il - 1)].dev;
+            if (pdev == dev) {
+                q.memcpy(S.h, P.h, (size_t)T * hrow_b * sizeof(float));
+                q.memcpy(S.pre_cur, P.pre_cur, (size_t)T * (size_t)hc * sizeof(float));
+            } else {
+                Q(pdev).memcpy(G.hstage.data(), P.h, (size_t)T * hrow_b * sizeof(float)).wait();
+                q.memcpy(S.h, G.hstage.data(), (size_t)T * hrow_b * sizeof(float));
+                Q(pdev).memcpy(G.pstage.data(), P.pre_cur, (size_t)T * (size_t)hc * sizeof(float)).wait();
+                q.memcpy(S.pre_cur, G.pstage.data(), (size_t)T * (size_t)hc * sizeof(float));
+            }
+        }
+        // ---- A: mHC attention mixes + pre-mix/norm per row ----------------
+        q.memcpy(S.res, S.h, (size_t)T * hrow_b * sizeof(float));
+        for (int t = 0; t < T; t++) {
+            float * hrow = S.h + (size_t)t * hrow_b;
+            ds41_hc_mixes_launch(q, hrow, LD.hc_attn_fn, LD.hc_attn_scale, LD.hc_attn_base,
+                                 S.mixes + (size_t)t * hc_mix_b, S.parts + (size_t)t * (size_t)kparts,
+                                 S.a_pre + (size_t)t * (size_t)hc, S.a_post + (size_t)t * (size_t)hc,
+                                 S.a_comb + (size_t)t * comb_b, hc, dim, G.sinkhorn_iters, G.sinkhorn_eps);
+            ds41_hc_pre_launch(q, hrow, S.pre_cur + (size_t)t * (size_t)hc, dv.mixx, hc, dim);
+            rmsnorm_launch(q, dv.mixx, LD.attn_norm, S.x + (size_t)t * (size_t)dim, 1, dim, G.rms_eps);
+        }
+        // ---- B: batched q_a / q_norm / q_b / wkv / kv_norm ---------------
+        gemv1_rows(dev, LD.wq_a.p, LD.wq_a.t, G.dim, G.q_lora, S.x, G.dim, S.qr, G.q_lora, T);
+        rmsnorm_launch(q, S.qr, LD.q_a_norm, S.qr, T, G.q_lora, G.rms_eps);
+        gemv1_rows(dev, LD.wq_b.p, LD.wq_b.t, G.q_lora, G.H * G.D, S.qr, G.q_lora, S.qb, (int)qb_b, T);
+        gemv1_rows(dev, LD.wkv.p, LD.wkv.t, G.dim, G.D, S.x, G.dim, S.kv, G.D, T);
+        rmsnorm_launch(q, S.kv, LD.kv_norm, S.kv, T, G.D, G.rms_eps);
+        // ---- C: RoPE + fp8 kv, non-causal window + whole block attention ---
+        for (int t = 0; t < T; t++) {
+            const int pos = pos0 + t;
+            ds41_rope_launch(q, S.qb + (size_t)t * qb_b, H, D, rot_off, n_rot, pos, 0, dv.fwin, false);
+            ds41_rope_launch(q, S.kv + (size_t)t * (size_t)D, 1, D, rot_off, n_rot, pos, 0, dv.fwin, false);
+            fp8_round_launch(q, S.kv + (size_t)t * (size_t)D, D);
+        }
+        for (int t = 0; t < T; t++) {
+            const int pos = pos0 + t;
+            const int n_win = std::min(pos0, G.W);
+            const int win_start = std::max(0, pos0 - G.W);
+            ds41_mla_attn_launch(q, S.qb + (size_t)t * qb_b, LD.ring_kv, LD.ring_pos, G.W, S.kv, T,
+                                 LD.attn_sinks, H, D, pos, n_win, win_start, kq_scale, dv.fwin, rot_off, n_rot,
+                                 S.ob + (size_t)t * qb_b);
+            fp8_round_launch(q, S.ob + (size_t)t * qb_b, H * D);
+        }
+        // ---- D: grouped wo_a + wo_b --------------------------------------
+        const int gsz = H / out_g * D;
+        const size_t wa_row_b = ggml_row_bytes(LD.wo_a.t, (uint64_t)gsz);
+        const char * wa = (const char *)LD.wo_a.p;
+        for (int g = 0; g < out_g; g++) {
+            gemv1_rows(dev, wa + (size_t)g * (size_t)out_rank * wa_row_b, LD.wo_a.t, gsz, out_rank,
+                       S.ob + (size_t)g * (size_t)gsz, (int)qb_b, S.og + (size_t)g * (size_t)out_rank, (int)og_b, T);
+        }
+        gemv1_rows(dev, LD.wo_b.p, LD.wo_b.t, (int)og_b, G.dim, S.og, (int)og_b, S.y, G.dim, T);
+        // ---- E: mHC attention post, ffn mixes, ffn pre/norm --------------
+        for (int t = 0; t < T; t++) {
+            float * hrow = S.h + (size_t)t * hrow_b;
+            ds41_hc_post_launch(q, S.y + (size_t)t * (size_t)dim, S.res + (size_t)t * hrow_b,
+                                S.a_post + (size_t)t * (size_t)hc, S.a_comb + (size_t)t * comb_b, hrow, hc, dim);
+            q.memcpy(S.res + (size_t)t * hrow_b, hrow, hrow_b * sizeof(float));
+            ds41_hc_mixes_launch(q, hrow, LD.hc_ffn_fn, LD.hc_ffn_scale, LD.hc_ffn_base,
+                                 S.mixes + (size_t)t * hc_mix_b, S.parts + (size_t)t * (size_t)kparts,
+                                 S.f_pre + (size_t)t * (size_t)hc, S.f_post + (size_t)t * (size_t)hc,
+                                 S.f_comb + (size_t)t * comb_b, hc, dim, G.sinkhorn_iters, G.sinkhorn_eps);
+            ds41_hc_pre_launch(q, hrow, S.a_pre + (size_t)t * (size_t)hc, dv.mixx, hc, dim);
+            rmsnorm_launch(q, dv.mixx, LD.ffn_norm, S.x + (size_t)t * (size_t)dim, 1, dim, G.rms_eps);
+            q.memcpy(S.pre_cur + (size_t)t * (size_t)hc, S.f_pre + (size_t)t * (size_t)hc,
+                     (size_t)hc * sizeof(float));
+        }
+        // ---- F/G: router + shared FFN + routed experts -------------------
+        if (G.cpu_experts) {
+            // Launch the router and copy x to the host, then enqueue the shared
+            // expert behind the copy and wait on the copy event: the host CPU
+            // routed-expert pass runs while the GPU computes the shared FFN.
+            q.memcpy(dv.r_bias, LD.exp_bias, (size_t)G.E * sizeof(float));
+            ds41_router_launch(q, LD.gate_inp.p, LD.gate_inp.t, S.x, T, G.dim, dv.r_bias, nullptr, 0, G.E, G.topk,
+                               G.expert_scale, S.r_logits, S.r_ids, S.r_wts);
+            q.memcpy(rids.data(), S.r_ids, (size_t)T * (size_t)n_topk * sizeof(int32_t));
+            q.memcpy(rwts.data(), S.r_wts, (size_t)T * (size_t)n_topk * sizeof(float));
+            auto ev_x = q.memcpy(G.cpu_x.data(), S.x, (size_t)T * (size_t)dim * sizeof(float));
+            gemv1_rows(dev, LD.ffn_gate.p, LD.ffn_gate.t, G.dim, G.ff_shexp, S.x, G.dim, S.sh_g, G.ff_shexp, T);
+            gemv1_rows(dev, LD.ffn_up.p, LD.ffn_up.t, G.dim, G.ff_shexp, S.x, G.dim, S.sh_u, G.ff_shexp, T);
+            swiglu_clamp_launch(q, S.sh_g, S.sh_u, S.sh_h, T * G.ff_shexp, LD.clamp_shexp);
+            gemv1_rows(dev, LD.ffn_down.p, LD.ffn_down.t, G.ff_shexp, G.dim, S.sh_h, G.ff_shexp, S.sfn, G.dim, T);
+            ev_x.wait();
+            draft_cpu_moe(il, G.cpu_x.data(), G.cpu_y.data(), rids.data(), rwts.data());
+            q.memcpy(S.moe_y, G.cpu_y.data(), (size_t)T * (size_t)dim * sizeof(float));
+        } else {
+            gemv1_rows(dev, LD.ffn_gate.p, LD.ffn_gate.t, G.dim, G.ff_shexp, S.x, G.dim, S.sh_g, G.ff_shexp, T);
+            gemv1_rows(dev, LD.ffn_up.p, LD.ffn_up.t, G.dim, G.ff_shexp, S.x, G.dim, S.sh_u, G.ff_shexp, T);
+            swiglu_clamp_launch(q, S.sh_g, S.sh_u, S.sh_h, T * G.ff_shexp, LD.clamp_shexp);
+            gemv1_rows(dev, LD.ffn_down.p, LD.ffn_down.t, G.ff_shexp, G.dim, S.sh_h, G.ff_shexp, S.sfn, G.dim, T);
+            q.memcpy(dv.r_bias, LD.exp_bias, (size_t)G.E * sizeof(float));
+            ds41_router_launch(q, LD.gate_inp.p, LD.gate_inp.t, S.x, T, G.dim, dv.r_bias, nullptr, 0, G.E, G.topk,
+                               G.expert_scale, S.r_logits, S.r_ids, S.r_wts);
+            q.memcpy(rids.data(), S.r_ids, (size_t)T * (size_t)n_topk * sizeof(int32_t));
+            q.memcpy(rwts.data(), S.r_wts, (size_t)T * (size_t)n_topk * sizeof(float));
+            q.wait();
+            q.memset(S.moe_y, 0, (size_t)T * (size_t)dim * sizeof(float));
+            struct group_t {
+                int tok;
+                float wt;
+            };
+            std::vector<std::vector<group_t>> groups((size_t)G.E);
+            for (int t = 0; t < T; t++) {
+                for (int kk = 0; kk < n_topk; kk++) {
+                    const int e = rids[(size_t)t * (size_t)n_topk + (size_t)kk];
+                    if (e < 0 || e >= G.E) {
+                        throw std::runtime_error("[dspark] drafter router returned an expert id out of range");
+                    }
+                    groups[(size_t)e].push_back({t, rwts[(size_t)t * (size_t)n_topk + (size_t)kk]});
+                }
+            }
+            for (int e = 0; e < G.E; e++) {
+                const auto & gr = groups[(size_t)e];
+                if (gr.empty()) {
+                    continue;
+                }
+                const int g = (int)gr.size();
+                for (int gi = 0; gi < g; gi++) {
+                    q.memcpy(S.moe_x + (size_t)gi * (size_t)dim, S.x + (size_t)gr[(size_t)gi].tok * (size_t)dim,
+                             (size_t)dim * sizeof(float));
+                }
+                const void * gp = (const uint8_t *)LD.ge + (size_t)e * LD.ge_pb;
+                const void * up = (const uint8_t *)LD.ue + (size_t)e * LD.ue_pb;
+                const void * dp = (const uint8_t *)LD.de + (size_t)e * LD.de_pb;
+                gemv1_rows(dev, gp, LD.gt, G.dim, G.ff_exp, S.moe_x, G.dim, S.moe_g, G.ff_exp, g);
+                gemv1_rows(dev, up, LD.ut, G.dim, G.ff_exp, S.moe_x, G.dim, S.moe_u, G.ff_exp, g);
+                swiglu_clamp_launch(q, S.moe_g, S.moe_u, S.moe_h, g * G.ff_exp, LD.clamp_exp);
+                gemv1_rows(dev, dp, LD.dt, G.ff_exp, G.dim, S.moe_h, G.ff_exp, S.col, G.dim, g);
+                for (int gi = 0; gi < g; gi++) {
+                    yadd_launch(q, S.moe_y + (size_t)gr[(size_t)gi].tok * (size_t)dim,
+                                S.col + (size_t)gi * (size_t)dim, gr[(size_t)gi].wt, dim);
+                }
+            }
+        }
+        yadd_launch(q, S.moe_y, S.sfn, 1.f, T * dim);
+        for (int t = 0; t < T; t++) {
+            ds41_hc_post_launch(q, S.moe_y + (size_t)t * (size_t)dim, S.res + (size_t)t * hrow_b,
+                                S.f_post + (size_t)t * (size_t)hc, S.f_comb + (size_t)t * comb_b,
+                                S.h + (size_t)t * hrow_b, hc, dim);
+        }
+    }
+
+    // ---- final collapse with the last stage's ffn pre-mix ---------------
+    const int last_model_layer = G.n_layer - 1;
+    ds41_dspark_gpu::layer_scratch & SL = G.scr[(size_t)last_model_layer];
+    const int last_dev = G.layer[(size_t)last_model_layer].dev;
+    for (int t = 0; t < T; t++) {
+        ds41_hc_pre_launch(Q(last_dev), SL.h + (size_t)t * hrow_b, SL.pre_cur + (size_t)t * (size_t)hc,
+                           SL.col + (size_t)t * (size_t)dim, hc, dim);
+    }
+    Q(last_dev).memcpy(G.xh_host.data(), SL.col, (size_t)T * (size_t)dim * sizeof(float)).wait();
+    Q(gd).memcpy(G.xh0, G.xh_host.data(), (size_t)T * (size_t)dim * sizeof(float));
+
+    // ---- trunk LM head + chained Markov bias + confidence ---------------
+    drafts.reserve((size_t)nd);
+    if (conf_out) {
+        conf_out->clear();
+        conf_out->reserve((size_t)nd);
+    }
+    const wt & w1 = DM.markov_w1;
+    const size_t w1_rb = ggml_row_bytes(w1.type, (uint64_t)w1.K);
+    int prev = anchor;
+    for (int t = 0; t < nd; t++) {
+        rmsnorm_launch(Q(gd), G.xh0 + (size_t)t * (size_t)dim, G.output_norm, G.xn + (size_t)t * (size_t)dim, 1,
+                       dim, G.rms_eps);
+        gemv1(gd, wk(gd, m.output.data), m.output.type, m.output.K, m.output.N,
+              G.xn + (size_t)t * (size_t)dim, G.logits_row);
+        dequantize_row(w1.type, (const char *)w1.data + (size_t)prev * w1_rb, G.mrow.data(), G.rank);
+        Q(gd).memcpy(G.mvec, G.mrow.data(), (size_t)G.rank * sizeof(float));
+        gemv1(gd, G.markov_w2, G.markov_w2_type, G.rank, G.n_vocab, G.mvec, G.mbias);
+        if (G.markov_w2_bias) {
+            yadd_launch(Q(gd), G.logits_row, G.markov_w2_bias, 1.f, G.n_vocab);
+        }
+        yadd_launch(Q(gd), G.logits_row, G.mbias, 1.f, G.n_vocab);
+        Q(gd).memcpy(G.logits_host_row.data(), G.logits_row, (size_t)G.n_vocab * sizeof(float)).wait();
+        int tok = 0;
+        float best = G.logits_host_row[0];
+        for (int v = 1; v < G.n_vocab; v++) {
+            if (G.logits_host_row[(size_t)v] > best) {
+                best = G.logits_host_row[(size_t)v];
+                tok = v;
+            }
+        }
+        drafts.push_back(tok);
+        if (conf_out) {
+            float score = 0.f;
+            if (DM.conf_proj) {
+                const float * cw = DM.conf_proj;
+                const float * xr = G.xh_host.data() + (size_t)t * (size_t)dim;
+                for (int i = 0; i < dim; i++) {
+                    score += cw[i] * xr[i];
+                }
+                for (int i = 0; i < G.rank; i++) {
+                    score += cw[dim + i] * G.mrow[(size_t)i];
+                }
+                if (DM.conf_bias) {
+                    score += DM.conf_bias[0];
+                }
+                conf_out->push_back(1.f / (1.f + std::exp(-score)));
+            } else {
+                conf_out->push_back(1.f);
+            }
+        }
+        prev = tok;
+    }
+    (void)og_b;
+    return drafts;
+}
+
+// Routed draft MoE on host cores through the shared CPU grouped-expert block
+// kernel (the same AVX-512/VNNI path target prefill uses): each expert plane is
+// read straight from the sidecar mmap, grouped by expert across the block rows
+// and reduced with the router weights.  Keeping the 6.7 GiB of MXFP4 experts
+// off the 16 GiB cards preserves the trunk bank for target decode/verify.
+void ds41_gpu_state::draft_cpu_moe(int il, const float * x_host, float * y_host, const int32_t * rids,
+                                   const float * rwts) {
+    ds41_dspark_gpu & G = *dspark;
+    const ds41_dspark_model & DM = *G.model;
+    const ds41_dspark_layer & L = DM.layers[(size_t)il];
+    const int K = G.topk;
+    const int P = G.T * K;
+    for (int i = 0; i < P; i++) {
+        const int e = rids[i];
+        if (e < 0 || e >= G.E) {
+            throw std::runtime_error("[dspark] drafter router returned an expert id out of range");
+        }
+    }
+    cpu_moe cm{};
+    cm.gate_exps = {(const char *)L.gate_exps.data, L.gate_exps.type, L.gate_exps.K, L.gate_exps.N,
+                    L.gate_exps.plane_bytes};
+    cm.up_exps = {(const char *)L.up_exps.data, L.up_exps.type, L.up_exps.K, L.up_exps.N, L.up_exps.plane_bytes};
+    cm.down_exps = {(const char *)L.down_exps.data, L.down_exps.type, L.down_exps.K, L.down_exps.N,
+                    L.down_exps.plane_bytes};
+    cm.n_expert = G.E;
+    cm.top_k = K;
+    cm.n_ff_exp = G.ff_exp;
+    cm.n_embd = G.dim;
+    cpu_moe_experts(cm, x_host, G.dim, G.T, K, rids, nullptr, G.cpu_d.data(), G.dim, true, L.clamp_exp);
+    std::fill(y_host, y_host + (size_t)G.T * (size_t)G.dim, 0.f);
+    cpu_moe_reduce(G.cpu_d.data(), rwts, K, G.T, G.dim, G.dim, y_host, G.dim);
+}
+
+void ds41_gpu_state::verify_begin(const int * toks, int M, int pos0, std::vector<int> & hrows,
+                                  std::vector<float> & margins) {
+    hrows.assign((size_t)M, 0);
+    margins.assign((size_t)M, 0.f);
+    if (!dspark_on || !dspark || !dspark->ready || !batch_m || M <= 0) {
+        return;
+    }
+    if (M > tap_maxm || M > W) {
+        throw std::runtime_error("[dspark] verify block exceeds the capture buffer");
+    }
+    for (int d = 0; d < ndev; d++) {
+        Q(d).wait();
+    }
+    // Save the cache state the block may overwrite: per-layer window slots for
+    // its positions, each compressor's ring + metadata, and the Engram history.
+    v_win_old.resize((size_t)n_layer);
+    v_winpos_old.resize((size_t)n_layer);
+    for (int li = 0; li < n_layer; li++) {
+        const int dev = dev_of_layer(li);
+        sycl::queue & q = Q(dev);
+        v_win_old[(size_t)li].resize((size_t)M * (size_t)D);
+        v_winpos_old[(size_t)li].resize((size_t)M);
+        for (int r = 0; r < M; r++) {
+            const int slot = (pos0 + r) % W;
+            q.memcpy(v_win_old[(size_t)li].data() + (size_t)r * (size_t)D,
+                     win[(size_t)li] + (size_t)slot * (size_t)D, (size_t)D * sizeof(float));
+            q.memcpy(&v_winpos_old[(size_t)li][(size_t)r], &winpos[(size_t)li][slot], sizeof(int32_t));
+        }
+    }
+    v_src_old.resize(sources.size());
+    v_ring_k.assign(sources.size(), {});
+    v_ring_g.assign(sources.size(), {});
+    for (size_t si = 0; si < sources.size(); si++) {
+        src & S = sources[si];
+        vsrc_save & V = v_src_old[si];
+        V.clen = S.clen;
+        V.ring_n = S.ring_n;
+        V.ik_rows = S.ik_rows;
+        if (S.ratio > 1) {
+            V.rkv.resize((size_t)S.ratio * (size_t)D);
+            V.rsc.resize((size_t)S.ratio * (size_t)D);
+            Q(S.dev).memcpy(V.rkv.data(), S.rkv, V.rkv.size() * sizeof(float));
+            Q(S.dev).memcpy(V.rsc.data(), S.rsc, V.rsc.size() * sizeof(float));
+            v_ring_k[si].assign((size_t)M * (size_t)D, 0.f);
+            v_ring_g[si].assign((size_t)M * (size_t)D, 0.f);
+        }
+    }
+    std::memcpy(v_hist, hist, sizeof(v_hist));
+    v_hist_n = hist_n;
+    for (int d = 0; d < ndev; d++) {
+        Q(d).wait();
+    }
+    static const bool vdbg = si::env::flag("PF_DS41_DSPARK_DEBUG");
+    if (vdbg) {
+        si::logf("[dspark] verify_begin M=%d pos0=%d snapshot saved\n", M, pos0);
+    }
+    verify_active = true;
+    verify_pos0 = pos0;
+    verify_M = M;
+    verify_row = 0;
+    tap_capture = true;
+    cand_min_pos = -1;
+    have_dec_cand = false;
+    have_dec_sel = false;
+    dec_cand.clear();
+    dec_sel.clear();
+    forward_range(toks, M, nullptr, 0, n_layer, pos0);
+    tap_capture = false;
+    for (int d = 0; d < ndev; d++) {
+        Q(d).wait();
+    }
+    if (vdbg) {
+        si::logf("[dspark] verify forward_range done M=%d\n", M);
+    }
+    // Target logits for every row of the block: collapse + head + argmax/margin.
+    const int last_dev = dev_of_layer(n_layer - 1);
+    if (last_dev != 0) {
+        handoff_chunk(last_dev, 0, M);
+    }
+    const size_t hrow_b = (size_t)hc * (size_t)dim;
+    ds41_dspark_gpu & G = *dspark;
+    for (int r = 0; r < M; r++) {
+        if (!abl_nohead) {
+            head_rows(0, cb[0].h + (size_t)r * hrow_b, cb[0].pre + (size_t)r * (size_t)hc);
+        }
+        Q(0).memcpy(G.logits_host_row.data(), DV(0).logits, (size_t)G.n_vocab * sizeof(float)).wait();
+        int best = 0;
+        float v1 = G.logits_host_row[0];
+        float v2 = -std::numeric_limits<float>::infinity();
+        for (int v = 1; v < G.n_vocab; v++) {
+            const float x = G.logits_host_row[(size_t)v];
+            if (x > v1) {
+                v2 = v1;
+                v1 = x;
+                best = v;
+            } else if (x > v2) {
+                v2 = x;
+            }
+        }
+        hrows[(size_t)r] = best;
+        margins[(size_t)r] = v1 - v2;
+    }
+}
+
+void ds41_gpu_state::verify_commit(int keep, int pos0, int M, const int * toks) {
+    if (!verify_active || !dspark_on) {
+        return;
+    }
+    if (keep < 1) {
+        keep = 1;
+    }
+    if (keep > M) {
+        keep = M;
+    }
+    static const bool cdbg = si::env::flag("PF_DS41_DSPARK_DEBUG");
+    if (cdbg) {
+        si::logf("[dspark] verify_commit keep=%d M=%d\n", keep, M);
+    }
+    if (keep == M) {
+        // The full block is committed: forward_range already left pos, hist and
+        // every cache aligned with pos0 + M.
+        verify_active = false;
+        return;
+    }
+    ds41_dspark_gpu & G = *dspark;
+    // Window rings: keep the updated slots of the accepted rows, restore the
+    // old slots of the rejected tail.
+    for (int li = 0; li < n_layer; li++) {
+        const int dev = dev_of_layer(li);
+        sycl::queue & q = Q(dev);
+        for (int r = keep; r < M; r++) {
+            const int slot = (pos0 + r) % W;
+            q.memcpy(win[(size_t)li] + (size_t)slot * (size_t)D,
+                     v_win_old[(size_t)li].data() + (size_t)r * (size_t)D, (size_t)D * sizeof(float));
+            q.memcpy(&winpos[(size_t)li][slot], &v_winpos_old[(size_t)li][(size_t)r], sizeof(int32_t));
+        }
+    }
+    // Compressor sources: restore the pre-block ring, then replay the accepted
+    // rows' logged ring writes; clen/ik_rows keep only the completed accepted
+    // groups (their compressed rows were appended sequentially by the verify
+    // forward and remain valid at the same row indices).
+    for (size_t si = 0; si < sources.size(); si++) {
+        src & S = sources[si];
+        const vsrc_save & V = v_src_old[si];
+        sycl::queue & q = Q(S.dev);
+        if (S.ratio == 1) {
+            S.clen = V.clen + keep;
+            S.ik_rows = V.ik_rows + keep;
+            continue;
+        }
+        q.memcpy(S.rkv, V.rkv.data(), V.rkv.size() * sizeof(float));
+        q.memcpy(S.rsc, V.rsc.data(), V.rsc.size() * sizeof(float));
+        const int owner_layer = d.kv_src[si];
+        const bool has_gate = ds41_layer_of(m.layers[(size_t)owner_layer]).comp_wgate.data != nullptr;
+        const int old_rn = V.ring_n;
+        for (int r = 0; r < keep; r++) {
+            const int slot = (old_rn + r) % S.ratio;
+            q.memcpy(S.rkv + (size_t)slot * (size_t)D, v_ring_k[si].data() + (size_t)r * (size_t)D,
+                     (size_t)D * sizeof(float));
+            if (has_gate) {
+                q.memcpy(S.rsc + (size_t)slot * (size_t)D, v_ring_g[si].data() + (size_t)r * (size_t)D,
+                         (size_t)D * sizeof(float));
+            }
+        }
+        const int total = old_rn + keep;
+        S.ring_n = total % S.ratio;
+        const int groups = total / S.ratio;
+        S.clen = V.clen + groups;
+        S.ik_rows = V.ik_rows + groups;
+    }
+    // Engram history: rebuild from the restored pre-block history with only the
+    // kept input tokens.
+    std::memcpy(hist, v_hist, sizeof(hist));
+    hist_n = v_hist_n;
+    const auto & tab = ds41_model(m).engram_token_map;
+    for (int r = 0; r < keep; r++) {
+        int64_t mapped = toks[r];
+        if (!tab.empty() && toks[r] >= 0 && (size_t)toks[r] < tab.size()) {
+            mapped = tab[(size_t)toks[r]];
+        }
+        for (int i = 7; i > 0; i--) {
+            hist[i] = hist[i - 1];
+        }
+        hist[0] = mapped;
+        hist_n = std::min(8, pos0 + r + 1);
+    }
+    pos = pos0 + keep;
+    verify_active = false;
+    (void)G;
+}
+
+void ds41_gpu_state::reset_dspark() {
+    if (!dspark || !dspark->ready) {
+        return;
+    }
+    ds41_dspark_gpu & G = *dspark;
+    for (int il = 0; il < G.n_layer; il++) {
+        const int dev = G.layer[(size_t)il].dev;
+        Q(dev).memset(G.layer[(size_t)il].ring_pos, 0xff, (size_t)G.W * sizeof(int32_t));
+    }
+    for (int i = 0; i < ndev; i++) {
+        Q(i).wait();
+    }
+    std::fill(tap_pos.begin(), tap_pos.end(), -1);
+    verify_active = false;
+}
+
 void ds41_gpu_state::reset_state() {
     pos = 0;
     hist[0] = hist[1] = hist[2] = hist[3] = hist[4] = hist[5] = hist[6] = hist[7] = 0;
@@ -1439,6 +2571,8 @@ void ds41_gpu_state::reset_state() {
     for (src & S : sources) {
         S.clen = S.ring_n = S.ik_rows = 0;
     }
+    verify_active = false;
+    reset_dspark();
 }
 
 // ===========================================================================
@@ -1554,6 +2688,19 @@ void ds41_gpu_state::push_kvsrc(int li, int dev, const float * x) {
         float * gdst = S.rsc + (size_t)S.ring_n * (size_t)D;
         gemv1(dev, wk(dev, ds41_layer_of(L).comp_wgate.data), ds41_layer_of(L).comp_wgate.type, ds41_layer_of(L).comp_wgate.K,
               ds41_layer_of(L).comp_wgate.N, x, gdst);
+    }
+    if (verify_active && verify_row >= 0 && verify_row < verify_M) {
+        // Log the ring-slot writes of each verify row so a partial commit can
+        // restore the rejected rows' compressor ring without recomputing.
+        const size_t off = (size_t)verify_row * (size_t)D;
+        if (sidx < (int)v_ring_k.size() && v_ring_k[(size_t)sidx].size() >= off + (size_t)D) {
+            Q(S.dev).memcpy(v_ring_k[(size_t)sidx].data() + off, kdst, (size_t)D * sizeof(float));
+        }
+        if (ds41_layer_of(L).comp_wgate.data && sidx < (int)v_ring_g.size() &&
+            v_ring_g[(size_t)sidx].size() >= off + (size_t)D) {
+            Q(S.dev).memcpy(v_ring_g[(size_t)sidx].data() + off,
+                            S.rsc + (size_t)S.ring_n * (size_t)D, (size_t)D * sizeof(float));
+        }
     }
     S.ring_n++;
     if (S.ring_n < S.ratio) {
@@ -2257,10 +3404,19 @@ bool ds41_gpu_state::pc_capture(const std::vector<int> & toks, const std::vector
         bytes += (size_t)rows * (S.ckv_rb + S.ik_rb);
         bytes += (size_t)S.ratio * (size_t)D * sizeof(float) * 2;
     }
+    if (dspark_on && dspark) {
+        bytes += (size_t)dspark->n_layer * ((size_t)W * (size_t)D * sizeof(float) + (size_t)W * sizeof(int32_t));
+    }
     bytes += logits.size() * sizeof(float);
     if (bytes > pc_cap_bytes) {
         pc_drop();
         return false;
+    }
+    // The prompt head's D2H logits copy is enqueued without a wait in
+    // forward_chunk; drain it before snapshotting the host logits vector or a
+    // warm restore would replay stale zeros as the prompt distribution.
+    for (int i = 0; i < ndev; i++) {
+        Q(i).wait();
     }
     pc_tokens = toks;
     pc_logits = logits;
@@ -2295,6 +3451,25 @@ bool ds41_gpu_state::pc_capture(const std::vector<int> & toks, const std::vector
         Q(S.dev).memcpy(P.rkv.data(), S.rkv, P.rkv.size() * sizeof(float));
         Q(S.dev).memcpy(P.rsc.data(), S.rsc, P.rsc.size() * sizeof(float));
         Q(S.dev).wait();
+    }
+    pc_dspark = false;
+    pc_dring_kv.clear();
+    pc_dring_pos.clear();
+    if (dspark_on && dspark && dspark->ready) {
+        ds41_dspark_gpu & G = *dspark;
+        pc_dring_kv.resize((size_t)G.n_layer);
+        pc_dring_pos.resize((size_t)G.n_layer);
+        for (int il = 0; il < G.n_layer; il++) {
+            const ds41_dspark_gpu::layer_dev & D = G.layer[(size_t)il];
+            pc_dring_kv[(size_t)il].resize((size_t)G.W * (size_t)G.D);
+            pc_dring_pos[(size_t)il].resize((size_t)G.W);
+            Q(D.dev).memcpy(pc_dring_kv[(size_t)il].data(), D.ring_kv,
+                            pc_dring_kv[(size_t)il].size() * sizeof(float));
+            Q(D.dev).memcpy(pc_dring_pos[(size_t)il].data(), D.ring_pos,
+                            pc_dring_pos[(size_t)il].size() * sizeof(int32_t));
+            Q(D.dev).wait();
+        }
+        pc_dspark = true;
     }
     pc_pos = pos;
     std::memcpy(pc_hist, hist, sizeof(pc_hist));
@@ -2338,6 +3513,27 @@ bool ds41_gpu_state::pc_restore(int & cached, std::vector<float> & logits) {
         S.clen = P.clen;
         S.ring_n = P.ring_n;
         S.ik_rows = P.ik_rows;
+    }
+    if (dspark_on && dspark && dspark->ready) {
+        if (!pc_dspark || pc_dring_kv.size() != (size_t)dspark->n_layer ||
+            pc_dring_pos.size() != (size_t)dspark->n_layer) {
+            pc_drop();
+            return false;
+        }
+        ds41_dspark_gpu & G = *dspark;
+        for (int il = 0; il < G.n_layer; il++) {
+            const ds41_dspark_gpu::layer_dev & D = G.layer[(size_t)il];
+            if (pc_dring_kv[(size_t)il].size() != (size_t)G.W * (size_t)G.D ||
+                pc_dring_pos[(size_t)il].size() != (size_t)G.W) {
+                pc_drop();
+                return false;
+            }
+            Q(D.dev).memcpy(D.ring_kv, pc_dring_kv[(size_t)il].data(),
+                            pc_dring_kv[(size_t)il].size() * sizeof(float));
+            Q(D.dev).memcpy(D.ring_pos, pc_dring_pos[(size_t)il].data(),
+                            pc_dring_pos[(size_t)il].size() * sizeof(int32_t));
+            Q(D.dev).wait();
+        }
     }
     pos = pc_pos;
     std::memcpy(hist, pc_hist, sizeof(hist));
@@ -2400,6 +3596,12 @@ void ds41_gpu_state::forward_token(int tok, bool want_logits, const mm_prompt * 
 
         if (d.is_ple[li] && !is_img) {
             engram_apply(li, dev, t.h);
+        }
+        if (dspark_on && tap_capture && li >= 0 && li < 64 && tap_slot_of_layer[li] >= 0) {
+            if (d.is_ple[li]) {
+                throw std::runtime_error("[dspark] target tap layer must not be an Engram layer");
+            }
+            capture_taps_layer(li, dev, t.h, 1, pos);
         }
         // res = h
         q.memcpy(t.res, t.h, (size_t)hc * (size_t)dim * sizeof(float));
@@ -2469,6 +3671,9 @@ void ds41_gpu_state::forward_token(int tok, bool want_logits, const mm_prompt * 
             for (int i = 0; i < dim; i++) ss += (double)sstage[i] * sstage[i];
             si::logf("[ds41g] layer %2d rms(h[s0]) %.6f\n", li, std::sqrt(ss / (double)dim));
         }
+    }
+    if (tap_pending) {
+        finish_taps(1, pos);
     }
     pos++;
 
@@ -2680,6 +3885,12 @@ void ds41_gpu_state::forward_range(const int * toks, int M, const mm_prompt * mm
         const size_t og_b = (size_t)out_g * (size_t)out_rank;
         const size_t comb_b = (size_t)hc * (size_t)hc;
 
+        if (dspark_on && tap_capture && li >= 0 && li < 64 && tap_slot_of_layer[li] >= 0) {
+            if (d.is_ple[li]) {
+                throw std::runtime_error("[dspark] target tap layer must not be an Engram layer");
+            }
+            capture_taps_layer(li, dev, C.h, M, pos0);
+        }
         // ---- A: Engram + mHC attention pre-mix, one token at a time --------
         for (int tk = 0; tk < M; tk++) {
             set_hist(tk);
@@ -2716,6 +3927,7 @@ void ds41_gpu_state::forward_range(const int * toks, int M, const mm_prompt * mm
         // ---- C: RoPE / window / compressor / indexer / MLA, per token ------
         for (int tk = 0; tk < M; tk++) {
             pos = pos0 + tk;
+            verify_row = tk;
             set_token_state(tk);
             float * qbrow = C.qb + (size_t)tk * qb_b;
             float * kvrow = C.kvrow + (size_t)tk * (size_t)D;
@@ -2828,7 +4040,7 @@ void ds41_gpu_state::forward_range(const int * toks, int M, const mm_prompt * mm
             q.memcpy(r_wts_host.data(), t.r_wts, (size_t)M * (size_t)topk * sizeof(float));
             q.wait();
         }
-        if (!any_vl && !split_exp && M >= 64) {
+        if (!any_vl && !split_exp && (M >= 64 || (verify_active && M >= 2))) {
             moe_batch_rows(li, dev, C.x, C.y, M, r_ids_host.data(), r_wts_host.data(), C.sfn, d.swiglu_clamp[li]);
             for (int tk = 0; tk < M; tk++) {
                 float * hrow = C.h + (size_t)tk * hrow_b;
@@ -2862,6 +4074,9 @@ void ds41_gpu_state::forward_range(const int * toks, int M, const mm_prompt * mm
     if (pf_time) {
         si::logf("[ds41pf] M=%d layers=%d..%d total=%.0f ms (prep %.0f attn %.0f mhc %.0f ffn %.0f moe %.0f)\n",
                  M, l0, l1, ms(t_all, clk::now()), t_prep, t_attn, t_mhc, t_ffn, t_moe);
+    }
+    if (tap_pending) {
+        finish_taps(M, pos0);
     }
     if (d.cand_src >= l0 && d.cand_src < l1) {
         range_cand_nb = std::move(cand_nb_rows);
@@ -3381,6 +4596,11 @@ ds41_gpu_state * ds41_gpu_create(engine & e) {
     try {
         return new ds41_gpu_state(e);
     } catch (const std::exception & ex) {
+        if (e.ds41x_.dspark_requested) {
+            // An explicit DSpark sidecar request must not silently degrade to a
+            // host forward that ignores the drafter.
+            throw;
+        }
         si::logf("[ds41] GPU forward unavailable: %s (falling back to the host forward)\n", ex.what());
         return nullptr;
     }
@@ -3395,6 +4615,8 @@ std::vector<int> ds41_gpu_generate(model & m, tokenizer & tk, const std::vector<
     if (cached_tokens) {
         *cached_tokens = 0;
     }
+    const auto t_call0 = std::chrono::steady_clock::now();
+    const bool dp_stats = si::env::i32("PF_DS41_DSPARK_STATS", 0) != 0;
     std::vector<int> ids = prompt;
     std::vector<int> gen;
     sampler_state ss;
@@ -3419,15 +4641,27 @@ std::vector<int> ds41_gpu_generate(model & m, tokenizer & tk, const std::vector<
         *cached_tokens = (size_t)cached;
     }
 
+    const bool dspark_prompt = st.dspark_on && st.dspark && st.dspark->ready && !mm;
+    const bool exact_hit = restored && (size_t)cached == ids.size();
+    st.tap_capture = dspark_prompt && !exact_hit;
     st.calib = true;
-    if (restored && (size_t)cached == ids.size()) {
-        // exact prompt hit: logits_host restored above
+    if (exact_hit) {
+        // exact prompt hit: logits_host and the drafter's main-KV rings were
+        // restored together by pc_restore.
     } else if (st.batch_m > 0 && ids.size() - (size_t)cached > 1) {
         st.forward_chunk(ids.data() + cached, (int)(ids.size() - (size_t)cached), mm);
     } else {
         for (size_t i = (size_t)cached; i < ids.size(); i++) {
             st.forward_token(ids[i], i + 1 == ids.size(), mm);
         }
+    }
+    st.tap_capture = false;
+    if (dspark_prompt && !exact_hit) {
+        // Seed the drafter's main-KV rings for the newly committed prompt tail
+        // (only the trailing sliding window is ever visible to a draft block).
+        const int prompt_end = (int)ids.size();
+        const int seed_start = std::max((int)cached, prompt_end - st.dspark->W);
+        st.seed_draft_range(seed_start, prompt_end);
     }
     if (!mm) {
         st.pc_capture(ids, st.logits_host);
@@ -3436,6 +4670,7 @@ std::vector<int> ds41_gpu_generate(model & m, tokenizer & tk, const std::vector<
         st.calibrate();
     }
     st.calib = false;
+    const auto t_after_prefill = std::chrono::steady_clock::now();
     if (first_logits) {
         *first_logits = st.logits_host;
     }
@@ -3457,19 +4692,186 @@ std::vector<int> ds41_gpu_generate(model & m, tokenizer & tk, const std::vector<
     };
     const float * logits = st.logits_host.data();
     dump_logits(0);
-    for (int step = 0; step < gp.max_tokens; step++) {
-        const int tok = sample_token(logits, (int)st.logits_host.size(), gp, ids, ss);
-        if (!gp.ignore_eos && (tok == tk.eos_id || tok == 1)) {
-            break;
+    const bool spec_on = dspark_prompt && gp.speculative_greedy() && gp.max_tokens > 0 && !st.logits_host.empty();
+    if (spec_on) {
+        const int V = (int)st.logits_host.size();
+        auto eos_at = [&](int t) { return !gp.ignore_eos && (t == tk.eos_id || t == 1); };
+        if (st.e.spec_margin_on_) {
+            st.e.note_margin_of(logits, V);
         }
-        gen.push_back(tok);
-        if (cb && !cb(tok)) {
-            break;
+        int anchor = sample_token(logits, V, gp, ids, ss);
+        if (!eos_at(anchor)) {
+            gen.push_back(anchor);
+            bool stop = (cb && !cb(anchor));
+            if (!stop) {
+                ids.push_back(anchor);
+            }
+            int pending_pos = st.pos;
+            uint64_t rounds = 0, offered = 0, accepted = 0;
+            const bool stats_on = dp_stats;
+            const auto tstat0 = std::chrono::steady_clock::now();
+            double ms_draft = 0.0, ms_verify = 0.0, ms_seed = 0.0;
+            const float pmin = si::env::f32("PF_DS41_DSPARK_PMIN", 0.f);
+            while (!stop && (int)gen.size() < gp.max_tokens && pending_pos + 1 < st.max_seq) {
+                const auto td0 = std::chrono::steady_clock::now();
+                std::vector<float> conf;
+                std::vector<int> cand = st.draft_block(anchor, pending_pos, &conf);
+                if (stats_on) {
+                    ms_draft += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
+                }
+                if ((int)cand.size() > st.dspark_nmax) {
+                    cand.resize((size_t)st.dspark_nmax);
+                }
+                const int room = st.max_seq - pending_pos - 1;
+                if (room <= 0) {
+                    break;
+                }
+                if ((int)cand.size() > room) {
+                    cand.resize((size_t)room);
+                }
+                if (pmin > 0.f && conf.size() >= cand.size()) {
+                    int nkeep = 0;
+                    while (nkeep < (int)cand.size() && conf[(size_t)nkeep] >= pmin) {
+                        nkeep++;
+                    }
+                    cand.resize((size_t)nkeep);
+                }
+                if (cand.empty()) {
+                    // No draft (confidence cut or cap): one plain target step.
+                    st.forward_token(anchor, true, nullptr);
+                    if (st.e.spec_margin_on_) {
+                        st.e.note_margin_of(st.logits_host.data(), V);
+                    }
+                    int next = sample_token(st.logits_host.data(), V, gp, ids, ss);
+                    if (eos_at(next)) {
+                        stop = true;
+                        break;
+                    }
+                    gen.push_back(next);
+                    if ((int)gen.size() >= gp.max_tokens || (cb && !cb(next))) {
+                        stop = true;
+                        break;
+                    }
+                    ids.push_back(next);
+                    anchor = next;
+                    pending_pos = st.pos;
+                    continue;
+                }
+                const int nd = (int)cand.size();
+                const int M = 1 + nd;
+                std::vector<int> vtoks((size_t)M);
+                vtoks[0] = anchor;
+                for (int r = 0; r < nd; r++) {
+                    vtoks[(size_t)r + 1] = cand[(size_t)r];
+                }
+                std::vector<int> hrows;
+                std::vector<float> margins;
+                const auto tv0 = std::chrono::steady_clock::now();
+                st.verify_begin(vtoks.data(), M, pending_pos, hrows, margins);
+                if (stats_on) {
+                    ms_verify += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
+                }
+                int j = 0;
+                while (j < nd && hrows[(size_t)j] == cand[(size_t)j]) {
+                    j++;
+                }
+                const int bonus = hrows[(size_t)j];
+                const int keep = j + 1;
+                const auto ts0 = std::chrono::steady_clock::now();
+                st.verify_commit(keep, pending_pos, M, vtoks.data());
+                st.seed_draft_range(pending_pos, pending_pos + keep);
+                if (stats_on) {
+                    ms_seed += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
+                }
+                if (si::env::flag("PF_DS41_DSPARK_DEBUG")) {
+                    std::string dbg_s = "[dspark] cycle pos=" + std::to_string(pending_pos) + " drafts=[";
+                    for (int r = 0; r < nd; r++) {
+                        dbg_s += (r ? "," : "") + std::to_string(cand[(size_t)r]);
+                    }
+                    dbg_s += "] rows=[";
+                    for (int r = 0; r < M; r++) {
+                        dbg_s += (r ? "," : "") + std::to_string(hrows[(size_t)r]);
+                    }
+                    dbg_s += "] accept=" + std::to_string(j);
+                    si::logf("%s\n", dbg_s.c_str());
+                }
+                rounds++;
+                offered += (uint64_t)nd;
+                accepted += (uint64_t)j;
+                for (int r = 0; r < j; r++) {
+                    if (st.e.spec_margin_on_) {
+                        st.e.note_margin(margins[(size_t)r]);
+                    }
+                    const int ct = cand[(size_t)r];
+                    if (eos_at(ct)) {
+                        stop = true;
+                        break;
+                    }
+                    gen.push_back(ct);
+                    if (cb && !cb(ct)) {
+                        stop = true;
+                        break;
+                    }
+                    ids.push_back(ct);
+                    if ((int)gen.size() >= gp.max_tokens) {
+                        stop = true;
+                        break;
+                    }
+                }
+                if (stop) {
+                    break;
+                }
+                if (st.e.spec_margin_on_) {
+                    st.e.note_margin(margins[(size_t)j]);
+                }
+                if (eos_at(bonus)) {
+                    break;
+                }
+                gen.push_back(bonus);
+                const bool cb_stop = cb && !cb(bonus);
+                if ((int)gen.size() >= gp.max_tokens || cb_stop) {
+                    break;
+                }
+                ids.push_back(bonus);
+                pending_pos += keep;
+                anchor = bonus;
+            }
+            if (stats_on) {
+                const double total_ms =
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tstat0).count();
+                si::logf("[dspark] rounds=%llu drafts=%llu accepted=%llu avg_accept=%.2f kept_tokens=%zu "
+                         "draft_ms=%.0f verify_ms=%.0f seed_ms=%.0f total_ms=%.0f\n",
+                         (unsigned long long)rounds, (unsigned long long)offered, (unsigned long long)accepted,
+                         rounds ? (double)accepted / (double)rounds : 0.0, gen.size(), ms_draft, ms_verify,
+                         ms_seed, total_ms);
+            }
         }
-        ids.push_back(tok);
-        st.forward_token(tok, true, mm);
-        logits = st.logits_host.data();
-        dump_logits(step + 1);
+    } else {
+        for (int step = 0; step < gp.max_tokens; step++) {
+            if (st.e.spec_margin_on_) {
+                st.e.note_margin_of(logits, (int)st.logits_host.size());
+            }
+            const int tok = sample_token(logits, (int)st.logits_host.size(), gp, ids, ss);
+            if (!gp.ignore_eos && (tok == tk.eos_id || tok == 1)) {
+                break;
+            }
+            gen.push_back(tok);
+            if (cb && !cb(tok)) {
+                break;
+            }
+            ids.push_back(tok);
+            st.forward_token(tok, true, mm);
+            logits = st.logits_host.data();
+            dump_logits(step + 1);
+        }
+    }
+    if (st.stats || dp_stats) {
+        const auto t_done = std::chrono::steady_clock::now();
+        const double pre_ms = std::chrono::duration<double, std::milli>(t_after_prefill - t_call0).count();
+        const double dec_ms = std::chrono::duration<double, std::milli>(t_done - t_after_prefill).count();
+        const double dec_s = dec_ms / 1000.0;
+        si::logf("[ds41g] timing prefill_ms=%.0f decode_ms=%.0f tokens=%zu decode_tok_s=%.2f\n", pre_ms, dec_ms,
+                 gen.size(), dec_s > 0.0 ? (double)gen.size() / dec_s : 0.0);
     }
     if (st.timing) {
         si::logf("[ds41g] %llu forwards, %.2f ms/token total", (unsigned long long)st.tm.tok,

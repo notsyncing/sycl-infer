@@ -90,6 +90,7 @@ const arch_ops kArchOps[] = {
         .host_keep_routed_experts = true,
         .dense_store = &arch_ops_registry::ds41_dense_store,
         .configure = nullptr,
+        .draft_setup = &arch_ops_registry::ds41_draft_setup,
         .setup = &arch_ops_registry::ds41_setup,
         .prefault = nullptr,
         .setup_weights = &arch_ops_registry::ds41_setup_weights,

@@ -1,5 +1,7 @@
 #pragma once
 
+#include <string>
+
 namespace si {
 
 // DeepSeek-V4.1-Flash's GPU forward state, kept behind an opaque pointer: the
@@ -19,6 +21,12 @@ struct deepseek41_state {
     // upload (see upload_device_weights) and wkey() returns the host pointer,
     // which is the store's key - exactly what the forward passes to gemv1.
     bool dense_store = false;
+    // DSpark sidecar requested for the model-owned forward (--spec-type dspark /
+    // --spec-draft-model).  The GPU state loads and places the drafter itself,
+    // because the target-tap capture and the verify/rollback live in its
+    // per-sequence state; the host forward ignores it and stays plain.
+    bool dspark_requested = false;
+    std::string draft_path;
 };
 
 } // namespace si
