@@ -658,20 +658,24 @@ Measured with `PF_GEN_REPEAT=2 PF_PREFIX_CACHE=0`:
 - `PF_DS41_HYBRID=1` now also covers the batched prefill MoE: fill free bank
   slots, then send the cold experts with the *smallest* token groups to the CPU
   (`PF_DS41_HYBRID_RATIO`, default 0.4 of cold experts) while the GPU uploads
-  and computes the rest.  The CPU uses grouped multi-token experts with
-  vectorized IQ/MXFP4 superblock decode (`isa().qdequant_sb`) and `dot_f32`
-  per token; all-CPU offload (ratio 1) measured neutral/slower, so the split
-  is what overlaps PCIe and host cores.  The shared grouped path is also used
-  by the CPU backend and is covered by `test_cpu_ds41_units`.  With prefix
-  cache on, `PF_DS41_HYBRID=1` measured 10.379 s cold (+1 decode) vs 10.529 s
-  default on the shared host (neutral within noise); keep it opt-in.
+  and computes the rest.  The CPU uses the shared grouped multi-token expert
+  path: AVX-512 VNNI prefill for every group with P>=3 tokens (default, see
+  below; `PF_DS41_VNNI_PREFILL=0` restores the six-row fp32 tile) and the
+  row-split small-group path for P=1/P=2; all-CPU offload (ratio 1) measured
+  neutral/slower, so the split is what overlaps PCIe and host cores.  The
+  shared grouped path is also used by the CPU backend and is covered by
+  `test_cpu_ds41_units`.  With prefix cache on, `PF_DS41_HYBRID=1` measured
+  10.379 s cold (+1 decode) vs 10.529 s default on the shared host (neutral
+  within noise); keep it opt-in.
 - CPU grouped-expert kernel (2026-12-25): six 256-value weight rows are
   vector-decoded into a 64-byte-aligned 6-row tile and multiplied by up to four
   token rows with an explicit AVX-512 6xNT microkernel (unrolled `dot_f32` with
   four accumulators; hoisted vector loads; 64-byte-aligned x/h/row buffers).
   Tiled experts are split into 24-row work items across the 14 physical CPU
   cores (`cpu_thread_count()` default; hyperthreads are not used for compute),
-  removing the single/hot-expert tail.  Synthetic benchmark (weights warm):
+  removing the single/hot-expert tail.  This fp32 tile is the fallback path for
+  P>=3 (`PF_DS41_VNNI_PREFILL=0`) and is the current P=1/P=2 small-group path
+  when VNNI is unavailable.  Earlier synthetic benchmark (weights warm):
   32 experts / M=201 425 ms -> 94 ms (4.5x, ~0.90 TFLOP/s aggregate), single
   expert (same total pair work) 75 ms (~1.13 TFLOP/s); measured 14-physical-core
   raw AVX-512 peak is ~1.16 TFLOP/s (28-thread HT 1.85 TFLOP/s is not used).
@@ -680,6 +684,32 @@ Measured with `PF_GEN_REPEAT=2 PF_PREFIX_CACHE=0`:
   faster than the GPU-only cell in the same window); hybrid ratio default is
   now 0.5, still opt-in.  Unit oracle covers the tiled path on IQ2_XXS/XS/S,
   IQ3_XXS/S and MXFP4 (`test_cpu_ds41_units`).
+- Multi-token VNNI prefill (2026-12-25, default on for P>=3): the grouped CPU
+  path now runs AVX-512 VNNI for every expert group with P>=3 tokens instead of
+  the fp32 tile; `PF_DS41_VNNI_PREFILL=0` is the A/B fallback.  Each weight row
+  is decoded once into a compact 64-byte-aligned cache (signed int8 grid
+  values, 16 int32 per 64-value chunk of `-128 * sum_4lane(w)` correction, and
+  four fp32 16-value scales) and reused across all token tiles; decoded rows
+  are dotted four weight rows at a time against up to four token-major Q8
+  activations in two-token passes.  Activations are quantized once per layer
+  (token-major per-32 int8 + f16-rounded scale), and `hshared` intermediate
+  rows are quantized once per active pair after the gate/up barrier.  The
+  kernel uses active-input VNNI (`x + 128` unsigned x signed weight, loaded
+  correction accumulator) with `dpbusd`, converts 16 int32 lanes to fp32,
+  scales per 16-value block and accumulates; no sign flip, zeroing or
+  horizontal reduce runs per chunk (one reduce per output row).  The task-
+  parallel 24-row work items, gate/up -> hshared barrier -> down ordering and
+  one-sided SwiGLU clamp are unchanged.  Synthetic prefill benchmark (i9-10940X
+  shared host, `taskset -c 0-13` 14 physical cores, interleaved same-process
+  VNNI-on/off, median of 10 reps, gate/up IQ2_XS + down MXFP4):
+  32 experts / M=201 **112.8 vs 128.1 ms (1.14x)**, 64 experts / M=201
+  **132.9 vs 158.7 ms (1.19x)**, 128 experts / M=201 **161.8 vs 227.9 ms
+  (1.41x)**, 384 experts / M=201 **260.2 vs 385.1 ms (1.48x)**, single expert
+  M=201 **100.6 vs 106.7 ms (1.06x)**; M=16 32/64 experts 36.2 vs 48.1 ms
+  (1.33x) and 75.3 vs 79.8 ms (1.06x).  Absolute times drift with co-tenant
+  load; the same-window A/B ratio is the result.  Unit oracle covers the decode
+  cache + 4-row x NT kernel on IQ2_XXS/XS/S, IQ3_XXS/S and MXFP4, plus a
+  multi-expert/skipped-slot/clamp grouped test (`test_cpu_ds41_units`).
 - P=1/P=2 CPU decode routing is now row-split across all physical cores: each
   active expert's gate/up and down rows are 64-row tasks (hshared barrier
   between phases) instead of one task per top-k expert.  Synthetic single-expert

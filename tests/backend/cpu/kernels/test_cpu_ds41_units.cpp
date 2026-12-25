@@ -115,6 +115,108 @@ static void test_grouped_multi_token(const cpu_moe & M, const std::vector<float>
 }
 
 
+// Deterministic valid-plane fixture for the IQ2/IQ3/MXFP4 VNNI paths.
+static std::vector<char> make_vnni_plane(uint32_t ty, int rows, int K) {
+    const size_t rb = quant_row_bytes(ty, K);
+    const size_t sb = rb * 256 / (size_t)K;
+    std::vector<char> v((size_t)rows * rb);
+    for (size_t off = 0; off < v.size(); off += sb) {
+        for (size_t j = 0; j < sb; j++) {
+            v[off + j] = (char)((off * 7 + j * 13 + 5) & 0x3f);
+        }
+        if (ty == 39) {
+            for (int b = 0; b < 8; b++) {
+                v[off + (size_t)b * 17] = (char)(125 + (b % 3));
+            }
+        } else {
+            uint16_t d = 0x3c00;
+            std::memcpy(v.data() + off, &d, 2);
+            if (ty == 21) {
+                for (int sb4 = 0; sb4 < 4; sb4++) {
+                    v[off + 106 + sb4] = 0x11;
+                }
+            }
+        }
+    }
+    return v;
+}
+
+// Direct oracle for the multi-token VNNI kernel: decode four weight rows into
+// the compact cache, dot them against up to four token-major Q8 activations,
+// and compare with the scalar dequantized-weight x quantized-activation dot.
+static void test_vnni_rows4() {
+    if (isa().qgemv_vnni_decode == nullptr || isa().qgemv_vnni_rows4 == nullptr) {
+        return;
+    }
+    std::mt19937 rr(9917);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    for (uint32_t ty : {16u, 17u, 18u, 21u, 22u, 39u}) {
+        for (int K : {512, 2304}) {
+            const int W = 4;
+            std::vector<char> plane = make_vnni_plane(ty, W, K);
+            const size_t rb = quant_row_bytes(ty, K);
+            const size_t stride = vnni_decoded_row_stride(K);
+            std::vector<uint8_t> dec((size_t)W * stride, 0);
+            const uint8_t * decp[4];
+            for (int r = 0; r < W; r++) {
+                isa().qgemv_vnni_decode(ty, plane.data() + (size_t)r * rb, K,
+                                        dec.data() + (size_t)r * stride);
+                decp[r] = dec.data() + (size_t)r * stride;
+            }
+            std::vector<float> x((size_t)W * K);
+            for (float & v : x) v = nd(rr);
+            std::vector<int8_t> x8((size_t)W * K);
+            std::vector<float> xm((size_t)W * (K / 32));
+            for (int t = 0; t < W; t++) {
+                for (int g = 0; g < K / 32; g++) {
+                    const float * src = x.data() + (size_t)t * K + (size_t)g * 32;
+                    float mx = 0.f;
+                    for (int i = 0; i < 32; i++) mx = std::max(mx, std::fabs(src[i]));
+                    const float sc = mx > 0.f ? mx / 127.f : 1.f;
+                    const float inv = mx > 0.f ? 127.f / mx : 0.f;
+                    int8_t * d = x8.data() + (size_t)t * K + (size_t)g * 32;
+                    for (int i = 0; i < 32; i++) {
+                        d[i] = (int8_t)std::max(-127.f, std::min(127.f, std::round(src[i] * inv)));
+                    }
+                    xm[(size_t)t * (K / 32) + g] = ggml_half_to_float(ggml_float_to_half(mx > 0.f ? sc : 0.f));
+                }
+            }
+            const int8_t * x8p[4];
+            const float * xmp[4];
+            for (int t = 0; t < W; t++) {
+                x8p[t] = x8.data() + (size_t)t * K;
+                xmp[t] = xm.data() + (size_t)t * (K / 32);
+            }
+            std::vector<float> wref((size_t)W * K);
+            for (int r = 0; r < W; r++) {
+                dequantize_row(ty, plane.data() + (size_t)r * rb, wref.data() + (size_t)r * K, K);
+            }
+            for (int nt = 1; nt <= 4; nt++) {
+                float out[16] = {};
+                isa().qgemv_vnni_rows4(decp, K, x8p, xmp, nt, out);
+                double maxd = 0, peak = 0;
+                for (int r = 0; r < W; r++) {
+                    for (int t = 0; t < nt; t++) {
+                        const int8_t * xr = x8p[t];
+                        const float * xmr = xmp[t];
+                        double ref = 0;
+                        for (int k = 0; k < K; k++) {
+                            ref += (double)wref[(size_t)r * K + k] * ((double)xr[k] * (double)xmr[k / 32]);
+                        }
+                        maxd = std::max(maxd, std::fabs(ref - out[r * 4 + t]));
+                        peak = std::max(peak, std::fabs(ref));
+                    }
+                }
+                const double tol = 5e-4 * std::max(1.0, peak);
+                chk(maxd <= tol, "VNNI rows4 multi-token matches quantized dequant oracle");
+                if (maxd > tol) {
+                    printf("vnni rows4 type=%u K=%d nt=%d max|diff|=%.3g peak=%.3g\n", ty, K, nt, maxd, peak);
+                }
+            }
+        }
+    }
+}
+
 // Grouped tiled path over real IQ2/IQ3/MXFP4 blocks must match the scalar
 // per-pair oracle for P=3/4/5 (4-row x NT microkernel plus tail).
 static void test_tiled_quant_grouped() {
@@ -154,7 +256,7 @@ static void test_tiled_quant_grouped() {
         M.top_k = 1;
         M.n_ff_exp = ff;
         M.n_embd = dim;
-        for (int n_tok : {1, 2, 3, 4, 5}) {
+        for (int n_tok : {1, 2, 3, 4, 5, 9}) {
             std::vector<float> x((size_t)n_tok * dim);
             for (int t = 0; t < n_tok; t++) {
                 for (int i = 0; i < dim; i++) x[(size_t)t * dim + i] = 0.03f * (float)((t + 1) * (i % 17) - 8);
@@ -168,11 +270,67 @@ static void test_tiled_quant_grouped() {
                 md = std::max(md, (double)std::fabs(got[i] - ref[i]));
                 pk = std::max(pk, (double)std::fabs(ref[i]));
             }
-            const double tol = (n_tok <= 2 ? 6e-2 : 2e-3) * std::max(1.0, pk);
+            const bool vnni = isa().qgemv_vnni_rows4 != nullptr && isa().qgemv_vnni_decode != nullptr;
+            const double tol = ((n_tok <= 2 || vnni) ? 6e-2 : 2e-3) * std::max(1.0, pk);
             chk(md <= tol, "tiled grouped quantized experts match scalar oracle");
             if (md > tol) {
                 printf("tiled grouped type=%u n_tok=%d max|diff|=%.3g peak=%.3g\n", ty, n_tok, md, pk);
             }
+        }
+    }
+}
+
+// Multi-expert VNNI prefill integration: several active experts (P=4/5),
+// a skipped slot, and the one-sided clamp through the same grouped path.
+static void test_vnni_prefill_slots() {
+    if (isa().qgemv_vnni_rows4 == nullptr || isa().qgemv_vnni_decode == nullptr) {
+        return;
+    }
+    const int dim = 512, ff = 256, E = 3;
+    for (uint32_t ty : {16u, 17u, 18u, 21u, 22u, 39u}) {
+        std::vector<char> g = make_vnni_plane(ty, E * ff, dim);
+        std::vector<char> u = make_vnni_plane(ty, E * ff, dim);
+        std::vector<char> d = make_vnni_plane(ty, E * dim, ff);
+        cpu_moe M{};
+        const size_t pg = (size_t)ff * quant_row_bytes(ty, dim);
+        const size_t pd = (size_t)dim * quant_row_bytes(ty, ff);
+        M.gate_exps = {g.data(), ty, dim, ff, pg};
+        M.up_exps = {u.data(), ty, dim, ff, pg};
+        M.down_exps = {d.data(), ty, ff, dim, pd};
+        M.n_expert = E;
+        M.top_k = 2;
+        M.n_ff_exp = ff;
+        M.n_embd = dim;
+        const int n_tok = 6;
+        // expert 0: 5 pairs, expert 1: 3 pairs (slot skipped), expert 2: 4 pairs
+        const int32_t ids[12] = {0, 2, 0, 2, 0, 2, 1, 2, 1, 0, 1, 0};
+        const int slots[3] = {0, -1, 0};
+        std::vector<float> x((size_t)n_tok * dim);
+        for (int t = 0; t < n_tok; t++) {
+            for (int i = 0; i < dim; i++) {
+                x[(size_t)t * dim + i] = 0.04f * (float)(((t + 1) * (i % 19)) - 9);
+            }
+        }
+        std::vector<float> got((size_t)n_tok * 2 * dim, 0.f), ref((size_t)n_tok * 2 * dim, 0.f);
+        cpu_moe_experts(M, x.data(), dim, n_tok, 2, ids, slots, got.data(), dim, true, 1.25f);
+        cpu_moe_experts(M, x.data(), dim, n_tok, 2, ids, slots, ref.data(), dim, false, 1.25f);
+        double md = 0, pk = 0;
+        bool zeros = true;
+        for (int pr = 0; pr < n_tok * 2; pr++) {
+            if (ids[pr] == 1) {
+                for (int i = 0; i < dim; i++) zeros = zeros && got[(size_t)pr * dim + i] == 0.f;
+                continue;
+            }
+            for (int i = 0; i < dim; i++) {
+                md = std::max(md, (double)std::fabs(got[(size_t)pr * dim + i] - ref[(size_t)pr * dim + i]));
+                pk = std::max(pk, (double)std::fabs(ref[(size_t)pr * dim + i]));
+            }
+        }
+        const double tol = 6e-2 * std::max(1.0, pk);
+        chk(md <= tol, "VNNI prefill multi-expert matches scalar oracle");
+        chk(zeros, "VNNI prefill zeros skipped slots");
+        if (md > tol) {
+            printf("vnni prefill slots type=%u max|diff|=%.3g peak=%.3g\n", ty, md, pk);
         }
     }
 }
@@ -220,12 +378,14 @@ int main() {
     }
     test_qgemv_blocks();
     chk(maxd < 1e-5, "shared cpu_moe_experts clamp matches scalar reference");
+    test_vnni_rows4();
     std::vector<float> x4((size_t)4 * (size_t)dim);
     for (int t = 0; t < 4; t++) {
         for (int i = 0; i < dim; i++) x4[(size_t)t * dim + i] = 0.07f * (float)((t + 2) * (i - 3));
     }
     test_grouped_multi_token(M, x4, dim, 1.25f);
     test_tiled_quant_grouped();
+    test_vnni_prefill_slots();
     printf("cpu_ds41_units (shared cpu_moe_experts clamp + grouped): %s (max|diff|=%.3g)\n",
            g_fail ? "FAIL" : "ok", maxd);
     return g_fail ? 1 : 0;
