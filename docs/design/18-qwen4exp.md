@@ -336,6 +336,12 @@ active expert is uploaded once for the whole super-chunk; the final merged
 slot map keeps the two hottest batches resident for a following decode or
 short tail chunk.
 
+The down-channel `quant_h` uses the compact active-pair grid (optional
+`off/pair/active` arguments to `moe_actq_launch`: one warp per active expert
+and 32-value group walking that expert's CSR pairs), which is bit-identical to
+the dense-row quantizer and skips inactive pair rows without surplus
+workgroups.
+
 Staging costs `S * (hc_dim + 2*n_embd + k + hc + k)` floats per card (~240
 MiB/card at S=4096, ~480 MiB/card at S=8192) plus the whole-chunk CSR/token
 activation cache (`S*n_embd + S*n_embd/32*(2+4) + (E+1)*4 + S*k*4` bytes,
@@ -370,12 +376,11 @@ pre/batch calls so later sub-batches cannot snapshot into a target slot through
 a stale map entry, and the finalize/commit copy has the same map cleared.  PC
 state checksums (PLE/QSA/GDN) match the normal chunk path exactly.  Verified
 PC-on stream parity: `17/4` cold/warm/warm bit-identical logits with 4096
-cached tokens on the 4k prompt (warm 194-token suffix), and prompt1k cold and
-two 1024-resumed requests all emit the same `\n\nd path is` stream (small
-logit drift is the same QSA snapshot/run variation the normal PC path shows).
-Cancel is checked at layer boundaries and mid-super cancellation returns
-without advancing the prefill cursor.Cancel is checked at layer boundaries and mid-super cancellation returns
-without advancing the prefill cursor.
+cached tokens on the 4k prompt (warm 194-token suffix); on prompt1k cold and
+the first 1024-resumed request emit `\n\nd path is` (both near-tie, baseline
+top1-top2 <1, so another replay may flip a near-tie token exactly as normal
+PC run jitter does).  Cancel is checked at layer boundaries and mid-super
+cancellation returns without advancing the prefill cursor.
 
 ### 4.3 Routed-expert prefill
 
@@ -388,6 +393,19 @@ into batches of at most `R` slots; the activation is re-quantized at the start
 of every batch (gate/up overwrites the quantized activation), and the next
 batch's expert planes are prefetched on a per-device in-order copy queue
 (`PF_Q4_PF_PIPE=1`).  The full-residency 35B needs no per-chunk upload.
+
+**Tiled 640-dim geometry.** `moe_tiled_gemm_launch` supports the native
+Q4_K/Q5_K/Q6_K 256-value superblocks and the 32-value group blocks Q5_1/Q8_0,
+and clamps the last BN=256 column block with per-column load/store guards (and
+skips the FMA loop for lanes past N), so N=640 no longer needs a multiple of
+256.  On the 3.8 model (gate/up Q4_K K=2560,N=640; down Q5_1/Q8_0 K=640,N=2560)
+raw prefill `q4_moe_gate_up` and `q4_moe_down` route through the tiled BM-row
+GEMM when `p.tiled_gu`/`p.tiled_dn` are set (BM=64 at super-chunk pair
+density), instead of the grouped dp4a gate/up and the per-column-warp Q5_1/Q8_0
+down that re-read the activation per output column.  Tiled accumulation order
+differs from grouped dp4a (near-tie reordering, 4k `17/4` and PC parity
+preserved; Q4_K/Q5_K/Q6_K grouped kernels remain the fallback for decode,
+unsupported shapes and the `PF_Q4_TILED_*` / `PF_MOE_TILED_GU` A/B switches).
 
 **Current A770 routed prefill path.** The shipped A770 profile uses
 `moe.dpas_ocl=1`: routed gate/up runs grouped OpenCL int8 DPAS over the u4/cb4

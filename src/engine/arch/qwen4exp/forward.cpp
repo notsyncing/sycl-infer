@@ -2559,9 +2559,12 @@ void engine::q4_super_moe_layer(int il, int dev, int n_sub, size_t & pf_upb, int
                                                            si::dev::for_queue(qd).moe.dpas_ocl != 0);
             ectx.down_from_h = down_f32;
             if (!gate_up_quantized && !down_f32) {
-                // Quantize only pairs whose expert is in this batch; the down
-                // kernels skip the rest via the slot map.
-                moe_actq_launch(qd, sd.g_h, n_ff_exp, np, n_ff_exp, sd.g_pxq, sd.g_pasa, sd.g_pxs, ids, smp);
+                // Quantize only active pairs of this batch via the compact
+                // (expert, group) warp grid; bit-identical to the dense-row
+                // quantizer on active rows.
+                moe_actq_launch(qd, sd.g_h, n_ff_exp, np, n_ff_exp, sd.g_pxq, sd.g_pasa, sd.g_pxs, ids, smp,
+                                toff, tpair, sd.batch_active + (set ? (E + 2) : 0), sd.batch_nact + set,
+                                ectx.n_act);
                 ectx.A.xq = sd.g_pxq;
                 ectx.A.asa = sd.g_pasa;
                 ectx.A.xs = sd.g_pxs;

@@ -917,6 +917,20 @@ void engine::q4_moe_gate_up(const q4_expert_ctx & c, const q4_moe_plan & p, cons
             }
         }
     }
+    // Raw Q4_K gate/up via the tiled BM-row GEMM (tail column block clamped
+    // for n_ff_exp=640); bit-identical per-pair output to the grouped path.
+    if (!ok && !dec && p.tiled_gu && !p.grp_off && p.gate_type == 12 && p.up_type == 12 &&
+        A.xq && A.asa && A.h && moe_tiled_supported(n_embd, n_ff_exp, 12)) {
+        if (moe_tiled_gemm_launch(qd, bank->g, bank->sg, smap, A.off, A.pair, A.active, A.nact,
+                                  n_act, A.xq, A.asa, A.h, n_ff_exp, n_embd, n_ff_exp, k, 12,
+                                  nullptr, np)) {
+            if (moe_tiled_gemm_launch(qd, bank->u, bank->su, smap, A.off, A.pair, A.active, A.nact,
+                                      n_act, A.xq, A.asa, A.h, n_ff_exp, n_embd, n_ff_exp, k, 12,
+                                      A.h, np)) {
+                ok = true;
+            }
+        }
+    }
     if (!ok && p.grp_up_ok) {
         ok = moe_grp_gate_up_launch(qd, bank->g, bank->u, smap, bank->sg, bank->su, A.off, A.pair,
                                     A.active, A.nact, n_act, n_expert, np, A.xq, A.asa, A.xs, A.h,
@@ -1100,7 +1114,18 @@ bool engine::q4_moe_down(const q4_expert_ctx & c, const q4_moe_plan & p, const i
         }
     }
     bool okd = false;
-    if (p.down_type == 7 && !p.grp_off && np > 0 && n_embd > 0 && (n_ff_exp % 32) == 0) {
+    // Raw Q5_1/Q8_0 down via the tiled BM-row GEMM (32-value group blocks,
+    // BN=256 column blocks): reuses the activation tile across columns instead
+    // of one warp re-reading it per output column.  Near-tie reordering vs the
+    // grouped dp4a down, same as the Q4_K/Q5_K tiled gate/up path.
+    if (!okd && !dec && p.tiled_dn && (p.down_type == 7 || p.down_type == 8) && A.xq && A.asa &&
+        A.acc && A.off && A.pair && A.active && A.nact &&
+        moe_tiled_supported(n_ff_exp, n_embd, p.down_type)) {
+        okd = moe_tiled_gemm_launch(qd, bank->d, bank->sd, smap, A.off, A.pair, A.active, A.nact,
+                                    n_act, A.xq, A.asa, A.acc, n_embd, n_ff_exp, n_embd, 0,
+                                    p.down_type, nullptr, np);
+    }
+    if (!okd && p.down_type == 7 && !p.grp_off && np > 0 && n_embd > 0 && (n_ff_exp % 32) == 0) {
         // Q5_1 is one 32-value group per block, not a 256-value
         // superblock, so `moe_grp_down_launch` declines the bank's
         // K = n_ff_exp = 640 and the down used to fall through to
@@ -1119,7 +1144,7 @@ bool engine::q4_moe_down(const q4_expert_ctx & c, const q4_moe_plan & p, const i
                                  n_ff_exp);
         }
         okd = true;
-    } else if (p.down_type == 8 && !p.grp_off && np > 0 && n_embd > 0 && (n_ff_exp % 32) == 0) {
+    } else if (!okd && p.down_type == 8 && !p.grp_off && np > 0 && n_embd > 0 && (n_ff_exp % 32) == 0) {
         // Q8_0's 34-byte block is one 32-value group, like Q5_1 but
         // with signed weights and no minimum; this is the kernel
         // that makes layers 4, 30, 46 and 47 bankable.

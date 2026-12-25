@@ -3999,8 +3999,66 @@ static void moe_actq_fast8(queue & q, const float * x, int x_stride, int n_rows,
 }
 
 void moe_actq_launch(queue & q, const float * x, int x_stride, int n_rows, int K, int8_t * xq, uint16_t * asa,
-                     float * xs, const int32_t * ids, const int32_t * slot_map) {
+                     float * xs, const int32_t * ids, const int32_t * slot_map, const int32_t * off,
+                     const int32_t * pair, const int32_t * active, const int32_t * n_active, int n_act_max) {
     const int ng = K / 32;
+    if (off && pair && active && n_active && n_act_max > 0 && K % 32 == 0) {
+        // Compact active-pair quantization: one warp per (active expert, 32
+        // value group) walks that expert's CSR pairs.  Same max/scale/round
+        // arithmetic as the dense-row kernels above/below; integer group sum
+        // is exact, so the output is bit-identical while inactive rows cost no
+        // workgroups.
+        const size_t nw = (size_t)n_act_max * (size_t)ng;
+        q.parallel_for(nd_range<1>(nw * 32, 32), [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+            const int w = (int)it.get_group(0);
+            const int lane = (int)it.get_local_id(0) & 31;
+            const int ia = w / ng;
+            const int g = w - ia * ng;
+            if (ia >= n_active[0]) {
+                return;
+            }
+            const int e = active[ia];
+            const int b0 = off[e], b1 = off[e + 1];
+            if (b1 <= b0) {
+                return;
+            }
+            const sub_group sgg = it.get_sub_group();
+            for (int i = b0; i < b1; i++) {
+                const int pr = pair[i];
+                const float v = x[(size_t)pr * (size_t)x_stride + (size_t)g * 32 + lane];
+                float mx = sycl::fabs(v);
+                for (int d = 1; d < 32; d <<= 1) {
+                    const float l = sycl::shift_group_left(sgg, mx, (uint32_t)d);
+                    const float r = sycl::shift_group_right(sgg, mx, (uint32_t)d);
+                    mx = sycl::fmax(mx, ((lane & d) == 0) ? l : r);
+                }
+                const float sc = mx > 0.f ? mx / 127.0f : 1.0f;
+                const float inv = 1.0f / sc;
+                int qi = (int)sycl::round(v * inv);
+                qi = sycl::max(-127, sycl::min(127, qi));
+                xq[(size_t)pr * (size_t)K + (size_t)g * 32 + lane] = (int8_t)qi;
+                if (lane == 0) {
+                    sycl::half h(sc);
+                    uint16_t bits;
+                    __builtin_memcpy((void *)&bits, &h, sizeof(h));
+                    if (mx <= 0.f) {
+                        bits = 0;
+                    }
+                    asa[(size_t)pr * (size_t)ng + (size_t)g] = bits;
+                }
+                int sm = qi;
+                for (int d = 1; d < 32; d <<= 1) {
+                    const int l = sycl::shift_group_left(sgg, sm, (uint32_t)d);
+                    const int r = sycl::shift_group_right(sgg, sm, (uint32_t)d);
+                    sm += ((lane & d) == 0) ? l : r;
+                }
+                if (lane == 0) {
+                    xs[(size_t)pr * (size_t)ng + (size_t)g] = (float)sm;
+                }
+            }
+        });
+        return;
+    }
     static const bool fast = si::env::i32("PF_Q4_FAST_ACTQ", 1) != 0;
     if (fast && x && xq && asa && xs && n_rows >= 16 && K > 0 && (K % 128) == 0 && (x_stride % 4) == 0
         && (((uintptr_t)x & 15) == 0) && (((uintptr_t)xq & 3) == 0)) {
