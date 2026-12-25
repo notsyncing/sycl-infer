@@ -720,11 +720,11 @@ ds41_gpu_state::ds41_gpu_state(engine & en)
     out_g = d.out_group_count;
     out_rank = d.out_lora_rank;
     max_seq = std::max(1, en.max_seq);
-    if (!si::env::str("PF_DS41_BATCH_PF") && max_seq <= 1024) {
-        // Short-context runs have ~65 MB of VRAM headroom for the larger
-        // chunk; a ~200-token prompt prefills the encoder in one chunk and
-        // avoids loading the same cold experts twice (measured 10.5 s cold /
-        // 0.45 s prefix-cache hit at ctx 512, PC on).
+    if (!si::env::str("PF_DS41_BATCH_PF") && max_seq <= 8192) {
+        // Contexts through 8k keep the ~65 MB VRAM headroom for the larger
+        // chunk (packed FP4 KV + selector stay small); 256 rows halves the
+        // number of cold-expert re-reads across long-prompt chunks.  Longer
+        // contexts keep 128 to preserve memory headroom.
         batch_m = 256;
     }
     cand_max_blocks = (max_seq + std::max(1, d.cand_block) - 1) / std::max(1, d.cand_block) + 2;

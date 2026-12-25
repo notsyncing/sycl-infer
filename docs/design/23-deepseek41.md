@@ -541,7 +541,7 @@ treat the layer-major walk as a prefill-throughput project, not a quick win.
 
 **Implementation note (current).** `PF_DS41_BATCH_PF=8|16|32|64|128|256` selects
 the layer-major prefill (`forward_chunk` in `forward_gpu.cpp`); default **128**,
-with **256 automatically when ctx <= 1024** (or explicit env), and `0` restores
+with **256 automatically when ctx <= 8192** (or explicit env), and `0` restores
 the per-token loop.  `256` lets the p20 raw prompt (201 tokens) run the encoder
 layers in one chunk (M=201) instead of 128+73 and reduces duplicate cold-expert
 upload; it costs ~65 MB extra device scratch (272 MB free vs 337 MB at batch
