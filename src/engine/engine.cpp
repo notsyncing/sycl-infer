@@ -5611,6 +5611,10 @@ std::vector<int> engine::generate_impl(const std::vector<int> & prompt, const mm
     // PF_DUMP_DEC_LOGITS diagnostic.  The helper's staging lives on device 0 and
     // the q4 forward synchronises before it returns, so a GPU partition is
     // required (CPU falls back).
+    // A/B at 993 dense tokens: device argmax removes the ~1.2-1.6 ms/step host
+    // logits fetch + 248320-way scan (sample 0.01 vs 0.7-0.9 ms, fetch 0 vs
+    // 0.5-0.8 ms); the in-forward argmax runs on device-local logits halves.
+    // PF_Q4_ARGMAX_DEV=0 restores the host readout (same token tie rule).
     static const bool argmax_dev = si::env::i32("PF_Q4_ARGMAX_DEV", 1) != 0;
     const bool use_dev_argmax = argmax_dev && aops_ && aops_->device_argmax && !cpu_mode
                                 && !(multi_dev && dev_kind_[(size_t)0] == static_cast<int>(device_kind::cpu))
@@ -5630,6 +5634,14 @@ std::vector<int> engine::generate_impl(const std::vector<int> & prompt, const mm
             f = false;
         }
     } dec_argmax_guard_{dec_argmax_dev_};
+    // Allocate the staging now so fetch_argmax takes the host-read path from
+    // step 1 on.  The first token (step 0) samples the prefill `logits` row
+    // already fetched by run_head(); the in-forward argmax only runs inside a
+    // decode batch and h_logits would otherwise hold a prefill float bit
+    // pattern (repeated generate() calls and max_tokens==1 hit this).
+    if (use_dev_argmax && d_dec_argmax_ == nullptr) {
+        d_dec_argmax_ = sycl::malloc_device<int32_t>(1, dev_queue(0));
+    }
     // PF_Q4_ARGMAX_TIME: split the per-step logits acquisition (sample/fetch on
     // the host vs the device argmax, plus the host logits download) so the A/B
     // is measured inside the engine rather than inferred from wall clock.
@@ -5650,7 +5662,9 @@ std::vector<int> engine::generate_impl(const std::vector<int> & prompt, const mm
         // The margin of the row that is about to pick the token.  Taken before
         // sample_token, which may fold a penalty or a bias into the row.
         note_margin_of(logits.data(), hp.n_vocab);
-        const int tok = use_dev_argmax ? fetch_argmax(0) : sample_token(logits.data(), hp.n_vocab, gp, out, ss);
+        const int tok = (use_dev_argmax && step > 0)
+                                ? fetch_argmax(0)
+                                : sample_token(logits.data(), hp.n_vocab, gp, out, ss);
         if (arg_time) {
             arg_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_arg).count();
             arg_n++;

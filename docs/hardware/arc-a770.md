@@ -207,10 +207,31 @@ f16/i8 (`qsa_attn_direct_launch`; i4 keeps gather).
   at 4k pools, ~1.2× at 32k**, while the parallel form leads ~2.2× at 131k)
   and saves 17 launches/layer; the single/per-layer top-k decision is
   `attn.qsa_topk_single_max_pools = 32768`.
-* The device decode selector is used at depth ≥ `policy.qsa_sel_dev_depth = 8192`
-  (measured crossover; below it the host selector is ~4–5% faster at 4k on a
-  quiet CPU but visibly CPU-load sensitive).  The sparse device-selector path
-  is captured as a command graph (`PF_Q4_DEC_GRAPH_SPARSE`, default on).
+* The device decode selector is used for every sparse decode position
+  (`pos+1 > idx_top_k`, `policy.qsa_sel_dev_depth = 2048`).  The older 8192
+  crossover only compared device-selector kernel time to host selection while
+  ignoring host submission: on a CPU-contended host the ungraphed host-selector
+  path measured 27–28 ms/token at 4290 tokens vs 18.7–19.1 ms with the recorded
+  sparse device-selector graph (idle-host device chain is within noise of host
+  but has no CPU-load cliff; `PF_QSA_SEL_DEV_DEPTH` still restores host).
+  The sparse device-selector path is captured as a command graph
+  (`PF_Q4_DEC_GRAPH_SPARSE`, default on).
+* **Greedy readout on device.** qwen4exp's in-forward device argmax is enabled
+  by default (`PF_Q4_ARGMAX_DEV=0` restores host): the split head keeps logits
+  halves on device and copies only (idx, val).  At 993 dense tokens this
+  removed ~0.7–0.9 ms sample + ~0.5–0.8 ms logits fetch per step, stream
+  identical to host on pure-greedy requests.  Scheduler host argmax remains
+  `PF_GREEDY_DEV_ARGMAX`/`fetch_greedy_argmax`; MTP verify uses its own split
+  argmax.
+* **Native Level Zero submission is not the remaining decode cost.** oneAPI
+  2026.2 exposes no public `get_native` for an executable SYCL graph; the
+  graph implementation already records UR command buffers (L0 command lists),
+  and the third (head) phase graph submission measured ~0.03–0.06 ms while the
+  two device phases are ~8 ms each plus the dependency handoff wait.  A single
+  native L0 regular command list cannot span the two cards anyway (the residual
+  handoff is device-to-device over host staging), so native-list work would
+  save at most ~0.1 ms of submit cost; per-layer fusion/bandwidth is the real
+  device lever.
 * KV precision auto-scales with context: for qwen4exp by `n_embd` tier, f16 at
   ≤64k, i8 above 64k, i4 above 256k (1M uses i4, ~5.1 GiB KV total).  The i4 K
   path uses the Hadamard rotation (`attn.kv_rot = 1`) to spread outliers; i4 is
@@ -489,8 +510,11 @@ Neutral / negative (keep off unless a new measurement overrides):
   required.  Measured 1M: a 1,032,505-token prefill completes at 106.6 tok/s
   average (~2.6 h), a 301k prompt at 222 tok/s, a 98k prompt at 381 tok/s.
 * **QSA selector must be on device at depth.**  `policy.qsa_sel_dev_depth =
-  8192` is the measured crossover; the host selector is O(depth) and on a
-  loaded CPU can invert the ranking.  The parallel single-WG 1024-thread
+  2048` (the dense-equivalence boundary) puts every sparse decode position on
+  the recorded device-selector graph; the host selector is O(depth), runs
+  ungraphed and on a loaded CPU turns a 4k sparse decode into ~27–28 ms/token.
+  Keep `PF_QSA_SEL_DEV=0` / `PF_QSA_SEL_DEV_DEPTH=N` as the explicit host
+  fallback.  The parallel single-WG 1024-thread
   top-k has an exact early exit when a radix bucket holds the remaining rank-1
   key (low cutoff bits stay zero; `key >= cutoff` stays exact), and per-warp
   256-bin histograms + fused SLM gather + 512-element bitonic sort + `sel`

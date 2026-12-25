@@ -134,6 +134,11 @@ static case_result measure(engine & e, const std::vector<int> & toks) {
     if (got.size() < 2) {
         return r;
     }
+    if (got[0] < 0 || got[0] >= e.m.hp.n_vocab || got[1] < 0 || got[1] >= e.m.hp.n_vocab) {
+        printf("decode-vs-prefill: out-of-vocab generated token gen0=%d gen1=%d (vocab=%d)\n", got[0], got[1],
+               e.m.hp.n_vocab);
+        return r;
+    }
     std::vector<int> seq = toks;
     seq.push_back(got[0]);
     const std::vector<float> ref_logits = e.eval(seq);

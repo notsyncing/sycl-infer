@@ -153,7 +153,7 @@ the resolved profile; `test_model_profile` pins it.
 | `policy.engram_ram_mb_default` / `keep_file_cache` | 4096 MiB / true |
 | `policy.u4_expert_bank` / `bank_q5k` | true / true — capabilities; the u4 store is capacity-gated per device |
 | `policy.decode_graph` / `ple_device` / `full_residency_slotmap` | true / true / true |
-| `policy.qsa_sel_dev_depth` | **8192** — host selector below, device selector at/above |
+| `policy.qsa_sel_dev_depth` | **2048** — every sparse decode position (pos+1 > idx_top_k) uses the recorded device selector graph |
 | `policy.kv_tiers` | 104 GiB (`n_embd` 2560): f16 at every context; 35B (`n_embd` 2048): f16 <= 64k, i8 > 64k, i4 > 256k (`--kv-type`/`PF_KV_TYPE` wins) |
 | `policy.head_split` | **true** — prefer two-GPU int8 LM-head split when available; `PF_HEAD_U4` defaults off for that split, explicit env wins |
 | `rep` | `sin_w8 = false`, `dnnl_int8 = true`, `raw_gemv_decode = false`, `dense_bf16_int8 = true`, `split_per_tensor_upload = true` |
@@ -411,12 +411,14 @@ otherwise leave graph nodes copying into freed pinned USM and Level Zero
 faults inside `q4_replay_decode_graphs` on the following short request.
 
 **Sparse QSA decode graph** (`PF_Q4_DEC_GRAPH_SPARSE`, default on) is the
-recorded form at `pos+1 > idx_top_k` once the device selector is active and
-the KV type/geometry qualifies (§5.3).  It carries the per-token QSA geometry
-through a per-device `qsa_dyn_info` H2D copy node and fixed kernel grids; the
-graph is dropped and re-recorded on a slot change, sparse/dense regime change,
-pool-capacity growth or `qsa_reset_slot`.  The host-selector sparse decode
-path is not graphable and runs directly.
+recorded form at every sparse decode position (`pos+1 > idx_top_k`, i.e.
+`pos >= policy.qsa_sel_dev_depth = 2048`) once the device selector is active
+and the KV type/geometry qualifies (§5.3).  It carries the per-token QSA
+geometry through a per-device `qsa_dyn_info` H2D copy node and fixed kernel
+grids; the graph is dropped and re-recorded on a slot change, sparse/dense
+regime change, pool-capacity growth or `qsa_reset_slot`.  The host-selector
+sparse decode path is not graphable and runs directly; it is now only the
+explicit fallback (`PF_QSA_SEL_DEV=0` or `PF_QSA_SEL_DEV_DEPTH > pos`).
 
 **Two-GPU LM-head split** (`policy.head_split = true`, `PF_Q4_HEAD_SPLIT`).
 On a two-GPU all-GPU map with an untied int8 head, device 0 reuses the lower
@@ -424,11 +426,17 @@ rows `[0, N/2)` of its existing full int8 head store (with the full `N` scale
 stride), and device 1 registers the upper `N - half` rows as a half store
 (258 MiB extra for the 35B's 248320-row head).  After the final HC mixer, the
 8 KiB activation crosses through pinned host staging; each card runs its
-half GEMV with the same grouped-int8 kernel and writes its logits half
-directly into host-USM `d_logits` (the normal qwen4exp path uses host argmax;
-the architecture row disables the in-forward device argmax; the greedy
-partial-argmax branch is inactive for this architecture).  MTP verify has its
-own split readout with per-row partial argmax and host merge (§7.3).
+half GEMV with the same grouped-int8 kernel.  Pure greedy decode writes both
+halves into device-local logits, runs `mtp_argmax_launch` on each card, and
+copies only (idx, val) back (default `PF_Q4_ARGMAX_DEV=1`; `=0` restores the
+host readout); other sampling paths write each half straight into host-USM
+`d_logits`.  The in-forward device argmax is enabled for qwen4exp's
+`arch_ops` row; it matches the host strict-`>` / lowest-index tie rule and at
+993 dense tokens measured ~0.01 vs 0.7–0.9 ms sample plus 0 vs 0.5–0.8 ms
+logits fetch per step (stream identical).  Step 0 samples the prefill
+`run_head()` row on the host (no decode batch has run yet; a repeated
+`generate()` call must not read a stale `h_logits`).  MTP verify has its own
+split readout with per-row partial argmax and host merge (§7.3).
 A native u4/k5/cb4 head store has its own GEMV and is not split:
 `head_u4_enabled()` returns false by default when the profile's two-GPU split
 is available, so `PF_HEAD_U4` defaults off for this split; an explicit
@@ -688,14 +696,20 @@ type qualify, with host fallbacks:
   64k prefill 1538→1751 tok/s and 128k 1246→1429 tok/s (+14–15%) with
   identical generated tokens; the selector pool is **f16**, so an int8
   selector is a separate quality-sensitive approximation, not a layout change.
-* **Decode selector and attention.** Below `policy.qsa_sel_dev_depth = 8192`
-  the host selector runs (`PF_QSA_SEL_DEV_DEPTH` overrides, `PF_QSA_SEL_DEV=0`
-  forces host, `=1` forces device).  At/above 8192 the per-(layer, slot) raw
-  key ring/pool lives on the card; `qsa_idx_handoff` copies the host pool/ring
-  once at the first sparse decode token, `qsa_idx_update_launch` handles the
-  token update, and `qsa_score_launch` + `qsa_topk_launch` select on the
-  device.  `qsa_score_launch` reads each pool row once for all 4 heads with
-  half8 loads in the original k order; the update kernel parallelises the
+* **Decode selector and attention.** Every sparse decode position
+  (`pos+1 > idx_top_k`, hence `pos >= policy.qsa_sel_dev_depth = 2048`) uses
+  the recorded device selector graph; the host selector remains only as the
+  explicit fallback (`PF_QSA_SEL_DEV=0`, or `PF_QSA_SEL_DEV_DEPTH` above the
+  position).  At/above 2048 the per-(layer, slot) raw key ring/pool lives on
+  the card; `qsa_idx_handoff` copies the host pool/ring once at the first
+  sparse decode token, `qsa_idx_update_launch` handles the token update, and
+  `qsa_score_launch` + `qsa_topk_launch` select on the device.  Switching
+  4k-class sparse decode (4290-token prompt, ctx 8192) from the ungraphed
+  host-selector path to the device-selector sparse graph measured 27–28 ms vs
+  18.7–19.1 ms/token on a CPU-contended box; idle-host device chain cost is
+  within noise of host but has no per-token host submission/selection cliff.
+  `qsa_score_launch` reads each pool row once for all 4 heads with half8
+  loads in the original k order; the update kernel parallelises the
   kp-boundary average/norm/RoPE with the same arithmetic order.  Both decode
   entry points (`qsa_devattn_run` host-selected and `qsa_devattn_run_dev`
   device-selected/graph) use `qsa_attn_direct_launch` for f16/i8 when
@@ -1242,7 +1256,8 @@ meaningful value reads the raw env with a `-1` sentinel.
 | `PF_Q4_EPI_OVERLAP=0` | on | disable overlapping the graph-replay epilogue (PLE commit + QSA flush) with the head-split GEMVs |
 | `PF_Q4_HEAD_SPLIT=0/1`, `PF_HEAD_U4=0/1` | profile split, u4 preferred off | two-GPU int8 LM-head split; explicit env wins |
 | `PF_Q4_HEAD_W4=1` | off | opt-in lossy native-u4 decode head |
-| `PF_Q4_ARGMAX_DEV=0` | architecture host argmax | `arch_ops::device_argmax=false` for qwen4exp; the in-forward device argmax is disabled |
+| `PF_Q4_ARGMAX_DEV=0` | on (`arch_ops::device_argmax=true`) | `=0` restores the host logits fetch + 248320-way scan for pure-greedy decode; device argmax keeps `(idx,val)` per split half and matches the host tie rule |
+| `PF_QSA_DEV_KPF1=1` | off | device BF16 k-only projection in the n_tok==1 dense deferred QSA path (host path hidden by epilogue overlap; device batch kernel measured ~1.3 ms slower per token) |
 | `PF_Q4_HC_PREQ=0`, `PF_Q4_HCDN_DIST=0`, `PF_Q4_HC_COOP=0`, `PF_Q4_HC_COOP_COMBINE=0`, `PF_Q4_HC_COOP_WGS=32`, `PF_Q4_HCN_FAST=0`, `PF_Q4_HCN_WG=1024`, `PF_Q4_HC_INJ_F32=0`, `PF_Q4_HCFUSE=0`, `PF_Q4_FUSE_HCD=1` (off by default) | profile defaults | HC combine+norm+quant, distributed down, cooperative sublayer, width, exact F32 inject, fused up/mix/inject, opt-in combine+down |
 | `PF_Q4_GDN_PRE=0`, `PF_Q4_GDN_CONV_FUSE=0`, `PF_GDN_CONV_FAST=0`, `PF_Q4_FUSE_GN=0`, `PF_Q4_GDN_MEGA` (off by default), `PF_Q4_GDN_MEGA_MODE`, `PF_Q4_GDN_MEGA_WGS` | profile defaults | GDN coefficient precompute, conv+GEMV fusion, fast conv, gated_norm+ssm_out, opt-in mega-kernel/grid |
 | profile-backed: `PF_Q4_GN_GEMV_FAST=0`, `PF_Q4_GN_SPEC=0`, `PF_Q4_GDN_BETA_EARLY=0`, `PF_Q4_GDN_CONV_PERSIST=0`, `PF_GDN_SHARED_QK=0`, `PF_GDN_SINGLE=0`, `PF_GDN_NORM_SPEC=0` | profile fields | per-kernel GDN form overrides |
@@ -1253,7 +1268,7 @@ meaningful value reads the raw env with a `-1` sentinel.
 | `PF_QSA_DEVATTN=0` | on | force the host sparse decode/prefill attention |
 | `PF_QSA_IDX_DEV=0` | on | host indexer projection instead of the device indexer |
 | `PF_QSA_EARLY=0`, `PF_QSA_DEFER=0` | on | old copy placement/blocking waits; inline dense indexer update |
-| `PF_QSA_SEL_DEV=0/1`, `PF_QSA_SEL_DEV_DEPTH=N` | auto, profile 8192 | host/device decode selector selection and crossover |
+| `PF_QSA_SEL_DEV=0/1`, `PF_QSA_SEL_DEV_DEPTH=N` | auto, profile 2048 | host/device decode selector selection and crossover (2048 = every sparse position; host fallback explicit) |
 | `PF_QSA_PF_SEL_DEV=0`, `PF_QSA_PF_DEV=0` | on | host sparse-prefill selector / host sparse-prefill attention |
 | `PF_QSA_PF_STAGED=0/1`, `PF_QSA_PF_WAVE=N`, `PF_QSA_PF_NSP=N` | auto >48 MB/card, 8, profile | staged long-context pool, prefill wave and split count |
 | `PF_QSA_SCORE_TILE=0/1/2`, `PF_QSA_DIRECT_V2=0`, `PF_QSA_VFY_DIRECT=0`, `PF_QSA_VFY_NSP=N` | 2 / on / on / 0 | tiled selector score, direct-v2 online softmax, verify direct attention/split |
@@ -1311,7 +1326,7 @@ Current qwen4exp gates and model-free kernel tests:
   split, KV tiers, QSA depth, mtp_k/auto_mtp, `spec`) and
   `test_arch_ops` pins the model-owned row (`owns_request_path=false`,
   `owns_kv_pool=false`, `max_decode_rows=0`, `min_decode_batch=3`, scheduler hooks,
-  `prefer_f16_kv`, host argmax).
+  `prefer_f16_kv`, device argmax).
 * **Graph/engine gates.** `test_q4_graph` reproduces the 35B depth-128 decode
   graph bit-exactly (`max|diff|=0`, 8/8).  `test_q4exp_mtp_accept` measures the
   teacher-forced sidecar acceptance (137/239 = 57.3% at ctx 256) and

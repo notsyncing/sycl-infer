@@ -2179,21 +2179,27 @@ bool engine::qsa_attention(int a, const layer_t & L, int dev, int n_tok, const s
         p.inf = inf;
         p.mixed = st.mixed;
         p.ik_ready = false;
+        p.dev_kpf = false;
         const size_t mb = (size_t)n_tok * (size_t)n_embd * sizeof(float);
+        const bool dev_kpf_on =
+                q4_layer(L).idx.k_proj.type == 30
+                && si::env::i32(n_tok > 1 ? "PF_QSA_DEV_KPF" : "PF_QSA_DEV_KPF1", n_tok > 1 ? 1 : 0) != 0;
         if (is_cpu(dev)) {
             std::memcpy(p.mixed, mixed, mb);
             p.has_ev = false;
-        } else if (n_tok > 1 && q4_layer(L).idx.k_proj.type == 30
-                   && si::env::i32("PF_QSA_DEV_KPF", 1) != 0) {
-            // Dense-equivalent prefill: the host BF16 k_proj GEMV reads the
-            // 0.5 MB weight matrix once per token (5 MB/layer; ~33 ms for a
-            // 992-token chunk) and the 8 MB mixed D2H adds ~20 ms of PCIe
-            // time.  Project only the raw key on the device (the selector's
-            // q_proj is never read below idx_top_k) into the per-device b.k
-            // scratch, then copy n_tok*id floats (0.5 MB) into this layer's
-            // staging: the host ring/pool update still runs in the exact
-            // per-token order and the raw keys are f16-rounded there, so this
-            // matches the host path.
+        } else if (dev_kpf_on) {
+            // Dense-equivalent prefill/decode: the host BF16 k_proj GEMV reads
+            // the 0.5 MB weight matrix once per token per layer (10 layers x 10
+            // KB mixed D2H at decode; 5 MB/layer and an 8 MB mixed D2H at a
+            // 992-token chunk).  Project only the raw key on the device (the
+            // selector's q_proj is never read below idx_top_k) into the
+            // per-device b.k scratch, then copy n_tok*id floats into this
+            // layer's staging: the host ring/pool update still runs in the
+            // exact per-token order and the raw keys are f16-rounded there.
+            // n_tok==1 is opt-in (PF_QSA_DEV_KPF1=1, default 0): the recorded
+            // dense graph overlaps the host k_proj with the head-split GEMVs,
+            // while this batch kernel adds ~1.3 ms of device phase time for
+            // 10 tiny rows, so decode stays on the host path.
             const void * kw = wptr(dev, q4_layer(L).idx.k_proj.data);
             if (kw) {
                 qsa_idx_dev_ensure(dev, n_tok);
@@ -2205,6 +2211,7 @@ bool engine::qsa_attention(int a, const layer_t & L, int dev, int n_tok, const s
                 p.ev = qd.memcpy(p.mixed, b.k, (size_t)n_tok * (size_t)id * sizeof(float));
                 p.has_ev = true;
                 p.ik_ready = true;
+                p.dev_kpf = true;
             } else {
                 p.ev = dev_queue(dev).memcpy(p.mixed, mixed, mb);
                 p.has_ev = true;

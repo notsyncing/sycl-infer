@@ -14,14 +14,12 @@ const arch_ops kArchOps[] = {
         .owns_kv_pool = false,
         .owns_request_path = false,
         .md_dnnl = true,
-        // The qwen4exp decode's in-forward device argmax (mtp_argmax over
-        // d_logits) returns a garbage id on this model - the forward's argmax
-        // copy lands in h_logits as the float logit's bit pattern (~1.1e9, an
-        // out-of-vocab int), which poisons the sampled token.  The host argmax
-        // (sample_token's greedy scan) is correct AND measured slightly faster
-        // (39.16 vs 39.41 ms/step at 512 depth), so the device path buys nothing
-        // here.  test_decode_vs_prefill passes 8/8 with it off.
-        .device_argmax = false,
+        // Greedy decode readout: the forward enqueues mtp_argmax right after
+        // the LM head and the split head writes device-local logits halves, so
+        // only the (idx, val) pair crosses back instead of the 993 KiB row and
+        // its host scan.  Same strict-`>` / lowest-index tie rule as the host
+        // sampler.  Default on (PF_Q4_ARGMAX_DEV=0 falls back to host).
+        .device_argmax = true,
         .host_keep_routed_experts = false,
         .dense_store = nullptr,
         // Ungraphed per-layer attention dequantizes i8 KV per key; defaulting

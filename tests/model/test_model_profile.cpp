@@ -252,8 +252,8 @@ int main() {
     CHECK(q4.policy.decode_graph && q4.policy.ple_device && q4.policy.full_residency_slotmap && q4.policy.head_split,
           "qwen4exp declares the decode graph, device PLE and full-residency slot map");
     CHECK(q4.policy.bank_q5k, "Q5_K gate/up are banked");
-    CHECK(q4.policy.qsa_sel_dev_depth == 8192,
-          "device decode selector at/above 8k depth");
+    CHECK(q4.policy.qsa_sel_dev_depth == 2048,
+          "device decode selector for every sparse decode position (pos >= 2048)");
     CHECK(q4.residual.hyper && q4.residual.streams == 4 && q4.residual.low_rank == 0,
           "hyper-connections are 4 streams, low_rank is a per-file fact (0 = wildcard)");
     CHECK(q4.extras.ple, "PLE is declared");

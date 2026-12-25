@@ -10,12 +10,12 @@
 #include "arch/qwen4exp/hparams.h"
 #include "common/env.h"
 #include "common/quant.h"
+#include "backend/cpu/kernels/common.h"
 
 #include <cstdint>
 #include <cstring>
 #include <fcntl.h>
 #include <sys/mman.h>
-#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -112,15 +112,7 @@ void engine::q4_ple_gather(int dev, int n_tok, int mode, const step_info * inf_o
                 }
             }
         };
-        if (nthr == 1) {
-            work(0);
-        } else {
-            std::vector<std::thread> th;
-            th.reserve((size_t)nthr);
-            for (int t = 1; t < nthr; t++) th.emplace_back(work, t);
-            work(0);
-            for (auto & x : th) x.join();
-        }
+        par(nthr, work);
         // Drop the table's cached pages after all reads so the engram stays on
         // disk and does not evict the resident weights (shared-memory iGPU).
         // One page-aligned fadvise over the file offset range replaces 8192
@@ -180,15 +172,7 @@ void engine::q4_ple_gather(int dev, int n_tok, int mode, const step_info * inf_o
                     std::memcpy(dst, rows + (size_t)slot * row_floats, row_floats * sizeof(float));
                 }
             };
-            std::vector<std::thread> th;
-            th.reserve((size_t)nthr);
-            for (int t = 1; t < nthr; t++) {
-                th.emplace_back(work, t);
-            }
-            work(0);
-            for (auto & x : th) {
-                x.join();
-            }
+            par(nthr, work);
             bool miss = false;
             for (char c : any_miss) {
                 miss = miss || c != 0;
@@ -234,8 +218,14 @@ void engine::q4_ple_gather(int dev, int n_tok, int mode, const step_info * inf_o
                     if (np == 0) {
                         return true;
                     }
-                    std::vector<unsigned char> mv(np);
-                    if (mincore((void *)a0, np * 4096, mv.data()) != 0) {
+                    unsigned char stack_mv[8];
+                    std::vector<unsigned char> heap_mv;
+                    unsigned char * mv = stack_mv;
+                    if (np > sizeof(stack_mv)) {
+                        heap_mv.resize(np);
+                        mv = heap_mv.data();
+                    }
+                    if (mincore((void *)a0, np * 4096, mv) != 0) {
                         return false;
                     }
                     for (size_t i = 0; i < np; i++) {
@@ -269,15 +259,7 @@ void engine::q4_ple_gather(int dev, int n_tok, int mode, const step_info * inf_o
                             }
                         }
                     };
-                    if (nthr <= 1) {
-                        work(0);
-                    } else {
-                        std::vector<std::thread> th;
-                        th.reserve((size_t)nthr);
-                        for (int t = 1; t < nthr; t++) th.emplace_back(work, t);
-                        work(0);
-                        for (auto & x : th) x.join();
-                    }
+                    par(nthr, work);
                 }
             }
             for (int e = 0; e < total; e++) {

@@ -532,7 +532,7 @@ decode token，短 prompt 在图里生成跨过 2048 后会拿 stale ring/pool �
 静默 stale-pool 缺陷；`q4_dec_state` 与直接路径共享 `q4x_.qsa`，直接路径不受影响。
 
 **稀疏 QSA 区域**（`pos + 1 > idx_top_k`，`PF_Q4_DEC_GRAPH_SPARSE` 默认开）：要求
-`devattn && sel_dev && idx_dev`、`pos >= policy.qsa_sel_dev_depth`（qwen4exp 8192）、`kp > 1`
+`devattn && sel_dev && idx_dev`、`pos >= policy.qsa_sel_dev_depth`（qwen4exp 2048 = 所有稀疏位置）、`kp > 1`
 且 `idx_top_k % kp == 0`、`head_dim == 256`、K/V dtype 相同且为 f16/i8/i4、未开
 `PF_QSA_SEL_TIME`。录制前 `q4_prepare_sparse_decode` 分配设备 selector/attention scratch 并对每个
 attention 层把 host pool/ring 交给设备（`qsa_idx_handoff`，含 host 侧同步）；若是 staged

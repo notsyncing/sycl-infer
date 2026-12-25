@@ -109,14 +109,16 @@ const model_profile kQwen4ExpProfile = {
         .ple_device = true,             // device PLE gate/apply (in place)
         .full_residency_slotmap = true, // full residency -> identity slot map, no per-chunk upload
         .bank_q5k = true,               // bank Q5_K gate/up; without it 8 layers run the host path
-        // Device decode selector at/above 8192 (O(depth) host scan below).  The
-        // 2026-12-21 decode round made the device chain much cheaper (bit-exact
-        // score pool pass, early-exit single-WG top-k, parallel update, nsp 96)
-        // and added the recorded sparse decode graph; on 2x A770 quiet A/B the
-        // device selector+graph wins at 8k (bench 22.1 -> 20.8 ms/tok, steady
-        // 20.5 -> 19.4) while the host selector is still ~0.8 ms faster at 4k
-        // (19.6 vs 20.4), so the default crossover moved 16k -> 8k.
-        .qsa_sel_dev_depth = 8192,
+        // Device decode selector for every sparse decode position (pos+1 >
+        // idx_top_k -> pos >= 2048).  The recorded sparse decode graph collapses
+        // the host selector's ungraphed per-layer walks (~700 submissions/token
+        // and an O(depth) host partial_sort per attention layer) into the same
+        // three graph phases as dense decode; on a CPU-contended host the host
+        // selector measured 27-28 ms/token vs 18.7-19.1 ms device+graph at 4290
+        // tokens, and the device chain is within noise of host when idle.  The
+        // threshold is the dense-equivalence boundary itself; PF_QSA_SEL_DEV=0
+        // or PF_QSA_SEL_DEV_DEPTH=N keeps the host-selector fallback for A/B.
+        .qsa_sel_dev_depth = 2048,
         // KV dtype by context, per model size (n_embd): the 104 GiB model
         // (n_embd 2560) keeps f16; the 35B (n_embd 2048) downscales to i8
         // past 64k and i4 past 256k.  Explicit --kv-type still wins.

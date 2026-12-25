@@ -7583,7 +7583,16 @@ void engine::q4_dec_prologue(int n_tok) {
     const step_info * inf = d_info;
     const int n_embd = hp.n_embd;
     if (q4_hp(hp).ple_layer >= 0 && q4_hp(hp).ple_layer < hp.n_layer) {
+        static const bool pro_time = si::env::flag("PF_Q4_STEP_TIME");
+        auto pro_now = [] {
+            return std::chrono::duration<double, std::milli>(
+                           std::chrono::steady_clock::now().time_since_epoch())
+                    .count();
+        };
+        const double tg0 = pro_time ? pro_now() : 0.0;
+        const size_t hit0 = q4x_.engram_hits_, miss0 = q4x_.engram_misses_;
         q4_ple_gather(0, n_tok, 0);
+        const double tg1 = pro_time ? pro_now() : 0.0;
         // Host PLE projections (default PF_Q4_PLEGPU=0 for decode): these are
         // not kernels, so the graph cannot carry them; reproduce hgemv2 here so
         // the recorded gate kernel reads the same key/value the direct path
@@ -7651,6 +7660,10 @@ void engine::q4_dec_prologue(int n_tok) {
                 cpu_gemv_group(a.type, s, 2, a.N + b.N, n_tok, 0, 0, 0, ple_chunk);
             }
         }
+        if (pro_time) {
+            si::logf("[q4pro] n=%d gather=%.2f proj=%.2f hits=%zu miss=%zu ms\n", n_tok, tg1 - tg0,
+                     pro_now() - tg1, q4x_.engram_hits_ - hit0, q4x_.engram_misses_ - miss0);
+        }
         // The recorded conv reads these persistent staging arrays, not a
         // per-call vector (decode: one token per slot).
         for (int i = 0; i < n_tok; i++) {
@@ -7688,6 +7701,10 @@ void engine::q4_dec_prologue(int n_tok) {
                 p.active = true;
                 p.n_tok = n_tok;
                 p.inf = inf;
+                // The recorded graph's copy node already carries the device
+                // k-only projection when that was the capture path; do not fall
+                // back to a host k_proj over the raw-key staging.
+                p.ik_ready = p.dev_kpf;
             }
             if (p.active) {
                 p.pos[0] = inf->pos[0];

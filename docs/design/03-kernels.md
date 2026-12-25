@@ -805,8 +805,8 @@ layer-0 `mixed` 逐位相同；96-token decode 的三档 ISA 端到端相同（`
   `attn.qsa_topk_single_max_pools`（A770 32768 = 128k 深度；`PF_QSA_TOPK_SINGLE_MAX=0` 强制并行）
   时使用；`PF_QSA_TOPK_PAR=0` 强制单工作组形式。
 * **设备 selector**：`PF_QSA_SEL_DEV` 未设时按 profile 的 `policy.qsa_sel_dev_depth` 自动切换
-  （qwen4exp 8192：8k 以下 host selector 更省，8k 及以上设备链 + 稀疏 decode 图更省；
-  `=1`/`=0` 强制），设备 ring/pool 按 `(attention layer, slot)` 惰性分配并首次握手
+  （qwen4exp 2048 = 所有稀疏 decode 位置都走设备链 + 稀疏 decode 图；host selector 仅由
+  `PF_QSA_SEL_DEV=0` 或 `PF_QSA_SEL_DEV_DEPTH=N` 显式回退；`=1`/`=0` 强制），设备 ring/pool 按 `(attention layer, slot)` 惰性分配并首次握手
   （`qsa_idx_handoff`，staged prefill 的 `pool_synced` 可跳过整池传输）。稀疏 decode 图用
   `qsa_dyn_info`（pos/n_vis/n_pool/n_top/n_sel/kp）经 H2D copy node 驱动固定网格，见
   [04-engine.md §6.5](04-engine.md)。MTP verify 在 selector 预算以下（`need=false`）仍走
@@ -1083,7 +1083,7 @@ host selector decode 用 `fixed_count`，录制稀疏图用设备 `qsa_dyn_info`
 （BF16 投影 + 每头一工作组、RMS 按 host 顺序串行的 norm/RoPE）、并行的
 `qsa_idx_update_launch` / `qsa_idx_update_batch_launch`、单 WG 每 warp 私有 256-bin 直方图 + 精确
 早停 + 融合排序/展开的 `qsa_topk_launch`、以及多 WG 精确 `qsa_topk_par_launch`；设备 selector 在
-`policy.qsa_sel_dev_depth`（qwen4exp 8192）以上默认开启，稀疏 decode 图的 `qsa_dyn_info` 固定
+`policy.qsa_sel_dev_depth`（qwen4exp 2048 = 所有稀疏 decode 位置）默认开启，稀疏 decode 图的 `qsa_dyn_info` 固定
 网格/重录条件见 [04-engine.md §6.5](04-engine.md)。
 
 ### 7.6 `attn_combine_launch`（`gpu/kernels/attn.cpp` 的 `attn_combine_launch`）
@@ -1384,9 +1384,11 @@ MTP cycle 的 24 %。
 * 单行 `M == 1` 取卡上最宽的 work-group（A770 1024；profile `decode.argmax_unroll` /
   `argmax_unroll_n` 控制展开），多行 verify 保持每行 256 lane；平票规则始终是最小下标，与主机
   扫描逐位一致。调度器的纯 greedy 读回（`PF_GREEDY_DEV_ARGMAX`，默认开，`fetch_greedy_argmax`）
-  复用同一 kernel 并使用独立 scratch，是否启用由 `arch_ops::device_argmax` 决定；qwen4exp 的
-  `arch_ops` 明确关掉这条 in-forward argmax（实测无收益且曾把 float 位型当 token id），普通
-  greedy 走 host 扫描；qwen4exp 的 MTP draft/verify 则直接调用 `mtp_argmax_launch`（§15.4）。
+  复用同一 kernel 并使用独立 scratch，是否启用由 `arch_ops::device_argmax` 决定；qwen4exp
+  `arch_ops` 现默认开启（`PF_Q4_ARGMAX_DEV=0` 回退 host）：split head 把两份 logits 留在
+  设备端，只回传 (idx,val)，993 dense token 实测省 ~0.7–0.9 ms sample + ~0.5–0.8 ms logits
+  fetch/step 且流一致（旧的 float 位型读回问题已随 split-head/设备端 logits 路径消除）；
+  qwen4exp 的 MTP draft/verify 仍走自己的 `mtp_argmax_launch`（§15.4）。
   logprobs/penalties/`PF_DUMP_DEC_LOGITS` 与 CPU 始终走 host 路径。
 
 ### 15.3 候选受限的 draft head（默认关，`mtp_argmax.cpp:45-169`）
@@ -1545,11 +1547,13 @@ base 张量是 **channel 最内**（`(c,t) = c + width*t`），dynamic 张量是
 * **QSA 设备 selector 曾默认关闭**：早期设备工作与 routed experts 竞争，实测比 host selector
   慢，`PF_QSA_SEL_DEV` 默认关；后续 `qsa_score_launch` 池行只读一次、单 WG 每 warp 私有直方图 +
   精确早停、并行 kp 更新、直接稀疏 attention 与稀疏 decode 图使设备链在 8k 以上胜出，现由
-  `policy.qsa_sel_dev_depth` 自动切换（qwen4exp 8192）。
-* **qwen4exp 普通 greedy 的 in-forward 设备 argmax 曾被默认开启**（`PF_Q4_ARGMAX_DEV`）：后续
-  发现其读回把 float 位型当作 token id 且无性能收益，`arch_ops::device_argmax` 对 qwen4exp 置
-  false，普通 greedy 回到 host 扫描；`mtp_argmax_launch` 仍服务 MTP draft/verify 与调度器
-  `fetch_greedy_argmax`。
+  `policy.qsa_sel_dev_depth` 自动切换（qwen4exp 2048：所有稀疏 decode 位置；host selector 仅
+  显式回退）。早期 8192 阈值只比较了设备 kernel 时间，忽略了 host 提交/选择在 CPU 争用下的
+  代价：4290-token 稀疏 decode 实测 host 路径 27–28 ms/token，设备 selector 稀疏图
+  18.7–19.1 ms/token。
+* **qwen4exp 普通 greedy 的 in-forward 设备 argmax**（`PF_Q4_ARGMAX_DEV`）：曾因读回把
+  float 位型当作 token id 而关闭；split-head 设备端 logits 路径修复后默认开启，`=0` 回退
+  host 扫描；`mtp_argmax_launch` 仍服务 MTP draft/verify 与调度器 `fetch_greedy_argmax`。
 * **raw Q5_K / Q6_K prefill 曾走 fp32-SLM tiled GEMM**：现 A770 默认改走
   `moe_q5_dp4a.cpp` / `moe_q6_dp4a.cpp` 的 DP4A 分块核（累加顺序变化，near-tie 契约）；
   `PF_MOE_Q5_DP4A=0` / `PF_MOE_Q6_DP4A=0` 可回退。
