@@ -1559,6 +1559,42 @@ __attribute__((target("avx512f,avx512bw,avx512vl,avx512vnni,fma"))) float qgemv_
         }
         return _mm512_reduce_add_ps(acc);
     }
+    if (type == 22) {
+        const block_iq2_s * blk = (const block_iq2_s *)wrow;
+        for (int b = 0; b < nblocks; b++) {
+            const float d = ggml_half_to_float(blk[b].d);
+            const uint8_t * qs = blk[b].qs;
+            for (int ibp = 0; ibp < 4; ibp++) {
+                const uint8_t * q = qs + ibp * 8;
+                uint64_t idx8[8];
+                for (int j = 0; j < 2; j++) {
+                    const int ib = 2 * ibp + j;
+                    const uint8_t qhb = blk[b].qh[ib];
+                    for (int l = 0; l < 4; l++) {
+                        idx8[4 * j + l] = (uint64_t)q[4 * j + l] |
+                                          (uint64_t)((qhb << (8 - 2 * l)) & 0x300);
+                    }
+                }
+                const __m512i idx = _mm512_loadu_si512((const void *)idx8);
+                const __m512i wu = _mm512_i64gather_epi64(idx, iq2s_grid, 8);
+                uint64_t sm;
+                std::memcpy(&sm, qs + 32 + ibp * 8, 8);
+                const int ib0 = 2 * ibp, ib1 = ib0 + 1;
+                const float db0a = d * (0.5f + (float)(blk[b].scales[ib0] & 0xf)) * 0.25f;
+                const float db1a = d * (0.5f + (float)(blk[b].scales[ib0] >> 4)) * 0.25f;
+                const float db0b = d * (0.5f + (float)(blk[b].scales[ib1] & 0xf)) * 0.25f;
+                const float db1b = d * (0.5f + (float)(blk[b].scales[ib1] >> 4)) * 0.25f;
+                const int g0 = b * 8 + 2 * ibp;
+                const __m512i xv = _mm512_loadu_si512((const void *)(x8 + (size_t)g0 * 32));
+                const __m512i xf = _mm512_mask_sub_epi8(xv, (__mmask64)sm, zero_i, xv);
+                const __m512i dots = _mm512_dpbusd_epi32(zero_i, wu, xf);
+                const __m512 sc = vnni_scale4(db0a * xm[g0], db1a * xm[g0], db0b * xm[g0 + 1],
+                                              db1b * xm[g0 + 1]);
+                acc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dots), sc, acc);
+            }
+        }
+        return _mm512_reduce_add_ps(acc);
+    }
     if (type == 39) {
         static const uint8_t magtab_s[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, 1, 2, 3, 4, 6, 8, 12};
         const __m512i magtab = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i *)magtab_s));

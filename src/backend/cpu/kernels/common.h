@@ -76,7 +76,7 @@ inline bool cpu_fused_gemv_type(uint32_t type) {
     }
 }
 inline bool cpu_vnni_type(uint32_t type) {
-    return type == 16 || type == 17 || type == 18 || type == 21 || type == 39;
+    return type == 16 || type == 17 || type == 18 || type == 21 || type == 22 || type == 39;
 }
 inline float dot_f32(const float * a, const float * b, int n) {
     return isa().dot_f32(a, b, n);

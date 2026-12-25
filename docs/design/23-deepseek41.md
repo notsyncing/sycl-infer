@@ -693,12 +693,13 @@ Measured with `PF_GEN_REPEAT=2 PF_PREFIX_CACHE=0`:
   signed activation in `dpbusd`, keeps 16 dword lanes, multiplies by the two
   combined scales in fp32 and accumulates; one horizontal reduce per row.
   Weight grid lookups use `_mm512_i32gather_epi32`/`_i64gather_epi64` and sign
-  masks are read as uint64.  Extended to IQ2_XS (17) and MXFP4 (39, 16-byte `_mm512_shuffle_epi8` magnitude
-  table + nibble sign mask).  Synthetic decode throughput (14 physical cores):
-  MXFP4 27-30 GB/s, IQ2_XS/MXFP4 15 GB/s, IQ3_XXS/IQ3_S 15-17 GB/s, IQ2_XXS
-  11-19 GB/s; still below the 30+ GB/s target for codebook types and far from 60
-  GB/s, with scalar grid/sign/scale work and gather latency remaining the limit
-  rather than dpbusd.  IQ2_S (22) still uses the fp32 fallback.
+  masks are read as uint64.  Covers all routed-expert formats now, including IQ2_S (22: qh 2-bit high
+  index expansion, 10-bit `iq2s_grid` qword gather, contiguous sign mask),
+  IQ2_XS (17) and MXFP4 (39: 16-byte `_mm512_shuffle_epi8` magnitude table +
+  nibble sign mask).  Synthetic decode throughput (14 physical cores): MXFP4
+  27-30 GB/s, IQ2_S/IQ3_S 18 GB/s, IQ2_XS/IQ3 15-17 GB/s, IQ2_XXS 11-19 GB/s;
+  still below 60 GB/s, with grid gather/sign/scale assembly remaining the limit
+  rather than dpbusd.
 - decode attention dropped 51 ms -> 33 ms/token with the all-dense stores;
   warm MoE is still dominated by the ~29 GB/prompt expert H2D on this 334.8 GB
   file (bank R=31/384, ~60% decode hit), which is the remaining hardware wall
