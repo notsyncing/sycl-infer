@@ -212,7 +212,8 @@ static bool pack_q4_K(const void * src, int K, int N, w4t & out) {
 // of the type's native resolution.  `off` is the *additive* constant (w ~=
 // step*q + off) so it slots straight into the u4 GEMV's `step*qdot + off*xs`.
 // Mirrors w8.cpp's PF_SI4 generic requant.
-static bool pack_generic(uint32_t ggml_type, const void * src, int K, int N, w4t & out, bool allow) {
+static bool pack_generic_impl(uint32_t ggml_type, const void * src, int K, int N, w4t & out,
+                              bool allow, bool ls_fit) {
     const int G = w4_group();
     if (!(allow || w4_all_enabled()) || (K % G) != 0) {
         return false;
@@ -226,6 +227,7 @@ static bool pack_generic(uint32_t ggml_type, const void * src, int K, int N, w4t
     out.scale.assign((size_t)ng * N, 0);
     out.off.assign((size_t)ng * N, 0);
     std::vector<float> row((size_t)K);
+    std::vector<float> qf((size_t)G);
     for (int n = 0; n < N; n++) {
         dequantize_row(ggml_type, (const char *)src + (size_t)n * row_bytes, row.data(), K);
         for (int g = 0; g < ng; g++) {
@@ -239,12 +241,62 @@ static bool pack_generic(uint32_t ggml_type, const void * src, int K, int N, w4t
             if (!(step > 0.f)) {
                 step = 1.f;
             }
-            const float inv = 1.0f / step;
-            out.scale[(size_t)g * N + n] = ggml_float_to_half(step);
-            out.off[(size_t)g * N + n] = ggml_float_to_half(mn);
+            float off = mn;
+            if (ls_fit) {
+                // Least-squares affine refinement per group: start from the
+                // min/max box and alternate (step,off) regression against the
+                // rounded nibble grid.  Sampled Q5_K/Q6_K relative L2 drops
+                // ~8.2-8.3% -> ~6.9-7.3% at the same 4-bit bytes/layout.
+                const float inv0 = 1.0f / step;
+                for (int j = 0; j < G; j++) {
+                    float q = (w[j] - off) * inv0;
+                    qf[(size_t)j] = std::min(15.0f, std::max(0.0f, std::nearbyint(q)));
+                }
+                for (int it = 0; it < 4; it++) {
+                    float qm = 0.f, wm = 0.f;
+                    for (int j = 0; j < G; j++) {
+                        qm += qf[(size_t)j];
+                        wm += w[j];
+                    }
+                    qm /= (float)G;
+                    wm /= (float)G;
+                    float cov = 0.f, var = 0.f;
+                    for (int j = 0; j < G; j++) {
+                        const float dq = qf[(size_t)j] - qm;
+                        cov += dq * (w[j] - wm);
+                        var += dq * dq;
+                    }
+                    if (!(var > 1e-12f) || !(cov > 0.f)) {
+                        break;
+                    }
+                    const float a = cov / var;
+                    if (!(a > 0.f)) {
+                        break;
+                    }
+                    step = a;
+                    off = wm - a * qm;
+                    const float inv = 1.0f / step;
+                    for (int j = 0; j < G; j++) {
+                        float q = (w[j] - off) * inv;
+                        qf[(size_t)j] = std::min(15.0f, std::max(0.0f, std::nearbyint(q)));
+                    }
+                }
+            }
+            uint16_t sh = ggml_float_to_half(step);
+            uint16_t oh = ggml_float_to_half(off);
+            out.scale[(size_t)g * N + n] = sh;
+            out.off[(size_t)g * N + n] = oh;
+            // The LS fit quantizes against the stored f16 pair so the kernel
+            // reconstructs the grid the nibbles were chosen on; the historical
+            // min/max path keeps its original unrounded choice (unchanged for
+            // PF_W4_ALL / w4_pack_any).
+            const float fs = ggml_half_to_float(sh);
+            const float fo = ggml_half_to_float(oh);
+            const float inv = ls_fit ? 1.0f / (fs > 0.f ? fs : 1.f) : (1.0f / step);
+            const float qoff = ls_fit ? fo : off;
             const size_t base = (size_t)n * K + (size_t)g * G;
             for (int j = 0; j < G; j++) {
-                int q = (int)std::lround((w[j] - mn) * inv);
+                int q = (int)std::lround((w[j] - qoff) * inv);
                 q = std::max(0, std::min(15, q));
                 const size_t ia = base + j;
                 out.vals[ia >> 1] |= (uint8_t)(q << ((ia & 1) * 4));
@@ -256,6 +308,10 @@ static bool pack_generic(uint32_t ggml_type, const void * src, int K, int N, w4t
     out.bits = 4;
     out.G = G;
     return true;
+}
+
+static bool pack_generic(uint32_t ggml_type, const void * src, int K, int N, w4t & out, bool allow) {
+    return pack_generic_impl(ggml_type, src, K, N, out, allow, false);
 }
 
 
@@ -525,6 +581,16 @@ bool w4_pack_any(uint32_t ggml_type, const void * src, int K, int N, w4t & out) 
         return false;
     }
     return pack_generic(ggml_type, src, K, N, out, true);
+}
+
+// Same generic layout/bytes as w4_pack_any, with a least-squares affine fit
+// per group instead of min/max (PF_Q4_U4_ALL_LS).  Slightly slower packing,
+// lower weight error on Q5_K/Q6_K; Q4_K native and cb4 are unaffected.
+bool w4_pack_any_ls(uint32_t ggml_type, const void * src, int K, int N, w4t & out) {
+    if (!src || K <= 0 || N <= 0) {
+        return false;
+    }
+    return pack_generic_impl(ggml_type, src, K, N, out, true, true);
 }
 
 // The 2-bit draft store (see w2t).  Same per-32 group (min, step) fit as

@@ -1007,7 +1007,12 @@ forward allocates its own banks:
   u4 bank).  IQ4_XS/IQ4_NL keep their native codebook (cb4, G=32); Q4_K keeps
   its native u4 grid; Q5_K/Q6_K/Q5_1/Q8_0 are re-quantized onto the affine u4
   grid (`common/w4.cpp` generic pack, ~8.2% relative L2 on sampled Q5_K/Q6_K
-  rows).  The down plane uses the existing single-plane u4 layout: decode runs
+  rows).  `PF_Q4_U4_ALL_LS=1` (default off) replaces min/max with a
+  least-squares affine fit per 32 group (sampled 8.3->7.0% on Q5_K, Q6_K
+  7.8->7.3%, synthetic hermetic test `test_w4_ls` 7.86->7.30%); it is
+  layout-identical but doubles uniform startup packing (~17->41 s on the 35B),
+  and on tested prompts gives the same first-divergence points and margins, so
+  it stays opt-in.  The down plane uses the existing single-plane u4 layout: decode runs
   `moe_u4_gemv_launch`/`moe_cb4_gemv_launch` (`top_k=1`), prefill runs the A770
   direct-pair DPAS variant `moe_dpas_ocl_down_u4_layer_launch` (or grouped
   `moe_grp_u4_launch(..., single=true)`), and gate/up keeps the existing u4/cb4
@@ -1019,13 +1024,23 @@ forward allocates its own banks:
   expert stores + 13-layer down-int8 (~19% smaller); measured `PF_MEM_REPORT`
   driver-free rises from ~0.6 GiB to ~2.8-3.1 GiB per card.  On one 16 GB card
   the 19200 MiB store does not fit and the code logs a fallback to the default
-  partial bank (137 of 256 experts/layer).  Measured warm 4302-token prefill
-  ~3.2-3.5k tok/s and 64-token decode ~4-8% faster than baseline on 2x A770;
-  cold prefill cells are noisier but never slower in the final A/B.  Quality
-  (greedy short prompt) keeps the same token stream for 20 steps and diverges
-  only at baseline top1-top2 margins 0.53 / 0.90 (<2 near-tie, allowed); long
-  docs prompt diverges at margin 1.32 (<2).  The ~8% weight re-quantization is
-  an opt-in trade, not a default store.
+  partial bank (137 of 256 experts/layer).  On the combined L0+uniform build,
+  same-branch warm 4302-token prefill is 3307->3439 tok/s (+4%) and the warm
+  64-token cell 2.68->2.53 s (-5.6%); cold prefill 1731->2177 tok/s (+26%,
+  noisy but uniform faster in every paired run).  Server prefix-cache-on cold
+  4302-token prompt is 1391->3285 tok/s prefill and warm cache_n=4096
+  306->287 ms, cold/warm text identical.  Quality across six prompts (short
+  TCP/UDP, 4290-token docs, C++ reverse, math reasoning, sky explanation,
+  translation): code and translate argmax identical for 32/32 tokens;
+  math/chat first flip at off-path top1-top2 margins 0.27/0.37, docs step 1 at
+  1.32, short step 10 at 0.45 (all <2 near-tie; no confident >=2 flip,
+  coherent output).  Off-path logits also jitter run-to-run enough to flip a
+  0.26-margin token (offA/offB), so near-tie flips are within existing noise.
+  `--mtp 4` fits both paths; uniform leaves 4765 MiB driver-free vs 1417 MiB
+  at ctx 8192 and still loads MTP+64k ctx with 2109/1437 MiB free vs
+  700/588 MiB (baseline reserve exceeds free), and warm MTP short-prompt
+  repeat 0.923->0.861 s.  The ~8% weight re-quantization is an opt-in trade,
+  not a default store.
 * **Q5_K bank** (`policy.bank_q5k`, `PF_Q4_BANK_Q5K=1`): banks the 35B's eight
   Q5_K gate/up layers without a host fallback; without it a 1k-token prefill
   drops from ~856 to 71 tok/s.  The bankable/down-bankable type predicates
@@ -1345,6 +1360,7 @@ meaningful value reads the raw env with a `-1` sentinel.
 | `PF_Q4_U4BANK=0` | profile true | disable the fused u4 gate/up store (capacity gate still applies) |
 | `PF_Q4_U4_STAGE=1` | off | experimental on-demand u4 slot bank (35B bit-identical; 104 GiB different order) |
 | `PF_Q4_U4_ALL=1` | off | experimental uniform 4-bit gate/up+down device store for all routed experts (35B 18.75 GiB; re-quantizes Q5_K/Q6_K; near-tie stream flips; default off) |
+| `PF_Q4_U4_ALL_LS=1` | off | with `PF_Q4_U4_ALL`: least-squares affine per-group fit instead of min/max (better sampled weight L2, ~2.3x uniform startup pack, same observed near-tie behavior) |
 | `PF_Q4_FULLRES=0` | profile true | disable static identity map / full-residency slot map |
 | `PF_Q4_PERDEV_R=0` | on | single shared R instead of per-device slots/layer |
 | `PF_Q4_PIN_SRC=0` / `PF_Q4_PIN_KEEP=1` | on / off | use pinned source vs mmap staging / keep pinned source after full-residency fill |

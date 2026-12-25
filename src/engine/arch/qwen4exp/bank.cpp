@@ -702,14 +702,18 @@ bool engine::q4_setup_uniform_all() {
         }
         return 1;
     };
+    const bool ls_fit = si::env::i32("PF_Q4_U4_ALL_LS", 0) != 0;
     auto pack_one = [&](uint32_t t, const void * src, int K, int N, uint8_t kind, si::w4t & u, si::cb4t & c) -> bool {
         if (kind == 2) {
             return si::cb4_pack(t, src, K, N, c);
         }
-        if (t == 12) {
+        if (t == 12 && si::w4_group() == 32) {
             if (si::w4_pack(t, src, K, N, u)) {
                 return true;
             }
+        }
+        if (ls_fit) {
+            return si::w4_pack_any_ls(t, src, K, N, u);
         }
         return si::w4_pack_any(t, src, K, N, u);
     };
