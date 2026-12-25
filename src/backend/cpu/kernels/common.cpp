@@ -639,21 +639,30 @@ __attribute__((target("avx2,fma"))) float mxfp4_dot_sb(const block_mxfp4 * blk, 
         0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f,
         0.f, -0.5f, -1.f, -1.5f, -2.f, -3.f, -4.f, -6.f,
     };
-    float acc = 0.f;
+    __m256 acc = _mm256_setzero_ps();
+    const __m256i mask15 = _mm256_set1_epi32(15);
     for (int b = 0; b < 8; b++) {
         const block_mxfp4 & m = blk[b];
         const float d = mxfp4_e8m0_to_fp32_half(m.e);
-        float wv[32];
-        for (int j = 0; j < 16; j++) {
-            wv[j] = k[m.qs[j] & 0xf] * d;
-            wv[j + 16] = k[m.qs[j] >> 4] * d;
-        }
-        acc += dot8_avx2(wv, x + b * 32);
-        acc += dot8_avx2(wv + 8, x + b * 32 + 8);
-        acc += dot8_avx2(wv + 16, x + b * 32 + 16);
-        acc += dot8_avx2(wv + 24, x + b * 32 + 24);
+        const __m128i lo = _mm_loadl_epi64((const __m128i *)(m.qs + 0));
+        const __m128i hi = _mm_loadl_epi64((const __m128i *)(m.qs + 8));
+        const __m256i b0 = _mm256_cvtepu8_epi32(lo);
+        const __m256i b1 = _mm256_cvtepu8_epi32(hi);
+        const __m256i i0 = _mm256_and_si256(b0, mask15);
+        const __m256i i1 = _mm256_and_si256(b1, mask15);
+        const __m256i i2 = _mm256_and_si256(_mm256_srli_epi32(b0, 4), mask15);
+        const __m256i i3 = _mm256_and_si256(_mm256_srli_epi32(b1, 4), mask15);
+        const __m256 vd = _mm256_set1_ps(d);
+        acc = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_i32gather_ps(k, i0, 4), vd),
+                              _mm256_loadu_ps(x + b * 32 + 0), acc);
+        acc = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_i32gather_ps(k, i1, 4), vd),
+                              _mm256_loadu_ps(x + b * 32 + 8), acc);
+        acc = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_i32gather_ps(k, i2, 4), vd),
+                              _mm256_loadu_ps(x + b * 32 + 16), acc);
+        acc = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_i32gather_ps(k, i3, 4), vd),
+                              _mm256_loadu_ps(x + b * 32 + 24), acc);
     }
-    return acc;
+    return hsum256(acc);
 }
 
 __attribute__((target("avx2,fma"))) float qgemv_sb_avx2(uint32_t type, const char * w, const float * x) {
