@@ -93,8 +93,11 @@ bank make_bank(queue & q, uint32_t type, int K, int N, int n_slots, uint32_t see
     b.n_slots = n_slots;
     const int bs = (type == 12) ? (int)sizeof(block_q4_K)
                    : (type == 13) ? (int)sizeof(block_q5_K)
-                                  : (int)sizeof(block_q6_K);
-    const int nsb = K / 256;
+                   : (type == 14) ? (int)sizeof(block_q6_K)
+                   : (type == 7)  ? (int)sizeof(block_q5_1)
+                                  : (int)sizeof(block_q8_0);
+    const bool g32 = (type == 7 || type == 8);
+    const int nsb = g32 ? K / 32 : K / 256;
     b.rb = (size_t)nsb * bs;
     b.slot_stride = (size_t)N * b.rb + 64;
     b.host.assign((size_t)n_slots * b.slot_stride, 0);
@@ -107,6 +110,21 @@ bank make_bank(queue & q, uint32_t type, int K, int N, int n_slots, uint32_t see
             for (int sb = 0; sb < nsb; sb++) {
                 char * blk = b.host.data() + (size_t)s * b.slot_stride + (size_t)r * b.rb + (size_t)sb * bs;
                 const uint16_t d = dpow[rng() & 1];
+                if (type == 7) {
+                    // Q5_1 group block: f16 d, f16 m, 4B qh bits, 16B nibbles.
+                    const float mf = ((rng() & 1) ? -1.f : 1.f) * ldexpf(1.f, -10);
+                    const uint16_t m = ggml_float_to_half(mf);
+                    std::memcpy(blk + 0, &d, 2);
+                    std::memcpy(blk + 2, &m, 2);
+                    for (int i = 0; i < 20; i++) blk[4 + i] = (char)(rng() & 0xFF);
+                    continue;
+                }
+                if (type == 8) {
+                    // Q8_0 group block: f16 d, 32 signed int8 values.
+                    std::memcpy(blk + 0, &d, 2);
+                    for (int i = 0; i < 32; i++) blk[2 + i] = (char)((int)(rng() % 255) - 127);
+                    continue;
+                }
                 if (type == 14) {
                     // Q6_K: ql[128] +0, qh[64] +128, int8 scales[16] +192, f16 d +208.
                     for (int i = 0; i < 192; i++) blk[i] = (char)(rng() & 0xFF);
@@ -154,10 +172,16 @@ bank make_bank(queue & q, uint32_t type, int K, int N, int n_slots, uint32_t see
                     dequantize_block_q4_K((const block_q4_K *)blk, tmp.data());
                 } else if (type == 13) {
                     dequantize_block_q5_K((const block_q5_K *)blk, tmp.data());
-                } else {
+                } else if (type == 14) {
                     dequantize_block_q6_K((const block_q6_K *)blk, tmp.data());
+                } else if (type == 7) {
+                    dequantize_block_q5_1((const block_q5_1 *)blk, tmp.data());
+                } else {
+                    dequantize_block_q8_0((const block_q8_0 *)blk, tmp.data());
                 }
-                std::memcpy(&b.w[((size_t)s * N + r) * K + sb * 256], tmp.data(), 256 * sizeof(float));
+                const int nval = g32 ? 32 : 256;
+                std::memcpy(&b.w[((size_t)s * N + r) * K + sb * nval], tmp.data(),
+                            (size_t)nval * sizeof(float));
             }
         }
     }
@@ -652,6 +676,132 @@ int main(int argc, char ** argv) {
         reset_dn();
         const csr c_nr = make_csr({40, 4, 4}, 0, {2, -1, 0}, 34);
         run_projection("down Q4_K slot -1 expert", q, bank_dn4, c_nr, act_dn, d_dn, N_dn, nullptr);
+
+        // ---- 640-dim geometry: Q4_K gate/up with N=640 (partial BN=256 tail
+        // column block) and Q5_1/Q8_0 down with K=640 group32 blocks, plus a
+        // group32 N=640 tail case.
+        {
+            const int K3 = 2560, N3 = 640;
+            const bank bg = make_bank(q, 12, K3, N3, 3, 71);
+            const bank bu = make_bank(q, 12, K3, N3, 3, 72);
+            const activation ag = make_activation(q, 48 / top_k, K3, 73);
+            const size_t rows3 = (size_t)c_main.n_pairs + 2 * kGuard;
+            float * d3g = malloc_device<float>(rows3 * (size_t)N3, q);
+            float * d3u = malloc_device<float>(rows3 * (size_t)N3, q);
+            std::vector<float> s3(rows3 * (size_t)N3, kSentinel);
+            q.memcpy(d3g, s3.data(), s3.size() * sizeof(float)).wait();
+            run_projection("gate Q4_K N=640 tail", q, bg, c_main, ag, d3g, N3, nullptr);
+            q.memcpy(d3u, s3.data(), s3.size() * sizeof(float)).wait();
+            run_projection("gate Q4_K N=640 (for up)", q, bg, c_main, ag, d3u, N3, nullptr);
+            run_projection("up Q4_K N=640 tail gate", q, bu, c_up, ag, d3u, N3,
+                           d3u + (size_t)kGuard * N3);
+            // N tail under a short/empty-expert CSR too (4/0/15 pair split).
+            const csr c_tail640 = make_csr({4, 0, 15}, top_k, {2, -1, 0}, 77);
+            q.memcpy(d3g, s3.data(), s3.size() * sizeof(float)).wait();
+            run_projection("gate Q4_K N=640 0/slot-1", q, bg, c_tail640, ag, d3g, N3, nullptr);
+            free(d3g, q); free(d3u, q);
+
+            const int Kd = 640, Nd = 2560;
+            const bank bd7 = make_bank(q, 7, Kd, Nd, 3, 74);
+            const bank bd8 = make_bank(q, 8, Kd, Nd, 3, 75);
+            const activation ad = make_activation(q, 48, Kd, 76);
+            const size_t rowsd = (size_t)c_down.n_pairs + 2 * kGuard;
+            float * dd7 = malloc_device<float>(rowsd * (size_t)Nd, q);
+            float * dd8 = malloc_device<float>(rowsd * (size_t)Nd, q);
+            std::vector<float> sd(rowsd * (size_t)Nd, kSentinel);
+            q.memcpy(dd7, sd.data(), sd.size() * sizeof(float)).wait();
+            run_projection("down Q5_1 K=640", q, bd7, c_down, ad, dd7, Nd, nullptr);
+            q.memcpy(dd8, sd.data(), sd.size() * sizeof(float)).wait();
+            run_projection("down Q8_0 K=640", q, bd8, c_down, ad, dd8, Nd, nullptr);
+            // Group-32 N=640 tail: 5/4/15 pair split, non-resident expert and
+            // partial tiles across BM=64.
+            const bank bt7 = make_bank(q, 7, Kd, 640, 3, 78);
+            const bank bt8 = make_bank(q, 8, Kd, 640, 3, 79);
+            const csr c_td = make_csr({5, 4, 15}, 0, {2, -1, 0}, 80);
+            const activation at = make_activation(q, 24, Kd, 81);
+            const size_t rowst = (size_t)c_td.n_pairs + 2 * kGuard;
+            float * dt7 = malloc_device<float>(rowst * 640, q);
+            float * dt8 = malloc_device<float>(rowst * 640, q);
+            std::vector<float> st(rowst * 640, kSentinel);
+            q.memcpy(dt7, st.data(), st.size() * sizeof(float)).wait();
+            run_projection("down Q5_1 K=640 N=640 tail", q, bt7, c_td, at, dt7, 640, nullptr);
+            q.memcpy(dt8, st.data(), st.size() * sizeof(float)).wait();
+            run_projection("down Q8_0 K=640 N=640 tail", q, bt8, c_td, at, dt8, 640, nullptr);
+            free(dd7, q); free(dd8, q); free(dt7, q); free(dt8, q);
+        }
+
+        // ---- Compact active-pair moe_actq_launch (off/pair/active grid)
+        // must match the dense-row quantization bit-for-bit on active pair
+        // rows and leave inactive rows untouched.
+        {
+            const int Kq = 512, nrows = 8;
+            std::mt19937 rng(1234);
+            std::vector<float> xh((size_t)nrows * Kq);
+            for (auto & v : xh) v = ((float)(int)(rng() % 2001) - 1000.f) / 512.f;
+            float * dx = malloc_device<float>(xh.size(), q);
+            q.memcpy(dx, xh.data(), xh.size() * sizeof(float)).wait();
+            const size_t meta = (size_t)nrows * (Kq / 32);
+            int8_t * q1 = malloc_device<int8_t>(xh.size(), q);
+            int8_t * q2 = malloc_device<int8_t>(xh.size(), q);
+            uint16_t * a1 = malloc_device<uint16_t>(meta, q);
+            uint16_t * a2 = malloc_device<uint16_t>(meta, q);
+            float * x1 = malloc_device<float>(meta, q);
+            float * x2 = malloc_device<float>(meta, q);
+            std::vector<int8_t> sentq(xh.size(), (int8_t)77);
+            std::vector<uint16_t> senda(meta, (uint16_t)0xBEEF);
+            std::vector<float> senx(meta, 321.f);
+            q.memcpy(q2, sentq.data(), sentq.size()).wait();
+            q.memcpy(a2, senda.data(), senda.size() * 2).wait();
+            q.memcpy(x2, senx.data(), senx.size() * 4).wait();
+            moe_actq_launch(q, dx, Kq, nrows, Kq, q1, a1, x1);
+            const std::vector<int32_t> off{0, 3, 3, 5};
+            const std::vector<int32_t> pair{4, 1, 0, 3, 2};
+            const std::vector<int32_t> active{2, 0};
+            int32_t * doff = malloc_device<int32_t>(off.size(), q);
+            int32_t * dpair = malloc_device<int32_t>(pair.size(), q);
+            int32_t * dact = malloc_device<int32_t>(active.size(), q);
+            int32_t * dnact = malloc_device<int32_t>(1, q);
+            const int32_t na = 2;
+            q.memcpy(doff, off.data(), off.size() * 4).wait();
+            q.memcpy(dpair, pair.data(), pair.size() * 4).wait();
+            q.memcpy(dact, active.data(), active.size() * 4).wait();
+            q.memcpy(dnact, &na, 4).wait();
+            moe_actq_launch(q, dx, Kq, 5, Kq, q2, a2, x2, nullptr, nullptr, doff, dpair, dact, dnact, 2);
+            std::vector<int8_t> gq(xh.size());
+            std::vector<int8_t> dq(xh.size());
+            std::vector<uint16_t> ga(meta), da(meta);
+            std::vector<float> gx(meta), dxh(meta);
+            q.memcpy(gq.data(), q2, gq.size()).wait();
+            q.memcpy(dq.data(), q1, dq.size()).wait();
+            q.memcpy(ga.data(), a2, ga.size() * 2).wait();
+            q.memcpy(da.data(), a1, da.size() * 2).wait();
+            q.memcpy(gx.data(), x2, gx.size() * 4).wait();
+            q.memcpy(dxh.data(), x1, dxh.size() * 4).wait();
+            int badc = 0, untouched_bad = 0;
+            std::vector<char> is_act((size_t)nrows, 0);
+            for (int pr : pair) {
+                is_act[(size_t)pr] = 1;
+                for (int k = 0; k < Kq; k++) badc += gq[(size_t)pr * Kq + k] != dq[(size_t)pr * Kq + k];
+                for (int g = 0; g < Kq / 32; g++) {
+                    badc += ga[(size_t)pr * (Kq / 32) + g] != da[(size_t)pr * (Kq / 32) + g];
+                    badc += !(gx[(size_t)pr * (Kq / 32) + g] == dxh[(size_t)pr * (Kq / 32) + g]);
+                }
+            }
+            for (int pr = 0; pr < nrows; pr++) {
+                if (is_act[(size_t)pr]) continue;
+                for (int k = 0; k < Kq; k++) untouched_bad += gq[(size_t)pr * Kq + k] != sentq[(size_t)pr * Kq + k];
+                for (int g = 0; g < Kq / 32; g++) {
+                    untouched_bad += ga[(size_t)pr * (Kq / 32) + g] != senda[(size_t)pr * (Kq / 32) + g];
+                    untouched_bad += !(gx[(size_t)pr * (Kq / 32) + g] == senx[(size_t)pr * (Kq / 32) + g]);
+                }
+            }
+            const bool okq = badc == 0 && untouched_bad == 0;
+            printf("%-34s %s  diffs=%d untouched=%d\n", "compact moe_actq active", okq ? "OK  " : "FAIL", badc,
+                   untouched_bad);
+            if (!okq) g_fails++;
+            free(dx, q); free(q1, q); free(q2, q); free(a1, q); free(a2, q); free(x1, q); free(x2, q);
+            free(doff, q); free(dpair, q); free(dact, q); free(dnact, q);
+        }
 
         // ---- T-MAC/s smoke check.  The grid here is larger than the correctness
         // cases (32 experts x 32 pairs, i.e. one full BM tile each, which is what
