@@ -59,11 +59,6 @@ static inline float moe_rd_elem(uint32_t type, const char * base, size_t off, in
 // plus the expert's plane plus the row.  Forgetting the plane evaluates every
 // expert against expert 0's weights - the read is in range and the answer is
 // plausible, which is why that mistake survived a passing gen.
-static inline void moe_dequant_expert_row(const cpu_moe_wt & t, size_t e, int r, float * dst, int K) {
-    const char * p = t.data + e * t.plane_bytes + (size_t) r * quant_row_bytes(t.type, K);
-    dequantize_row(t.type, p, dst, K);
-}
-
 // Fused row dot for the host cold-expert tier.  For the shared K-quant/IQ/
 // MXFP4 formats this decodes each 256-value superblock inside AVX2 and dots it
 // immediately (no full float row buffer); other formats keep the dequant+dot
@@ -400,17 +395,13 @@ void cpu_moe_experts(const cpu_moe & M, const float * x, int x_stride, int n_tok
             }
             return;
         }
-        thread_local std::vector<float> xr, rowbuf;
-        xr.resize((size_t)K);
+        thread_local std::vector<float> rowbuf;
         rowbuf.resize((size_t)K);
-        const float * xs = x + (size_t)t * x_stride;
-        for (int k = 0; k < K; k++) {
-            xr[(size_t)k] = xs[k];
-        }
+        const float * xr = x + (size_t)t * x_stride;
         const size_t eo = (size_t)e;
         for (int i = i0; i < i0 + B && i < n_ff; i++) {
-            float ag = moe_expert_row_dot(M.gate_exps, eo, i, xr.data(), K, rowbuf.data(), fast_f32);
-            float au = moe_expert_row_dot(M.up_exps, eo, i, xr.data(), K, rowbuf.data(), fast_f32);
+            float ag = moe_expert_row_dot(M.gate_exps, eo, i, xr, K, rowbuf.data(), fast_f32);
+            float au = moe_expert_row_dot(M.up_exps, eo, i, xr, K, rowbuf.data(), fast_f32);
             if (clamp_lim > 0.f) {
                 ag = std::min(ag, clamp_lim);
                 au = std::max(-clamp_lim, std::min(clamp_lim, au));
@@ -429,16 +420,13 @@ void cpu_moe_experts(const cpu_moe & M, const float * x, int x_stride, int n_tok
             }
             return;
         }
-        thread_local std::vector<float> hr, rowbuf;
-        hr.resize((size_t)Kd);
+        thread_local std::vector<float> rowbuf;
         rowbuf.resize((size_t)Kd);
-        for (int k = 0; k < Kd; k++) {
-            hr[(size_t)k] = h[(size_t)pr * n_ff + k];
-        }
+        const float * hr = h.data() + (size_t)pr * (size_t)n_ff;
         const size_t eo = (size_t)e;
         for (int r = r0; r < r0 + B && r < K; r++) {
             acc[(size_t)pr * acc_stride + r] =
-                moe_expert_row_dot(M.down_exps, eo, r, hr.data(), Kd, rowbuf.data(), fast_f32);
+                moe_expert_row_dot(M.down_exps, eo, r, hr, Kd, rowbuf.data(), fast_f32);
         }
     });
 }
