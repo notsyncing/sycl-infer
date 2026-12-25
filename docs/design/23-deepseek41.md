@@ -701,7 +701,8 @@ Measured with `PF_GEN_REPEAT=2 PF_PREFIX_CACHE=0`:
   parallel 24-row work items, gate/up -> hshared barrier -> down ordering and
   one-sided SwiGLU clamp are unchanged.  Synthetic prefill benchmark (i9-10940X
   shared host, `taskset -c 0-13` 14 physical cores, interleaved same-process
-  VNNI-on/off, median of 10 reps, gate/up IQ2_XS + down MXFP4):
+  VNNI-on/off, median of 10 reps, dim=5120, ff=2304, topk=6, gate/up IQ2_XS +
+  down MXFP4):
   32 experts / M=201 **112.8 vs 128.1 ms (1.14x)**, 64 experts / M=201
   **132.9 vs 158.7 ms (1.19x)**, 128 experts / M=201 **161.8 vs 227.9 ms
   (1.41x)**, 384 experts / M=201 **260.2 vs 385.1 ms (1.48x)**, single expert
