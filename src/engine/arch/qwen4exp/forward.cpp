@@ -1758,8 +1758,10 @@ void engine::q4_prefill_common(const std::vector<int> & toks, int slot, int n, i
                 int total = std::min(sup_S, n - done);
                 // Leave the < kMaxT remainder to the normal tail path: it
                 // keeps the super chunk on the canonical mode-2 sub-batch grid
-                // (PC cold/warm stream parity) and avoids a tiny mode-1
-                // sub-batch.
+                // (PC cold/warm stream parity) and avoids a mode-1 sub-batch.
+                // Folding a 16..31 token tail is blocked on a canonical
+                // arithmetic difference between the super-tail post path and
+                // the chunked single-pass tail (see design 4.2.2).
                 const int tmod = total % kMaxT;
                 if (tmod > 0) {
                     total -= tmod;

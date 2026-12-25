@@ -409,7 +409,7 @@ inline int tiled_bm(int avg, int top_k) {
     return (avg >= 16) ? 64 : (avg < 8 ? 8 : 32);
 }
 
-template <uint32_t QT>
+template <uint32_t QT, int BN = 256>
 inline void tiled_dispatch_bm(queue & q, int bm, const char * bank, size_t slot_stride,
                               const int32_t * slot_map, const int32_t * off, const int32_t * pair,
                               const int32_t * active, const int32_t * n_active, int n_act_max,
@@ -417,16 +417,16 @@ inline void tiled_dispatch_bm(queue & q, int bm, const char * bank, size_t slot_
                               int K, int N, int top_k, const float * gate) {
     switch (bm) {
     case 64:
-        moe_tiled_impl<QT, 64, 256>(q, bank, slot_stride, slot_map, off, pair, active, n_active,
-                                    n_act_max, xq, asa, out, out_stride, K, N, top_k, gate);
-        break;
-    case 8:
-        moe_tiled_impl<QT, 8, 256>(q, bank, slot_stride, slot_map, off, pair, active, n_active,
+        moe_tiled_impl<QT, 64, BN>(q, bank, slot_stride, slot_map, off, pair, active, n_active,
                                    n_act_max, xq, asa, out, out_stride, K, N, top_k, gate);
         break;
+    case 8:
+        moe_tiled_impl<QT, 8, BN>(q, bank, slot_stride, slot_map, off, pair, active, n_active,
+                                  n_act_max, xq, asa, out, out_stride, K, N, top_k, gate);
+        break;
     default:
-        moe_tiled_impl<QT, 32, 256>(q, bank, slot_stride, slot_map, off, pair, active, n_active,
-                                    n_act_max, xq, asa, out, out_stride, K, N, top_k, gate);
+        moe_tiled_impl<QT, 32, BN>(q, bank, slot_stride, slot_map, off, pair, active, n_active,
+                                   n_act_max, xq, asa, out, out_stride, K, N, top_k, gate);
         break;
     }
 }
@@ -522,10 +522,16 @@ bool moe_tiled_gemm_launch(queue & q, const void * bank, size_t slot_stride,
     // (SI_MOE_TILED_WIDE).
     // Cached per device (si::dev::for_queue); a live get_info in a launcher is
     // the 3.2 ms-per-launch trap the device-profile refactor removed.
-    int wg = tile_shape<32, 256>::NT; // 512
-    size_t slm_need = bm == 64   ? tile_shape<64, 256>::slm_bytes
-                      : bm == 8  ? tile_shape<8, 256>::slm_bytes
-                                 : tile_shape<32, 256>::slm_bytes;
+    // Exact 128-column tile for N=640 Q4_K gate/up (5 blocks, no padded 768
+    // column block); every other shape keeps BN=256.
+    const bool bn128 = (type == 12) && (N % 256 != 0) && (N % 128 == 0);
+    int wg = bn128 ? tile_shape<32, 128>::NT : tile_shape<32, 256>::NT;
+    size_t slm_need = bn128 ? (bm == 64   ? tile_shape<64, 128>::slm_bytes
+                               : bm == 8  ? tile_shape<8, 128>::slm_bytes
+                                          : tile_shape<32, 128>::slm_bytes)
+                            : (bm == 64   ? tile_shape<64, 256>::slm_bytes
+                               : bm == 8  ? tile_shape<8, 256>::slm_bytes
+                                          : tile_shape<32, 256>::slm_bytes);
 #ifdef SI_MOE_TILED_WIDE
     // Gate/up only: down measured better at BN=256, and N must be a whole number
     // of 512-column blocks (n_ff_exp = 512 on the 35B A3B).  The 73.5 KB tile is
@@ -534,7 +540,8 @@ bool moe_tiled_gemm_launch(queue & q, const void * bank, size_t slot_stride,
     // with PF_MOE_TILED_WIDE=0/1 as the A/B override, in addition to the
     // compile-time SI_MOE_TILED_WIDE guard that keeps the image out of a 64 KB
     // AOT target.
-    const bool wide = si::dev::profile_flag(q, "PF_MOE_TILED_WIDE", si::dev::for_queue(q).moe.tiled_wide != 0) &&
+    const bool wide = !bn128 &&
+                      si::dev::profile_flag(q, "PF_MOE_TILED_WIDE", si::dev::for_queue(q).moe.tiled_wide != 0) &&
                       top_k > 0 && bm == 64 && (N % 512 == 0) && slm >= kTiledWideSlm &&
                       si::dev::wg_clamped_for_queue(q, kTiledWideNT) >= kTiledWideNT;
     if (wide) {
@@ -558,8 +565,14 @@ bool moe_tiled_gemm_launch(queue & q, const void * bank, size_t slot_stride,
             return true;
         }
 #endif
-        tiled_dispatch_bm<12>(q, bm, (const char *)bank, slot_stride, slot_map, off, pair, active,
-                              n_active, n_act_max, xq, asa, out, out_stride, K, N, top_k, gate);
+        if (bn128) {
+            tiled_dispatch_bm<12, 128>(q, bm, (const char *)bank, slot_stride, slot_map, off, pair,
+                                       active, n_active, n_act_max, xq, asa, out, out_stride, K, N,
+                                       top_k, gate);
+        } else {
+            tiled_dispatch_bm<12>(q, bm, (const char *)bank, slot_stride, slot_map, off, pair, active,
+                                  n_active, n_act_max, xq, asa, out, out_stride, K, N, top_k, gate);
+        }
     } else if (type == 13) {
         tiled_dispatch_bm<13>(q, bm, (const char *)bank, slot_stride, slot_map, off, pair, active,
                               n_active, n_act_max, xq, asa, out, out_stride, K, N, top_k, gate);

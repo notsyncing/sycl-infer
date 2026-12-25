@@ -347,8 +347,12 @@ MiB/card at S=4096, ~480 MiB/card at S=8192) plus the whole-chunk CSR/token
 activation cache (`S*n_embd + S*n_embd/32*(2+4) + (E+1)*4 + S*k*4` bytes,
 ~16 MiB at S=4096 / ~28 MiB at S=8192), allocated before bank sizing so the
 bank clamp sees them.  The `< kMaxT` remainder is left to the normal tail path
-(it keeps the super chunk on the canonical mode-2 grid and avoids a tiny
-mode-1 sub-batch).  Lazy per-chunk routed buffers allocated after the bank:
+(it keeps the super chunk on the canonical mode-2 grid and avoids a mode-1
+sub-batch).  Folding a 16..31 token tail was prototyped and reverted: the
+cold super folded-tail logits diverged from the chunked single-pass tail
+(~1 logit on the 1k prompt, breaking PC cold/warm stream parity) and the
+saved ~1.6 s was not safe without resolving that canonical arithmetic
+difference.  Lazy per-chunk routed buffers allocated after the bank:
 the f32 accumulator (`S*k*n_embd` floats: ~146 MiB/card for 1k, 430 MiB for
 4k, 800 MiB for a full 8K chunk) plus the f32 gate/up hidden tile and
 active-pair quantized hidden (`S*k*n_ff_exp` f32 + int8 + meta: ~142 MiB for
@@ -398,7 +402,8 @@ batch's expert planes are prefetched on a per-device in-order copy queue
 Q4_K/Q5_K/Q6_K 256-value superblocks and the 32-value group blocks Q5_1/Q8_0,
 and clamps the last BN=256 column block with per-column load/store guards (and
 skips the FMA loop for lanes past N), so N=640 no longer needs a multiple of
-256.  On the 3.8 model (gate/up Q4_K K=2560,N=640; down Q5_1/Q8_0 K=640,N=2560)
+256.  Q4_K N=640 additionally selects an exact BN=128 (5-block) instantiation
+(bit-identical results, measured neutral vs BN=256 with invalid lanes skipped).  On the 3.8 model (gate/up Q4_K K=2560,N=640; down Q5_1/Q8_0 K=640,N=2560)
 raw prefill `q4_moe_gate_up` and `q4_moe_down` route through the tiled BM-row
 GEMM when `p.tiled_gu`/`p.tiled_dn` are set (BM=64 at super-chunk pair
 density), instead of the grouped dp4a gate/up and the per-column-warp Q5_1/Q8_0
