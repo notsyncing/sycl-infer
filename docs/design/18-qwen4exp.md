@@ -1039,8 +1039,15 @@ forward allocates its own banks:
   `--mtp 4` fits both paths; uniform leaves 4765 MiB driver-free vs 1417 MiB
   at ctx 8192 and still loads MTP+64k ctx with 2109/1437 MiB free vs
   700/588 MiB (baseline reserve exceeds free), and warm MTP short-prompt
-  repeat 0.923->0.861 s.  The ~8% weight re-quantization is an opt-in trade,
-  not a default store.
+  repeat 0.923->0.861 s.  Giraffe `qwen4-more` (access/serving/correctness/
+  first_output/json/context/consistency/cancellation/tools/sessions/prefix/
+  prefill) and sequential `qwen4-thinking` pass identically on=0/1:
+  correctness 6/6, JSON 6/6, context recall 6/6, sessions/consistency/tools
+  pass, prefix 0/5 repeat misses, identical 194-row cancellation traces
+  (8 aborts), first-answer p95 375/378 ms (non-thinking) and 2198/2859 ms
+  (thinking); the `prefill` check stays inconclusive as before (timings not
+  recognized in that config).  The ~8% weight re-quantization is an opt-in
+  trade, not a default store.
 * **Q5_K bank** (`policy.bank_q5k`, `PF_Q4_BANK_Q5K=1`): banks the 35B's eight
   Q5_K gate/up layers without a host fallback; without it a 1k-token prefill
   drops from ~856 to 71 tok/s.  The bankable/down-bankable type predicates
