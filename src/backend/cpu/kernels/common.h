@@ -50,8 +50,8 @@ struct cpu_isa_dispatch {
     float (*qgemv_sb)(uint32_t type, const char * w, const float * x);
     // vectorized superblock dequant into 256 fp32 values (null = scalar fallback)
     int (*qdequant_sb)(uint32_t type, const char * w, float * y);
-    // 4 weight rows x NT token rows dense fp32 dot (tiled GEMM microkernel)
-    void (*dot_rows4)(const float * const * w, int K, const float * const * xs, int NT, float * out);
+    // 6 weight rows x NT token rows dense fp32 dot (tiled GEMM microkernel)
+    void (*dot_rows6)(const float * const * w, int K, const float * const * xs, int NT, float * out);
 };
 const cpu_isa_dispatch & isa();
 // Types for which isa().qgemv_sb has a fused AVX2 dequant+dot path.  IQ2/IQ3 and

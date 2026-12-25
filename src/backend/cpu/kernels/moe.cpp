@@ -437,7 +437,7 @@ static void moe_experts_grouped_f32(const cpu_moe & M, const float * x, int x_st
                                     float clamp_lim) {
     const int K = M.n_embd, Kd = M.n_ff_exp, E = M.n_expert;
     const int np = n_tok * top_k;
-    // dot_rows4 reads both weight and activation rows as full 64-byte vectors;
+    // dot_rows6 reads both weight and activation rows as full 64-byte vectors;
     // an unaligned vector<float> crosses two cache lines on every load.  Copy
     // the token rows to a 64-byte-aligned, 16-float-padded matrix (a few MB,
     // negligible next to the expert planes) so every row load is aligned.
@@ -492,7 +492,7 @@ static void moe_experts_grouped_f32(const cpu_moe & M, const float * x, int x_st
         }
         pairs[(size_t)cur[(size_t)e]++] = pr;
     }
-    const bool use_tiled = isa().dot_rows4 != nullptr;
+    const bool use_tiled = isa().dot_rows6 != nullptr;
     par(E, [&](int e) {
         const int b = off[(size_t)e], P = off[(size_t)e + 1] - b;
         if (P <= 0) {
@@ -513,8 +513,8 @@ static void moe_experts_grouped_f32(const cpu_moe & M, const float * x, int x_st
             // into a 4-row L2 tile and run a register-blocked 4xNT dense dot.
             // Reusing each activation slice across four output rows cuts the
             // activation L2 traffic that dominated the per-row rowbuf path.
-            rowbuf.resize((size_t)4 * (size_t)row_stride);
-            gtmp.resize((size_t)4 * (size_t)P);
+            rowbuf.resize((size_t)6 * (size_t)row_stride);
+            gtmp.resize((size_t)6 * (size_t)P);
             xp.resize((size_t)P);
             hp.resize((size_t)P);
             for (int p = 0; p < P; p++) {
@@ -530,22 +530,22 @@ static void moe_experts_grouped_f32(const cpu_moe & M, const float * x, int x_st
                     decode_sb(ty, wrow + (size_t)(offk / step) * sb, dst + offk);
                 }
             };
-            const float * wp[4];
+            const float * wp[6];
             const float * x4[4];
-            float out[16];
-            for (int i0 = 0; i0 < Kd; i0 += 4) {
-                const int nr = std::min(4, Kd - i0);
+            float out[24];
+            for (int i0 = 0; i0 < Kd; i0 += 6) {
+                const int nr = std::min(6, Kd - i0);
                 for (int r = 0; r < nr; r++) {
                     wp[r] = rowbuf.data() + (size_t)r * (size_t)row_stride;
                     decode_row(gt, gbase + (size_t)(i0 + r) * grb, K, gstep, gsb,
                                rowbuf.data() + (size_t)r * (size_t)row_stride);
                 }
-                for (int r = nr; r < 4; r++) wp[r] = wp[0];
+                for (int r = nr; r < 6; r++) wp[r] = wp[0];
                 for (int t0 = 0; t0 < P; t0 += 4) {
                     const int nt = std::min(4, P - t0);
                     for (int t = 0; t < nt; t++) x4[t] = xp[(size_t)(t0 + t)];
                     for (int t = nt; t < 4; t++) x4[t] = xp[(size_t)t0];
-                    isa().dot_rows4(wp, K, x4, nt, out);
+                    isa().dot_rows6(wp, K, x4, nt, out);
                     for (int r = 0; r < nr; r++) {
                         for (int t = 0; t < nt; t++) gtmp[(size_t)r * (size_t)P + (size_t)t0 + (size_t)t] =
                             out[r * 4 + t];
@@ -556,12 +556,12 @@ static void moe_experts_grouped_f32(const cpu_moe & M, const float * x, int x_st
                     decode_row(ut, ubase + (size_t)(i0 + r) * urb, K, ustep, usb,
                                rowbuf.data() + (size_t)r * (size_t)row_stride);
                 }
-                for (int r = nr; r < 4; r++) wp[r] = wp[0];
+                for (int r = nr; r < 6; r++) wp[r] = wp[0];
                 for (int t0 = 0; t0 < P; t0 += 4) {
                     const int nt = std::min(4, P - t0);
                     for (int t = 0; t < nt; t++) x4[t] = xp[(size_t)(t0 + t)];
                     for (int t = nt; t < 4; t++) x4[t] = xp[(size_t)t0];
-                    isa().dot_rows4(wp, K, x4, nt, out);
+                    isa().dot_rows6(wp, K, x4, nt, out);
                     for (int r = 0; r < nr; r++) {
                         for (int t = 0; t < nt; t++) {
                             float ag = gtmp[(size_t)r * (size_t)P + (size_t)t0 + (size_t)t];
@@ -578,19 +578,19 @@ static void moe_experts_grouped_f32(const cpu_moe & M, const float * x, int x_st
             for (int p = 0; p < P; p++) {
                 hp[(size_t)p] = hbuf.data() + (size_t)p * (size_t)hstride;
             }
-            for (int r0 = 0; r0 < K; r0 += 4) {
-                const int nr = std::min(4, K - r0);
+            for (int r0 = 0; r0 < K; r0 += 6) {
+                const int nr = std::min(6, K - r0);
                 for (int r = 0; r < nr; r++) {
                     wp[r] = rowbuf.data() + (size_t)r * (size_t)row_stride;
                     decode_row(dt, dbase + (size_t)(r0 + r) * drb, Kd, dstep, dsb,
                                rowbuf.data() + (size_t)r * (size_t)row_stride);
                 }
-                for (int r = nr; r < 4; r++) wp[r] = wp[0];
+                for (int r = nr; r < 6; r++) wp[r] = wp[0];
                 for (int t0 = 0; t0 < P; t0 += 4) {
                     const int nt = std::min(4, P - t0);
                     for (int t = 0; t < nt; t++) x4[t] = hp[(size_t)(t0 + t)];
                     for (int t = nt; t < 4; t++) x4[t] = hp[(size_t)t0];
-                    isa().dot_rows4(wp, Kd, x4, nt, out);
+                    isa().dot_rows6(wp, Kd, x4, nt, out);
                     for (int r = 0; r < nr; r++) {
                         for (int t = 0; t < nt; t++) {
                             const int pr = pairs[(size_t)b + (size_t)t0 + (size_t)t];
