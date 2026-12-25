@@ -48,6 +48,7 @@ window-only.
 | `src/engine/arch/deepseek41/forward_host.cpp` | validated host forward (mHC, MLA, compressed KV, DSA, Engram, MoE), incremental `DecState`, prefix cache; encoder/decoder prompt split |
 | `src/engine/arch/deepseek41/engram_cache.{h,cpp}` | direct-mapped host RAM tier for the 126 GiB Engram table; batched io_uring+O_DIRECT aligned reads on misses with pread/mmap fallback, parallel gather, optional prefetch |
 | `src/engine/arch/deepseek41/exec_plan.h` | hermetic prefill schedule: last KV owner = prune layer, trailing sliding-window decoder rows |
+| `src/engine/arch/deepseek41/exec_merge.h` | hermetic cross-chunk routing merge schedule: env parse, device/host row budget, macro-group partition, route aggregation, CPU/GPU cold-expert split |
 | `src/engine/arch/deepseek41/forward_gpu.cpp` | the 2×A770 GPU forward (same semantics, device kernels) |
 | `src/engine/arch/deepseek41/forward.h` | the forward entry points (`ds41_generate`, `ds41_gpu_*`); includes them only from the architecture's own TUs |
 | `src/engine/arch/deepseek41/runtime.cpp` | the `arch_ops` hooks (setup, setup_weights, dense_store, destroy, generate) |
@@ -555,6 +556,7 @@ codebooks), MXFP4 raw (`ds41_mxfp4_gemv_launch`) and grouped M<=16 execution for
 chunks >=64 tokens; the router/indexer/selection/candidate kernels are device
 side.  The head still runs once per prompt; RoPE/window/compressor/indexer/MLA
 are per token in the chunk path.
+
 routed experts and Engram's host gather stay per token.  The oracle is first-
 step logits within `1e-5` relative plus reference-prompt text, not stream
 equality.  **A770 measurement (AOT Release, 2 cards): 1.21-1.23x prefill, but
@@ -566,6 +568,55 @@ A per-layer dump locates the first deviation at layer 0 `wo_b` (k5 batched GEMM
 rel 7.4e-5), amplified ~1.36x per layer to `max|dh|=80.19` at layer 39.  The
 divergence is intrinsic to this model's mHC/MoE amplification, not a fixable
 bug; the switch stays off and the `1e-5` oracle above is not met.
+
+**Cross-chunk routing merge (`PF_DS41_CHUNK_MERGE`).**  The chunk-major prefill
+above reloads a nearly identical cold-expert set for every prompt chunk: on a
+long prompt layers 0..20 each have ~300 active experts while the bank holds
+R=31/384, so the PCIe H2D stream and the CPU hybrid tasks repeat per chunk.
+`PF_DS41_CHUNK_MERGE` (default `0`/off; `1`/`auto` selects the budgeted 1024-row
+default; `N` requests N rows; `PF_DS41_CHUNK_MERGE_MB` caps per-card macro
+buffers, default 192 MiB; `PF_DS41_CHUNK_MERGE_HOST_MB` defaults 1024 MiB)
+partitions the prompt into memory-bounded macro groups (`exec_merge.h`) and
+runs `forward_range_merged()` layer-major over the group's chunks:
+- Layers still run in strict order 0..prune_layer, and within a layer the
+  transient subchunks (batch_m rows) execute the same dense/attention/MLA
+  batches in token order as the serial chunk path.  KV/compressed caches,
+  candidate/selection state, Engram history, tail-window capture and the GPU
+  prefix snapshot therefore keep the serial ordering and `pos` semantics.  The
+  final `logits_host` D2H copy is waited before `pc_capture` (both chunk-major
+  and merged prefill), so an exact-prompt snapshot cannot store zeroed logits
+  while the head copy is still in flight (the old race made repeat prompt hits
+  sample token 0/BOS).
+- The per-token hidden state (`h`, `pre`) and the layer's MoE operands
+  (`x`, shared FFN output, `y`, ffn mixes) live in `mb[card]` for the whole
+  macro group, while the large transient projection/attention scratch stays in
+  the existing `batch_m` chunkbuf.  All rows of the group are routed once per
+  layer and `moe_batch_rows` is called once with M=group rows: each cold expert
+  plane upload, bank slot fill and CPU hybrid task spans every chunk of the
+  group instead of one small chunk.  The GPU-only fused/raw kernels preserve
+  per-row accumulation; the CPU hybrid split sees merged per-expert token
+  counts and still sends the smallest groups to the 14-physical-core CPU while
+  the GPU uploads the rest.
+- Memory is bounded before allocation by counting every per-row device and
+  host buffer (macro h/pre/x/sfn/y/mixes, router/sel/cand rows, hybrid scratch)
+  and rounding the group to the subchunk grid.  `--moe-vram-mb 16000` keeps
+  enough headroom: the default 1024-row group costs ~145 KiB/row/card
+  (~148 MiB/card non-hybrid, ~168 MiB/card hybrid) and the policy clamps
+  oversized requests to the budget.  Unsupported configs (plan disabled,
+  multimodal rows, `PF_DS41_SPLIT=1`, `cand_src != prune_layer`, per-token
+  `PF_DS41_BATCH_PF=0`, or no group larger than one subchunk) fall back to the
+  serial chunk-major path; `PF_DS41_CHUNK_MERGE=0` is the serial fallback.
+- Bank reuse safety: with merged groups an expert's compute (many token rows)
+  can outlast the old assumption that host staging always dominates, so a slot
+  must not be overwritten by async H2D while the compute queue still reads it.
+  `moe_batch_rows(..., slot_wave_wait=true)` from the merged path waits for the
+  compute queue once per `R` new cold uploads (one full slot cycle) instead of
+  per expert or per event; the serial path passes `false` so its baseline
+  pipeline is unchanged.  Bank hit/miss/upload and LRU ages are unchanged.
+- Hermetic coverage in `test_ds41_plan`: env parsing, memory-budget clamps,
+  macro-group partition/eligibility, merged route aggregation across chunks
+  (one pair per token/rank, token-major order within each expert) and the
+  deterministic CPU/GPU cold split over merged token counts.
 
 
 ## Invariants and gotchas
@@ -613,7 +664,7 @@ bug; the switch stays off and the `1e-5` oracle above is not met.
 
 Hermetic: `test_model_profile`, `test_hparams`, `test_mm_step`,
 `test_chat_builtin`, `test_chat_deepseek`, `test_ds41_pc`, `test_ds41_plan` (encoder/decoder
-schedule), and `test_ds41_ops` (includes the MXFP4 raw GEMV case).
+schedule and cross-chunk routing merge planning), and `test_ds41_ops` (includes the MXFP4 raw GEMV case).
 GPU stage tests/probes: `dev/ds41_iq2_probe`, `dev/ds41_attn_probe`,
 `dev/ds41_ops_probe`, `dev/ds41_vision`.
 Model-backed: `dev/ds41_gen` (golden ids), `dev/test_ds41_pc` (prefix reuse),
@@ -649,7 +700,7 @@ Measured with `PF_GEN_REPEAT=2 PF_PREFIX_CACHE=0`:
   Q8_0/Q6_K dense oneDNN int8 stores, grouped M<=16 raw IQ2/IQ3/MXFP4 expert
   execution, packed FP4 compressed caches and the encoder/decoder split;
   `PF_DS41_PF_TIME=1` phase split is MoE ~8.8 s, attention ~2.2 s, prep ~0.6 s.
-- Current default (batch 256 for ctx <= 1024, prefix cache on, 2026-12-25):
+- Current default (batch 256 for ctx <= 8192, prefix cache on, 2026-12-25):
   p20 raw 201-token cold prefill 10.495 s (encoder M=201 6.688 s + decoder
   M=128 3.807 s) + 1 decode = 10.529 s; prefix-cache prompt hit + 1 decode =
   0.453 s.  The diagnostic PC-off A/B of batch 128 vs 256 was 11.5 s -> 10.9 s
@@ -667,6 +718,31 @@ Measured with `PF_GEN_REPEAT=2 PF_PREFIX_CACHE=0`:
   `test_cpu_ds41_units`.  With prefix cache on, `PF_DS41_HYBRID=1` measured
   10.379 s cold (+1 decode) vs 10.529 s default on the shared host (neutral
   within noise); keep it opt-in.
+- Cross-chunk routing merge (2026-12-25, opt-in `PF_DS41_CHUNK_MERGE=1`; AOT
+  Release, 2×A770, `--layer-map 0-19:gpu.0,20-39:gpu.1 --moe-vram-mb 16000
+  --ctx 16384` (batch 128), `PF_CPU_THREADS=14`, prefix cache on default, one
+  process per cell on the shared host so cells drift with CPU load):
+  p20 raw 201-token cold prefill+1 decode **12.819 s -> 10.555 s (1.21x)** with
+  the 1024-row auto group (145.6 MiB/card, 208 MB free; serial 354 MB free);
+  expert uploads `7224 -> 6282`, miss bytes `28933 -> 25212 MiB`.
+  `PF_DS41_HYBRID=1` merged auto measured 10.423 s (165.6 MiB/card, 188 MB
+  free; CPU cold tier overlaps the merged GPU groups; neutral on 201 tokens).
+  `PF_DS41_CHUNK_MERGE_MB=64` clamps to 384 rows (54.6 MiB/card, 300 MB free)
+  and measured 10.563 s (suite2 window; hybrid 10.553 s).  `prompt_1000.txt`
+  (621 tokens, same window): serial **38.135 s -> merge 24.888 s (1.53x)**;
+  uploads `27525 -> 11799`, miss `104589 -> 46358 MiB` (2.33x fewer uploads);
+  budget-64 two-group (384+237 rows) earlier measured 27.713 s.  Prefix-cache
+  off diagnostic (labelled, suite2 window): serial 39.515 s -> merge 25.119 s
+  (1.57x), uploads `28488 -> 12375`, miss `108399 -> 48624 MiB`; PC-on/off
+  cells differ with host load rather than cache capture.  Exact-prompt repeat
+  (`PF_GEN_REPEAT=2`): repeat 0 10.348 s, prefix-hit repeat 1 **0.019 s** with
+  unchanged uploads and identical output.  Natural 1060-byte prompt (8 greedy
+  tokens): serial 57.360 s -> merge 19.750 s (2.90x), both outputs identical
+  `" Paris"`; p20 top-1 unchanged (token 1) while GPU first-step logits vary
+  cos ~0.98-0.99 run-to-run in both serial and merge cells (existing device
+  variance; semantic output matches, no confident flip observed).  Memory is
+  pre-bounded per card/host by `exec_merge.h`; default merge is off so the
+  16000 MB baseline is unchanged.
 - CPU grouped-expert kernel (2026-12-25): six 256-value weight rows are
   vector-decoded into a 64-byte-aligned 6-row tile and multiplied by up to four
   token rows with an explicit AVX-512 6xNT microkernel (unrolled `dot_f32` with

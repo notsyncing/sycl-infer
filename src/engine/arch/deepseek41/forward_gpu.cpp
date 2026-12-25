@@ -52,6 +52,17 @@
 //                      0.4, PF_DS41_HYBRID_RATIO overrides); grouped CPU
 //                      experts reuse one vectorized weight decode across all
 //                      tokens of the group (see cpu_moe_experts).
+//   PF_DS41_CHUNK_MERGE=0|1|N  memory-bounded cross-chunk routing merge
+//                      (0 default = off; 1/auto = budgeted default rows; N =
+//                      requested macro-group rows).  The encoder runs a macro
+//                      group of N prompt tokens layer-major, routing all rows
+//                      of the group at each layer and uploading/computing each
+//                      cold expert once per layer for the merged token group.
+//                      Device/host macro buffers are capped by
+//                      PF_DS41_CHUNK_MERGE_MB (per-card default 192 MiB) and
+//                      PF_DS41_CHUNK_MERGE_HOST_MB (default 1024 MiB); a
+//                      disabled/unsupported config falls back to the serial
+//                      chunk-major path.
 
 #include <algorithm>
 #include <array>
@@ -85,6 +96,7 @@
 #include "engine.h"
 #include "arch/deepseek41/dense_store.h"
 #include "arch/deepseek41/engram_cache.h"
+#include "arch/deepseek41/exec_merge.h"
 #include "arch/deepseek41/exec_plan.h"
 #include "arch/deepseek41/forward.h"
 #include "arch/deepseek41/accessors.h"
@@ -463,6 +475,19 @@ struct ds41_gpu_state {
     };
     std::vector<chunkbuf> cb;
     int batch_m = 0;
+    // Memory-bounded cross-chunk merge buffers: the per-token hidden state
+    // (`h`, `pre`) and the layer-major MoE operands (`x`, `sfn`, `y`, ffn
+    // mixes) for up to `merge_rows` prompt rows live here, while the transient
+    // projection/attention scratch stays in the chunkbuf of `batch_m` rows.
+    struct mergebuf {
+        float *h = nullptr, *pre = nullptr;
+        float *x = nullptr, *sfn = nullptr, *y = nullptr;
+        float *f_post = nullptr, *f_comb = nullptr;
+    };
+    std::vector<mergebuf> mb;
+    int merge_rows = 0;
+    int merge_subchunk = 0;
+    int stage_rows = 0;
     float *hstage_chunk = nullptr, *pstage_chunk = nullptr;
 
     // ---- per-layer window rings (allocated on the owning device) ----------
@@ -646,6 +671,7 @@ struct ds41_gpu_state {
     void forward_token(int tok, bool want_logits, const mm_prompt * mm);
     void forward_chunk(const int * toks, int M, const mm_prompt * mm);
     void forward_range(const int * toks, int M, const mm_prompt * mm, int l0, int l1, int pos_base);
+    void forward_range_merged(const int * toks, int M, const mm_prompt * mm, int l0, int l1, int pos_base);
     void attention(int li, int dev, const float * x, float * o);
     void push_kvsrc(int li, int dev, const float * x);
     void append_src(int li, int sidx, const float * latent, int block);
@@ -655,7 +681,8 @@ struct ds41_gpu_state {
              const float * shared_acc = nullptr, const int32_t * pre_ids = nullptr,
              const float * pre_wts = nullptr);
     void moe_batch_rows(int li, int dev, const float * x_rows, float * y_rows, int M,
-                        const int32_t * rids, const float * rwts, const float * shared_rows, float lim);
+                        const int32_t * rids, const float * rwts, const float * shared_rows, float lim,
+                        bool slot_wave_wait = false);
     int bank_slot(int li, int iexp, int card = -1);
     int bank_peek(int li, int iexp, int card) const {
         const int c = card >= 0 ? card : dev_of_layer(li);
@@ -678,6 +705,7 @@ struct ds41_gpu_state {
 
     void handoff(int from, int to);
     void handoff_chunk(int from, int to, int M);
+    void handoff_merge(int from, int to, int M);
     void head(int dev);
     void head_rows(int dev, const float * h, const float * pre);
 
@@ -743,6 +771,42 @@ ds41_gpu_state::ds41_gpu_state(engine & en)
         hybrid_acc.assign((size_t)topk * (size_t)dim, 0.f);
     }
     {
+        // Cross-chunk routing merge: a memory-bounded macro group keeps the
+        // per-token hidden state on device and runs one router/expert pass per
+        // layer over the whole group.  Count every per-row device and host
+        // buffer added by the merge path so the row count is bounded before
+        // any allocation (no OOM regression at --moe-vram-mb 16000).
+        const size_t hrow_b = (size_t)hc * (size_t)dim;
+        const size_t dev_row_bytes =
+            (hrow_b + (size_t)hc + (size_t)dim * 3 + (size_t)hc + (size_t)hc * (size_t)hc) * sizeof(float)
+            + (size_t)E * sizeof(float) + (size_t)topk * (sizeof(int32_t) + sizeof(float))
+            + (size_t)idx_k * sizeof(int32_t) + (size_t)cand_max_blocks + sizeof(int)
+            + (hybrid_cold ? (size_t)dim * sizeof(float) : 0);
+        const size_t host_row_bytes =
+            (size_t)topk * 2 * sizeof(float)
+            + (hybrid_cold ? (size_t)(2 + topk) * (size_t)dim * sizeof(float)
+                                    + (size_t)topk * (size_t)ff * sizeof(float)
+                              : 0);
+        const char * em = si::env::str("PF_DS41_CHUNK_MERGE");
+        const int auto_rows = 1024;
+        const int requested = ds41_parse_merge_rows(em, auto_rows);
+        const int dev_mb = si::env::i32("PF_DS41_CHUNK_MERGE_MB", 192);
+        const int host_mb = si::env::i32("PF_DS41_CHUNK_MERGE_HOST_MB", 1024);
+        const ds41_merge_policy mp =
+            ds41_make_merge_policy(requested, batch_m, dev_row_bytes, host_row_bytes, dev_mb, host_mb);
+        merge_rows = batch_m > 0 ? mp.rows : 0;
+        merge_subchunk = batch_m;
+        if (merge_rows > 0) {
+            si::logf("[ds41] prefill merge: rows=%d (requested=%d, subchunk=%d%s%s), ~%.1f MiB/card, host budget %d MiB\n",
+                     merge_rows, mp.requested, merge_subchunk, mp.limited ? ", budget-capped" : "",
+                     hybrid_cold ? ", hybrid" : "", (double)merge_rows * (double)dev_row_bytes / 1048576.0,
+                     host_mb);
+        } else if (requested > 0) {
+            si::logf("[ds41] prefill merge: requested %d rows but memory budget/subchunk disables it; using serial chunk path\n",
+                     requested);
+        }
+    }
+    {
         float ratio = 0.34f;
         if (const char * sr = si::env::str("PF_DS41_SPLIT_RATIO")) {
             ratio = (float)atof(sr);
@@ -782,6 +846,7 @@ ds41_gpu_state::ds41_gpu_state(engine & en)
     // ---- per-device scratch ----------------------------------------------
     dv.resize((size_t)ndev);
     cb.resize((size_t)ndev);
+    mb.resize((size_t)ndev);
     for (int i = 0; i < ndev; i++) {
         devbuf & t = dv[(size_t)i];
         t.idx = i;
@@ -843,7 +908,7 @@ ds41_gpu_state::ds41_gpu_state(engine & en)
         t.maxclen = (size_t)max_seq + 2;
         t.tab = alloc_dev<ds41_iq2_tables>(i, 1, "iq2 tables");
         {
-            const size_t maxr = (size_t)std::max(batch_m > 0 ? batch_m : 1, W);
+            const size_t maxr = (size_t)std::max({batch_m > 0 ? batch_m : 1, W, merge_rows});
             t.r_logits = alloc_dev<float>(i, maxr * (size_t)E, "router logits");
             t.r_ids = alloc_dev<int32_t>(i, maxr * (size_t)topk, "router ids");
             t.r_wts = alloc_dev<float>(i, maxr * (size_t)topk, "router wts");
@@ -898,6 +963,28 @@ ds41_gpu_state::ds41_gpu_state(engine & en)
             C.parts = ca((size_t)ds41_hc_mix_partials(hc), "pf partials");
         }
 
+        if (merge_rows > 0) {
+            // Allocation is bounded by the constructor budget; if a card still
+            // refuses it, disable the merge (the serial chunk path below stays
+            // available) instead of failing the whole GPU forward.
+            try {
+                mergebuf & MB = mb[(size_t)i];
+                const size_t mr = (size_t)merge_rows;
+                const size_t hrow_b = (size_t)hc * (size_t)dim;
+                MB.h = alloc_dev<float>(i, mr * hrow_b, "merge h");
+                MB.pre = alloc_dev<float>(i, mr * (size_t)hc, "merge pre");
+                MB.x = alloc_dev<float>(i, mr * (size_t)dim, "merge x");
+                MB.sfn = alloc_dev<float>(i, mr * (size_t)dim, "merge shared ffn");
+                MB.y = alloc_dev<float>(i, mr * (size_t)dim, "merge moe y");
+                MB.f_post = alloc_dev<float>(i, mr * (size_t)hc, "merge f post");
+                MB.f_comb = alloc_dev<float>(i, mr * (size_t)hc * (size_t)hc, "merge f comb");
+            } catch (const std::exception & ex) {
+                si::logf("[ds41] prefill merge disabled: macro buffer allocation failed on card %d: %s\n",
+                         i, ex.what());
+                merge_rows = 0;
+            }
+        }
+
         t.q->memcpy(t.fwin, freq_win, 32 * sizeof(float));
         t.q->memcpy(t.fcomp, freq_comp, 32 * sizeof(float));
         ds41_iq2_tables htab;
@@ -925,6 +1012,7 @@ ds41_gpu_state::ds41_gpu_state(engine & en)
     sstage = (float *)alloc_host(sstage_n * sizeof(float), "d2h staging");
     if (batch_m > 0) {
         const size_t b = (size_t)std::max(batch_m, W);
+        stage_rows = (int)b;
         hstage_chunk = (float *)alloc_host(b * (size_t)hc * (size_t)dim * sizeof(float),
                                            "pf h handoff");
         pstage_chunk = (float *)alloc_host(b * (size_t)hc * sizeof(float), "pf pre handoff");
@@ -936,7 +1024,7 @@ ds41_gpu_state::ds41_gpu_state(engine & en)
     logits_host.resize((size_t)hp.n_vocab);
     h0.resize((size_t)dim);
     {
-        const size_t maxr = (size_t)std::max(batch_m > 0 ? batch_m : 1, W);
+        const size_t maxr = (size_t)std::max({batch_m > 0 ? batch_m : 1, W, merge_rows});
         r_ids_host.resize(maxr * (size_t)topk);
         r_wts_host.resize(maxr * (size_t)topk);
     }
@@ -1932,7 +2020,7 @@ void ds41_gpu_state::moe(int li, int dev, const float * x, float * y, bool do_sh
 
 void ds41_gpu_state::moe_batch_rows(int li, int dev, const float * x_rows, float * y_rows, int M,
                                      const int32_t * rids, const float * rwts, const float * shared_rows,
-                                     float lim) {
+                                     float lim, bool slot_wave_wait) {
     if (M <= 1 || split_exp) {
         return;
     }
@@ -1944,67 +2032,40 @@ void ds41_gpu_state::moe_batch_rows(int li, int dev, const float * x_rows, float
         }
     }
     const int np = M * topk;
-    std::vector<int> cnt((size_t)E, 0);
-    for (int i = 0; i < np; i++) {
-        cnt[(size_t)rids[i]]++;
-    }
-    std::vector<int> off((size_t)E + 1, 0);
-    for (int e = 0; e < E; e++) {
-        off[(size_t)e + 1] = off[(size_t)e] + cnt[(size_t)e];
-    }
-    std::vector<int> cur(off.begin(), off.end() - 1);
-    std::vector<int> gtok((size_t)np);
+    std::vector<int> cnt, off, gtok, grank;
+    ds41_aggregate_routes(rids, M, topk, E, cnt, off, gtok, grank);
     std::vector<float> gwt((size_t)np);
-    for (int tk = 0; tk < M; tk++) {
-        for (int r = 0; r < topk; r++) {
-            const int e = rids[(size_t)tk * (size_t)topk + (size_t)r];
-            const int p = cur[(size_t)e]++;
-            gtok[(size_t)p] = tk;
-            gwt[(size_t)p] = rwts[(size_t)tk * (size_t)topk + (size_t)r];
-        }
+    for (int p = 0; p < np; p++) {
+        gwt[(size_t)p] = rwts[(size_t)gtok[(size_t)p] * (size_t)topk + (size_t)grank[(size_t)p]];
     }
     // Cold-expert prefill hybrid (PF_DS41_HYBRID=1).  As in single-token moe(),
     // fill free bank slots first, but send the much larger prefill cold set to
     // the CPU from the host mmap instead of streaming every expert plane over
-    // PCIe.  The CPU runs grouped multi-token experts while the GPU computes
-    // the resident experts, then only the M*dim output is copied back.
+    // PCIe.  Over a merged macro group, cnt and the CPU split span all chunks
+    // of the group so each cold expert task is one per layer for the whole
+    // merged token set.  The CPU runs grouped multi-token experts while the GPU
+    // computes the resident experts, then only the M*dim output is copied back.
     std::vector<int> cpu_e((size_t)E, 0);
     std::vector<int32_t> cpu_mask((size_t)E, -1);
     int ncpu = 0;
     if (hybrid_cold) {
-        int free_slots = bank_free_count(li, dev);
-        std::vector<int> cold;
+        std::vector<uint8_t> resident((size_t)E, 0);
         for (int e = 0; e < E; e++) {
-            if (cnt[(size_t)e] <= 0 || bank_peek(li, e, dev) >= 0) {
-                continue;
-            }
-            if (free_slots > 0) {
-                free_slots--;
-                continue;
-            }
-            cold.push_back(e);
+            resident[(size_t)e] = bank_peek(li, e, dev) >= 0 ? 1 : 0;
         }
-        if (!cold.empty()) {
-            float ratio = 0.5f;
-            if (const char * rs = si::env::str("PF_DS41_HYBRID_RATIO")) {
-                ratio = (float)atof(rs);
-            }
-            ratio = std::max(0.f, std::min(1.f, ratio));
-            // CPU cost scales with the number of token pairs of an expert;
-            // H2D cost is constant per expert.  Offload the *smallest* groups
-            // so both PCIe and host cores work concurrently instead of making
-            // one side the serial critical path.
-            std::sort(cold.begin(), cold.end(), [&](int a, int b) {
-                return cnt[(size_t)a] != cnt[(size_t)b] ? cnt[(size_t)a] < cnt[(size_t)b] : a < b;
-            });
-            const int ncpu_e = (int)std::ceil((double)ratio * (double)cold.size());
-            for (int j = 0; j < ncpu_e; j++) {
-                const int e = cold[(size_t)j];
+        float ratio = 0.5f;
+        if (const char * rs = si::env::str("PF_DS41_HYBRID_RATIO")) {
+            ratio = (float)atof(rs);
+        }
+        const ds41_hybrid_split sp =
+            ds41_split_hybrid_cold(cnt, resident, bank_free_count(li, dev), ratio);
+        cpu_mask = sp.mask;
+        for (int e = 0; e < E; e++) {
+            if (cpu_mask[(size_t)e] == 0) {
                 cpu_e[(size_t)e] = 1;
-                cpu_mask[(size_t)e] = 0;
-                ncpu += cnt[(size_t)e];
             }
         }
+        ncpu = sp.cpu_pairs;
     }
     std::thread cpu_th;
     if (ncpu > 0) {
@@ -2028,10 +2089,26 @@ void ds41_gpu_state::moe_batch_rows(int li, int dev, const float * x_rows, float
                             true, lim);
         });
     }
+    // Async H2D slots are safe to reuse after the compute that read them has
+    // drained.  Before this change the bank relied on host staging being slower
+    // than the compute so a slot was never overwritten while still in use; a
+    // merged macro group gives each expert many more token rows (longer compute)
+    // and cold uploads can outpace the queue.  Wait for the compute queue once
+    // per R new uploads (one full slot cycle), not per expert, so the copy/GPU
+    // overlap stays intact while slot reuse is race-free.
+    const int bank_r = std::max(1, bank_of(li, dev).R);
+    int cold_since_wait = 0;
     for (int e = 0; e < E; e++) {
         const int g = cnt[(size_t)e];
         if (g <= 0 || (hybrid_cold && cpu_e[(size_t)e])) {
             continue;
+        }
+        if (slot_wave_wait && bank_peek(li, e, dev) < 0) {
+            if (cold_since_wait >= bank_r) {
+                q.wait();
+                cold_since_wait = 0;
+            }
+            cold_since_wait++;
         }
         const int slot = bank_slot(li, e, dev);
         bank & B = bank_of(li, dev);
@@ -2123,6 +2200,25 @@ void ds41_gpu_state::handoff_chunk(int from, int to, int M) {
     Q(from).memcpy(pstage_chunk, cb[(size_t)from].pre, pb).wait();
     Q(to).memcpy(cb[(size_t)to].h, hstage_chunk, hb).wait();
     Q(to).memcpy(cb[(size_t)to].pre, pstage_chunk, pb).wait();
+}
+
+void ds41_gpu_state::handoff_merge(int from, int to, int M) {
+    if (from == to || M <= 0) {
+        return;
+    }
+    const size_t hrow_b = (size_t)hc * (size_t)dim;
+    const int step = std::max(1, stage_rows);
+    for (int off = 0; off < M; off += step) {
+        const int n = std::min(step, M - off);
+        Q(from).memcpy(hstage_chunk, mb[(size_t)from].h + (size_t)off * hrow_b,
+                       (size_t)n * hrow_b * sizeof(float)).wait();
+        Q(from).memcpy(pstage_chunk, mb[(size_t)from].pre + (size_t)off * (size_t)hc,
+                       (size_t)n * (size_t)hc * sizeof(float)).wait();
+        Q(to).memcpy(mb[(size_t)to].h + (size_t)off * hrow_b, hstage_chunk,
+                     (size_t)n * hrow_b * sizeof(float)).wait();
+        Q(to).memcpy(mb[(size_t)to].pre + (size_t)off * (size_t)hc, pstage_chunk,
+                     (size_t)n * (size_t)hc * sizeof(float)).wait();
+    }
 }
 
 void ds41_gpu_state::head(int dev) {
@@ -2776,6 +2872,354 @@ void ds41_gpu_state::forward_range(const int * toks, int M, const mm_prompt * mm
     pos = pos0 + M;
 }
 
+// ===========================================================================
+// Memory-bounded cross-chunk routing merge (PF_DS41_CHUNK_MERGE)
+// ===========================================================================
+// Encoder layers 0..prune_layer over a macro group of up to merge_rows prompt
+// tokens.  The layers run in the same order as the chunk-major walk, and the
+// per-token caches/state are updated in token order inside each layer, so the
+// layer order, KV/compressed caches, candidate/selection state and prefix
+// snapshot are identical to the serial path.  The difference is the working set:
+// the per-token hidden state (h/pre) and the layer's MoE operands (x/sfn/y and
+// ffn mixes) are carried across the whole macro group, while the transient
+// projection/attention scratch stays in the batch_m chunk buffers.  Each layer
+// therefore routes every row of the group once and calls moe_batch_rows once:
+// a cold expert plane upload, bank slot fill or CPU hybrid task covers all
+// token groups of the group instead of being repeated for every small chunk.
+void ds41_gpu_state::forward_range_merged(const int * toks, int M, const mm_prompt * mm, int l0, int l1,
+                                          int pos_base) {
+    if (M <= 0 || l0 >= l1) {
+        return;
+    }
+    if (l0 != 0 || mm != nullptr || M > merge_rows || merge_rows <= 0) {
+        throw std::runtime_error("ds41 prefill merge: unsupported merged range");
+    }
+    using clk = std::chrono::steady_clock;
+    auto ms = [](clk::time_point a, clk::time_point b) {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+    };
+    clk::time_point t_all = clk::now();
+    double t_prep = 0, t_attn = 0, t_mhc = 0, t_ffn = 0, t_moe = 0;
+    const int pos0 = pos_base >= 0 ? pos_base : pos;
+    auto map_of = [&](int tok) {
+        const auto & tab = ds41_model(m).engram_token_map;
+        if (!tab.empty() && tok >= 0 && (size_t)tok < tab.size()) {
+            return (int64_t)tab[(size_t)tok];
+        }
+        return (int64_t)tok;
+    };
+    int64_t before[8];
+    std::memcpy(before, hist, sizeof(before));
+    const int n_before = hist_n;
+    std::vector<std::array<int64_t, 8>> hv((size_t)M);
+    for (int tk = 0; tk < M; tk++) {
+        for (int j = 0; j < 8; j++) {
+            const int q = j - tk - 1;
+            hv[(size_t)tk][(size_t)j] = (j <= tk) ? map_of(toks[tk - j])
+                                                  : (q < n_before ? before[q] : (int64_t)pad);
+        }
+    }
+    if (engram_cache_.ready()) {
+        std::vector<int32_t> pf;
+        for (int li = l0; li < l1; li++) {
+            if (!d.is_ple[li]) {
+                continue;
+            }
+            for (int tk = 0; tk < M; tk++) {
+                int32_t rows[64];
+                engram_rows(li, hv[(size_t)tk].data(), 8, rows);
+                pf.insert(pf.end(), rows, rows + d.ple_n_heads);
+            }
+        }
+        if (!pf.empty()) {
+            engram_cache_.prefetch(pf.data(), (int)pf.size());
+        }
+    }
+    auto set_hist = [&](int g) {
+        std::memcpy(hist, hv[(size_t)g].data(), sizeof(hist));
+        hist_n = std::min(8, pos0 + g + 1);
+    };
+    std::vector<std::vector<uint8_t>> cand_rows((size_t)M);
+    std::vector<int> cand_nb_rows((size_t)M, 0);
+    std::vector<bool> has_cand_rows((size_t)M, false);
+    std::vector<int> sel_k_rows((size_t)M, 0), sel_dev_rows((size_t)M, -1);
+    auto set_token_state = [&](int g) {
+        cand = cand_rows[(size_t)g];
+        cand_nb = cand_nb_rows[(size_t)g];
+        has_cand = has_cand_rows[(size_t)g];
+        sel_k = sel_k_rows[(size_t)g];
+        sel_dev = sel_dev_rows[(size_t)g];
+    };
+    auto get_token_state = [&](int g) {
+        cand_rows[(size_t)g] = cand;
+        cand_nb_rows[(size_t)g] = cand_nb;
+        has_cand_rows[(size_t)g] = has_cand;
+        sel_k_rows[(size_t)g] = sel_k;
+        sel_dev_rows[(size_t)g] = sel_dev;
+    };
+
+    const int dev0 = dev_of_layer(0);
+    const size_t hrow_b = (size_t)hc * (size_t)dim;
+    const size_t qb_b = (size_t)H * (size_t)D;
+    const size_t og_b = (size_t)out_g * (size_t)out_rank;
+    const size_t comb_b = (size_t)hc * (size_t)hc;
+    const int sub = std::max(1, std::min(merge_subchunk > 0 ? merge_subchunk : batch_m, M));
+
+    // Prologue: embed every token of the macro group into its device h/pre
+    // slots on layer 0's card (same host dequantizer as the chunk prologue).
+    {
+        devbuf & t = DV(dev0);
+        chunkbuf & C = cb[(size_t)dev0];
+        mergebuf & MB = mb[(size_t)dev0];
+        const wt & te = m.tok_embd;
+        const size_t rb = ggml_row_bytes(te.type, (uint64_t)te.K);
+        const char * base = (const char *)wp(0, te.data);
+        const float init_pre[8] = {1.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        for (int so = 0; so < M; so += sub) {
+            const int n = std::min(sub, M - so);
+            for (int tk = 0; tk < n; tk++) {
+                const int g = so + tk;
+                set_hist(g);
+                float * dst = hstage_chunk + (size_t)tk * (size_t)dim;
+                dequantize_row(te.type, base + (size_t)toks[g] * rb, dst, dim);
+                float * hwork = C.h + (size_t)tk * hrow_b;
+                t.q->memcpy(hwork, dst, (size_t)dim * sizeof(float));
+                q4_repeat_launch(*t.q, hwork, hwork, 1, dim, hc);
+                t.q->memcpy(MB.h + (size_t)g * hrow_b, hwork, hrow_b * sizeof(float));
+                t.q->memcpy(MB.pre + (size_t)g * (size_t)hc, init_pre, (size_t)hc * sizeof(float));
+            }
+        }
+    }
+
+    const int kparts = (int)ds41_hc_mix_partials(hc);
+    int cur = dev_of_layer(l0);
+    for (int li = l0; li < l1; li++) {
+        const int dev = dev_of_layer(li);
+        if (dev != cur) {
+            handoff_merge(cur, dev, M);
+            cur = dev;
+        }
+        const layer_t & L = m.layers[(size_t)li];
+        const ds41_layer & DL = ds41_layer_of(L);
+        devbuf & t = DV(dev);
+        chunkbuf & C = cb[(size_t)dev];
+        mergebuf & MB = mb[(size_t)dev];
+        sycl::queue & q = *t.q;
+        const bool comp = d.compress_ratio[li] > 0;
+        const float * fc = comp ? t.fcomp : t.fwin;
+        (void)qb_b;
+        (void)og_b;
+
+        // ---- Pass 1: A..F for each transient subchunk; layer-major MoE
+        // operands land in MB.x/MB.sfn for every row of the macro group. ----
+        for (int so = 0; so < M; so += sub) {
+            const int n = std::min(sub, M - so);
+            clk::time_point ts = clk::now();
+            q.memcpy(C.h, MB.h + (size_t)so * hrow_b, (size_t)n * hrow_b * sizeof(float));
+            q.memcpy(C.pre, MB.pre + (size_t)so * (size_t)hc, (size_t)n * (size_t)hc * sizeof(float));
+
+            // A: Engram + mHC attention pre-mix and norm.
+            for (int tk = 0; tk < n; tk++) {
+                const int g = so + tk;
+                set_hist(g);
+                float * hrow = C.h + (size_t)tk * hrow_b;
+                if (d.is_ple[li]) {
+                    engram_apply(li, dev, hrow);
+                }
+                q.memcpy(C.res + (size_t)tk * hrow_b, hrow, hrow_b * sizeof(float));
+                ds41_hc_mixes_launch(q, hrow, (const float *)wp(dev, DL.hc_attn_fn.data),
+                                     (const float *)wp(dev, DL.hc_attn_scale),
+                                     (const float *)wp(dev, DL.hc_attn_base),
+                                     C.mixes + (size_t)tk * (size_t)hc_mix,
+                                     C.parts + (size_t)tk * (size_t)kparts,
+                                     C.a_pre + (size_t)tk * (size_t)hc,
+                                     C.a_post + (size_t)tk * (size_t)hc,
+                                     C.a_comb + (size_t)tk * comb_b, hc, dim, d.hc_sinkhorn, d.hc_eps);
+                ds41_hc_pre_launch(q, hrow, C.pre + (size_t)tk * (size_t)hc, t.mixx, hc, dim);
+                rmsnorm_launch(q, t.mixx, (const float *)wp(dev, L.attn_norm),
+                               C.x + (size_t)tk * (size_t)dim, 1, dim, hp.rms_eps);
+            }
+            if (pf_time) {
+                Q(dev).wait();
+            }
+            t_prep += ms(ts, clk::now());
+            ts = clk::now();
+            // B: batched dense projections for the subchunk.
+            gemv1_rows(dev, wk(dev, DL.wq_a.data), DL.wq_a.type, DL.wq_a.K, DL.wq_a.N, C.x, dim, C.qr,
+                       q_lora, n);
+            rmsnorm_launch(q, C.qr, (const float *)wp(dev, DL.q_a_norm), C.qr, n, q_lora, hp.rms_eps);
+            gemv1_rows(dev, wk(dev, DL.wq_b.data), DL.wq_b.type, DL.wq_b.K, DL.wq_b.N, C.qr, q_lora, C.qb,
+                       (int)qb_b, n);
+            gemv1_rows(dev, wk(dev, DL.wkv.data), DL.wkv.type, DL.wkv.K, DL.wkv.N, C.x, dim, C.kvrow, D, n);
+            rmsnorm_launch(q, C.kvrow, (const float *)wp(dev, DL.kv_norm), C.kvrow, n, D, hp.rms_eps);
+
+            // C: RoPE / window / compressor / indexer / MLA, per token.
+            for (int tk = 0; tk < n; tk++) {
+                const int g = so + tk;
+                pos = pos0 + g;
+                set_token_state(g);
+                float * qbrow = C.qb + (size_t)tk * qb_b;
+                float * kvrow = C.kvrow + (size_t)tk * (size_t)D;
+                ds41_rope_launch(q, qbrow, H, D, rot_off, n_rot, pos, 0, fc, false);
+                ds41_rope_launch(q, kvrow, 1, D, rot_off, n_rot, pos, 0, fc, false);
+                if (!noq) {
+                    fp8_round_launch(q, kvrow, D);
+                }
+                window_write_launch(q, kvrow, win[(size_t)li], winpos[(size_t)li], pos, W, D);
+                int32_t * selslot = t.sel_rows + (size_t)g * (size_t)idx_k;
+                if (comp) {
+                    const int src = d.kv_src_of[li];
+                    if (src == li) {
+                        push_kvsrc(li, dev, C.x + (size_t)tk * (size_t)dim);
+                    }
+                    if (li == d.topk_src_of[li]) {
+                        index_select(li, dev, C.x + (size_t)tk * (size_t)dim,
+                                     C.qr + (size_t)tk * (size_t)q_lora, selslot, false, g);
+                    }
+                }
+                int nk = 0;
+                if (comp && kv_slot_of[(size_t)li] >= 0) {
+                    nk = std::min(sel_k, (int)sources[(size_t)kv_slot_of[(size_t)li]].clen);
+                }
+                if (sel_dev != dev) {
+                    nk = 0;
+                }
+                if (nk > 0) {
+                    const src & SG = sources[(size_t)kv_slot_of[(size_t)li]];
+                    gather_rows_launch(q, SG.ckv, SG.ckv_rb, D, 16, selslot, nk, t.compact);
+                }
+                const int n_win = std::min(pos + 1, W);
+                const int win_start = std::max(0, pos - W + 1);
+                ds41_mla_attn_launch(q, qbrow, win[(size_t)li], winpos[(size_t)li], W,
+                                     (nk > 0) ? t.compact : nullptr, nk,
+                                     (const float *)wp(dev, DL.attn_sinks), H, D, pos, n_win, win_start,
+                                     1.f / std::sqrt((float)D), fc, rot_off, n_rot,
+                                     C.ob + (size_t)tk * qb_b);
+                if (!noq) {
+                    fp8_round_launch(q, C.ob + (size_t)tk * qb_b, H * D);
+                }
+                get_token_state(g);
+            }
+            if (pf_time) {
+                Q(dev).wait();
+            }
+            t_attn += ms(ts, clk::now());
+            ts = clk::now();
+            // D: batched 8x wo_a groups + wo_b.
+            const int gsz = H / out_g * D;
+            const size_t row_b = ggml_row_bytes(DL.wo_a.type, (uint64_t)DL.wo_a.K);
+            const char * wab = (const char *)wk(dev, DL.wo_a.data);
+            for (int g = 0; g < out_g; g++) {
+                gemv1_rows(dev, wab + (size_t)g * (size_t)out_rank * row_b, DL.wo_a.type, gsz, out_rank,
+                           C.ob + (size_t)g * (size_t)gsz, (int)qb_b, C.og + (size_t)g * (size_t)out_rank,
+                           (int)og_b, n);
+            }
+            gemv1_rows(dev, wk(dev, DL.wo_b.data), DL.wo_b.type, DL.wo_b.K, DL.wo_b.N, C.og, (int)og_b,
+                       C.ob, (int)qb_b, n);
+            if (pf_time) {
+                Q(dev).wait();
+            }
+            t_attn += ms(ts, clk::now());
+            ts = clk::now();
+            // E: mHC attention post-mix, ffn pre-mix/norm; outputs go directly
+            // to the macro MoE operands and per-token ffn mixes.
+            for (int tk = 0; tk < n; tk++) {
+                const int g = so + tk;
+                float * hrow = C.h + (size_t)tk * hrow_b;
+                ds41_hc_post_launch(q, C.ob + (size_t)tk * qb_b, C.res + (size_t)tk * hrow_b,
+                                    C.a_post + (size_t)tk * (size_t)hc, C.a_comb + (size_t)tk * comb_b,
+                                    hrow, hc, dim);
+                ds41_hc_mixes_launch(q, hrow, (const float *)wp(dev, DL.hc_ffn_fn.data),
+                                     (const float *)wp(dev, DL.hc_ffn_scale),
+                                     (const float *)wp(dev, DL.hc_ffn_base),
+                                     C.mixes + (size_t)tk * (size_t)hc_mix,
+                                     C.parts + (size_t)tk * (size_t)kparts,
+                                     MB.pre + (size_t)g * (size_t)hc,
+                                     MB.f_post + (size_t)g * (size_t)hc,
+                                     MB.f_comb + (size_t)g * comb_b, hc, dim, d.hc_sinkhorn, d.hc_eps);
+                ds41_hc_pre_launch(q, hrow, C.a_pre + (size_t)tk * (size_t)hc, t.mixx, hc, dim);
+                rmsnorm_launch(q, t.mixx, (const float *)wp(dev, L.post_attn_norm),
+                               MB.x + (size_t)g * (size_t)dim, 1, dim, hp.rms_eps);
+            }
+            // E's hrow is the attention-post hidden state needed by the later
+            // ffn post-mix; keep it in MB.h (the old layer input is no longer
+            // needed once A has consumed it for every token of the subchunk).
+            q.memcpy(MB.h + (size_t)so * hrow_b, C.h, (size_t)n * hrow_b * sizeof(float));
+            if (pf_time) {
+                Q(dev).wait();
+            }
+            t_mhc += ms(ts, clk::now());
+            ts = clk::now();
+            // F: shared FFN over the subchunk rows (routed MoE stays layer-major).
+            const float slim = d.swiglu_clamp_shexp[li];
+            gemv1_rows(dev, wk(dev, L.ffn_gate.data), L.ffn_gate.type, L.ffn_gate.K, L.ffn_gate.N,
+                       MB.x + (size_t)so * (size_t)dim, dim, C.g, ff, n);
+            gemv1_rows(dev, wk(dev, L.ffn_up.data), L.ffn_up.type, L.ffn_up.K, L.ffn_up.N,
+                       MB.x + (size_t)so * (size_t)dim, dim, C.u, ff, n);
+            for (int tk = 0; tk < n; tk++) {
+                swiglu_clamp_launch(q, C.g + (size_t)tk * (size_t)ff, C.u + (size_t)tk * (size_t)ff,
+                                    C.sh + (size_t)tk * (size_t)ffsh, ffsh, slim);
+            }
+            gemv1_rows(dev, wk(dev, L.ffn_down.data), L.ffn_down.type, L.ffn_down.K, L.ffn_down.N,
+                       C.sh, ffsh, MB.sfn + (size_t)so * (size_t)dim, dim, n);
+            if (pf_time) {
+                Q(dev).wait();
+            }
+            t_ffn += ms(ts, clk::now());
+        }
+
+        // ---- Pass 2: one router + one routed-expert pass for the whole macro
+        // group (per layer).  Every cold expert plane/CPU task now covers all
+        // token groups of the group instead of one small chunk. ----
+        clk::time_point t5 = clk::now();
+        q.memset(MB.y, 0, (size_t)M * (size_t)dim * sizeof(float));
+        if (router_bias_p) {
+            q.memcpy(t.r_bias, router_bias_p, (size_t)E * sizeof(float));
+        }
+        ds41_router_launch(q, wk(dev, L.moe.gate_inp), L.moe.gate_inp_type, MB.x, M, dim,
+                           router_bias_p ? t.r_bias : nullptr, nullptr, 0, E, topk, d.expert_scale,
+                           t.r_logits, t.r_ids, t.r_wts);
+        q.memcpy(r_ids_host.data(), t.r_ids, (size_t)M * (size_t)topk * sizeof(int32_t));
+        q.memcpy(r_wts_host.data(), t.r_wts, (size_t)M * (size_t)topk * sizeof(float));
+        q.wait();
+        if (M == 1) {
+            moe(li, dev, MB.x, MB.y, /*do_shared=*/false, MB.sfn, r_ids_host.data(), r_wts_host.data());
+        } else {
+            moe_batch_rows(li, dev, MB.x, MB.y, M, r_ids_host.data(), r_wts_host.data(), MB.sfn,
+                           d.swiglu_clamp[li], /*slot_wave_wait=*/true);
+        }
+
+        // ---- Pass 3: ffn post-mix for each subchunk; writes h for the next
+        // layer back into MB.h.  MB.pre already holds f_pre from E. ----
+        for (int so = 0; so < M; so += sub) {
+            const int n = std::min(sub, M - so);
+            for (int tk = 0; tk < n; tk++) {
+                const int g = so + tk;
+                float * hrow = C.h + (size_t)tk * hrow_b;
+                ds41_hc_post_launch(q, MB.y + (size_t)g * (size_t)dim,
+                                    MB.h + (size_t)g * hrow_b, MB.f_post + (size_t)g * (size_t)hc,
+                                    MB.f_comb + (size_t)g * comb_b, hrow, hc, dim);
+            }
+            q.memcpy(MB.h + (size_t)so * hrow_b, C.h, (size_t)n * hrow_b * sizeof(float));
+        }
+        if (pf_time) {
+            Q(dev).wait();
+        }
+        t_moe += ms(t5, clk::now());
+    }
+    if (pf_time) {
+        si::logf("[ds41pf] merge M=%d layers=%d..%d total=%.0f ms (prep %.0f attn %.0f mhc %.0f ffn %.0f moe %.0f)\n",
+                 M, l0, l1, ms(t_all, clk::now()), t_prep, t_attn, t_mhc, t_ffn, t_moe);
+    }
+    if (d.cand_src >= l0 && d.cand_src < l1) {
+        range_cand_nb = std::move(cand_nb_rows);
+        range_sel_k = sel_k_rows;
+        range_cand.clear();
+        range_sel.clear();
+    }
+    pos = pos0 + M;
+}
+
 // Prompt prefill.  The encoder half (layers 0..last KV owner) runs over every
 // prompt chunk; only the trailing sliding-window of hidden states is retained
 // for the decoder half (layers above the last owner).  This is the architecture
@@ -2809,7 +3253,7 @@ void ds41_gpu_state::forward_chunk(const int * toks, int M, const mm_prompt * mm
             head_rows(0, cb[0].h + (size_t)(last_n - 1) * hrow_b,
                       cb[0].pre + (size_t)(last_n - 1) * (size_t)hc);
         }
-        DV(0).q->memcpy(logits_host.data(), DV(0).logits, (size_t)hp.n_vocab * sizeof(float));
+        DV(0).q->memcpy(logits_host.data(), DV(0).logits, (size_t)hp.n_vocab * sizeof(float)).wait();
         return;
     }
 
@@ -2824,45 +3268,63 @@ void ds41_gpu_state::forward_chunk(const int * toks, int M, const mm_prompt * mm
     int tail_n = 0;
     const int enc_dev = dev_of_layer(plan.prune_layer);
     const int keep_start = std::max(0, M - keep);
+    auto append_tail = [&](int n, int j0, const float * hsrc, const float * presrc) {
+        const int take = n - j0;
+        devbuf & ED = DV(enc_dev);
+        Q(enc_dev).memcpy(tail_h.data() + (size_t)tail_n * hrow_b,
+                          hsrc + (size_t)j0 * hrow_b, (size_t)take * hrow_b * sizeof(float));
+        Q(enc_dev).memcpy(tail_pre.data() + (size_t)tail_n * (size_t)hc,
+                          presrc + (size_t)j0 * (size_t)hc, (size_t)take * (size_t)hc * sizeof(float));
+        for (int j = j0; j < n; j++) {
+            const int nb = range_cand_nb[(size_t)j];
+            std::vector<uint8_t> kb((size_t)std::max(0, nb));
+            if (nb > 0) {
+                Q(enc_dev).memcpy(kb.data(), ED.cand_keep + (size_t)j * (size_t)cand_max_blocks,
+                                  (size_t)nb);
+                Q(enc_dev).wait();
+            }
+            tail_cand.push_back(std::move(kb));
+            tail_cand_nb.push_back(nb);
+            const int k = range_sel_k[(size_t)j];
+            std::vector<int32_t> si((size_t)std::max(0, k));
+            if (k > 0) {
+                Q(enc_dev).memcpy(si.data(), ED.sel_rows + (size_t)j * (size_t)idx_k,
+                                  (size_t)k * sizeof(int32_t));
+                Q(enc_dev).wait();
+            }
+            tail_sel.push_back(std::move(si));
+            tail_sel_k.push_back(k);
+        }
+        Q(enc_dev).wait();
+        tail_n += take;
+    };
+    const bool merge_on = chunk > 0 && stage_rows > 0 && merge_subchunk > 0
+                          && ds41_merge_eligible(plan.enabled, mm != nullptr, split_exp,
+                                                 d.cand_src == plan.prune_layer, M, chunk, merge_rows)
+                          && merge_rows > 0 && !mb.empty() && mb[(size_t)enc_dev].h != nullptr;
     int p = 0;
     while (p < M) {
-        const int n = std::min(chunk, M - p);
-        forward_range(toks + p, n, mm, 0, plan.prune_layer + 1, pos);
-        const int j0 = std::max(0, keep_start - p);
-        if (j0 < n) {
-            const int take = n - j0;
-            chunkbuf & C = cb[(size_t)enc_dev];
-            devbuf & ED = DV(enc_dev);
-            Q(enc_dev).memcpy(tail_h.data() + (size_t)tail_n * hrow_b,
-                              C.h + (size_t)j0 * hrow_b, (size_t)take * hrow_b * sizeof(float));
-            Q(enc_dev).memcpy(tail_pre.data() + (size_t)tail_n * (size_t)hc,
-                              C.pre + (size_t)j0 * (size_t)hc, (size_t)take * (size_t)hc * sizeof(float));
-            for (int j = j0; j < n; j++) {
-                const int nb = range_cand_nb[(size_t)j];
-                std::vector<uint8_t> kb((size_t)std::max(0, nb));
-                if (nb > 0) {
-                    Q(enc_dev).memcpy(kb.data(), ED.cand_keep + (size_t)j * (size_t)cand_max_blocks,
-                                      (size_t)nb);
-                    Q(enc_dev).wait();
-                }
-                tail_cand.push_back(std::move(kb));
-                tail_cand_nb.push_back(nb);
-                const int k = range_sel_k[(size_t)j];
-                std::vector<int32_t> si((size_t)std::max(0, k));
-                if (k > 0) {
-                    Q(enc_dev).memcpy(si.data(), ED.sel_rows + (size_t)j * (size_t)idx_k,
-                                      (size_t)k * sizeof(int32_t));
-                    Q(enc_dev).wait();
-                }
-                tail_sel.push_back(std::move(si));
-                tail_sel_k.push_back(k);
+        if (merge_on) {
+            const int n = std::min(merge_rows, M - p);
+            forward_range_merged(toks + p, n, mm, 0, plan.prune_layer + 1, pos);
+            const int j0 = std::max(0, keep_start - p);
+            if (j0 < n) {
+                append_tail(n, j0, mb[(size_t)enc_dev].h, mb[(size_t)enc_dev].pre);
             }
-            Q(enc_dev).wait();
-            tail_n += take;
+            range_cand_nb.clear();
+            range_sel_k.clear();
+            p += n;
+        } else {
+            const int n = std::min(chunk, M - p);
+            forward_range(toks + p, n, mm, 0, plan.prune_layer + 1, pos);
+            const int j0 = std::max(0, keep_start - p);
+            if (j0 < n) {
+                append_tail(n, j0, cb[(size_t)enc_dev].h, cb[(size_t)enc_dev].pre);
+            }
+            range_cand_nb.clear();
+            range_sel_k.clear();
+            p += n;
         }
-        range_cand_nb.clear();
-        range_sel_k.clear();
-        p += n;
     }
     if (tail_n != std::min(M, keep)) {
         throw std::runtime_error("ds41 prefill: tail window size mismatch");
@@ -2905,7 +3367,7 @@ void ds41_gpu_state::forward_chunk(const int * toks, int M, const mm_prompt * mm
         head_rows(0, cb[0].h + (size_t)(tail_n - 1) * hrow_b,
                   cb[0].pre + (size_t)(tail_n - 1) * (size_t)hc);
     }
-    DV(0).q->memcpy(logits_host.data(), DV(0).logits, (size_t)hp.n_vocab * sizeof(float));
+    DV(0).q->memcpy(logits_host.data(), DV(0).logits, (size_t)hp.n_vocab * sizeof(float)).wait();
 }
 
 } // namespace si

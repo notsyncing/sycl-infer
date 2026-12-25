@@ -705,7 +705,12 @@ Q8_0/Q6_K oneDNN int8 tensors, 6885 MB; expert bank R=31/384 per owned layer (15
 Cold p20 phases: encoder layers 0..20 M=201 (prep 0.475 s, attention 1.583, mHC 0.265,
 FFN 0.044, MoE 4.314); decoder layers 21..39 over the trailing 128-token window (prep 0.122,
 attention 0.801, mHC 0.140, FFN 0.022, MoE 2.720).  The phase split logs 10.495 s prefill vs
-10.529 s total including 1 decoded token.  Correctness on the same path: raw greedy
+10.529 s total including 1 decoded token.  Opt-in cross-chunk routing merge
+(`PF_DS41_CHUNK_MERGE=1`, default off) was measured at `--ctx 16384` (the batch-128 long-context
+regime, same 16000 MB bank, prefix cache on): p20 12.819 -> 10.555 s (1.21x) and
+`prompt_1000.txt` 621 tokens 38.135 -> 24.888 s (1.53x, uploads 27525 -> 11799, miss bytes
+104589 -> 46358 MiB); natural-prompt output matched (` Paris`) and prefix-cache exact repeat hit
+in 0.019 s.  Full conditions, budget-64/hybrid cells and PC-off diagnostic are in design 23 §6.  Correctness on the same path: raw greedy
 continuation starts `The quick brown fox jumps over the lazy...`; prior chat `2+2` emitted
 `4`; `test_cpu_ds41_units` (grouped CPU experts + clamp) and `test_ds41_ops` (51/51) pass;
 arch-boundary and 287/287 kernel coverage checks pass.
