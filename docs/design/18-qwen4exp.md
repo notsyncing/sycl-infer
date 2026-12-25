@@ -627,8 +627,12 @@ reduction-order changes.  Current defaults:
   (mmap_lock), so the default now queues every RAM-tier miss directly for the
   parallel pread instead of probing residency (`PF_Q4_PLE_MINCORE=1` restores),
   dequantizes the pread rows inside the worker threads (`PF_Q4_PLE_PARDEQ=0`
-  disables), and raises `PF_Q4_PLE_THREADS`/`PF_Q4_PLE_MAX_THREADS` default to
-  128.  Same bytes/dequantizer, so output and PC checkpoints are unchanged;
+  disables; it now falls back to dequantizing the pread raw buffer), and raises
+  `PF_Q4_PLE_THREADS`/`PF_Q4_PLE_MAX_THREADS` default to 128 (the gather is
+  I/O-latency bound, so 128 threads oversubscribe a 28-core host intentionally
+  to keep more SSD reads in flight; env override caps it).  `PF_Q4_PLE_HASH=1`
+  prints an FNV hash of the gathered PLE embeddings; prefill hashes are
+  identical across default, PARDEQ=0, MINCORE=1 and PREAD=0.  Same bytes/dequantizer, so output and PC checkpoints are unchanged;
   measured PLE gather 1.02 s -> 0.36 s per 1024-token chunk (4k super chunk
   wall ~34.97 -> 30.90 s).
 

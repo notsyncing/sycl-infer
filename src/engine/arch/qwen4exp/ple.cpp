@@ -196,6 +196,7 @@ void engine::q4_ple_gather(int dev, int n_tok, int mode, const step_info * inf_o
             std::vector<float> pfb;
             std::vector<int> pre_idx;
             std::vector<char> pre_ok;
+            static const bool ple_pdeq = si::env::i32("PF_Q4_PLE_PARDEQ", 1) != 0;
             if (ple_pread) {
                 int pfd = -1;
                 off_t pbase_file = 0;
@@ -254,14 +255,15 @@ void engine::q4_ple_gather(int dev, int n_tok, int mode, const step_info * inf_o
                 }
                 if (pfd >= 0 && !miss_e.empty()) {
                     pbuf.resize((size_t)miss_e.size() * rb);
-                    pfb.resize((size_t)miss_e.size() * row_floats);
+                    if (ple_pdeq) {
+                        pfb.resize((size_t)miss_e.size() * row_floats);
+                    }
                     pre_ok.assign(miss_e.size(), 0);
                     int nthr = si::env::i32("PF_Q4_PLE_THREADS", 128);
                     static const int ple_max_thr = si::env::i32("PF_Q4_PLE_MAX_THREADS", 128);
                     if (nthr < 1) nthr = 1;
                     if (nthr > ple_max_thr) nthr = ple_max_thr;
                     if (nthr > (int)miss_e.size()) nthr = (int)miss_e.size();
-                    static const bool ple_pdeq = si::env::i32("PF_Q4_PLE_PARDEQ", 1) != 0;
                     auto work = [&](int tid) {
                         for (int k = tid; k < (int)miss_e.size(); k += nthr) {
                             const int32_t row = ip[miss_e[(size_t)k]];
@@ -291,7 +293,7 @@ void engine::q4_ple_gather(int dev, int n_tok, int mode, const step_info * inf_o
                     const char * src = base + (size_t)row * rb;
                     const int pk = pre_idx.empty() ? -1 : pre_idx[(size_t)e];
                     if (pk >= 0 && (size_t)pk < pre_ok.size() && pre_ok[(size_t)pk]) {
-                        if (!pfb.empty()) {
+                        if (ple_pdeq && !pfb.empty()) {
                             std::memcpy(dst, pfb.data() + (size_t)pk * row_floats,
                                         row_floats * sizeof(float));
                         } else {
@@ -315,6 +317,19 @@ void engine::q4_ple_gather(int dev, int n_tok, int mode, const step_info * inf_o
         }
         q4x_.engram_hits_ += hits;
         q4x_.engram_misses_ += misses;
+    }
+    static const bool ple_hash = si::env::i32("PF_Q4_PLE_HASH", 0) != 0;
+    if (ple_hash) {
+        const size_t ne = (size_t)n_tok * (size_t)n_embd;
+        uint64_t h = 1469598103934665603ULL;
+        double sm = 0.0;
+        for (size_t i = 0; i < ne; i++) {
+            uint32_t bits = 0;
+            std::memcpy(&bits, &q4x_.q4_ple_emb_[i], sizeof(bits));
+            h = (h ^ (uint64_t)bits) * 1099511628211ULL;
+            sm += (double)q4x_.q4_ple_emb_[i];
+        }
+        si::logf("[q4plehash] n=%d emb=%016llx sum=%.9g\n", n_tok, (unsigned long long)h, sm);
     }
 }
 
