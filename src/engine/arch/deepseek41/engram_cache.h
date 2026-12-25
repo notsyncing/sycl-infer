@@ -53,6 +53,7 @@ private:
     size_t row_floats_ = 0;
     int nthreads_ = 1;
     bool dontneed_ = true;
+    bool locked_ = false;
     std::vector<int64_t> tag_;
     std::vector<float> row_;
     size_t hits_ = 0;

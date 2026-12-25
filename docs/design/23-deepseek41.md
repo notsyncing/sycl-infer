@@ -704,6 +704,10 @@ Measured with `PF_GEN_REPEAT=2 PF_PREFIX_CACHE=0`:
   warm MoE is still dominated by the ~29 GB/prompt expert H2D on this 334.8 GB
   file (bank R=31/384, ~60% decode hit), which is the remaining hardware wall
   for the GPU-bank-only path.
+- Engram RAM tier can be page-locked with `PF_DS41_ENGRAM_MLOCK=1` (nonfatal
+  warning if the kernel/RLIMIT refuses); default stays off for shared hosts.
+  Asynchronous io_uring O_DIRECT misses remain future work (`pread` path is
+  still synchronous per miss).
 - `PF_DS41_DENSE_Q8=0 PF_DS41_DENSE_Q6=0` restores the old raw dense GEMV for
   A/B; `PF_DS41_DENSE_STORE=0` disables the oneDNN stores entirely.
 - `PF_DS41_IQ2` raw GEMV now covers IQ3_XXS (type 18) and IQ3_S (type 21), with

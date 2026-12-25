@@ -7,6 +7,8 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/sysinfo.h>
+#include <sys/mman.h>
+#include <cerrno>
 
 #include "common/env.h"
 #include "log.h"
@@ -74,6 +76,15 @@ void ds41_engram_cache::init(const model & m, const wt & table, int head_dim, si
             tag_.assign(p2, -1);
             row_.assign(p2 * row_floats_, 0.f);
             cap_ = p2;
+            if (si::env::i32("PF_DS41_ENGRAM_MLOCK", 0) != 0) {
+                const size_t tb = tag_.size() * sizeof(int64_t);
+                const size_t rb = row_.size() * sizeof(float);
+                if (mlock(tag_.data(), tb) != 0 || mlock(row_.data(), rb) != 0) {
+                    si::logf("[ds41] engram RAM tier mlock failed: %s\n", std::strerror(errno));
+                } else {
+                    locked_ = true;
+                }
+            }
         } catch (const std::exception & ex) {
             si::logf("[ds41] engram RAM cache %.0f MiB allocation failed (%s); using the mmap tier only\n",
                     (double)ram_mb, ex.what());
@@ -90,6 +101,11 @@ void ds41_engram_cache::init(const model & m, const wt & table, int head_dim, si
 }
 
 void ds41_engram_cache::release() {
+    if (locked_) {
+        munlock(tag_.data(), tag_.size() * sizeof(int64_t));
+        munlock(row_.data(), row_.size() * sizeof(float));
+        locked_ = false;
+    }
     table_ = nullptr;
     base_ = nullptr;
     fd_ = -1;
