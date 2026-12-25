@@ -666,6 +666,203 @@ __attribute__((target("avx2,fma"))) float mxfp4_dot_sb(const block_mxfp4 * blk, 
 }
 
 __attribute__((target("avx2,fma"))) float qgemv_sb_avx2(uint32_t type, const char * w, const float * x);
+// Vectorized superblock decode to fp32 scratch, used by the multi-token grouped
+// CPU expert path: decode the weights once, then dot_f32 them against every
+// token in the expert's group.  The scalar quant.h dequantizer is too slow to
+// repay the reuse at M>2 (measured) even though it avoids the repeated reads.
+__attribute__((target("avx2,fma"))) inline __m256 iq8_weights8(uint64_t g, uint8_t sg, float db) {
+    const __m256i lane = _mm256_setr_epi32(1, 2, 4, 8, 16, 32, 64, 128);
+    const __m256i sgi = _mm256_set1_epi32((int)sg);
+    const __m256i neg = _mm256_cmpeq_epi32(_mm256_and_si256(sgi, lane), lane);
+    const __m256i wi = _mm256_cvtepu8_epi32(_mm_cvtsi64_si128((long long)g));
+    __m256 wf = _mm256_cvtepi32_ps(wi);
+    wf = _mm256_castsi256_ps(_mm256_xor_si256(_mm256_castps_si256(wf),
+                                              _mm256_and_si256(neg, _mm256_set1_epi32((int)0x80000000u))));
+    return _mm256_mul_ps(wf, _mm256_set1_ps(db));
+}
+
+__attribute__((target("avx2,fma"))) inline __m256 iq8_weights2x4(uint32_t g1, uint32_t g2, uint8_t sg, float db) {
+    const __m256i lane = _mm256_setr_epi32(1, 2, 4, 8, 16, 32, 64, 128);
+    const __m256i sgi = _mm256_set1_epi32((int)sg);
+    const __m256i neg = _mm256_cmpeq_epi32(_mm256_and_si256(sgi, lane), lane);
+    const __m128i a = _mm_cvtepu8_epi32(_mm_cvtsi32_si128((int)g1));
+    const __m128i b = _mm_cvtepu8_epi32(_mm_cvtsi32_si128((int)g2));
+    const __m256i wi = _mm256_set_m128i(b, a);
+    __m256 wf = _mm256_cvtepi32_ps(wi);
+    wf = _mm256_castsi256_ps(_mm256_xor_si256(_mm256_castps_si256(wf),
+                                              _mm256_and_si256(neg, _mm256_set1_epi32((int)0x80000000u))));
+    return _mm256_mul_ps(wf, _mm256_set1_ps(db));
+}
+
+__attribute__((target("avx2,fma"))) int qdequant_sb_avx2(uint32_t type, const char * w, float * y) {
+    switch (type) {
+    case 16: {
+        const block_iq2_xxs * blk = (const block_iq2_xxs *)w;
+        const float d = ggml_half_to_float(blk->d);
+        const uint8_t * qsb = (const uint8_t *)blk->qs;
+        for (int ib = 0; ib < 8; ib++) {
+            uint32_t aux[2];
+            std::memcpy(aux, qsb + 8 * ib, sizeof(aux));
+            const uint8_t * aux8 = (const uint8_t *)aux;
+            const float db = d * (0.5f + (float)(aux[1] >> 28)) * 0.25f;
+            for (int l = 0; l < 4; l++) {
+                const uint8_t sg = ksigns_iq2xs[(aux[1] >> (7 * l)) & 127u];
+                _mm256_storeu_ps(y + ib * 32 + l * 8, iq8_weights8(iq2xxs_grid[aux8[l]], sg, db));
+            }
+        }
+        return 256;
+    }
+    case 17: {
+        const block_iq2_xs * blk = (const block_iq2_xs *)w;
+        const float d = ggml_half_to_float(blk->d);
+        for (int ib = 0; ib < 8; ib++) {
+            const float db0 = d * (0.5f + (float)(blk->scales[ib] & 0xf)) * 0.25f;
+            const float db1 = d * (0.5f + (float)(blk->scales[ib] >> 4)) * 0.25f;
+            for (int l = 0; l < 4; l++) {
+                const uint16_t q = blk->qs[4 * ib + l];
+                _mm256_storeu_ps(y + ib * 32 + l * 8,
+                                 iq8_weights8(iq2xs_grid[q & 511], ksigns_iq2xs[q >> 9], (l >> 1) ? db1 : db0));
+            }
+        }
+        return 256;
+    }
+    case 22: {
+        const block_iq2_s * blk = (const block_iq2_s *)w;
+        const float d = ggml_half_to_float(blk->d);
+        const uint8_t * qs = blk->qs;
+        const uint8_t * qh = blk->qh;
+        const uint8_t * signs = blk->qs + 32;
+        for (int ib = 0; ib < 8; ib++) {
+            const float db0 = d * (0.5f + (float)(blk->scales[ib] & 0xf)) * 0.25f;
+            const float db1 = d * (0.5f + (float)(blk->scales[ib] >> 4)) * 0.25f;
+            for (int l = 0; l < 4; l++) {
+                const uint64_t g = iq2s_grid[qs[l] | ((qh[ib] << (8 - 2 * l)) & 0x300)];
+                _mm256_storeu_ps(y + ib * 32 + l * 8,
+                                 iq8_weights8(g, signs[l], (l >> 1) ? db1 : db0));
+            }
+            qs += 4;
+            signs += 4;
+        }
+        return 256;
+    }
+    case 18: {
+        const block_iq3_xxs * blk = (const block_iq3_xxs *)w;
+        const float d = ggml_half_to_float(blk->d);
+        const uint8_t * qs = blk->qs;
+        const uint8_t * ss = blk->qs + 64;
+        for (int ib = 0; ib < 8; ib++) {
+            uint32_t aux;
+            std::memcpy(&aux, ss + 4 * ib, 4);
+            const float db = d * (0.5f + (float)(aux >> 28)) * 0.5f;
+            for (int l = 0; l < 4; l++) {
+                const uint8_t sg = ksigns_iq2xs[(aux >> (7 * l)) & 127u];
+                _mm256_storeu_ps(y + ib * 32 + l * 8,
+                                 iq8_weights2x4(iq3xxs_grid[qs[8 * ib + 2 * l]],
+                                                iq3xxs_grid[qs[8 * ib + 2 * l + 1]], sg, db));
+            }
+        }
+        return 256;
+    }
+    case 21: {
+        const block_iq3_s * blk = (const block_iq3_s *)w;
+        const float d = ggml_half_to_float(blk->d);
+        const uint8_t * qs = blk->qs;
+        const uint8_t * qh = blk->qh;
+        const uint8_t * signs = blk->signs;
+        for (int ib = 0; ib < 8; ib++) {
+            const float db = d * (1.f + 2.f * (float)((ib & 1) ? (blk->scales[ib >> 1] >> 4)
+                                                              : (blk->scales[ib >> 1] & 0xf)));
+            for (int l = 0; l < 4; l++) {
+                const int g1i = (int)qs[ib * 8 + 2 * l] | (((int)qh[ib] << (8 - 2 * l)) & 256);
+                const int g2i = (int)qs[ib * 8 + 2 * l + 1] | (((int)qh[ib] << (7 - 2 * l)) & 256);
+                _mm256_storeu_ps(y + ib * 32 + l * 8,
+                                 iq8_weights2x4(iq3s_grid[g1i & 511], iq3s_grid[g2i & 511],
+                                                signs[ib * 4 + l], db));
+            }
+        }
+        return 256;
+    }
+    case 39: {
+        static const float k[16] = {
+            0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f,
+            0.f, -0.5f, -1.f, -1.5f, -2.f, -3.f, -4.f, -6.f,
+        };
+        const block_mxfp4 * blk = (const block_mxfp4 *)w;
+        const __m256i mask15 = _mm256_set1_epi32(15);
+        for (int b = 0; b < 8; b++) {
+            const block_mxfp4 & m = blk[b];
+            const float d = mxfp4_e8m0_to_fp32_half(m.e);
+            const __m128i lo = _mm_loadl_epi64((const __m128i *)(m.qs + 0));
+            const __m128i hi = _mm_loadl_epi64((const __m128i *)(m.qs + 8));
+            const __m256i b0 = _mm256_cvtepu8_epi32(lo);
+            const __m256i b1 = _mm256_cvtepu8_epi32(hi);
+            const __m256i i0 = _mm256_and_si256(b0, mask15);
+            const __m256i i1 = _mm256_and_si256(b1, mask15);
+            const __m256i i2 = _mm256_and_si256(_mm256_srli_epi32(b0, 4), mask15);
+            const __m256i i3 = _mm256_and_si256(_mm256_srli_epi32(b1, 4), mask15);
+            const __m256 vd = _mm256_set1_ps(d);
+            _mm256_storeu_ps(y + b * 32 + 0, _mm256_mul_ps(_mm256_i32gather_ps(k, i0, 4), vd));
+            _mm256_storeu_ps(y + b * 32 + 8, _mm256_mul_ps(_mm256_i32gather_ps(k, i1, 4), vd));
+            _mm256_storeu_ps(y + b * 32 + 16, _mm256_mul_ps(_mm256_i32gather_ps(k, i2, 4), vd));
+            _mm256_storeu_ps(y + b * 32 + 24, _mm256_mul_ps(_mm256_i32gather_ps(k, i3, 4), vd));
+        }
+        return 256;
+    }
+    default: return 0;
+    }
+}
+
+__attribute__((target("avx512f,avx512bw,avx512vl,avx512dq"))) int qdequant_sb_avx512(uint32_t type,
+                                                                                    const char * w, float * y) {
+    switch (type) {
+    case 18: {
+        const block_iq3_xxs * blk = (const block_iq3_xxs *)w;
+        const float d = ggml_half_to_float(blk->d);
+        const uint8_t * qs = blk->qs;
+        const uint8_t * ss = blk->qs + 64;
+        for (int ib = 0; ib < 8; ib++) {
+            uint32_t aux;
+            std::memcpy(&aux, ss + 4 * ib, 4);
+            const float db = d * (0.5f + (float)(aux >> 28)) * 0.5f;
+            for (int l = 0; l < 4; l += 2) {
+                const __m128i bytes = _mm_setr_epi32(
+                    (int)iq3xxs_grid[qs[8 * ib + 2 * l]], (int)iq3xxs_grid[qs[8 * ib + 2 * l + 1]],
+                    (int)iq3xxs_grid[qs[8 * ib + 2 * l + 2]], (int)iq3xxs_grid[qs[8 * ib + 2 * l + 3]]);
+                __m512 wf = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(bytes));
+                const uint8_t s0 = ksigns_iq2xs[(aux >> (7 * l)) & 127u];
+                const uint8_t s1 = ksigns_iq2xs[(aux >> (7 * (l + 1))) & 127u];
+                const __mmask16 sm = (uint16_t)((uint16_t)s0 | ((uint16_t)s1 << 8));
+                __m512i wb = _mm512_castps_si512(wf);
+                wb = _mm512_mask_xor_epi32(wb, sm, wb, _mm512_set1_epi32((int)0x80000000u));
+                wf = _mm512_mul_ps(_mm512_castsi512_ps(wb), _mm512_set1_ps(db));
+                _mm512_storeu_ps(y + ib * 32 + l * 8, wf);
+            }
+        }
+        return 256;
+    }
+    case 39: {
+        static const float k[16] = {
+            0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f,
+            0.f, -0.5f, -1.f, -1.5f, -2.f, -3.f, -4.f, -6.f,
+        };
+        const block_mxfp4 * blk = (const block_mxfp4 *)w;
+        const __m512i mask15 = _mm512_set1_epi32(15);
+        for (int b = 0; b < 8; b++) {
+            const block_mxfp4 & m = blk[b];
+            const float d = mxfp4_e8m0_to_fp32_half(m.e);
+            const __m512i bv = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i *)m.qs));
+            const __m512i i0 = _mm512_and_si512(bv, mask15);
+            const __m512i i1 = _mm512_and_si512(_mm512_srli_epi32(bv, 4), mask15);
+            const __m512 vd = _mm512_set1_ps(d);
+            _mm512_storeu_ps(y + b * 32 + 0, _mm512_mul_ps(_mm512_i32gather_ps(i0, k, 4), vd));
+            _mm512_storeu_ps(y + b * 32 + 16, _mm512_mul_ps(_mm512_i32gather_ps(i1, k, 4), vd));
+        }
+        return 256;
+    }
+    default: return qdequant_sb_avx2(type, w, y);
+    }
+}
+
 
 // ---- AVX-512 fused IQ/MXFP4 superblocks: two 8-value IQ groups per 16-lane FMA,
 // 16 nibbles per MXFP4 gather.  The i9-10940X has AVX-512F/BW/DQ/VL, so this
@@ -903,10 +1100,13 @@ struct isa_table : cpu_isa_dispatch {
         }
         if (cpu_best_isa() == cpu_isa::avx512 && cpu_features_of().avx512f && cpu_features_of().avx512bw) {
             qgemv_sb = qgemv_sb_avx512;
+            qdequant_sb = qdequant_sb_avx512;
         } else if (cpu_best_isa() != cpu_isa::scalar) {
             qgemv_sb = qgemv_sb_avx2;
+            qdequant_sb = qdequant_sb_avx2;
         } else {
             qgemv_sb = nullptr;
+            qdequant_sb = nullptr;
         }
     }
 };

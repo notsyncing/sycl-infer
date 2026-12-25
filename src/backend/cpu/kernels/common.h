@@ -48,6 +48,8 @@ struct cpu_isa_dispatch {
     int32_t (*dot_i8)(const uint8_t *, const int8_t *, int);
     // fused dequant + dot for one 256-value superblock (null = scalar fallback)
     float (*qgemv_sb)(uint32_t type, const char * w, const float * x);
+    // vectorized superblock dequant into 256 fp32 values (null = scalar fallback)
+    int (*qdequant_sb)(uint32_t type, const char * w, float * y);
 };
 const cpu_isa_dispatch & isa();
 // Types for which isa().qgemv_sb has a fused AVX2 dequant+dot path.  IQ2/IQ3 and

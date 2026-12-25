@@ -52,6 +52,22 @@ static void test_qgemv_blocks() {
             for (int i = 0; i < n; i++) want += (double)tmp[i] * (double)x[b * 256 + i];
             maxd = std::max(maxd, std::fabs(want - got));
             peak = std::max(peak, std::fabs(want));
+            if (isa().qdequant_sb) {
+                float gotw[256];
+                const int nv = isa().qdequant_sb(ty, bp, gotw);
+                if (nv != n) {
+                    printf("FAIL qdequant_sb type=%u n=%d/%d\n", ty, nv, n);
+                    g_fail++;
+                } else {
+                    for (int i = 0; i < n; i++) {
+                        if (std::fabs(gotw[i] - tmp[i]) > 1e-6f * std::max(1.f, std::fabs(tmp[i]))) {
+                            printf("FAIL qdequant_sb type=%u i=%d got=%g want=%g\n", ty, i, gotw[i], tmp[i]);
+                            g_fail++;
+                            break;
+                        }
+                    }
+                }
+            }
             (void)ref; (void)wref;
         }
         if (maxd > 2e-5 * std::max(1.0, peak)) {
@@ -59,6 +75,43 @@ static void test_qgemv_blocks() {
             g_fail++;
         }
     }
+}
+
+
+// Multi-token grouped CPU path (used by the prefill cold-expert hybrid) must
+// match the per-pair oracle, including the one-sided clamp and skipped slots.
+static void test_grouped_multi_token(const cpu_moe & M, const std::vector<float> & x, int dim, float lim) {
+    const int n_tok = 4, top_k = 2;
+    std::vector<int32_t> ids((size_t)n_tok * top_k, 0);
+    std::vector<float> got((size_t)n_tok * top_k * dim, 0.f), ref((size_t)n_tok * top_k * dim, 0.f);
+    cpu_moe_experts(M, x.data(), dim, n_tok, top_k, ids.data(), nullptr, got.data(), dim, true, lim);
+    cpu_moe_experts(M, x.data(), dim, n_tok, top_k, ids.data(), nullptr, ref.data(), dim, false, lim);
+    double maxd = 0, peak = 0;
+    for (size_t i = 0; i < got.size(); i++) {
+        maxd = std::max(maxd, (double)std::fabs(got[i] - ref[i]));
+        peak = std::max(peak, (double)std::fabs(ref[i]));
+    }
+    chk(maxd <= 2e-5 * std::max(1.0, peak), "grouped multi-token CPU experts match per-pair oracle");
+    if (maxd > 2e-5 * std::max(1.0, peak)) {
+        printf("grouped multi-token max|diff|=%.3g peak=%.3g\n", maxd, peak);
+    }
+    // slots mask: expert 0 active, expert 1 inactive; inactive pair must be zero.
+    std::vector<int32_t> ids2((size_t)n_tok * top_k);
+    for (int i = 0; i < n_tok * top_k; i++) ids2[(size_t)i] = i & 1;
+    cpu_moe M2 = M;
+    M2.n_expert = 2;
+    const int slots[2] = {0, -1};
+    std::vector<float> got2((size_t)n_tok * top_k * dim, 7.f);
+    cpu_moe_experts(M2, x.data(), dim, n_tok, top_k, ids2.data(), slots, got2.data(), dim, true, lim);
+    bool zeros = true;
+    for (int pr = 0; pr < n_tok * top_k; pr++) {
+        if (ids2[(size_t)pr] == 1) {
+            for (int i = 0; i < dim; i++) {
+                zeros = zeros && got2[(size_t)pr * dim + i] == 0.f;
+            }
+        }
+    }
+    chk(zeros, "grouped CPU experts zero skipped slots");
 }
 
 int main() {
@@ -104,6 +157,12 @@ int main() {
     }
     test_qgemv_blocks();
     chk(maxd < 1e-5, "shared cpu_moe_experts clamp matches scalar reference");
-    printf("cpu_ds41_units (shared cpu_moe_experts clamp): %s (max|diff|=%.3g)\n", g_fail ? "FAIL" : "ok", maxd);
+    std::vector<float> x4((size_t)4 * (size_t)dim);
+    for (int t = 0; t < 4; t++) {
+        for (int i = 0; i < dim; i++) x4[(size_t)t * dim + i] = 0.07f * (float)((t + 2) * (i - 3));
+    }
+    test_grouped_multi_token(M, x4, dim, 1.25f);
+    printf("cpu_ds41_units (shared cpu_moe_experts clamp + grouped): %s (max|diff|=%.3g)\n",
+           g_fail ? "FAIL" : "ok", maxd);
     return g_fail ? 1 : 0;
 }

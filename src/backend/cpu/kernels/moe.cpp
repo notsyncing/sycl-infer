@@ -361,6 +361,176 @@ static void moe_experts_grouped_i8(const cpu_moe & M, const float * x, int x_str
     }
 }
 
+// Multi-token CPU routed experts: one weight-row decode feeds every token of
+// the expert's group.  Grouped prefills have several tokens per expert;
+// decoding once with this grouped path is cheaper than running the per-pair
+// fused dot and re-reading the same block once per token.
+// Returns false when the shapes/types cannot use it or the group is too small
+// to repay the decode reuse (the existing per-pair path stays the default for
+// decode and tiny prompts).
+static bool moe_group_types_ok(const cpu_moe & M) {
+    if (!M.gate_exps.data || !M.up_exps.data || !M.down_exps.data) {
+        return false;
+    }
+    auto ok = [](uint32_t t) { return t == 0 || sb_bytes(t) > 0; };
+    return ok(M.gate_exps.type) && ok(M.up_exps.type) && ok(M.down_exps.type);
+}
+
+static bool moe_group_profitable(const cpu_moe & M, int n_tok, int top_k, const int32_t * ids, const int * slots) {
+    if (n_tok < 2 || !moe_group_types_ok(M)) {
+        return false;
+    }
+    int cnt[1024];
+    const int E = M.n_expert;
+    if (E <= 0 || E > 1024) {
+        return false;
+    }
+    std::fill(cnt, cnt + E, 0);
+    int nact = 0;
+    for (int pr = 0; pr < n_tok * top_k; pr++) {
+        const int e = ids[pr];
+        if (e < 0 || e >= E || (slots && slots[e] < 0)) {
+            continue;
+        }
+        cnt[e]++;
+        nact++;
+    }
+    if (nact < 2) {
+        return false;
+    }
+    int nuniq = 0;
+    for (int e = 0; e < E; e++) {
+        if (cnt[e] > 0) {
+            nuniq++;
+        }
+    }
+    return nact >= 2 * nuniq; // average group >= 2 tokens/expert
+}
+
+static void moe_experts_grouped_f32(const cpu_moe & M, const float * x, int x_stride, int n_tok, int top_k,
+                                    const int32_t * ids, const int * slots, float * acc, int acc_stride,
+                                    float clamp_lim) {
+    const int K = M.n_embd, Kd = M.n_ff_exp, E = M.n_expert;
+    const int np = n_tok * top_k;
+    const uint32_t gt = M.gate_exps.type, ut = M.up_exps.type, dt = M.down_exps.type;
+    const size_t grb = quant_row_bytes(gt, K);
+    const size_t urb = quant_row_bytes(ut, K);
+    const size_t drb = quant_row_bytes(dt, Kd);
+    const int gstep = sb_step(gt), ustep = sb_step(ut), dstep = sb_step(dt);
+    const size_t gsb = (size_t)sb_bytes(gt), usb = (size_t)sb_bytes(ut), dsb = (size_t)sb_bytes(dt);
+    auto decode_sb = [](uint32_t ty, const char * wp, float * dst) -> int {
+        if (isa().qdequant_sb) {
+            const int n = isa().qdequant_sb(ty, wp, dst);
+            if (n > 0) {
+                return n;
+            }
+        }
+        return dequant_sb(ty, wp, dst);
+    };
+    std::vector<int> cnt((size_t)E, 0), off((size_t)E + 1, 0), cur, pairs;
+    for (int pr = 0; pr < np; pr++) {
+        const int e = ids[pr];
+        if (e < 0 || e >= E || (slots && slots[e] < 0)) {
+            std::memset(acc + (size_t)pr * (size_t)acc_stride, 0, (size_t)K * sizeof(float));
+            continue;
+        }
+        cnt[(size_t)e]++;
+    }
+    for (int e = 0; e < E; e++) {
+        off[(size_t)e + 1] = off[(size_t)e] + cnt[(size_t)e];
+    }
+    cur = off;
+    pairs.resize((size_t)off[(size_t)E]);
+    for (int pr = 0; pr < np; pr++) {
+        const int e = ids[pr];
+        if (e < 0 || e >= E || (slots && slots[e] < 0)) {
+            continue;
+        }
+        pairs[(size_t)cur[(size_t)e]++] = pr;
+    }
+    par(E, [&](int e) {
+        const int b = off[(size_t)e], P = off[(size_t)e + 1] - b;
+        if (P <= 0) {
+            return;
+        }
+        thread_local std::vector<float> hbuf, gv, uv, dv;
+        hbuf.resize((size_t)P * (size_t)Kd);
+        gv.resize((size_t)P);
+        uv.resize((size_t)P);
+        dv.resize((size_t)P);
+        float sbuf[256];
+        const char * gbase = M.gate_exps.data + (size_t)e * M.gate_exps.plane_bytes;
+        const char * ubase = M.up_exps.data + (size_t)e * M.up_exps.plane_bytes;
+        const char * dbase = M.down_exps.data + (size_t)e * M.down_exps.plane_bytes;
+        for (int i = 0; i < Kd; i++) {
+            for (int p = 0; p < P; p++) {
+                gv[(size_t)p] = 0.f;
+                uv[(size_t)p] = 0.f;
+            }
+            const char * gw = gbase + (size_t)i * grb;
+            if (gt == 0) {
+                for (int p = 0; p < P; p++) {
+                    const int tk = pairs[(size_t)b + (size_t)p] / top_k;
+                    gv[(size_t)p] = dot_f32((const float *)gw, x + (size_t)tk * (size_t)x_stride, K);
+                }
+            } else {
+                for (int offk = 0; offk < K; offk += gstep) {
+                    const int n = decode_sb(gt, gw + (size_t)(offk / gstep) * gsb, sbuf);
+                    for (int p = 0; p < P; p++) {
+                        const int tk = pairs[(size_t)b + (size_t)p] / top_k;
+                        gv[(size_t)p] += dot_f32(sbuf, x + (size_t)tk * (size_t)x_stride + offk, n);
+                    }
+                }
+            }
+            const char * uw = ubase + (size_t)i * urb;
+            if (ut == 0) {
+                for (int p = 0; p < P; p++) {
+                    const int tk = pairs[(size_t)b + (size_t)p] / top_k;
+                    uv[(size_t)p] = dot_f32((const float *)uw, x + (size_t)tk * (size_t)x_stride, K);
+                }
+            } else {
+                for (int offk = 0; offk < K; offk += ustep) {
+                    const int n = decode_sb(ut, uw + (size_t)(offk / ustep) * usb, sbuf);
+                    for (int p = 0; p < P; p++) {
+                        const int tk = pairs[(size_t)b + (size_t)p] / top_k;
+                        uv[(size_t)p] += dot_f32(sbuf, x + (size_t)tk * (size_t)x_stride + offk, n);
+                    }
+                }
+            }
+            for (int p = 0; p < P; p++) {
+                float ag = gv[(size_t)p], au = uv[(size_t)p];
+                if (clamp_lim > 0.f) {
+                    ag = std::min(ag, clamp_lim);
+                    au = std::max(-clamp_lim, std::min(clamp_lim, au));
+                }
+                hbuf[(size_t)p * (size_t)Kd + (size_t)i] = cpu_silu(ag) * au;
+            }
+        }
+        for (int r = 0; r < K; r++) {
+            for (int p = 0; p < P; p++) {
+                dv[(size_t)p] = 0.f;
+            }
+            const char * dw = dbase + (size_t)r * drb;
+            if (dt == 0) {
+                for (int p = 0; p < P; p++) {
+                    dv[(size_t)p] = dot_f32((const float *)dw, hbuf.data() + (size_t)p * (size_t)Kd, Kd);
+                }
+            } else {
+                for (int offk = 0; offk < Kd; offk += dstep) {
+                    const int n = decode_sb(dt, dw + (size_t)(offk / dstep) * dsb, sbuf);
+                    for (int p = 0; p < P; p++) {
+                        dv[(size_t)p] += dot_f32(sbuf, hbuf.data() + (size_t)p * (size_t)Kd + offk, n);
+                    }
+                }
+            }
+            for (int p = 0; p < P; p++) {
+                const int pr = pairs[(size_t)b + (size_t)p];
+                acc[(size_t)pr * (size_t)acc_stride + (size_t)r] = dv[(size_t)p];
+            }
+        }
+    });
+}
+
 // ---- the routed experts --------------------------------------------------------
 // Fills acc[pr*acc_stride + r] for every (token, expert) pair, skipping rows
 // whose expert is not resident when `slots` is non-null.  The weights are NOT
@@ -370,6 +540,10 @@ void cpu_moe_experts(const cpu_moe & M, const float * x, int x_stride, int n_tok
     if (clamp_lim <= 0.f && fast_f32 && !slots && M.down_i8 && n_tok >= 8 && M.gate_exps.type == 12
         && M.up_exps.type == 12) {
         moe_experts_grouped_i8(M, x, x_stride, n_tok, top_k, ids, acc, acc_stride);
+        return;
+    }
+    if (fast_f32 && moe_group_profitable(M, n_tok, top_k, ids, slots)) {
+        moe_experts_grouped_f32(M, x, x_stride, n_tok, top_k, ids, slots, acc, acc_stride, clamp_lim);
         return;
     }
     const int n_ff = M.n_ff_exp;
