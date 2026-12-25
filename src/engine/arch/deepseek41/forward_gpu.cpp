@@ -772,13 +772,8 @@ ds41_gpu_state::ds41_gpu_state(engine & en)
 
     pad = ds41_model(m).engram_token_map.empty() ? 0 : ds41_model(m).engram_token_map[(size_t)d.engram_pad];
     {
-        size_t em_mb = en.mp_ ? en.mp_->policy.engram_ram_mb_default : 0;
-        if (const char * es = si::env::str("PF_DS41_ENGRAM_MB")) {
-            const long v = atol(es);
-            if (v >= 0) {
-                em_mb = (size_t)v;
-            }
-        }
+        const size_t em_mb =
+            ds41_engram_cache::resolve_ram_mb(en.mp_ ? en.mp_->policy.engram_ram_mb_default : 0);
         const wt & etab = ds41_model(m).ple_table;
         engram_cache_.init(m, etab, d.ple_head_dim, em_mb,
                            si::env::i32("PF_DS41_ENGRAM_THREADS", 16));
@@ -2473,10 +2468,10 @@ void ds41_gpu_state::forward_range(const int * toks, int M, const mm_prompt * mm
         }
     }
     if (embed && engram_cache_.ready()) {
-        // Warm the table pages for every Engram layer in this encoder chunk
-        // while the GPU starts the embedding/dense work.  The subsequent
-        // per-token gather still checks the RAM cache; this turns a cold SSD
-        // miss into a page-cache read for later tokens/layers.
+        // Warm the Engram rows for every layer in this encoder chunk before the
+        // per-token gathers.  On the io_uring+O_DIRECT path this is a batched
+        // read that installs the rows into the RAM tier; on pread/mmap it is
+        // the existing posix_fadvise(WILLNEED) hint.
         std::vector<int32_t> pf;
         for (int li = l0; li < l1; li++) {
             if (!d.is_ple[li]) {

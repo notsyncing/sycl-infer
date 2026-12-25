@@ -2206,13 +2206,8 @@ std::vector<int> ds41_generate(model & m, tokenizer & tk, const std::vector<int>
     build_freqs(c.freq_comp, hp.n_rot, d.compress_rope_base > 0.f ? d.compress_rope_base : 160000.f, orig, factor,
                 bf, bs);
     {
-        size_t em_mb = m.prof ? m.prof->policy.engram_ram_mb_default : 0;
-        if (const char * es = si::env::str("PF_DS41_ENGRAM_MB")) {
-            const long v = atol(es);
-            if (v >= 0) {
-                em_mb = (size_t)v;
-            }
-        }
+        const size_t em_mb =
+            ds41_engram_cache::resolve_ram_mb(m.prof ? m.prof->policy.engram_ram_mb_default : 0);
         c.engram_cache.init(m, ds41_model(m).ple_table, d.ple_head_dim, em_mb,
                             si::env::i32("PF_DS41_ENGRAM_THREADS", 16));
     }

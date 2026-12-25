@@ -46,7 +46,7 @@ window-only.
 | `src/model/arch/deepseek41/accessors.h` | `ds41_layer_of(L)` / `ds41_model(m)` pimpl accessors |
 | `src/model/model.h` | `hparams::arch` (base `arch_hparams`) and the generic `layer_t::extras` / `model::extras` slots |
 | `src/engine/arch/deepseek41/forward_host.cpp` | validated host forward (mHC, MLA, compressed KV, DSA, Engram, MoE), incremental `DecState`, prefix cache; encoder/decoder prompt split |
-| `src/engine/arch/deepseek41/engram_cache.{h,cpp}` | direct-mapped host RAM tier for the 126 GiB Engram table, pread on misses, parallel gather |
+| `src/engine/arch/deepseek41/engram_cache.{h,cpp}` | direct-mapped host RAM tier for the 126 GiB Engram table; batched io_uring+O_DIRECT aligned reads on misses with pread/mmap fallback, parallel gather, optional prefetch |
 | `src/engine/arch/deepseek41/exec_plan.h` | hermetic prefill schedule: last KV owner = prune layer, trailing sliding-window decoder rows |
 | `src/engine/arch/deepseek41/forward_gpu.cpp` | the 2×A770 GPU forward (same semantics, device kernels) |
 | `src/engine/arch/deepseek41/forward.h` | the forward entry points (`ds41_generate`, `ds41_gpu_*`); includes them only from the architecture's own TUs |
@@ -704,16 +704,45 @@ Measured with `PF_GEN_REPEAT=2 PF_PREFIX_CACHE=0`:
   warm MoE is still dominated by the ~29 GB/prompt expert H2D on this 334.8 GB
   file (bank R=31/384, ~60% decode hit), which is the remaining hardware wall
   for the GPU-bank-only path.
-- Engram RAM tier can be page-locked with `PF_DS41_ENGRAM_MLOCK=1` (nonfatal
-  warning if the kernel/RLIMIT refuses); default stays off for shared hosts.
-  Asynchronous io_uring O_DIRECT misses remain future work (`pread` path is
-  still synchronous per miss).
+- Engram RAM tier defaults to the model profile's 32 GiB tier
+  (`policy.engram_ram_mb_default = 32768`); `PF_DS41_ENGRAM_MB` overrides it
+  per run (`0` keeps the mmap/pread tier only, negative keeps the profile
+  default), and the allocation clamps to 25% of physical RAM and rounds down to
+  a power of two (minimum 1024 rows).  `PF_DS41_ENGRAM_THREADS` bounds the
+  miss-dequant worker threads (clamped 1..16).  The tier can be page-locked with
+  `PF_DS41_ENGRAM_MLOCK=1` (nonfatal warning if the kernel/RLIMIT refuses);
+  default stays off for shared hosts.  `PF_DS41_ENGRAM_DONTNEED=0` keeps the
+  buffered pread pages in the page cache, and `PF_DS41_ENGRAM_PREAD=0` selects
+  the mmap path.
+- **io_uring + O_DIRECT miss path (default on when available).**  With
+  `PF_DS41_ENGRAM_IOURING=1` and `PF_DS41_ENGRAM_DIRECT=1` (both defaults), a
+  gather submits every burst of unique misses as one io_uring batch (queue
+  depth `PF_DS41_ENGRAM_IOURING_DEPTH`, default 128) through an O_DIRECT fd
+  opened on the owning shard.  Each 176-byte Q5_K row is read inside an
+  aligned file window (`align >= 4096` from `st_blksize`, `offset` and `length`
+  both aligned, row extracted at `delta`), into aligned arena slots; the arena
+  is registered as fixed buffers (`IORING_REGISTER_BUFFERS` /
+  `IORING_OP_READ_FIXED`) when the kernel allows and uses regular aligned
+  `IORING_OP_READ` otherwise.  A single token's 24-row gather is one
+  submission, and `PF_DS41_ENGRAM_PREFETCH=1` issues a batched read that
+  dequantizes and installs the requested rows into the RAM tier before later
+  gathers (fallback keeps `posix_fadvise(WILLNEED)`).  Rows are dequantized
+  only after their completion is reaped and installed under the cache lock
+  after all data is ready; hits still check the direct-mapped RAM tier first.
+  If io_uring setup/probe fails, the O_DIRECT open/fstat/alignment path is
+  rejected, or a batch read errors with an alignment/filesystem error, the
+  cache logs the reason and falls back cleanly to the buffered pread/mmap path
+  (never reuses an incomplete batch).  O_DIRECT bypasses the page cache, so it
+  does not need the per-miss `DONTNEED`; the buffered fallback keeps the
+  `POSIX_FADV_RANDOM`/`DONTNEED` behavior.  `PF_DS41_ENGRAM_IOURING=0` or
+  `PF_DS41_ENGRAM_DIRECT=0` provides the A/B against the synchronous pread
+  path.
 - `PF_DS41_DENSE_Q8=0 PF_DS41_DENSE_Q6=0` restores the old raw dense GEMV for
   A/B; `PF_DS41_DENSE_STORE=0` disables the oneDNN stores entirely.
 - `PF_DS41_IQ2` raw GEMV now covers IQ3_XXS (type 18) and IQ3_S (type 21), with
   a host-dequant correctness test in `test_ds41_ops`; `PF_DS41_SPLIT` defaults
   to 0 (non-split bank measured ~2x faster on decode than cross-card split).
-- Engram table reads use `POSIX_FADV_RANDOM` and `DONTNEED` after misses
-  (`PF_DS41_ENGRAM_DONTNEED=0` A/B) so the 126 GiB table does not evict the
-  185.7 GiB trunk from page cache; prefetch is opt-in
-  (`PF_DS41_ENGRAM_PREFETCH=1`).
+- Engram table reads on the buffered fallback use `POSIX_FADV_RANDOM` and
+  `DONTNEED` after misses (`PF_DS41_ENGRAM_DONTNEED=0` A/B) so the 126 GiB table
+  does not evict the 185.7 GiB trunk from page cache; prefetch is opt-in
+  (`PF_DS41_ENGRAM_PREFETCH=1`) and uses the batched direct path when active.
