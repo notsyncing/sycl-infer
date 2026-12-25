@@ -665,6 +665,178 @@ __attribute__((target("avx2,fma"))) float mxfp4_dot_sb(const block_mxfp4 * blk, 
     return hsum256(acc);
 }
 
+__attribute__((target("avx2,fma"))) float qgemv_sb_avx2(uint32_t type, const char * w, const float * x);
+
+// ---- AVX-512 fused IQ/MXFP4 superblocks: two 8-value IQ groups per 16-lane FMA,
+// 16 nibbles per MXFP4 gather.  The i9-10940X has AVX-512F/BW/DQ/VL, so this
+// variant is selected by the same isa_table as the AVX2 one.
+__attribute__((target("avx512f,avx512bw,avx512vl,avx512dq"))) inline __m512 iq16_fma(
+    uint64_t g0, uint64_t g1, uint8_t sg0, uint8_t sg1, float db, const float * x, __m512 acc) {
+    const __m128i bytes = _mm_unpacklo_epi64(_mm_cvtsi64_si128((long long)g0), _mm_cvtsi64_si128((long long)g1));
+    __m512 wf = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(bytes));
+    const __mmask16 m = (uint16_t)((uint16_t)sg0 | ((uint16_t)sg1 << 8));
+    __m512i wb = _mm512_castps_si512(wf);
+    wb = _mm512_mask_xor_epi32(wb, m, wb, _mm512_set1_epi32((int)0x80000000u));
+    wf = _mm512_mul_ps(_mm512_castsi512_ps(wb), _mm512_set1_ps(db));
+    return _mm512_fmadd_ps(wf, _mm512_loadu_ps(x), acc);
+}
+
+__attribute__((target("avx512f,avx512bw,avx512vl,avx512dq"))) inline __m512 iq16_2x4_fma(
+    uint32_t g1a, uint32_t g2a, uint32_t g1b, uint32_t g2b, uint8_t sg0, uint8_t sg1, float db, const float * x,
+    __m512 acc) {
+    const __m128i bytes = _mm_setr_epi32((int)g1a, (int)g2a, (int)g1b, (int)g2b);
+    __m512 wf = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(bytes));
+    const __mmask16 m = (uint16_t)((uint16_t)sg0 | ((uint16_t)sg1 << 8));
+    __m512i wb = _mm512_castps_si512(wf);
+    wb = _mm512_mask_xor_epi32(wb, m, wb, _mm512_set1_epi32((int)0x80000000u));
+    wf = _mm512_mul_ps(_mm512_castsi512_ps(wb), _mm512_set1_ps(db));
+    return _mm512_fmadd_ps(wf, _mm512_loadu_ps(x), acc);
+}
+
+__attribute__((target("avx512f,avx512bw,avx512vl,avx512dq"))) float iq2_xxs_dot_sb_512(const block_iq2_xxs * blk,
+                                                                                    const float * x) {
+    const float d = ggml_half_to_float(blk->d);
+    const uint8_t * qsb = (const uint8_t *)blk->qs;
+    __m512 acc = _mm512_setzero_ps();
+    for (int ib = 0; ib < 8; ib++) {
+        uint32_t aux[2];
+        std::memcpy(aux, qsb + 8 * ib, sizeof(aux));
+        const uint8_t * aux8 = (const uint8_t *)aux;
+        const float db = d * (0.5f + (float)(aux[1] >> 28)) * 0.25f;
+        for (int l = 0; l < 4; l += 2) {
+            const uint64_t g0 = iq2xxs_grid[aux8[l]];
+            const uint64_t g1 = iq2xxs_grid[aux8[l + 1]];
+            const uint8_t s0 = ksigns_iq2xs[(aux[1] >> (7 * l)) & 127u];
+            const uint8_t s1 = ksigns_iq2xs[(aux[1] >> (7 * (l + 1))) & 127u];
+            acc = iq16_fma(g0, g1, s0, s1, db, x + ib * 32 + l * 8, acc);
+        }
+    }
+    return _mm512_reduce_add_ps(acc);
+}
+
+__attribute__((target("avx512f,avx512bw,avx512vl,avx512dq"))) float iq2_xs_dot_sb_512(const block_iq2_xs * blk,
+                                                                                  const float * x) {
+    const float d = ggml_half_to_float(blk->d);
+    __m512 acc = _mm512_setzero_ps();
+    for (int ib = 8 * 0; ib < 8; ib++) {
+        const float db0 = d * (0.5f + (float)(blk->scales[ib] & 0xf)) * 0.25f;
+        const float db1 = d * (0.5f + (float)(blk->scales[ib] >> 4)) * 0.25f;
+        for (int l = 0; l < 4; l += 2) {
+            const uint16_t q0 = blk->qs[4 * ib + l];
+            const uint16_t q1 = blk->qs[4 * ib + l + 1];
+            acc = iq16_fma(iq2xs_grid[q0 & 511], iq2xs_grid[q1 & 511], ksigns_iq2xs[q0 >> 9],
+                           ksigns_iq2xs[q1 >> 9], (l >> 1) ? db1 : db0, x + ib * 32 + l * 8, acc);
+        }
+    }
+    return _mm512_reduce_add_ps(acc);
+}
+
+__attribute__((target("avx512f,avx512bw,avx512vl,avx512dq"))) float iq2_s_dot_sb_512(const block_iq2_s * blk,
+                                                                                   const float * x) {
+    const float d = ggml_half_to_float(blk->d);
+    const uint8_t * qs = blk->qs;
+    const uint8_t * qh = blk->qh;
+    const uint8_t * signs = blk->qs + 32;
+    __m512 acc = _mm512_setzero_ps();
+    for (int ib = 0; ib < 8; ib++) {
+        const float db0 = d * (0.5f + (float)(blk->scales[ib] & 0xf)) * 0.25f;
+        const float db1 = d * (0.5f + (float)(blk->scales[ib] >> 4)) * 0.25f;
+        for (int l = 0; l < 4; l += 2) {
+            const uint64_t g0 = iq2s_grid[qs[l] | ((qh[ib] << (8 - 2 * l)) & 0x300)];
+            const uint64_t g1 = iq2s_grid[qs[l + 1] | ((qh[ib] << (8 - 2 * (l + 1))) & 0x300)];
+            acc = iq16_fma(g0, g1, signs[l], signs[l + 1], (l >> 1) ? db1 : db0,
+                           x + ib * 32 + l * 8, acc);
+        }
+        qs += 4;
+        signs += 4;
+    }
+    return _mm512_reduce_add_ps(acc);
+}
+
+__attribute__((target("avx512f,avx512bw,avx512vl,avx512dq"))) float iq3_xxs_dot_sb_512(const block_iq3_xxs * blk,
+                                                                                    const float * x) {
+    const float d = ggml_half_to_float(blk->d);
+    const uint8_t * qs = blk->qs;
+    const uint8_t * ss = blk->qs + 64;
+    __m512 acc = _mm512_setzero_ps();
+    for (int ib = 0; ib < 8; ib++) {
+        uint32_t aux;
+        std::memcpy(&aux, ss + 4 * ib, 4);
+        const float db = d * (0.5f + (float)(aux >> 28)) * 0.5f;
+        for (int l = 0; l < 4; l += 2) {
+            const uint8_t s0 = ksigns_iq2xs[(aux >> (7 * l)) & 127u];
+            const uint8_t s1 = ksigns_iq2xs[(aux >> (7 * (l + 1))) & 127u];
+            const uint32_t g1a = iq3xxs_grid[qs[8 * ib + 2 * l]];
+            const uint32_t g2a = iq3xxs_grid[qs[8 * ib + 2 * l + 1]];
+            const uint32_t g1b = iq3xxs_grid[qs[8 * ib + 2 * l + 2]];
+            const uint32_t g2b = iq3xxs_grid[qs[8 * ib + 2 * l + 3]];
+            acc = iq16_2x4_fma(g1a, g2a, g1b, g2b, s0, s1, db, x + ib * 32 + l * 8, acc);
+        }
+    }
+    return _mm512_reduce_add_ps(acc);
+}
+
+__attribute__((target("avx512f,avx512bw,avx512vl,avx512dq"))) float iq3_s_dot_sb_512(const block_iq3_s * blk,
+                                                                                  const float * x) {
+    const float d = ggml_half_to_float(blk->d);
+    const uint8_t * qs = blk->qs;
+    const uint8_t * qh = blk->qh;
+    const uint8_t * signs = blk->signs;
+    __m512 acc = _mm512_setzero_ps();
+    for (int ib = 0; ib < 8; ib++) {
+        const float db = d * (1.f + 2.f * (float)((ib & 1) ? (blk->scales[ib >> 1] >> 4)
+                                                          : (blk->scales[ib >> 1] & 0xf)));
+        for (int l = 0; l < 4; l += 2) {
+            const int g1a = (int)qs[ib * 8 + 2 * l] | (((int)qh[ib] << (8 - 2 * l)) & 256);
+            const int g2a = (int)qs[ib * 8 + 2 * l + 1] | (((int)qh[ib] << (7 - 2 * l)) & 256);
+            const int g1b = (int)qs[ib * 8 + 2 * l + 2] | (((int)qh[ib] << (8 - 2 * (l + 1))) & 256);
+            const int g2b = (int)qs[ib * 8 + 2 * l + 3] | (((int)qh[ib] << (7 - 2 * (l + 1))) & 256);
+            acc = iq16_2x4_fma(iq3s_grid[g1a & 511], iq3s_grid[g2a & 511], iq3s_grid[g1b & 511],
+                               iq3s_grid[g2b & 511], signs[ib * 4 + l], signs[ib * 4 + l + 1], db,
+                               x + ib * 32 + l * 8, acc);
+        }
+    }
+    return _mm512_reduce_add_ps(acc);
+}
+
+__attribute__((target("avx512f,avx512bw,avx512vl,avx512dq"))) float mxfp4_dot_sb_512(const block_mxfp4 * blk,
+                                                                                  const float * x) {
+    static const float k[16] = {
+        0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f,
+        0.f, -0.5f, -1.f, -1.5f, -2.f, -3.f, -4.f, -6.f,
+    };
+    __m512 acc = _mm512_setzero_ps();
+    const __m512i mask15 = _mm512_set1_epi32(15);
+    for (int b = 0; b < 8; b++) {
+        const block_mxfp4 & m = blk[b];
+        const float d = mxfp4_e8m0_to_fp32_half(m.e);
+        const __m512i bv = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i *)m.qs));
+        const __m512i i0 = _mm512_and_si512(bv, mask15);
+        const __m512i i1 = _mm512_and_si512(_mm512_srli_epi32(bv, 4), mask15);
+        const __m512 vd = _mm512_set1_ps(d);
+        acc = _mm512_fmadd_ps(_mm512_mul_ps(_mm512_i32gather_ps(i0, k, 4), vd),
+                              _mm512_loadu_ps(x + b * 32 + 0), acc);
+        acc = _mm512_fmadd_ps(_mm512_mul_ps(_mm512_i32gather_ps(i1, k, 4), vd),
+                              _mm512_loadu_ps(x + b * 32 + 16), acc);
+    }
+    return _mm512_reduce_add_ps(acc);
+}
+
+__attribute__((target("avx512f,avx512bw,avx512vl,avx512dq"))) float qgemv_sb_avx512(uint32_t type, const char * w,
+                                                                                 const float * x) {
+    switch (type) {
+    // The i9-10940X AVX-512 downclocks enough that the 256-bit path is faster
+    // for IQ2/IQ3_S; AVX-512 wins for IQ3_XXS and MXFP4 gathers.
+    case 16: return qgemv_sb_avx2(type, w, x);
+    case 17: return qgemv_sb_avx2(type, w, x);
+    case 18: return iq3_xxs_dot_sb_512((const block_iq3_xxs *)w, x);
+    case 21: return qgemv_sb_avx2(type, w, x);
+    case 22: return qgemv_sb_avx2(type, w, x);
+    case 39: return mxfp4_dot_sb_512((const block_mxfp4 *)w, x);
+    default: return qgemv_sb_avx2(type, w, x);
+    }
+}
+
 __attribute__((target("avx2,fma"))) float qgemv_sb_avx2(uint32_t type, const char * w, const float * x) {
     switch (type) {
     case 12: return q4k_dot_sb((const block_q4_K *)w, x);
@@ -729,7 +901,13 @@ struct isa_table : cpu_isa_dispatch {
                 return s;
             };
         }
-        qgemv_sb = (cpu_best_isa() != cpu_isa::scalar) ? qgemv_sb_avx2 : nullptr;
+        if (cpu_best_isa() == cpu_isa::avx512 && cpu_features_of().avx512f && cpu_features_of().avx512bw) {
+            qgemv_sb = qgemv_sb_avx512;
+        } else if (cpu_best_isa() != cpu_isa::scalar) {
+            qgemv_sb = qgemv_sb_avx2;
+        } else {
+            qgemv_sb = nullptr;
+        }
     }
 };
 
