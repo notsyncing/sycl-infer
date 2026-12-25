@@ -3371,6 +3371,12 @@ void engine::q4_forward_impl(int mode, int n_tok, bool with_head, int pp_stage, 
     };
     const bool dense_dnnl_dec = q4x_.q4_dense_dnnl_dec_;
     static const bool i8_nogemv_c = si::env::flag("PF_I8_NOGEMV");
+    // PF_Q4_PREFILL_K32: route the 104 GiB HC up (K=320, which oneDNN's
+    // grouped int8 store supports as K%32==0) through the M>1 oneDNN int8
+    // GEMM instead of the decode q4_up_gemv kernel (which runs one
+    // work-group per token*column).  Near-tie activation quantisation like
+    // the already-shipped K=256 (35B) HC up path; =0 restores q4_up_gemv.
+    static const bool prefill_k32_c = si::env::i32("PF_Q4_PREFILL_K32", 1) != 0;
     const int R = kMaxB * kMaxT;
 
     auto dense_weight_key = [&](int d, const wt & w) -> const void * {
@@ -3494,7 +3500,8 @@ void engine::q4_forward_impl(int mode, int n_tok, bool with_head, int pp_stage, 
                 }
             }
         }
-        if (mode != 0 && nb_use > 0 && !is_cpu(d) && (w.K % 256) == 0 && w.N >= 8 &&
+        const bool prefill_k_ok = (w.K % 256) == 0 || (prefill_k32_c && w.K == 320);
+        if (mode != 0 && nb_use > 0 && !is_cpu(d) && prefill_k_ok && w.N >= 8 &&
             (!q2_0_prefill || w.type != 42)) {
             dnnl_gemm * D = dnnl_for(d);
             // q4exp keeps the raw device copy as well as the oneDNN conversion,
@@ -4440,7 +4447,9 @@ void engine::q4_forward_impl(int mode, int n_tok, bool with_head, int pp_stage, 
                 }
             } else if (is_cpu(d)) {
                 cpu_q4_up_gemv(H.up.data, H.up.type, b.lo, q4_hp(hp).hc_low_rank, b.gate, hc_dim, n_tok, q4_hp(hp).hc_low_rank, hc_dim);
-            } else if (q4_hp(hp).hc_low_rank % 256 == 0 && hc_up_in_store(d, H.up)) {
+            } else if (hc_up_in_store(d, H.up) &&
+                       (q4_hp(hp).hc_low_rank % 256 == 0 ||
+                        (prefill_k32_c && q4_hp(hp).hc_low_rank == 320))) {
                 // The M>1 oneDNN int8 path (gemv) is only correct when the low-rank
                 // K is a 256 multiple AND the weight is in the store.  K=320 (the
                 // 104 GiB file) is not: gemv falls through to a raw per-segment
@@ -7990,6 +7999,73 @@ void engine::q4_forward_impl(int mode, int n_tok, bool with_head, int pp_stage, 
                 n_attn_l, t_ag, t_ag / std::max(1, n_attn_l), t_ar, t_ar / std::max(1, n_attn_l), t_ac,
                 t_ac / std::max(1, n_attn_l), t_ao, t_ao / std::max(1, n_attn_l), n_gemv_calls, t_segc, t_gemvk);
     };
+    auto report_q4seg = [&]() {
+        if (!q4seg || q4seg_evs.empty()) {
+            return;
+        }
+            static const char * kSegName[15] = {"handoff/emb", "ple",       "hc_attn",   "mixer",    "hc_comb1",
+                                                "hc_ffn",      "router",    "select/aq", "gu",       "down",
+                                                "pre-reduce",  "reduce",    "shared",    "hc_comb2", "head"};
+            double acc[15] = {0};
+            int cnt[15] = {0};
+            double devspan = 0;
+            for (int d = 0; d < (multi ? (int)dev_kind_.size() : 1); d++) {
+                // This device's events in submission order.
+                std::vector<int> idx;
+                for (size_t i = 0; i < q4seg_evs.size(); i++) {
+                    if (q4seg_evs[i].dev == d) {
+                        idx.push_back((int)i);
+                    }
+                }
+                double last_start = 0;
+                double last_end = 0;
+                bool have = false;
+                for (size_t j = 0; j < idx.size(); j++) {
+                    const q4seg_ev & e = q4seg_evs[(size_t)idx[j]];
+                    double st, en;
+                    try {
+                        st = (double)e.ev.get_profiling_info<sycl::info::event_profiling::command_start>() / 1.0e6;
+                        en = (double)e.ev.get_profiling_info<sycl::info::event_profiling::command_end>() / 1.0e6;
+                    } catch (...) {
+                        continue;
+                    }
+                    if (have) {
+                        // Barrier k is submitted *after* stage k, so its command_start
+                        // is when stage k finished; the span from barrier j-1 to
+                        // barrier j is therefore stage j's work (the later barrier's
+                        // stage), not stage j-1's.
+                        const int stg = q4seg_evs[(size_t)idx[j]].stage;
+                        acc[stg] += st - last_start;
+                        cnt[stg]++;
+                    }
+                    last_start = st;
+                    last_end = en;
+                    have = true;
+                }
+                if (have) {
+                    double d0s = 0;
+                    try {
+                        d0s = (double)q4seg_evs[(size_t)idx[0]].ev.get_profiling_info<
+                                  sycl::info::event_profiling::command_start>()
+                              / 1.0e6;
+                    } catch (...) {
+                    }
+                    devspan += last_end - d0s;
+                    si::logf("[q4seg] device %d span=%.2f ms (%zu barriers)\n", d, last_end - d0s, idx.size());
+                }
+            }
+            double sum = 0;
+            si::logf("[q4seg] n=%d device segments (ms):", n_tok);
+            for (int i = 0; i < 15; i++) {
+                sum += acc[i];
+                if (cnt[i] || acc[i] != 0) {
+                    si::logf(" %s=%.2f(%d)", kSegName[i], acc[i], cnt[i]);
+                }
+            }
+            const double total = now_ms() - t_start;
+            si::logf(" | sum=%.2f devspan=%.2f total=%.2f ms\n", sum, devspan, total);
+    
+    };
     if (!with_head) {
         // The per-row MTP verify head reads device 0's residual stream, so a
         // split map must hand the final layer's residual over even when the
@@ -8030,6 +8106,7 @@ void engine::q4_forward_impl(int mode, int n_tok, bool with_head, int pp_stage, 
                 be_of(0).synchronize();
             }
         }
+        report_q4seg();
         report_q4ph();
         print_qsa();
         restore_res_ptrs();
@@ -8385,69 +8462,7 @@ void engine::q4_forward_impl(int mode, int n_tok, bool with_head, int pp_stage, 
                 " | fuse=%d over=%d pref=%d\n",
                 n_tok, gemv, ngemv, gadd, ngadd, gemv + gadd, (int)shfuse, (int)shover_flag, (int)shpref_flag);
     }
-    if (q4seg && !q4seg_evs.empty()) {
-        static const char * kSegName[15] = {"handoff/emb", "ple",       "hc_attn",   "mixer",    "hc_comb1",
-                                            "hc_ffn",      "router",    "select/aq", "gu",       "down",
-                                            "pre-reduce",  "reduce",    "shared",    "hc_comb2", "head"};
-        double acc[15] = {0};
-        int cnt[15] = {0};
-        double devspan = 0;
-        for (int d = 0; d < (multi ? (int)dev_kind_.size() : 1); d++) {
-            // This device's events in submission order.
-            std::vector<int> idx;
-            for (size_t i = 0; i < q4seg_evs.size(); i++) {
-                if (q4seg_evs[i].dev == d) {
-                    idx.push_back((int)i);
-                }
-            }
-            double last_start = 0;
-            double last_end = 0;
-            bool have = false;
-            for (size_t j = 0; j < idx.size(); j++) {
-                const q4seg_ev & e = q4seg_evs[(size_t)idx[j]];
-                double st, en;
-                try {
-                    st = (double)e.ev.get_profiling_info<sycl::info::event_profiling::command_start>() / 1.0e6;
-                    en = (double)e.ev.get_profiling_info<sycl::info::event_profiling::command_end>() / 1.0e6;
-                } catch (...) {
-                    continue;
-                }
-                if (have) {
-                    // Barrier k is submitted *after* stage k, so its command_start
-                    // is when stage k finished; the span from barrier j-1 to
-                    // barrier j is therefore stage j's work (the later barrier's
-                    // stage), not stage j-1's.
-                    const int stg = q4seg_evs[(size_t)idx[j]].stage;
-                    acc[stg] += st - last_start;
-                    cnt[stg]++;
-                }
-                last_start = st;
-                last_end = en;
-                have = true;
-            }
-            if (have) {
-                double d0s = 0;
-                try {
-                    d0s = (double)q4seg_evs[(size_t)idx[0]].ev.get_profiling_info<
-                              sycl::info::event_profiling::command_start>()
-                          / 1.0e6;
-                } catch (...) {
-                }
-                devspan += last_end - d0s;
-                si::logf("[q4seg] device %d span=%.2f ms (%zu barriers)\n", d, last_end - d0s, idx.size());
-            }
-        }
-        double sum = 0;
-        si::logf("[q4seg] n=%d device segments (ms):", n_tok);
-        for (int i = 0; i < 15; i++) {
-            sum += acc[i];
-            if (cnt[i] || acc[i] != 0) {
-                si::logf(" %s=%.2f(%d)", kSegName[i], acc[i], cnt[i]);
-            }
-        }
-        const double total = now_ms() - t_start;
-        si::logf(" | sum=%.2f devspan=%.2f total=%.2f ms\n", sum, devspan, total);
-    }
+    report_q4seg();
     print_qsa();
     if (hctime) {
         double hc_ms[5] = {0, 0, 0, 0, 0};

@@ -243,10 +243,15 @@ edge case: `M==1` makes `dnnl_gemm::gemm` select its grouped-GEMV branch, which
 consumes activation group sums.  The dense `gemv()`, shared-expert and
 shared-down quantizers therefore request `need_sums=true` whenever `nr == 1`
 (or `ntok == 1`); otherwise that tail token reads stale sums and the whole
-stream degenerates (regression phase `tail_one` in `test_q4_concurrent`).  The HC `up` M>1 fast path through `gemv()` is
-gated on `hc_low_rank % 256 == 0`: the 35B's K=256 qualifies, while the
-104 GiB file's K=320 must stay on `q4_up_gemv_launch` (routing K=320 through
-the generic M>1 fallback silently corrupts the forward).  PLE prefill
+stream degenerates (regression phase `tail_one` in `test_q4_concurrent`).  The HC `up` M>1 path through `gemv()` now takes the
+oneDNN int8 GEMM (`nat_gemm`, grouped K%32 store) for the 104 GiB K=320 weight
+too (`PF_Q4_PREFILL_K32=1` default; `=0` restores the decode
+`q4_up_gemv_launch` one-workgroup-per-token-column kernel).  This is a
+near-tie activation-quantisation change like the already-shipped K=256 35B
+path: 4k super pre dropped 17.4 s -> ~4.8 s (hc_attn 2.27 s -> 0.40 s,
+hc_ffn 1.91 s -> 0.08 s) and the 4k confident answer and PC cold/warm
+bit-identical logits are preserved (`17/4`, logits `16(25.6465) ...`); the 1k
+prompt top1-top2 margin is <1 (near-tie policy).  PLE prefill
 projections default to the device (`PF_Q4_PLEGPU_PF=1`) and BF16 PLE weights
 use the int8 store (`rep.dense_bf16_int8`).
 
@@ -1101,12 +1106,20 @@ from the GGUF mmap, which is the disk tier.  The table is 320,001,536 IQ4_NL
 rows (~28.8 GB, 26.8 GiB); the cache's hit rate is essentially
 `cap / rows`, and the gather is cheap relative to the table, so prefaulting
 the whole table is not useful.  `PF_Q4_PLE_PREFAULT` is opt-in.  Cold misses are **page faults**, not just
-bandwidth: `PF_Q4_PLE_PREAD=1` (default) uses `mincore` to skip resident rows
-and parallel `pread` (`PF_Q4_PLE_THREADS=16`) for non-resident rows into host
-buffers, then applies the original in-order dequant/cache update; warm-cache
-row hits can also be gathered in parallel (`PF_Q4_PLE_HIT_THREADS=8`).  This
-cut a cold fresh-prompt gather from ~7.8 to ~1.2 ms/token and gen time ~16%
-(warm unchanged); `PF_Q4_PLE_PREAD=0` restores the old serial mmap path.
+bandwidth: `PF_Q4_PLE_PREAD=1` (default) queues every cache miss directly for the
+parallel `pread` (skipping the per-miss `mincore`, ~80 us mmap_lock;
+`PF_Q4_PLE_MINCORE=1` restores the resident filter), dequantises the fetched
+rows in the worker threads (`PF_Q4_PLE_PARDEQ=0` disables and falls back to
+dequantising the raw pread buffer), and defaults
+`PF_Q4_PLE_THREADS`/`PF_Q4_PLE_MAX_THREADS` to 128 (I/O latency bound;
+oversubscribes a 28-core host deliberately).  `PF_Q4_PLE_HASH=1` checks the
+gathered embedding bits; prefill hashes match across default, PARDEQ=0,
+MINCORE=1 and PREAD=0.  This cut a cold 1024-token gather from ~1.2 s to
+~0.36 s (0.36 -> 0.012 s if the OS page cache is warm, e.g. after one
+`PF_Q4_PLE_PREFAULT=1` run, which prefaults 26.9 GiB in ~87 s at startup and
+is still opt-in).  Warm-cache row hits can also be gathered in parallel
+(`PF_Q4_PLE_HIT_THREADS=8`); `PF_Q4_PLE_PREAD=0` restores the serial mmap
+path.
 `PF_Q4_PLE_DONTNEED` (default on when `--engram-ram-mb 0`) `MADV_DONTNEED`s
 each gathered row's page so the table stays on SSD on a shared-memory iGPU.
 The PLE projection is on the device in prefill; decode uses the exact BF16
@@ -1414,7 +1427,7 @@ meaningful value reads the raw env with a `-1` sentinel.
 | `PF_Q4_DN_I8=0` / `PF_Q4_DN_I8_RESERVE_MB=N` / `PF_Q4_MTP_MEM_RESERVE_MB=N` | on / 512 / 1800 | Q5_K/Q6_K down predecoded int8 store and VRAM reserves |
 | `PF_Q4_SH_REUSE=0` / `PF_Q4_CSR_ACTQ_FUSE=0` / `PF_Q4_DOWN_F32=0` | on | shared-prefill activation reuse, fused CSR+actq, fused down quantize+AP pack |
 | `PF_Q4_HC_NOXN=0`, `PF_Q4_HC_INJCOMB=0`, `PF_Q4_HC_MIXQ=1`, `PF_Q4_HC_PF=0`, `PF_Q4_HC_PF_Q=0`, `PF_Q4_HC_SILUQ=0`, `PF_Q4_INJECT_TOKS=N` | on / on / off(opt-in) / on / on / on / 4 | HC prefill no-xn, inject-combine, opt-in quantized mix, fusion knobs |
-| `PF_Q4_PLE_PREAD=0` / `PF_Q4_PLE_THREADS=N` / `PF_Q4_PLE_HIT_THREADS=N` | on / 16 / 8 | cold-miss mincore+parallel pread and warm-hit parallel gather |
+| `PF_Q4_PLE_PREAD=0` / `PF_Q4_PLE_THREADS=N` / `PF_Q4_PLE_HIT_THREADS=N` | on / 128 / 8 | cold-miss parallel pread (`PF_Q4_PLE_MINCORE=1` old filter, `PF_Q4_PLE_PARDEQ=0` serial dequant) and warm-hit parallel gather |
 
 **Decode, kernels and QSA**
 
@@ -1432,7 +1445,7 @@ meaningful value reads the raw env with a `-1` sentinel.
 | profile-backed: `PF_Q4_GN_GEMV_FAST=0`, `PF_Q4_GN_SPEC=0`, `PF_Q4_GDN_BETA_EARLY=0`, `PF_Q4_GDN_CONV_PERSIST=0`, `PF_GDN_SHARED_QK=0`, `PF_GDN_SINGLE=0`, `PF_GDN_NORM_SPEC=0` | profile fields | per-kernel GDN form overrides |
 | `PF_Q4_ATTN_NSP_DEPTH=0`, `PF_Q4_ATTN_DEC_NS=N`, `PF_Q4_ATTN_NSP_MIN=N`, `PF_Q4_ATTN_NSP_PF=N`, `PF_ATTN_COMBINE_FAST=0`, `PF_QK_NORM_SPLIT=0`, `PF_Q4_GEMV_PERSIST=0`, `PF_Q4_GEMV_SLOTS=N` | profile defaults | attention split schedule/cap, combine staging, split qk norm, persistent fast GEMV |
 | `PF_Q4_ROUTER_FUSE=0`, `PF_Q4_FUSE_RTQ=0`, `PF_MOE_RT_FAST2=0`, `PF_MOE_RT_RANK=0`, `PF_MOE_RT_CSRPAR=0`, `PF_Q4_SHROUTER=0`, `PF_Q4_SHOVER=0`, `PF_Q4_SHPREF=0`, `PF_Q4_FUSE_FFN=0`, `PF_Q4_FUSE_GUQ=0`, `PF_Q4_FUSE_GUQ5=0`, `PF_MOE_DOWN_TAIL=0`, `PF_MOE_DOWN_HOIST=0`, `PF_Q4_GUQ_WG=512/1024`, `PF_MOE_SB128=0` | profile A770 on | router/shared/tail/gate-up fusions and tile/hoist controls |
-| `PF_Q4_PLE_DEV=0`, `PF_Q4_PLE_XACT=0`, `PF_Q4_PLEGPU=1`, `PF_Q4_PLEGPU_PF=0`, `PF_Q4_PLE_FUSE=0`, `PF_Q4_PLE_GEMV_WGS=N`, `PF_Q4_PLE_CHUNK=0`, `PF_Q4_PLE_THREADS=N` | profile/on; PLEGPU off | PLE device epilogue, exact device BF16 projection, opt-in device GEMV, fusion/grid, gather threads |
+| `PF_Q4_PLE_DEV=0`, `PF_Q4_PLE_XACT=0`, `PF_Q4_PLEGPU=1`, `PF_Q4_PLEGPU_PF=0`, `PF_Q4_PLE_FUSE=0`, `PF_Q4_PLE_GEMV_WGS=N`, `PF_Q4_PLE_CHUNK=0`, `PF_Q4_PLE_THREADS=N`, `PF_Q4_PREFILL_K32=0` | profile/on; PLEGPU off | PLE device epilogue, exact device BF16 projection, opt-in device GEMV, fusion/grid, gather threads |
 | `PF_QSA_DIRECT=0` | on | restore compact gather + classic attention for f16/i8 (i4/mixed always gather) |
 | `PF_QSA_DEVATTN=0` | on | force the host sparse decode/prefill attention |
 | `PF_QSA_IDX_DEV=0` | on | host indexer projection instead of the device indexer |
