@@ -41,9 +41,9 @@
 //                      same ratio).  PF_DS41_ABL=nomoe|noattn|nohead is a
 //                      wrong-output timing ablation.
 //   PF_DS41_BATCH_PF=8|16|32|64|128|256  layer-major prefill chunk (default
-//                      128; 0 selects the legacy per-token loop).  256 lets a
-//                      ~200-token prompt prefill the encoder in one chunk; it
-//                      costs ~65 MB extra device scratch.  Prompt prefill runs
+//                      128, or 256 when ctx <= 1024; 0 selects the legacy
+//                      per-token loop).  256 lets a ~200-token prompt prefill
+//                      the encoder in one chunk; it costs ~65 MB extra scratch.  Prompt prefill runs
 //                      the encoder layers over all prompt chunks and the
 //                      decoder layers only over the trailing 128-token window.
 //   PF_DS41_HYBRID=1   host cold-expert tier (single-token + prefill).  In a
@@ -720,6 +720,13 @@ ds41_gpu_state::ds41_gpu_state(engine & en)
     out_g = d.out_group_count;
     out_rank = d.out_lora_rank;
     max_seq = std::max(1, en.max_seq);
+    if (!si::env::str("PF_DS41_BATCH_PF") && max_seq <= 1024) {
+        // Short-context runs have ~65 MB of VRAM headroom for the larger
+        // chunk; a ~200-token prompt prefills the encoder in one chunk and
+        // avoids loading the same cold experts twice (measured 10.5 s cold /
+        // 0.45 s prefix-cache hit at ctx 512, PC on).
+        batch_m = 256;
+    }
     cand_max_blocks = (max_seq + std::max(1, d.cand_block) - 1) / std::max(1, d.cand_block) + 2;
     hc_mix = (2 + hc) * hc;
     ndev = (int)en.dev_kind_.size();

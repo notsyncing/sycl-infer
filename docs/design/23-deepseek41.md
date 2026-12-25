@@ -541,10 +541,11 @@ treat the layer-major walk as a prefill-throughput project, not a quick win.
 
 **Implementation note (current).** `PF_DS41_BATCH_PF=8|16|32|64|128|256` selects
 the layer-major prefill (`forward_chunk` in `forward_gpu.cpp`); default **128**,
-`0` restores the per-token loop.  `256` lets the 257-token p20 prompt run the
-encoder layers in one chunk (M=201) instead of 128+73 and reduces duplicate
-cold-expert upload; it costs ~65 MB extra device scratch (272 MB free vs 337 MB
-at batch 128).  The encoder half is layers 0..20 and the
+with **256 automatically when ctx <= 1024** (or explicit env), and `0` restores
+the per-token loop.  `256` lets the p20 raw prompt (201 tokens) run the encoder
+layers in one chunk (M=201) instead of 128+73 and reduces duplicate cold-expert
+upload; it costs ~65 MB extra device scratch (272 MB free vs 337 MB at batch
+128).  The encoder half is layers 0..20 and the
 decoder half layers 21..39 only over the trailing 128-token window (see the
 prefill schedule section).  Dense linears go through the same per-device
 `dnnl_gemm` store with `cap_M = kDs41BatchGemvM = 128`; the shared FFN and the
@@ -648,10 +649,12 @@ Measured with `PF_GEN_REPEAT=2 PF_PREFIX_CACHE=0`:
   Q8_0/Q6_K dense oneDNN int8 stores, grouped M<=16 raw IQ2/IQ3/MXFP4 expert
   execution, packed FP4 compressed caches and the encoder/decoder split;
   `PF_DS41_PF_TIME=1` phase split is MoE ~8.8 s, attention ~2.2 s, prep ~0.6 s.
-- `PF_DS41_BATCH_PF=256` (opt-in) runs the p20 encoder as one M=201 chunk;
-  diagnostic A/B on the shared box: warm p20 prefill 11.5 s -> 10.9 s
-  (encoder MoE 4.83 s -> 4.30 s), and with `PF_DS41_HYBRID=1` below 10.5 s;
-  cold 13.2 s -> 11.3 s.  Default stays 128 to keep the ~65 MB VRAM margin.
+- Current default (batch 256 for ctx <= 1024, prefix cache on, 2026-12-25):
+  p20 raw 201-token cold prefill 10.495 s (encoder M=201 6.688 s + decoder
+  M=128 3.807 s) + 1 decode = 10.529 s; prefix-cache prompt hit + 1 decode =
+  0.453 s.  The diagnostic PC-off A/B of batch 128 vs 256 was 11.5 s -> 10.9 s
+  warm (encoder MoE 4.83 s -> 4.30 s); 256 costs ~65 MB extra device scratch
+  (272 MB free vs 337 MB at batch 128), so long contexts keep 128.
 - `PF_DS41_HYBRID=1` now also covers the batched prefill MoE: fill free bank
   slots, then send the cold experts with the *smallest* token groups to the CPU
   (`PF_DS41_HYBRID_RATIO`, default 0.4 of cold experts) while the GPU uploads
@@ -659,8 +662,9 @@ Measured with `PF_GEN_REPEAT=2 PF_PREFIX_CACHE=0`:
   vectorized IQ/MXFP4 superblock decode (`isa().qdequant_sb`) and `dot_f32`
   per token; all-CPU offload (ratio 1) measured neutral/slower, so the split
   is what overlaps PCIe and host cores.  The shared grouped path is also used
-  by the CPU backend and is covered by `test_cpu_ds41_units`.  Shared-box
-  timings vary; keep this opt-in until a dedicated run confirms the gain.
+  by the CPU backend and is covered by `test_cpu_ds41_units`.  With prefix
+  cache on, `PF_DS41_HYBRID=1` measured 10.379 s cold (+1 decode) vs 10.529 s
+  default on the shared host (neutral within noise); keep it opt-in.
 - decode attention dropped 51 ms -> 33 ms/token with the all-dense stores;
   warm MoE is still dominated by the ~29 GB/prompt expert H2D on this 334.8 GB
   file (bank R=31/384, ~60% decode hit), which is the remaining hardware wall
