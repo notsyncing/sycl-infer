@@ -7,11 +7,16 @@
 
 #include <sycl/sycl.hpp>
 
+#include "engine/engram_cache.h"
 #include "kernels.h"
 #include "qsa_state.h"
 #include "arch/qwen4exp/mtp.h"
 
 namespace si {
+
+// Resolve the PF_Q4_PLE_* environment into shared engram cache options (and set
+// the disk-tier DONTNEED default from the configured RAM budget).
+engram_options q4_ple_engram_options(size_t ram_mb);
 
 // qwen4exp (hyper-connections + PLE) state: everything the model's own forward
 // owns.  The engine composes one of these (`engine::q4x_`); the member
@@ -343,10 +348,10 @@ struct qwen4exp_state {
     // 0 (exact expert set).  0 means no tail-skip.
     int q4_tail_skip_ = 0;
     size_t engram_ram_mb_ = 0;
-    size_t engram_cap_ = 0; // power of two
-    std::vector<int32_t> engram_tag_;
-    std::vector<float> engram_row_;
-    size_t engram_hits_ = 0, engram_misses_ = 0;
+    // Shared direct-mapped RAM/disk-tier cache for the PLE table rows.  The
+    // PLE hash/apply stays in ple.cpp; prefix-cache snapshots only serialize the
+    // per-sequence PLE history/previous-token ring, never this process cache.
+    engram_cache engram_cache_;
     // ---- qwen4exp prefix-cache extras -----------------------------------
     // The generic checkpoint pool (`d_pc_states`) holds only the GDN/conv
     // state, which a kernel can snapshot at a block boundary.  qwen4exp also

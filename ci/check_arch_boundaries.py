@@ -35,6 +35,8 @@ ROOT = Path(__file__).resolve().parent.parent
 GENERIC_FILES = [
     "src/engine/engine.cpp",
     "src/engine/graph.cpp",
+    "src/engine/engram_cache.cpp",
+    "src/engine/engram_cache.h",
     "src/engine/engine_prefix_cache.cpp",
     "src/engine/engine_kvpool.cpp",
     "src/server/server.cpp",

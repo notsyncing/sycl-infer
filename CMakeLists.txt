@@ -421,6 +421,7 @@ add_library(sycl_infer_core STATIC
     # engine: forward execution, graph capture, KV pool, prefix cache
     src/engine/engine.cpp
     src/engine/graph.cpp
+    src/engine/engram_cache.cpp
     src/engine/score.cpp
     src/engine/spec/mtp.cpp
     src/engine/spec/dflash.cpp
@@ -1096,10 +1097,29 @@ si_add_test(test_ds41_plan tests/engine/test_ds41_plan.cpp)
 # ds41 Engram cache: option/MB resolution, O_DIRECT window math, io_uring
 # batch path, pread/mmap fallbacks.  gguf.cpp + engram_cache.cpp are SYCL-free.
 si_add_host_test(test_ds41_engram
+    src/engine/engram_cache.cpp
     src/engine/arch/deepseek41/engram_cache.cpp
+    src/backend/cpu/kernels/common.cpp
+    src/common/cpu_isa.cpp
     src/model/gguf.cpp
     tests/engine/test_ds41_engram.cpp)
-target_include_directories(test_ds41_engram PRIVATE ${CMAKE_SOURCE_DIR}/src/common)
+target_include_directories(test_ds41_engram PRIVATE
+    ${CMAKE_SOURCE_DIR}/src/common
+    ${CMAKE_SOURCE_DIR}/src/backend/cpu
+    ${CMAKE_SOURCE_DIR}/src/backend)
+# Shared Engram/PLE table cache: direct-mapped collisions, dedup, cap=0,
+# out stride, prefetch, pread/mmap and io_uring fallback aggregation, stats and
+# parallel hit copy.  No GPU, no model.
+si_add_host_test(test_engram_cache
+    src/engine/engram_cache.cpp
+    src/backend/cpu/kernels/common.cpp
+    src/common/cpu_isa.cpp
+    src/model/gguf.cpp
+    tests/engine/test_engram_cache.cpp)
+target_include_directories(test_engram_cache PRIVATE
+    ${CMAKE_SOURCE_DIR}/src/common
+    ${CMAKE_SOURCE_DIR}/src/backend/cpu
+    ${CMAKE_SOURCE_DIR}/src/backend)
 
 # Split-GGUF loading, including a metadata-only shard (n_tensors == 0, header ends
 # at EOF).  gguf.cpp is SYCL-free, so this stays a host test: no GPU, no model.
@@ -1144,7 +1164,7 @@ si_add_router_test(test_router_control   tests/router/test_router_control.cpp)
 
 if(BUILD_TESTING)
     if(NOT SI_ROUTER_ONLY)
-        foreach(name IN ITEMS test_response_parser test_request_parse test_response_json test_sampler test_guided test_pc_disk test_pc_ram test_cpu_gdn test_cpu_elementwise_units test_cpu_attn_units test_cpu_gemv_units test_cpu_moe_qsa_units test_cpu_q4_units test_cpu_ds41_units test_cpu_par_units test_q4_pp_units test_sse_cancel test_control test_hparams test_model_profile test_f16conv test_yarn test_kv_type test_chat_builtin test_chat_deepseek test_quant_synth test_q20_bf16_pack test_w8_layout test_dev_profile test_mm_step test_vision_batch test_pipeline_registry test_pipeline_route test_mineru_layout test_ds41_pc test_ds41_plan test_ds41_engram test_gguf_split test_dspark_loader test_arch_ops test_embed_tokenizer test_inkling_vision test_cpu_inkling_units)
+        foreach(name IN ITEMS test_response_parser test_request_parse test_response_json test_sampler test_guided test_pc_disk test_pc_ram test_cpu_gdn test_cpu_elementwise_units test_cpu_attn_units test_cpu_gemv_units test_cpu_moe_qsa_units test_cpu_q4_units test_cpu_ds41_units test_cpu_par_units test_q4_pp_units test_sse_cancel test_control test_hparams test_model_profile test_f16conv test_yarn test_kv_type test_chat_builtin test_chat_deepseek test_quant_synth test_q20_bf16_pack test_w8_layout test_dev_profile test_mm_step test_vision_batch test_pipeline_registry test_pipeline_route test_mineru_layout test_ds41_pc test_ds41_plan test_ds41_engram test_engram_cache test_gguf_split test_dspark_loader test_arch_ops test_embed_tokenizer test_inkling_vision test_cpu_inkling_units)
             add_test(NAME ${name} COMMAND ${name})
             set_tests_properties(${name} PROPERTIES LABELS "hermetic;cpu")
         endforeach()

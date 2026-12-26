@@ -833,21 +833,9 @@ void engine::q4_alloc() {
         }
     }
     q4_build_down_i8();
-    if (q4_hp(hp).ple_layer >= 0 && q4x_.engram_ram_mb_ > 0 && q4_hp(hp).ple_head_dim > 0) {
-        const size_t row_bytes = (size_t)q4_hp(hp).ple_head_dim * sizeof(float) + sizeof(int32_t);
-        size_t cap = (q4x_.engram_ram_mb_ * 1024ull * 1024ull) / row_bytes;
-        if (cap < 1024) {
-            cap = 1024;
-        }
-        size_t p2 = 1;
-        while (p2 * 2 <= cap) {
-            p2 *= 2;
-        }
-        q4x_.engram_cap_ = p2;
-        q4x_.engram_tag_.assign(q4x_.engram_cap_, -1);
-        q4x_.engram_row_.assign(q4x_.engram_cap_ * (size_t)q4_hp(hp).ple_head_dim, 0.f);
-        si::logf("[q4] engram RAM tier: %zu rows (%.0f MiB) + mmap disk tier\n", q4x_.engram_cap_,
-                (double)(q4x_.engram_cap_ * row_bytes) / (1024.0 * 1024.0));
+    if (q4_hp(hp).ple_layer >= 0 && q4_hp(hp).ple_head_dim > 0) {
+        q4x_.engram_cache_.init(m, q4_model(m).ple_table, q4_hp(hp).ple_head_dim, q4x_.engram_ram_mb_,
+                               q4_ple_engram_options(q4x_.engram_ram_mb_));
     }
     if (q4_hp(hp).ple_layer >= 0) {
         const int hist_rows = (q4_hp(hp).ple_conv - 1) * q4_hp(hp).ple_ngram;
@@ -5133,7 +5121,7 @@ void engine::q4_forward_impl(int mode, int n_tok, bool with_head, int pp_stage, 
             static const bool plef = si::env::flag("PF_Q4_PLEFAULT");
             const double pl_wall0 = plef ? now_ms() : 0.0;
             struct rusage ple_ru0, ple_ru1;
-            const size_t ple_h0 = q4x_.engram_hits_, ple_m0 = q4x_.engram_misses_;
+            const size_t ple_h0 = q4x_.engram_cache_.hits(), ple_m0 = q4x_.engram_cache_.misses();
             if (plef) {
                 getrusage(RUSAGE_SELF, &ple_ru0);
             }
@@ -5510,7 +5498,7 @@ void engine::q4_forward_impl(int mode, int n_tok, bool with_head, int pp_stage, 
                         "[q4ple] n=%d faults=%ld/%ld hits=%zu miss=%zu | idx=%.3f gather=%.3f proj=%.3f d2h=%.3f "
                         "gate=%.3f apply=%.3f h2d=%.3f misc=%.3f block=%.3f ms\n",
                         n_tok, ple_ru1.ru_minflt - ple_ru0.ru_minflt, ple_ru1.ru_majflt - ple_ru0.ru_majflt,
-                        q4x_.engram_hits_ - ple_h0, q4x_.engram_misses_ - ple_m0, idx_ms, pl_g1 - pl_g0, pl_g2 - pl_k1, d2h,
+                        q4x_.engram_cache_.hits() - ple_h0, q4x_.engram_cache_.misses() - ple_m0, idx_ms, pl_g1 - pl_g0, pl_g2 - pl_k1, d2h,
                         gate_ms, apply_ms, h2d, pl_e - pl_c2, pl_e - pl_wall0);
             }
         }
@@ -8743,7 +8731,7 @@ void engine::q4_dec_prologue(int n_tok) {
                     .count();
         };
         const double tg0 = pro_time ? pro_now() : 0.0;
-        const size_t hit0 = q4x_.engram_hits_, miss0 = q4x_.engram_misses_;
+        const size_t hit0 = q4x_.engram_cache_.hits(), miss0 = q4x_.engram_cache_.misses();
         q4_ple_gather(0, n_tok, 0);
         const double tg1 = pro_time ? pro_now() : 0.0;
         // Host PLE projections (default PF_Q4_PLEGPU=0 for decode): these are
@@ -8815,7 +8803,7 @@ void engine::q4_dec_prologue(int n_tok) {
         }
         if (pro_time) {
             si::logf("[q4pro] n=%d gather=%.2f proj=%.2f hits=%zu miss=%zu ms\n", n_tok, tg1 - tg0,
-                     pro_now() - tg1, q4x_.engram_hits_ - hit0, q4x_.engram_misses_ - miss0);
+                     pro_now() - tg1, q4x_.engram_cache_.hits() - hit0, q4x_.engram_cache_.misses() - miss0);
         }
         // The recorded conv reads these persistent staging arrays, not a
         // per-call vector (decode: one token per slot).

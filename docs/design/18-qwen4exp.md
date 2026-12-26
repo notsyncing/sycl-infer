@@ -1099,29 +1099,84 @@ forward allocates its own banks:
 
 ### 6.4 PLE engram/disk tier and scratch right-sizing
 
-`--engram-ram-mb` (unset = profile default 4096 MiB; 0 disables) is a
-direct-mapped host-RAM cache of already-dequantised PLE rows: capacity is a
-power of two, slot `row & (cap - 1)`, tag is the row id; a miss dequantises
-from the GGUF mmap, which is the disk tier.  The table is 320,001,536 IQ4_NL
-rows (~28.8 GB, 26.8 GiB); the cache's hit rate is essentially
-`cap / rows`, and the gather is cheap relative to the table, so prefaulting
-the whole table is not useful.  `PF_Q4_PLE_PREFAULT` is opt-in.  Cold misses are **page faults**, not just
-bandwidth: `PF_Q4_PLE_PREAD=1` (default) queues every cache miss directly for the
-parallel `pread` (skipping the per-miss `mincore`, ~80 us mmap_lock;
-`PF_Q4_PLE_MINCORE=1` restores the resident filter), dequantises the fetched
-rows in the worker threads (`PF_Q4_PLE_PARDEQ=0` disables and falls back to
-dequantising the raw pread buffer), and defaults
-`PF_Q4_PLE_THREADS`/`PF_Q4_PLE_MAX_THREADS` to 128 (I/O latency bound;
-oversubscribes a 28-core host deliberately).  `PF_Q4_PLE_HASH=1` checks the
-gathered embedding bits; prefill hashes match across default, PARDEQ=0,
-MINCORE=1 and PREAD=0.  This cut a cold 1024-token gather from ~1.2 s to
-~0.36 s (0.36 -> 0.012 s if the OS page cache is warm, e.g. after one
-`PF_Q4_PLE_PREFAULT=1` run, which prefaults 26.9 GiB in ~87 s at startup and
-is still opt-in).  Warm-cache row hits can also be gathered in parallel
-(`PF_Q4_PLE_HIT_THREADS=8`); `PF_Q4_PLE_PREAD=0` restores the serial mmap
-path.
-`PF_Q4_PLE_DONTNEED` (default on when `--engram-ram-mb 0`) `MADV_DONTNEED`s
-each gathered row's page so the table stays on SSD on a shared-memory iGPU.
+`--engram-ram-mb` (unset = profile default 4096 MiB; 0 disables) selects a
+direct-mapped host-RAM cache of already-dequantised PLE rows backed by the
+shared, architecture-neutral `src/engine/engram_cache.{h,cpp}` (also used by
+DeepSeek-V4.1 Engram; see design 23).  The table is 320,001,536 IQ4_NL rows
+(~28.8 GB, 26.8 GiB / 90 B per row); cache capacity is a power of two (slot
+`row & (cap - 1)`, tag is the row id, minimum 1024 rows), and the hit rate is
+essentially `cap / rows`.  `q4_ple_engram_options()` in `ple.cpp` maps the
+`PF_Q4_PLE_*` env into `engram_options`; `ple.cpp` keeps the 16-gram hash and
+calls `engram_cache::gather()` into the historical `q4_ple_emb_` `[token][n_embd]`
+layout (row stride `ple_head_dim`; for models where `n_heads*head_dim == n_embd`
+this is one contiguous gather, otherwise the wrapper gathers per token).  The
+cache is read-only and process-wide; PLE per-sequence history/previous-token
+state is still what prefix-cache checkpoints snapshot, never the table rows.
+Generic cache options/API: `init(model, wt, head_dim, ram_mb, options)`,
+`release/ready/io_mode/hits/misses/capacity_rows`, `gather(rows, n_rows, out,
+out_stride_floats = 0)`, `prefetch(rows, n_rows)`.  Direct-mapped installation
+keeps the caller's miss order after unique-miss dedup, so collision owners and
+hit contents match the serial loop; parallel hit copy uses the reentrant
+`par()` pool (no per-gather `std::thread` spawn).
+
+**Environment mapping (qwen wrapper -> shared options):**
+
+| env | default | shared cache semantics |
+|---|---|---|
+| `PF_Q4_PLE_PREAD` | 1 | buffered parallel pread when the shard fd is resolved; `0` = mmap dequant path |
+| `PF_Q4_PLE_PREFETCH` | 0 | opt-in `prefetch()` before gather; on the direct path it batches reads/installs rows, on the buffered path it issues `posix_fadvise(WILLNEED)` |
+| `PF_Q4_PLE_DONTNEED` | 1 iff `--engram-ram-mb 0`, else 0 | per-row `fadvise`/`madvise(DONTNEED)` after a miss (`POSIX_FADV_RANDOM` is set when the fd is resolved) |
+| `PF_Q4_PLE_MINCORE` | 0 | skip pread for mmap-resident rows (`mincore`, ~80 us `mmap_lock` per miss; off by default) |
+| `PF_Q4_PLE_PARDEQ` | 1 | dequantize in the parallel pread workers; `0` preads raw rows then dequantizes serially in miss order |
+| `PF_Q4_PLE_THREADS` / `PF_Q4_PLE_MAX_THREADS` | 128 / 128 | miss worker jobs, clamped `1..MAX_THREADS` (I/O latency bound; the reentrant pool caps actual threads) |
+| `PF_Q4_PLE_HIT_THREADS` | 8 | parallel hit-copy jobs (clamped `1..16`) once `n_rows >= 512`; `1` keeps serial hits |
+| `PF_Q4_PLE_IOURING` | 0 | opt-in batched io_uring + O_DIRECT on the owning shard fd (depth 128, registered fixed buffers when allowed), with clean pread/mmap fallback; default stays the historical parallel-pread path |
+| `PF_Q4_PLE_HASH` | 0 | stays in `ple.cpp`: FNV/sum over each gathered embedding buffer (`[q4plehash]`) |
+| `PF_Q4_PLE_PREFAULT` | 0 | stays in `forward.cpp`: startup prefault of the mmap table |
+
+The wrapper keeps `clamp_ram=false` (qwen does not clamp the 4 GiB budget to
+25% physical RAM) and `capacity_tag_bytes=4` to preserve the historical
+capacity estimate; the shared cache stores int64 tags.  `PF_Q4_PLE_PARDEQ=0`,
+`PREAD=0`, `MINCORE=1`, `PREFETCH=1`, cap=0 (`--engram-ram-mb 0`) and the new
+io_uring path all produce the same gathered rows as the default path.
+
+**Validation (bench-host 2×A770, AOT Release `acm-g10`).**  Model
+`Qwen3.8-Flash-Next-UD-Q4_K_XL` (4 shards), layer map
+`0-19:gpu.0,20-47:gpu.1`, `--moe-vram-mb 14000 --max-slots 16 --kv-type f16`,
+prefix cache on default, greedy `--temp 0 --top-p 1 --top-k 1`, prompt files
+`prompt_real1k.txt` / `prompt_real3k.txt` rendered with the chat template
+(1436 / 4301 tokens).  `PF_Q4_PLE_HASH=1` shows bit-identical 1k gathers across
+default, `PREAD=0`, `PARDEQ=0`, `MINCORE=1`, `PREFETCH`-off legacy and
+`IOURING=1` (and cap=0): chunk hashes `d650245b033f0343` (n=1024, sum
+-56.9295802), `889d0ebd93d0f783` (n=384, -4.92170095), `622f93d7a4307cc3`
+(n=28, 5.28281176).  All 18 4k hash records (cold repeat + warm repeat) match
+between default and `IOURING=1`; output streams (`Based on the provided`) and
+prefill top-5 logits (`27775(17.9152) 2(16.0834) 1919(16.0170) 760(14.7606)
+332(13.5799)`) are identical.  PC-on 4k server cold vs warm: cold
+`cache_n=0 prompt_n=4301 prompt_ms=40094.93`, warm `cache_n=4096 prompt_n=205
+prompt_ms=4839.44`, identical stream and identical prefill logits
+(`27775(17.7091) 2(15.8069) 1919(15.7287) 760(14.4789) 332(13.5304)`; resumed
+suffix PLE hashes n=192 `b261cbb747f26483`, n=13 `31c7c4072fae7cc3` match cold),
+PC exit `hits=1/2 reused=4096 tok captured=4`.
+
+**Prefill A/B: legacy parallel pread vs io_uring+O_DIRECT (one process per
+cell, GPU lock held, same host load; PLE gather = sum of `[q4ple]
+idx=...` lines from `PF_Q4_PLEFAULT=1`, full wall = `[gen] repeat`):**
+
+| cell (table state, tokens, repeat) | default pread PLE gather | default wall | `IOURING=1` PLE gather | uring wall |
+|---|---:|---:|---:|---:|
+| 1k, cold shard-4 page cache, 1 decode | 1183.6 ms | 18.437 s | 696.0 ms | 17.929 s |
+| 1k, warm page cache, fresh process | 22.66 ms | 17.121 s | 530.1 ms | 17.672 s |
+| 4k, cold shard-4 page cache, repeat0 (4 decode) | 2792.8 ms | 40.637 s | 1590.4 ms | 39.602 s |
+| 4k, warm row cache, repeat1 (4 decode) | 22.58 ms | 35.478 s | 49.10 ms | 35.488 s |
+
+Cold table (page cache dropped via `posix_fadvise(DONTNEED)` on shard 4):
+uring raises PLE gather throughput ~1.7x (1k -0.49 s, 4k -1.20 s) and trims
+full prefill+decode wall by 0.51 s / 1.04 s.  With the table in the OS page
+cache, parallel pread is 23x faster for the 1k cold-process gather (0.53 s
+uring reads bypass page cache) and the full prefill is 0.55 s slower with
+uring.  **Default stays `PF_Q4_PLE_IOURING=0`** (historical pread); the
+io_uring+O_DIRECT path is an opt-in for cold-table / page-cache-evicted runs.
 The PLE projection is on the device in prefill; decode uses the exact BF16
 XACT projection (AVX-512 host guard) with the host chunked GEMV fallback; the
 device apply epilogue is a near-tie versus the host path (`PF_Q4_PLE_DEV=0`
@@ -1136,6 +1191,7 @@ selector/pool buffers are sized to the full context once; MTP verify buffers
 are ensured lazily for the request's `k+1` rows and MTP snapshots store `n-1`
 GDN rows (§7.4).  Memory accounting is the engine's own `dev_used_bytes_`
 (`PF_MEM_REPORT`); the driver's free-memory query is not an oracle.
+
 
 ## 7. MTP / NextN (35B)
 

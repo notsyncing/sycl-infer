@@ -62,11 +62,13 @@ void arch_ops_registry::q4_destroy(engine & e) {
     // generic hist_report call); keep that order here so the print sequence is
     // unchanged.  The row sets hist_report to null so it is not printed twice.
     q4_hist_report(e);
-    if (e.q4x_.engram_hits_ + e.q4x_.engram_misses_ > 0) {
-        si::logf("[q4] engram cache: %zu hits / %zu misses (%.1f%% hit rate)\n", e.q4x_.engram_hits_,
-                e.q4x_.engram_misses_,
-                100.0 * (double)e.q4x_.engram_hits_ / (double)(e.q4x_.engram_hits_ + e.q4x_.engram_misses_));
+    const size_t engram_hits = e.q4x_.engram_cache_.hits();
+    const size_t engram_misses = e.q4x_.engram_cache_.misses();
+    if (engram_hits + engram_misses > 0) {
+        si::logf("[q4] engram cache: %zu hits / %zu misses (%.1f%% hit rate)\n", engram_hits, engram_misses,
+                100.0 * (double)engram_hits / (double)(engram_hits + engram_misses));
     }
+    e.q4x_.engram_cache_.release();
     if (e.q4x_.q4_head_split_ready_) {
         auto fh = [&](auto * p) {
             if (p) {
