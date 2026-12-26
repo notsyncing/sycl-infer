@@ -17,8 +17,8 @@ static void check(bool c, const char * what) {
 }
 
 static void test_merge_policy() {
-    check(ds41_parse_merge_rows(nullptr, 1024) == 0, "merge env unset disables");
-    check(ds41_parse_merge_rows("", 1024) == 0, "merge env empty disables");
+    check(ds41_parse_merge_rows(nullptr, 1024) == 1024, "merge env unset defaults to auto rows");
+    check(ds41_parse_merge_rows("", 1024) == 1024, "merge env empty defaults to auto rows");
     check(ds41_parse_merge_rows("0", 1024) == 0, "merge env 0 disables");
     check(ds41_parse_merge_rows("-4", 1024) == 0, "merge env negative disables");
     check(ds41_parse_merge_rows("junk", 1024) == 0, "merge env malformed disables");

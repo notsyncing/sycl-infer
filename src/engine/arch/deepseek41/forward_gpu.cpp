@@ -53,7 +53,7 @@
 //                      experts reuse one vectorized weight decode across all
 //                      tokens of the group (see cpu_moe_experts).
 //   PF_DS41_CHUNK_MERGE=0|1|N  memory-bounded cross-chunk routing merge
-//                      (0 default = off; 1/auto = budgeted default rows; N =
+//                      (default auto = budgeted rows; 0 disables for A/B; N =
 //                      requested macro-group rows).  The encoder runs a macro
 //                      group of N prompt tokens layer-major, routing all rows
 //                      of the group at each layer and uploading/computing each

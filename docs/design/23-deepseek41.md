@@ -575,8 +575,7 @@ bug; the switch stays off and the `1e-5` oracle above is not met.
 above reloads a nearly identical cold-expert set for every prompt chunk: on a
 long prompt layers 0..20 each have ~300 active experts while the bank holds
 R=31/384, so the PCIe H2D stream and the CPU hybrid tasks repeat per chunk.
-`PF_DS41_CHUNK_MERGE` (default `0`/off; `1`/`auto` selects the budgeted 1024-row
-default; `N` requests N rows; `PF_DS41_CHUNK_MERGE_MB` caps per-card macro
+`PF_DS41_CHUNK_MERGE` (default on = `auto`/budgeted 1024-row default; `0` disables for A/B; `N` requests N rows; `PF_DS41_CHUNK_MERGE_MB` caps per-card macro
 buffers, default 192 MiB; `PF_DS41_CHUNK_MERGE_HOST_MB` defaults 1024 MiB)
 partitions the prompt into memory-bounded macro groups (`exec_merge.h`) and
 runs `forward_range_merged()` layer-major over the group's chunks:
@@ -854,7 +853,8 @@ Measured with `PF_GEN_REPEAT=2 PF_PREFIX_CACHE=0`:
   `test_cpu_ds41_units`.  With prefix cache on, `PF_DS41_HYBRID=1` measured
   10.379 s cold (+1 decode) vs 10.529 s default on the shared host (neutral
   within noise); keep it opt-in.
-- Cross-chunk routing merge (2026-12-25, opt-in `PF_DS41_CHUNK_MERGE=1`; AOT
+- Cross-chunk routing merge (2026-12-25, default on via `PF_DS41_CHUNK_MERGE=auto`;
+  `0` is the A/B fallback; AOT
   Release, 2×A770, `--layer-map 0-19:gpu.0,20-39:gpu.1 --moe-vram-mb 16000
   --ctx 16384` (batch 128), `PF_CPU_THREADS=14`, prefix cache on default, one
   process per cell on the shared host so cells drift with CPU load):
@@ -877,8 +877,8 @@ Measured with `PF_GEN_REPEAT=2 PF_PREFIX_CACHE=0`:
   `" Paris"`; p20 top-1 unchanged (token 1) while GPU first-step logits vary
   cos ~0.98-0.99 run-to-run in both serial and merge cells (existing device
   variance; semantic output matches, no confident flip observed).  Memory is
-  pre-bounded per card/host by `exec_merge.h`; default merge is off so the
-  16000 MB baseline is unchanged.
+  pre-bounded per card/host by `exec_merge.h`; `PF_DS41_CHUNK_MERGE=0` is the
+  serial A/B fallback.
 - CPU grouped-expert kernel (2026-12-25): six 256-value weight rows are
   vector-decoded into a 64-byte-aligned 6-row tile and multiplied by up to four
   token rows with an explicit AVX-512 6xNT microkernel (unrolled `dot_f32` with

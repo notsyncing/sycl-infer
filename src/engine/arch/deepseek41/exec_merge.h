@@ -34,11 +34,11 @@ struct ds41_merge_policy {
     bool limited = false;  // the memory budget reduced the request
 };
 
-// PF_DS41_CHUNK_MERGE: empty/0 = off; 1/"auto" = auto_rows (the memory-budgeted
-// default); N > 1 = N rows.  Negative malformed values disable the path.
+// PF_DS41_CHUNK_MERGE: unset/empty/"auto"/1 = auto_rows (the memory-budgeted
+// default); 0 = off; N > 1 = N rows.  Negative/malformed values disable.
 inline int ds41_parse_merge_rows(const char * v, int auto_rows) {
     if (!v || !*v) {
-        return 0;
+        return std::max(0, auto_rows);
     }
     if (std::strcmp(v, "auto") == 0) {
         return std::max(0, auto_rows);
