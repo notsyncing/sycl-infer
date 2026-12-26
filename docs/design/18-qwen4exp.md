@@ -344,7 +344,10 @@ slabs of at most half the bank slots; each contiguous run of expert ids is one
 H2D copy per plane because the pinned host mirror and the bank slot layout
 share the same per-expert stride and order.  The slabs are ordered cold-to-hot
 by total routed-pair weight so the two hottest slabs are still processed last
-and remain mapped in the bank.  `PF_Q4_PF_COALESCE=0` restores the old
+and remain mapped in the bank.  Slabs are capped at `floor(R/2)` so either
+bank half can hold any of them; when `R` is odd the top slot (`R-1`) stays
+unused (one resident expert per layer at most, no measurable wall effect).
+`PF_Q4_PF_COALESCE=0` restores the old
 frequency-sorted per-expert upload A/B.  Back-to-back same-binary A/B runs
 (`PF_PREFIX_CACHE=0` diagnostic) on the 1k prompt (`S=1408`) dropped upload
 calls 52,503 -> 17,124, DMA 9.24-9.30 -> 8.32 s (5.8 -> 6.45 GB/s), MoE
@@ -648,7 +651,10 @@ reduction-order changes.  Current defaults:
   disables; it now falls back to dequantizing the pread raw buffer), and raises
   `PF_Q4_PLE_THREADS`/`PF_Q4_PLE_MAX_THREADS` default to 128 (the gather is
   I/O-latency bound, so 128 threads oversubscribe a 28-core host intentionally
-  to keep more SSD reads in flight; env override caps it).  `PF_Q4_PLE_HASH=1`
+  to keep more SSD reads in flight; env override caps it).  On the disk-backed
+  io_uring path `PF_Q4_PLE_URING_DEPTH` defaults to 512 (4 MiB of registered
+  8 KiB fixed buffers): alternating 4k cold-gather diagnostics measured
+  ~1.40 s at 512 vs ~1.55-1.65 s at 128, while 1024 was not faster.  `PF_Q4_PLE_HASH=1`
   prints an FNV hash of the gathered PLE embeddings; prefill hashes are
   identical across default, PARDEQ=0, MINCORE=1 and PREAD=0.  Same bytes/dequantizer, so output and PC checkpoints are unchanged;
   measured PLE gather 1.02 s -> 0.36 s per 1024-token chunk (4k super chunk
@@ -1151,7 +1157,8 @@ re-probing.  `select_io_policy()` logs the reason, chosen path and actual
 | `PF_Q4_PLE_PARDEQ` | 1 | dequantize in the parallel pread workers; `0` preads raw rows then dequantizes serially in miss order |
 | `PF_Q4_PLE_THREADS` / `PF_Q4_PLE_MAX_THREADS` | 128 / 128 | miss worker jobs, clamped `1..MAX_THREADS` (I/O latency bound; the reentrant pool caps actual threads) |
 | `PF_Q4_PLE_HIT_THREADS` | 8 | parallel hit-copy jobs (clamped `1..16`) once `n_rows >= 512`; `1` keeps serial hits |
-| `PF_Q4_PLE_IOURING` | unset = auto | explicit `0` forces pread, explicit `1` forces batched io_uring + O_DIRECT (depth 128, registered fixed buffers when allowed, clean pread/mmap fallback); auto picks buffered pread when the table is known resident at load (full-table RAM tier or `PF_Q4_PLE_PREFAULT=1`), else io_uring+O_DIRECT |
+| `PF_Q4_PLE_IOURING` | unset = auto | explicit `0` forces pread, explicit `1` forces batched io_uring + O_DIRECT (depth `PF_Q4_PLE_URING_DEPTH`, registered fixed buffers when allowed, clean pread/mmap fallback); auto picks buffered pread when the table is known resident at load (full-table RAM tier or `PF_Q4_PLE_PREFAULT=1`), else io_uring+O_DIRECT |
+| `PF_Q4_PLE_URING_DEPTH` | 512 | io_uring batch/queue depth clamped `1..1024` (`512` fixed 8 KiB buffers = 4 MiB); keeps more cold random rows in flight than 128; 1024 measured no faster |
 | `PF_Q4_PLE_IO_AUTO` | unset = auto | optional override when `PF_Q4_PLE_IOURING` is unset: `0` disables auto and restores the historical qwen pread default; explicit `IOURING` always wins |
 | `PF_Q4_PLE_HASH` | 0 | stays in `ple.cpp`: FNV/sum over each gathered embedding buffer (`[q4plehash]`) |
 | `PF_Q4_PLE_PREFAULT` | 0 | stays in `forward.cpp`: startup prefault of the mmap table; also marks `table_resident_at_load` so auto selects buffered pread |
@@ -1516,7 +1523,7 @@ meaningful value reads the raw env with a `-1` sentinel.
 | `PF_Q4_SH_REUSE=0` / `PF_Q4_CSR_ACTQ_FUSE=0` / `PF_Q4_DOWN_F32=0` | on | shared-prefill activation reuse, fused CSR+actq, fused down quantize+AP pack |
 | `PF_Q4_HC_NOXN=0`, `PF_Q4_HC_INJCOMB=0`, `PF_Q4_HC_MIXQ=1`, `PF_Q4_HC_PF=0`, `PF_Q4_HC_PF_Q=0`, `PF_Q4_HC_SILUQ=0`, `PF_Q4_INJECT_TOKS=N` | on / on / off(opt-in) / on / on / on / 4 | HC prefill no-xn, inject-combine, opt-in quantized mix, fusion knobs |
 | `PF_Q4_PLE_PREAD=0` / `PF_Q4_PLE_THREADS=N` / `PF_Q4_PLE_HIT_THREADS=N` | on / 128 / 8 | cold-miss parallel pread (`PF_Q4_PLE_MINCORE=1` old filter, `PF_Q4_PLE_PARDEQ=0` serial dequant) and warm-hit parallel gather |
-| `PF_Q4_PLE_IOURING` / `PF_Q4_PLE_IO_AUTO` / `PF_Q4_PLE_PREFAULT=1` | auto / auto / off | auto selects pread when resident (full RAM tier or prefault) else io_uring+O_DIRECT; explicit `IOURING=0/1` forces, `IO_AUTO=0` restores legacy pread, prefault marks resident-at-load |
+| `PF_Q4_PLE_IOURING` / `PF_Q4_PLE_URING_DEPTH` / `PF_Q4_PLE_IO_AUTO` / `PF_Q4_PLE_PREFAULT=1` | auto / 512 / auto / off | auto selects pread when resident (full RAM tier or prefault) else io_uring+O_DIRECT; explicit `IOURING=0/1` forces, depth clamped 1..1024, `IO_AUTO=0` restores legacy pread, prefault marks resident-at-load |
 
 **Decode, kernels and QSA**
 

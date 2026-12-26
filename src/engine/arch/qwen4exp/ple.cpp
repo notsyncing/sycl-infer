@@ -73,7 +73,9 @@ engram_options q4_ple_engram_options(size_t ram_mb) {
     o.hit_threads = hit_thr;
     o.hit_min_rows = 512;
     o.parallel_miss_min_rows = 1;
-    o.uring_depth = 128;
+    o.uring_depth = si::env::i32("PF_Q4_PLE_URING_DEPTH", 512);
+    if (o.uring_depth < 1) o.uring_depth = 1;
+    if (o.uring_depth > 1024) o.uring_depth = 1024;
     o.min_cap_rows = 1024;
     // Historical qwen4exp capacity estimate charged a 4-byte int32 tag.
     o.capacity_tag_bytes = sizeof(int32_t);
