@@ -60,6 +60,7 @@ struct engram_options {
     // disk-backed io_uring.
     bool table_resident_at_load = false;
     bool direct = true;                // O_DIRECT fd for io_uring
+    bool uring_buffered = false;       // io_uring on the buffered fd (page-cache friendly)
     bool clamp_ram = true;             // clamp the RAM budget to 25% of physical RAM
     bool mincore = false;              // skip pread for mmap-resident rows
     bool parde = true;                 // dequantize inside the pread miss workers

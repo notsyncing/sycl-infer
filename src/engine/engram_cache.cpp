@@ -450,7 +450,7 @@ bool engram_cache::using_uring() const {
 
 const char * engram_cache::io_mode() const {
     if (using_uring()) {
-        return "io_uring+O_DIRECT";
+        return options_.uring_buffered ? "io_uring+buffered" : "io_uring+O_DIRECT";
     }
     if (fd_ >= 0 && options_.pread) {
         return "pread";
@@ -464,10 +464,25 @@ bool engram_cache::setup_uring() {
     if (fd_ < 0 || !options_.pread || !options_.direct) {
         return false;
     }
-    const int dfd = open_direct_fd(fd_, err);
-    if (dfd < 0) {
-        si::logf("[%s] engram io: O_DIRECT unavailable (%s); falling back to pread/mmap\n", tag, err.c_str());
-        return false;
+    int dfd = -1;
+    if (options_.uring_buffered) {
+        // Buffered io_uring keeps the page cache on the table shard so rows
+        // fetched by one request/process are warm for later gathers; offsets
+        // in the SQEs are explicit, so a dup of the shard fd is sufficient.
+        dfd = dup(fd_);
+        if (dfd < 0) {
+            err = std::string("dup(shard fd): ") + std::strerror(errno);
+            si::logf("[%s] engram io: buffered io_uring unavailable (%s); falling back to pread/mmap\n", tag,
+                     err.c_str());
+            return false;
+        }
+    } else {
+        dfd = open_direct_fd(fd_, err);
+        if (dfd < 0) {
+            si::logf("[%s] engram io: O_DIRECT unavailable (%s); falling back to pread/mmap\n", tag,
+                     err.c_str());
+            return false;
+        }
     }
     struct stat st {};
     size_t align = 4096;
@@ -500,8 +515,9 @@ bool engram_cache::setup_uring() {
     direct_fd_ = dfd;
     uring_ = std::move(u);
     uring_ok_.store(true, std::memory_order_release);
-    si::logf("[%s] engram io: io_uring+O_DIRECT batch ready (depth=%d, fixed=%s, align=%zu, stride=%zu)\n", tag,
-             uring_->depth, uring_->fixed ? "on" : "off", direct_align_, uring_->stride);
+    si::logf("[%s] engram io: io_uring+%s batch ready (depth=%d, fixed=%s, align=%zu, stride=%zu)\n", tag,
+             options_.uring_buffered ? "buffered" : "O_DIRECT", uring_->depth, uring_->fixed ? "on" : "off",
+             direct_align_, uring_->stride);
     return true;
 }
 
