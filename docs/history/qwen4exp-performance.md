@@ -4533,3 +4533,139 @@ lines from `PF_Q4_PLEFAULT=1`, full wall = `[gen] repeat`):
 
 Replaced by the static auto policy in design 18 §6.4 (auto chooses buffered
 pread when resident-at-load/full RAM, io_uring+O_DIRECT when disk-backed).
+
+
+## Qwen3.8-Flash-Next pre-K32/PLE table (2026-12-17, PC off)
+
+Superseded by the 2026-12-26 PC-on table in PERFORMANCE §4.4.1.  Conditions: 2x A770,
+AOT Release, `--moe-vram-mb 14000 --cpu-threads 28 --kv-type f16 --max-slots 16`,
+`PF_PREFIX_CACHE=0`, bulk prompts synthetic repeated prose; pp/tg from the old dev
+harnesses (prefill included first-bank calibration for the 373 cell).
+
+| depth | prompt | pp | tg | notes |
+|---:|---:|---:|---:|---|
+| 373 | 373-token prose | 41.1 tok/s (9.08 s) | 11.49 tok/s | ctx 4096, 95 steps, host PLE (`PF_Q4_PLE_DEV=0`) |
+| 4 114 | 4 114-token repeated prose | 67.6 tok/s (60.8 s) | 10.27 tok/s | ctx 8192, pooled/sparse QSA, 95 steps |
+| 14 960 | 14 960-token repeated prose | 68.7 tok/s (217.7 s) | 8.70 tok/s | ctx 32768, sparse QSA, 63 steps |
+
+The older PC-cache/startup measurements (2048/4096/128k host-vs-device QSA, 76.9 s cold /
+17.8 s resumed etc.) and the pre-rewrite link-skew table were measured on the same
+2026-12-17 build and are superseded by §4.4.1/§4.4.2.
+
+
+## Qwen4-35B-A3B 2026-12-24 PC-on tables (pre-L0/PLE refresh)
+
+Superseded by the 2026-12-26 bench tables in PERFORMANCE §5.  Kept verbatim for comparison:
+old prompts were 381/3508/16065/63144/126288 tokens, old concurrency was server request
+scheduling (128 gen tokens), MTP prompts were 381/3508/992/63144, and decode/MTP/PC values
+predate device argmax (qsa_sel_dev_depth 2048), Q4 PLE 128-thread/io_uring and bench tooling.
+
+### 5.1 Context depth, one stream (PC on)
+
+| ctx | prompt tok | gen | KV | down-i8 | PP | warm cached / suffix | cold pp | warm suffix pp | cold tg | warm tg | wall s cold→warm |
+|---:|---:|---:|:--:|---:|:--:|---:|---:|---:|---:|---:|---:|
+| 512 | 381 | 128 | f16 | 17 | serial | 0 / 381 (no state) | **355.4** | **1282.0** (eff 1279.8) | **58.29** | **58.60** | 3.423 → 2.641 |
+| 4 096 | 3,508 | 128 | f16 | 17 | auto 4 | 3,072 / 436 | **1573.6** | **1231.6** (eff 9899.3) | **53.49** | **53.57** | 4.767 → 2.880 |
+| 16 384 | 16,065 | 128 | f16 | 17 | auto 16 | 15,360 / 705 | **2950.2** | **1403.0** (eff 31938.4) | **51.76** | **53.66** | 8.136 → 3.129 |
+| 65 536 | 63,144 | 128 | f16 | 13 | auto 62 | 62,464 / 680 | **3213.5** | **1182.6** (eff 109721.1) | **52.90** | **53.01** | 22.344 → 3.370 |
+| 131 072 | 126,288 | 128 | i8 | 11 | auto 124 | 125,952 / 336 | **2729.6** | **729.2** (eff 273705.2) | **51.08** | **51.32** | 49.110 → 3.390 |
+
+`pp` = prompt tokens / TTFT; warm suffix pp = suffix tokens / resumed suffix
+prefill (warm effective = full prompt / TTFT including cached tokens).  512
+(381 tokens) and 992 are below the 1024-token checkpoint grid: they capture no
+state and are full recomputes (`matched 352/960`, `reason=no-checkpoint-state`),
+not cache hits.  Cold cached is 0 for all depth rows.  16k/64k/128k outputs are byte-identical cold vs warm; 4k/512
+differ at greedy near-ties (warm suffix and cold prompt sensitivity).  PP auto
+is 1.48× (4k) and 1.96× (64k/128k) over serial `PF_Q4_PP=0`; 128k PC-on cold
+prefill is 46.264 s vs PC-off diagnostic 46.343 s (−0.17%), warm hit replaces a
+45.3 s full recompute with 460.8 ms suffix (wall 3.390 vs 48.601 s, 14.3×).
+Checkpoint stats: 4k captured 3/retained 3, 16k-128k captured 8/retained 8,
+state evictions 0; checkpoint pool `62.8 MB × 8 = 502 MB`; KV pool 320 MB ≤16k,
+1280 MB at 64k/128k.
+
+### 5.2 Concurrency at 0 initial context (PC on)
+
+Server, `--ctx 1024 --blocks 640 --max-slots N --engram-ram-mb 65536`, PC on,
+unique cold 512-token prompts (first token id distinct per client), 128
+generated tokens/row, all rows `cached=0`; 2026-12-24 merged build with
+qwen4exp concurrent decode enabled (`policy.max_decode_rows=0`,
+`min_decode_batch=3`: N=1/2 stay on the one-row recorded graph; N>=3 use one
+multi-row direct forward):
+
+| N | max-slots | down-i8 | batch wall s | pp512 agg | tg128 agg | e2e agg |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 1 | 17 | 2.583 | 2111.3 | 58.15 | 49.55 |
+| 2 | 2 | 17 | 5.105 | 2120.5 | 59.30 | 50.15 |
+| 4 | 4 | 15 | 7.088 | 2096.2 | 92.43 | 72.23 |
+| 8 | 8 | 15 | 10.366 | 2097.2 | 140.27 | 98.78 |
+| 16 | 16 | 13 | 16.869 | 2092.3 | 189.57 | 121.41 |
+| 32 | 32 | 9 | 32.272 | 2065.5 | 204.05 | 126.92 |
+
+Same-binary serialized check (`PF_SCHED_MAX_DECODE=1`, N=8): wall 21.354 s,
+tg 56.42 tok/s, e2e 47.95; batched N=8 is **2.06× wall / 2.49× tg**.
+`min_decode_batch=3` leaves N=1/2 on the one-row graph because a two-row
+direct forward measured 35.8 ms/step vs 34.6 ms for two one-row graph steps;
+N=4/8/16/32 scale aggregate tg 92/140/190/204 vs ~57 serialized. N=32
+includes ramp-up steps decoded 1-row while other prompts prefill, so steady
+state is higher. `test_q4_concurrent` verifies rows/slot isolation/movement,
+slot reuse `max|d|=0`, PC warm resume, long sparse decode past `idx_top_k`;
+flip margins are near-tie (<2; max 0.9911 at 32 rows) and `test_sched` 20-row
+movement passes. Multi-row sparse decode past `idx_top_k` uses host
+selector/attention (correct, slower than single-row device sparse path).
+
+### 5.3 Decode drafter off/on (MTP, PC on)
+
+MTP `--mtp 4`; sidecar auto-detected (preferred Q8_0; bundled NextN fallback).
+MTP values are end-to-end decode tok/s (`rep0/rep1`, 128 greedy tokens) and
+mean accepted draft tokens per cycle; plain values are the same context's
+decode tg from §5.1 (warm/cold shown). MTP direct CLI currently bypasses
+scheduler PC admission/capture; PC on/off use the same engine path in these
+cells (64k repeat-2 now completes after the KV block-leak fix).
+
+| ctx / prompt | plain tg cold/warm | sidecar MTP tg (acc) | bundled MTP tg (acc) |
+|---|---:|---:|---:|
+| 512 / 381 | 58.29 / 58.60 | 45.2 / 46.7 (1.27 / 1.26) | 41.1 / 40.3 (1.13 / 1.02) |
+| 4 096 / 3,508 | 53.49 / 53.57 | 35.3 / 33.3 (1.63 / 1.21) | 27.1 / 27.1 (0.90 / 0.81) |
+| 4 096 / 992 | 54.8 / 56.7* | **102.4 / 109.2** (3.78 / 3.78) | 74.2 / 80.4 (2.76 / 2.76) |
+| 65 536 / 63,144 | 52.90 / 53.01 | 21.1 / 21.5 (1.87 / 1.87) | 17.7 / 18.8 (1.33 / 1.33) |
+
+\* prompt992 plain tg uses device phase-span rate (host epilogue contention
+inflated wall); cycle-only sidecar rate is 108.2/114.8 tok/s, bundled
+76.6/82.7 tok/s.  Acceptance is prompt-dependent; at 512/4k3508/64k MTP is
+slower than plain decode on these prose cells, while prompt992 is much more
+favorable.  Sidecar beats bundled in acceptance and cycle rate at every cell;
+bundled Q5_K dense draft weights are now converted once to grouped-int8 (staging
+51.6 s -> 2.86 s at 64k, draft step ~8.5-9 ms).  MTP prompt prefill runs PP at
+4k/64k (64k prefill ~21-22 s vs 38-39 s before; stage ~3.3 s).  Verify M=5 is
+~29-35 ms vs draft ~6-8 ms; 64k sidecar repeat-2 `out of KV blocks` fixed
+(`pc_retire` guard); sidecar draft/verify device state is ~1144-1271 MiB and
+costs one fewer down-i8 layer than bundled at 512/4k.
+
+### 5.4 Prefix-cache behavior (128k)
+
+Server, `--ctx 131072 --max-slots 1 --engram-ram-mb 65536`, i8 KV, two identical
+126,288-token requests, 16 generated tokens; PP auto-on, down-i8 11.
+
+| arm | request | wall s | prefill ms | pp tok/s | cached tokens |
+|---:|---|---:|---:|---:|---:|
+| PC on | cold | 49.110 | 46263.8 | 2729.6 | 0 (8 captured states; 0 state evictions) |
+| PC on | warm hit | **3.390** | **460.8** | **273705** (eff) | **125,952 / 126,288** (99.73%) |
+| PC off diag | cold | 49.400 | 46342.6 | 2724.9 | 0 (disabled) |
+| PC off diag | req2 warm-PLE | 48.601 | 45328.3 | 2785.8 | 0 (disabled) |
+
+PC-on cold prefill is 46.264 s vs PC-off diagnostic 46.343 s (−0.17%);
+warm hit replaces the 45.3 s recompute with 460.8 ms suffix prefill and gives a
+14.3× wall win.  PC-on warm output is byte-identical to cold and to PC-off at
+128k; no state evictions (`pc_stat_evict_states=0`).  See AGENTS.md: PC-on is a
+hard requirement for every official cell.
+
+### 5.5 Two-stage PP pipeline notes
+
+Warm/cold `[q4pp]` for auto-on (split 20+20, 1024 chunks, in-flight 2, 2x32 MiB
+pinned boundary buffers): 4k 4 chunks wall 1.794 s (avg 332.1/273.3 ms; cold
+includes PLE cold chunk), 16k 16 chunks 5.329 s (301.2/277.0 ms), 64k 62 chunks
+19.536 s (305.4/300.9 ms), 128k 124 chunks 45.969 s (362.1/364.7 ms).  Warm
+suffix prefill (<1024 tokens) runs serial. 1024 chunks beat 512 by 12-17%
+(fixed chunk overhead and lower per-expert M); auto-on gates/fallbacks are in
+AGENTS.md and design 18 §4.2.1.  Older campaign tables and rejected variants
+are archived in [`history/qwen4exp-performance.md`](history/qwen4exp-performance.md).

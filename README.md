@@ -10,8 +10,10 @@ tree also runs BERT-style embedding models and hosts an ONNX model service for
 document pipelines.
 
 The reference model is Qwen3.5-0.8B (Q4_K_M) on Iris Xe-LP; throughput is
-measured on Qwen3.8-27B and Qwen3.6-35B-A3B on two Arc A770. Every number, with
-its conditions, is in **[`docs/PERFORMANCE.md`](docs/PERFORMANCE.md)**.
+measured on Qwen3.8-27B, Qwen3.6-35B-A3B and the qwen4exp models on two Arc
+A770, plus the single-card Arc 140V and long-context DeepSeek/Inkling paths.
+Every number, with its conditions, is in
+**[`docs/PERFORMANCE.md`](docs/PERFORMANCE.md)**.
 
 > **This project is entirely AI-generated.** All of it — kernels, engine,
 > server, tests, documentation — was written by AI coding agents. The author
@@ -53,9 +55,11 @@ its conditions, is in **[`docs/PERFORMANCE.md`](docs/PERFORMANCE.md)**.
   (separate AuT tower), freely mixed in one prompt; 4-section M-RoPE positions,
   media tokens bypass the prefix cache. Remote media URLs are off by default.
 - **Speculative decoding** — `--mtp N` uses the model's own NextN head (qwen4exp
-  35B: the bundled block or the sharper Q8_0 sidecar; measured k=4 ≈1.47× at
-  256) and `--spec-type dflash2` uses a separate block drafter; both are
-  single-request greedy paths and their speedup depends on prompt acceptance.
+  35B: the bundled block or the sharper Q8_0 sidecar; measured k=4 up to 2.26×
+  at 305 tokens and 1.25× at 4,290, slower at 61k; see
+  [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) §5.3) and `--spec-type dflash2`
+  uses a separate block drafter; both are single-request greedy paths and their
+  speedup depends on prompt acceptance.
 - **Embedding models** — GGUF BERT encoders (e.g. BGE-M3) on CPU, GPU or NPU,
   with a SentencePiece tokenizer, `/v1/embeddings`, an `embed` CLI command and
   a C ABI handle. See [Embedding models](#embedding-models).
@@ -71,9 +75,9 @@ its conditions, is in **[`docs/PERFORMANCE.md`](docs/PERFORMANCE.md)**.
 | Qwen3.5-0.8B (Q4_K_M) | `qwen35` | hybrid Gated DeltaNet + full attention; the test-suite reference |
 | Qwen3.8-27B (UD-Q4_K_M) | `qwen35` | dense, 64 layers; needs the two-card split |
 | Qwen3.6-35B-A3B (UD-Q4_K_M) | `qwen35moe` | routed MoE, 256 experts / 8 active, 40 layers; needs the two-card split |
-| Qwen3.8-Flash-Next (UD-Q4_K_XL, 4 shards) | `qwen4exp` | hyper-connections + n-gram PLE + 512-expert MoE + QSA. Recommended: `--layer-map 0-19:gpu.0,20-47:gpu.1 --moe-vram-mb 17500 --ctx 2048 --kv-type f16`. [Design 18](docs/design/18-qwen4exp.md) |
+| Qwen3.8-Flash-Next (UD-Q4_K_XL, 4 shards) | `qwen4exp` | hyper-connections + n-gram PLE + 512-expert MoE + QSA. Recommended: `--layer-map 0-19:gpu.0,20-47:gpu.1 --moe-vram-mb 14000 --ctx 2048 --kv-type f16`. [Design 18](docs/design/18-qwen4exp.md) |
 | Qwen4-35B-A3B (UD-Q4_K_M, 2 shards) | `qwen4exp` | the 35B `qwen4exp` (40 layers + bundled NextN, HC/PLE/QSA, 256 experts top-8). Auto layer map `0-16:gpu.0,17-39:gpu.1`; `--moe-vram-mb 16000` (near-full bank at 1M); KV auto (f16 <=64k, i8 >64k, i4 >256k). MTP: `--mtp 4` with the Q8_0 sidecar. [Design 18](docs/design/18-qwen4exp.md) |
-| DeepSeek-V4.1-Flash (IQ2_XS, 6+Engram shards) | `deepseek41` | 40-layer all-MoE: MLA (K==V 512-wide latent), group-shared compressed KV, two-level DSA, 4-stream mHC, Engram. Needs `--device gpu --layer-map ... --moe-vram-mb 16000 --ctx 512 --max-slots 1`. [Design 23](docs/design/23-deepseek41.md) |
+| DeepSeek-V4.1-Flash (UD-Q2_K_XL, 334.8 GB with Engram) | `deepseek41` | 40-layer all-MoE: MLA (K==V 512-wide latent), group-shared compressed KV, two-level DSA, 4-stream mHC, Engram, DSpark sidecar. Needs `--device gpu --layer-map 0-19:gpu.0,20-39:gpu.1 --moe-vram-mb 16000 --ctx 512 --max-slots 1`. [Design 23](docs/design/23-deepseek41.md) |
 | MinerU2.5-Pro-2605-1.2B | `qwen2vl` | dense Qwen2-VL (24 layers, head_dim 64) behind the standalone `sycl-infer-mineru` client; needs its mmproj. [Design 21](docs/design/21-mineru-qwen2vl.md) |
 | BGE-M3 (GGUF BERT) | `bert` | bidirectional encoder, routed away from `engine`; see [Embedding models](#embedding-models) |
 
@@ -308,40 +312,50 @@ Details, measurements and the validated real-PDF configuration are in
 
 ## Performance
 
-Measured on two Arc A770 16 GB, AOT Release, i8 KV, prefix cache off. The full
-tables, harnesses and commands are in **[`docs/PERFORMANCE.md`](docs/PERFORMANCE.md)**.
+Measured on two Arc A770 16 GB, AOT Release; the full tables, per-row conditions, cold/warm
+prefix-cache split, harnesses and commands are in
+**[`docs/PERFORMANCE.md`](docs/PERFORMANCE.md)**.  Current qwen4exp tables are PC-on; older
+model sections retain the conditions recorded with their last measurement window.
 
 | model | placement | prefill | decode, one stream |
 |---|---|---:|---:|
-| Qwen3.5-0.8B | 1 card | 6 336 tok/s (512) | 78.7 tok/s |
-| Qwen3.8-27B | 2 cards | 507 tok/s (512) | 13.4 tok/s |
-| Qwen3.6-35B-A3B | 2 cards | 929.7 tok/s (512) | 44.6 tok/s |
-| Qwen3.8-Flash-Next | 2 cards, LRU bank, pinned source | 55.9 tok/s (3 660) | 11.3 tok/s |
-| Qwen4-35B-A3B (qwen4exp) | 2 cards, auto 17/40 split | 906 tok/s (512, warm) | 29.1 tok/s |
+| Qwen3.5-0.8B | 1 card | 6 336 tok/s (512) | 78.7 tok/s (depth 512) |
+| Qwen3.8-27B | 2 cards | 507 tok/s (512 isolated) | 15.1 tok/s (depth 1k) |
+| Qwen3.6-35B-A3B | 2 cards | 929.7 tok/s (384 prompt) | 44.6 tok/s (depth 512) |
+| Qwen3.8-Flash-Next | 2 cards, LRU bank, pinned source | 135.9 tok/s (3 968 cold; 600.9 warm-effective) | 10.6 tok/s cold / 9.45 warm (4k) |
+| Qwen4-35B-A3B (qwen4exp) | 2 cards, 20/20 split | 1 836.9 tok/s (384 cold) / 3 741 at 4k | 57.1 tok/s (depth 512) |
+| DeepSeek-V4.1-Flash | 2 cards + host Engram | 19.2 tok/s (201-tok cold p20) | 2.6 tok/s (PC hit + 9 decode incl resume) |
+| Inkling-2-Mini | 2 cards | 408 tok/s (4.5k) | 5.7 tok/s (N=4 aggregate 15.2) |
 
-Decode scales with context depth (`~22 ms + 0.145 µs × depth` for the
-35B) and aggregates with concurrency (current A770 default, N=1/2/4/8/16/32 →
-44.7/48.1/80.6/136.1/142.0/150.9 tok/s on the 35B). Batched qwen4exp decode is
-correct but 0.85×, so
-the scheduler serialises its sequences. MTP and DFlash2 buy single-request
-latency only when the prompt supports the draft; on a story opener DFlash2 is
-*slower* than no drafter. Acceptance, not engine work, is the variable.
+Decode scales with context depth and aggregates with concurrency.  Qwen3.6-35B-A3B at depth
+512, N=1/2/4/8/16/32: **44.7/48.1/80.6/136.1/142.0/150.9 tok/s** (old server table, §4.2);
+Qwen4-35B-A3B latest direct-engine PC-on bench N=1/2/4/8/16/32:
+**56.0/55.2/89.6/132.9/173.3/179.9 tok/s** (serial per-row prefill, 64 gen tokens, §5.2;
+`min_decode_batch=3`, so N=2 stays serial).  Qwen3.8-Flash-Next stays single-row on the
+host-bank path; DeepSeek and Inkling are single-sequence for one stream (Inkling batches up to
+4 rows via the scheduler).
 
-**Qwen4-35B-A3B long context.** Device QSA selectors plus pooled main K/V make
-1M fit: 16k/64k/128k prefill **682/651/479 tok/s** (f16; 128k needs i8), and at
-1M with `--moe-vram-mb 16000` (178/256 experts resident, 7.8 GiB, >2 GiB free/card)
-**pp 228.5 tok/s**, decode **251 ms** (3.98 tok/s) — the earlier `MVMB=4000` cell
-was 174.2 tok/s, because below the ~10–12 GiB residency knee the prefill is
-PCIe-stream-bound. Decode uses the device selector at/above 16k and the parallel
-exact top-k (the 1M step is still selector-bound). MTP (`--mtp 4` + Q8_0 sidecar)
-is a short-context win: **1.47× @256**, 1.24× @536, 1.18× @1280, 1.22× @2048; the
-residual verify is a fixed oneDNN small-M (M≥2) int8 GEMM penalty. Tables in
-[`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) §5.
+**Speculative decoding.** MTP and DFlash2 buy single-request latency only when the prompt
+supports the draft; on a story opener DFlash2 is *slower* than no drafter.  Acceptance, not
+engine work, is the variable.  Qwen4-35B-A3B MTP k=4 with the Q8_0 sidecar: **126.7 tok/s**
+at a 305-token prompt vs 56.1 plain (2.26×, acc 4.00), **100.6 vs 54.2** at 641 tokens,
+**61.6 vs 49.3** at 4,290 tokens; at 61k tokens the 2.75 s MTP prompt stage makes it slower
+end-to-end (16.7 vs 49.1).  Full off/on table in [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md)
+§5.3; DeepSeek DSpark is opt-in and measured in §6.4.
+
+**Qwen4-35B-A3B long context (PC on).** Latest bench cold prefill at 16k/64k/128k:
+**3 664 / 3 429 / 2 803 tok/s**; decode **50.5 / 44.9 / 48.2 tok/s** (128k uses i8 KV and 11
+down-i8 layers).  Warm prefix-cache hits resume with an 896-token suffix at
+1 733/1 534/1 200 tok/s, giving effective full-prompt prefill **31 446 / 111 959 / 175 319
+tok/s**.  The model's maximum context is 1M (i4 KV), but the measured sweep stops at 128k
+because a 1M prefill takes hours; full tables in §5.1 and prefix-cache behavior in §5.4.
+MTP (`--mtp 4` + Q8_0 sidecar) is the short/mid-context win above; tables in §5.3.
 
 The 35B also runs single-device on an Arc 140V (Lunar Lake): 641 tok/s prefill
 and ~30 tok/s decode; its shared-memory capacity, expert-bank governor and
 safe context maxima are in [`AGENTS.md`](AGENTS.md) (*Long context on the Arc
-140V*).
+140V*).  The vision-worker deployment there (8 slots, down plane shed) is
+546 tok/s prefill / 30.5-27.1 tok/s decode in §4.5.1.
 
 ## Configuration
 
@@ -355,7 +369,7 @@ Runtime tuning is via environment variables; the most useful:
 | `PF_DP4A` / `PF_GEMM_DNNL` / `PF_ATTN_XMX` / `PF_W4` / `PF_K5` / `PF_CB4` | on | compute-path switches; `0` selects the slower reference path |
 | `PF_MTP` / `PF_DFLASH_NMAX` | – / 5 | draft length overrides |
 | `PF_Q4_MTP_DRAFT` / `PF_Q4_MTP_DRAFT_FILE` | off / – | qwen4exp MTP: bind the NextN draft block / use a Q8_0 sidecar GGUF |
-| `PF_QSA_POOL` / `PF_QSA_SEL_DEV_DEPTH` / `PF_QSA_TOPK_PAR` | on / 16384 / 1 | qwen4exp: pooled 1M main K/V, device decode-selector depth, parallel exact top-k |
+| `PF_QSA_POOL` / `PF_QSA_SEL_DEV_DEPTH` / `PF_QSA_TOPK_PAR` | on / profile (2048 on A770) / 1 | qwen4exp: pooled 1M main K/V, device decode-selector depth, parallel exact top-k |
 | `PF_PF_PROGRESS` | on | llama.cpp-style prompt-processing progress on stderr (`=0` silences) |
 | `PF_DEVICE_PROFILE` / `PF_DEVICE_INFO` / `PF_MODEL_INFO` | – | pin or dump the resolved profiles |
 | `PF_MM_URL_FETCH` / `PF_MM_URL_ALLOW_PRIVATE` | off | allow remote media URLs (the latter also private hosts) |
@@ -402,6 +416,15 @@ sycl-infer is an independent implementation, but stands on several shoulders:
 - **[Strata](https://github.com/Niko1221/Strata)** (MIT) — the CUDA reference
   for Qwen3.8-Flash-Next, whose tail-skip and per-expert cache ideas informed
   the qwen4exp work.
+- **[Aila](https://github.com/Blackwood416/Aila)** and
+  **[Aurex](https://github.com/Blackwood416/Aurex)** — an A770/Arc-focused
+  inference engine and its hand-written ESIMD kernel library. Their
+  single-card tuning, layer-major super-chunk prefill, host-resident expert
+  co-execution, uniform-4-bit evaluation workflow and zero-spill kernel
+  discipline directly informed the qwen4exp super-chunk, PLE/Engram cache,
+  tiled-MoE and bench/perplexity investigations; the measured wins and
+  rejected trade-offs are recorded in
+  [docs/design/18-qwen4exp.md](docs/design/18-qwen4exp.md).
 
 ## License
 
