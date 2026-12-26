@@ -43,14 +43,16 @@ ds41_engram_options ds41_engram_cache::options_from_env(int nthreads_default) {
         o.io_policy = engram_io_policy::autoselect;
     }
     o.direct = si::env::i32("PF_DS41_ENGRAM_DIRECT", 1) != 0;
-    o.threads = std::max(1, std::min(16, nthreads_default));
+    o.uring_buffered = si::env::i32("PF_DS41_ENGRAM_URING_BUFFERED", 0) != 0;
+    const int max_thr = std::max(1, si::env::i32("PF_DS41_ENGRAM_MAX_THREADS", 16));
+    o.threads = std::max(1, std::min(max_thr, nthreads_default));
     o.uring_depth = std::max(1, std::min(1024, si::env::i32("PF_DS41_ENGRAM_IOURING_DEPTH", 128)));
     o.clamp_ram = true;
-    o.mincore = false;
-    o.parde = true;
-    o.hit_threads = 1;
+    o.mincore = si::env::i32("PF_DS41_ENGRAM_MINCORE", 0) != 0;
+    o.parde = si::env::i32("PF_DS41_ENGRAM_PARDEQ", 1) != 0;
+    o.hit_threads = std::max(1, std::min(16, si::env::i32("PF_DS41_ENGRAM_HIT_THREADS", 1)));
     o.hit_min_rows = 512;
-    o.parallel_miss_min_rows = 65;
+    o.parallel_miss_min_rows = std::max(1, si::env::i32("PF_DS41_ENGRAM_MISS_MIN_ROWS", 65));
     o.min_cap_rows = 1024;
     o.capacity_tag_bytes = sizeof(int64_t);
     return o;

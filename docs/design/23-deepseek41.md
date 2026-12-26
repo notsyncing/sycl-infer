@@ -1000,6 +1000,13 @@ Measured with `PF_GEN_REPEAT=2 PF_PREFIX_CACHE=0`:
   nonfatal (warning) if the kernel/RLIMIT refuses; `DONTNEED=0` keeps buffered
   pread pages in the page cache; `PREAD=0` selects the mmap path and takes
   precedence over auto/uring.
+  The remaining qwen4exp generic cache knobs are also exposed for ds41 A/B:
+  `PF_DS41_ENGRAM_URING_BUFFERED` (default 0 = O_DIRECT; 1 = buffered
+  io_uring), `PF_DS41_ENGRAM_MINCORE` (default 0), `PF_DS41_ENGRAM_PARDEQ`
+  (default 1), `PF_DS41_ENGRAM_MAX_THREADS` (default 16),
+  `PF_DS41_ENGRAM_HIT_THREADS` (default 1) and
+  `PF_DS41_ENGRAM_MISS_MIN_ROWS` (default 65).  `PF_ENGRAM_SORT_IO` is the
+  shared generic knob (default on) inherited by both arches.
 - **Batched io_uring + O_DIRECT miss path (auto-selected for disk-backed
   tables; DeepSeek default path, qwen cold default).**
   When selected and an owning-shard fd is resolved, each burst of unique misses
