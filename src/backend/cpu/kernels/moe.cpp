@@ -725,7 +725,11 @@ static void moe_experts_grouped_f32(const cpu_moe & M, const float * x, int x_st
                 const int e = se[(size_t)k], i0 = si[(size_t)k];
                 const int b = off[(size_t)e], P = cnt[(size_t)e], nr = std::min(64, Kd - i0);
                 thread_local moe_fvec rowbuf;
+                thread_local moe_bvec decbuf;
                 rowbuf.resize((size_t)row_stride);
+                const bool use_vnni_rows2 = use_vnni_small && isa().qgemv_vnni_decode && isa().qgemv_vnni_rows4;
+                const size_t dstride = vnni_decoded_row_stride(K);
+                if (use_vnni_rows2) decbuf.resize(dstride);
                 const char * gbase = M.gate_exps.data + (size_t)e * M.gate_exps.plane_bytes;
                 const char * ubase = M.up_exps.data + (size_t)e * M.up_exps.plane_bytes;
                 if (P == 1) {
@@ -762,7 +766,20 @@ static void moe_experts_grouped_f32(const cpu_moe & M, const float * x, int x_st
                     for (int i = i0; i < i0 + nr; i++) {
                         float g0 = 0.f, g1 = 0.f, u0 = 0.f, u1 = 0.f;
                         const char * gw = gbase + (size_t)i * grb;
-                        if (use_vnni_small) {
+                        if (use_vnni_rows2) {
+                            const int8_t * xp8[4] = {x8a, x8b, x8a, x8a};
+                            const float * xpm[4] = {xma, xmb, xma, xma};
+                            uint8_t * d = decbuf.data();
+                            const uint8_t * dp[4] = {d, d, d, d};
+                            float out2[16];
+                            isa().qgemv_vnni_decode(gt, gw, K, d);
+                            isa().qgemv_vnni_rows4(dp, K, xp8, xpm, 2, out2);
+                            g0 = out2[0]; g1 = out2[1];
+                            const char * uw0 = ubase + (size_t)i * urb;
+                            isa().qgemv_vnni_decode(ut, uw0, K, d);
+                            isa().qgemv_vnni_rows4(dp, K, xp8, xpm, 2, out2);
+                            u0 = out2[0]; u1 = out2[1];
+                        } else if (use_vnni_small) {
                             g0 = isa().qgemv_vnni_row(gt, gw, K, x8a, xma);
                             g1 = isa().qgemv_vnni_row(gt, gw, K, x8b, xmb);
                             const char * uw0 = ubase + (size_t)i * urb;
@@ -930,7 +947,11 @@ static void moe_experts_grouped_f32(const cpu_moe & M, const float * x, int x_st
                 const int e = se[(size_t)k], r0 = si[(size_t)k];
                 const int b = off[(size_t)e], P = cnt[(size_t)e], nr = std::min(64, K - r0);
                 thread_local moe_fvec rowbuf;
+                thread_local moe_bvec decbuf;
                 rowbuf.resize((size_t)row_stride);
+                const bool use_vnni_rows2 = use_vnni_small && isa().qgemv_vnni_decode && isa().qgemv_vnni_rows4;
+                const size_t dstride = vnni_decoded_row_stride(Kd);
+                if (use_vnni_rows2) decbuf.resize(dstride);
                 const char * dbase = M.down_exps.data + (size_t)e * M.down_exps.plane_bytes;
                 if (P == 1) {
                     const int pr = pairs[(size_t)b];
@@ -954,7 +975,16 @@ static void moe_experts_grouped_f32(const cpu_moe & M, const float * x, int x_st
                     for (int r = r0; r < r0 + nr; r++) {
                         float d0 = 0.f, d1 = 0.f;
                         const char * dw = dbase + (size_t)r * drb;
-                        if (use_vnni_small) {
+                        if (use_vnni_rows2) {
+                            uint8_t * d = decbuf.data();
+                            const uint8_t * dp[4] = {d, d, d, d};
+                            const int8_t * xp8[4] = {h8a, h8b, h8a, h8a};
+                            const float * xpm[4] = {hma, hmb, hma, hma};
+                            float out2[16];
+                            isa().qgemv_vnni_decode(dt, dw, Kd, d);
+                            isa().qgemv_vnni_rows4(dp, Kd, xp8, xpm, 2, out2);
+                            d0 = out2[0]; d1 = out2[1];
+                        } else if (use_vnni_small) {
                             d0 = isa().qgemv_vnni_row(dt, dw, Kd, h8a, hma);
                             d1 = isa().qgemv_vnni_row(dt, dw, Kd, h8b, hmb);
                         } else if (dt == 0) {

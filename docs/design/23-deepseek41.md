@@ -924,6 +924,10 @@ Measured with `PF_GEN_REPEAT=2 PF_PREFIX_CACHE=0`:
   load; the same-window A/B ratio is the result.  Unit oracle covers the decode
   cache + 4-row x NT kernel on IQ2_XXS/XS/S, IQ3_XXS/S and MXFP4, plus a
   multi-expert/skipped-slot/clamp grouped test (`test_cpu_ds41_units`).
+- P=2 VNNI decode reuses one compact decoded weight row (`qgemv_vnni_decode`) for both
+  tokens via `qgemv_vnni_rows4 nt=2` instead of decoding the row twice; synthetic
+  18/21 M=2 E=32 improved 19.4 ms -> 11.9 ms (1.63x, 13 GB/s).  P=1 still uses
+  `qgemv_vnni_row` (single token).
 - P=1/P=2 CPU decode routing is now row-split across all physical cores: each
   active expert's gate/up and down rows are 64-row tasks (hshared barrier
   between phases) instead of one task per top-k expert.  Synthetic single-expert
