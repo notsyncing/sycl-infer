@@ -63,6 +63,8 @@ struct q4_expert_ctx {
     int n_expert = 0;
     const qwen4exp_state::q4_bank_t * bank = nullptr;
     const moe_t * moe = nullptr;
+    const int32_t * tile_prefix = nullptr;
+    int tile_n = 0;
     const float * mixed = nullptr;
     const int32_t * ids_out = nullptr;
     struct act_view {

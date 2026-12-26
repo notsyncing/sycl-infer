@@ -716,6 +716,7 @@ void engine::q4_alloc() {
                     sb.ids = (int32_t *)dev_alloc_on(d, (size_t)sup_cfg * (size_t)hp.n_expert_used * sizeof(int32_t));
                     sb.batch_active = (int32_t *)dev_alloc_on(d, 2 * (size_t)(hp.n_expert + 2) * sizeof(int32_t));
                     sb.batch_nact = (int32_t *)dev_alloc_on(d, 2 * sizeof(int32_t));
+                    sb.tile_prefix = (int32_t *)dev_alloc_on(d, 2 * (size_t)(hp.n_expert + 2) * sizeof(int32_t));
                     const int R_rows = kMaxB * kMaxT;
                     const int max_sub = (sup_cfg + R_rows - 1) / R_rows + 1;
                     const int off_stride = ((hp.n_expert + 1 + 3) / 4) * 4;
@@ -762,6 +763,7 @@ void engine::q4_alloc() {
                     if (sb.ids) sycl::free(sb.ids, qd);
                     if (sb.batch_active) sycl::free(sb.batch_active, qd);
                     if (sb.batch_nact) sycl::free(sb.batch_nact, qd);
+                    if (sb.tile_prefix) sycl::free(sb.tile_prefix, qd);
                     if (sb.sub_tok_xq) sycl::free(sb.sub_tok_xq, qd);
                     if (sb.sub_tok_asa) sycl::free(sb.sub_tok_asa, qd);
                     if (sb.sub_tok_xs) sycl::free(sb.sub_tok_xs, qd);
@@ -2465,6 +2467,9 @@ void engine::q4_super_moe_layer(int il, int dev, int n_sub, size_t & pf_upb, int
     if (nb == 0) {
         return;
     }
+    static const bool split_tiles = si::env::i32("PF_MOE_TILED_SPLIT", 1) != 0
+                                    && si::env::i32("PF_MOE_TILED_BM", 0) == 0;
+    std::vector<int> batch_tile_n(nb, 0);
     const bool have_upq = dev >= 0 && (size_t)dev < q4x_.q4_up_last_ev_.size()
                           && (size_t)dev < q4x_.q4_up_last_live_.size();
     std::vector<int32_t> active_h((size_t)E + 2, -1);
@@ -2523,6 +2528,16 @@ void engine::q4_super_moe_layer(int il, int dev, int n_sub, size_t & pf_upb, int
         q4_upload_async(dev, sd.batch_active + (set ? (E + 2) : 0), active_h.data(),
                         (size_t)(an + 1) * sizeof(int32_t), false);
         q4_upload_async(dev, sd.batch_nact + set, &nact_h, sizeof(int32_t), false);
+        if (split_tiles) {
+            std::vector<int32_t> tpref(ids.size() + 1, 0);
+            for (size_t j = 0; j < ids.size(); j++) {
+                const int pe = (int)freq[(size_t)ids[j]];
+                tpref[j + 1] = tpref[j] + (pe + 63) / 64;
+            }
+            batch_tile_n[bi] = (int)tpref.back();
+            q4_upload_async(dev, sd.tile_prefix + (set ? (E + 2) : 0), tpref.data(),
+                            tpref.size() * sizeof(int32_t), false);
+        }
         if (have_upq) {
             sycl::event ev = q4x_.q4_up_last_live_[(size_t)dev] ? q4x_.q4_up_last_ev_[(size_t)dev] : sycl::event();
             if (q4x_.q4_up_last_live_[(size_t)dev]) {
@@ -2593,6 +2608,8 @@ void engine::q4_super_moe_layer(int il, int dev, int n_sub, size_t & pf_upb, int
             ectx.A.pair = tpair;
             ectx.A.active = sd.batch_active + (set ? (E + 2) : 0);
             ectx.A.nact = sd.batch_nact + set;
+            ectx.tile_prefix = split_tiles ? (sd.tile_prefix + (set ? (E + 2) : 0)) : nullptr;
+            ectx.tile_n = split_tiles ? batch_tile_n[bi] : 0;
             ectx.A.csr_xq = A.csr_xq;
             ectx.A.csr_asa = A.csr_asa;
             ectx.A.csr_xs = A.csr_xs;

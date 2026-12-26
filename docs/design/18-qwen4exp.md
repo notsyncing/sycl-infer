@@ -435,6 +435,15 @@ down that re-read the activation per output column.  Tiled accumulation order
 differs from grouped dp4a (near-tie reordering, 4k `17/4` and PC parity
 preserved; Q4_K/Q5_K/Q6_K grouped kernels remain the fallback for decode,
 unsupported shapes and the `PF_Q4_TILED_*` / `PF_MOE_TILED_GU` A/B switches).
+Super-chunk MoE passes a per-batch cumulative pair-tile prefix
+(`PF_MOE_TILED_SPLIT=1` default) so the grid is one workgroup per
+(expert, BM=64 pair tile, column block) instead of one workgroup looping all
+pair tiles of an expert.  This removes the skewed-routing tail (experts with
+>128 pairs looped 3+ tiles while small experts retired after one, leaving SMs
+idle): 4k pinned split=0 vs split=1 MoE 14.62 -> 10.77 s and wall 19.43 ->
+15.69 s, with bit-identical rows (unit skew case) and PC4k cold/warm logits.
+`PF_MOE_TILED_SPLIT=0` restores the per-expert loop; a pinned `PF_MOE_TILED_BM`
+override disables the split schedule because the prefix assumes BM=64.
 
 **Current A770 routed prefill path.** The shipped A770 profile uses
 `moe.dpas_ocl=1`: routed gate/up runs grouped OpenCL int8 DPAS over the u4/cb4
@@ -1564,7 +1573,7 @@ meaningful value reads the raw env with a `-1` sentinel.
 |---|---|---|
 | `PF_MOE_Q5_DP4A=0`, `PF_MOE_Q5_DP4A_BM`, `PF_MOE_Q5_DP4A_BN` | profile 1/64/128 on A770 | raw Q5_K prefill gate/up/down DP4A tiled kernel |
 | `PF_MOE_Q6_DP4A=0`, `PF_MOE_Q6_DP4A_BM`, `PF_MOE_Q6_DP4A_BN` | profile 1 / same tiles | raw Q6_K down DP4A tiled kernel |
-| `PF_MOE_U4_FUSE=0`, `PF_Q4_TILED_DN=0`, `PF_MOE_TILED_GU=0`, `PF_MOE_TILED_GU_BN128=1` | on | fused u4/cb4 prefill gate+up and tiled-gate/down controls; `GU_BN128` restores the exact 128-column N=640 gate/up tile (BN=256 default) |
+| `PF_MOE_U4_FUSE=0`, `PF_Q4_TILED_DN=0`, `PF_MOE_TILED_GU=0`, `PF_MOE_TILED_GU_BN128=1`, `PF_MOE_TILED_SPLIT=0` | on | fused u4/cb4 prefill gate+up and tiled-gate/down controls; `GU_BN128` restores the exact 128-column N=640 gate/up tile (BN=256 default); `SPLIT=0` restores one-WG-per-expert pair-tile looping in the super chunk |
 | `--mtp N`, `PF_Q4_MTP_DRAFT=1`, `PF_Q4_MTP_DRAFT_FILE=<sidecar>`, `PF_Q4_MTP_K=N` | off / 4 | opt-in model-owned MTP, sidecar selection, override draft count |
 | `PF_Q4_MTP_QSA=1/0`, `PF_Q4_NOQSA=1` | dense <=2048, QSA above | force QSA / dense for an MTP run |
 | `PF_Q4_MTP_GPU_DEV=1`, `PF_Q4_MTP_CACHE=1`, `PF_Q4_MTP_CAP=0` | device 1, cached, dynamic | draft device, cross-request cache, ring ceiling (0 = grow on demand) |

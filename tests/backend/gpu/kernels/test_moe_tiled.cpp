@@ -315,7 +315,8 @@ float silu_ref(float x) { return x / (1.0f + std::exp(-x)); }
 // reference in double, every row it does not own against the pre-launch
 // buffer, and every guard row against the sentinel.
 void run_projection(const char * what, queue & q, const bank & b, const csr & c, const activation & act,
-                    float * d_out_base, int out_stride, float * d_gate, int kind = 0, int bm_env = 0) {
+                    float * d_out_base, int out_stride, float * d_gate, int kind = 0, int bm_env = 0,
+                    const std::vector<int32_t> * tpref = nullptr) {
     const size_t rows = (size_t)c.n_pairs + 2 * kGuard;
     const size_t nfloat = rows * (size_t)out_stride;
     std::vector<float> before(nfloat), after(nfloat);
@@ -323,6 +324,11 @@ void run_projection(const char * what, queue & q, const bank & b, const csr & c,
 
     float * out = d_out_base + (size_t)kGuard * out_stride;
     dcsr d = upload_csr(q, c);
+    int32_t * d_tpref = nullptr;
+    if (tpref != nullptr) {
+        d_tpref = malloc_device<int32_t>(tpref->size(), q);
+        q.memcpy(d_tpref, tpref->data(), tpref->size() * sizeof(int32_t)).wait();
+    }
     const bool ok = kind == 1
                         ? moe_q5_dp4a_launch(q, b.dev, b.slot_stride, d.slot, d.off, d.pair, d.active, d.nact,
                                              c.n_act_max, act.d_xq, act.d_asa, act.d_xs, out, out_stride, b.K,
@@ -333,8 +339,10 @@ void run_projection(const char * what, queue & q, const bank & b, const csr & c,
                                                    b.K, b.N, bm_env)
                               : moe_tiled_gemm_launch(q, b.dev, b.slot_stride, d.slot, d.off, d.pair,
                                                       d.active, d.nact, c.n_act_max, act.d_xq, act.d_asa, out,
-                                                      out_stride, b.K, b.N, c.top_k, b.type, d_gate);
+                                                      out_stride, b.K, b.N, c.top_k, b.type, d_gate, -1,
+                                                      d_tpref, d_tpref ? tpref->back() : 0);
     q.wait();
+    if (d_tpref) sycl::free(d_tpref, q);
     q.memcpy(after.data(), d_out_base, nfloat * sizeof(float)).wait();
     if (!ok) {
         printf("%-34s FAIL  launcher declined (K=%d N=%d type=%u)\n", what, b.K, b.N, b.type);
@@ -658,6 +666,22 @@ int main(int argc, char ** argv) {
         run_projection("down Q5_K dp4a BM32", q, bank_dn5, c_down, act_dn, d_dn, N_dn, nullptr, 1, 32);
         reset_dn();
         run_projection("down Q6_K dp4a BM32", q, bank_dn6, c_down, act_dn, d_dn, N_dn, nullptr, 2, 32);
+
+        // Split pair-tile schedule: skewed experts with 3 / 1 / 2 BM=64 pair
+        // tiles each (prefix 0,3,4,6); every WG handles exactly one tile and
+        // must produce the same rows as the per-expert loop baseline.
+        {
+            const csr c_skew = make_csr({130, 4, 70}, 0, {0, 1, 2}, 35);
+            const activation act_sk = make_activation(q, c_skew.n_pairs, K_dn, 36);
+            const size_t rows_sk = (size_t)c_skew.n_pairs + 2 * kGuard;
+            float * d_skew = malloc_device<float>(rows_sk * (size_t)N_dn, q);
+            std::vector<float> sent_sk(rows_sk * (size_t)N_dn, kSentinel);
+            q.memcpy(d_skew, sent_sk.data(), sent_sk.size() * sizeof(float)).wait();
+            const std::vector<int32_t> tp = {0, 3, 4, 6};
+            run_projection("down Q4_K split tiles skew", q, bank_dn4, c_skew, act_sk, d_skew, N_dn, nullptr,
+                           0, 0, &tp);
+            free(d_skew, q);
+        }
 
         // A zero-pair expert (33 / 0 / 15: expert 0 is 32+1, expert 2 is a
         // 15-pair tail).  Expert 1 is still in `active[]`, so the kernel's

@@ -117,6 +117,7 @@ struct qwen4exp_state {
         int32_t * ids = nullptr; // device mirror of the layer's routing ids
         int32_t * batch_active = nullptr; // compact per-batch expert list
         int32_t * batch_nact = nullptr;
+        int32_t * tile_prefix = nullptr; // cumulative BM=64 pair-tile counts per batch
         // Per-sub-batch CSR + token-activation cache, built once per layer and
         // reused across all expert batches (np row scale stays at 1024 tokens).
         int max_sub = 0;

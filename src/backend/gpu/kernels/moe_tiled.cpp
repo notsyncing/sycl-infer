@@ -2,9 +2,14 @@
 
 // Grouped, CSR-driven tiled expert GEMM for the routed-expert prefill.
 //
-// One workgroup per (active expert, BN-column block, 256 by default); the
-// workgroup walks that expert's CSR pairs in BM-row tiles, so the weight pass
-// is amortised over every token that selected the expert.
+// Legacy schedule (no tile_prefix, or PF_MOE_TILED_SPLIT=0): one workgroup per
+// (active expert, BN-column block); the workgroup walks that expert's CSR pairs
+// in BM-row tiles.  Super-chunk prefill passes a cumulative pair-tile prefix
+// (PF_MOE_TILED_SPLIT default 1), so each workgroup handles exactly one
+// (expert, pair-tile, column block).  That balances skewed routing (a 130-pair
+// expert used to loop three tiles while a 4-pair expert retired after one)
+// across the grid: 4k super-chunk MoE 14.62 -> 10.77 s, wall 19.43 -> 15.69 s,
+// bit-identical rows and PC cold/warm logits.
 //
 // Geometry: BN columns (256 for every default instantiation; the opt-in Xe2
 // gate/up tile adds BN=512), BK = 32 = exactly one Q4_K/Q5_K sub-block (one
@@ -133,7 +138,7 @@ void moe_tiled_impl(queue & q, const char * bank, size_t slot_stride, const int3
                     const int32_t * off, const int32_t * pair, const int32_t * active,
                     const int32_t * n_active, int n_act_max, const int8_t * xq,
                     const uint16_t * asa, float * out, int out_stride, int K, int N, int top_k,
-                    const float * gate) {
+                    const float * gate, const int32_t * tile_prefix, int tile_n) {
     constexpr int kRB = (QT == 12) ? 144 : (QT == 14) ? 210 : (QT == 7) ? 24 : (QT == 8) ? 34 : 176;
     constexpr int kQOff = (QT == 12) ? 16 : 48; // qs offset inside a superblock (Q4/5/6_K)
     constexpr int kNT = tile_shape<BM, BN>::NT;
@@ -154,17 +159,39 @@ void moe_tiled_impl(queue & q, const char * bank, size_t slot_stride, const int3
         local_accessor<float, 1> af(kBK * BN, h);
         local_accessor<int32_t, 1> rows(2 * BM, h);
 
-        h.parallel_for(nd_range<1>((size_t)n_act_max * (size_t)nblk * kNT, kNT),
+        const int n_grid_tiles = (tile_prefix != nullptr && tile_n > 0) ? tile_n : n_act_max;
+        h.parallel_for(nd_range<1>((size_t)n_grid_tiles * (size_t)nblk * kNT, kNT),
                        [=](nd_item<1> it) {
                            const int gid = (int)it.get_group(0);
-                           const int ia = gid / nblk;
+                           const int gbase = gid / nblk;
+                           const int cb = gid - gbase * nblk;
+                           int ia = gbase;
+                           int pt_first = 0;
+                           if (tile_prefix != nullptr && tile_n > 0) {
+                               // Locate the expert whose cumulative tile range
+                               // contains global pair-tile gbase.
+                               const int nact = n_active[0];
+                               if (nact <= 0) {
+                                   return;
+                               }
+                               int lo = 0, hi = nact - 1;
+                               while (lo < hi) {
+                                   const int mid = (lo + hi + 1) >> 1;
+                                   if (tile_prefix[mid] <= gbase) {
+                                       lo = mid;
+                                   } else {
+                                       hi = mid - 1;
+                                   }
+                               }
+                               ia = lo;
+                               pt_first = gbase - tile_prefix[ia];
+                           }
                            // Empty grid slots of n_act_max (and a cached expert
                            // that is not resident on this device) retire whole
                            // workgroups before any barrier.
                            if (ia >= n_active[0]) {
                                return;
                            }
-                           const int cb = gid - ia * nblk;
                            const int e = active[ia];
                            const int slot = slot_map[e];
                            if (slot < 0) {
@@ -175,6 +202,8 @@ void moe_tiled_impl(queue & q, const char * bank, size_t slot_stride, const int3
                            if (np <= 0) {
                                return;
                            }
+                           const int pt_last = (tile_prefix != nullptr && tile_n > 0)
+                                                   ? pt_first + 1 : (np + BM - 1) / BM;
 
                            const char * wbase = bank + (size_t)slot * slot_stride;
                            const int tid = (int)it.get_local_id(0);
@@ -186,7 +215,7 @@ void moe_tiled_impl(queue & q, const char * bank, size_t slot_stride, const int3
                            const bool col_ok = (col0 + (size_t)scol) < (size_t)N;
                            const char * wrow = col_ok ? wbase + (col0 + (size_t)scol) * rb : wbase;
 
-                           for (int pt = 0; pt * BM < np; pt++) {
+                           for (int pt = pt_first; pt < pt_last && pt * BM < np; pt++) {
                                const int p0 = pt * BM;
                                if (tid < BM) {
                                    const int p = p0 + tid;
@@ -414,19 +443,23 @@ inline void tiled_dispatch_bm(queue & q, int bm, const char * bank, size_t slot_
                               const int32_t * slot_map, const int32_t * off, const int32_t * pair,
                               const int32_t * active, const int32_t * n_active, int n_act_max,
                               const int8_t * xq, const uint16_t * asa, float * out, int out_stride,
-                              int K, int N, int top_k, const float * gate) {
+                              int K, int N, int top_k, const float * gate,
+                              const int32_t * tile_prefix, int tile_n) {
     switch (bm) {
     case 64:
         moe_tiled_impl<QT, 64, BN>(q, bank, slot_stride, slot_map, off, pair, active, n_active,
-                                   n_act_max, xq, asa, out, out_stride, K, N, top_k, gate);
+                                   n_act_max, xq, asa, out, out_stride, K, N, top_k, gate,
+                                   tile_prefix, tile_n);
         break;
     case 8:
         moe_tiled_impl<QT, 8, BN>(q, bank, slot_stride, slot_map, off, pair, active, n_active,
-                                  n_act_max, xq, asa, out, out_stride, K, N, top_k, gate);
+                                  n_act_max, xq, asa, out, out_stride, K, N, top_k, gate,
+                                  tile_prefix, tile_n);
         break;
     default:
         moe_tiled_impl<QT, 32, BN>(q, bank, slot_stride, slot_map, off, pair, active, n_active,
-                                   n_act_max, xq, asa, out, out_stride, K, N, top_k, gate);
+                                   n_act_max, xq, asa, out, out_stride, K, N, top_k, gate,
+                                   tile_prefix, tile_n);
         break;
     }
 }
@@ -462,7 +495,8 @@ bool moe_tiled_gemm_launch(queue & q, const void * bank, size_t slot_stride,
                            const int32_t * slot_map, const int32_t * off, const int32_t * pair,
                            const int32_t * active, const int32_t * n_active, int n_act_max,
                            const int8_t * xq, const uint16_t * asa, float * out, int out_stride,
-                           int K, int N, int top_k, uint32_t type, const float * gate, int n_pairs_in) {
+                           int K, int N, int top_k, uint32_t type, const float * gate, int n_pairs_in,
+                           const int32_t * tile_prefix, int tile_n) {
     // Q5_K was originally down-only (its qh plane makes every staged value 22%
     // more bytes), but the same BM-row superblock-in-SLM GEMM is ~23% faster
     // than the raw grouped dp4a for the Q5_K gate/up too (measured on the 35B
@@ -565,30 +599,30 @@ bool moe_tiled_gemm_launch(queue & q, const void * bank, size_t slot_stride,
         if (wide) {
             moe_tiled_impl<12, 64, 512>(q, (const char *)bank, slot_stride, slot_map, off, pair,
                                         active, n_active, n_act_max, xq, asa, out, out_stride, K, N,
-                                        top_k, gate);
+                                        top_k, gate, tile_prefix, tile_n);
             return true;
         }
 #endif
         if (bn128) {
             tiled_dispatch_bm<12, 128>(q, bm, (const char *)bank, slot_stride, slot_map, off, pair,
                                        active, n_active, n_act_max, xq, asa, out, out_stride, K, N,
-                                       top_k, gate);
+                                       top_k, gate, tile_prefix, tile_n);
         } else {
             tiled_dispatch_bm<12>(q, bm, (const char *)bank, slot_stride, slot_map, off, pair, active,
-                                  n_active, n_act_max, xq, asa, out, out_stride, K, N, top_k, gate);
+                                  n_active, n_act_max, xq, asa, out, out_stride, K, N, top_k, gate, tile_prefix, tile_n);
         }
     } else if (type == 13) {
         tiled_dispatch_bm<13>(q, bm, (const char *)bank, slot_stride, slot_map, off, pair, active,
-                              n_active, n_act_max, xq, asa, out, out_stride, K, N, top_k, gate);
+                              n_active, n_act_max, xq, asa, out, out_stride, K, N, top_k, gate, tile_prefix, tile_n);
     } else if (type == 14) {
         tiled_dispatch_bm<14>(q, bm, (const char *)bank, slot_stride, slot_map, off, pair, active,
-                              n_active, n_act_max, xq, asa, out, out_stride, K, N, top_k, gate);
+                              n_active, n_act_max, xq, asa, out, out_stride, K, N, top_k, gate, tile_prefix, tile_n);
     } else if (type == 7) {
         tiled_dispatch_bm<7>(q, bm, (const char *)bank, slot_stride, slot_map, off, pair, active,
-                             n_active, n_act_max, xq, asa, out, out_stride, K, N, top_k, gate);
+                             n_active, n_act_max, xq, asa, out, out_stride, K, N, top_k, gate, tile_prefix, tile_n);
     } else {
         tiled_dispatch_bm<8>(q, bm, (const char *)bank, slot_stride, slot_map, off, pair, active,
-                             n_active, n_act_max, xq, asa, out, out_stride, K, N, top_k, gate);
+                             n_active, n_act_max, xq, asa, out, out_stride, K, N, top_k, gate, tile_prefix, tile_n);
     }
     return true;
 }

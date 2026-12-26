@@ -888,10 +888,11 @@ void engine::q4_moe_gate_up(const q4_expert_ctx & c, const q4_moe_plan & p, cons
             ok = true;
         } else if (p.tiled_gu && moe_tiled_gemm_launch(qd, bank->g, bank->sg, smap, A.off, A.pair,
                                                        A.active, A.nact, n_act, A.xq, A.asa, A.h,
-                                                       n_ff_exp, n_embd, n_ff_exp, k, 13, nullptr, np)) {
+                                                       n_ff_exp, n_embd, n_ff_exp, k, 13, nullptr, np,
+                                                       c.tile_prefix, c.tile_n)) {
             ok = moe_tiled_gemm_launch(qd, bank->u, bank->su, smap, A.off, A.pair, A.active, A.nact,
                                        n_act, A.xq, A.asa, A.h, n_ff_exp, n_embd, n_ff_exp, k, 13,
-                                       A.h, np);
+                                       A.h, np, c.tile_prefix, c.tile_n);
         }
     }
     // Raw Q5_K decode gate/up + silu + quantize in one grouped launch: the same
@@ -923,10 +924,10 @@ void engine::q4_moe_gate_up(const q4_expert_ctx & c, const q4_moe_plan & p, cons
         A.xq && A.asa && A.h && moe_tiled_supported(n_embd, n_ff_exp, 12)) {
         if (moe_tiled_gemm_launch(qd, bank->g, bank->sg, smap, A.off, A.pair, A.active, A.nact,
                                   n_act, A.xq, A.asa, A.h, n_ff_exp, n_embd, n_ff_exp, k, 12,
-                                  nullptr, np)) {
+                                  nullptr, np, c.tile_prefix, c.tile_n)) {
             if (moe_tiled_gemm_launch(qd, bank->u, bank->su, smap, A.off, A.pair, A.active, A.nact,
                                       n_act, A.xq, A.asa, A.h, n_ff_exp, n_embd, n_ff_exp, k, 12,
-                                      A.h, np)) {
+                                      A.h, np, c.tile_prefix, c.tile_n)) {
                 ok = true;
             }
         }
@@ -1123,7 +1124,7 @@ bool engine::q4_moe_down(const q4_expert_ctx & c, const q4_moe_plan & p, const i
         moe_tiled_supported(n_ff_exp, n_embd, p.down_type)) {
         okd = moe_tiled_gemm_launch(qd, bank->d, bank->sd, smap, A.off, A.pair, A.active, A.nact,
                                     n_act, A.xq, A.asa, A.acc, n_embd, n_ff_exp, n_embd, 0,
-                                    p.down_type, nullptr, np);
+                                    p.down_type, nullptr, np, c.tile_prefix, c.tile_n);
     }
     if (!okd && p.down_type == 7 && !p.grp_off && np > 0 && n_embd > 0 && (n_ff_exp % 32) == 0) {
         // Q5_1 is one 32-value group per block, not a 256-value
@@ -1213,7 +1214,7 @@ bool engine::q4_moe_down(const q4_expert_ctx & c, const q4_moe_plan & p, const i
             if (!okd) {
                 okd = moe_tiled_gemm_launch(qd, bank->d, bank->sd, smap, A.off, A.pair, A.active, A.nact,
                                             n_act, A.xq, A.asa, A.acc, n_embd, n_ff_exp, n_embd, 0,
-                                            p.down_type, nullptr, np);
+                                            p.down_type, nullptr, np, c.tile_prefix, c.tile_n);
             }
         }
         if (!okd) {

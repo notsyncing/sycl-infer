@@ -54,7 +54,14 @@ bool moe_tiled_gemm_launch(sycl::queue & q, const void * bank, size_t slot_strid
                            // The layer's total pair count (the engine knows it).
                            // Negative = read it from the device (one 4-byte D2H);
                            // passing it removes that drain from the prefill.
-                           int n_pairs = -1);
+                           int n_pairs = -1,
+                           // Optional compact pair-tile schedule: cumulative
+                           // ceil(pairs[active[ia]] / BM) tile counts of length
+                           // n_active+1.  When non-null with tile_n > 0, each
+                           // workgroup handles one (expert, pair tile) instead
+                           // of looping all pair tiles of one expert, balancing
+                           // skewed routed experts across the grid.
+                           const int32_t * tile_prefix = nullptr, int tile_n = 0);
 
 // Declines (returns false) unless it can serve this shape/type: type must be
 // Q4_K (12) for gate/up and Q4_K (12) or Q5_K (13) for down; N % 256 == 0
