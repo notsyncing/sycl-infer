@@ -37,6 +37,15 @@ struct engram_window {
     size_t delta = 0;   // row starts at window+delta (delta < align)
 };
 
+// Static IO policy for the table-backed fetch path.  `autoselect` chooses
+// buffered pread/mmap when the table is known resident at load (full-table RAM
+// tier or a caller-declared prefault) and io_uring+O_DIRECT otherwise.
+enum class engram_io_policy {
+    autoselect = 0,
+    pread = 1,
+    uring = 2,
+};
+
 // Caller-resolved options.  Hash/apply logic and the environment variable
 // names stay in each architecture layer; this struct only carries the shared
 // cache semantics.
@@ -45,7 +54,11 @@ struct engram_options {
     bool prefetch = false;             // opt-in prefetch()
     bool dontneed = true;              // per-row fadvise/madvise DONTNEED after a miss
     bool mlock = false;                // page-lock the RAM tier
-    bool iouring = true;               // batched io_uring+O_DIRECT misses when available
+    engram_io_policy io_policy = engram_io_policy::autoselect;
+    // Caller knows the table is resident in host RAM at load (e.g. the arch
+    // layer prefaulted it): auto policy selects buffered pread/mmap instead of
+    // disk-backed io_uring.
+    bool table_resident_at_load = false;
     bool direct = true;                // O_DIRECT fd for io_uring
     bool clamp_ram = true;             // clamp the RAM budget to 25% of physical RAM
     bool mincore = false;              // skip pread for mmap-resident rows
@@ -83,6 +96,7 @@ struct engram_cache {
 
     bool ready() const { return table_ && head_dim_ > 0 && row_floats_ > 0; }
     bool uring_ready() const { return uring_ok_.load(std::memory_order_acquire) && uring_ != nullptr; }
+    bool using_uring() const;
     bool direct_ready() const { return direct_fd_ >= 0; }
     bool fixed_buffers() const;
     const char * io_mode() const;
@@ -103,7 +117,8 @@ struct engram_cache {
     void prefetch(const int32_t * rows, int n_rows);
 
 private:
-    void setup_uring();
+    bool setup_uring();
+    void select_io_policy();
     void load_unique_rows(const std::vector<int64_t> & rows, float * out, const std::vector<int> & out_slot,
                           size_t out_stride);
     void load_buffered(const std::vector<int64_t> & rows, float * out, const std::vector<int> & out_slot,
@@ -126,12 +141,14 @@ private:
     off_t file_base_ = 0;
     size_t direct_align_ = 4096;
     size_t cap_ = 0;
+    size_t table_rows_ = 0;
     size_t row_floats_ = 0;
     int nthreads_ = 1;
     engram_options options_;
     bool locked_ = false;
     std::unique_ptr<engram_io_uring> uring_;
     std::atomic<bool> uring_ok_{false};
+    std::atomic<bool> active_uring_{false};
     std::mutex io_mu_;
     std::shared_mutex cache_mu_;
     std::vector<int64_t> tag_;

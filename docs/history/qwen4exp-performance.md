@@ -4516,3 +4516,20 @@ Next extensions: arbitrary stage/card count.
   cycle 60.42 -> 46.24 ms, 16-token output identical to baseline; GDN verify
   weight-scale staging via SLM is bit-exact.  PLE overlap (<=0.5-2.5 ms) and
   grouped-int4 (could save ~18% of Q5_K down stream) are low-ROI for now.
+
+### 5.13 Superseded Engram IO opt-in A/B (2026-12-24)
+
+Before static auto selection, `PF_Q4_PLE_IOURING` defaulted off (historical
+parallel pread) and io_uring+O_DIRECT was opt-in.  Old explicit-only A/B
+(one process per cell, GPU lock held; PLE gather = sum of `[q4ple] idx=...`
+lines from `PF_Q4_PLEFAULT=1`, full wall = `[gen] repeat`):
+
+| cell (table state, tokens, repeat) | default pread PLE gather | default wall | `IOURING=1` PLE gather | uring wall |
+|---|---:|---:|---:|---:|
+| 1k, cold shard-4 page cache, 1 decode | 1183.6 ms | 18.437 s | 696.0 ms | 17.929 s |
+| 1k, warm page cache, fresh process | 22.66 ms | 17.121 s | 530.1 ms | 17.672 s |
+| 4k, cold shard-4 page cache, repeat0 (4 decode) | 2792.8 ms | 40.637 s | 1590.4 ms | 39.602 s |
+| 4k, warm row cache, repeat1 (4 decode) | 22.58 ms | 35.478 s | 49.10 ms | 35.488 s |
+
+Replaced by the static auto policy in design 18 §6.4 (auto chooses buffered
+pread when resident-at-load/full RAM, io_uring+O_DIRECT when disk-backed).

@@ -14,6 +14,7 @@
 #include "common/quant.h"
 
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -26,7 +27,26 @@ engram_options q4_ple_engram_options(size_t ram_mb) {
     o.prefetch = si::env::i32("PF_Q4_PLE_PREFETCH", 0) != 0;
     o.dontneed = si::env::i32("PF_Q4_PLE_DONTNEED", ram_mb == 0 ? 1 : 0) != 0;
     o.mlock = false;
-    o.iouring = si::env::i32("PF_Q4_PLE_IOURING", 0) != 0;
+    int uring_override = -1;
+    if (const char * e = si::env::str("PF_Q4_PLE_IOURING")) {
+        uring_override = std::atoi(e) != 0 ? 1 : 0;
+    }
+    int auto_override = -1;
+    if (const char * e = si::env::str("PF_Q4_PLE_IO_AUTO")) {
+        auto_override = std::atoi(e) != 0 ? 1 : 0;
+    }
+    if (uring_override == 0) {
+        o.io_policy = engram_io_policy::pread;
+    } else if (uring_override == 1) {
+        o.io_policy = engram_io_policy::uring;
+    } else if (auto_override == 0) {
+        o.io_policy = engram_io_policy::pread;
+    } else {
+        o.io_policy = engram_io_policy::autoselect;
+    }
+    // PF_Q4_PLE_PREFAULT warms the table into host RAM at startup before the
+    // first gather, so auto policy can select buffered pread.
+    o.table_resident_at_load = si::env::flag("PF_Q4_PLE_PREFAULT");
     o.direct = true;
     o.clamp_ram = false;
     o.mincore = si::env::i32("PF_Q4_PLE_MINCORE", 0) != 0;

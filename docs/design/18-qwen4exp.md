@@ -1117,22 +1117,31 @@ Generic cache options/API: `init(model, wt, head_dim, ram_mb, options)`,
 out_stride_floats = 0)`, `prefetch(rows, n_rows)`.  Direct-mapped installation
 keeps the caller's miss order after unique-miss dedup, so collision owners and
 hit contents match the serial loop; parallel hit copy uses the reentrant
-`par()` pool (no per-gather `std::thread` spawn).
+`par()` pool (no per-gather `std::thread` spawn).  IO selection is static at
+`init`: `engram_options::io_policy` is the tri-state `autoselect | pread | uring`
+and `table_resident_at_load` lets the architecture wrapper declare a known
+resident table (qwen sets it from `PF_Q4_PLE_PREFAULT=1`).  Auto selects
+buffered pread/mmap when `cap_ >= table_rows` (full-table RAM tier) or
+`table_resident_at_load`, else disk-backed io_uring+O_DIRECT with clean
+pread/mmap fallback; there is no runtime mincore/page-cache probe or periodic
+re-probing.  `select_io_policy()` logs the reason, chosen path and actual
+`io_mode()`; `pread=0` keeps mmap precedence over auto/uring.
 
 **Environment mapping (qwen wrapper -> shared options):**
 
 | env | default | shared cache semantics |
 |---|---|---|
-| `PF_Q4_PLE_PREAD` | 1 | buffered parallel pread when the shard fd is resolved; `0` = mmap dequant path |
+| `PF_Q4_PLE_PREAD` | 1 | buffered parallel pread when the shard fd is resolved; `0` = mmap dequant path (takes precedence over auto/uring) |
 | `PF_Q4_PLE_PREFETCH` | 0 | opt-in `prefetch()` before gather; on the direct path it batches reads/installs rows, on the buffered path it issues `posix_fadvise(WILLNEED)` |
 | `PF_Q4_PLE_DONTNEED` | 1 iff `--engram-ram-mb 0`, else 0 | per-row `fadvise`/`madvise(DONTNEED)` after a miss (`POSIX_FADV_RANDOM` is set when the fd is resolved) |
 | `PF_Q4_PLE_MINCORE` | 0 | skip pread for mmap-resident rows (`mincore`, ~80 us `mmap_lock` per miss; off by default) |
 | `PF_Q4_PLE_PARDEQ` | 1 | dequantize in the parallel pread workers; `0` preads raw rows then dequantizes serially in miss order |
 | `PF_Q4_PLE_THREADS` / `PF_Q4_PLE_MAX_THREADS` | 128 / 128 | miss worker jobs, clamped `1..MAX_THREADS` (I/O latency bound; the reentrant pool caps actual threads) |
 | `PF_Q4_PLE_HIT_THREADS` | 8 | parallel hit-copy jobs (clamped `1..16`) once `n_rows >= 512`; `1` keeps serial hits |
-| `PF_Q4_PLE_IOURING` | 0 | opt-in batched io_uring + O_DIRECT on the owning shard fd (depth 128, registered fixed buffers when allowed), with clean pread/mmap fallback; default stays the historical parallel-pread path |
+| `PF_Q4_PLE_IOURING` | unset = auto | explicit `0` forces pread, explicit `1` forces batched io_uring + O_DIRECT (depth 128, registered fixed buffers when allowed, clean pread/mmap fallback); auto picks buffered pread when the table is known resident at load (full-table RAM tier or `PF_Q4_PLE_PREFAULT=1`), else io_uring+O_DIRECT |
+| `PF_Q4_PLE_IO_AUTO` | unset = auto | optional override when `PF_Q4_PLE_IOURING` is unset: `0` disables auto and restores the historical qwen pread default; explicit `IOURING` always wins |
 | `PF_Q4_PLE_HASH` | 0 | stays in `ple.cpp`: FNV/sum over each gathered embedding buffer (`[q4plehash]`) |
-| `PF_Q4_PLE_PREFAULT` | 0 | stays in `forward.cpp`: startup prefault of the mmap table |
+| `PF_Q4_PLE_PREFAULT` | 0 | stays in `forward.cpp`: startup prefault of the mmap table; also marks `table_resident_at_load` so auto selects buffered pread |
 
 The wrapper keeps `clamp_ram=false` (qwen does not clamp the 4 GiB budget to
 25% physical RAM) and `capacity_tag_bytes=4` to preserve the historical
@@ -1146,37 +1155,46 @@ io_uring path all produce the same gathered rows as the default path.
 prefix cache on default, greedy `--temp 0 --top-p 1 --top-k 1`, prompt files
 `prompt_real1k.txt` / `prompt_real3k.txt` rendered with the chat template
 (1436 / 4301 tokens).  `PF_Q4_PLE_HASH=1` shows bit-identical 1k gathers across
-default, `PREAD=0`, `PARDEQ=0`, `MINCORE=1`, `PREFETCH`-off legacy and
-`IOURING=1` (and cap=0): chunk hashes `d650245b033f0343` (n=1024, sum
--56.9295802), `889d0ebd93d0f783` (n=384, -4.92170095), `622f93d7a4307cc3`
-(n=28, 5.28281176).  All 18 4k hash records (cold repeat + warm repeat) match
-between default and `IOURING=1`; output streams (`Based on the provided`) and
-prefill top-5 logits (`27775(17.9152) 2(16.0834) 1919(16.0170) 760(14.7606)
-332(13.5799)`) are identical.  PC-on 4k server cold vs warm: cold
-`cache_n=0 prompt_n=4301 prompt_ms=40094.93`, warm `cache_n=4096 prompt_n=205
-prompt_ms=4839.44`, identical stream and identical prefill logits
-(`27775(17.7091) 2(15.8069) 1919(15.7287) 760(14.4789) 332(13.5304)`; resumed
-suffix PLE hashes n=192 `b261cbb747f26483`, n=13 `31c7c4072fae7cc3` match cold),
-PC exit `hits=1/2 reused=4096 tok captured=4`.
+auto cold (uring), forced pread and forced uring: chunk hashes
+`d650245b033f0343` (n=1024, sum -56.9295802), `889d0ebd93d0f783` (n=384,
+-4.92170095), `622f93d7a4307cc3` (n=28, 5.28281176); output `Based` identical.
+Auto decisions log `reason=disk-backed, chosen=io_uring+O_DIRECT` on cold cells
+(0/512 sampled shard-4 pages resident before, 0/512 after) and
+`reason=table-resident-at-load, chosen=pread` with `PF_Q4_PLE_PREFAULT=1`
+(512/512 sampled pages resident after prefault).  PC-on 4k server with auto cold
+(uring) and `PF_Q4_HEAD_LOGITS=1`: cold request `cache_n=0 prompt_n=4301`,
+warm prefix request `cache_n=4096 prompt_n=205`; both stream
+`Based on the provided` and prefill logits
+`27775(17.9152) 2(16.0834) 1919(16.0170) 760(14.7606) 332(13.5799)` are
+identical (chat template with `enable_thinking=false`); PC exit `hits=1/2
+reused=4096 tok captured=4`.  The same server with `PF_Q4_PLE_PREFAULT=1`
+(auto -> pread) produced the same cold/warm streams and logits, so buffered
+pread and io_uring+O_DIRECT are output-identical on this path.
 
-**Prefill A/B: legacy parallel pread vs io_uring+O_DIRECT (one process per
-cell, GPU lock held, same host load; PLE gather = sum of `[q4ple]
+**Prefill A/B: static auto (current default) vs forced pread / uring (one
+process per cell, GPU lock held, same host load; PLE gather = sum of `[q4ple]
 idx=...` lines from `PF_Q4_PLEFAULT=1`, full wall = `[gen] repeat`):**
 
-| cell (table state, tokens, repeat) | default pread PLE gather | default wall | `IOURING=1` PLE gather | uring wall |
-|---|---:|---:|---:|---:|
-| 1k, cold shard-4 page cache, 1 decode | 1183.6 ms | 18.437 s | 696.0 ms | 17.929 s |
-| 1k, warm page cache, fresh process | 22.66 ms | 17.121 s | 530.1 ms | 17.672 s |
-| 4k, cold shard-4 page cache, repeat0 (4 decode) | 2792.8 ms | 40.637 s | 1590.4 ms | 39.602 s |
-| 4k, warm row cache, repeat1 (4 decode) | 22.58 ms | 35.478 s | 49.10 ms | 35.488 s |
+| cell (table state, tokens, decode) | auto gather | auto wall | forced pread gather | pread wall | forced uring gather | uring wall |
+|---|---:|---:|---:|---:|---:|---:|
+| 1k, cold shard-4 page cache, 1 decode | 711.9 ms | 18.325 s | 1111.3 ms | 18.381 s | 555.4 ms | 17.847 s |
+| 1k, prefault warm, 1 decode | 21.8 ms | 17.659 s | 23.0 ms | 18.247 s | 717.1 ms | 17.885 s |
+| 4k, cold shard-4 page cache, 4 decode | 1648.8 ms | 41.322 s | 1790.9 ms | 39.791 s | 1882.0 ms | 40.248 s |
+| 4k, prefault warm, 4 decode | 40.3 ms | 37.982 s | 41.6 ms | 38.060 s | 1509.5 ms | 39.452 s |
 
-Cold table (page cache dropped via `posix_fadvise(DONTNEED)` on shard 4):
-uring raises PLE gather throughput ~1.7x (1k -0.49 s, 4k -1.20 s) and trims
-full prefill+decode wall by 0.51 s / 1.04 s.  With the table in the OS page
-cache, parallel pread is 23x faster for the 1k cold-process gather (0.53 s
-uring reads bypass page cache) and the full prefill is 0.55 s slower with
-uring.  **Default stays `PF_Q4_PLE_IOURING=0`** (historical pread); the
-io_uring+O_DIRECT path is an opt-in for cold-table / page-cache-evicted runs.
+Cold cells dropped shard-4 page cache via `posix_fadvise(DONTNEED)` and
+sampled 0/512 pages resident before the run; prefault cells read all 512/512
+sampled pages after startup prefault (prefault startup is outside `[gen]
+repeat`).  Auto cold selects io_uring+O_DIRECT, auto warm selects buffered
+pread, and the auto gather matches the corresponding forced path.  Cold 4k
+uring-mode cells showed 1.4-3.4 s gather variance under concurrent host I/O
+load (pread 1.76-1.79 s); representative values above are from a single
+repeat, and even on this run uring beats pread on cold 1k.  With the table
+resident, pread is an order of magnitude faster than O_DIRECT (the direct path
+bypasses page cache) and avoids the ~0.2-1.5 s prefill penalty; hence the auto
+policy selects pread for full-RAM/prefaulted tables and uring for disk-backed
+tables.  The previous explicit-only opt-in A/B table is archived in
+`docs/history/qwen4exp-performance.md`.
 The PLE projection is on the device in prefill; decode uses the exact BF16
 XACT projection (AVX-512 host guard) with the host chunked GEMV fallback; the
 device apply epilogue is a near-tie versus the host path (`PF_Q4_PLE_DEV=0`
@@ -1484,6 +1502,7 @@ meaningful value reads the raw env with a `-1` sentinel.
 | `PF_Q4_SH_REUSE=0` / `PF_Q4_CSR_ACTQ_FUSE=0` / `PF_Q4_DOWN_F32=0` | on | shared-prefill activation reuse, fused CSR+actq, fused down quantize+AP pack |
 | `PF_Q4_HC_NOXN=0`, `PF_Q4_HC_INJCOMB=0`, `PF_Q4_HC_MIXQ=1`, `PF_Q4_HC_PF=0`, `PF_Q4_HC_PF_Q=0`, `PF_Q4_HC_SILUQ=0`, `PF_Q4_INJECT_TOKS=N` | on / on / off(opt-in) / on / on / on / 4 | HC prefill no-xn, inject-combine, opt-in quantized mix, fusion knobs |
 | `PF_Q4_PLE_PREAD=0` / `PF_Q4_PLE_THREADS=N` / `PF_Q4_PLE_HIT_THREADS=N` | on / 128 / 8 | cold-miss parallel pread (`PF_Q4_PLE_MINCORE=1` old filter, `PF_Q4_PLE_PARDEQ=0` serial dequant) and warm-hit parallel gather |
+| `PF_Q4_PLE_IOURING` / `PF_Q4_PLE_IO_AUTO` / `PF_Q4_PLE_PREFAULT=1` | auto / auto / off | auto selects pread when resident (full RAM tier or prefault) else io_uring+O_DIRECT; explicit `IOURING=0/1` forces, `IO_AUTO=0` restores legacy pread, prefault marks resident-at-load |
 
 **Decode, kernels and QSA**
 

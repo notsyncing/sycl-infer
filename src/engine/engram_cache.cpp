@@ -441,8 +441,12 @@ bool engram_cache::fixed_buffers() const {
     return uring_ && uring_->fixed;
 }
 
+bool engram_cache::using_uring() const {
+    return active_uring_.load(std::memory_order_acquire) && uring_ready();
+}
+
 const char * engram_cache::io_mode() const {
-    if (uring_ready()) {
+    if (using_uring()) {
         return "io_uring+O_DIRECT";
     }
     if (fd_ >= 0 && options_.pread) {
@@ -451,13 +455,16 @@ const char * engram_cache::io_mode() const {
     return "mmap";
 }
 
-void engram_cache::setup_uring() {
+bool engram_cache::setup_uring() {
     const char * tag = options_.log_tag ? options_.log_tag : "engram";
     std::string err;
+    if (fd_ < 0 || !options_.pread || !options_.direct) {
+        return false;
+    }
     const int dfd = open_direct_fd(fd_, err);
     if (dfd < 0) {
         si::logf("[%s] engram io: O_DIRECT unavailable (%s); falling back to pread/mmap\n", tag, err.c_str());
-        return;
+        return false;
     }
     struct stat st {};
     size_t align = 4096;
@@ -469,17 +476,17 @@ void engram_cache::setup_uring() {
     if (!u->open_ring(options_.uring_depth, err)) {
         close(dfd);
         si::logf("[%s] engram io: io_uring unavailable (%s); falling back to pread/mmap\n", tag, err.c_str());
-        return;
+        return false;
     }
     if (!u->probe(err)) {
         close(dfd);
         si::logf("[%s] engram io: io_uring probe failed (%s); falling back to pread/mmap\n", tag, err.c_str());
-        return;
+        return false;
     }
     if (!u->alloc_arena(row_bytes_, align, err)) {
         close(dfd);
         si::logf("[%s] engram io: O_DIRECT arena unavailable (%s); falling back to pread/mmap\n", tag, err.c_str());
-        return;
+        return false;
     }
     if (u->register_buffers(err)) {
         si::logf("[%s] engram io: registered %d fixed buffers (%zu B each)\n", tag, u->depth, u->stride);
@@ -492,6 +499,58 @@ void engram_cache::setup_uring() {
     uring_ok_.store(true, std::memory_order_release);
     si::logf("[%s] engram io: io_uring+O_DIRECT batch ready (depth=%d, fixed=%s, align=%zu, stride=%zu)\n", tag,
              uring_->depth, uring_->fixed ? "on" : "off", direct_align_, uring_->stride);
+    return true;
+}
+
+void engram_cache::select_io_policy() {
+    const char * tag = options_.log_tag ? options_.log_tag : "engram";
+    active_uring_.store(false, std::memory_order_release);
+    if (!(fd_ >= 0 && options_.pread)) {
+        if (fd_ < 0) {
+            si::logf("[%s] engram io: table shard fd unavailable; using mmap\n", tag);
+        } else {
+            si::logf("[%s] engram io: pread disabled; using mmap\n", tag);
+        }
+        return;
+    }
+    if (options_.io_policy == engram_io_policy::pread) {
+        si::logf("[%s] engram io: policy=pread, chosen=pread, actual=%s\n", tag, io_mode());
+        return;
+    }
+    if (options_.io_policy == engram_io_policy::uring) {
+        if (!options_.direct) {
+            si::logf("[%s] engram io: policy=uring but O_DIRECT disabled; chosen=pread, actual=%s\n", tag,
+                     io_mode());
+            return;
+        }
+        const bool ok = setup_uring();
+        if (ok) {
+            active_uring_.store(true, std::memory_order_release);
+        }
+        si::logf("[%s] engram io: policy=uring, chosen=%s, actual=%s\n", tag,
+                 ok ? "io_uring+O_DIRECT" : "pread(fallback)", io_mode());
+        return;
+    }
+    // Auto: a full-table RAM tier or a caller-declared prefault means the table
+    // is known host-resident at load, so buffered pread/mmap avoids the O_DIRECT
+    // page-cache bypass; any other table is disk-backed and uses io_uring.
+    const bool full_ram = table_rows_ > 0 && cap_ >= table_rows_;
+    const bool resident = full_ram || options_.table_resident_at_load;
+    if (resident) {
+        si::logf("[%s] engram io auto: reason=%s, chosen=pread, actual=%s\n", tag,
+                 full_ram ? "full-ram-tier" : "table-resident-at-load", io_mode());
+        return;
+    }
+    if (!options_.direct) {
+        si::logf("[%s] engram io auto: reason=disk-backed-no-direct, chosen=pread, actual=%s\n", tag, io_mode());
+        return;
+    }
+    const bool ok = setup_uring();
+    if (ok) {
+        active_uring_.store(true, std::memory_order_release);
+    }
+    si::logf("[%s] engram io auto: reason=disk-backed, chosen=%s, actual=%s\n", tag,
+             ok ? "io_uring+O_DIRECT" : "pread(fallback)", io_mode());
 }
 
 void engram_cache::init(const model & m, const wt & table, int head_dim, size_t ram_mb,
@@ -512,6 +571,7 @@ void engram_cache::init(const model & m, const wt & table, int head_dim, size_t 
     K_ = table.K;
     row_bytes_ = ggml_row_bytes(type_, (uint64_t)K_);
     row_floats_ = (size_t)head_dim_;
+    table_rows_ = table.N > 0 ? (size_t)table.N : 0;
     nthreads_ = std::max(1, options_.threads);
     map_base_ = m.gguf.map_base;
     map_size_ = m.gguf.map_size;
@@ -594,18 +654,7 @@ void engram_cache::init(const model & m, const wt & table, int head_dim, size_t 
     }
     hits_.store(0, std::memory_order_relaxed);
     misses_.store(0, std::memory_order_relaxed);
-
-    if (fd_ >= 0 && options_.pread && options_.iouring && options_.direct) {
-        setup_uring();
-    } else if (fd_ < 0) {
-        si::logf("[%s] engram io: table shard fd unavailable; using mmap\n", tag);
-    } else if (!options_.pread) {
-        si::logf("[%s] engram io: pread disabled; using mmap\n", tag);
-    } else if (!options_.iouring) {
-        si::logf("[%s] engram io: io_uring disabled; using pread/mmap\n", tag);
-    } else if (!options_.direct) {
-        si::logf("[%s] engram io: O_DIRECT disabled; using pread/mmap\n", tag);
-    }
+    select_io_policy();
 
     if (cap_ > 0) {
         si::logf("[%s] engram RAM tier: %zu rows x %d f32 (%.0f MiB), budget=%.0f MiB, io=%s, pread=%s, "
@@ -619,6 +668,7 @@ void engram_cache::init(const model & m, const wt & table, int head_dim, size_t 
 }
 
 void engram_cache::release() {
+    active_uring_.store(false, std::memory_order_release);
     uring_ok_.store(false, std::memory_order_release);
     if (uring_) {
         uring_.reset();
@@ -644,6 +694,7 @@ void engram_cache::release() {
     file_base_ = 0;
     direct_align_ = 4096;
     cap_ = 0;
+    table_rows_ = 0;
     row_floats_ = 0;
     nthreads_ = 1;
     tag_.clear();
@@ -797,7 +848,7 @@ void engram_cache::load_unique_rows(const std::vector<int64_t> & rows, float * o
     if (n == 0) {
         return;
     }
-    if (!uring_ready()) {
+    if (!using_uring()) {
         std::vector<size_t> all(n);
         for (size_t i = 0; i < n; i++) {
             all[i] = i;
@@ -807,7 +858,7 @@ void engram_cache::load_unique_rows(const std::vector<int64_t> & rows, float * o
     }
 
     std::lock_guard<std::mutex> io_lk(io_mu_);
-    if (!uring_ready()) {
+    if (!using_uring()) {
         std::vector<size_t> all(n);
         for (size_t i = 0; i < n; i++) {
             all[i] = i;
@@ -826,7 +877,7 @@ void engram_cache::load_unique_rows(const std::vector<int64_t> & rows, float * o
     size_t pos = 0;
     bool logged_disable = false;
     while (pos < n) {
-        if (!uring_ready()) {
+        if (!using_uring()) {
             fallback.push_back(pos);
             pos++;
             continue;
@@ -848,6 +899,7 @@ void engram_cache::load_unique_rows(const std::vector<int64_t> & rows, float * o
                 logged_disable = true;
             }
             uring_ok_.store(false, std::memory_order_release);
+            active_uring_.store(false, std::memory_order_release);
             for (size_t j = 0; j < count; j++) {
                 fallback.push_back(pos + j);
             }
@@ -878,6 +930,7 @@ void engram_cache::load_unique_rows(const std::vector<int64_t> & rows, float * o
                 logged_disable = true;
             }
             uring_ok_.store(false, std::memory_order_release);
+            active_uring_.store(false, std::memory_order_release);
         }
         pos += count;
     }
@@ -913,7 +966,7 @@ void engram_cache::prefetch(const int32_t * rows, int n_rows) {
     }
     std::vector<int64_t> uniq;
     std::vector<int> src_slot;
-    if (uring_ready() && cap_ > 0) {
+    if (using_uring() && cap_ > 0) {
         const uint32_t mask = (uint32_t)(cap_ - 1);
         std::unordered_map<int64_t, int> seen;
         {
@@ -943,7 +996,7 @@ void engram_cache::prefetch(const int32_t * rows, int n_rows) {
         install_rows(uniq, tmp.data(), src_slot, row_floats_);
         return;
     }
-    if (uring_ready() && cap_ == 0) {
+    if (using_uring() && cap_ == 0) {
         // O_DIRECT bypasses the page cache; there is no RAM tier to install.
         return;
     }

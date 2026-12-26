@@ -18,8 +18,9 @@ struct ds41_engram_cache : engram_cache {
     // A negative override leaves the profile default in place.
     static size_t resolve_ram_mb(size_t profile_default_mb);
     // PF_DS41_ENGRAM_* switches -> shared cache options.  Defaults preserve the
-    // architecture's historical behavior (pread/io_uring/O_DIRECT on, 25% RAM
-    // clamp, 16 worker threads and 128 queue depth).
+    // architecture's historical disk-backed behavior (auto selects io_uring for
+    // the 32 GiB RAM tier on the 126 GiB table; pread/direct/25% RAM clamp, 16
+    // worker threads and 128 queue depth unchanged).
     static ds41_engram_options options_from_env(int nthreads_default = 16);
 
     void init(const model & m, const wt & table, int head_dim, size_t ram_mb, int nthreads = 16) {

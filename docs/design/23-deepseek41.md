@@ -959,7 +959,12 @@ Measured with `PF_GEN_REPEAT=2 PF_PREFIX_CACHE=0`:
   `ready()`, `io_mode()`, `uring_ready()`, `direct_ready()`,
   `fixed_buffers()`, `hits()`, `misses()`, `capacity_rows()`,
   `gather(const int32_t * rows, int n_rows, float * out, int
-  out_stride_floats = 0)` and `prefetch(rows, n_rows)`.  The RAM tier is a
+  out_stride_floats = 0)` and `prefetch(rows, n_rows)`.  IO selection is a
+  static load-time option (`engram_options::io_policy`: `autoselect | pread |
+  uring` plus `table_resident_at_load`): auto chooses buffered pread/mmap when
+  `cap_ >= table_rows` (full-table RAM tier) or the arch wrapper declares a
+  prefaulted table, otherwise disk-backed io_uring+O_DIRECT with clean
+  pread/mmap fallback; there is no runtime mincore/page-cache probe.  The RAM tier is a
   power-of-two direct-mapped `tag(int64)+f32 row` array (slot `row & (cap-1)`,
   minimum 1024 rows); `clamp_ram` clamps the budget to 25% of physical RAM
   (DeepSeek true, qwen false), and `capacity_tag_bytes` preserves the historical
@@ -975,19 +980,25 @@ Measured with `PF_GEN_REPEAT=2 PF_PREFIX_CACHE=0`:
   `n_heads*head_dim == n_embd`).  The cache is read-only and process-wide:
   prefix-cache snapshots only capture per-sequence token history/state, never
   table rows.
-- **DeepSeek wrapper defaults are unchanged.**  `PF_DS41_ENGRAM_MB` overrides
+- **DeepSeek wrapper defaults are unchanged apart from auto IO.**  `PF_DS41_ENGRAM_MB` overrides
   the profile default 32768 MiB (`0` keeps the disk/mmap tier only, negative
   keeps the profile default); allocation clamps to 25% of physical RAM and
   rounds down to a power of two (>=1024 rows).  `PF_DS41_ENGRAM_PREAD=1`,
   `PF_DS41_ENGRAM_PREFETCH=0`, `PF_DS41_ENGRAM_DONTNEED=1`,
-  `PF_DS41_ENGRAM_MLOCK=0`, `PF_DS41_ENGRAM_IOURING=1`,
-  `PF_DS41_ENGRAM_DIRECT=1` and `PF_DS41_ENGRAM_IOURING_DEPTH=128` keep their
-  historical defaults; `PF_DS41_ENGRAM_THREADS` (default 16) is passed to
-  `init(..., nthreads)` and clamped 1..16.  `mlock` is nonfatal (warning) if the kernel/RLIMIT refuses;
-  `DONTNEED=0` keeps buffered pread pages in the page cache; `PREAD=0` selects
-  the mmap path.
-- **Batched io_uring + O_DIRECT miss path (DeepSeek default on; qwen opt-in).**
-  When enabled and an owning-shard fd is resolved, each burst of unique misses
+  `PF_DS41_ENGRAM_MLOCK=0`, `PF_DS41_ENGRAM_DIRECT=1` and
+  `PF_DS41_ENGRAM_IOURING_DEPTH=128` keep their historical defaults;
+  `PF_DS41_ENGRAM_THREADS` (default 16) is passed to `init(..., nthreads)` and
+  clamped 1..16.  `PF_DS41_ENGRAM_IOURING` unset is static auto: the 32 GiB RAM
+  tier is smaller than the 126 GiB Q5_K table, so it resolves to the
+  historical disk-backed io_uring+O_DIRECT path; explicit `=0` forces pread and
+  `=1` forces uring.  `PF_DS41_ENGRAM_IO_AUTO=0` restores the legacy uring
+  default when `IOURING` is unset (`IOURING` explicit wins).  `mlock` is
+  nonfatal (warning) if the kernel/RLIMIT refuses; `DONTNEED=0` keeps buffered
+  pread pages in the page cache; `PREAD=0` selects the mmap path and takes
+  precedence over auto/uring.
+- **Batched io_uring + O_DIRECT miss path (auto-selected for disk-backed
+  tables; DeepSeek default path, qwen cold default).**
+  When selected and an owning-shard fd is resolved, each burst of unique misses
   is submitted as one io_uring batch (depth option) through an O_DIRECT fd
   opened on that shard.  A row is read in an aligned file window (`align >=
   4096` from `st_blksize`, aligned `offset`/`length`, row at `delta`) into
@@ -1006,14 +1017,19 @@ Measured with `PF_GEN_REPEAT=2 PF_PREFIX_CACHE=0`:
   `pread=0` dequantizes from the mmap.  O_DIRECT bypasses the page cache and
   needs no DONTNEED.
 - **Measured A/B (qwen4exp PLE, design 18 §6.4).**  The shared cache is the
-  qwen PLE RAM/disk tier; qwen defaults to the historical parallel-pread
-  behavior (`PF_Q4_PLE_IOURING=0`) because the direct path wins only when the
-  table is not in the OS page cache: cold 1k/4k gathers improved ~1.7x
-  (saving 0.49/1.20 s PLE gather and 0.51/1.04 s full prefill wall), while
-  warm-page-cache pread stayed far faster.  `PF_Q4_PLE_PREFETCH` is opt-in.
-  `tests/engine/test_engram_cache.cpp` pins collisions/dedup/cap0/out_stride/
-  prefetch/pread/mmap/uring fallback/stats/parallel hit; `test_ds41_engram`
-  and `test_cpu_ds41_units` pin DeepSeek behavior.
+  qwen PLE RAM/disk tier; qwen defaults to static auto (`PF_Q4_PLE_IOURING`
+  unset): disk-backed cold table -> io_uring+O_DIRECT, full-RAM or
+  `PF_Q4_PLE_PREFAULT=1` resident-at-load -> buffered pread.  On the 2026-12-26
+  bench-host A/B auto selected uring on cold cells (0/512 sampled pages) and
+  pread on prefault cells (512/512); auto 1k cold gather was 711.9 ms vs
+  forced pread 1111.3 ms, auto warm gather 21.8 ms vs forced uring 717.1 ms;
+  4k cold auto 1648.8 ms vs pread 1790.9 ms, 4k warm auto 40.3 ms vs uring
+  1509.5 ms (shared-host variance noted in design 18).  `PF_Q4_PLE_PREFETCH`
+  is opt-in.  `tests/engine/test_engram_cache.cpp` pins collisions/dedup/cap0/
+  out_stride/prefetch/pread/mmap/uring fallback/stats/parallel hit plus static
+  auto selection (full RAM tier, caller resident flag, explicit overrides,
+  PREAD=0 mmap, O_DIRECT fallback); `test_ds41_engram` and
+  `test_cpu_ds41_units` pin DeepSeek options/defaults and behavior.
 - `PF_DS41_DENSE_Q8=0 PF_DS41_DENSE_Q6=0` restores the old raw dense GEMV for
   A/B; `PF_DS41_DENSE_STORE=0` disables the oneDNN stores entirely.
 - `PF_DS41_IQ2` raw GEMV now covers IQ3_XXS (type 18) and IQ3_S (type 21), with

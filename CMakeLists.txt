@@ -1094,8 +1094,9 @@ si_add_host_test(test_mineru_layout
 # header-only, so this needs no GGUF and no GPU.
 si_add_host_test(test_ds41_pc tests/engine/test_ds41_pc.cpp)
 si_add_test(test_ds41_plan tests/engine/test_ds41_plan.cpp)
-# ds41 Engram cache: option/MB resolution, O_DIRECT window math, io_uring
-# batch path, pread/mmap fallbacks.  gguf.cpp + engram_cache.cpp are SYCL-free.
+# ds41 Engram cache: option/MB resolution, static auto IO selection, O_DIRECT
+# window math, io_uring batch path, pread/mmap fallbacks.  gguf.cpp +
+# engram_cache.cpp are SYCL-free.
 si_add_host_test(test_ds41_engram
     src/engine/engram_cache.cpp
     src/engine/arch/deepseek41/engram_cache.cpp
@@ -1108,8 +1109,9 @@ target_include_directories(test_ds41_engram PRIVATE
     ${CMAKE_SOURCE_DIR}/src/backend/cpu
     ${CMAKE_SOURCE_DIR}/src/backend)
 # Shared Engram/PLE table cache: direct-mapped collisions, dedup, cap=0,
-# out stride, prefetch, pread/mmap and io_uring fallback aggregation, stats and
-# parallel hit copy.  No GPU, no model.
+# out stride, prefetch, static auto IO selection (full RAM / resident flag /
+# explicit overrides / fallbacks), pread/mmap and io_uring fallback aggregation,
+# stats and parallel hit copy.  No GPU, no model.
 si_add_host_test(test_engram_cache
     src/engine/engram_cache.cpp
     src/backend/cpu/kernels/common.cpp

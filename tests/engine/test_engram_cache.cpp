@@ -1,7 +1,8 @@
 // Hermetic tests for the shared Engram/PLE table cache (src/engine/engram_cache):
 // direct-mapped collisions and install order, duplicate dedup, cap=0 disk tier,
-// out stride, prefetch, pread/mmap/io_uring fallbacks, parallel hit copy,
-// worker dequant modes and stats.  No GPU, no model.
+// out stride, prefetch, static auto IO selection (full RAM / resident-at-load /
+// explicit overrides / fallbacks), pread/mmap/io_uring fallbacks, parallel hit
+// copy, worker dequant modes and stats.  No GPU, no model.
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -142,7 +143,7 @@ static void check_rows(const float * out, int n_rows, const std::vector<int32_t>
 static engram_options base_opts() {
     engram_options o;
     o.log_tag = "test";
-    o.iouring = false;
+    o.io_policy = engram_io_policy::pread;
     o.direct = true;
     o.pread = true;
     o.clamp_ram = false;
@@ -174,12 +175,92 @@ int main() {
     CHECK(engram_cache::align_for_block_size(4097) == 8192u, "non-power-of-two block rounds up");
     {
         const engram_options d;
-        CHECK(d.pread && d.iouring && d.direct && d.dontneed && !d.prefetch && !d.mlock && d.clamp_ram,
-              "default options preserve the ds41 path");
+        CHECK(d.pread && d.direct && d.dontneed && !d.prefetch && !d.mlock && d.clamp_ram &&
+                      d.io_policy == engram_io_policy::autoselect && !d.table_resident_at_load,
+              "default options are auto IO with the shared cache defaults");
         const engram_window w = engram_cache::direct_window(176 * 31, 176, 4096);
         CHECK(w.offset == 4096 && w.delta == 1360 && w.length == 4096 && w.offset % 4096 == 0 &&
                       w.length % 4096 == 0,
               "misaligned row gets an aligned O_DIRECT window");
+    }
+
+    // ---- static auto IO policy selection ---------------------------------
+    {
+        // Disk-backed table (RAM tier smaller than the table): auto selects
+        // io_uring+O_DIRECT when available, else pread.
+        engram_options o = base_opts();
+        o.io_policy = engram_io_policy::autoselect;
+        o.table_resident_at_load = false;
+        engram_cache cache;
+        cache.init(m, tab, kHeadDim, 1, o);
+        printf("  auto disk-backed: uring=%d direct=%d mode=%s\n", (int)cache.uring_ready(),
+               (int)cache.direct_ready(), cache.io_mode());
+        if (cache.uring_ready()) {
+            CHECK(cache.direct_ready() && std::strcmp(cache.io_mode(), "io_uring+O_DIRECT") == 0,
+                  "auto disk-backed selects io_uring+O_DIRECT");
+        } else {
+            CHECK(std::strcmp(cache.io_mode(), "pread") == 0, "auto disk-backed falls back to pread");
+        }
+        const std::vector<int32_t> r = {3, 100, -1, 3, 4095};
+        std::vector<float> out(r.size() * kHeadDim);
+        cache.gather(r.data(), (int)r.size(), out.data());
+        check_rows(out.data(), (int)r.size(), r, expected, "auto disk-backed gather");
+
+        // Full-table RAM tier: auto selects buffered pread without setup.
+        o.table_resident_at_load = false;
+        cache.init(m, tab, kHeadDim, 8, o);
+        CHECK(cache.capacity_rows() >= rows, "8 MiB tier covers the 4096-row test table");
+        CHECK(std::strcmp(cache.io_mode(), "pread") == 0 && !cache.uring_ready() && !cache.direct_ready(),
+              "auto full-RAM table selects pread");
+        cache.gather(r.data(), (int)r.size(), out.data());
+        check_rows(out.data(), (int)r.size(), r, expected, "auto full-RAM gather");
+
+        // Caller-declared resident-at-load (e.g. arch prefault) with a small
+        // RAM tier also selects buffered pread and never opens O_DIRECT.
+        o.table_resident_at_load = true;
+        cache.init(m, tab, kHeadDim, 1, o);
+        CHECK(std::strcmp(cache.io_mode(), "pread") == 0 && !cache.uring_ready() && !cache.direct_ready(),
+              "auto table_resident_at_load selects pread");
+        cache.gather(r.data(), (int)r.size(), out.data());
+        check_rows(out.data(), (int)r.size(), r, expected, "auto resident-at-load gather");
+
+        // Explicit uring overrides the resident hint.
+        o.io_policy = engram_io_policy::uring;
+        o.table_resident_at_load = true;
+        cache.init(m, tab, kHeadDim, 1, o);
+        if (cache.uring_ready()) {
+            CHECK(cache.direct_ready() && std::strcmp(cache.io_mode(), "io_uring+O_DIRECT") == 0,
+                  "explicit uring ignores table_resident_at_load");
+        } else {
+            CHECK(std::strcmp(cache.io_mode(), "pread") == 0, "explicit uring failure falls back to pread");
+        }
+        cache.gather(r.data(), (int)r.size(), out.data());
+        check_rows(out.data(), (int)r.size(), r, expected, "explicit uring resident-hint gather");
+
+        // Auto disk-backed with O_DIRECT disabled falls back cleanly to pread.
+        o.io_policy = engram_io_policy::autoselect;
+        o.table_resident_at_load = false;
+        o.direct = false;
+        cache.init(m, tab, kHeadDim, 1, o);
+        CHECK(std::strcmp(cache.io_mode(), "pread") == 0 && !cache.uring_ready() && !cache.direct_ready(),
+              "auto without O_DIRECT falls back to pread");
+        cache.gather(r.data(), (int)r.size(), out.data());
+        check_rows(out.data(), (int)r.size(), r, expected, "auto no-direct fallback gather");
+
+        // Explicit pread=0 keeps mmap for both auto and explicit uring.
+        o = base_opts();
+        o.pread = false;
+        o.io_policy = engram_io_policy::autoselect;
+        o.table_resident_at_load = true;
+        cache.init(m, tab, kHeadDim, 1, o);
+        CHECK(std::strcmp(cache.io_mode(), "mmap") == 0 && !cache.uring_ready() && !cache.direct_ready(),
+              "auto PREAD=0 selects mmap even with resident hint");
+        o.io_policy = engram_io_policy::uring;
+        cache.init(m, tab, kHeadDim, 1, o);
+        CHECK(std::strcmp(cache.io_mode(), "mmap") == 0 && !cache.uring_ready() && !cache.direct_ready(),
+              "explicit uring PREAD=0 keeps legacy mmap");
+        cache.gather(r.data(), (int)r.size(), out.data());
+        check_rows(out.data(), (int)r.size(), r, expected, "auto/uring pread-disabled mmap gather");
     }
 
     // ---- direct-mapped collisions + duplicate dedup + stats ---------------
@@ -291,7 +372,7 @@ int main() {
     // ---- io_uring direct path and its prefetch ---------------------------
     {
         engram_options o = base_opts();
-        o.iouring = true;
+        o.io_policy = engram_io_policy::uring;
         o.direct = true;
         o.prefetch = true;
         engram_cache cache;
@@ -317,7 +398,7 @@ int main() {
     // ---- io_uring unavailable / forced fallbacks -------------------------
     {
         engram_options o = base_opts();
-        o.iouring = true;
+        o.io_policy = engram_io_policy::uring;
         o.direct = false;
         engram_cache cache;
         cache.init(m, tab, kHeadDim, 1, o);
@@ -340,7 +421,7 @@ int main() {
     }
     {
         engram_options o = base_opts();
-        o.iouring = true;
+        o.io_policy = engram_io_policy::uring;
         o.direct = true;
         engram_cache cache;
         cache.init(m_nofd, tab, kHeadDim, 1, o);

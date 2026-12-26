@@ -35,6 +35,7 @@ static void clear_env() {
         "PF_DS41_ENGRAM_MB",       "PF_DS41_ENGRAM_THREADS",      "PF_DS41_ENGRAM_PREAD",
         "PF_DS41_ENGRAM_PREFETCH", "PF_DS41_ENGRAM_DONTNEED",     "PF_DS41_ENGRAM_MLOCK",
         "PF_DS41_ENGRAM_IOURING",  "PF_DS41_ENGRAM_DIRECT",      "PF_DS41_ENGRAM_IOURING_DEPTH",
+        "PF_DS41_ENGRAM_IO_AUTO",
     };
     for (const char * n : names) {
         unsetenv(n);
@@ -151,10 +152,34 @@ int main() {
 
     {
         const ds41_engram_options o = ds41_engram_cache::options_from_env(4);
-        CHECK(o.pread && !o.prefetch && o.dontneed && !o.mlock && o.iouring && o.direct,
-              "defaults: pread/uring/direct on, prefetch/mlock off");
+        CHECK(o.pread && !o.prefetch && o.dontneed && !o.mlock && o.direct &&
+                      o.io_policy == engram_io_policy::autoselect && !o.table_resident_at_load,
+              "defaults: auto IO, pread/direct on, prefetch/mlock off");
         CHECK(o.threads == 4 && o.uring_depth == 128, "default threads and io_uring depth");
     }
+    setenv("PF_DS41_ENGRAM_IOURING", "0", 1);
+    {
+        const ds41_engram_options o = ds41_engram_cache::options_from_env(4);
+        CHECK(o.io_policy == engram_io_policy::pread, "PF_DS41_ENGRAM_IOURING=0 forces pread");
+    }
+    setenv("PF_DS41_ENGRAM_IOURING", "1", 1);
+    {
+        const ds41_engram_options o = ds41_engram_cache::options_from_env(4);
+        CHECK(o.io_policy == engram_io_policy::uring, "PF_DS41_ENGRAM_IOURING=1 forces uring");
+    }
+    unsetenv("PF_DS41_ENGRAM_IOURING");
+    setenv("PF_DS41_ENGRAM_IO_AUTO", "0", 1);
+    {
+        const ds41_engram_options o = ds41_engram_cache::options_from_env(4);
+        CHECK(o.io_policy == engram_io_policy::uring, "PF_DS41_ENGRAM_IO_AUTO=0 keeps the legacy uring default");
+    }
+    setenv("PF_DS41_ENGRAM_IOURING", "0", 1);
+    {
+        const ds41_engram_options o = ds41_engram_cache::options_from_env(4);
+        CHECK(o.io_policy == engram_io_policy::pread, "explicit IOURING beats IO_AUTO");
+    }
+    unsetenv("PF_DS41_ENGRAM_IOURING");
+    unsetenv("PF_DS41_ENGRAM_IO_AUTO");
     setenv("PF_DS41_ENGRAM_PREAD", "0", 1);
     setenv("PF_DS41_ENGRAM_PREFETCH", "1", 1);
     setenv("PF_DS41_ENGRAM_DONTNEED", "0", 1);
@@ -164,7 +189,8 @@ int main() {
     setenv("PF_DS41_ENGRAM_IOURING_DEPTH", "4096", 1);
     {
         const ds41_engram_options o = ds41_engram_cache::options_from_env(64);
-        CHECK(!o.pread && o.prefetch && !o.dontneed && o.mlock && !o.iouring && !o.direct,
+        CHECK(!o.pread && o.prefetch && !o.dontneed && o.mlock && !o.direct &&
+                      o.io_policy == engram_io_policy::pread,
               "env switches parse");
         CHECK(o.threads == 16 && o.uring_depth == 1024, "thread and depth clamps");
     }
@@ -215,6 +241,7 @@ int main() {
     const double cache_budget_mb = 1.0;
     {
         clear_env();
+        setenv("PF_DS41_ENGRAM_IOURING", "1", 1);
         ds41_engram_cache cache;
         cache.init(m, tab, 256, ds41_engram_cache::resolve_ram_mb((size_t)cache_budget_mb), 4);
         CHECK(cache.ready() && cache.capacity_rows() == 1024u, "1 MiB budget clamps to the 1024-row floor");
@@ -255,8 +282,43 @@ int main() {
     }
     clear_env();
 
-    // ---- forced pread / mmap fallbacks ----------------------------------
+    // ---- static auto selection and forced pread / mmap fallbacks ---------
     {
+        // Default auto + a RAM tier that covers the small test table (1024
+        // rows >= 32) resolves to buffered pread, matching the resident tier.
+        clear_env();
+        ds41_engram_cache cache;
+        cache.init(m, tab, 256, 1, 4);
+        CHECK(cache.capacity_rows() >= rows, "1 MiB test tier covers the 32-row table");
+        CHECK(std::strcmp(cache.io_mode(), "pread") == 0 && !cache.uring_ready() && !cache.direct_ready(),
+              "auto full-RAM table selects pread");
+        std::vector<float> out(hit_rows.size() * 256);
+        cache.gather(hit_rows.data(), (int)hit_rows.size(), out.data());
+        check_rows(out.data(), hit_rows, expected, "auto full-RAM gather");
+        cache.release();
+    }
+    {
+        // Default auto + disk tier (cap=0 < rows): io_uring when available,
+        // else pread, i.e. the historical disk-backed behavior.
+        clear_env();
+        setenv("PF_DS41_ENGRAM_MB", "0", 1);
+        ds41_engram_cache cache;
+        cache.init(m, tab, 256, 0, 4);
+        printf("  auto disk-backed: uring=%d direct=%d mode=%s\n", (int)cache.uring_ready(),
+               (int)cache.direct_ready(), cache.io_mode());
+        if (cache.uring_ready()) {
+            CHECK(cache.direct_ready() && std::strcmp(cache.io_mode(), "io_uring+O_DIRECT") == 0,
+                  "auto disk-backed selects io_uring+O_DIRECT");
+        } else {
+            CHECK(std::strcmp(cache.io_mode(), "pread") == 0, "auto disk-backed falls back to pread");
+        }
+        std::vector<float> out(hit_rows.size() * 256);
+        cache.gather(hit_rows.data(), (int)hit_rows.size(), out.data());
+        check_rows(out.data(), hit_rows, expected, "auto disk-backed gather");
+        cache.release();
+    }
+    {
+        clear_env();
         setenv("PF_DS41_ENGRAM_IOURING", "0", 1);
         setenv("PF_DS41_ENGRAM_MB", "1", 1);
         ds41_engram_cache cache;
@@ -289,6 +351,16 @@ int main() {
         std::vector<float> out(hit_rows.size() * 256);
         cache.gather(hit_rows.data(), (int)hit_rows.size(), out.data());
         check_rows(out.data(), hit_rows, expected, "mmap fallback gather");
+        cache.release();
+    }
+    {
+        // PREAD=0 alone (auto policy) keeps the mmap semantics.
+        clear_env();
+        setenv("PF_DS41_ENGRAM_PREAD", "0", 1);
+        ds41_engram_cache cache;
+        cache.init(m, tab, 256, 1, 4);
+        CHECK(!cache.uring_ready() && !cache.direct_ready() && std::strcmp(cache.io_mode(), "mmap") == 0,
+              "auto PREAD=0 keeps mmap");
         cache.release();
     }
     {
