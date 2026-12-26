@@ -1,5 +1,7 @@
 #include "engram_cache.h"
 
+#include "common/env.h"
+
 #include <algorithm>
 #include <climits>
 #include <cerrno>
@@ -7,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <sys/mman.h>
@@ -1115,7 +1118,24 @@ void engram_cache::gather(const int32_t * rows, int n_rows, float * out, int out
         }
     }
     if (!uniq_rows.empty()) {
-        load_unique_rows(uniq_rows, out, uniq_out, stride);
+        static const bool sort_io = si::env::i32("PF_ENGRAM_SORT_IO", 1) != 0;
+        if (sort_io && uniq_rows.size() > 1) {
+            // Read unique table rows in ascending file-offset order; the
+            // destination slots stay in query order so duplicate copies and
+            // the direct-mapped cache install loop keep their exact semantics.
+            std::vector<size_t> ord(uniq_rows.size());
+            std::iota(ord.begin(), ord.end(), (size_t)0);
+            std::sort(ord.begin(), ord.end(), [&](size_t a, size_t b) { return uniq_rows[a] < uniq_rows[b]; });
+            std::vector<int64_t> srows(uniq_rows.size());
+            std::vector<int> sout(uniq_rows.size());
+            for (size_t i = 0; i < ord.size(); i++) {
+                srows[i] = uniq_rows[ord[i]];
+                sout[i] = uniq_out[ord[i]];
+            }
+            load_unique_rows(srows, out, sout, stride);
+        } else {
+            load_unique_rows(uniq_rows, out, uniq_out, stride);
+        }
         for (const auto & d : dups) {
             std::memcpy(out + (size_t)d.first * stride, out + (size_t)d.second * stride, hd * sizeof(float));
         }
