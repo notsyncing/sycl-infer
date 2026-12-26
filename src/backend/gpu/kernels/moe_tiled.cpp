@@ -522,9 +522,13 @@ bool moe_tiled_gemm_launch(queue & q, const void * bank, size_t slot_stride,
     // (SI_MOE_TILED_WIDE).
     // Cached per device (si::dev::for_queue); a live get_info in a launcher is
     // the 3.2 ms-per-launch trap the device-profile refactor removed.
-    // Exact 128-column tile for N=640 Q4_K gate/up (5 blocks, no padded 768
-    // column block); every other shape keeps BN=256.
-    const bool bn128 = (type == 12) && (N % 256 != 0) && (N % 128 == 0);
+    // N=640 Q4_K gate/up defaults to BN=256: the padded third block skips
+    // invalid columns, and the 512-thread workgroup measured slightly faster
+    // than the exact 5-block BN=128 tile on 4k super-chunk prefill (MoE
+    // 15.95-16.07 vs 16.08-16.23 s, four paired runs, bit-identical rows).
+    // PF_MOE_TILED_GU_BN128=1 restores the exact 128-column instantiation.
+    const bool bn128 = (type == 12) && (N % 256 != 0) && (N % 128 == 0)
+                       && SI_ENV_I32("PF_MOE_TILED_GU_BN128", 0) != 0;
     int wg = bn128 ? tile_shape<32, 128>::NT : tile_shape<32, 256>::NT;
     size_t slm_need = bn128 ? (bm == 64   ? tile_shape<64, 128>::slm_bytes
                                : bm == 8  ? tile_shape<8, 128>::slm_bytes

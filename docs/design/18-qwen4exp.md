@@ -423,8 +423,11 @@ batch's expert planes are prefetched on a per-device in-order copy queue
 Q4_K/Q5_K/Q6_K 256-value superblocks and the 32-value group blocks Q5_1/Q8_0,
 and clamps the last BN=256 column block with per-column load/store guards (and
 skips the FMA loop for lanes past N), so N=640 no longer needs a multiple of
-256.  Q4_K N=640 additionally selects an exact BN=128 (5-block) instantiation
-(bit-identical results, measured neutral vs BN=256 with invalid lanes skipped).  On the 3.8 model (gate/up Q4_K K=2560,N=640; down Q5_1/Q8_0 K=640,N=2560)
+256.  Q4_K N=640 defaults to BN=256: the padded third column block skips
+invalid lanes, and its 512-thread workgroup measured 4k super-chunk MoE
+15.95-16.07 s vs 16.08-16.23 s for the exact 5-block BN=128 tile across four
+paired runs (bit-identical rows); `PF_MOE_TILED_GU_BN128=1` restores BN=128.
+On the 3.8 model (gate/up Q4_K K=2560,N=640; down Q5_1/Q8_0 K=640,N=2560)
 raw prefill `q4_moe_gate_up` and `q4_moe_down` route through the tiled BM-row
 GEMM when `p.tiled_gu`/`p.tiled_dn` are set (BM=64 at super-chunk pair
 density), instead of the grouped dp4a gate/up and the per-column-warp Q5_1/Q8_0
@@ -1561,7 +1564,7 @@ meaningful value reads the raw env with a `-1` sentinel.
 |---|---|---|
 | `PF_MOE_Q5_DP4A=0`, `PF_MOE_Q5_DP4A_BM`, `PF_MOE_Q5_DP4A_BN` | profile 1/64/128 on A770 | raw Q5_K prefill gate/up/down DP4A tiled kernel |
 | `PF_MOE_Q6_DP4A=0`, `PF_MOE_Q6_DP4A_BM`, `PF_MOE_Q6_DP4A_BN` | profile 1 / same tiles | raw Q6_K down DP4A tiled kernel |
-| `PF_MOE_U4_FUSE=0`, `PF_Q4_TILED_DN=0`, `PF_MOE_TILED_GU=0` | on | fused u4/cb4 prefill gate+up and tiled-gate/down controls |
+| `PF_MOE_U4_FUSE=0`, `PF_Q4_TILED_DN=0`, `PF_MOE_TILED_GU=0`, `PF_MOE_TILED_GU_BN128=1` | on | fused u4/cb4 prefill gate+up and tiled-gate/down controls; `GU_BN128` restores the exact 128-column N=640 gate/up tile (BN=256 default) |
 | `--mtp N`, `PF_Q4_MTP_DRAFT=1`, `PF_Q4_MTP_DRAFT_FILE=<sidecar>`, `PF_Q4_MTP_K=N` | off / 4 | opt-in model-owned MTP, sidecar selection, override draft count |
 | `PF_Q4_MTP_QSA=1/0`, `PF_Q4_NOQSA=1` | dense <=2048, QSA above | force QSA / dense for an MTP run |
 | `PF_Q4_MTP_GPU_DEV=1`, `PF_Q4_MTP_CACHE=1`, `PF_Q4_MTP_CAP=0` | device 1, cached, dynamic | draft device, cross-request cache, ring ceiling (0 = grow on demand) |
