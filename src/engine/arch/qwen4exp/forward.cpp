@@ -2404,24 +2404,64 @@ void engine::q4_super_moe_layer(int il, int dev, int n_sub, size_t & pf_upb, int
         si::logf("[q4pfs] super n_sub=%d exceeds cached buffers max_sub=%d\n", n_sub, sd.max_sub);
         return;
     }
-    std::vector<int> bstart, bend;
-    {
-        // Double-buffer the bank slots: batch i uses one half, batch i+1's
-        // uploads go to the other half while batch i computes.
-        const int W2 = std::max(1, R / 2);
-        const int cap0 = W2, cap1 = R - W2;
+    const int W2 = std::max(1, R / 2);
+    const int cap0 = W2, cap1 = R - W2;
+    static const bool coalesce_on = si::env::i32("PF_Q4_PF_COALESCE", 1) != 0;
+    std::vector<std::vector<int>> bids;
+    std::vector<int> bbase;
+    if (coalesce_on) {
+        // Adjacent expert ids make each plane (or contiguous run of planes) one
+        // H2D copy: the pinned host mirror and the bank slot range share the
+        // same expert order.  Groups are sized to fit either bank half, then
+        // ordered cold-to-hot by total pair weight so the two hottest batches
+        // still end up mapped in the bank for the following tail/decode.
+        std::vector<int> rem = act;
+        std::sort(rem.begin(), rem.end());
+        std::vector<std::vector<int>> groups;
+        std::vector<long long> gweight;
+        for (int pos = 0; pos < (int)rem.size();) {
+            const int n = std::min(W2, (int)rem.size() - pos);
+            std::vector<int> ids((size_t)n);
+            long long w = 0;
+            for (int j = 0; j < n; j++) {
+                ids[(size_t)j] = rem[(size_t)(pos + j)];
+                w += (long long)freq[(size_t)ids[(size_t)j]];
+            }
+            groups.push_back(std::move(ids));
+            gweight.push_back(w);
+            pos += n;
+        }
+        std::vector<int> gorder(groups.size());
+        for (size_t i = 0; i < gorder.size(); i++) gorder[i] = (int)i;
+        std::stable_sort(gorder.begin(), gorder.end(), [&](int a, int b) {
+            if (gweight[(size_t)a] != gweight[(size_t)b]) return gweight[(size_t)a] < gweight[(size_t)b];
+            return groups[(size_t)a][0] < groups[(size_t)b][0];
+        });
+        bids.reserve(gorder.size());
+        bbase.reserve(gorder.size());
+        int bi = 0;
+        for (int gi : gorder) {
+            bids.push_back(std::move(groups[(size_t)gi]));
+            bbase.push_back((bi & 1) ? W2 : 0);
+            bi++;
+        }
+    } else {
+        // Pre-coalescing order: frequency-sorted active list split over the
+        // two bank halves and uploaded expert by expert (A/B fallback).
         int pos = 0, bi = 0;
         while (pos < (int)act.size()) {
             const int set = bi & 1;
             const int cap = set ? cap1 : cap0;
             const int n = std::min(cap, (int)act.size() - pos);
-            bstart.push_back(pos);
-            bend.push_back(pos + n);
+            std::vector<int> ids((size_t)n);
+            for (int j = 0; j < n; j++) ids[(size_t)j] = act[(size_t)(pos + j)];
+            bids.push_back(std::move(ids));
+            bbase.push_back(set ? W2 : 0);
             pos += n;
             bi++;
         }
     }
-    const size_t nb = bstart.size();
+    const size_t nb = bids.size();
     if (nb == 0) {
         return;
     }
@@ -2431,27 +2471,52 @@ void engine::q4_super_moe_layer(int il, int dev, int n_sub, size_t & pf_upb, int
     int32_t nact_h = 0;
     auto enqueue_upload = [&](size_t bi) -> sycl::event {
         const int set = (int)(bi & 1);
-        const int W2 = std::max(1, R / 2);
-        const int base = set ? W2 : 0;
+        const int base = bbase[bi];
+        const std::vector<int> & ids = bids[bi];
         std::fill(row.begin(), row.end(), -1);
-        for (int j = bstart[bi]; j < bend[bi]; j++) {
-            row[(size_t)act[(size_t)j]] = base + (j - bstart[bi]);
+        for (size_t j = 0; j < ids.size(); j++) {
+            row[(size_t)ids[j]] = base + (int)j;
         }
         size_t upb = 0;
-        for (int j = bstart[bi]; j < bend[bi]; j++) {
-            const int e = act[(size_t)j];
-            const int sl = base + (j - bstart[bi]);
-            q4_upload_async(dev, (char *)bank->g + (size_t)sl * bank->sg, gsrc + (size_t)e * rgb, bank->sg, pin);
-            q4_upload_async(dev, (char *)bank->u + (size_t)sl * bank->su, usrc + (size_t)e * rub, bank->su, pin);
-            q4_upload_async(dev, (char *)bank->d + (size_t)sl * bank->sd, dsrc + (size_t)e * rdb, bank->sd, pin);
-            upb += bank->sg + bank->su + bank->sd;
+        {
+            const bool can_bulk = coalesce_on && pin && bank->sg == rgb && bank->su == rub && bank->sd == rdb;
+            if (can_bulk) {
+                for (size_t j = 0; j < ids.size();) {
+                    size_t run = 1;
+                    while (j + run < ids.size() && ids[j + run] == ids[j + run - 1] + 1) {
+                        run++;
+                    }
+                    const int e0 = ids[j];
+                    const int sl0 = base + (int)j;
+                    q4_upload_async(dev, (char *)bank->g + (size_t)sl0 * bank->sg, gsrc + (size_t)e0 * rgb,
+                                    run * bank->sg, pin);
+                    q4_upload_async(dev, (char *)bank->u + (size_t)sl0 * bank->su, usrc + (size_t)e0 * rub,
+                                    run * bank->su, pin);
+                    q4_upload_async(dev, (char *)bank->d + (size_t)sl0 * bank->sd, dsrc + (size_t)e0 * rdb,
+                                    run * bank->sd, pin);
+                    upb += run * (bank->sg + bank->su + bank->sd);
+                    j += run;
+                }
+            } else {
+                for (size_t j = 0; j < ids.size(); j++) {
+                    const int e = ids[j];
+                    const int sl = base + (int)j;
+                    q4_upload_async(dev, (char *)bank->g + (size_t)sl * bank->sg, gsrc + (size_t)e * rgb,
+                                    bank->sg, pin);
+                    q4_upload_async(dev, (char *)bank->u + (size_t)sl * bank->su, usrc + (size_t)e * rub,
+                                    bank->su, pin);
+                    q4_upload_async(dev, (char *)bank->d + (size_t)sl * bank->sd, dsrc + (size_t)e * rdb,
+                                    bank->sd, pin);
+                    upb += bank->sg + bank->su + bank->sd;
+                }
+            }
+            pf_upb += upb;
         }
-        pf_upb += upb;
         int32_t * smp = set ? bank->sm2 : bank->sm;
         q4_upload_async(dev, smp, row.data(), (size_t)E * sizeof(int32_t), false);
-        const int an = bend[bi] - bstart[bi];
+        const int an = (int)ids.size();
         for (int j = 0; j < an; j++) {
-            active_h[(size_t)j] = act[(size_t)(bstart[bi] + j)];
+            active_h[(size_t)j] = ids[j];
         }
         active_h[(size_t)an] = -1;
         nact_h = an;
@@ -2503,7 +2568,7 @@ void engine::q4_super_moe_layer(int il, int dev, int n_sub, size_t & pf_upb, int
             ectx.np = np;
             ectx.n_tok = len;
             ectx.k = k;
-            ectx.n_act = bend[bi] - bstart[bi];
+            ectx.n_act = (int)bids[bi].size();
             ectx.n_embd = n_embd;
             ectx.n_ff_exp = n_ff_exp;
             ectx.n_expert = E;
@@ -2581,13 +2646,12 @@ void engine::q4_super_moe_layer(int il, int dev, int n_sub, size_t & pf_upb, int
     // disjoint slot ranges, so merge their maps into one for a following
     // decode/tail chunk.  This keeps ~R experts resident per layer, and since
     // the hottest batches are processed last they are the likely next hits.
-    const int W2f = std::max(1, R / 2);
     std::vector<int32_t> final_row((size_t)E, -1);
     for (size_t bi = (nb >= 2 ? nb - 2 : 0); bi < nb; bi++) {
-        const int set = (int)(bi & 1);
-        const int base = set ? W2f : 0;
-        for (int j = bstart[bi]; j < bend[bi]; j++) {
-            final_row[(size_t)act[(size_t)j]] = base + (j - bstart[bi]);
+        const int base = bbase[bi];
+        const std::vector<int> & ids = bids[bi];
+        for (size_t j = 0; j < ids.size(); j++) {
+            final_row[(size_t)ids[j]] = base + (int)j;
         }
     }
     std::memcpy(sm_host, final_row.data(), (size_t)E * sizeof(int32_t));
@@ -2860,7 +2924,6 @@ void engine::q4_super_run(const std::vector<int> & toks, int slot, int n, int st
             q4x_.q4_super_phase_ = 1;
             q4_forward_impl(len < kMaxT ? 1 : 2, len, false, -1, 0, d_info);
         }
-
         if (pftime) {
             t_pre += now_ms_f() - t_l0;
         }

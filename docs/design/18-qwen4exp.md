@@ -339,7 +339,20 @@ prefix scan.  The bank slots are split into two halves so the copy queue
 prefetches batch `b+1` into the other half while batch `b` computes.  Each
 active expert is uploaded once for the whole super-chunk; the final merged
 slot map keeps the two hottest batches resident for a following decode or
-short tail chunk.
+short tail chunk.  Active experts are sorted by id and grouped into adjacent-id
+slabs of at most half the bank slots; each contiguous run of expert ids is one
+H2D copy per plane because the pinned host mirror and the bank slot layout
+share the same per-expert stride and order.  The slabs are ordered cold-to-hot
+by total routed-pair weight so the two hottest slabs are still processed last
+and remain mapped in the bank.  `PF_Q4_PF_COALESCE=0` restores the old
+frequency-sorted per-expert upload A/B.  Back-to-back same-binary A/B runs
+(`PF_PREFIX_CACHE=0` diagnostic) on the 1k prompt (`S=1408`) dropped upload
+calls 52,503 -> 17,124, DMA 9.24-9.30 -> 8.32 s (5.8 -> 6.45 GB/s), MoE
+13.75-14.58 -> 10.14-10.16 s, and wall 17.50-17.83 -> 12.68-12.70 s; on 4k
+(`S=4288`) calls dropped 59,778 -> 14,187, DMA 10.31-10.55 -> 9.07 s
+(5.8-5.9 -> 6.73 GB/s), and MoE was 15.47-15.50 s vs 14.50-18.46 s for the
+old path.  The arithmetic is unchanged because each routed pair writes its own
+accumulator row and its expert tile computation does not depend on batch order.
 
 The down-channel `quant_h` uses the compact active-pair grid (optional
 `off/pair/active` arguments to `moe_actq_launch`: one warp per active expert
@@ -1495,6 +1508,7 @@ meaningful value reads the raw env with a `-1` sentinel.
 | `PF_Q4_PP=0/1` (unset auto) / `PF_Q4_PP_CHUNK=N` | auto / 1024 | two-stage PP pipeline (unset auto when gates pass; 0 serial; 1 force; 512 only PC off) |
 | `PF_Q4_PF_SUPER=N` | 0 (off) | experimental layer-major super-chunk up to N tokens (partial-bank 3.8 geometry; PC-on captures 1024-grid checkpoints) |
 | `PF_Q4_PF_SUPER_SACC=0` | 1 | A/B only: old per-batch shared-acc zero+reduce instead of the lazy per-chunk accumulator |
+| `PF_Q4_PF_COALESCE=0` | 1 | A/B only: old frequency-sorted per-expert super-chunk uploads instead of adjacent-id slabs with coalesced plane copies |
 | `PF_Q4_PF_SACC_FUSED=0` | 1 | A/B only: separate routed-only reduce + `moe_gate_add_launch` instead of the fused sgate/shared reduce |
 | `PF_Q4_PF_TIME=1` | off | diagnostic: per-super-chunk host phase timing (pre/moe/post) |
 | `PF_Q4_HEAD_LOGITS=1` | off | diagnostic: print top-5 prefill head logits (near-tie/margin checks) |
