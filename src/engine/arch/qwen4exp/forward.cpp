@@ -7119,7 +7119,16 @@ void engine::q4_forward_impl(int mode, int n_tok, bool with_head, int pp_stage, 
             // (token,expert) pair, np = n*top_k): same weight union, no tile
             // padding.  `dec` otherwise only picks the expert kernels.
             // Resolved once per layer; the dispatch below reads the plan.
-            const bool dec = (mode == 0) || q4x_.q4_verify_on_;
+            // Batched decode (n_tok >= 20): the prefill-shaped grouped expert
+            // path reads each expert's weights once for all of its pairs and
+            // beats the per-pair decode kernels at this density (measured N=20
+            // +2%, N=24 +5%, N=28 +11%, N=32 +20% aggregate with the KT16 nat
+            // dense GEMM; PASSES test_q4_concurrent margins at 32 rows).
+            // PF_Q4_DEC_MROW_MIN overrides the row threshold for A/B (0 or 33
+            // restores the decode-shaped expert kernels for every batch).
+            static const int dec_mrow_min = si::env::i32("PF_Q4_DEC_MROW_MIN", 20);
+            const bool dec = ((mode == 0) && !(dec_mrow_min > 0 && n_tok >= dec_mrow_min))
+                             || q4x_.q4_verify_on_;
             const q4_moe_plan moe_plan = q4_resolve_moe_plan(dec, L.moe, *bank, qd);
             q4_expert_ctx ectx;
             ectx.q = &qd;

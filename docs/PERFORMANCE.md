@@ -550,20 +550,35 @@ table and server concurrency/MTP/PC rows are in
 N*64 / decode wall`; `prefill_aggregate = N*512 / sum row prefill`), so these are direct-engine
 cells, not server queue-overlap cells; the fixed 32-slot pool keeps down-i8 at 9 layers.  Old
 server table (128 gen tokens, per-N slot pools, 92/140/190/204 agg) is archived in history.
+Measured 2026-12-27, AOT Release `acm-g10`, commit `e6078c3` + batched-decode working tree
+(paired base/final binaries in one session; the superseded §5.2 table is in
+[history/qwen4exp-performance.md](history/qwen4exp-performance.md)).
 
 | N | prefill agg tok/s | prefill / stream | decode agg tok/s | decode / stream | derived total wall s |
 |---:|---:|---:|---:|---:|---:|
-| 1 | 2084.71 | 2084.71 | 56.03 | 56.03 | 1.388 |
-| 2 | 2099.11 | 1049.56 | 55.17 | 27.58 | 2.808 |
-| 4 | 2084.87 | 521.22 | **89.58** | 22.39 | 3.840 |
-| 8 | 2089.33 | 261.17 | **132.86** | 16.61 | 5.814 |
-| 16 | 2086.70 | 130.42 | **173.27** | 10.83 | 9.836 |
-| 32 | 2089.07 | 65.28 | **179.86** | 5.62 | 19.229 |
+| 1 | 2133.62 | 2133.62 | 56.66 | 56.66 | 1.369 |
+| 2 | 2134.47 | 1067.23 | 55.40 | 27.70 | 2.790 |
+| 4 | 2140.72 | 535.18 | **90.48** | 22.62 | 3.786 |
+| 8 | 2138.88 | 267.36 | **133.03** | 16.63 | 5.764 |
+| 16 | 2141.68 | 133.85 | **173.96** | 10.87 | 9.712 |
+| 32 | 2142.08 | 66.94 | **214.07** | 6.69 | 17.216 |
 
 N=1/2 stay on the one-row recorded graph (`min_decode_batch=3`, so N=2 decode aggregate ~55 is
-serial); N>=3 batch rows in one direct forward: aggregate decode 89.6/132.9/173.3/179.9 tok/s at
-N=4/8/16/32 vs ~56 serialized.  Serial prefill aggregate stays ~2085 tok/s across N; steady
+serial); N>=3 batch rows in one direct forward: aggregate decode 90.5/133.0/174.0/214.1 tok/s at
+N=4/8/16/32 vs ~57 serialized.  Serial prefill aggregate stays ~2140 tok/s across N; steady
 state N=32 is higher than the aggregate (ramp-up rows decode 1-row while others prefill).
+Batched-decode A/B (paired base -> final): N=20 182.7 -> 186.7 (+2.2%), N=24 190.9 -> 201.1
+(+5.3%), N=28 172.4 -> 202.2 (+17.3%), N=32 179.7 -> 214.1 (+19.1% cold; 179.9 -> 213.8 warm);
+N=1/4/8/16 and prefill aggregate unchanged within noise.  N=32 step 178.0 -> 149.5 ms.
+Two changes: `nat_gemm_big` uses KT=16 for M>=28 (bit-identical: M=32 unit test max|diff|=0;
+M=28 172.4 -> 191.2 alone) and batched decode `n_tok>=20` routes routed experts through the
+prefill-shaped grouped path (each expert's weight read once per tile; `PF_Q4_DEC_MROW_MIN=20`
+default, 0/33 restores per-pair decode kernels).  `test_q4_concurrent` 8/20/32 rows passes
+(32-row worst flip margin 1.416 < 2, KL<=0.243); `test_sched` (incl. decode batch of 20 rows)
+and `test_decode_vs_prefill` on 35B (8/8 lengths) pass.  Rejected: forcing oneDNN int8 dense at
+M=28/32 (`PF_Q4_NAT_MAX_M=24`) reached 202.9 tok/s at N=32 but flipped a confident row (margin
+2.047 >= 2) in `test_q4_concurrent`; routing 16-row HC through the verify M-row kernels
+(M=16 exists) was slower to pass for the same confident flip (2.047) and was reverted.
 
 ### 5.3 Decode drafter off/on (MTP, PC on)
 

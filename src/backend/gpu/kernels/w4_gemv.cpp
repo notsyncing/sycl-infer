@@ -3345,11 +3345,14 @@ static void nat_gemm_big(queue & q, const uint8_t * w0, const uint8_t * w1, cons
                          const uint32_t * bit_lut, const int8_t * axe, const int8_t * axo, const int8_t * axg,
                          const uint16_t * asa, const float * xs, float * out, int out_stride, const float * residual,
                          float alpha, int M, int K, int N) {
+// KT=16 for the 28/32-row decode tiles: the 32-group activation tile at
+// M>=28 (32 KiB SLM) drops occupancy; halving KT lets two work-groups stay
+// resident and measured N=28 172.0 -> 191.2, N=32 180.1 -> 192.3 tok/s
+// aggregate (N<=24 unchanged).  The lane->group assignment and per-lane
+// accumulation order are identical, so the output is bit-identical to KT=32.
 #define NAT_MBIG(mm)                                                                                             \
-    nat_gemm_impl<FMT, mm, 1, 32, SG, 1, NAT_TX, 0, 1, 0, 1, 1, 0, 0, APAD_BASE>(q, w0, w1, w8, scale, off, lut16, \
-                                                                                     bit_lut, axe, axo, axg, asa, xs, \
-                                                                                     out, out_stride, residual,        \
-                                                                                     alpha, K, N)
+    nat_gemm_impl<FMT, mm, 1, (mm >= 28 ? 16 : 32), SG, 1, NAT_TX, 0, 1, 0, 1, 1, 0, 0, APAD_BASE>(                \
+            q, w0, w1, w8, scale, off, lut16, bit_lut, axe, axo, axg, asa, xs, out, out_stride, residual, alpha, K, N)
     switch (M) {
     case 14: NAT_MBIG(14); return;
     case 16: NAT_MBIG(16); return;

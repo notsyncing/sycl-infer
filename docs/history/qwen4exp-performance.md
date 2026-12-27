@@ -4798,3 +4798,24 @@ Explored and rejected: l16 q.k-precomputed reorder (`out = (g q.S + (q.k)
 del) * scale`; state bit-exact but rec 21 -> 29-39 ms/stage from register
 pressure/codegen); the original DPAS prep without the rewrite (0.82 ms/layer
 made prep+core no faster than l16 in this tree).
+
+<a id="batch-dec-27"></a>
+## 8. Superseded qwen4exp §5.2 concurrency table (before 2026-12-27 batched-decode change)
+
+_Historical snapshot — superseded; not current documentation._  Conditions: 2x Arc A770,
+AOT Release `acm-g10`, PC on, direct-engine `bench` command, 512-token distinct prompts.
+Replaced by the 2026-12-27 table in [docs/PERFORMANCE.md](../PERFORMANCE.md) §5.2.
+
+| N | prefill agg tok/s | prefill / stream | decode agg tok/s | decode / stream | derived total wall s |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 2084.71 | 2084.71 | 56.03 | 56.03 | 1.388 |
+| 2 | 2099.11 | 1049.56 | 55.17 | 27.58 | 2.808 |
+| 4 | 2084.87 | 521.22 | 89.58 | 22.39 | 3.840 |
+| 8 | 2089.33 | 261.17 | 132.86 | 16.61 | 5.814 |
+| 16 | 2086.70 | 130.42 | 173.27 | 10.83 | 9.836 |
+| 32 | 2089.07 | 65.28 | 179.86 | 5.62 | 19.229 |
+
+Also superseded on 2026-12-27: forcing oneDNN int8 dense at M=28/32 reached 202.9 tok/s at N=32
+but failed `test_q4_concurrent` (32-row worst flip margin 2.047 >= 2); routing 16-row HC through
+the M=16 verify kernels measured 179.0/181.2 tok/s at N=16 but failed the same 16-row margin
+(2.047) and was reverted.

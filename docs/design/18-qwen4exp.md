@@ -143,7 +143,7 @@ the resolved profile; `test_model_profile` pins it.
 | `vision` | `qwen3vl` (the `qwen3vl_merger` mmproj) |
 | `residual` | hyper-connections, 4 streams, `low_rank = 0` wildcard (loader fills 320 or 256) |
 | `extras` | PLE on; QSA on, top 2048, pool 4, indexer 4 x 128 |
-| `policy.max_decode_rows` / `min_decode_batch` | **0** (engine ceiling `kMaxB`) / **3** — N=1/2 stay on the one-row recorded graph; N>=3 use one multi-row direct forward. PC-on N=4/8/16/32 aggregate tg 92/140/190/204 tok/s vs ~57 serialized (N=8 same-binary serialized 56 tok/s; 2.06x wall/2.49x tg) |
+| `policy.max_decode_rows` / `min_decode_batch` | **0** (engine ceiling `kMaxB`) / **3** — N=1/2 stay on the one-row recorded graph; N>=3 use one multi-row direct forward. PC-on N=4/8/16/32 aggregate tg 90.5/133.0/174.0/214.1 tok/s (2026-12-27 bench) vs ~57 serialized; N>=20 routes routed experts through the prefill-shaped grouped path (`PF_Q4_DEC_MROW_MIN=20`), and `nat_gemm_big` uses KT=16 at M>=28 |
 | `policy.prefill` / `prefill_chunk` | `whole_prompt` / internal 1024-token chunk (`kMaxB*kMaxT`); `prefill_attn_splits = 2` caps dense prefill partials |
 | `policy.prefix_cache` | **true** — checkpoints carry GDN/conv state plus PLE history and QSA pool/ring |
 | `policy.auto_layer_map` / `auto_layer_map_one_gpu` | true / false; `md_split_tiers` = 35B 17/40 layers on gpu.0, 104 GiB even; `md_splits = true` |

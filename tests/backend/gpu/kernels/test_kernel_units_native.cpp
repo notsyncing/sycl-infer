@@ -942,7 +942,45 @@ static void test_nat_big_all(queue & q) {
         if (!ok) {
             fail("nat_big fmt3 M=16", "declined");
         } else {
-            std::printf("nat_big fmt3 M=16 hash=%016llx\n", (unsigned long long)f32_hash(dump()));
+            const std::vector<float> g16 = dump();
+            std::printf("nat_big fmt3 M=16 hash=%016llx\n", (unsigned long long)f32_hash(g16));
+            // M=32 selects KT=16 in nat_gemm_big; duplicated rows must match the
+            // M=16 output row for row (same lane/group mapping and accumulation
+            // order, only the SLM tile size changed).
+            std::vector<int8_t> axg32(axg.size() * 2);
+            std::vector<uint16_t> asa32(asa.size() * 2);
+            std::vector<float> xs32(xs.size() * 2);
+            for (int rep = 0; rep < 2; rep++) {
+                std::memcpy(axg32.data() + axg.size() * (size_t)rep, axg.data(), axg.size());
+                std::memcpy(asa32.data() + asa.size() * (size_t)rep, asa.data(), asa.size() * sizeof(uint16_t));
+                std::memcpy(xs32.data() + xs.size() * (size_t)rep, xs.data(), xs.size() * sizeof(float));
+            }
+            int8_t * d_axg32 = dev<int8_t>(q, axg32.size());
+            uint16_t * d_asa32 = dev<uint16_t>(q, asa32.size());
+            float * d_xs32 = dev<float>(q, xs32.size());
+            float * d_out32 = dev<float>(q, (size_t)(2 * M) * N);
+            up(q, d_axg32, axg32);
+            up(q, d_asa32, asa32);
+            up(q, d_xs32, xs32);
+            const bool ok32 =
+                    nat_gemm_launch(q, 3, nullptr, nullptr, d_w, d_wsc, nullptr, nullptr, nullptr, nullptr, nullptr,
+                                    d_axg32, d_asa32, d_xs32, d_out32, N, nullptr, 1.f, 2 * M, K, N);
+            if (!ok32) {
+                fail("nat_big fmt3 M=32", "declined");
+            } else {
+                std::vector<float> got32((size_t)(2 * M) * N);
+                dn(q, got32, d_out32);
+                std::vector<float> exp32((size_t)(2 * M) * N);
+                for (int rep = 0; rep < 2; rep++) {
+                    std::memcpy(exp32.data() + (size_t)rep * (size_t)M * (size_t)N, g16.data(),
+                                g16.size() * sizeof(float));
+                }
+                check_f32("nat_big fmt3 M=32", got32, exp32, 1e-5, 1e-3);
+            }
+            free(d_axg32, q);
+            free(d_asa32, q);
+            free(d_xs32, q);
+            free(d_out32, q);
         }
         free(d_w, q); free(d_wsc, q);
     }
