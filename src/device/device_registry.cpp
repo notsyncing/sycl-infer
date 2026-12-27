@@ -70,6 +70,11 @@ const profile & unknown_profile() {
         // attention variant) are not measured on an unknown card.
         u.decode.gdn_pf_shared = 0;
         u.decode.attn_g8_pf = 0;
+        // A770-measured QSA sparse defaults (i8 query-quantized dp4a K dot and
+        // the 32-pool score tile); an unmeasured card keeps the exact i8 path
+        // and the conservative 64-pool f32 tile.
+        u.attn.qsa_i8_dp4a = 0;
+        u.attn.qsa_score_p = 64;
         // MTP-verify M-row fast paths are measured on the A770 geometry only;
         // an unmeasured card keeps the generic nat_gemm/oneDNN route.
         u.shape.vfy_shared_gu_nc = 0;
