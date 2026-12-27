@@ -287,12 +287,13 @@ static const profile arc_a770 = {
         // 64-WG persistent GDN conv GEMV.
         .gemv_persist_wgs = 32,
         .gdn_conv_persist_wgs = 128,
-        // Round-12 cooperative HC sublayer (measured on the A770; see
-        // docs/PERFORMANCE.md §18): one 32x1024 persistent kernel per HC
-        // sublayer, including combine+norm+quant.  Bit-identical, time
-        // neutral (d512 direct 17.9/18.0 both; graph 17.4/17.8 vs 17.5/17.8),
-        // cuts HC launches 240 -> ~86 per token.
-        .hc_coop = 1,
+        // Round-12 cooperative HC sublayer (one 32x1024 persistent kernel per
+        // HC sublayer, including combine+norm+quant).  Bit-identical to the
+        // multi-launch stream, but the grid-barrier phases cost more than the
+        // launch savings once the decode graph replays it: paired A/B measured
+        // ~0.1 ms/token faster with `.hc_coop=0` at 512 (17.49 -> 17.40 ms) and
+        // ~0.05 ms at 4k; `PF_Q4_HC_COOP=1` restores the cooperative kernel.
+        .hc_coop = 0,
         .hc_coop_combine = 1,
         // Round-12 GDN decode mega-kernel (bit-exact 35B-geometry launch
         // fusion, 3 -> 1 with a resident 64 x 1024 grid barrier).  Measured

@@ -601,9 +601,12 @@ reduction-order changes.  Current defaults:
   `shape.hc_coop_wgs=32`) fuses combine+norm+quant, down+silu and
   up+mix+inject into one persistent 32x1024 grid with device-scope barriers
   for 77/80 sublayers on the 35B (bit-identical, launch count 240 -> ~86,
-  time neutral, per-sublayer barrier slots graph-safe).  `PF_Q4_FUSE_HCD`
-  (combine+down) remains default off; `PF_Q4_HCFUSE=0` restores the legacy
-  multi-launch HC path.
+  per-sublayer barrier slots graph-safe).  It is opt-in on the A770
+  (`decode.hc_coop=0` default): with the decode graph replaying the launches,
+  its grid-barrier phases measured ~0.1 ms/token slower at 512 and ~0.05 ms at
+  4k than the separate kernel stream (`PF_Q4_HC_COOP=1` restores it).
+  `PF_Q4_FUSE_HCD` (combine+down) remains default off; `PF_Q4_HCFUSE=0`
+  restores the legacy multi-launch HC path.
 * **GDN.** The decode qkv+gate+beta/alpha grouped-int8 GEMV folds the causal
   conv + 3-tap window shift and coefficient precompute into the QKV row
   epilogue (`decode.gdn_conv_gemv_fuse`, `decode.gdn_precomp`,
