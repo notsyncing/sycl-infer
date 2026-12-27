@@ -507,23 +507,27 @@ The model's maximum context is 1M (i4 KV); the sweep stops at 128k because a
 ### 5.1 Context depth, one stream (PC on, latest bench)
 
 Conditions: 2x Intel Arc A770 16 GB, AOT Release `acm-g10`, oneAPI 2026.2, oneDNN 2026.1,
-main `5556a78` + profile/kernel working tree (A770 `attn.qsa_i8_dp4a=1`, `attn.qsa_score_p=32`),
-model `Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf`, layer map
-`0-19:gpu.0,20-39:gpu.1`, `--max-slots 1 --engram-ram-mb 65536`, PC on, greedy; measured
-2026-12-27 with `sycl-infer bench --json --pp 512 --tg 128 --depths D --reps 2 --warmup 1
---prefix-cache on` (64k/128k `--reps 1`; 512 used `--ctx 1024`, others bench-auto ctx; one
-process per depth). Prompt = D-128 from the bench's fixed 27-text filler; cold uses a unique
+main `5556a78` + profile/kernel working tree (A770 `attn.qsa_i8_dp4a=1`, `attn.qsa_score_p=32`)
+and GDN DPAS prefill default (`PF_GDN_DPAS=1`), model
+`Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf`, layer map
+`0-19:gpu.0,20-39:gpu.1`, `--max-slots 1 --engram-ram-mb 65536`, PC on, greedy; 4k/16k/64k
+measured 2026-12-27 with `sycl-infer bench --json --pp 512 --tg 128 --depths D --reps 2
+--warmup 1 --prefix-cache on` (64k/128k `--reps 1`; 512 is unchanged from the QSA-only run). Prompt = D-128 from the bench's fixed 27-text filler; cold uses a unique
 nonce, warm primes the same prompt, and `--warmup 1` absorbs bank calibration (old table
 included first-bank calibration and server scheduling). `pp`/`tg` are tok/s; ms/token shown
-secondary.
+secondary. GDN DPAS prefill A/B (paired baseline `PF_GDN_DPAS=0` vs default): 4k cold prefill
+3780.7 -> 3854.0 (+1.9%); 16k 3695.6 -> 3753.4 (+1.6%); 64k 3473.2 -> 3507.1 (+1.0%); tg
+unchanged within noise. The 4k row above is a later default-on confirmation run (3865.0 cold /
+10121.9 warm); the paired A/B and GDN breakdown are in
+[history/qwen4exp-performance.md](history/qwen4exp-performance.md).
 
 | ctx | prompt tok | KV | down-i8 | cold pp tok/s (wall) | warm cached / suffix | warm pp eff / suffix | cold tg | warm tg |
 |---:|---:|---:|:--:|---:|---|---:|---:|---:|
 | 512 | 384 | f16 | 17 | **1830.0** (0.210 s) | 0 / 384 (no state) | 1849.4 / 1849.4 (0.208 s) | **57.02** | **57.12** |
-| 4 096 | 3 968 | f16 | 17 | **3743.3** (1.060 s) | 3 072 / 896 | **9683.5** / 2186.6 (0.410 s) | **51.30** | **51.42** |
-| 16 384 | 16 256 | f16 | 17 | **3667.1** (4.433 s) | 15 360 / 896 | **31575.4** / 1740.4 (0.515 s) | **50.52** | **50.93** |
-| 65 536 | 65 408 | f16 | 13 | **3443.5** (18.995 s) | 64 512 / 896 | **113389.7** / 1553.3 (0.577 s) | **49.85** | **50.16** |
-| 131 072 | 130 944 | i8 | 11 | **3165.5** (41.366 s) | 130 048 / 896 | **200282.5** / 1370.5 (0.654 s) | **48.52** | **48.88** |
+| 4 096 | 3 968 | f16 | 17 | **3865.0** (1.027 s) | 3 072 / 896 | **10121.9** / 2285.7 (0.392 s) | **51.16** | **51.14** |
+| 16 384 | 16 256 | f16 | 17 | **3753.4** (4.331 s) | 15 360 / 896 | **32127.4** / 1770.7 (0.506 s) | **50.52** | **50.71** |
+| 65 536 | 65 408 | f16 | 13 | **3507.1** (18.650 s) | 64 512 / 896 | **115281.9** / 1580.2 (0.567 s) | **49.70** | **50.10** |
+| 131 072 | 130 944 | i8 | 11 | **3236.9** (40.453 s) | 130 048 / 896 | **203600.5** / 1393.2 (0.643 s) | **48.66** | **49.04** |
 
 `pp` is prompt tokens / prefill wall; `tg` is the best of the `--tg 128` decode steps including
 per-step sync, logit fetch and host argmax; 64k/128k are single rep (`reps 1`).  The 128k i8
@@ -590,10 +594,10 @@ Same bench 128k cell (ctx 131072, i8 KV, PC on, down-i8 11, prompt 130,944 token
 
 | arm | request | prefill+decode s | prefill ms | pp tok/s | cached tokens | tg tok/s |
 |---:|---|---:|---:|---:|---:|---:|
-| PC on | cold | 44.004 | 41 366.0 | **3165.5** | 0 (8 captured states) | 48.52 |
-| PC on | warm hit | 3.273 | **654.1** | **200 283** (eff; suffix 1370.5) | **130 048 / 130 944** (99.32%) | 48.88 |
+| PC on | cold | 43.083 | 40 453.1 | **3236.9** | 0 (8 captured states) | 48.66 |
+| PC on | warm hit | 3.253 | **643.1** | **203 601** (eff; suffix 1393.2) | **130 048 / 130 944** (99.32%) | 49.04 |
 
-The warm hit replaces a 41.4 s full recompute with a 0.654 s suffix prefill (896 uncached
+The warm hit replaces a 40.5 s full recompute with a 0.643 s suffix prefill (896 uncached
 tokens); PC-on cold vs warm logits/stream parity is covered by `test_q4_pp`/prefix-cache tests
 (old byte-identical 128k server cell and PC-off diagnostic archived in history).  Checkpoint
 mechanism is unchanged: resume only at the 1024-token chunk grid, state blob 112.2 MB per

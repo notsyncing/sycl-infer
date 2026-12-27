@@ -5,12 +5,15 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <sycl/ext/intel/esimd.hpp>
 #include "common/env.h"
 
 namespace si {
 
 using namespace sycl;
 using namespace si::kd;
+namespace esimd = sycl::ext::intel::esimd;
+namespace xmx = sycl::ext::intel::esimd::xmx;
 
 // ---------------------------------------------------------------------------
 // GDN recurrence.  One warp owns C adjacent state rows (cols) of one head: the
@@ -1494,11 +1497,584 @@ void gdn_head_launch(queue & q, const float * qkv_raw, float * conv_state, int c
     }
 }
 
+struct gdn_dpas_wg_kernel {
+    const float * state_in;
+    const float * conv_out;
+    float * state_out;
+    float * attn_out;
+    const uint32_t * b1;
+    const uint32_t * b2;
+    const uint32_t * lmat;
+    const float * meta;
+    const step_info * info;
+    pc_snap snap;
+    int nh, nkh, conv_dim, T, nch, n_chunks;
+    float scale;
+    void operator()(nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        constexpr int d = 128, C = 32;
+        constexpr uint32_t OFF_SF0 = 0;       // 8KB state f16 slot 0 / B2
+        constexpr uint32_t OFF_SF1 = 8192;    // 8KB state f16 slot 1 / (SCR+Dsc when other)
+        constexpr uint32_t OFF_LM = 16384;    // 4KB
+        constexpr uint32_t OFF_B1A = 20480;   // 16KB B1 slot A / DeltaS
+        constexpr uint32_t OFF_B1B = 36864;   // 16KB B1 slot B / DeltaS
+        constexpr uint32_t OFF_KS = 53248;    // 4KB
+        constexpr uint32_t OFF_QS = 57344;    // 4KB
+        constexpr uint32_t OFF_DEL = 61440;   // 4KB
+        esimd::slm_init<65536>();
+        const int grp = (int)it.get_group(0);
+        const int lid = (int)it.get_local_id(0);
+        const int h = grp / 4;
+        const int wt = grp % 4;
+        const int rbase = wt * 32;
+        const int r = rbase + lid;
+        const int mt = lid / 8;
+        const int mrow = lid % 8;
+        const int qh = h % nkh;
+        const int voff = 2 * nkh * d + h * d;
+        const int slot = info->slot[0];
+        const int pc_on = info->pc_active;
+        const int pbase = info->pos[0];
+        const float * st_in = state_in + (((size_t)slot * (size_t)nh + (size_t)h) * d + (size_t)r) * d;
+        float * st_out = state_out + (((size_t)slot * (size_t)nh + (size_t)h) * d + (size_t)r) * d;
+        esimd::simd<float, 128> Srow;
+        {
+            esimd::simd<float, 64> lo = esimd::block_load<float, 64>(st_in);
+            esimd::simd<float, 64> hi = esimd::block_load<float, 64>(st_in + 64);
+            Srow.template select<64, 1>(0) = lo;
+            Srow.template select<64, 1>(64) = hi;
+        }
+#define WRITE_STATE_F16(BASE) \
+        do { \
+            _Pragma("unroll") \
+            for (int ks = 0; ks < 8; ks++) { \
+                esimd::simd<float, 16> fr = Srow.template select<16, 1>(ks * 16); \
+                esimd::slm_block_store<sycl::half, 16>( \
+                    (uint32_t)((BASE) + (mt * 8 + ks) * 256 + mrow * 32), \
+                    esimd::convert<sycl::half>(fr)); \
+            } \
+        } while (0)
+        WRITE_STATE_F16(OFF_SF0);
+        for (int ch = 0; ch < n_chunks; ch++) {
+            const int t0 = ch * C;
+            const size_t hc = (size_t)h * nch + ch;
+            const size_t hcq = (size_t)(h % nkh) * nch + ch;
+            const uint32_t * b1h = b1 + hcq * (8 * 8 * 64);
+            const uint32_t * b2h = b2 + hcq * (16 * 2 * 64);
+            const uint32_t * lmh = lmat + hc * (2 * 8 * 64);
+            const float * mh = meta + hc * 128;
+            const uint32_t SF_CUR = (ch & 1) ? OFF_SF1 : OFF_SF0;
+            const uint32_t SF_OTH = (ch & 1) ? OFF_SF0 : OFF_SF1;
+            const uint32_t B1_CUR = (ch & 1) ? OFF_B1B : OFF_B1A;
+            const uint32_t OFF_SCR = SF_OTH;
+            const uint32_t OFF_DSC = SF_OTH + 2048;
+            const uint32_t OFF_B2 = SF_CUR;
+            const uint32_t OFF_DS = B1_CUR;
+            const uint32_t OFF_OP1 = B1_CUR + 8192;
+            const uint32_t OFF_META = SF_OTH + 4096;
+            const uint32_t OFF_DVN = SF_OTH + 4608;
+#define SLM_LD1(OFF) (esimd::slm_block_load<float, 1>((uint32_t)(OFF))[0])
+            // B1: flat 16KB, one 512B block per work-item
+            {
+                const size_t idx = (size_t)lid * 128;
+                esimd::simd<uint32_t, 128> raw = esimd::block_load<uint32_t, 128>(b1h + idx);
+                esimd::slm_block_store<uint32_t, 128>((uint32_t)(B1_CUR + idx * 4), raw);
+            }
+            // LM: flat 4KB, one 128B block per work-item
+            {
+                const size_t idx = (size_t)lid * 32;
+                esimd::simd<uint32_t, 32> raw = esimd::block_load<uint32_t, 32>(lmh + idx);
+                esimd::slm_block_store<uint32_t, 32>((uint32_t)(OFF_LM + idx * 4), raw);
+            }
+            if (lid < 16) {
+                esimd::simd<float, 8> mraw = esimd::block_load<float, 8>(mh + lid * 8);
+                esimd::slm_block_store<float, 8>((uint32_t)(OFF_META + lid * 32), mraw);
+            }
+            {
+                esimd::simd<float, 32> vraw(0.f);
+                if (t0 + lid < T) {
+                    vraw = esimd::block_load<float, 32>(
+                        conv_out + (size_t)(t0 + lid) * conv_dim + voff + rbase);
+                }
+                esimd::slm_block_store<float, 32>((uint32_t)(OFF_KS + lid * 128), vraw);
+            }
+            esimd::fence<esimd::fence_mask::local_barrier>(); __esimd_barrier();
+            const float pC = SLM_LD1(OFF_META + 96 * 4);
+            const float pn_lid = SLM_LD1(OFF_META + (32 + lid) * 4);
+            // GEMM1: 32 output tiles, one per work-item; K tiles also build RHS VNNI
+            {
+                const int qf = lid / 16;
+                const int rem = lid % 16;
+                const int mt1 = rem / 4, nt = rem % 4;
+                esimd::simd<float, 64> acc0(0.f), acc1(0.f);
+#pragma unroll
+                for (int ks = 0; ks < 8; ks += 2) {
+                    esimd::simd<sycl::half, 128> a0 = esimd::slm_block_load<sycl::half, 128>(
+                        (uint32_t)(SF_CUR + (mt1 * 8 + ks) * 256));
+                    const uint32_t boff0 = B1_CUR + (uint32_t)(((qf * 4 + nt) * 8 + ks) * 256);
+                    esimd::simd<uint32_t, 64> raw0 = esimd::slm_block_load<uint32_t, 64>(boff0);
+                    esimd::simd<sycl::half, 128> b0;
+                    b0.template bit_cast_view<uint32_t>() = raw0;
+                    acc0 = xmx::dpas<8, 8, float, float, sycl::half, sycl::half>(acc0, b0, a0);
+                    esimd::simd<sycl::half, 128> a1 = esimd::slm_block_load<sycl::half, 128>(
+                        (uint32_t)(SF_CUR + (mt1 * 8 + ks + 1) * 256));
+                    const uint32_t boff1 = B1_CUR + (uint32_t)(((qf * 4 + nt) * 8 + ks + 1) * 256);
+                    esimd::simd<uint32_t, 64> raw1 = esimd::slm_block_load<uint32_t, 64>(boff1);
+                    esimd::simd<sycl::half, 128> b1t;
+                    b1t.template bit_cast_view<uint32_t>() = raw1;
+                    acc1 = xmx::dpas<8, 8, float, float, sycl::half, sycl::half>(acc1, b1t, a1);
+                }
+                esimd::simd<float, 64> acc = acc0 + acc1;
+                if (qf) {
+                    esimd::simd<uint32_t, 64> offs;
+#pragma unroll
+                    for (int mm = 0; mm < 8; mm++)
+#pragma unroll
+                        for (int nn = 0; nn < 8; nn++)
+                            offs[mm * 8 + nn] = (uint32_t)(OFF_QS + (nt * 8 + nn) * 128 + (mt1 * 8 + mm) * 4);
+                    esimd::slm_scatter<float, 64>(offs, acc);
+                } else {
+                    const int ksblk = nt >> 1;
+                    esimd::simd<float, 8> btv = esimd::slm_block_load<float, 8>(
+                        OFF_META + (nt * 8) * 4);
+                    esimd::simd<float, 8> pnv = esimd::slm_block_load<float, 8>(
+                        OFF_META + (32 + nt * 8) * 4);
+#pragma unroll
+                    for (int i = 0; i < 4; i++) {
+                        const int tl = nt * 8 + 2 * i;
+                        const float bta = btv[2 * i], btb = btv[2 * i + 1];
+                        const float pna = pnv[2 * i], pnb = pnv[2 * i + 1];
+                        esimd::simd<float, 8> ksa = acc.template select<8, 8>(2 * i);
+                        esimd::simd<float, 8> ksb = acc.template select<8, 8>(2 * i + 1);
+                        esimd::simd<float, 8> va = esimd::slm_block_load<float, 8>(
+                            (uint32_t)(OFF_KS + tl * 128 + mt1 * 32));
+                        esimd::simd<float, 8> vb = esimd::slm_block_load<float, 8>(
+                            (uint32_t)(OFF_KS + (tl + 1) * 128 + mt1 * 32));
+                        esimd::simd<float, 8> ra = va * bta - ksa * (bta * pna);
+                        esimd::simd<float, 8> rb = vb * btb - ksb * (btb * pnb);
+                        esimd::simd<sycl::half, 16> pr;
+                        pr.template select<8, 2>(0) = esimd::convert<sycl::half>(ra);
+                        pr.template select<8, 2>(1) = esimd::convert<sycl::half>(rb);
+                        const int p = (nt & 1) * 4 + i;
+                        esimd::slm_block_store<sycl::half, 16>(
+                            (uint32_t)(OFF_SCR + (mt1 * 2 + ksblk) * 256 + p * 32), pr);
+                    }
+                }
+            }
+            esimd::fence<esimd::fence_mask::local_barrier>(); __esimd_barrier();
+            // Fused Del + DelVNNI + Dsc A: 16 tiles (mg4 x nt4), lid<16
+            if (lid < 16) {
+                const int mg = lid / 4, nt = lid % 4;
+                esimd::simd<float, 64> acc(0.f);
+#pragma unroll
+                for (int ks = 0; ks < 2; ks++) {
+                    esimd::simd<uint32_t, 64> rawb = esimd::slm_block_load<uint32_t, 64>(
+                        (uint32_t)(OFF_SCR + (nt * 2 + ks) * 256));
+                    esimd::simd<sycl::half, 128> btile;
+                    btile.template bit_cast_view<uint32_t>() = rawb;
+                    esimd::simd<uint32_t, 64> rawa = esimd::slm_block_load<uint32_t, 64>(
+                        (uint32_t)(OFF_LM + (mg * 2 + ks) * 256));
+                    esimd::simd<sycl::half, 128> atile;
+                    atile.template bit_cast_view<uint32_t>() = rawa;
+                    acc = xmx::dpas<8, 8, float, float, sycl::half, sycl::half>(acc, btile, atile);
+                }
+                const int kst = mg / 2;
+                const int th = mg & 1;
+                // Build Dsc A directly from acc columns
+                esimd::simd<float, 8> pss = esimd::slm_block_load<float, 8>(
+                    OFF_META + (64 + mg * 8) * 4);
+#pragma unroll
+                for (int n = 0; n < 8; n++) {
+                    esimd::simd<float, 8> col = acc.template select<8, 8>(n);
+                    esimd::simd<sycl::half, 8> hv = esimd::convert<sycl::half>(col * pss);
+                    esimd::slm_block_store<sycl::half, 8>(
+                        (uint32_t)(OFF_DSC + (nt * 2 + kst) * 256 + n * 32 + th * 16), hv);
+                }
+                // Build DelVNNI directly from acc registers
+#pragma unroll
+                for (int i = 0; i < 4; i++) {
+                    esimd::simd<float, 8> ra = acc.template select<8, 1>((2 * i) * 8);
+                    esimd::simd<float, 8> rb = acc.template select<8, 1>((2 * i + 1) * 8);
+                    esimd::simd<sycl::half, 16> pr;
+                    pr.template select<8, 2>(0) = esimd::convert<sycl::half>(ra);
+                    pr.template select<8, 2>(1) = esimd::convert<sycl::half>(rb);
+                    const int p = (mg & 1) * 4 + i;
+                    esimd::slm_block_store<sycl::half, 16>(
+                        (uint32_t)(OFF_DVN + (nt * 2 + kst) * 256 + p * 32), pr);
+                }
+            } else {
+                const int u = lid - 16;
+                const size_t idx = (size_t)u * 128;
+                esimd::simd<uint32_t, 128> raw = esimd::block_load<uint32_t, 128>(b2h + idx);
+                esimd::slm_block_store<uint32_t, 128>((uint32_t)(OFF_B2 + idx * 4), raw);
+            }
+            esimd::fence<esimd::fence_mask::local_barrier>(); __esimd_barrier();
+            // O partials: 16 tiles x 2 ks = 32 tasks, one per work-item
+            {
+                const int tile = lid >> 1;
+                const int ks = lid & 1;
+                const int mg = tile / 4, nt = tile % 4;
+                esimd::simd<float, 64> acc(0.f);
+                esimd::simd<uint32_t, 64> rawb = esimd::slm_block_load<uint32_t, 64>(
+                    (uint32_t)(OFF_DVN + (nt * 2 + ks) * 256));
+                esimd::simd<sycl::half, 128> btile;
+                btile.template bit_cast_view<uint32_t>() = rawb;
+                esimd::simd<uint32_t, 64> rawa = esimd::slm_block_load<uint32_t, 64>(
+                    (uint32_t)(OFF_LM + 2048 + (mg * 2 + ks) * 256));
+                esimd::simd<sycl::half, 128> atile;
+                atile.template bit_cast_view<uint32_t>() = rawa;
+                acc = xmx::dpas<8, 8, float, float, sycl::half, sycl::half>(acc, btile, atile);
+                const uint32_t pb = ks ? OFF_OP1 : OFF_DEL;
+#pragma unroll
+                for (int mm = 0; mm < 8; mm++) {
+                    const int t = mg * 8 + mm;
+                    esimd::simd<float, 8> om = acc.template select<8, 1>(mm * 8);
+                    esimd::slm_block_store<float, 8>(
+                        (uint32_t)(pb + (t * 32 + nt * 8) * 4), om);
+                }
+            }
+            // State update: 64 tiles (mt4 x nt16), two mt per work-item sharing B2
+            {
+                const int nt = lid & 15;
+                const int mtA = lid >> 4;
+                const int mtB = mtA + 2;
+                esimd::simd<float, 64> accA(0.f), accB(0.f);
+#pragma unroll
+                for (int ks = 0; ks < 2; ks++) {
+                    esimd::simd<uint32_t, 64> raw = esimd::slm_block_load<uint32_t, 64>(
+                        (uint32_t)(OFF_B2 + (nt * 2 + ks) * 256));
+                    esimd::simd<sycl::half, 128> b;
+                    b.template bit_cast_view<uint32_t>() = raw;
+                    esimd::simd<uint32_t, 64> rawa = esimd::slm_block_load<uint32_t, 64>(
+                        (uint32_t)(OFF_DSC + (mtA * 2 + ks) * 256));
+                    esimd::simd<sycl::half, 128> aA;
+                    aA.template bit_cast_view<uint32_t>() = rawa;
+                    accA = xmx::dpas<8, 8, float, float, sycl::half, sycl::half>(accA, b, aA);
+                    esimd::simd<uint32_t, 64> rawb = esimd::slm_block_load<uint32_t, 64>(
+                        (uint32_t)(OFF_DSC + (mtB * 2 + ks) * 256));
+                    esimd::simd<sycl::half, 128> aB;
+                    aB.template bit_cast_view<uint32_t>() = rawb;
+                    accB = xmx::dpas<8, 8, float, float, sycl::half, sycl::half>(accB, b, aB);
+                }
+                esimd::slm_block_store<sycl::half, 64>(
+                    (uint32_t)(OFF_DS + (mtA * 16 + nt) * 128),
+                    esimd::convert<sycl::half>(accA));
+                esimd::slm_block_store<sycl::half, 64>(
+                    (uint32_t)(OFF_DS + (mtB * 16 + nt) * 128),
+                    esimd::convert<sycl::half>(accB));
+            }
+            esimd::fence<esimd::fence_mask::local_barrier>(); __esimd_barrier();
+            {
+                const int t = lid;
+                esimd::simd<float, 32> p0 = esimd::slm_block_load<float, 32>(
+                    (uint32_t)(OFF_DEL + (uint32_t)(t * 128)));
+                esimd::simd<float, 32> p1 = esimd::slm_block_load<float, 32>(
+                    (uint32_t)(OFF_OP1 + (uint32_t)(t * 128)));
+                const float pn = pn_lid;
+                esimd::simd<float, 32> qs = esimd::slm_block_load<float, 32>(
+                    (uint32_t)(OFF_QS + t * 128));
+                esimd::simd<float, 32> out32 = (p0 + p1 + qs * pn) * scale;
+                if (t0 + t < T) {
+                    esimd::block_store<float, 32>(
+                        attn_out + ((size_t)(t0 + t) * nh + h) * d + rbase, out32);
+                }
+            }
+            {
+                const uint32_t rm = (uint32_t)(OFF_DS + ((mt * 16) * 128) + mrow * 16);
+#pragma unroll
+                for (int nt = 0; nt < 16; nt++) {
+                    esimd::simd<sycl::half, 8> dh = esimd::slm_block_load<sycl::half, 8>(
+                        (uint32_t)(rm + (uint32_t)(nt * 128)));
+                    esimd::simd<float, 8> dlt = esimd::convert<float>(dh);
+                    esimd::simd<float, 8> old = Srow.template select<8, 1>(nt * 8);
+                    Srow.template select<8, 1>(nt * 8) = old * pC + dlt;
+                }
+            }
+            WRITE_STATE_F16(SF_OTH);
+            if (pc_on && (ch + 1) * C <= T) {
+                const int absb = pbase + (ch + 1) * C;
+                if (absb % kBlockSize == 0) {
+                    const int stt = info->pc_row_slot[(absb / kBlockSize) % kPcMapLen];
+                    if (stt >= 0) {
+                        float * dst = snap.base + (size_t)stt * (size_t)snap.stride + snap.layer_off
+                                      + ((size_t)h * 128 + (size_t)r) * 128;
+                        esimd::block_store<float, 64>(dst, Srow.template select<64, 1>(0));
+                        esimd::block_store<float, 64>(dst + 64, Srow.template select<64, 1>(64));
+                    }
+                }
+            }
+        }
+        esimd::block_store<float, 64>(st_out, Srow.template select<64, 1>(0));
+        esimd::block_store<float, 64>(st_out + 64, Srow.template select<64, 1>(64));
+#undef SLM_LD1
+#undef WRITE_STATE_F16
+    }
+};
+
+
+// ---- Device prep for the WG32 DPAS chunked recurrence ---------------------
+// One 32-thread workgroup per (head, chunk).  Stages Q/K transposed with a
+// padded stride, computes meta (log-decay, P/Pscale), lower-triangle L/M,
+// inverts L, and packs the DPAS f16 tiles (B1/B2/LM) and float meta.
+static inline uint16_t gdn_half_bits(float v) {
+    sycl::half h = sycl::half(v);
+    return __builtin_bit_cast(uint16_t, h);
+}
+static inline void gdn_store4_half(sycl::half * base, int e0, float a, float b, float c, float d) {
+    uint64_t w = (uint64_t)gdn_half_bits(a) | ((uint64_t)gdn_half_bits(b) << 16)
+                 | ((uint64_t)gdn_half_bits(c) << 32) | ((uint64_t)gdn_half_bits(d) << 48);
+    *reinterpret_cast<uint64_t *>(base + e0) = w;
+}
+// Optimized prep: Q/K staged as half-rounded floats in a [dim][33] SLM
+// layout (conflict-free for both the token-major staging stores and the
+// transposed dot reads), only the lower triangle is computed, both value
+// heads' log-decay scans and meta planes run in parallel warps, and the
+// triangular inverse writes a fully-defined LI (including padded rows/cols).
+static void gdn_dpas_prep(sycl::queue & q, const float * conv_out, const float * pre_bt,
+                          const float * pre_g, int n_heads, int n_k_heads, int conv_dim, int T, int nch,
+                          uint16_t * b1, uint16_t * b2, uint16_t * lm, float * meta) {
+    constexpr int C = 32, D = 128, STR = 33, NW = 1024;
+    constexpr int OFF_K = 0;
+    constexpr int OFF_Q = OFF_K + D * STR;
+    constexpr int OFF_DK = OFF_Q + D * STR;
+    constexpr int OFF_DQ = OFF_DK + C * C;
+    constexpr int OFF_L = OFF_DQ + C * C;
+    constexpr int OFF_M = OFF_L + C * C;
+    constexpr int OFF_LI = OFF_M + C * C;
+    constexpr int OFF_BTA = OFF_LI + C * C;
+    constexpr int OFF_LOG = OFF_BTA + 2 * C;
+    constexpr int SLM_F = OFF_LOG + 2 * (C + 1);
+    q.submit([&](sycl::handler & h) {
+        sycl::local_accessor<float, 1> slm_acc(SLM_F, h);
+        h.parallel_for(sycl::nd_range<1>((size_t)n_k_heads * nch * NW, NW),
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+            const int gid = (int)it.get_group(0);
+            const int tid = (int)it.get_local_id(0);
+            const int lane = tid & 31;
+            const int warp = tid >> 5;
+            const int qh = gid / nch;
+            const int ch = gid % nch;
+            const int t0 = ch * C;
+            const int Ct = sycl::min(C, T - t0);
+            float * slm = slm_acc.get_multi_ptr<sycl::access::decorated::no>().get();
+            float * Kt = slm + OFF_K;
+            float * Qt = slm + OFF_Q;
+            float * DK = slm + OFF_DK;
+            float * DQ = slm + OFF_DQ;
+            float * L = slm + OFF_L;
+            float * M = slm + OFF_M;
+            float * LI = slm + OFF_LI;
+            float * BTA = slm + OFF_BTA;
+            float * logp = slm + OFF_LOG;
+            const int k_off = n_k_heads * D;
+            // Stage half-rounded Q/K transposed [dim][token] as floats.
+            for (int idx = tid; idx < D * C; idx += NW) {
+                const int tok = idx >> 7;
+                const int d = idx & 127;
+                float kv = 0.f, qv = 0.f;
+                if (tok < Ct) {
+                    const float * row = conv_out + (size_t)(t0 + tok) * conv_dim;
+                    qv = (float)sycl::half(row[qh * D + d]);
+                    kv = (float)sycl::half(row[k_off + qh * D + d]);
+                }
+                Kt[d * STR + tok] = kv;
+                Qt[d * STR + tok] = qv;
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+            // Lower-triangle DK/DQ dots (warps 2..18) overlap with both value
+            // heads' parallel log-decay scans and scalar meta planes (warps 0/1).
+            const sub_group sgg = it.get_sub_group();
+            if (warp < 2) {
+                const int hs = warp;
+                const int hh = qh + hs * n_k_heads;
+                const int t = lane;
+                float bt = 0.f, lg = 0.f;
+                if (t < Ct) {
+                    const size_t bi = (size_t)(t0 + t) * (size_t)n_heads + (size_t)hh;
+                    bt = pre_bt[bi];
+                    const float gv = pre_g[bi];
+                    lg = sycl::log(gv > 1e-45f ? gv : 1e-45f);
+                }
+                float lp = lg;
+#pragma unroll
+                for (int off = 1; off < 32; off <<= 1) {
+                    const float pv = sycl::shift_group_right(sgg, lp, off);
+                    if (lane >= off) {
+                        lp += pv;
+                    }
+                }
+                const float lpC = sycl::select_from_group(sgg, lp, 31);
+                BTA[hs * C + t] = bt;
+                logp[hs * (C + 1) + t + 1] = lp;
+                if (t == 0) {
+                    logp[hs * (C + 1)] = 0.f;
+                }
+                float * mh = meta + (size_t)hh * nch * 128 + (size_t)ch * 128;
+                if (t < Ct) {
+                    mh[t] = bt;
+                    mh[32 + t] = sycl::exp(lp);
+                    mh[64 + t] = sycl::exp(lpC - lp);
+                } else {
+                    mh[t] = 0.f;
+                    mh[32 + t] = 0.f;
+                    mh[64 + t] = 0.f;
+                }
+                if (t == 0) {
+                    mh[96] = sycl::exp(lpC);
+                }
+            } else if (tid >= 64 && tid - 64 < C * (C + 1) / 2) {
+                const int pair = tid - 64;
+                int t = (int)((sycl::sqrt((float)(8 * pair + 1)) - 1.f) * 0.5f);
+                while ((t + 1) * (t + 2) / 2 <= pair) t++;
+                while (t * (t + 1) / 2 > pair) t--;
+                const int j = pair - t * (t + 1) / 2;
+                if (t < Ct) {
+                    float sk = 0.f, sq = 0.f;
+#pragma unroll 4
+                    for (int d = 0; d < D; d++) {
+                        const float kt = Kt[d * STR + t];
+                        const float qt = Qt[d * STR + t];
+                        const float kj = Kt[d * STR + j];
+                        sk += kt * kj;
+                        sq += qt * kj;
+                    }
+                    DK[t * C + j] = sk;
+                    DQ[t * C + j] = sq;
+                }
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+            sycl::half * b1h = reinterpret_cast<sycl::half *>(b1) + (size_t)qh * nch * (8 * 8 * 128)
+                               + (size_t)ch * (8 * 8 * 128);
+            sycl::half * b2h = reinterpret_cast<sycl::half *>(b2) + (size_t)qh * nch * (16 * 2 * 128)
+                               + (size_t)ch * (16 * 2 * 128);
+            const bool tri = tid < C * (C + 1) / 2;
+            int tri_t = 0, tri_j = 0;
+            if (tri) {
+                tri_t = (int)((sycl::sqrt((float)(8 * tid + 1)) - 1.f) * 0.5f);
+                while ((tri_t + 1) * (tri_t + 2) / 2 <= tid) tri_t++;
+                while (tri_t * (tri_t + 1) / 2 > tid) tri_t--;
+                tri_j = tid - tri_t * (tri_t + 1) / 2;
+            }
+            for (int hs = 0; hs < 2; hs++) {
+                const int hh = qh + hs * n_k_heads;
+                const float * bta = BTA + hs * C;
+                const float * lp = logp + hs * (C + 1);
+                // Build L (strict lower) and M (lower incl. diag) for this head.
+                if (tri && tri_t < Ct) {
+                    const int t = tri_t, j = tri_j;
+                    const float diff = lp[t + 1] - lp[j + 1];
+                    const float ratio = sycl::exp(diff < 0.f ? diff : 0.f);
+                    L[t * C + j] = (j < t) ? bta[t] * ratio * DK[t * C + j] : 0.f;
+                    M[t * C + j] = ratio * DQ[t * C + j];
+                }
+                it.barrier(sycl::access::fence_space::local_space);
+                // Invert unit-lower L into a fully-defined LI.
+                {
+                    const int j = warp;
+                    if (j < Ct) {
+                        float li_col = (lane == j) ? 1.f : 0.f;
+                        for (int i = j + 1; i < Ct; i++) {
+                            float v = (lane >= j && lane < i) ? L[i * C + lane] * li_col : 0.f;
+                            v += sycl::permute_group_by_xor(sgg, v, 16);
+                            v += sycl::permute_group_by_xor(sgg, v, 8);
+                            v += sycl::permute_group_by_xor(sgg, v, 4);
+                            v += sycl::permute_group_by_xor(sgg, v, 2);
+                            v += sycl::permute_group_by_xor(sgg, v, 1);
+                            if (lane == i) li_col = -v;
+                        }
+                        LI[lane * C + j] = (lane >= j && lane < Ct) ? li_col : 0.f;
+                    } else {
+                        LI[lane * C + j] = (lane == j) ? 1.f : 0.f;
+                    }
+                }
+                it.barrier(sycl::access::fence_space::local_space);
+                // Pack LM tiles for this head (LI full, M masked to the lower triangle).
+                sycl::half * lmh = reinterpret_cast<sycl::half *>(lm) + (size_t)hh * nch * (2 * 8 * 128)
+                                   + (size_t)ch * (2 * 8 * 128);
+                for (int idx = warp; idx < 16; idx += 32) {
+                    const int which = idx >> 3, tile = idx & 7;
+                    const int mg = tile >> 1, ks = tile & 1;
+                    float vv[4];
+#pragma unroll
+                    for (int u = 0; u < 4; u++) {
+                        const int e = lane * 4 + u;
+                        const int m = e >> 4, k = e & 15;
+                        const int tr = mg * 8 + m, tc = ks * 16 + k;
+                        vv[u] = which ? ((tr < Ct && tc <= tr) ? M[tr * C + tc] : 0.f)
+                                      : LI[tr * C + tc];
+                    }
+                    gdn_store4_half(lmh + which * 1024 + tile * 128 + lane * 4, 0, vv[0], vv[1], vv[2], vv[3]);
+                }
+                it.barrier(sycl::access::fence_space::local_space);
+            }
+            // Pack B1/B2 once per q/k head.
+            for (int tile = warp; tile < 64; tile += 32) {
+                const int nt = tile >> 3;
+                const int ks = tile & 7;
+                const bool isq = nt >= 4;
+                const int tt = nt & 3;
+                float vv[4];
+#pragma unroll
+                for (int u = 0; u < 4; u++) {
+                    const int e = lane * 4 + u;
+                    const int kp = e >> 4;
+                    const int rem = e & 15;
+                    const int n = rem >> 1;
+                    const int k = (kp << 1) | (rem & 1);
+                    const int c = ks * 16 + k;
+                    const int tok = tt * 8 + n;
+                    vv[u] = (isq ? Qt : Kt)[c * STR + tok];
+                }
+                gdn_store4_half(b1h + tile * 128 + lane * 4, 0, vv[0], vv[1], vv[2], vv[3]);
+            }
+            for (int tile = warp; tile < 32; tile += 32) {
+                const int nt = tile >> 1;
+                const int ks = tile & 1;
+                float vv[4];
+#pragma unroll
+                for (int u = 0; u < 4; u++) {
+                    const int e = lane * 4 + u;
+                    const int kp = e >> 4;
+                    const int rem = e & 15;
+                    const int n = rem >> 1;
+                    const int k = (kp << 1) | (rem & 1);
+                    const int tok = ks * 16 + k;
+                    const int col = nt * 8 + n;
+                    vv[u] = Kt[col * STR + tok];
+                }
+                gdn_store4_half(b2h + tile * 128 + lane * 4, 0, vv[0], vv[1], vv[2], vv[3]);
+            }
+        });
+    });
+}
+
+
+// Device-prep + WG32 register-state DPAS chunked GDN recurrence.  Selected for
+// prefill (mode 2) on qwen4exp's n_heads == 2*n_k_heads geometry when
+// PF_GDN_DPAS is enabled (default on; =0 restores the bit-exact l16 path), with
+// precomputed beta/g planes and prefix-cache snapshots at chunk boundaries.  A
+// PC-active forward whose base token is not 32-aligned falls back to l16 so no
+// mid-chunk checkpoint is missed.  All unsupported shapes keep l16.
+static void gdn_dpas_prefill_launch(queue & q, const float * conv_out, const float * pre_bt, const float * pre_g,
+                                    float * state, float * attn_out, const step_info * info, int head_dim,
+                                    int n_k_heads, int n_heads, int conv_dim, float scale, int T, float * ws,
+                                    pc_snap snap) {
+    const int nch = (T + 31) / 32;
+    uint16_t * b1 = reinterpret_cast<uint16_t *>(ws);
+    uint16_t * b2 = b1 + (size_t)n_k_heads * nch * (8 * 8 * 128);
+    uint16_t * lm = b2 + (size_t)n_k_heads * nch * (16 * 2 * 128);
+    float * meta = reinterpret_cast<float *>(lm + (size_t)n_heads * nch * (2 * 8 * 128));
+    gdn_dpas_prep(q, conv_out, pre_bt, pre_g, n_heads, n_k_heads, conv_dim, T, nch, b1, b2, lm, meta);
+    gdn_dpas_wg_kernel k{state, conv_out, state, attn_out, reinterpret_cast<const uint32_t *>(b1),
+                         reinterpret_cast<const uint32_t *>(b2), reinterpret_cast<const uint32_t *>(lm), meta, info,
+                         snap, n_heads, n_k_heads, conv_dim, T, nch, nch, scale};
+    q.parallel_for(nd_range<1>((size_t)n_heads * 4 * 32, 32), k);
+}
+
 void gdn_launch(queue & q, const float * conv_out, const float * alpha, const float * dt_bias, const float * ssm_a,
                 const float * beta, float * state, float * attn_out, const step_info * info, int head_dim,
                 int n_k_heads, int n_heads, int conv_dim, float scale, int n_slots, int n_rows, int row0,
                 int tpb_arg, int nreal_arg, pc_snap snap, const float * pre_bt, const float * pre_g,
-                bool qk_norm_pre, float norm_eps) {
+                bool qk_norm_pre, float norm_eps, float * gdn_dpas_ws) {
     (void)n_slots;
     const si::dev::profile & dp = si::dev::for_queue(q);
     // PF_GDN_COLS=1/2/4/8: state rows per warp (1 = the original mapping), and
@@ -1660,6 +2236,12 @@ void gdn_launch(queue & q, const float * conv_out, const float * alpha, const fl
             si::dev::profile_flag(q, "PF_GDN_PF_SHARED", dp.decode.gdn_pf_shared != 0);
     if (pf_shared_env && !f4 && n_real >= cols_min && head_dim == 128) {
         if (!qk_norm_pre) {
+            if (si::env::i32("PF_GDN_DPAS", 1) != 0 && gdn_dpas_ws != nullptr && pre_bt && pre_g
+                && n_heads == 2 * n_k_heads && n_rows == 1 && row0 == 0 && n_slots > 0 && info != nullptr) {
+                gdn_dpas_prefill_launch(q, conv_out, pre_bt, pre_g, state, attn_out, info, head_dim, n_k_heads,
+                                        n_heads, conv_dim, scale, n_real, gdn_dpas_ws, snap);
+                return;
+            }
             // PF_GDN_PF_L16=0 restores the old shared-SLM float4 path below
             // (91 ms GDN core vs 76.8 baseline before this round).
             const bool l16_on = si::env::i32("PF_GDN_PF_L16", 1) != 0;

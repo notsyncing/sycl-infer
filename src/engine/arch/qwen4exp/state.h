@@ -53,6 +53,7 @@ struct qwen4exp_state {
         // host-USM pointer costs a PCIe read per work-group.
         step_info * info_dev = nullptr;
         float * gdn_bg = nullptr; // [2][R][n_heads] precomputed GDN beta*sigmoid and gate
+        float * gdn_dpas = nullptr; // PF_GDN_DPAS prefill workspace (B1/B2/LM/meta)
         // MTP verify gated_norm+quantize scratch: [kMaxT][d_inner] int8 values
         // and [kMaxT][d_inner/32] f16 scales, filled once per layer and staged
         // into SLM by each ssm_out work-group (replaces per-WG norm/silu/quant).

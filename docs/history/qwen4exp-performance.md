@@ -4746,3 +4746,55 @@ or slow, MT5/6/8-NT2 slower from AP traffic/register pressure), MT4/NT2 at
 `-cl-fast-relaxed-math` (<=1.7% kernel-only, arithmetic change), raw Q5
 MT2/NT2 gate/up (2.61 vs 2.37 ms/layer), `PF_MOE_BATCH_U4=1` oneDNN u4
 batched gate/up (4k cold pp 3792 -> 3471 tok/s, -8.5%), and 128-GRF fallback.
+
+### 2026-12-27 — GDN prefill DPAS chunked recurrence + optimized prep A/B (2x Arc A770 AOT acm-g10)
+
+2x A770 AOT `acm-g10`, oneDNN 2026.1, `Qwen4-35B-A3B-UD-Q4_K_M`, map
+`0-19:gpu.0,20-39:gpu.1`, `--max-slots 1 --engram-ram-mb 65536`, PC on,
+`sycl-infer bench --json --pp 512 --tg 128 --depths D --reps 2 --warmup 1
+--prefix-cache on` (64k `--reps 1`; paired same-session baseline
+`PF_GDN_DPAS=0` vs final default `PF_GDN_DPAS=1`).  Changes kept: qwen4exp
+chunked GDN prefill (mode 2, `n_heads == 2*n_k_heads`) uses the archived WG32
+register-state f16 XMX DPAS recurrence (`dev/dpas_grouped/p6_gdn_dpas_integration.patch`),
+now with a rewritten device prep: half-rounded Q/K in a conflict-free
+`[dim][33]` float SLM layout, lower-triangle-only DK/DQ dots, parallel
+per-value-head log-decay scan/meta planes, lower-triangle L/M build,
+fully-defined LI inverse and 64-bit B1/B2/LM packing.  Prep dropped
+0.82 -> 0.29 ms/layer at 1024 tokens (core 0.54 ms/layer vs l16 recurrence
+~1.4 ms/layer).  PC snapshots are written at every 32-token chunk boundary
+into the shared GDN checkpoint layout; a PC-active forward whose base token
+is not 32-aligned falls back to l16.  Workspace `gdn_dpas` (~17 MB/device at
+R=1024) is allocated only for that geometry.  `PF_GDN_DPAS=0` restores the
+bit-exact l16 path; arithmetic is the DPAS f16 path (near-tie contract).
+
+| ctx | cold pp tok/s base -> final | warm pp tok/s base -> final | cold tg base -> final | warm tg base -> final |
+|---:|---:|---:|---:|---:|
+| 4k | 3780.7 -> **3854.0** (+1.9%) | 9950.0 -> 9900.4 (-0.5%, noise) | 50.9 -> 50.9 | 51.4 -> 51.2 |
+| 16k | 3695.6 -> **3753.4** (+1.6%) | 31738.0 -> **32127.4** (+1.2%) | 50.6 -> 50.5 | 50.9 -> 50.7 |
+| 64k | 3473.2 -> **3507.1** (+1.0%) | 113844.3 -> **115281.9** (+1.3%) | 49.8 -> 49.7 | 50.2 -> 50.1 |
+
+A later default-on 4k confirmation run measured 3865.0 cold / 10121.9 warm
+prefill and 51.2/51.1 tg.  `pp512` cold/warm was unchanged within noise
+(2138.7/2137.1 -> 2143.6/2144.5; 16k ctx 2127.2/2138.8 -> 2145.7/2143.9).
+`[q4pp]` 4k warm stage averages 224.1/213.4 -> 219.6/209.6 ms, wall
+1.122 -> 1.099 s (-2.0%); `[q4ph]` gdn15 core (conv+update+recurrence)
+22.4-22.6 / 25.2-25.3 -> 17.8-18.1 / 20.6-20.8 ms, projections/gated-norm/
+ssm_out unchanged.  The
+diagnostic PF_GDN_TIME split at 1024 tokens gives l16 recurrence ~1.4 ms/layer
+vs DPAS prep 0.29 + core 0.54 ms/layer; conv/update (3.6/0.5 ms per 15
+layers) are unchanged.  Validation: `test_kernel_units_attn2` all OK incl.
+new `gdn_dpas pc snapshot` and `pc out prefix` exact checks;
+`test_decode_vs_prefill` on 35B split 8/8 OK (margins 3.16-12.11);
+`test_q4_pp` all checks OK (PP serial vs auto max|d|=0, PC cold/warm/resume);
+`test_forward` and `test_sched` on 35B split OK; `test_gpu_stages` and
+`test_gpu_vs_ref` on the 0.8B model OK (the 35B invocation crashes inside
+`cpu_ref` host-page release independently of DPAS, reproduces at
+`PF_GDN_DPAS=0`); kernel coverage 288/288 and arch boundaries clean.
+Numerics: llama-perplexity on README.md (2 chunks, 2046 scored tokens)
+nll 3070.620 -> 3073.313 (+0.09%), ppl 4.4852 -> 4.4911 (+0.13%, within
+the +/-0.239 ppl uncertainty); greedy divergence on the 1322-token prompt
+is at a near tie (top1-top2 margin ~0.25-0.27 < 2), both streams coherent.
+Explored and rejected: l16 q.k-precomputed reorder (`out = (g q.S + (q.k)
+del) * scale`; state bit-exact but rec 21 -> 29-39 ms/stage from register
+pressure/codegen); the original DPAS prep without the rewrite (0.82 ms/layer
+made prep+core no faster than l16 in this tree).

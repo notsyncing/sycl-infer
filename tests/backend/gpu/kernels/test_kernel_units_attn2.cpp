@@ -984,6 +984,143 @@ static void test_gdn_prefill(queue & q) {
 }
 
 // ---------------------------------------------------------------------------
+// PF_GDN_DPAS prefill: WG32 register-state DPAS path vs the l16 default on a
+// partial final chunk and a tiny gate (float log-decay must not NaN/underflow).
+static void test_gdn_dpas_prefill(queue & q) {
+    const int hd = 128, n_head = 2, n_kv = 1, conv_dim = 2 * n_kv * hd + n_head * hd;
+    const float scale = 1.0f / std::sqrt((float)hd), eps = 1e-6f;
+    const int Ts[2] = {33, 127};
+    for (int tc = 0; tc < 2; tc++) {
+        const int T = Ts[tc];
+        const int nch = (T + 31) / 32;
+        std::vector<float> conv((size_t)T * conv_dim), alpha((size_t)T * n_head), beta((size_t)T * n_head);
+        std::vector<float> dt(n_head), ssm(n_head), state((size_t)n_head * hd * hd);
+        std::vector<float> pbt((size_t)T * n_head), pg((size_t)T * n_head);
+        for (size_t i = 0; i < conv.size(); i++) conv[i] = rnd((int)i + 32000) * 0.05f;
+        for (size_t i = 0; i < alpha.size(); i++) alpha[i] = rnd((int)i + 33000) * 0.3f - 0.5f;
+        for (size_t i = 0; i < beta.size(); i++) beta[i] = rnd((int)i + 34000) * 0.3f;
+        for (int i = 0; i < n_head; i++) { dt[i] = rnd(i + 35000) * 0.1f; ssm[i] = -0.1f - 0.05f * i; }
+        for (size_t i = 0; i < state.size(); i++) state[i] = rnd((int)i + 36000) * 0.02f;
+        for (int t = 0; t < T; t++) {
+            for (int h = 0; h < n_head; h++) {
+                const float bt = sigmoid_(beta[(size_t)t * n_head + h]);
+                const float sp = std::log(1.0f + std::exp(alpha[(size_t)t * n_head + h] + dt[h]));
+                const float g = std::exp(ssm[h] * sp);
+                pbt[(size_t)t * n_head + h] = bt;
+                pg[(size_t)t * n_head + h] = (t == 5) ? 1e-34f : g; // tiny gate in the first chunk
+            }
+        }
+        const size_t state_n = state.size();
+        float * d_conv = dev<float>(q, conv.size());
+        float * d_alpha = dev<float>(q, alpha.size()), *d_beta = dev<float>(q, beta.size());
+        float * d_dt = dev<float>(q, n_head), *d_ssm = dev<float>(q, n_head);
+        float * d_pbt = dev<float>(q, pbt.size()), *d_pg = dev<float>(q, pg.size());
+        float * d_st0 = dev<float>(q, state_n), *d_st1 = dev<float>(q, state_n);
+        float * d_o0 = dev<float>(q, (size_t)T * n_head * hd), *d_o1 = dev<float>(q, (size_t)T * n_head * hd);
+        const size_t ws_halves = (size_t)n_kv * nch * (8 * 8 * 128 + 16 * 2 * 128)
+                                 + (size_t)n_head * nch * (2 * 8 * 128);
+        const size_t ws_floats = ws_halves / 2 + (size_t)n_head * nch * 128 + 64;
+        float * d_ws = dev<float>(q, ws_floats);
+        up(q, d_conv, conv); up(q, d_alpha, alpha); up(q, d_beta, beta);
+        up(q, d_dt, dt); up(q, d_ssm, ssm); up(q, d_pbt, pbt); up(q, d_pg, pg);
+        step_info info{};
+        info.n_rows = 1; info.n_real = T; info.tpb = T; info.pos[0] = 0; info.slot[0] = 0;
+        info.active[0] = 1; info.n_real_row[0] = T;
+        for (int i = 0; i < kPcMapLen; i++) info.pc_row_slot[i] = -1;
+        step_info * d_info = dev<step_info>(q, 1);
+        up(q, d_info, {info});
+        up(q, d_st0, state);
+        unsetenv("PF_GDN_DPAS");
+        gdn_launch(q, d_conv, d_alpha, d_dt, d_ssm, d_beta, d_st0, d_o0, d_info, hd, n_kv, n_head, conv_dim, scale,
+                   1, 1, 0, T, T, {}, d_pbt, d_pg, false, eps, nullptr);
+        q.wait();
+        up(q, d_st1, state);
+        setenv("PF_GDN_DPAS", "1", 1);
+        gdn_launch(q, d_conv, d_alpha, d_dt, d_ssm, d_beta, d_st1, d_o1, d_info, hd, n_kv, n_head, conv_dim, scale,
+                   1, 1, 0, T, T, {}, d_pbt, d_pg, false, eps, d_ws);
+        q.wait();
+        unsetenv("PF_GDN_DPAS");
+        std::vector<float> a0((size_t)T * n_head * hd), a1((size_t)T * n_head * hd), s0(state_n), s1(state_n);
+        dn(q, a0, d_o0); dn(q, a1, d_o1); dn(q, s0, d_st0); dn(q, s1, d_st1);
+        char nm[64];
+        std::snprintf(nm, sizeof(nm), "gdn_dpas T=%d out vs l16", T);
+        check_f32(nm, a1, a0, 2e-3, 1.0);
+        std::snprintf(nm, sizeof(nm), "gdn_dpas T=%d state vs l16", T);
+        check_f32(nm, s1, s0, 2e-3, 1.0);
+        free(d_conv, q); free(d_alpha, q); free(d_beta, q); free(d_dt, q); free(d_ssm, q);
+        free(d_pbt, q); free(d_pg, q); free(d_st0, q); free(d_st1, q); free(d_o0, q); free(d_o1, q);
+        free(d_ws, q); free(d_info, q);
+    }
+    // Prefix-cache snapshot: T=64 with pc_row_slot[1]=0 must checkpoint the
+    // state after the first chunk, bit-identical to a T=32 DPAS run.
+    {
+        const int T = 64, nch = (T + 31) / 32;
+        std::vector<float> conv((size_t)T * conv_dim), alpha((size_t)T * n_head), beta((size_t)T * n_head);
+        std::vector<float> dt(n_head), ssm(n_head), state((size_t)n_head * hd * hd);
+        std::vector<float> pbt((size_t)T * n_head), pg((size_t)T * n_head);
+        for (size_t i = 0; i < conv.size(); i++) conv[i] = rnd((int)i + 42000) * 0.05f;
+        for (size_t i = 0; i < alpha.size(); i++) alpha[i] = rnd((int)i + 43000) * 0.3f - 0.5f;
+        for (size_t i = 0; i < beta.size(); i++) beta[i] = rnd((int)i + 44000) * 0.3f;
+        for (int i = 0; i < n_head; i++) { dt[i] = rnd(i + 45000) * 0.1f; ssm[i] = -0.1f - 0.05f * i; }
+        for (size_t i = 0; i < state.size(); i++) state[i] = rnd((int)i + 46000) * 0.02f;
+        for (int t = 0; t < T; t++) {
+            for (int h = 0; h < n_head; h++) {
+                const float bt = sigmoid_(beta[(size_t)t * n_head + h]);
+                const float sp = std::log(1.0f + std::exp(alpha[(size_t)t * n_head + h] + dt[h]));
+                pbt[(size_t)t * n_head + h] = bt;
+                pg[(size_t)t * n_head + h] = std::exp(ssm[h] * sp);
+            }
+        }
+        const size_t state_n = state.size();
+        float * d_conv = dev<float>(q, conv.size());
+        float * d_alpha = dev<float>(q, alpha.size()), *d_beta = dev<float>(q, beta.size());
+        float * d_dt = dev<float>(q, n_head), *d_ssm = dev<float>(q, n_head);
+        float * d_pbt = dev<float>(q, pbt.size()), *d_pg = dev<float>(q, pg.size());
+        float * d_st = dev<float>(q, state_n), *d_snap = dev<float>(q, state_n);
+        float * d_o64 = dev<float>(q, (size_t)T * n_head * hd);
+        float * d_o32 = dev<float>(q, (size_t)32 * n_head * hd);
+        const size_t ws_halves = (size_t)n_kv * nch * (8 * 8 * 128 + 16 * 2 * 128)
+                                 + (size_t)n_head * nch * (2 * 8 * 128);
+        float * d_ws = dev<float>(q, ws_halves / 2 + (size_t)n_head * nch * 128 + 64);
+        step_info info{};
+        info.n_rows = 1; info.n_real = T; info.tpb = T; info.pos[0] = 0; info.slot[0] = 0;
+        info.active[0] = 1; info.n_real_row[0] = T;
+        for (int i = 0; i < kPcMapLen; i++) info.pc_row_slot[i] = -1;
+        info.pc_active = 1;
+        info.pc_row_slot[1] = 0;
+        step_info * d_info = dev<step_info>(q, 1);
+        up(q, d_conv, conv); up(q, d_alpha, alpha); up(q, d_beta, beta);
+        up(q, d_dt, dt); up(q, d_ssm, ssm); up(q, d_pbt, pbt); up(q, d_pg, pg);
+        up(q, d_st, state); up(q, d_info, {info});
+        q.memset(d_snap, 0, state_n * sizeof(float));
+        pc_snap snap{};
+        snap.base = d_snap; snap.stride = (int64_t)state_n; snap.layer_off = 0;
+        snap.gdn_per = (int32_t)state_n; snap.conv_per = 0; snap.cap_floats = (int64_t)state_n;
+        setenv("PF_GDN_DPAS", "1", 1);
+        gdn_launch(q, d_conv, d_alpha, d_dt, d_ssm, d_beta, d_st, d_o64, d_info, hd, n_kv, n_head, conv_dim, scale,
+                   1, 1, 0, T, T, snap, d_pbt, d_pg, false, eps, d_ws);
+        q.wait();
+        step_info info32 = info;
+        info32.n_real = 32; info32.tpb = 32; info32.n_real_row[0] = 32;
+        info32.pc_active = 0;
+        info32.pc_row_slot[1] = -1;
+        up(q, d_st, state); up(q, d_info, {info32});
+        gdn_launch(q, d_conv, d_alpha, d_dt, d_ssm, d_beta, d_st, d_o32, d_info, hd, n_kv, n_head, conv_dim, scale,
+                   1, 1, 0, 32, 32, {}, d_pbt, d_pg, false, eps, d_ws);
+        q.wait();
+        unsetenv("PF_GDN_DPAS");
+        std::vector<float> snapv(state_n), s32(state_n), o64((size_t)T * n_head * hd), o32((size_t)32 * n_head * hd);
+        dn(q, snapv, d_snap); dn(q, s32, d_st); dn(q, o64, d_o64); dn(q, o32, d_o32);
+        check_f32("gdn_dpas pc snapshot", snapv, s32, 1e-6, 1e-3);
+        o64.resize(o32.size());
+        check_f32("gdn_dpas pc out prefix", o64, o32, 1e-6, 1e-3);
+        free(d_conv, q); free(d_alpha, q); free(d_beta, q); free(d_dt, q); free(d_ssm, q);
+        free(d_pbt, q); free(d_pg, q); free(d_st, q); free(d_snap, q);
+        free(d_o64, q); free(d_o32, q); free(d_ws, q); free(d_info, q);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // PF_ATTN_COMBINE_STAGE=0 / PF_ATTN_COMBINE_L=N must match the default staged
 // combine (same split order, same exp weights) on the sparse-prefill shape.
 static void test_attn_combine_envs(queue & q) {
@@ -1413,6 +1550,7 @@ int main() {
         test_gdn_conv(q);
         test_gdn_head(q);
         test_gdn_prefill(q);
+    test_gdn_dpas_prefill(q);
         test_gdn_conv_k4(q);
         test_df_rope(q);
         test_df_attn(q);

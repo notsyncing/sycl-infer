@@ -522,7 +522,7 @@ void gdn_launch(sycl::queue & q, const float * conv_out, const float * alpha, co
                 int head_dim, int n_k_heads, int n_heads, int conv_dim, float scale, int n_slots, int n_rows,
                 int row0 = 0, int tpb_arg = -1, int nreal_arg = -1, pc_snap snap = {},
                 const float * pre_bt = nullptr, const float * pre_g = nullptr, bool qk_norm_pre = false,
-                float norm_eps = 0.f);
+                float norm_eps = 0.f, float * gdn_dpas_ws = nullptr);
 // qwen4exp GDN decode fusion: one launch for the four-segment grouped-int8
 // GEMV (qkv, gate, beta, alpha) with the causal-conv epilogue on the qkv rows
 // (pre-norm silu output + conv-window shift/snapshot) and the per-head beta/g

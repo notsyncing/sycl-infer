@@ -128,6 +128,17 @@ void engine::q4_alloc() {
         // recurrence keeps one [R][n_heads] beta/g pair per device so the
         // conv launch can precompute them once per token/head (PF_GDN_PF_SHARED).
         b.gdn_bg = F((size_t)2 * (size_t)std::max(1, hp.dt_rank) * (vfy_rows + (size_t)R));
+        const int dpas_nh = hp.d_state > 0 ? hp.qkv_dim() / hp.d_state - 2 * hp.n_group : 0;
+        const int dpas_nkh = hp.n_group;
+        const size_t dpas_nch = (size_t)((R + kMaxT - 1) / kMaxT);
+        const bool dpas_alloc = si::env::i32("PF_GDN_DPAS", 1) != 0 && hp.d_state == 128 && hp.n_group > 0
+                                && dpas_nh == 2 * dpas_nkh;
+        const size_t dpas_ws_bytes = dpas_alloc
+            ? (((size_t)dpas_nkh * dpas_nch * (8 * 8 * 128) + (size_t)dpas_nkh * dpas_nch * (16 * 2 * 128)
+                + (size_t)dpas_nh * dpas_nch * (2 * 8 * 128)) * sizeof(uint16_t)
+               + (size_t)dpas_nh * dpas_nch * 128 * sizeof(float))
+            : 0;
+        b.gdn_dpas = dpas_alloc ? F((dpas_ws_bytes + sizeof(float) - 1) / sizeof(float)) : nullptr;
         b.vfy_xq = (int8_t *)dev_alloc_on((int)d, vfy_rows * (size_t)std::max(1, hp.d_inner));
         b.vfy_asa = (uint16_t *)dev_alloc_on(
                 (int)d, vfy_rows * (size_t)std::max(1, hp.d_inner / 32) * sizeof(uint16_t));
@@ -153,9 +164,9 @@ void engine::q4_alloc() {
                 dev_queue((int)d).memset(b.gdn_bar, 0, 2 * sizeof(uint32_t));
             }
         }
-        if (!b.res || !b.res_alt || !b.xn || !b.gate || !b.segs || !b.info_dev || !b.gdn_bg || !b.hc_xq
-            || !b.hc_asa || !b.hc_xq_up || !b.hc_asa_up || !b.hc_scale || !b.hc_inj_part || !b.hc_coop_bar
-            || !b.vfy_xq || !b.vfy_asa) {
+        if (!b.res || !b.res_alt || !b.xn || !b.gate || !b.segs || !b.info_dev || !b.gdn_bg
+            || (dpas_alloc && !b.gdn_dpas) || !b.hc_xq || !b.hc_asa || !b.hc_xq_up || !b.hc_asa_up
+            || !b.hc_scale || !b.hc_inj_part || !b.hc_coop_bar || !b.vfy_xq || !b.vfy_asa) {
             throw std::runtime_error("qwen4exp: q4 activation allocation failed");
         }
     }
@@ -5883,7 +5894,12 @@ void engine::q4_forward_impl(int mode, int n_tok, bool with_head, int pp_stage, 
                         gdn_launch(DQ(dev), CONVOUT, ALPHA, wf32(dev, L.ssm_dt), wf32(dev, L.ssm_a), BETA, gs,
                                    ATTNPRE, ginf(dev), hp.d_state, hp.n_group, hp.dt_rank, hp.qkv_dim(),
                                    1.0f / std::sqrt((float)hp.d_state), state_slots_, 1, 0, n_tok, n_tok, snap,
-                                   pre_bt_pf, pre_g_pf, false, hp.rms_eps);
+                                   pre_bt_pf, pre_g_pf, false, hp.rms_eps,
+                                   (pre_bt_pf && !inf->mtp_dry
+                                    && (!inf->pc_active
+                                        || (inf->pos[0] % kBlockSize == 0 && snap.base != nullptr)))
+                                           ? buf(dev).gdn_dpas
+                                           : nullptr);
                     } else {
                         be.conv_l2(QKV, cs, wf32(dev, L.ssm_conv1d), CONVOUT, ginf(dev), hp.qkv_dim(), hp.conv_k,
                                    hp.d_state, hp.n_group, hp.rms_eps, NCH, q4x_.q4_verify_on_ ? n_tok : kMaxT, 0,

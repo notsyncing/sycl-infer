@@ -615,7 +615,20 @@ reduction-order changes.  Current defaults:
   per-channel conv fast path.  The bit-exact three-stage GDN mega-kernel
   exists as an opt-in (`decode.gdn_mega=0` default; `PF_Q4_GDN_MEGA`), with
   a resident 64-WG (up to 128) barrier; it is not a default because it is
-  neutral/slower and >128 resident WGs deadlock the barrier.
+  neutral/slower and >128 resident WGs deadlock the barrier.  Chunked
+  prefill (mode 2, `n_heads == 2*n_k_heads` geometry) uses the WG32
+  register-state f16 XMX DPAS recurrence by default (`PF_GDN_DPAS=1`;
+  `=0` restores the bit-exact l16 kernel).  Its device prep stages
+  half-rounded Q/K in a conflict-free `[dim][33]` float SLM layout, computes
+  only the lower-triangle DK/DQ dots, runs both value heads' log-decay scans
+  and meta planes in parallel, builds L/M and a fully-defined LI, and packs
+  B1/B2/LM as 64-bit half stores (0.29 ms/layer at 1024 tokens); the core is
+  ~0.54 ms/layer vs ~1.4 ms/layer for l16.  Prefix-cache snapshots are
+  written at every 32-token chunk boundary into the shared GDN checkpoint
+  layout; a PC-active forward whose base token is not 32-aligned falls back
+  to l16.  The per-device workspace (~17 MB at R=1024) is allocated only for
+  that geometry.  Arithmetic is the DPAS f16 state/matmul path (near-tie
+  quality contract, not bit-identical).
 * **Attention.** `decode.qk_norm_split` launches one 32-thread WG per
   (row, token, head group), bit-identical.  Dense decode split count follows
   `attn.dec_nsp_min=16`, `attn.dec_nsp_depth_base=16`, `dec_nsp_depth_div=50`
@@ -1583,7 +1596,7 @@ meaningful value reads the raw env with a `-1` sentinel.
 | `PF_Q4_ARGMAX_DEV=0` | on (`arch_ops::device_argmax=true`) | `=0` restores the host logits fetch + 248320-way scan for pure-greedy decode; device argmax keeps `(idx,val)` per split half and matches the host tie rule |
 | `PF_QSA_DEV_KPF1=1` | off | device BF16 k-only projection in the n_tok==1 dense deferred QSA path (host path hidden by epilogue overlap; device batch kernel measured ~1.3 ms slower per token) |
 | `PF_Q4_HC_PREQ=0`, `PF_Q4_HCDN_DIST=0`, `PF_Q4_HC_COOP=0`, `PF_Q4_HC_COOP_COMBINE=0`, `PF_Q4_HC_COOP_WGS=32`, `PF_Q4_HCN_FAST=0`, `PF_Q4_HCN_WG=1024`, `PF_Q4_HC_INJ_F32=0`, `PF_Q4_HCFUSE=0`, `PF_Q4_FUSE_HCD=1` (off by default) | profile defaults | HC combine+norm+quant, distributed down, cooperative sublayer, width, exact F32 inject, fused up/mix/inject, opt-in combine+down |
-| `PF_Q4_GDN_PRE=0`, `PF_Q4_GDN_CONV_FUSE=0`, `PF_GDN_CONV_FAST=0`, `PF_Q4_FUSE_GN=0`, `PF_Q4_GDN_MEGA` (off by default), `PF_Q4_GDN_MEGA_MODE`, `PF_Q4_GDN_MEGA_WGS` | profile defaults | GDN coefficient precompute, conv+GEMV fusion, fast conv, gated_norm+ssm_out, opt-in mega-kernel/grid |
+| `PF_Q4_GDN_PRE=0`, `PF_Q4_GDN_CONV_FUSE=0`, `PF_GDN_CONV_FAST=0`, `PF_Q4_FUSE_GN=0`, `PF_Q4_GDN_MEGA` (off by default), `PF_Q4_GDN_MEGA_MODE`, `PF_Q4_GDN_MEGA_WGS`, `PF_GDN_DPAS=0` | profile defaults; DPAS prefill on | GDN coefficient precompute, conv+GEMV fusion, fast conv, gated_norm+ssm_out, opt-in mega-kernel/grid, opt-out chunked-prefill DPAS recurrence |
 | profile-backed: `PF_Q4_GN_GEMV_FAST=0`, `PF_Q4_GN_SPEC=0`, `PF_Q4_GDN_BETA_EARLY=0`, `PF_Q4_GDN_CONV_PERSIST=0`, `PF_GDN_SHARED_QK=0`, `PF_GDN_SINGLE=0`, `PF_GDN_NORM_SPEC=0` | profile fields | per-kernel GDN form overrides |
 | `PF_Q4_ATTN_NSP_DEPTH=0`, `PF_Q4_ATTN_DEC_NS=N`, `PF_Q4_ATTN_NSP_MIN=N`, `PF_Q4_ATTN_NSP_PF=N`, `PF_ATTN_COMBINE_FAST=0`, `PF_QK_NORM_SPLIT=0`, `PF_Q4_GEMV_PERSIST=0`, `PF_Q4_GEMV_SLOTS=N` | profile defaults | attention split schedule/cap, combine staging, split qk norm, persistent fast GEMV |
 | `PF_Q4_ROUTER_FUSE=0`, `PF_Q4_FUSE_RTQ=0`, `PF_MOE_RT_FAST2=0`, `PF_MOE_RT_RANK=0`, `PF_MOE_RT_CSRPAR=0`, `PF_Q4_SHROUTER=0`, `PF_Q4_SHOVER=0`, `PF_Q4_SHPREF=0`, `PF_Q4_FUSE_FFN=0`, `PF_Q4_FUSE_GUQ=0`, `PF_Q4_FUSE_GUQ5=0`, `PF_MOE_DOWN_TAIL=0`, `PF_MOE_DOWN_HOIST=0`, `PF_Q4_GUQ_WG=512/1024`, `PF_MOE_SB128=0` | profile A770 on | router/shared/tail/gate-up fusions and tile/hoist controls |
