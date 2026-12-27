@@ -27,13 +27,16 @@
 #include "moe_dpas_ocl_zebin_mt4.h"
 #include "moe_dpas_ocl_zebin_u4_fuse.h"
 #include "moe_dpas_ocl_zebin_cb4_fuse.h"
+#include "moe_dpas_ocl_zebin_cb4_fuse_nooff.h"
 #include "moe_dpas_ocl_zebin_dn_i8.h"
 #include "moe_dpas_ocl_zebin_dn_u4.h"
 #include "moe_dpas_raw_ocl_zebin_q5_mt2.h"
 #include "moe_dpas_raw_ocl_zebin_q5_mt8.h"
+#include "moe_dpas_raw_ocl_zebin_q5_mt4.h"
 #include "moe_dpas_raw_ocl_zebin_q6_mt2.h"
 #include "moe_dpas_raw_ocl_zebin_q6_mt8.h"
 #include "moe_dpas_raw_ocl_zebin_q5_fuse.h"
+#include "moe_dpas_raw_ocl_zebin_q5_fuse_mt4.h"
 
 #ifdef SI_HAVE_DPAS_OCL
 #include <level_zero/ze_api.h>
@@ -60,11 +63,11 @@ struct plan_buf {
 
 struct ocl_queue_state {
     kernel_slot k[4]; // 0 mt2-u4, 1 mt4-u4, 2 mt2-cb4, 3 mt4-cb4
-    kernel_slot kf[2]; // fused gate/up->h: 0 u4, 1 cb4
+    kernel_slot kf[3]; // fused gate/up->h: 0 u4, 1 cb4, 2 cb4 (no offset plane)
     kernel_slot kd;    // predecoded int8 down store (Q6_K -> int8 per-32 scale)
     kernel_slot kdu;   // uniform u4 down store (single-plane, direct pair)
-    kernel_slot kr[4]; // 0 q5 mt2, 1 q5 mt8, 2 q6 mt2, 3 q6 mt8
-    kernel_slot kq[1]; // q5 MT8 fused gate/up->h
+    kernel_slot kr[5]; // 0 q5 mt2, 1 q5 mt8, 2 q6 mt2, 3 q6 mt8, 4 q5 mt4
+    kernel_slot kq[2]; // q5 fused gate/up->h: 0 MT8, 1 MT4
     uint8_t *ap = nullptr;
     size_t ap_cap = 0;
     float *asaT = nullptr, *axT = nullptr;
@@ -192,6 +195,9 @@ ocl_queue_state *get_state(sycl::queue &q) {
                 moe_dpas_ocl_zebin_u4_fuse::kZebinSize, wu4, 4, 4, "gemm_gu_u4", "u4-fuse");
     load_kernel(q, st->kf[1], moe_dpas_ocl_zebin_cb4_fuse::kZebin,
                 moe_dpas_ocl_zebin_cb4_fuse::kZebinSize, wu4, 4, 4, "gemm_gu_u4", "cb4-fuse");
+    load_kernel(q, st->kf[2], moe_dpas_ocl_zebin_cb4_fuse_nooff::kZebin,
+                moe_dpas_ocl_zebin_cb4_fuse_nooff::kZebinSize, wu4, 4, 4, "gemm_gu_u4",
+                "cb4-fuse-nooff");
     load_kernel(q, st->kd, moe_dpas_ocl_zebin_dn_i8::kZebin,
                 moe_dpas_ocl_zebin_dn_i8::kZebinSize, wu4, 4, 4, "gemm_gu_u4", "dn-i8");
     load_kernel(q, st->kdu, moe_dpas_ocl_zebin_dn_u4::kZebin,
@@ -212,6 +218,11 @@ ocl_queue_state *get_state(sycl::queue &q) {
                 moe_dpas_raw_ocl_zebin_q6_mt8::kZebinSize, w8, 8, 2, "gemm_raw_kq", "q6-mt8");
     load_kernel(q, st->kq[0], moe_dpas_raw_ocl_zebin_q5_fuse::kZebin,
                 moe_dpas_raw_ocl_zebin_q5_fuse::kZebinSize, w8, 8, 2, "gemm_raw_kq", "q5-fuse");
+    load_kernel(q, st->kr[4], moe_dpas_raw_ocl_zebin_q5_mt4::kZebin,
+                moe_dpas_raw_ocl_zebin_q5_mt4::kZebinSize, w8, 4, 2, "gemm_raw_kq", "q5-mt4");
+    load_kernel(q, st->kq[1], moe_dpas_raw_ocl_zebin_q5_fuse_mt4::kZebin,
+                moe_dpas_raw_ocl_zebin_q5_fuse_mt4::kZebinSize, w8, 4, 2, "gemm_raw_kq",
+                "q5-fuse-mt4");
     auto *raw = st.get();
     g_states.emplace(&q, std::move(st));
     return raw;
@@ -363,20 +374,28 @@ bool raw_layer_launch_locked(sycl::queue &q, int qtype, const uint8_t *bank, siz
     const int nE = n_expert;
     ocl_queue_state *st = get_state(q);
     if (!st) return false;
+    // Measured MT4/NT2 raw Q5 tiles (half the per-tile rows of the MT8
+    // variant, same N tile width) are the default; Q5_TILE4=0 restores MT8.
+    const char *tile_env = si::env::str("PF_Q4_DPAS_OCL_Q5_TILE4");
+    const bool q5_mt4 = !(tile_env && std::atoi(tile_env) == 0);
     const int base = (qtype == 6) ? 2 : 0;
-    const kernel_slot *cold = &st->kr[base + 1], *hot = cold;
+    const kernel_slot *cold = (qtype == 6) ? &st->kr[3]
+                                           : (q5_mt4 && st->kr[4].loaded ? &st->kr[4] : &st->kr[1]);
+    const kernel_slot *hot = cold;
     const char *fuse_env = si::env::str("PF_Q4_DPAS_OCL_Q5GU_FUSE");
+    const int fuse_slot = (q5_mt4 && st->kq[1].loaded) ? 1 : 0;
     const bool raw_fuse = allow_fuse && !(fuse_env && std::atoi(fuse_env) == 0) &&
-                          qtype == 5 && st->kq[0].loaded;
+                          qtype == 5 && st->kq[fuse_slot].loaded;
     const char *force_env = si::env::str("PF_Q4_DPAS_OCL_FORCE_MT");
     if (qtype == 128) {
         cold = hot = &st->kd;
     } else if (qtype == 129) {
         cold = hot = &st->kdu;
     } else {
-        if (!raw_fuse && force_env && std::atoi(force_env) == 2 && st->kr[base].loaded)
-            cold = hot = &st->kr[base];
-        if (raw_fuse) cold = hot = &st->kq[0];
+        if (!raw_fuse && force_env && std::atoi(force_env) == 2 &&
+            st->kr[(qtype == 6) ? 2 : 0].loaded)
+            cold = hot = &st->kr[(qtype == 6) ? 2 : 0];
+        if (raw_fuse) cold = hot = &st->kq[fuse_slot];
     }
     if (!cold->loaded) return false;
     const int mode = 1;
@@ -789,13 +808,16 @@ bool moe_dpas_ocl_gate_up_layer_launch(sycl::queue &q, const uint8_t *bank_g, si
     const kernel_slot *cold = cb4 ? &st->k[3] : &st->k[1];
     const kernel_slot *hot = cold;
     const char *fuse_env = si::env::str("PF_Q4_DPAS_OCL_FUSE_GU");
-    bool use_fuse = !(fuse_env && std::atoi(fuse_env) == 0) && st->kf[cb4 ? 1 : 0].loaded;
+    const char *nooff_env = si::env::str("PF_Q4_DPAS_OCL_CB4_NOOFF");
+    const bool cb4_nooff = !(nooff_env && std::atoi(nooff_env) == 0);
+    const int fslot = cb4 ? ((cb4_nooff && st->kf[2].loaded) ? 2 : 1) : 0;
+    bool use_fuse = !(fuse_env && std::atoi(fuse_env) == 0) && st->kf[fslot].loaded;
     const char *uf = si::env::str("PF_Q4_DPAS_OCL_FORCE_U4_MT");
     if (uf && std::atoi(uf) == 2 && (cb4 ? st->k[2].loaded : st->k[0].loaded)) {
         cold = hot = cb4 ? &st->k[2] : &st->k[0];
         use_fuse = false;
     }
-    if (use_fuse) cold = hot = &st->kf[cb4 ? 1 : 0];
+    if (use_fuse) cold = hot = &st->kf[fslot];
     if (!cold->loaded) return false;
     const char *cb4_env = si::env::str("PF_Q4_DPAS_OCL_CB4");
     if (cb4 && cb4_env && std::atoi(cb4_env) == 0) return false;

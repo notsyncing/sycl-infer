@@ -159,57 +159,70 @@ __kernel void gemm_raw_kq(
 #if QTYPE == 5
 #pragma unroll
 #endif
-    for (int sb = 0; sb < 8; sb++) {
-      const int g = blk * 8 + sb;
-      int8 bv[NT];
-      float stv[NT], ofv[NT];
+    for (int sp = 0; sp < 4; sp++) {
+      // Load the two 16-byte qs halves once; low-nibble (even sb) and
+      // high-nibble (odd sb) groups share the same 32 bytes.
+      uint4 qs0[NT], qs1[NT];
 #pragma unroll
       for (int j = 0; j < NT; j++) {
-        const __global uchar* blkptr = RAWP(j) + (long)blk * 176;
-        int sc8 = 0, mi8 = 0;
-#if PRELOAD_HDR
-        q5_scale_min(hdr5[j].y, hdr5[j].z, hdr5[j].w, sb, &sc8, &mi8);
-        stv[j] = d5[j] * (float)sc8;
-        ofv[j] = -(dm5[j] * (float)mi8);
-#else
-        const uint4 hh = *((const __global uint4*)blkptr);
-        const __global half* hp = (const __global half*)blkptr;
-        q5_scale_min(hh.y, hh.z, hh.w, sb, &sc8, &mi8);
-        stv[j] = (float)hp[0] * (float)sc8;
-        ofv[j] = -((float)hp[1] * (float)mi8);
-#endif
-        const int sh = (sb & 1) ? 4 : 0;
-        uint w[8];
-#pragma unroll
-        for (int kh = 0; kh < 2; kh++) {
-          const uint4 qs4 = *((const __global uint4*)(blkptr + 48 + (sb >> 1) * 32 + kh * 16));
-          const uint qa[4] = {qs4.x, qs4.y, qs4.z, qs4.w};
-          const uint4 qhx = (kh == 0) ? qhl5[j] : qhh5[j];
-          const uint ha[4] = {qhx.x, qhx.y, qhx.z, qhx.w};
-#pragma unroll
-          for (int ww = 0; ww < 4; ww++) {
-            const uint nib = (sh == 0) ? (qa[ww] & 0x0F0F0F0FU) : ((qa[ww] >> 4) & 0x0F0F0F0FU);
-            const uint hi = ((ha[ww] >> sb) & 0x01010101U) << 4;
-            w[kh * 4 + ww] = nib | hi;
-          }
-        }
-        bv[j] = (int8)((int)w[0], (int)w[1], (int)w[2], (int)w[3],
-                       (int)w[4], (int)w[5], (int)w[6], (int)w[7]);
+        const __global uchar* blkptr = RAWP(j) + (long)blk * 176 + 48 + sp * 32;
+        qs0[j] = *((const __global uint4*)blkptr);
+        qs1[j] = *((const __global uint4*)(blkptr + 16));
       }
 #pragma unroll
-      for (int i = 0; i < MT; i++) {
-        if (i * 8 >= valid) continue;
-        const int8 av = *(__global const int8*)(AP + (long)(g * 8 + l) * (long)M_stride * 4 +
-                                                (long)(m0 + i * 8) * 4);
-        const float8 asav = vload8(0, asaT + (long)g * M_stride + (long)(m0 + i * 8));
-        const float8 axv = vload8(0, axT + (long)g * M_stride + (long)(m0 + i * 8));
+      for (int eo = 0; eo < 2; eo++) {
+        const int sb = sp * 2 + eo;
+        const int g = blk * 8 + sb;
+        const int sh = eo ? 4 : 0;
+        int8 bv[NT];
+        float stv[NT], ofv[NT];
 #pragma unroll
         for (int j = 0; j < NT; j++) {
-          const int8 r = intel_sub_group_i8_i8_matrix_mad_k32(av, bv[j], zero8);
-          const float8 f = (float8)((float)r.s0, (float)r.s1, (float)r.s2, (float)r.s3,
-                                    (float)r.s4, (float)r.s5, (float)r.s6, (float)r.s7);
-          acc[i][j] = mad(asav * stv[j], f, acc[i][j]);
-          acc[i][j] = mad(axv, ofv[j], acc[i][j]);
+          int sc8 = 0, mi8 = 0;
+#if PRELOAD_HDR
+          q5_scale_min(hdr5[j].y, hdr5[j].z, hdr5[j].w, sb, &sc8, &mi8);
+          stv[j] = d5[j] * (float)sc8;
+          ofv[j] = -(dm5[j] * (float)mi8);
+#else
+          const __global uchar* blkptr = RAWP(j) + (long)blk * 176;
+          const uint4 hh = *((const __global uint4*)blkptr);
+          const __global half* hp = (const __global half*)blkptr;
+          q5_scale_min(hh.y, hh.z, hh.w, sb, &sc8, &mi8);
+          stv[j] = (float)hp[0] * (float)sc8;
+          ofv[j] = -((float)hp[1] * (float)mi8);
+#endif
+          uint w[8];
+#pragma unroll
+          for (int kh = 0; kh < 2; kh++) {
+            const uint4 qs4 = (kh == 0) ? qs0[j] : qs1[j];
+            const uint qa[4] = {qs4.x, qs4.y, qs4.z, qs4.w};
+            const uint4 qhx = (kh == 0) ? qhl5[j] : qhh5[j];
+            const uint ha[4] = {qhx.x, qhx.y, qhx.z, qhx.w};
+#pragma unroll
+            for (int ww = 0; ww < 4; ww++) {
+              const uint nib = (sh == 0) ? (qa[ww] & 0x0F0F0F0FU) : ((qa[ww] >> 4) & 0x0F0F0F0FU);
+              const uint hi = ((ha[ww] >> sb) & 0x01010101U) << 4;
+              w[kh * 4 + ww] = nib | hi;
+            }
+          }
+          bv[j] = (int8)((int)w[0], (int)w[1], (int)w[2], (int)w[3],
+                         (int)w[4], (int)w[5], (int)w[6], (int)w[7]);
+        }
+#pragma unroll
+        for (int i = 0; i < MT; i++) {
+          if (i * 8 >= valid) continue;
+          const int8 av = *(__global const int8*)(AP + (long)(g * 8 + l) * (long)M_stride * 4 +
+                                                  (long)(m0 + i * 8) * 4);
+          const float8 asav = vload8(0, asaT + (long)g * M_stride + (long)(m0 + i * 8));
+          const float8 axv = vload8(0, axT + (long)g * M_stride + (long)(m0 + i * 8));
+#pragma unroll
+          for (int j = 0; j < NT; j++) {
+            const int8 r = intel_sub_group_i8_i8_matrix_mad_k32(av, bv[j], zero8);
+            const float8 f = (float8)((float)r.s0, (float)r.s1, (float)r.s2, (float)r.s3,
+                                      (float)r.s4, (float)r.s5, (float)r.s6, (float)r.s7);
+            acc[i][j] = mad(asav * stv[j], f, acc[i][j]);
+            acc[i][j] = mad(axv, ofv[j], acc[i][j]);
+          }
         }
       }
     }

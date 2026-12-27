@@ -450,9 +450,15 @@ override disables the split schedule because the prefix assumes BM=64.
 bank (or raw Q5_K layers 32-39), with token-permute/CSR constructed by
 `moe_csr_build_actq_launch` (fused build + activation quantization,
 `PF_Q4_CSR_ACTQ_FUSE=0` fallback) and gate/up+SiLU+quant fused in one launch.
-Q5_K/Q6_K down projections use a predecoded signed-int8 store beside the raw
-bank when free memory allows (`PF_Q4_DN_I8=1`, default; 512 MiB reserve;
-18-20 layers fit at 64k/128k), otherwise the raw DP4A/OCL path.  Dense shared
+u4/cb4 gate/up uses MT4/NT4 (32-row) tiles; the cb4 fused kernel selects the
+offset-free zebin (`cb4_fuse_nooff`, offsets are structurally zero for the
+IQ4_XS/IQ4_NL codebook; `PF_Q4_DPAS_OCL_CB4_NOOFF=0` restores WITH_OFF=1).
+Raw Q5_K gate/up/down uses MT4/NT2 tiles (`PF_Q4_DPAS_OCL_Q5_TILE4=0` restores
+the older MT8/NT2 variant) and loads each block's two 16-byte `qs` halves once
+for both the low- and high-nibble 32-value sub-blocks. Q5_K/Q6_K down
+projections use a predecoded signed-int8 store beside the raw bank when free
+memory allows (`PF_Q4_DN_I8=1`, default; 512 MiB reserve; 17/17/13/11 layers
+fit at 4k/16k/64k/128k), otherwise the raw DP4A/OCL path.  Dense shared
 prefill reuses the routed activation `A.xq/A.asa/A.xs` via
 `dnnl_gemm::gemm_i8_csr` (`PF_Q4_SH_REUSE=0` fallback), and routed down fuses
 f32 activation quantization/AP packing (`PF_Q4_DOWN_F32=0` fallback).  The
@@ -1600,6 +1606,7 @@ meaningful value reads the raw env with a `-1` sentinel.
 
 | flag / env | default | meaning |
 |---|---|---|
+| `PF_Q4_DPAS_OCL_Q5_TILE4=0`, `PF_Q4_DPAS_OCL_CB4_NOOFF=0` | on | raw Q5_K DPAS MT4/NT2 tiles vs legacy MT8/NT2; cb4 fused kernel without the zero offset plane / offset mad |
 | `PF_MOE_Q5_DP4A=0`, `PF_MOE_Q5_DP4A_BM`, `PF_MOE_Q5_DP4A_BN` | profile 1/64/128 on A770 | raw Q5_K prefill gate/up/down DP4A tiled kernel |
 | `PF_MOE_Q6_DP4A=0`, `PF_MOE_Q6_DP4A_BM`, `PF_MOE_Q6_DP4A_BN` | profile 1 / same tiles | raw Q6_K down DP4A tiled kernel |
 | `PF_MOE_U4_FUSE=0`, `PF_Q4_TILED_DN=0`, `PF_MOE_TILED_GU=0`, `PF_MOE_TILED_GU_BN128=1`, `PF_MOE_TILED_SPLIT=0` | on | fused u4/cb4 prefill gate+up and tiled-gate/down controls; `GU_BN128` restores the exact 128-column N=640 gate/up tile (BN=256 default); `SPLIT=0` restores one-WG-per-expert pair-tile looping in the super chunk |

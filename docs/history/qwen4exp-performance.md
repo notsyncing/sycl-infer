@@ -4709,3 +4709,40 @@ Campaign notes:
   already at the measured read-bandwidth floor); in-SLM int8 dp4a selector
   score (pool int8+scales in SLM, query int8 in registers) measured 0.77 vs
   0.73 ms/layer at 16k, no faster than f32 tile=2, removed.
+
+
+### 2026-12-27 — routed-expert prefill kernel A/B (2x Arc A770 AOT acm-g10)
+
+2x A770 AOT `acm-g10`, oneDNN 2026.1, `Qwen4-35B-A3B-UD-Q4_K_M`, map
+`0-19:gpu.0,20-39:gpu.1`, `--max-slots 1 --engram-ram-mb 65536`, PC on,
+`sycl-infer bench --json --pp 512 --tg 128 --depths D --reps 2 --warmup 1
+--prefix-cache on` (64k `--reps 1`; one process per cell, paired same-session
+baseline vs final binaries).  Changes kept: raw Q5_K gate/up/down MT4/NT2
+(default; `PF_Q4_DPAS_OCL_Q5_TILE4=0` restores MT8/NT2), dedupe of the two
+16-byte Q5 `qs` loads across the even/odd 32-value sub-blocks, and the cb4
+fused gate/up offset-free zebin (`PF_Q4_DPAS_OCL_CB4_NOOFF=0` restores
+WITH_OFF=1).  All arithmetic order per output is unchanged; model-free kernel
+tests show the same `max|diff|` vs reference in both env arms.
+
+| ctx | cold pp tok/s base -> final | warm pp tok/s base -> final | cold tg base -> final | warm tg base -> final |
+|---:|---:|---:|---:|---:|
+| 4k | 3740.1 -> **3782.5** (+1.1%) | 9815.2 -> **9921.4** (+1.1%) | 51.2 -> 50.9 | 51.1 -> 51.2 |
+| 16k | 3668.5 -> **3693.1** (+0.7%) | 31872.4 -> 31714.6 (-0.5%) | 50.7 -> 50.5 | 51.1 -> 50.8 |
+| 64k | 3341.4 -> **3361.5** (+0.6%) | 111788 -> 112222 (+0.4%) | 49.6 -> 49.6 | 49.8 -> 49.9 |
+
+`pp512` cells (ctx 20480): 2089/2104 -> 2127/2134 cold/warm.  `[q4pp]` warm
+16k stage averages 259.1/251.6 -> 257.3/249.0 ms; 64k 300.4/299.9 ->
+298.2/298.5 ms.  `PF_Q4_KTIME` full 1024-token chunks (mean ms/layer, base ->
+final): raw Q5_K gate/up 2.845 -> 2.571 (-9.6%), cb4 gate/up 3.518 -> 3.374
+(-4.1%), raw Q5_K down dev0 1.525 -> 1.462 (-4.1%) and dev1 1.838 -> 1.713
+(-6.8%); u4 gate/up and the predecoded int8 down store are unchanged within
+noise.  Validation: `test_moe_dpas_ocl` default and both legacy env arms OK,
+`test_kernel_units_moe_qsa` and `test_kernel_units_moe2` (default and
+`PF_SKIP_DPAS=1`) OK, `test_decode_vs_prefill` on 35B all 8 cases OK,
+`check_kernel_coverage.py` 288/288 and `check_arch_boundaries.py` clean.
+Explored and rejected in this scope: larger MT tiles (u4/cb4 MT5-8/NT4 spill
+or slow, MT5/6/8-NT2 slower from AP traffic/register pressure), MT4/NT2 at
+128-GRF (u4 2.69 vs 2.32 ms/layer), 32-bit unpack rewrite (neutral/slower),
+`-cl-fast-relaxed-math` (<=1.7% kernel-only, arithmetic change), raw Q5
+MT2/NT2 gate/up (2.61 vs 2.37 ms/layer), `PF_MOE_BATCH_U4=1` oneDNN u4
+batched gate/up (4k cold pp 3792 -> 3471 tok/s, -8.5%), and 128-GRF fallback.
