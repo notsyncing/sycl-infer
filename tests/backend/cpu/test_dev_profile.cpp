@@ -159,6 +159,8 @@ static void decode_profile_values(const char * who, const dev::profile & p, int 
     expect_int((std::string(who) + " attn.qsa_dec_nsp").c_str(), p.attn.qsa_dec_nsp, is_a770 ? 96 : 0);
     expect_int((std::string(who) + " attn.qsa_topk_single_max_pools").c_str(),
                p.attn.qsa_topk_single_max_pools, is_a770 ? 32768 : 0);
+    expect_int((std::string(who) + " attn.qsa_i8_dp4a").c_str(), p.attn.qsa_i8_dp4a, is_a770 ? 1 : 0);
+    expect_int((std::string(who) + " attn.qsa_score_p").c_str(), p.attn.qsa_score_p, is_a770 ? 32 : 64);
     expect_int((std::string(who) + " moe.down_hoist").c_str(), p.moe.down_hoist, 1);
     expect_int((std::string(who) + " moe.rt_rank").c_str(), p.moe.rt_rank, 1);
     expect_int((std::string(who) + " moe.rt_rank_max_experts").c_str(), p.moe.rt_rank_max_experts, 256);

@@ -16,6 +16,13 @@
 using namespace si;
 using namespace sycl;
 
+namespace {
+struct TestEnvReloadInit {
+    TestEnvReloadInit() { setenv("PF_TEST_ENV_RELOAD", "1", 1); }
+};
+TestEnvReloadInit g_test_env_reload_init;
+} // namespace
+
 static int g_fail = 0;
 static void fail(const char * name, const char * what) {
     std::printf("%-32s FAIL (%s)\n", name, what);
@@ -1268,8 +1275,10 @@ static void test_qsa_direct(queue & q) {
                     dt == kv_dtype_t::i8 ? (const void *)d_cvs : nullptr, &sc);
         // direct attention reading the same paged rows through src_tab
         // (classic arithmetic: PF_QSA_DIRECT_V2 defaults on now, so pin the
-        // exact arm explicitly for the gather+attn oracle)
+        // exact arm explicitly for the gather+attn oracle; the A770 profile
+        // defaults PF_QSA_I8_DP4A on, so pin that off for the exact oracle)
         setenv("PF_QSA_DIRECT_V2", "0", 1);
+        setenv("PF_QSA_I8_DP4A", "0", 1);
         const bool ok = qsa_attn_direct_launch(q, d_q, d_k, d_v, d_ks, d_vs, d_part_dir, d_tab, d_sel, d_counts,
                                                row_stride, nh, nkv, hd, nsp, n_rows, 1.0f / std::sqrt((float)hd));
         std::vector<float> ref((size_t)n_rows * nh * nsp * pstride), dir(ref.size());
@@ -1331,6 +1340,35 @@ static void test_qsa_direct(queue & q) {
             std::snprintf(lab, sizeof(lab), "qsa_attn_direct_v2 %s", dt == kv_dtype_t::f16 ? "f16" : "i8");
             std::printf("%-32s %s (max|diff|=%.3g rel=%.3g)\n", lab, bad2 ? "FAIL" : "OK", mx2, mrel2);
             if (bad2) g_fail++;
+            if (dt == kv_dtype_t::i8) {
+                // i8 query-quantized dp4a K dot: approximate by construction
+                // (32-dim q group absmax/127); assert the attention partials
+                // stay close to the f32-scaled i8 oracle.
+                setenv("PF_QSA_I8_DP4A", "1", 1);
+                const bool ok_dp = qsa_attn_direct_launch(q, d_q, d_k, d_v, d_ks, d_vs, d_part_dir, d_tab, d_sel,
+                                                          d_counts, row_stride, nh, nkv, hd, nsp, n_rows,
+                                                          1.0f / std::sqrt((float)hd));
+                std::vector<float> dirp(ref.size());
+                q.memcpy(dirp.data(), d_part_dir, dirp.size() * 4).wait();
+                double mxp = 0, mrelp = 0;
+                bool badp = !ok_dp;
+                for (size_t i = 0; i < ref.size(); i++) {
+                    if (ref[i] == dirp[i]) continue;
+                    if (!std::isfinite(ref[i]) || !std::isfinite(dirp[i])) {
+                        badp = true;
+                        continue;
+                    }
+                    const double d = std::fabs((double)ref[i] - (double)dirp[i]);
+                    const double rel = d / std::max(1.0, (double)std::fabs(ref[i]));
+                    mxp = std::max(mxp, d);
+                    mrelp = std::max(mrelp, rel);
+                    if (d > 1e-2 * std::max(1.0, (double)std::fabs(ref[i]))) badp = true;
+                }
+                std::snprintf(lab, sizeof(lab), "qsa_attn_direct_i8_dp4a");
+                std::printf("%-32s %s (max|diff|=%.3g rel=%.3g)\n", lab, badp ? "FAIL" : "OK", mxp, mrelp);
+                if (badp) g_fail++;
+                setenv("PF_QSA_I8_DP4A", "0", 1);
+            }
             unsetenv("PF_QSA_DIRECT_V2");
             const bool ok_def = qsa_attn_direct_launch(q, d_q, d_k, d_v, d_ks, d_vs, d_part_dir, d_tab, d_sel,
                                                        d_counts, row_stride, nh, nkv, hd, nsp, n_rows,
@@ -1378,6 +1416,7 @@ static void test_qsa_direct(queue & q) {
         if (d_cks) free(d_cks, q); if (d_cvs) free(d_cvs, q);
         free(d_htab, q); free(d_sc, q);
         unsetenv("PF_QSA_DIRECT_V2");
+        unsetenv("PF_QSA_I8_DP4A");
     };
     run_dtype(kv_dtype_t::f16, "qsa_attn_direct_launch f16");
     run_dtype(kv_dtype_t::i8, "qsa_attn_direct_launch i8");

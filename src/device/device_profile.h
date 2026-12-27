@@ -304,6 +304,19 @@ struct profile {
         // (byte-identical cutoffs).  0 = always use the parallel form (legacy).
         // Env PF_QSA_TOPK_SINGLE_MAX overrides; PF_QSA_TOPK_PAR=0 forces single.
         int qsa_topk_single_max_pools;
+        // PF_QSA_I8_DP4A: quantize each 32-dim query group to int8 (absmax/127)
+        // and compute the i8 K dot with two dp4a instead of converting K to f32
+        // and running f32 FMA.  V still accumulates in f32 with the i8 scale.
+        // Measured on A770 at 16k depth: sparse i8 attention 22.6 -> 17.0
+        // ms/layer, 128k-class prefill +11%; 64k PPL delta +0.0008, 594
+        // near-tie flips, 0 confident flips vs the f32-scaled i8 K path.
+        // f16 KV is unchanged (the kernel's non-i8 branch does not quantize).
+        int qsa_i8_dp4a;
+        // PF_QSA_SCORE_P: pool columns per score-tile work-group (R=8 rows
+        // fixed).  P=32 halves the SLM tile from 32 KiB to 16 KiB and raises
+        // resident work-group count; A770 16k/64k prefill score 0.94 -> 0.73
+        // ms/layer, 64k cold/immediate warm pp +1.4%/+1.8%.
+        int qsa_score_p;
     } attn;
 
     // Feature defaults.  The native 4/5-bit stores cut bytes per weight, so

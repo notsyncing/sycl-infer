@@ -834,15 +834,32 @@ type qualify, with host fallbacks:
   probe measured f16 67.2 -> 27.4 ms/attention layer and i8 56.8 -> 35.1 ms
   (gather + attention + combine vs direct + combine).  Both host-selected and
   device-selected prefill entry points use it.
+* **i8 K dot DP4A (`PF_QSA_I8_DP4A`, A770 profile `attn.qsa_i8_dp4a=1`):** the
+  i8 direct kernel was instruction-bound (16k sparse attention 22.6 ms/layer
+  vs f16 13 ms).  Each warp now quantizes its query per 32-dim group
+  (absmax/127, packed int8) once per row/head; per selected key the K dot is
+  two `dp4a_s8s8` on raw int8 K words scaled by `q_group_scale * k_scale`, while
+  V still accumulates in f32 with the i8 scale.  K conversions are gone: i8
+  sparse attention 22.6 -> 17.0 ms/layer at 16k, 128k i8 cold prefill
+  2803 -> 3166 tok/s (+12.9%), decode tg +0.7%.  Quality vs the exact
+  f32-scaled i8 K path on the 3x8k docs chunk: PPL delta +0.0008 (6.7289 ->
+  6.7277), 594 near-tie flips, **0 confident flips** (`--reference` dump); the
+  model-free unit pins the dp4a arm to rel <= 1e-2 (measured max|diff|=0.0089,
+  rel=0.0065).  `PF_QSA_I8_DP4A=0` restores the exact f32-scaled i8 path; f16
+  KV takes the unquantized branch.
 * **Long-context selector kernels (current defaults).** The selector score
-  kernel uses `PF_QSA_SCORE_TILE=2`: R=8 rows × P=64 pools per work-group,
-  with the f32 pool tile in SLM converted once per WG and the 4-head query row
-  in registers.  Flat sparse prefill caps the split count at 4 on the A770
+  kernel uses `PF_QSA_SCORE_TILE=2`: R=8 rows × P pools per work-group, with
+  the f32 pool tile in SLM converted once per WG and the 4-head query row in
+  registers.  A770 profile `attn.qsa_score_p=32` (`PF_QSA_SCORE_P=16/32/64`)
+  halves the 32 KiB SLM tile to 16 KiB for more resident WGs (score 0.94 ->
+  0.73 ms/layer at 16k, 64k cold/warm pp +1.4%/+1.8%; arithmetic per pair
+  unchanged).  Flat sparse prefill caps the split count at 4 on the A770
   (`PF_QSA_PF_NSP` overrides), and the direct path defaults to the
   hardware-exp/fma online-softmax V2 (`PF_QSA_DIRECT_V2=1`).  These cut serial
   64k prefill 1538→1751 tok/s and 128k 1246→1429 tok/s (+14–15%) with
   identical generated tokens; the selector pool is **f16**, so an int8
-  selector is a separate quality-sensitive approximation, not a layout change.
+  selector is a separate quality-sensitive approximation, not a layout change
+  (an in-SLM int8 dp4a score prototype measured no faster than f32 tile=2).
 * **Decode selector and attention.** Every sparse decode position
   (`pos+1 > idx_top_k`, hence `pos >= policy.qsa_sel_dev_depth = 2048`) uses
   the recorded device selector graph; the host selector remains only as the
@@ -1572,7 +1589,8 @@ meaningful value reads the raw env with a `-1` sentinel.
 | `PF_QSA_SEL_DEV=0/1`, `PF_QSA_SEL_DEV_DEPTH=N` | auto, profile 2048 | host/device decode selector selection and crossover (2048 = every sparse position; host fallback explicit) |
 | `PF_QSA_PF_SEL_DEV=0`, `PF_QSA_PF_DEV=0` | on | host sparse-prefill selector / host sparse-prefill attention |
 | `PF_QSA_PF_STAGED=0/1`, `PF_QSA_PF_WAVE=N`, `PF_QSA_PF_NSP=N` | auto >48 MB/card, 8, profile | staged long-context pool, prefill wave and split count |
-| `PF_QSA_SCORE_TILE=0/1/2`, `PF_QSA_DIRECT_V2=0`, `PF_QSA_VFY_DIRECT=0`, `PF_QSA_VFY_NSP=N` | 2 / on / on / 0 | tiled selector score, direct-v2 online softmax, verify direct attention/split |
+| `PF_QSA_SCORE_TILE=0/1/2`, `PF_QSA_SCORE_P=16/32/64`, `PF_QSA_DIRECT_V2=0`, `PF_QSA_VFY_DIRECT=0`, `PF_QSA_VFY_NSP=N` | 2 / profile 32 A770 (64 else) / on / on / 0 | tiled selector score and pool tile width, direct-v2 online softmax, verify direct attention/split |
+| `PF_QSA_I8_DP4A=0/1` | profile 1 A770 (0 else) | i8 direct attention query-quantized dp4a K dot (V f32-scaled); `=0` restores f32-scaled int8 K |
 | `PF_QSA_TOPK_PAR=0`, `PF_QSA_TOPK_SINGLE_MAX=N`, `PF_QSA_TOPK_WG=N` | par on, profile 32768, card WG | exact top-k single-WG vs parallel and width |
 | `PF_QSA_DEC_NSP=N`, `PF_QSA_TIME=1` | profile 96 / off | QSA sparse split count, split timing |
 | `PF_Q4_NOQSA=1` | off | force dense attention everywhere (MTP/QSA off) |

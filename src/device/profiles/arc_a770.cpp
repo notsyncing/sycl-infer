@@ -153,6 +153,8 @@ static const profile arc_a770 = {
         // decode depth) and saves 17 launches/layer; 32768 is the measured
         // crossover for the decode depths this profile serves.
         .qsa_topk_single_max_pools = 32768,
+        .qsa_i8_dp4a = 1,       // i8 QSA direct: dp4a query-quantized K dot, measured +11% 128k-class prefill
+        .qsa_score_p = 32,
     },
 
     // the native 4/5-bit stores save real decode bandwidth here (0.625/0.75 vs

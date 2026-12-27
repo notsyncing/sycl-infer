@@ -4669,3 +4669,43 @@ suffix prefill (<1024 tokens) runs serial. 1024 chunks beat 512 by 12-17%
 (fixed chunk overhead and lower per-expert M); auto-on gates/fallbacks are in
 AGENTS.md and design 18 §4.2.1.  Older campaign tables and rejected variants
 are archived in [`history/qwen4exp-performance.md`](history/qwen4exp-performance.md).
+
+### 2026-12-27 — i8 sparse attention DP4A and selector tile P=32
+
+Superseded 2026-12-26 latest cells (build `5556a78`, same AOT acm-g10/2x A770,
+`--max-slots 1 --engram-ram-mb 65536`, PC on, `--reps 2 --warmup 1`, 64k/128k
+`--reps 1`; prompt = D-128):
+
+| ctx | KV | cold pp tok/s (wall) | warm eff / suffix (wall) | cold/warm tg |
+|---:|:--:|---:|---|---:|
+| 512 | f16 | 1836.9 (0.209 s) | 1847.0 / 1847.0 (0.208 s) | 57.14 / 57.12 |
+| 4 096 | f16 | 3741.1 (1.061 s) | 9797.1 / 2212.2 (0.405 s) | 51.01 / 51.19 |
+| 16 384 | f16 | 3664.2 (4.436 s) | 31446.0 / 1733.2 (0.517 s) | 50.46 / 50.69 |
+| 65 536 | f16 | 3428.9 (19.075 s) | 111959.1 / 1533.7 (0.584 s) | 44.94 / 49.82 |
+| 131 072 | i8 | 2803.4 (46.708 s) | 175319.4 / 1199.6 (0.747 s) | 48.19 / 48.38 |
+
+128k PC request: cold 49.364 s / prefill 46 708.2 ms / 2803.4 tok/s;
+warm hit 3.393 s / prefill 746.9 ms / 175 319 eff / suffix 1199.6 / tg 48.38.
+Current numbers and mechanism are in PERFORMANCE §5.1/§5.4, design 18 §5 and
+`docs/hardware/arc-a770.md` §4.6.
+
+Campaign notes:
+
+* `PF_QSA_I8_DP4A` (A770 `attn.qsa_i8_dp4a=1`): query per-32-dim int8
+  (absmax/127) + two `dp4a_s8s8` K dots; V keeps f32×scale.  16k i8 sparse
+  attention 22.6 -> 17.0 ms/layer; 128k i8 cold prefill 2803 -> 3166
+  (+12.9%), warm suffix 1199.6 -> 1370.5, tg 48.19/48.38 -> 48.52/48.88.
+  Quality vs exact f32-scaled i8 on a 3×8k docs chunk (`perplexity
+  --protocol llama-perplexity --chunks 3 --dump-logp/--reference`): PPL 6.7289
+  -> 6.7277 (delta +0.0008), 594/12285 near-tie flips, **0 confident flips**
+  (margin >=2), mean|dlogp| 0.090; model-free direct unit rel 0.00646
+  (max|diff| 0.00888).  `PF_QSA_I8_DP4A=0` restores the exact path.
+* `attn.qsa_score_p=32` (`PF_QSA_SCORE_P=16/32/64`): score tile SLM 32 -> 16
+  KiB, 16k score 0.94 -> 0.73 ms/layer (P16 same runtime, P32 chosen for fewer
+  WG launches); 64k i8 cold/warm pp +1.4%/+1.8%; per-pair arithmetic identical.
+* Rejected/measured-neutral: `PF_QSA_ATTN_PACKED_WG` (256-thread WG carrying
+  the 8 query heads of one kv head for a row/split; bit-identical) gave only
+  +0.9% cold/+2.0% warm pp at 16k and was removed (the selected-key path is
+  already at the measured read-bandwidth floor); in-SLM int8 dp4a selector
+  score (pool int8+scales in SLM, query int8 in registers) measured 0.77 vs
+  0.73 ms/layer at 16k, no faster than f32 tile=2, removed.

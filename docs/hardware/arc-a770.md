@@ -524,6 +524,16 @@ Neutral / negative (keep off unless a new measurement overrides):
   and decode.  Keep `PF_QSA_DIRECT=0` only as the A/B fallback; i4/mixed/fallback
   paths still use the compact pool.  Lazy allocation means the compact pool and
   per-layer host prefill staging are only allocated on the fallback path.
+* **i8 direct attention is instruction-bound; A770 defaults the DP4A query
+  quantization on.**  16k sparse i8 attention measured 22.6 ms/layer (~constant
+  with depth) vs f16 13 ms/layer, not bandwidth-bound: per-key K int8->f32
+  conversion and four half scale loads dominate.  `attn.qsa_i8_dp4a=1`
+  (`PF_QSA_I8_DP4A`) quantizes the warp's query per 32-dim group (absmax/127)
+  and computes the K dot with two `dp4a_s8s8` on raw int8 words; V stays
+  f32-scaled.  Measured 22.6 -> 17.0 ms/layer at16k, 128k i8 cold prefill
+  2803 -> 3166 tok/s (+12.9%), 0 confident flips / PPL delta +0.0008 vs exact.
+  Also default `attn.qsa_score_p=32` halves the score tile SLM (32->16 KiB):
+  0.94 -> 0.73 ms/layer at 16k, 64k cold/warm pp +1.4%/+1.8% (bit-identical).
 * **Staged-prefill pool handoff:** at 128k/1M the last staged prefill chunk
   already wrote the full pool into the slot's f16 device pool; the first decode
   `qsa_idx_handoff` reuses it and sends only the kp-token ring, removing 84 MB

@@ -159,7 +159,7 @@ namespace {
 // separate kernel so the default path stays the exact classic arithmetic and
 // carries no extra branches/registers (an earlier single kernel with runtime
 // mode branches cost ~100 ms/chunk on the sparse prefill shape).
-template <typename KV, bool V2>
+template <typename KV, bool V2, bool QDP4A = false>
 static void qsa_direct_impl(queue & q, const float * qbuf, const KV * kp_base, const KV * vp_base,
                             const sycl::half * ksc_base, const sycl::half * vsc_base, float * partials,
                             const int32_t * src_table, const int32_t * sel, const int32_t * counts,
@@ -167,6 +167,7 @@ static void qsa_direct_impl(queue & q, const float * qbuf, const KV * kp_base, c
                             int head_dim, int n_splits, int n_rows, float scale, step_info * info, bool order) {
     constexpr int HD = 256;
     constexpr bool SC = std::is_same_v<KV, int8_t>;
+    constexpr bool QD = QDP4A && SC;
     const int qstride = n_head * 2 * head_dim;
     const int pstride = 2 + head_dim;
     const int total_warps = n_rows * n_head * n_splits;
@@ -223,6 +224,35 @@ static void qsa_direct_impl(queue & q, const float * qbuf, const KV * kp_base, c
                        const float * qh = qbuf + (size_t)r * qstride + (size_t)h * 2 * head_dim;
                        const sycl::float4 qa = *reinterpret_cast<const sycl::float4 *>(qh + d0);
                        const sycl::float4 qb = *reinterpret_cast<const sycl::float4 *>(qh + d1);
+                       // PF_QSA_I8_DP4A: quantize each 32-dim query group to int8
+                       // (group scale = absmax/127) so the i8 K dot uses two
+                       // dp4a instead of converting K to f32 and f32 FMA.  V
+                       // stays f32-scaled; attention scores see int8-q noise.
+                       uint32_t q8a = 0, q8b = 0;
+                       float qsa = 1.f, qsb = 1.f;
+                       if constexpr (QD) {
+                           auto amax4 = [](const sycl::float4 & v) {
+                               return sycl::fmax(sycl::fmax(sycl::fabs(v.x()), sycl::fabs(v.y())),
+                                                 sycl::fmax(sycl::fabs(v.z()), sycl::fabs(v.w())));
+                           };
+                           float ga = amax4(qa), gb = amax4(qb);
+                           ga = sycl::fmax(ga, sycl::permute_group_by_xor(sgg, ga, 1));
+                           ga = sycl::fmax(ga, sycl::permute_group_by_xor(sgg, ga, 2));
+                           ga = sycl::fmax(ga, sycl::permute_group_by_xor(sgg, ga, 4));
+                           gb = sycl::fmax(gb, sycl::permute_group_by_xor(sgg, gb, 1));
+                           gb = sycl::fmax(gb, sycl::permute_group_by_xor(sgg, gb, 2));
+                           gb = sycl::fmax(gb, sycl::permute_group_by_xor(sgg, gb, 4));
+                           qsa = ga > 0.f ? ga / 127.f : 1.f;
+                           qsb = gb > 0.f ? gb / 127.f : 1.f;
+                           auto q1 = [](float v, float sc) -> uint32_t {
+                               const int qv = (int)sycl::clamp(sycl::round(v / sc), -127.f, 127.f);
+                               return (uint32_t)(uint8_t)(int8_t)qv;
+                           };
+                           q8a = q1(qa.x(), qsa) | (q1(qa.y(), qsa) << 8) | (q1(qa.z(), qsa) << 16)
+                                 | (q1(qa.w(), qsa) << 24);
+                           q8b = q1(qb.x(), qsb) | (q1(qb.y(), qsb) << 8) | (q1(qb.z(), qsb) << 16)
+                                 | (q1(qb.w(), qsb) << 24);
+                       }
                        const int32_t * selr = sel + (size_t)r * row_stride;
                        sycl::float4 aa(0.f, 0.f, 0.f, 0.f), ab(0.f, 0.f, 0.f, 0.f);
                        float m = -INFINITY, l = 0.f;
@@ -233,8 +263,6 @@ static void qsa_direct_impl(queue & q, const float * qbuf, const KV * kp_base, c
                            const size_t unit = (size_t)kb * n_head_kv + kvh;
                            const KV * kp = kd::kv_row_data(kp_base, unit, ko, head_dim);
                            const KV * vp = kd::kv_row_data(vp_base, unit, ko, head_dim);
-                           const sycl::float4 ka = kd::kv_ld4(kp + d0);
-                           const sycl::float4 kb4 = kd::kv_ld4(kp + d1);
                            const sycl::float4 va = kd::kv_ld4(vp + d0);
                            const sycl::float4 vb = kd::kv_ld4(vp + d1);
                            float dot;
@@ -246,8 +274,20 @@ static void qsa_direct_impl(queue & q, const float * qbuf, const KV * kp_base, c
                                const float sB = (float)ks[4 + lane / 8];
                                vsA = (float)vs[lane / 8];
                                vsB = (float)vs[4 + lane / 8];
-                               dot = kd::dot4(qa, ka) * sA + kd::dot4(qb, kb4) * sB;
+                               if constexpr (QD) {
+                                   uint32_t ku0, ku1;
+                                   __builtin_memcpy(&ku0, kp + d0, sizeof(ku0));
+                                   __builtin_memcpy(&ku1, kp + d1, sizeof(ku1));
+                                   dot = (float)dp4a_s8s8((int32_t)q8a, (int32_t)ku0, 0) * (qsa * sA)
+                                         + (float)dp4a_s8s8((int32_t)q8b, (int32_t)ku1, 0) * (qsb * sB);
+                               } else {
+                                   const sycl::float4 ka = kd::kv_ld4(kp + d0);
+                                   const sycl::float4 kb4 = kd::kv_ld4(kp + d1);
+                                   dot = kd::dot4(qa, ka) * sA + kd::dot4(qb, kb4) * sB;
+                               }
                            } else {
+                               const sycl::float4 ka = kd::kv_ld4(kp + d0);
+                               const sycl::float4 kb4 = kd::kv_ld4(kp + d1);
                                dot = kd::dot4(qa, ka) + kd::dot4(qb, kb4);
                            }
                            dot = kd::sg_sum(dot, sgg) * scale;
@@ -313,7 +353,17 @@ static void qsa_direct_dispatch(queue & q, const float * qbuf, const void * kpoo
     const sycl::half * vsc = (const sycl::half *)vscales;
     const bool v2 = si::env::i32("PF_QSA_DIRECT_V2", 1) > 0;
     const bool order = si::env::i32("PF_QSA_DIRECT_ORDER", 1) > 0;
+    const bool i8_dp4a =
+            si::dev::profile_flag(q, "PF_QSA_I8_DP4A", si::dev::for_queue(q).attn.qsa_i8_dp4a != 0) != 0;
     if (v2) {
+        if constexpr (std::is_same_v<KV, int8_t>) {
+            if (i8_dp4a) {
+                qsa_direct_impl<KV, true, true>(q, qbuf, kp, vp, ksc, vsc, partials, src_table, sel, counts, dyn,
+                                                fixed_count, row_stride, n_head, n_head_kv, head_dim, n_splits,
+                                                n_rows, scale, info, order);
+                return;
+            }
+        }
         qsa_direct_impl<KV, true>(q, qbuf, kp, vp, ksc, vsc, partials, src_table, sel, counts, dyn, fixed_count,
                                   row_stride, n_head, n_head_kv, head_dim, n_splits, n_rows, scale, info, order);
     } else {
@@ -1432,111 +1482,12 @@ void qsa_idx_update_batch_launch(queue & q, const float * kraw, int pos0, sycl::
 // reused by the 8 sub-groups, each of which scores one pool with a 32-lane dot
 // (the per-(row,pool) serial form was latency-bound on a 512-long dependent
 // FMA chain and the uncoalesced pool reads).
-void qsa_score_rows_launch(queue & q, const float * qact, const sycl::half * pool, int n_pool, int id, int inh, float inv,
-                           float * scores, int n_tok, int dense_prefix) {
-    if (n_pool <= 0 || id <= 0 || inh <= 0 || n_tok <= 0) {
-        return;
-    }
-    // Rows whose pool count is within the QSA budget are dense-equivalent:
-    // qsa_topk_rows_launch selects every key without reading their scores, so
-    // skip scoring the prefix entirely (advance both row-indexed buffers).
-    if (dense_prefix > 0) {
-        if (dense_prefix >= n_tok) {
-            return;
-        }
-        const size_t qrow = (size_t)inh * (size_t)id;
-        qact += (size_t)dense_prefix * qrow;
-        scores += (size_t)dense_prefix * (size_t)n_pool;
-        n_tok -= dense_prefix;
-    }
-    // PF_QSA_SCORE_TILE (default off), qwen4exp geometry (id 128, inh 4): the
-    // per-(row, 8-pool) kernel staged the query row once per 8 pools and re-
-    // read every pool row once per query row (q traffic ~0.5 GB and pool
-    // traffic ~0.5 GB per layer for a 992-token chunk).  This tiled form
-    // stages R=4 query rows (8 KB) and P pools (up to 8 KB) in SLM per
-    // work-group and runs the R*P (pool, row) tasks across its 8 warps; the
-    // per-head dot keeps the classic lane=k, k+32, k+64, k+96 accumulation
-    // order and reduce_over_group call.
-    if (id == 128 && inh == 4 && si::env::i32("PF_QSA_SCORE_TILE", 2) == 1) {
-        constexpr int R = 4;
-        constexpr int WG = 256;
-        const int nr_tiles = (n_tok + R - 1) / R;
-        int P = 32;
-        while (P > 8 && (long long)nr_tiles * ((n_pool + P - 1) / P) < 1024) {
-            P >>= 1;
-        }
-        const int np_tiles = (n_pool + P - 1) / P;
-        q.submit([&](handler & h) {
-            local_accessor<float, 1> qs((size_t)R * 512, h);
-            local_accessor<sycl::half, 1> ps((size_t)P * 128, h);
-            h.parallel_for(nd_range<1>((size_t)nr_tiles * (size_t)np_tiles * WG, WG),
-                           [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
-                               const int gid = (int)it.get_group(0);
-                               const int rt = gid / np_tiles;
-                               const int pt = gid % np_tiles;
-                               const int tid = (int)it.get_local_id(0);
-                               const int warp = tid / 32;
-                               const int lane = tid % 32;
-                               const auto sg = it.get_sub_group();
-                               const int t0 = rt * R;
-                               const int p0 = pt * P;
-                               for (int i = tid; i < R * 512; i += WG) {
-                                   const int rr = i / 512;
-                                   const int kk = i % 512;
-                                   const int row = t0 + rr;
-                                   qs[(size_t)i] = row < n_tok ? qact[(size_t)row * 512 + kk] : 0.f;
-                               }
-                               for (int i = tid; i < P * 128; i += WG) {
-                                   const int pp = i / 128;
-                                   const int kk = i % 128;
-                                   const int pi = p0 + pp;
-                                   ps[(size_t)i] = pi < n_pool ? pool[(size_t)pi * 128 + kk] : sycl::half(0.f);
-                               }
-                               it.barrier(sycl::access::fence_space::local_space);
-                               const int nr = sycl::min(R, n_tok - t0);
-                               const int np = sycl::min(P, n_pool - p0);
-                               for (int task = warp; task < nr * np; task += WG / 32) {
-                                   const int pl_i = task / nr;
-                                   const int rl = task % nr;
-                                   const sycl::half * pl = &ps[(size_t)pl_i * 128];
-                                   const float v0 = (float)pl[lane];
-                                   const float v1 = (float)pl[lane + 32];
-                                   const float v2 = (float)pl[lane + 64];
-                                   const float v3 = (float)pl[lane + 96];
-                                   const float * qr = &qs[(size_t)rl * 512];
-                                   float s = 0.f;
-                                   for (int h = 0; h < 4; h++) {
-                                       const float * qh = qr + h * 128;
-                                       float d = 0.f;
-                                       d += qh[lane] * v0;
-                                       d += qh[lane + 32] * v1;
-                                       d += qh[lane + 64] * v2;
-                                       d += qh[lane + 96] * v3;
-                                       d = sycl::reduce_over_group(sg, d, sycl::plus<float>());
-                                       s += d > 0.f ? d : 0.f;
-                                   }
-                                   if (lane == 0) {
-                                       scores[(size_t)(t0 + rl) * n_pool + (p0 + pl_i)] = s * inv;
-                                   }
-                               }
-                           });
-        });
-        return;
-    }
-    // PF_QSA_SCORE_TILE=2 (default), qwen4exp geometry: R=8 rows x P=64 pools
-    // per work-group (f32 pool tile in SLM converted once per WG, 32 KiB).  A
-    // warp owns one row with its 4-head query row held in registers, 8 lanes
-    // per head (16 contiguous dims per lane, 5-shuffle head/total reduction)
-    // and 2 pools per iteration so the two dependency chains interleave.  The
-    // dot/head-sum reassociation is near-exact, not bit-identical to the scalar
-    // path; PF_QSA_SCORE_TILE=0 restores the scalar baseline, 1 the earlier
-    // half-pool R=4/P=32 tile.
-    if (id == 128 && inh == 4 && si::env::i32("PF_QSA_SCORE_TILE", 2) == 2) {
-        constexpr int R = 8;
-        constexpr int P = 64;
-        constexpr int WG = 256;
-        const int nr_tiles = (n_tok + R - 1) / R;
-        const int np_tiles = (n_pool + P - 1) / P;
+template <int R, int P>
+static void qsa_score_tile_impl(queue & q, const float * qact, const sycl::half * pool, int n_pool, float inv,
+                                float * scores, int n_tok) {
+    constexpr int WG = 256;
+    const int nr_tiles = (n_tok + R - 1) / R;
+    const int np_tiles = (n_pool + P - 1) / P;
         q.submit([&](handler & h) {
             local_accessor<float, 1> ps((size_t)P * 128, h);
             h.parallel_for(nd_range<1>((size_t)nr_tiles * (size_t)np_tiles * WG, WG),
@@ -1650,6 +1601,117 @@ void qsa_score_rows_launch(queue & q, const float * qact, const sycl::half * poo
                                }
                            });
         });
+}
+
+void qsa_score_rows_launch(queue & q, const float * qact, const sycl::half * pool, int n_pool, int id, int inh, float inv,
+                           float * scores, int n_tok, int dense_prefix) {
+    if (n_pool <= 0 || id <= 0 || inh <= 0 || n_tok <= 0) {
+        return;
+    }
+    // Rows whose pool count is within the QSA budget are dense-equivalent:
+    // qsa_topk_rows_launch selects every key without reading their scores, so
+    // skip scoring the prefix entirely (advance both row-indexed buffers).
+    if (dense_prefix > 0) {
+        if (dense_prefix >= n_tok) {
+            return;
+        }
+        const size_t qrow = (size_t)inh * (size_t)id;
+        qact += (size_t)dense_prefix * qrow;
+        scores += (size_t)dense_prefix * (size_t)n_pool;
+        n_tok -= dense_prefix;
+    }
+    // PF_QSA_SCORE_TILE (default off), qwen4exp geometry (id 128, inh 4): the
+    // per-(row, 8-pool) kernel staged the query row once per 8 pools and re-
+    // read every pool row once per query row (q traffic ~0.5 GB and pool
+    // traffic ~0.5 GB per layer for a 992-token chunk).  This tiled form
+    // stages R=4 query rows (8 KB) and P pools (up to 8 KB) in SLM per
+    // work-group and runs the R*P (pool, row) tasks across its 8 warps; the
+    // per-head dot keeps the classic lane=k, k+32, k+64, k+96 accumulation
+    // order and reduce_over_group call.
+    if (id == 128 && inh == 4 && si::env::i32("PF_QSA_SCORE_TILE", 2) == 1) {
+        constexpr int R = 4;
+        constexpr int WG = 256;
+        const int nr_tiles = (n_tok + R - 1) / R;
+        int P = 32;
+        while (P > 8 && (long long)nr_tiles * ((n_pool + P - 1) / P) < 1024) {
+            P >>= 1;
+        }
+        const int np_tiles = (n_pool + P - 1) / P;
+        q.submit([&](handler & h) {
+            local_accessor<float, 1> qs((size_t)R * 512, h);
+            local_accessor<sycl::half, 1> ps((size_t)P * 128, h);
+            h.parallel_for(nd_range<1>((size_t)nr_tiles * (size_t)np_tiles * WG, WG),
+                           [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+                               const int gid = (int)it.get_group(0);
+                               const int rt = gid / np_tiles;
+                               const int pt = gid % np_tiles;
+                               const int tid = (int)it.get_local_id(0);
+                               const int warp = tid / 32;
+                               const int lane = tid % 32;
+                               const auto sg = it.get_sub_group();
+                               const int t0 = rt * R;
+                               const int p0 = pt * P;
+                               for (int i = tid; i < R * 512; i += WG) {
+                                   const int rr = i / 512;
+                                   const int kk = i % 512;
+                                   const int row = t0 + rr;
+                                   qs[(size_t)i] = row < n_tok ? qact[(size_t)row * 512 + kk] : 0.f;
+                               }
+                               for (int i = tid; i < P * 128; i += WG) {
+                                   const int pp = i / 128;
+                                   const int kk = i % 128;
+                                   const int pi = p0 + pp;
+                                   ps[(size_t)i] = pi < n_pool ? pool[(size_t)pi * 128 + kk] : sycl::half(0.f);
+                               }
+                               it.barrier(sycl::access::fence_space::local_space);
+                               const int nr = sycl::min(R, n_tok - t0);
+                               const int np = sycl::min(P, n_pool - p0);
+                               for (int task = warp; task < nr * np; task += WG / 32) {
+                                   const int pl_i = task / nr;
+                                   const int rl = task % nr;
+                                   const sycl::half * pl = &ps[(size_t)pl_i * 128];
+                                   const float v0 = (float)pl[lane];
+                                   const float v1 = (float)pl[lane + 32];
+                                   const float v2 = (float)pl[lane + 64];
+                                   const float v3 = (float)pl[lane + 96];
+                                   const float * qr = &qs[(size_t)rl * 512];
+                                   float s = 0.f;
+                                   for (int h = 0; h < 4; h++) {
+                                       const float * qh = qr + h * 128;
+                                       float d = 0.f;
+                                       d += qh[lane] * v0;
+                                       d += qh[lane + 32] * v1;
+                                       d += qh[lane + 64] * v2;
+                                       d += qh[lane + 96] * v3;
+                                       d = sycl::reduce_over_group(sg, d, sycl::plus<float>());
+                                       s += d > 0.f ? d : 0.f;
+                                   }
+                                   if (lane == 0) {
+                                       scores[(size_t)(t0 + rl) * n_pool + (p0 + pl_i)] = s * inv;
+                                   }
+                               }
+                           });
+        });
+        return;
+    }
+    // PF_QSA_SCORE_TILE=2 (default), qwen4exp geometry: R=8 rows x P pools
+    // per work-group (f32 pool tile in SLM converted once per WG).  A warp owns
+    // one row with its 4-head query row held in registers, 8 lanes per head
+    // (16 contiguous dims per lane, 5-shuffle head/total reduction) and 2 pools
+    // per iteration so the two dependency chains interleave.  P=64 uses 32 KiB
+    // SLM; P=32 (PF_QSA_SCORE_P=32) halves the SLM per WG for more resident
+    // work-groups and halves the pool reuse per WG.  PF_QSA_SCORE_TILE=0
+    // restores the scalar baseline, 1 the earlier half-pool R=4/P=32 tile.
+    if (id == 128 && inh == 4 && si::env::i32("PF_QSA_SCORE_TILE", 2) == 2) {
+        const int sp =
+                si::dev::profile_int(q, "PF_QSA_SCORE_P", si::dev::for_queue(q).attn.qsa_score_p);
+        if (sp == 32) {
+            qsa_score_tile_impl<8, 32>(q, qact, pool, n_pool, inv, scores, n_tok);
+        } else if (sp == 16) {
+            qsa_score_tile_impl<8, 16>(q, qact, pool, n_pool, inv, scores, n_tok);
+        } else {
+            qsa_score_tile_impl<8, 64>(q, qact, pool, n_pool, inv, scores, n_tok);
+        }
         return;
     }
     constexpr int WG = 256;

@@ -147,6 +147,8 @@ static const profile arc_140v = {
         // EU-derived dec_splits and the legacy parallel top-k.
         .qsa_dec_nsp = 0,
         .qsa_topk_single_max_pools = 0,
+        .qsa_i8_dp4a = 0,       // i8 QSA direct: dp4a query-quantized K dot, measured +11% 128k-class prefill
+        .qsa_score_p = 64,
     },
 
     // INHERITED: the native stores save bytes, which matters MORE on a

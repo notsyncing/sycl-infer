@@ -186,7 +186,7 @@ nsp 64/128/144/160/168/176 → 3.05/2.18/1.75/1.70/1.74/2.68 ms 等）。`iris_x
 | `PF_MOE_CFG_DEC_MULTI` / `PF_Q4_GUQ5_HLOAD` | profile `moe.cfg_dec_multi` (62) / `moe.guq5_hload` (1) | 多对 decode 的两行 HLOAD tile / Q5_K gate/up FUSE2 superblock hoist |
 | `PF_MOE_Q5_DP4A` / `_BM` / `_BN` / `PF_MOE_Q6_DP4A` / `PF_MOE_U4_FUSE` | profile `moe.q5_dp4a*` / `q6_dp4a` / `u4_fuse`（A770 1/64/128、1、1） | raw Q5_K/Q6_K 分块 DP4A prefill 与融合 u4/cb4 gate+up（§5.11） |
 | `PF_Q4_VERIFY_GU_ORD` / `PF_Q4_VERIFY_RTQ` / `PF_Q4_VERIFY_FUSE` / `PF_Q4_VERIFY_SG` | profile `moe.vfy_gu_ord` (1) / 1 / 1 / `decode.verify_sg` (16) | MTP verify 的 CSR 对序、router logits 量化折叠、GDN/attention M 行融合与 SG16 几何（§5.11、§15） |
-| `PF_QSA_DIRECT` / `PF_QSA_SEL_DEV` / `PF_QSA_PF_SEL_DEV` / `PF_QSA_TOPK_PAR` | 1 / 自动（`sel_dev_depth`） / 1 / 1 | QSA 直接稀疏 attention、设备 decode/prefill 选择器与 top-k 形式（§5.11、§7.5） |
+| `PF_QSA_DIRECT` / `PF_QSA_I8_DP4A` / `PF_QSA_SCORE_P` / `PF_QSA_SEL_DEV` / `PF_QSA_PF_SEL_DEV` / `PF_QSA_TOPK_PAR` | 1 / profile 1 A770 / profile 32 A770 (64 else) / 自动（`sel_dev_depth`） / 1 / 1 | QSA 直接稀疏 attention、i8 query-quantized dp4a K dot、score tile 宽度、设备 decode/prefill 选择器与 top-k 形式（§5.11、§7.5） |
 | `PF_Q4_PF_WMIN` | profile `moe.pf_wmin` (24)；`-1` = profile | qwen4exp 两遍 prefill 的最小 workspace |
 | `PF_W4_GEMM_MAXM` / `PF_W4_GEMM_U` / `PF_W4_GEMM_TN` | 1 / 1 / 0 | 旧版 `w4_gemm_launch` 的 A/B（§5.8 末尾） |
 | `PF_NAT` | on | 关掉 `nat_gemm_launch`（§5.8） |
@@ -778,6 +778,11 @@ layer-0 `mixed` 逐位相同；96-token decode 的三档 ISA 端到端相同（`
   host decode（`fixed_count`）、设备 selector / 稀疏命令图（`dyn->n_sel`）和 prefill 波次
   （`counts`）；`info != nullptr` 时由 warp 0 顺带写 scratch `step_info`（替代 gather 的 fused
   `sinfo` 写入）。
+  **i8 K dot 默认 DP4A（A770 `attn.qsa_i8_dp4a=1`，`PF_QSA_I8_DP4A`）**：每个 warp 预先把
+  query 每 32 维一组按 absmax/127 量化成 int8，每个 key 的 K 点积用两条 `dp4a_s8s8` 直接读
+  int8 K（乘 `q_group_scale * k_scale`），V 仍以 f32×scale 累加；f16 KV 不受影响。
+  16k 稀疏 attention 22.6→17.0 ms/layer，128k i8 cold pp 2803→3166 tok/s（+12.9%），
+  vs 精确 f32-scaled i8 路径 0 confident flips（PPL +0.0008）；`=0` 回精确路径。
 * **gather / compact 回退**：`qsa_sinfo_launch` / `qsa_gather_launch`（单行）与
   `qsa_sinfo_multi_launch` / `qsa_gather_rows_launch`（prefill 波次）把选中行按 paged 布局复制进
   compact pool；后者 dtype-agnostic（按 `krow_bytes`/`vrow_bytes` 字节搬，附带 i8/i4 的每 32
@@ -792,7 +797,9 @@ layer-0 `mixed` 逐位相同；96-token decode 的三档 ISA 端到端相同（`
   pool 边界更新并行化（每 `(pool, dim)` 一项按原 `kp` 顺序求和、norm/RoPE 逐维独立），
   `PF_QSA_UPD_PAR=0` 回到 lane-0 串行；`qsa_idx_update_batch_launch` 是 prefill 批量的等价形式
   （每个完整 pool 的成员按位置顺序平均，然后 norm/RoPE；replay host 的逐 token 顺序）。
-* **score / top-k**：`qsa_score_launch` 对每个 pool 的 f16 行只读一次、四头共用
+* **score / top-k**：A770 selector score tile 默认 `attn.qsa_score_p=32`（`PF_QSA_SCORE_P=16/32/64`，
+  R=8 行不变）：32 KiB→16 KiB SLM，16k score 0.94→0.73 ms/layer、64k cold/warm pp +1.4%/+1.8%，
+  每对 pool 的算术与 P=64 相同。`qsa_score_launch` 对每个 pool 的 f16 行只读一次、四头共用
   （half8 load，`k` 升序的逐头 fp 累加顺序不变，逐位相同）；`qsa_score_rows_launch` 是
   prefill 的行版本。`qsa_topk_launch` 用单工作组（取卡上最大 WG，上限 1024；`PF_QSA_TOPK_WG`
   覆盖）跑 8 字节 rank-key 的 256-bin 基数选择：直方图**按 warp 私有**（WG1024 时
