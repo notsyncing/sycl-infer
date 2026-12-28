@@ -1,9 +1,9 @@
 ---
-# Style for sycl-infer (see AGENTS.md): C++17, namespace si, 4-space indent,
+# Style for sycl-infer (see AGENTS.md): C++23, namespace si, 4-space indent,
 # braces attached to the construct (K&R), `type * name` spacing.
 Language: Cpp
 BasedOnStyle: LLVM
-Standard: c++17
+Standard: Latest
 
 IndentWidth: 4
 TabWidth: 4

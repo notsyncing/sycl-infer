@@ -592,7 +592,7 @@ static void xmx_gather(queue & q, const int8_t * kp_base, const int8_t * vp_base
                     }
                 }
                 red[gl] = v;
-                it.barrier();
+                sycl::group_barrier(it.get_group());
                 if (gl == 0) {
                     int64_t t = 0;
                     for (int i = 0; i < CW; i++) {
@@ -663,12 +663,12 @@ static void xmx_softmax(queue & q, const int32_t * qk, const float * qsc, const 
                 lm = sycl::fmax(lm, (float)qrow[vlim + tid] * sc);
             }
             red[tid] = lm;
-            it.barrier();
+            sycl::group_barrier(it.get_group());
             for (int st = T / 2; st > 0; st >>= 1) {
                 if (tid < st) {
                     red[tid] = sycl::fmax(red[tid], red[tid + st]);
                 }
-                it.barrier();
+                sycl::group_barrier(it.get_group());
             }
             const float blo = red[0];
             const float mb = sycl::fmax(m[i], blo);
@@ -700,12 +700,12 @@ static void xmx_softmax(queue & q, const int32_t * qk, const float * qsc, const 
                 prow[k] = 0;
             }
             red[tid] = s2;
-            it.barrier();
+            sycl::group_barrier(it.get_group());
             for (int st = T / 2; st > 0; st >>= 1) {
                 if (tid < st) {
                     red[tid] += red[tid + st];
                 }
-                it.barrier();
+                sycl::group_barrier(it.get_group());
             }
             for (int c = tid; c < kD; c += T) {
                 acc[(size_t)i * kD + c] *= corr;

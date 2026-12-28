@@ -65,8 +65,8 @@ pipeline {
                      description: 'AOT-compile the device image instead of runtime JIT (worker/all only).')
         string(name: 'AOT_DEVICE', defaultValue: 'acm-g10',
                description: 'ocloc target when AOT=true: acm-g10 (Arc A770), adl-p (Iris Xe), lnl (Arc 140V / Lunar Lake).')
-        string(name: 'ONEAPI_VERSION', defaultValue: '2026.2.0',
-               description: 'oneAPI toolkit version. 2026.1.1 is ~16% faster for the 35B prefill (see AGENTS.md).')
+        string(name: 'ONEAPI_VERSION', defaultValue: '2026.3.0',
+               description: 'oneAPI toolkit version (2026.3.0 is the newest tag; 2026.1.1 was ~16% faster for the 35B prefill on the 2026.2 runtime, see AGENTS.md).')
         string(name: 'UBUNTU_TAG', defaultValue: 'ubuntu26.04',
                description: 'Ubuntu tag of the oneAPI base images (must match the host glibc).')
         string(name: 'DNNL_VERSION', defaultValue: '2026.1',

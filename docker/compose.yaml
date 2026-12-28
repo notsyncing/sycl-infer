@@ -20,7 +20,7 @@ services:
       context: ..
       dockerfile: docker/Dockerfile.all
       args:
-        ONEAPI_VERSION: "2026.2.0"
+        ONEAPI_VERSION: "2026.3.0"
         UBUNTU_TAG: "ubuntu26.04"
         AOT_DEVICE: "acm-g10"      # 'adl-p' for the Iris Xe, 'lnl' for the Arc 140V
     image: sycl-infer/all:latest

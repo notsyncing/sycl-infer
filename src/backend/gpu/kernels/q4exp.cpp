@@ -42,7 +42,7 @@ static sycl::event hc_norm_impl(queue & q, const float * x, const float * w, flo
             if (sgl == 0) {
                 red[sgi] = ss;
             }
-            it.barrier();
+            sycl::group_barrier(it.get_group());
             // Every sub-group reduces the 32 partial sums itself (same tree as
             // the baseline's sub-group-0 pass): one barrier instead of two.
             float tot = (sgl < NSG && sgl < 32) ? red[sgl] : 0.f;
@@ -84,7 +84,7 @@ static sycl::event hc_combine_norm_impl(queue & q, float * residual, const float
             if (sgl == 0) {
                 red[sgi] = ss;
             }
-            it.barrier();
+            sycl::group_barrier(it.get_group());
             float tot = (sgl < NSG && sgl < 32) ? red[sgl] : 0.f;
             tot = reduce_over_group(sg, tot, plus<float>());
             const float scale = 1.0f / sycl::sqrt(tot / n_embd + eps);
@@ -132,7 +132,7 @@ static sycl::event hc_combine_norm_fixed_impl(queue & q, float * residual, const
             if (sgl == 0) {
                 red[sgi] = ss;
             }
-            it.barrier();
+            sycl::group_barrier(it.get_group());
             float tot = (sgl < NSG && sgl < 32) ? red[sgl] : 0.f;
             tot = reduce_over_group(sg, tot, plus<float>());
             const float scale = 1.0f / sycl::sqrt(tot / (float)NEMBD + eps);
@@ -222,7 +222,7 @@ static sycl::event hc_combine_norm_quant_fixed_impl(queue & q, float * residual,
                     red_inj[(size_t)3 * NSG + sgi] = ai3;
                 }
             }
-            it.barrier();
+            sycl::group_barrier(it.get_group());
             float tot = (lane < NSG && lane < 32) ? red[lane] : 0.f;
             tot = reduce_over_group(sg, tot, plus<float>());
             const float scale = 1.0f / sycl::sqrt(tot / (float)NEMBD + eps);
@@ -354,7 +354,7 @@ static void moe_reduce_gate_combine_impl(queue & q, const float * acc, const flo
                     red[0] = 1.f;
                 }
             }
-            it.barrier();
+            sycl::group_barrier(it.get_group());
             if (e >= n_embd) {
                 return;
             }
@@ -483,7 +483,7 @@ static void moe_reduce_gate_combine_shdn_impl(queue & q, const float * acc, cons
             }
             // phase 1: quantize the shared hidden (gate*up) exactly as
             // i8_grp_quant_gemv_impl<16> does.
-            int8_t * xq_b = reinterpret_cast<int8_t *>(xq_s.get_pointer().get());
+            int8_t * xq_b = reinterpret_cast<int8_t *>(xq_s.get_multi_ptr<sycl::access::decorated::no>().get());
             const float * x = sh_h + (size_t)t * (size_t)sh_stride;
             const float * up = sh_up ? (sh_up + (size_t)t * (size_t)sh_stride) : nullptr;
             for (int gg = sg; gg < ng; gg += RB) {
@@ -507,7 +507,7 @@ static void moe_reduce_gate_combine_shdn_impl(queue & q, const float * acc, cons
                 }
                 xq_b[idx] = qv;
             }
-            it.barrier(sycl::access::fence_space::local_space);
+            sycl::group_barrier(it.get_group());
             // phase 2: this workgroup's row tile's weight scales
             for (int i = lid; i < RB * ng; i += WG) {
                 const int gg = i / RB;
@@ -515,7 +515,7 @@ static void moe_reduce_gate_combine_shdn_impl(queue & q, const float * acc, cons
                 const int rn = ebase + rr;
                 meta[i] = (rn < sh_N) ? sh_wsc[(size_t)gg * sh_N + rn] : (uint16_t)0;
             }
-            it.barrier(sycl::access::fence_space::local_space);
+            sycl::group_barrier(it.get_group());
             if (row >= sh_N) {
                 return;
             }
@@ -525,7 +525,7 @@ static void moe_reduce_gate_combine_shdn_impl(queue & q, const float * acc, cons
             for (int gg = lane; gg < ng; gg += 32) {
                 const uint4 w0 = *reinterpret_cast<const uint4 *>(wrow + (size_t)gg * 32);
                 const uint4 w1 = *reinterpret_cast<const uint4 *>(wrow + (size_t)gg * 32 + 16);
-                const int * xp = xq_s.get_pointer().get() + (size_t)gg * 8;
+                const int * xp = xq_s.get_multi_ptr<sycl::access::decorated::no>().get() + (size_t)gg * 8;
                 int32_t qd = 0;
                 qd = dp4a_s8u8(xp[0], w0.x() ^ 0x80808080u, qd);
                 qd = dp4a_s8u8(xp[1], w0.y() ^ 0x80808080u, qd);
@@ -745,9 +745,9 @@ static bool hc_down_quant_impl(queue & q, const int8_t * xq, const uint16_t * as
                     exch[(size_t)rloc * NG + g] = (q0 + q1) + (q2 + q3);
                 }
             }
-            it.barrier(sycl::access::fence_space::local_space);
+            sycl::group_barrier(it.get_group());
             if (row < N && wi == 0) {
-                const int32_t * qrow = exch.get_pointer().get() + (size_t)rloc * NG;
+                const int32_t * qrow = exch.get_multi_ptr<sycl::access::decorated::no>().get() + (size_t)rloc * NG;
                 float acc = 0.f;
                 for (int g = lane; g < NG; g += 32) {
                     const uint16_t ws = META ? meta[(size_t)g * RB + rloc] : wsc[(size_t)g * N + row];
@@ -789,7 +789,7 @@ static void hc_down_quant_dist_impl(queue & q, const int8_t * xq, const uint16_t
             const sub_group sg = it.get_sub_group();
             const int row = (int)it.get_group(0) * RB + rloc;
             const int * xqg = reinterpret_cast<const int *>(xq);
-            float * tr = terms.get_pointer().get() + (size_t)rloc * (2 * NG);
+            float * tr = terms.get_multi_ptr<sycl::access::decorated::no>().get() + (size_t)rloc * (2 * NG);
             float * tq = tr + NG;
             if (row < N) {
                 const int8_t * wrow = w8 + (size_t)row * K;
@@ -815,9 +815,9 @@ static void hc_down_quant_dist_impl(queue & q, const int8_t * xq, const uint16_t
                     tq[k * 32 + lane] = (float)qd;
                 }
             }
-            it.barrier(sycl::access::fence_space::local_space);
+            sycl::group_barrier(it.get_group());
             if (row < N && wi == 0) {
-                const float * tp = terms.get_pointer().get() + (size_t)rloc * (2 * NG);
+                const float * tp = terms.get_multi_ptr<sycl::access::decorated::no>().get() + (size_t)rloc * (2 * NG);
                 const float * qp = tp + NG;
                 const int nk = N >> 5; // runtime trip count: keep the exact add order
                 float acc = 0.f;
@@ -899,7 +899,7 @@ static void hc_down_quant_rows_impl(queue & q, const int8_t * xq, const uint16_t
                     red[(size_t)m * NW + warp] = tot;
                 }
             }
-            it.barrier(sycl::access::fence_space::local_space);
+            sycl::group_barrier(it.get_group());
             if (tid < M) {
                 const int m = tid;
                 float s = 0.f;
@@ -965,12 +965,12 @@ void q4_mtp_cat_launch(queue & q, const float * emb_norm, const float * hprev, c
                 ss += v * v;
             }
             red[(size_t)tid] = ss;
-            it.barrier();
+            sycl::group_barrier(it.get_group());
             for (int off = kWG / 2; off > 0; off >>= 1) {
                 if (tid < off) {
                     red[(size_t)tid] += red[(size_t)(tid + off)];
                 }
-                it.barrier();
+                sycl::group_barrier(it.get_group());
             }
             const float rms = 1.0f / sycl::sqrt(red[0] / (float)hc_dim + eps);
             for (int i = tid; i < n_embd; i += kWG) {
@@ -1150,7 +1150,7 @@ void q4_up_gemv_launch(queue & q, const void * w, uint32_t type, const float * x
                                    if (lane == 0) {
                                        red[(size_t)warp] = acc;
                                    }
-                                   it.barrier(sycl::access::fence_space::local_space);
+                                   sycl::group_barrier(it.get_group());
                                    if (tid == 0) {
                                        float t = 0.f;
                                        for (int i = 0; i < NSGw; i++) {
@@ -1311,7 +1311,7 @@ static void inject_f32_impl(queue & q, const float * w, const float * x, int xs,
                            if (sgl == 0) {
                                red[sgi] = v;
                            }
-                           it.barrier();
+                           sycl::group_barrier(it.get_group());
                            if (tid == 0) {
                                float s = red[0];
                                for (int i = 1; i < NSG; i++) {
@@ -1413,7 +1413,7 @@ static sycl::event hc_inject_mix_impl(queue & q, const float * iw, const float *
                                if (sgl == 0) {
                                    red[sgi] = v;
                                }
-                               it.barrier();
+                               sycl::group_barrier(it.get_group());
                                if (tid == 0) {
                                    float s = red[0];
                                    for (int i = 1; i < NSG; i++) {
@@ -1518,7 +1518,7 @@ static sycl::event hc_inject_mix4_impl(queue & q, const float * iw, const float 
                                    v = reduce_over_group(sg, v, plus<float>());
                                    if (sgl == 0) red[(size_t)sgi * 4 + r] = v;
                                }
-                               it.barrier();
+                               sycl::group_barrier(it.get_group());
                                if (tid < 4) {
                                    float s = red[tid];
                                    for (int i = 1; i < NSG; i++) s += red[(size_t)i * 4 + tid];
@@ -1613,7 +1613,7 @@ static sycl::event hc_inject_mix4_fused_impl(queue & q, const float * iw, const 
                                v = reduce_over_group(sg, v, plus<float>());
                                if (sgl == 0) red[(size_t)sgi * 4 + r] = v;
                            }
-                           it.barrier();
+                           sycl::group_barrier(it.get_group());
                            if (tid < 4) {
                                float s = red[tid];
                                for (int i = 1; i < NSG; i++) s += red[(size_t)i * 4 + tid];
@@ -1718,7 +1718,7 @@ static sycl::event hc_combine_down_impl(queue & q, const float * residual_in, fl
             const int ltid = lid & 255;
             const int lsg = sgid & 7;
             const sub_group sg = it.get_sub_group();
-            int8_t * xq_b = reinterpret_cast<int8_t *>(xq_s.get_pointer().get());
+            int8_t * xq_b = reinterpret_cast<int8_t *>(xq_s.get_multi_ptr<sycl::access::decorated::no>().get());
             // Two passes, two streams per pass: threads 0..255 carry the first
             // stream of the pair and threads 256..511 the second, each with the
             // exact WG256 / 8-subgroup layout of hc_combine_norm_impl.  The
@@ -1747,7 +1747,7 @@ static sycl::event hc_combine_down_impl(queue & q, const float * residual_in, fl
                 if (lane == 0) {
                     red[(size_t)s * 8 + lsg] = ss;
                 }
-                it.barrier();
+                sycl::group_barrier(it.get_group());
                 if (lsg == 0) {
                     float v = (lane < 8) ? red[(size_t)s * 8 + lane] : 0.f;
                     v = reduce_over_group(sg, v, plus<float>());
@@ -1755,7 +1755,7 @@ static sycl::event hc_combine_down_impl(queue & q, const float * residual_in, fl
                         red[(size_t)s * 8] = v;
                     }
                 }
-                it.barrier();
+                sycl::group_barrier(it.get_group());
                 const float scale = 1.0f / sycl::sqrt(red[(size_t)s * 8] / (float)NEMB + eps);
                 const int gbase = s * (NEMB / 32);
 #pragma unroll
@@ -1783,14 +1783,14 @@ static sycl::event hc_combine_down_impl(queue & q, const float * residual_in, fl
                     xq_b[idx] = qv;
                 }
             }
-            it.barrier(sycl::access::fence_space::local_space);
+            sycl::group_barrier(it.get_group());
             // ---- weight-scale staging ----
             for (int i = lid; i < RB * NG; i += TX) {
                 const int g = i / RB;
                 const int row = gid * RB + (i % RB);
                 meta[i] = row < NN ? wsc[(size_t)g * (size_t)NN + (size_t)row] : (uint16_t)0;
             }
-            it.barrier(sycl::access::fence_space::local_space);
+            sycl::group_barrier(it.get_group());
             // ---- row dot: i8_grp_quant_gemv_impl's loop ----
             const int row = gid * RB + sgid;
             if (row >= NN) {
@@ -1801,7 +1801,7 @@ static sycl::event hc_combine_down_impl(queue & q, const float * residual_in, fl
             for (int g = lane; g < NG; g += 32) {
                 const uint4 w0 = *reinterpret_cast<const uint4 *>(wrow + (size_t)g * 32);
                 const uint4 w1 = *reinterpret_cast<const uint4 *>(wrow + (size_t)g * 32 + 16);
-                const int * xp = xq_s.get_pointer().get() + (size_t)g * 8;
+                const int * xp = xq_s.get_multi_ptr<sycl::access::decorated::no>().get() + (size_t)g * 8;
                 int32_t qd = 0;
                 qd = dp4a_s8u8(xp[0], w0.x() ^ 0x80808080u, qd);
                 qd = dp4a_s8u8(xp[1], w0.y() ^ 0x80808080u, qd);
@@ -1900,7 +1900,7 @@ static sycl::event hc_up_mix_inject_impl(queue & q, const int8_t * w8, const uin
                                        __builtin_memcpy((void *)&bits, &hsc, sizeof(bits));
                                        asa_s[g] = bits;
                                    }
-                                   reinterpret_cast<int8_t *>(xq_s.get_pointer().get())[idx] = qv;
+                                   reinterpret_cast<int8_t *>(xq_s.get_multi_ptr<sycl::access::decorated::no>().get())[idx] = qv;
                                }
                                // ---- weight-scale staging: g-major, 16 channels / stream contiguous ----
                                // The 256-thread activation quantizer above uses sub-groups 0..NG-1;
@@ -1927,7 +1927,7 @@ static sycl::event hc_up_mix_inject_impl(queue & q, const int8_t * w8, const uin
                                    sw_s[((size_t)g * 4 + (size_t)s) * C_PER_WG + (size_t)cl] =
                                            wsc[(size_t)g * (size_t)n_up_rows + (size_t)row];
                                }
-                               it.barrier(sycl::access::fence_space::local_space);
+                               sycl::group_barrier(it.get_group());
                                // ---- weight dots: one sub-group = one channel, 4 streams x 8 groups ----
                                const int cl = sgid;
                                const int c = cbase + cl;
@@ -1936,7 +1936,7 @@ static sycl::event hc_up_mix_inject_impl(queue & q, const int8_t * w8, const uin
                                const int8_t * wrow = w8 + ((size_t)lstr * (size_t)n_embd + (size_t)c) * K;
                                const uint4 w0 = *reinterpret_cast<const uint4 *>(wrow + (size_t)lgrp * 32);
                                const uint4 w1 = *reinterpret_cast<const uint4 *>(wrow + (size_t)lgrp * 32 + 16);
-                               const int * xp = xq_s.get_pointer().get() + (size_t)lgrp * 8;
+                               const int * xp = xq_s.get_multi_ptr<sycl::access::decorated::no>().get() + (size_t)lgrp * 8;
                                int32_t qd = 0;
                                qd = dp4a_s8s8((int32_t)xp[0], w0.x(), qd);
                                qd = dp4a_s8s8((int32_t)xp[1], w0.y(), qd);
@@ -2028,7 +2028,7 @@ static sycl::event hc_up_mix_inject_impl(queue & q, const int8_t * w8, const uin
                                    } else if (lane == 0) {
                                        inj_red[(size_t)half * 8 + (size_t)warph] = 0.f;
                                    }
-                                   it.barrier(sycl::access::fence_space::local_space);
+                                   sycl::group_barrier(it.get_group());
                                    if (tidh == 0 && row < iN) {
                                        float t = 0.f;
                                        for (int i = 0; i < 8; i++) {
@@ -2088,7 +2088,7 @@ static sycl::event hc_up_mix_inject_impl(queue & q, const int8_t * w8, const uin
                                    } else if (lane == 0) {
                                        inj_red[(size_t)half * 8 + (size_t)warph] = 0.f;
                                    }
-                                   it.barrier(sycl::access::fence_space::local_space);
+                                   sycl::group_barrier(it.get_group());
                                    if (tidh == 0 && row < iN) {
                                        float s = inj_red[(size_t)half * 8 + 0];
                                        for (int i = 1; i < 8; i++) {
@@ -2190,7 +2190,7 @@ static sycl::event hc_inject_mix_tokb_impl(queue & q, const float * iw, const fl
                                        if (sgl == 0) red[(size_t)t * NSG + sgi] = v;
                                    }
                                }
-                               it.barrier(sycl::access::fence_space::local_space);
+                               sycl::group_barrier(it.get_group());
                                if (tid == 0) {
 #pragma unroll
                                    for (int t = 0; t < TOKB; t++) {
@@ -2324,7 +2324,7 @@ static sycl::event hc_inject_mix_nox_tokb_impl(queue & q, const float * iw, cons
                                        if (sgl == 0) red[(size_t)t * NSG + sgi] = v;
                                    }
                                }
-                               it.barrier(sycl::access::fence_space::local_space);
+                               sycl::group_barrier(it.get_group());
                                if (tid == 0) {
 #pragma unroll
                                    for (int t = 0; t < TOKB; t++) {
@@ -2607,7 +2607,7 @@ sycl::event q4_hc_up_mix_inject_launch(queue & q, const int8_t * w8, const uint1
 static constexpr int kHcCoopNWG = 32;
 
 static inline void hc_coop_grid_barrier(sycl::nd_item<1> it, uint32_t * bar, uint32_t & gen, int lid) {
-    it.barrier(sycl::access::fence_space::global_space);
+    sycl::group_barrier(it.get_group());
     if (lid == 0) {
         sycl::atomic_ref<uint32_t, sycl::memory_order::acq_rel, sycl::memory_scope::device> cnt(bar[0]);
         sycl::atomic_ref<uint32_t, sycl::memory_order::acq_rel, sycl::memory_scope::device> g(bar[32]);
@@ -2635,7 +2635,7 @@ static inline void hc_coop_grid_barrier(sycl::nd_item<1> it, uint32_t * bar, uin
         }
         gen++;
     }
-    it.barrier(sycl::access::fence_space::global_space);
+    sycl::group_barrier(it.get_group());
 }
 
 template <int INJ_KIND>
@@ -2702,7 +2702,7 @@ static sycl::event hc_sublayer_coop_impl(queue & q, bool do_combine, float * res
                     if (lane == 0) {
                         red[sgid] = ss;
                     }
-                    it.barrier();
+                    sycl::group_barrier(it.get_group());
                     float tot = (lane < NSG && lane < 32) ? red[lane] : 0.f;
                     tot = sycl::reduce_over_group(sg, tot, sycl::plus<float>());
                     const float scale = 1.0f / sycl::sqrt(tot / (float)NEMBD + eps);
@@ -2736,7 +2736,7 @@ static sycl::event hc_sublayer_coop_impl(queue & q, bool do_combine, float * res
                 const int rloc = warp / W;
                 const int wi = warp % W;
                 const int row = gid * RB + rloc;
-                float *tr = terms.get_pointer().get() + (size_t)rloc * (2 * NGD);
+                float *tr = terms.get_multi_ptr<sycl::access::decorated::no>().get() + (size_t)rloc * (2 * NGD);
                 float *tq = tr + NGD;
                 if (row < down_n) {
                     const int8_t *wrow = down_w8 + (size_t)row * HCDIM;
@@ -2762,9 +2762,9 @@ static sycl::event hc_sublayer_coop_impl(queue & q, bool do_combine, float * res
                         tq[k * 32 + lane] = (float)qd;
                     }
                 }
-                it.barrier();
+                sycl::group_barrier(it.get_group());
                 if (row < down_n && wi == 0) {
-                    const float *tp = terms.get_pointer().get() + (size_t)rloc * (2 * NGD);
+                    const float *tp = terms.get_multi_ptr<sycl::access::decorated::no>().get() + (size_t)rloc * (2 * NGD);
                     const float *qp = tp + NGD;
                     const int nk = down_n >> 5;
                     float acc = 0.f;
@@ -2816,7 +2816,7 @@ static sycl::event hc_sublayer_coop_impl(queue & q, bool do_combine, float * res
                     __builtin_memcpy((void *)&bits, &hsc, sizeof(bits));
                     asa_s[g] = bits;
                 }
-                reinterpret_cast<int8_t *>(xq_s.get_pointer().get())[idx] = qv;
+                reinterpret_cast<int8_t *>(xq_s.get_multi_ptr<sycl::access::decorated::no>().get())[idx] = qv;
             }
             {
                 // sw_s[channel][lane] with row stride 70 halfwords (140 B = 35
@@ -2834,7 +2834,7 @@ static sycl::event hc_sublayer_coop_impl(queue & q, bool do_combine, float * res
                             up_wsc[(size_t)gg * (size_t)NUP + (size_t)row2];
                 }
             }
-            it.barrier(sycl::access::fence_space::local_space);
+            sycl::group_barrier(it.get_group());
             if (gid < 2 && sgid < 16) {
                 // Inject warp-slice: 8 warps per row x 4 rows on two WGs.
                 const int row = gid * 2 + (sgid >> 3);
@@ -2946,7 +2946,7 @@ static sycl::event hc_sublayer_coop_impl(queue & q, bool do_combine, float * res
                     const int8_t *wrow = up_w8 + ((size_t)lstr * (size_t)n_embd + (size_t)c) * KUP;
                     const uint4 w0 = *reinterpret_cast<const uint4 *>(wrow + (size_t)lgrp * 32);
                     const uint4 w1 = *reinterpret_cast<const uint4 *>(wrow + (size_t)lgrp * 32 + 16);
-                    const int *xp = xq_s.get_pointer().get() + (size_t)lgrp * 8;
+                    const int *xp = xq_s.get_multi_ptr<sycl::access::decorated::no>().get() + (size_t)lgrp * 8;
                     int32_t qd = 0;
                     qd = dp4a_s8s8((int32_t)xp[0], w0.x(), qd);
                     qd = dp4a_s8s8((int32_t)xp[1], w0.y(), qd);
@@ -2982,7 +2982,7 @@ static sycl::event hc_sublayer_coop_impl(queue & q, bool do_combine, float * res
                 }
             }
             if (gid < 2) {
-                it.barrier();
+                sycl::group_barrier(it.get_group());
                 if (lid < 2) {
                     const int row = gid * 2 + lid;
                     float sum = red[row * 8 + 0];

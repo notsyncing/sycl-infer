@@ -43,7 +43,7 @@ static void rmsnorm_impl(queue & q, const float * x, const float * w, float * ou
             if (sgl == 0) {
                 red[sgi] = ss;
             }
-            it.barrier();
+            sycl::group_barrier(it.get_group());
             if (sgi == 0) {
                 // NSG slots were written; read exactly those (the group is only
                 // NSG sub-groups wide, so there is nothing else to mask off, but
@@ -54,7 +54,7 @@ static void rmsnorm_impl(queue & q, const float * x, const float * w, float * ou
                     red[0] = v;
                 }
             }
-            it.barrier();
+            sycl::group_barrier(it.get_group());
             const float scale = 1.0f / sycl::sqrt(red[0] / n + eps);
             float * orow = out + (size_t)row * n;
             for (int i = tid; i < n; i += WG) {

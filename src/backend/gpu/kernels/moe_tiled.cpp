@@ -228,7 +228,7 @@ void moe_tiled_impl(queue & q, const char * bank, size_t slot_stride, const int3
                                        rows[BM + tid] = -1;
                                    }
                                }
-                               it.barrier(access::fence_space::local_space);
+                               sycl::group_barrier(it.get_group());
 
                                // A lane whose TM rows are all padding has no
                                // output to produce; skip its whole FMA loop
@@ -365,7 +365,7 @@ void moe_tiled_impl(queue & q, const char * bank, size_t slot_stride, const int3
                                        }
                                        as[k * kASP + m] = v;
                                    }
-                                   it.barrier(access::fence_space::local_space);
+                                   sycl::group_barrier(it.get_group());
 
                                    if (lane_used) {
                                        // Two k per iteration: the four loads
@@ -390,7 +390,7 @@ void moe_tiled_impl(queue & q, const char * bank, size_t slot_stride, const int3
                                                }
                                        }
                                    }
-                                   it.barrier(access::fence_space::local_space);
+                                   sycl::group_barrier(it.get_group());
                                }
 
 #pragma unroll
@@ -417,7 +417,7 @@ void moe_tiled_impl(queue & q, const char * bank, size_t slot_stride, const int3
                                // The epilogue reads the SLM row table and the
                                // next pair tile overwrites it.
                                if ((pt + 1) * BM < np) {
-                                   it.barrier(access::fence_space::local_space);
+                                   sycl::group_barrier(it.get_group());
                                }
                            }
                        });

@@ -140,7 +140,7 @@ static void vit_gemm_impl(queue & q, const void * wv, int N, int K, const float 
                     const int tk = tok0 + t;
                     xs[t * KS + k] = (k < kc && tk < T) ? x[(size_t)tk * x_stride + k0 + k] : 0.f;
                 }
-                it.barrier();
+                sycl::group_barrier(it.get_group());
                 const int kc8 = kc - (kc % KU);
                 for (int k = 0; k < kc8; k += KU) {
                     float xv[KU][TP];
@@ -182,7 +182,7 @@ static void vit_gemm_impl(queue & q, const void * wv, int N, int K, const float 
                         }
                     }
                 }
-                it.barrier();
+                sycl::group_barrier(it.get_group());
             }
 
 #pragma unroll
@@ -432,7 +432,7 @@ static void vit_attn_impl(queue & q, const float * qkv, int qkv_stride, float * 
                 const int r = i / HD, d = i % HD;
                 s_q[r * HDP + d] = (r < n_q) ? qkv[(size_t)(q0 + r) * qkv_stride + hd * HD + d] : 0.f;
             }
-            it.barrier();
+            sycl::group_barrier(it.get_group());
 
             for (int k0 = 0; k0 < n_tok; k0 += BK) {
                 const int n_k = sycl::min(BK, n_tok - k0);
@@ -452,7 +452,7 @@ static void vit_attn_impl(queue & q, const float * qkv, int qkv_stride, float * 
                         *reinterpret_cast<float4 *>(&s_v[r * HDP + d4]) = vv;
                     }
                 }
-                it.barrier();
+                sycl::group_barrier(it.get_group());
 
                 // scores: S[q][k] = dot(Q[q], K[k]) * scale
                 for (int i = tid; i < BQ * BK; i += WG) {
@@ -481,7 +481,7 @@ static void vit_attn_impl(queue & q, const float * qkv, int qkv_stride, float * 
                     }
                     s_s[r * SDP + k] = acc;
                 }
-                it.barrier();
+                sycl::group_barrier(it.get_group());
 
                 // online softmax with 4 threads per query row (the row max, the
                 // rescale, the exp and the partial sum are all spread over 128
@@ -496,7 +496,7 @@ static void vit_attn_impl(queue & q, const float * qkv, int qkv_stride, float * 
                         s_red[r * 4 + j] = pm;
                     }
                 }
-                it.barrier();
+                sycl::group_barrier(it.get_group());
                 if (tid < BQ && tid < n_q) {
                     const int r = tid;
                     float mnew = s_m[r];
@@ -509,7 +509,7 @@ static void vit_attn_impl(queue & q, const float * qkv, int qkv_stride, float * 
                     s_l[r] *= corr;
                     s_m[r] = mnew;
                 }
-                it.barrier();
+                sycl::group_barrier(it.get_group());
                 {
                     const int r = tid / 4, j = tid % 4;
                     if (r < n_q) {
@@ -539,7 +539,7 @@ static void vit_attn_impl(queue & q, const float * qkv, int qkv_stride, float * 
                         s_red[r * 4 + j] = ps;
                     }
                 }
-                it.barrier();
+                sycl::group_barrier(it.get_group());
                 if (tid < BQ && tid < n_q) {
                     const int r = tid;
                     float s = s_l[r];
@@ -549,7 +549,7 @@ static void vit_attn_impl(queue & q, const float * qkv, int qkv_stride, float * 
                     }
                     s_l[r] = s;
                 }
-                it.barrier();
+                sycl::group_barrier(it.get_group());
 
                 // acc[q][d] += sum_k P[q][k] * V[k][d] (4 output dims per thread)
                 {
@@ -574,7 +574,7 @@ static void vit_attn_impl(queue & q, const float * qkv, int qkv_stride, float * 
                         *ap = {cur.x() + acc.x(), cur.y() + acc.y(), cur.z() + acc.z(), cur.w() + acc.w()};
                     }
                 }
-                it.barrier();
+                sycl::group_barrier(it.get_group());
             }
 
             for (int i = tid; i < BQ * HD; i += WG) {
@@ -645,7 +645,7 @@ static void vit_attn_ilp(queue & q, const float * qkv, int qkv_stride, float * o
                 const int r = i / HD, d = i % HD;
                 s_q[r * HDP + d] = (r < n_q) ? qkv[(size_t)(q0 + r) * qkv_stride + hd * HD + d] : 0.f;
             }
-            it.barrier();
+            sycl::group_barrier(it.get_group());
 
             for (int k0 = 0; k0 < n_tok; k0 += BK) {
                 const int n_k = sycl::min(BK, n_tok - k0);
@@ -660,7 +660,7 @@ static void vit_attn_ilp(queue & q, const float * qkv, int qkv_stride, float * o
                         *reinterpret_cast<float4 *>(&s_v[r * HDP + d4]) = vv;
                     }
                 }
-                it.barrier();
+                sycl::group_barrier(it.get_group());
 
                 // RQ query rows per thread for one key.  Every score keeps the
                 // a0..a3/d%4 order and the (a0+a1)+(a2+a3) reduction.
@@ -698,7 +698,7 @@ static void vit_attn_ilp(queue & q, const float * qkv, int qkv_stride, float * o
                         }
                     }
                 }
-                it.barrier();
+                sycl::group_barrier(it.get_group());
 
                 {
                     const int r = tid / 4, j = tid % 4;
@@ -710,7 +710,7 @@ static void vit_attn_ilp(queue & q, const float * qkv, int qkv_stride, float * o
                         s_red[r * 4 + j] = pm;
                     }
                 }
-                it.barrier();
+                sycl::group_barrier(it.get_group());
                 if (tid < BQ && tid < n_q) {
                     const int r = tid;
                     float mnew = s_m[r];
@@ -723,7 +723,7 @@ static void vit_attn_ilp(queue & q, const float * qkv, int qkv_stride, float * o
                     s_l[r] *= corr;
                     s_m[r] = mnew;
                 }
-                it.barrier();
+                sycl::group_barrier(it.get_group());
                 {
                     const int r = tid / 4, j = tid % 4;
                     if (r < n_q) {
@@ -746,7 +746,7 @@ static void vit_attn_ilp(queue & q, const float * qkv, int qkv_stride, float * o
                         s_red[r * 4 + j] = ps;
                     }
                 }
-                it.barrier();
+                sycl::group_barrier(it.get_group());
                 if (tid < BQ && tid < n_q) {
                     const int r = tid;
                     float ss = s_l[r];
@@ -756,7 +756,7 @@ static void vit_attn_ilp(queue & q, const float * qkv, int qkv_stride, float * o
                     }
                     s_l[r] = ss;
                 }
-                it.barrier();
+                sycl::group_barrier(it.get_group());
 
                 // RQP rows per thread for one 4-dim group: V loaded once.
                 {
@@ -797,7 +797,7 @@ static void vit_attn_ilp(queue & q, const float * qkv, int qkv_stride, float * o
                         }
                     }
                 }
-                it.barrier();
+                sycl::group_barrier(it.get_group());
             }
 
             for (int i = tid; i < BQ * HD; i += WG) {
@@ -960,7 +960,7 @@ static void vit_od_softmax(queue & q, const float * sc, int M, int NB, int nb, f
             if (lane == 0) {
                 red[sg] = bm;
             }
-            it.barrier();
+            sycl::group_barrier(it.get_group());
             if (tid == 0) {
                 float mn = mrow[row];
                 for (int j = 0; j < 8; j++) {
@@ -968,7 +968,7 @@ static void vit_od_softmax(queue & q, const float * sc, int M, int NB, int nb, f
                 }
                 red[0] = mn;
             }
-            it.barrier();
+            sycl::group_barrier(it.get_group());
             const float mnew = red[0];
             const float cf = sycl::exp(mrow[row] - mnew);
             float * pr = p + (size_t)row * NB;
@@ -985,7 +985,7 @@ static void vit_od_softmax(queue & q, const float * sc, int M, int NB, int nb, f
             if (lane == 0) {
                 red[sg] = ps;
             }
-            it.barrier();
+            sycl::group_barrier(it.get_group());
             if (tid == 0) {
                 float ss = 0.f;
                 for (int j = 0; j < 8; j++) {

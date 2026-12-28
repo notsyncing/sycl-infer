@@ -159,7 +159,7 @@ void ds41_mla_attn_launch(queue & q, const float * qv, const float * win, const 
                                    sc[n_win + j] = acc * scale;
                                }
                            }
-                           it.barrier();
+                           sycl::group_barrier(it.get_group());
 
                            // --- softmax (sink is an extra value-0 key); the
                            // sequential order matches the host reference.
@@ -177,7 +177,7 @@ void ds41_mla_attn_launch(queue & q, const float * qv, const float * win, const 
                                }
                                sc[nk] = (den > 0.f) ? 1.f / den : 0.f;
                            }
-                           it.barrier();
+                           sycl::group_barrier(it.get_group());
                            const float inv = sc[nk];
 
                            // --- output: out[d] = sum_i p_i * key_i[d].
@@ -223,7 +223,7 @@ void ds41_mla_attn_launch(queue & q, const float * qv, const float * win, const 
                            for (int t = 0; t < nd; t++) {
                                out[(size_t)head * (size_t)head_dim + (size_t)dv[t]] = acc[t] * inv;
                            }
-                           it.barrier();
+                           sycl::group_barrier(it.get_group());
 
                            // --- inverse RoPE on the last n_rot dims, in place
                            if (freq && n_rot > 0 && rot_off >= 0 && rot_off + n_rot <= head_dim) {
@@ -296,7 +296,7 @@ void ds41_compressor_launch(queue & q, const float * kvc, const float * gate, co
                 }
                 rr[0] = 1.f / sycl::sqrt(ss / (float)d + eps);
             }
-            it.barrier();
+            sycl::group_barrier(it.get_group());
             const float r = rr[0];
             for (int i = tid; i < d; i += WG) {
                 row[i] = row[i] * r * norm[i];
@@ -401,7 +401,7 @@ void ds41_indexer_score_launch(queue & q, const float * qi, const float * ik, co
                            if (lane == 0) {
                                part[sub] = mine;
                            }
-                           it.barrier();
+                           sycl::group_barrier(it.get_group());
                            if (tid == 0) {
                                float s = 0.f;
                                for (int i = 0; i < nsub; i++) {
@@ -577,7 +577,7 @@ void ds41_indexer_score_fp4_launch(queue & q, const float * qi, const uint8_t * 
                            if (lane == 0) {
                                part[sub] = mine;
                            }
-                           it.barrier();
+                           sycl::group_barrier(it.get_group());
                            if (tid == 0) {
                                float s = 0.f;
                                for (int i = 0; i < nsub; i++) {

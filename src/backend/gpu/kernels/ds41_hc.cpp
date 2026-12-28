@@ -170,7 +170,7 @@ void ds41_hc_mixes_launch(queue & q, const float * flat, const float * fn, const
                                part[sub] = ss;
                                part[kMixNSub + sub] = acc;
                            }
-                           it.barrier();
+                           sycl::group_barrier(it.get_group());
                            if (tid == 0) {
                                float s = 0.f, a = 0.f;
                                for (int i = 0; i < kMixNSub; i++) {

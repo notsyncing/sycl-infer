@@ -69,7 +69,7 @@ static sycl::event ple_gate_impl(queue & q, const float * key, const float * hid
                 red[sgi] = sk;
                 red[NSG + sgi] = sq;
             }
-            it.barrier();
+            sycl::group_barrier(it.get_group());
             if (sgi == 0) {
                 float vk = (sgl < NSG) ? red[sgl] : 0.f;
                 float vq = (sgl < NSG) ? red[NSG + sgl] : 0.f;
@@ -80,7 +80,7 @@ static sycl::event ple_gate_impl(queue & q, const float * key, const float * hid
                     red[2 * NSG + 1] = vq;
                 }
             }
-            it.barrier();
+            sycl::group_barrier(it.get_group());
             const float ik = 1.0f / sycl::sqrt(red[2 * NSG] / n_embd + eps);
             const float iq = 1.0f / sycl::sqrt(red[2 * NSG + 1] / n_embd + eps);
             float acc = 0.f;
@@ -91,7 +91,7 @@ static sycl::event ple_gate_impl(queue & q, const float * key, const float * hid
             if (sgl == 0) {
                 red[sgi] = acc;
             }
-            it.barrier();
+            sycl::group_barrier(it.get_group());
             if (sgi == 0) {
                 float v = (sgl < NSG) ? red[sgl] : 0.f;
                 v = reduce_over_group(sg, v, plus<float>());
@@ -215,7 +215,7 @@ static sycl::event ple_gated_norm_impl(queue & q, const float * value, const flo
             if (sgl == 0) {
                 red[sgi] = ss;
             }
-            it.barrier();
+            sycl::group_barrier(it.get_group());
             if (sgi == 0) {
                 float v = (sgl < NSG) ? red[sgl] : 0.f;
                 v = reduce_over_group(sg, v, plus<float>());
@@ -223,7 +223,7 @@ static sycl::event ple_gated_norm_impl(queue & q, const float * value, const flo
                     red[0] = v;
                 }
             }
-            it.barrier();
+            sycl::group_barrier(it.get_group());
             const float scale = 1.0f / sycl::sqrt(red[0] / n_embd + eps);
             for (int d = tid; d < n_embd; d += WG) {
                 np[d] = gp[d] * scale * wc[d];
@@ -714,7 +714,7 @@ static sycl::event ple_apply_fused_impl(queue & q, const float * key, const floa
                 red[sgi] = sk;
                 red[NSG + sgi] = sq;
             }
-            it.barrier();
+            sycl::group_barrier(it.get_group());
             if (sgi == 0) {
                 float vk = (sgl < NSG) ? red[sgl] : 0.f;
                 float vq = (sgl < NSG) ? red[NSG + sgl] : 0.f;
@@ -725,7 +725,7 @@ static sycl::event ple_apply_fused_impl(queue & q, const float * key, const floa
                     red[2 * NSG + 1] = vq;
                 }
             }
-            it.barrier();
+            sycl::group_barrier(it.get_group());
             const float ik = 1.0f / sycl::sqrt(red[2 * NSG] / n_embd + eps);
             const float iq = 1.0f / sycl::sqrt(red[2 * NSG + 1] / n_embd + eps);
             float acc = 0.f;
@@ -736,7 +736,7 @@ static sycl::event ple_apply_fused_impl(queue & q, const float * key, const floa
             if (sgl == 0) {
                 red[sgi] = acc;
             }
-            it.barrier();
+            sycl::group_barrier(it.get_group());
             if (sgi == 0) {
                 float v = (sgl < NSG) ? red[sgl] : 0.f;
                 v = reduce_over_group(sg, v, plus<float>());
@@ -748,7 +748,7 @@ static sycl::event ple_apply_fused_impl(queue & q, const float * key, const floa
                     gate[(size_t)vr * hc + s] = gv;
                 }
             }
-            it.barrier();
+            sycl::group_barrier(it.get_group());
             const float g = gs[0];
             const float * vp = value + (size_t)vr * n_embd;
             const float * wc = w_conv + (size_t)s * n_embd;
@@ -765,7 +765,7 @@ static sycl::event ple_apply_fused_impl(queue & q, const float * key, const floa
             if (sgl == 0) {
                 red[sgi] = ss;
             }
-            it.barrier();
+            sycl::group_barrier(it.get_group());
             if (sgi == 0) {
                 float v = (sgl < NSG) ? red[sgl] : 0.f;
                 v = reduce_over_group(sg, v, plus<float>());
@@ -773,14 +773,14 @@ static sycl::event ple_apply_fused_impl(queue & q, const float * key, const floa
                     red[0] = v;
                 }
             }
-            it.barrier();
+            sycl::group_barrier(it.get_group());
             const float scale = 1.0f / sycl::sqrt(red[0] / n_embd + eps);
             for (int d = tid; d < n_embd; d += WG) {
                 const float nv = gated_s[d] * scale * wc[d];
                 np[d] = nv;
                 norm_s[d] = nv;
             }
-            it.barrier();
+            sycl::group_barrier(it.get_group());
             const int slot = slots[0];
             const int basep = base_pos[0];
             const int pi = poss[0];

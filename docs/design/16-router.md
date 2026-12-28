@@ -82,7 +82,7 @@
 
 ```
                      ┌──────────────────────────────────────────────────┐
-   OpenAI 客户端 ───► │  sycl-infer-router   (C++17，无 SYCL/无 oneDNN) │
+   OpenAI 客户端 ───► │  sycl-infer-router   (C++23，无 SYCL/无 oneDNN) │
    HTTP + SSE        │  · 配置装载 + 模型注册表                          │
                      │  · supervisor：spawn / 监控 / 重启 / 优雅停机      │
                      │  · 控制面 RPC 客户端（JSON-RPC 2.0 / NDJSON / TCP）│
@@ -769,7 +769,7 @@ services:
     build:
       context: ..
       dockerfile: docker/Dockerfile.all
-      args: { ONEAPI_VERSION: "2026.2", AOT_DEVICE: "acm-g10" }
+      args: { ONEAPI_VERSION: "2026.3.0", AOT_DEVICE: "acm-g10" }
     ports: ["8080:8080"]
     devices: ["/dev/dri:/dev/dri"]
     volumes:

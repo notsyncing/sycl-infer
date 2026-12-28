@@ -171,8 +171,7 @@ static void qsa_direct_impl(queue & q, const float * qbuf, const KV * kp_base, c
     const int qstride = n_head * 2 * head_dim;
     const int pstride = 2 + head_dim;
     const int total_warps = n_rows * n_head * n_splits;
-    q.parallel_for(nd_range<1>((size_t)total_warps * 32, 32),
-                   [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+    auto kfn = [=](nd_item<1> it) {
                        const int lw = (int)it.get_group(0);
                        const int hpg = (n_head_kv > 0 && n_head % n_head_kv == 0) ? n_head / n_head_kv : 0;
                        const int per_r = n_head * n_splits;
@@ -338,7 +337,8 @@ static void qsa_direct_impl(queue & q, const float * qbuf, const KV * kp_base, c
                        }
                        *reinterpret_cast<sycl::float4 *>(part + 2 + d0) = aa;
                        *reinterpret_cast<sycl::float4 *>(part + 2 + d1) = ab;
-                   });
+                   };
+    q.parallel_for(nd_range<1>((size_t)total_warps * 32, 32), si::grf_kernel_sg32<decltype(kfn)>{kfn});
 }
 
 template <typename KV>
@@ -473,8 +473,7 @@ static void qsa_indexer_batch_gemm(queue & q, const float * x, const void * qw, 
     const int rblocks = (rows + nwarps - 1) / nwarps;
     q.submit([&](handler & h) {
         local_accessor<float, 1> xs((size_t)TT * BK, h);
-        h.parallel_for(nd_range<1>((size_t)ntiles * (size_t)rblocks * wg, wg),
-                       [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+        auto kfn = [=](nd_item<1> it) {
                            const int gid = (int)it.get_group(0);
                            const int rb = gid % rblocks;
                            const int tb = gid / rblocks;
@@ -504,7 +503,7 @@ static void qsa_indexer_batch_gemm(queue & q, const float * x, const void * qw, 
                                    const int k = k0 + kk;
                                    xs[(size_t)i] = (t < n_tok && k < K) ? x[(size_t)t * K + k] : 0.f;
                                }
-                               it.barrier(sycl::access::fence_space::local_space);
+                               sycl::group_barrier(it.get_group());
                                if (have_row) {
                                    const int k = k0 + lane;
                                    const float w0 = qsa_bf2f(w[k]);
@@ -538,7 +537,7 @@ static void qsa_indexer_batch_gemm(queue & q, const float * x, const void * qw, 
                                        }
                                    }
                                }
-                               it.barrier(sycl::access::fence_space::local_space);
+                               sycl::group_barrier(it.get_group());
                            }
                            if (have_row) {
 #pragma unroll
@@ -557,7 +556,8 @@ static void qsa_indexer_batch_gemm(queue & q, const float * x, const void * qw, 
                                    }
                                }
                            }
-                       });
+                       };
+        h.parallel_for(nd_range<1>((size_t)ntiles * (size_t)rblocks * wg, wg), si::grf_kernel_sg32<decltype(kfn)>{kfn});
     });
 }
 
@@ -619,7 +619,7 @@ void qsa_indexer_launch(queue & q, const float * x, const void * qw, const void 
                     }
                     lsc[0] = 1.f / sycl::sqrt(ss / (float)id + eps);
                 }
-                it.barrier(sycl::access::fence_space::local_space);
+                sycl::group_barrier(it.get_group());
                 const float s = lsc[0];
                 const int half = n_rot / 2;
                 const float log2_base = sycl::log2(rope_base);
@@ -694,7 +694,7 @@ void qsa_idx_update_launch(queue & q, const float * kraw, int pos, sycl::half * 
                 if (d < id) {
                     ring[(size_t)cslot * id + d] = qsa_half_trunc(kraw[d]);
                 }
-                it.barrier(sycl::access::fence_space::local_space);
+                sycl::group_barrier(it.get_group());
                 if (d == 0 && cslot == kp - 1) {
                     const float inv_kp = 1.0f / (float)kp;
                     for (int j = 0; j < id; j++) {
@@ -753,7 +753,7 @@ void qsa_idx_update_launch(queue & q, const float * kraw, int pos, sycl::half * 
                     pl[d] = (1.0f / (float)kp) * acc;
                 }
             }
-            it.barrier(sycl::access::fence_space::local_space);
+            sycl::group_barrier(it.get_group());
             if (cslot != kp - 1) {
                 return;
             }
@@ -764,12 +764,12 @@ void qsa_idx_update_launch(queue & q, const float * kraw, int pos, sycl::half * 
                 }
                 red[0] = 1.f / sycl::sqrt(ss / (float)id + eps);
             }
-            it.barrier(sycl::access::fence_space::local_space);
+            sycl::group_barrier(it.get_group());
             const float s = red[0];
             if (d < id) {
                 pl[d] = pl[d] * s * k_norm[d];
             }
-            it.barrier(sycl::access::fence_space::local_space);
+            sycl::group_barrier(it.get_group());
             const int half = n_rot / 2;
             const float log2_base = sycl::log2(rope_base);
             const int rpos = cp - (kp - 1);
@@ -855,7 +855,7 @@ static void qsa_topk_sort_expand(queue & q, int32_t * pools, int32_t * sel, int 
             const int nt = dyn != nullptr ? dyn->n_top : n_top;
             const int nvis = dyn != nullptr ? dyn->n_vis : n_vis;
             sk[i] = i < nt ? pools[i] : INT_MAX;
-            it.barrier(sycl::access::fence_space::local_space);
+            sycl::group_barrier(it.get_group());
             for (int k = 2; k <= 512; k <<= 1) {
                 for (int j = k >> 1; j > 0; j >>= 1) {
                     const int partner = i ^ j;
@@ -867,7 +867,7 @@ static void qsa_topk_sort_expand(queue & q, int32_t * pools, int32_t * sel, int 
                             sk[partner] = a;
                         }
                     }
-                    it.barrier(sycl::access::fence_space::local_space);
+                    sycl::group_barrier(it.get_group());
                 }
             }
             const int npool = nvis / kp;
@@ -954,12 +954,12 @@ void qsa_topk_launch(queue & q, const float * scores, int n_pool, int n_top, int
                 ldone[0] = 0;
                 lpos[0] = 0;
             }
-            it.barrier(sycl::access::fence_space::local_space);
+            sycl::group_barrier(it.get_group());
             for (int shift = 56; shift >= 0; shift -= 8) {
                 for (int i = tid; i < nwarp * 256; i += WG) {
                     hist[i] = 0;
                 }
-                it.barrier(sycl::access::fence_space::local_space);
+                sycl::group_barrier(it.get_group());
                 const uint64_t mask = shift == 56 ? 0ULL : (~0ULL << (shift + 8));
                 const uint64_t pref = lprefix[0];
                 for (int c = tid; c < np; c += WG) {
@@ -973,7 +973,7 @@ void qsa_topk_launch(queue & q, const float * scores, int n_pool, int n_top, int
                         a(hist[(size_t)warp * 256 + b]);
                     a.fetch_add(1);
                 }
-                it.barrier(sycl::access::fence_space::local_space);
+                sycl::group_barrier(it.get_group());
                 // Reduce the per-warp histograms into hist[0..255].  Each bin
                 // b is read only by thread b, so writing hist[b] in place is
                 // race-free behind the barrier.
@@ -984,7 +984,7 @@ void qsa_topk_launch(queue & q, const float * scores, int n_pool, int n_top, int
                     }
                     hist[b] = tot;
                 }
-                it.barrier(sycl::access::fence_space::local_space);
+                sycl::group_barrier(it.get_group());
                 if (tid == 0) {
                     const int rem = lrem[0];
                     int acc = 0, b = -1;
@@ -1008,7 +1008,7 @@ void qsa_topk_launch(queue & q, const float * scores, int n_pool, int n_top, int
                         }
                     }
                 }
-                it.barrier(sycl::access::fence_space::local_space);
+                sycl::group_barrier(it.get_group());
                 if (ldone[0] != 0) {
                     break;
                 }
@@ -1017,7 +1017,7 @@ void qsa_topk_launch(queue & q, const float * scores, int n_pool, int n_top, int
             for (int i = tid; i < 512; i += WG) {
                 lsk[i] = INT_MAX;
             }
-            it.barrier(sycl::access::fence_space::local_space);
+            sycl::group_barrier(it.get_group());
             for (int c = tid; c < np; c += WG) {
                 const uint64_t key = qsa_rank_key(scores[c], c);
                 if (key < cutoff) {
@@ -1031,7 +1031,7 @@ void qsa_topk_launch(queue & q, const float * scores, int n_pool, int n_top, int
                     lsk[slot] = (int32_t)c;
                 }
             }
-            it.barrier(sycl::access::fence_space::local_space);
+            sycl::group_barrier(it.get_group());
             // Bitonic sort of the <=512 selected pool ids by index, in SLM.
             for (int k = 2; k <= 512; k <<= 1) {
                 for (int j = k >> 1; j > 0; j >>= 1) {
@@ -1046,7 +1046,7 @@ void qsa_topk_launch(queue & q, const float * scores, int n_pool, int n_top, int
                             }
                         }
                     }
-                    it.barrier(sycl::access::fence_space::local_space);
+                    sycl::group_barrier(it.get_group());
                 }
             }
             const int npool = nvis / kp;
@@ -1122,7 +1122,7 @@ void qsa_topk_par_launch(queue & q, const float * scores, int n_pool, int n_top,
                     for (int i = lane; i < 256; i += WG) {
                         lh[i] = 0;
                     }
-                    it.barrier(sycl::access::fence_space::local_space);
+                    sycl::group_barrier(it.get_group());
                     const uint64_t pref_v = pref[0];
                     const int np = dyn != nullptr ? dyn->n_pool : n_pool;
                     const int beg = wg * chunk;
@@ -1138,7 +1138,7 @@ void qsa_topk_par_launch(queue & q, const float * scores, int n_pool, int n_top,
                             a(lh[b]);
                         a.fetch_add(1);
                     }
-                    it.barrier(sycl::access::fence_space::local_space);
+                    sycl::group_barrier(it.get_group());
                     for (int i = lane; i < 256; i += WG) {
                         const uint32_t v = lh[i];
                         if (v == 0) {
@@ -1186,7 +1186,7 @@ void qsa_topk_par_launch(queue & q, const float * scores, int n_pool, int n_top,
                 if (lane == 0) {
                     lcount[0] = 0;
                 }
-                it.barrier(sycl::access::fence_space::local_space);
+                sycl::group_barrier(it.get_group());
                 const uint64_t cutoff = pref[0];
                 const int np = dyn != nullptr ? dyn->n_pool : n_pool;
                 const int beg = wg * chunk;
@@ -1204,14 +1204,14 @@ void qsa_topk_par_launch(queue & q, const float * scores, int n_pool, int n_top,
                         lmatch[l] = (int32_t)c;
                     }
                 }
-                it.barrier(sycl::access::fence_space::local_space);
+                sycl::group_barrier(it.get_group());
                 if (lane == 0) {
                     sycl::atomic_ref<int, sycl::memory_order::relaxed, sycl::memory_scope::device,
                                      sycl::access::address_space::global_space>
                         g(cnt[0]);
                     lbase[0] = g.fetch_add(lcount[0]);
                 }
-                it.barrier(sycl::access::fence_space::local_space);
+                sycl::group_barrier(it.get_group());
                 const int base = lbase[0];
                 const int lc = lcount[0];
                 const int nt = dyn != nullptr ? dyn->n_top : n_top;
@@ -1271,7 +1271,7 @@ void qsa_indexer_batch_launch(queue & q, const float * x, const void * qw, const
             for (int i = (int)it.get_local_id(0); i < K; i += WG) {
                 xs[i] = xt[i];
             }
-            it.barrier(sycl::access::fence_space::local_space);
+            sycl::group_barrier(it.get_group());
             for (int r = sgi; r < rows; r += WG / 32) {
                 const uint16_t * w = r < qrows ? QW + (size_t)r * K : KW + (size_t)(r - qrows) * K;
                 float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
@@ -1322,7 +1322,7 @@ void qsa_indexer_batch_launch(queue & q, const float * x, const void * qw, const
                                        }
                                        ls[0] = 1.f / sycl::sqrt(ss / (float)id + eps);
                                    }
-                                   it.barrier(sycl::access::fence_space::local_space);
+                                   sycl::group_barrier(it.get_group());
                                    const float s = ls[0];
                                    const int half = n_rot / 2;
                                    const float log2_base = sycl::log2(rope_base);
@@ -1420,7 +1420,7 @@ void qsa_idx_update_batch_launch(queue & q, const float * kraw, int pos0, sycl::
                         }
                         ls[0] = 1.f / sycl::sqrt(ss / (float)id + eps);
                     }
-                    it.barrier(sycl::access::fence_space::local_space);
+                    sycl::group_barrier(it.get_group());
                     const float s = ls[0];
                     const int half = n_rot / 2;
                     const float log2_base = sycl::log2(rope_base);
@@ -1521,7 +1521,7 @@ static void qsa_score_tile_impl(queue & q, const float * qact, const sycl::half 
                                    *reinterpret_cast<sycl::float4 *>(&ps[(size_t)pp * 128 + kk]) = a;
                                    *reinterpret_cast<sycl::float4 *>(&ps[(size_t)pp * 128 + kk + 4]) = b;
                                }
-                               it.barrier(sycl::access::fence_space::local_space);
+                               sycl::group_barrier(it.get_group());
                                const int nr = sycl::min(R, n_tok - t0);
                                const int np = sycl::min(P, n_pool - p0);
                                if (warp >= nr) {
@@ -1663,7 +1663,7 @@ void qsa_score_rows_launch(queue & q, const float * qact, const sycl::half * poo
                                    const int pi = p0 + pp;
                                    ps[(size_t)i] = pi < n_pool ? pool[(size_t)pi * 128 + kk] : sycl::half(0.f);
                                }
-                               it.barrier(sycl::access::fence_space::local_space);
+                               sycl::group_barrier(it.get_group());
                                const int nr = sycl::min(R, n_tok - t0);
                                const int np = sycl::min(P, n_pool - p0);
                                for (int task = warp; task < nr * np; task += WG / 32) {
@@ -1731,7 +1731,7 @@ void qsa_score_rows_launch(queue & q, const float * qact, const sycl::half * poo
             for (int i = (int)it.get_local_id(0); i < qn; i += WG) {
                 qs[i] = qr[i];
             }
-            it.barrier(sycl::access::fence_space::local_space);
+            sycl::group_barrier(it.get_group());
             const int p = pb * NPS + sgi;
             if (p >= n_pool) {
                 return;
@@ -1803,12 +1803,12 @@ void qsa_topk_rows_launch(queue & q, const float * scores, int n_pool, int n_top
                 lpos[0] = 0;
                 ldone[0] = 0;
             }
-            it.barrier(sycl::access::fence_space::local_space);
+            sycl::group_barrier(it.get_group());
             for (int shift = 56; shift >= 0; shift -= 8) {
                 for (int i = lane; i < nwarp * 256; i += WG) {
                     hist[i] = 0;
                 }
-                it.barrier(sycl::access::fence_space::local_space);
+                sycl::group_barrier(it.get_group());
                 const uint64_t mask = shift == 56 ? 0ULL : (~0ULL << (shift + 8));
                 const uint64_t pref = lprefix[0];
                 const int hoff = fast ? warp * 256 : 0;
@@ -1823,7 +1823,7 @@ void qsa_topk_rows_launch(queue & q, const float * scores, int n_pool, int n_top
                         a(hist[(size_t)hoff + b]);
                     a.fetch_add(1);
                 }
-                it.barrier(sycl::access::fence_space::local_space);
+                sycl::group_barrier(it.get_group());
                 if (fast) {
                     for (int b = lane; b < 256; b += WG) {
                         uint32_t tot = 0;
@@ -1832,7 +1832,7 @@ void qsa_topk_rows_launch(queue & q, const float * scores, int n_pool, int n_top
                         }
                         hist[b] = tot;
                     }
-                    it.barrier(sycl::access::fence_space::local_space);
+                    sycl::group_barrier(it.get_group());
                 }
                 if (lane == 0) {
                     const int rem = lrem[0];
@@ -1853,7 +1853,7 @@ void qsa_topk_rows_launch(queue & q, const float * scores, int n_pool, int n_top
                         }
                     }
                 }
-                it.barrier(sycl::access::fence_space::local_space);
+                sycl::group_barrier(it.get_group());
                 if (fast && ldone[0] != 0) {
                     break;
                 }
@@ -1893,7 +1893,7 @@ void qsa_topk_rows_launch(queue & q, const float * scores, int n_pool, int n_top
             const int32_t * poolr = pools + (size_t)r * 512;
             int32_t * selr = sel + (size_t)r * row_stride;
             sk[i] = i < n_top ? poolr[i] : INT_MAX;
-            it.barrier(sycl::access::fence_space::local_space);
+            sycl::group_barrier(it.get_group());
             for (int k = 2; k <= 512; k <<= 1) {
                 for (int j = k >> 1; j > 0; j >>= 1) {
                     const int partner = i ^ j;
@@ -1905,7 +1905,7 @@ void qsa_topk_rows_launch(queue & q, const float * scores, int n_pool, int n_top
                             sk[partner] = a;
                         }
                     }
-                    it.barrier(sycl::access::fence_space::local_space);
+                    sycl::group_barrier(it.get_group());
                 }
             }
             if (!expand_tokens) {

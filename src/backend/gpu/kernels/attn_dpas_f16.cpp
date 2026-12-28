@@ -338,7 +338,7 @@ void pack_q(queue &q, const float *qbuf, const int32_t *orow, const int32_t *oh,
                 }
                 tile[rl * 33 + lane] = v;
             }
-            it.barrier(sycl::access::fence_space::local_space);
+            sycl::group_barrier(it.get_group());
             for (int ii = 0; ii < 4; ii++) {
                 const int kl = warp + ii * 8;
                 const int row = r0 + lane;
@@ -377,7 +377,7 @@ void pack_p(queue &q, const sycl::half *src, int M, int K, int Mp, int32_t *ap) 
                 }
                 tile[rl * 33 + lane] = v;
             }
-            it.barrier(sycl::access::fence_space::local_space);
+            sycl::group_barrier(it.get_group());
             for (int ii = 0; ii < 4; ii++) {
                 const int kl = warp + ii * 8;
                 const int k2 = k0 + kl;
@@ -436,7 +436,7 @@ void gather_v_t(queue &q, const sycl::half *vp, int nkv, int kvh, int k0, int nk
                 hv[0] = v[0]; hv[1] = v[1]; hv[2] = v[2]; hv[3] = v[3];
             }
             for (int i = 0; i < 4; i++) tile[key_l * 33 + d4 * 4 + i] = hv[i];
-            it.barrier(sycl::access::fence_space::local_space);
+            sycl::group_barrier(it.get_group());
             const int dl = tid / 8;
             const int kg = tid % 8;
             const int dim_w = dim0 + dl;
@@ -551,8 +551,7 @@ void softmax_pack_impl(queue &q, const float *qk, const int32_t *olim, int M, in
     constexpr int kStride = R + 1;
     q.submit([&](sycl::handler &h) {
         local_accessor<uint32_t, 1> tile((size_t)cols * kStride, h);
-        h.parallel_for(nd_range<1>((size_t)nwg * (R * 32), R * 32),
-                       [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+        auto kfn = [=](nd_item<1> it) {
             const int gid = (int)it.get_group(0);
             const int tid = (int)it.get_local_id(0);
             const int warp = tid / 32;
@@ -624,7 +623,7 @@ void softmax_pack_impl(queue &q, const float *qk, const int32_t *olim, int M, in
                 if (lane < tail) {
                     s2 += sycl::native::exp(qrow[vlim + lane] * scale - mn);
                 }
-                it.barrier(sycl::access::fence_space::local_space);
+                sycl::group_barrier(it.get_group());
                 const int grp = lane / R;
                 const int rloc = lane % R;
                 const int srow = row_base + rloc;
@@ -686,7 +685,7 @@ void softmax_pack_impl(queue &q, const float *qk, const int32_t *olim, int M, in
                         }
                     }
                 }
-                it.barrier(sycl::access::fence_space::local_space);
+                sycl::group_barrier(it.get_group());
                 const int grp = lane / R;
                 const int rloc = lane % R;
                 const int srow = row_base + rloc;
@@ -708,7 +707,8 @@ void softmax_pack_impl(queue &q, const float *qk, const int32_t *olim, int M, in
                     m[row] = mn;
                 }
             }
-        });
+        };
+        h.parallel_for(nd_range<1>((size_t)nwg * (R * 32), R * 32), si::grf_kernel_sg32<decltype(kfn)>{kfn});
     });
 }
 

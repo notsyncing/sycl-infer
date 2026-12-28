@@ -329,7 +329,7 @@ static void dp4a_row2_mt_gemm_impl(queue & q, const w8t & w, const int8_t * x8, 
                     *reinterpret_cast<sycl::int4 *>(dst + (size_t)c * 32 + 16) =
                         *reinterpret_cast<const sycl::int4 *>(src + ((size_t)gxc * tstride + tcell) * 32 + 16);
                 }
-                it.barrier();
+                sycl::group_barrier(it.get_group());
             }
             const bool row_ok = row0 < N;
             const int rb = (row0 / kRB), ri = (row0 % kRB);
@@ -749,7 +749,7 @@ static void dp4a_row_gemm_slm_impl(queue & q, const w8t & w, const int8_t * x8, 
                                        : reinterpret_cast<const uint32_t *>(xsumq)[src * 2 + (j - 2)];
                 }
             }
-            it.barrier();
+            sycl::group_barrier(it.get_group());
 
             float acc[TB_T];
 #pragma unroll

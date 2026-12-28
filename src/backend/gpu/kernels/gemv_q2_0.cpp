@@ -82,7 +82,7 @@ void q2_0_gemv_impl(queue & q, const gemv_seg * segs, int n_segs, int total_rows
                             xs[t * 256 + i] = v;
                         }
                     }
-                    it.barrier();
+                    sycl::group_barrier(it.get_group());
                 }
 
                 float w[8];
@@ -138,7 +138,7 @@ void q2_0_gemv_impl(queue & q, const gemv_seg * segs, int n_segs, int total_rows
                             }
                         }
                     }
-                    it.barrier();
+                    sycl::group_barrier(it.get_group());
                 }
             }
 

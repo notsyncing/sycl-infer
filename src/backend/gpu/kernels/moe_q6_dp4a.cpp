@@ -103,7 +103,7 @@ void moe_q6_dp4a_impl(queue & q, const char * bank, size_t slot_stride, const in
                 if (tid < BM) {
                     S->rows[tid] = (tid < nv) ? pair[p_first + pbase + tid] : -1;
                 }
-                it.barrier(access::fence_space::local_space);
+                sycl::group_barrier(it.get_group());
 
                 float acc[TM][kTN];
 #pragma unroll
@@ -165,7 +165,7 @@ void moe_q6_dp4a_impl(queue & q, const char * bank, size_t slot_stride, const in
                         const int row = S->rows[tid];
                         S->asc[tid] = (row >= 0) ? fast_h2f(asa[(size_t)row * (size_t)ng + (size_t)kt]) : 0.f;
                     }
-                    it.barrier(access::fence_space::local_space);
+                    sycl::group_barrier(it.get_group());
 
                     if (m0 < nv) {
                     float ascv[TM];
@@ -213,7 +213,7 @@ void moe_q6_dp4a_impl(queue & q, const char * bank, size_t slot_stride, const in
                         }
                     }
                     }
-                    it.barrier(access::fence_space::local_space);
+                    sycl::group_barrier(it.get_group());
                 }
 
 #pragma unroll
@@ -227,7 +227,7 @@ void moe_q6_dp4a_impl(queue & q, const char * bank, size_t slot_stride, const in
                     for (int c = 0; c < kTN; c++) out[o + c] = acc[i][c];
                 }
                 if ((pt + 1) * BM < np) {
-                    it.barrier(access::fence_space::local_space);
+                    sycl::group_barrier(it.get_group());
                 }
             }
         });

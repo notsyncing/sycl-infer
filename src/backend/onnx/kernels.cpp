@@ -469,7 +469,7 @@ void mask_box_launch(sycl::queue & q, const float * logits, const float * grid_a
             part[2 * WG + lane] = vmax_b;
             part[3 * WG + lane] = vmin_a;
             part[4 * WG + lane] = vmin_b;
-            it.barrier(sycl::access::fence_space::local_space);
+            sycl::group_barrier(it.get_group());
             for (int stride = WG / 2; stride > 0; stride /= 2) {
                 if (lane < stride) {
                     const int a = lane, b = lane + stride;
@@ -484,7 +484,7 @@ void mask_box_launch(sycl::queue & q, const float * logits, const float * grid_a
                     part[4 * WG + a] = part[4 * WG + b] < part[4 * WG + a]
                                            ? part[4 * WG + b] : part[4 * WG + a];
                 }
-                it.barrier(sycl::access::fence_space::local_space);
+                sycl::group_barrier(it.get_group());
             }
             if (lane == 0) {
                 any[row] = part[0 * WG];
@@ -740,7 +740,7 @@ void argmax_launch(sycl::queue & q, const float * x, int64_t * y, int64_t outer,
                 }
                 lv[lane] = best;
                 li[lane] = bi;
-                it.barrier(sycl::access::fence_space::local_space);
+                sycl::group_barrier(it.get_group());
                 for (int stride = kArgmaxWG / 2; stride > 0; stride >>= 1) {
                     if (lane < stride) {
                         const float vb = lv[lane + stride];
@@ -750,7 +750,7 @@ void argmax_launch(sycl::queue & q, const float * x, int64_t * y, int64_t outer,
                             li[lane] = ib;
                         }
                     }
-                    it.barrier(sycl::access::fence_space::local_space);
+                    sycl::group_barrier(it.get_group());
                 }
                 if (lane == 0) y[pos] = li[0];
             });
@@ -827,7 +827,7 @@ void argmax_max_launch(sycl::queue & q, const float * x, int64_t * y_idx, float 
                            }
                            sv[lid] = best;
                            si[lid] = bi;
-                           it.barrier();
+                           sycl::group_barrier(it.get_group());
                            for (int s = WG / 2; s > 0; s >>= 1) {
                                if (lid < s) {
                                    const float ov = sv[lid + s];
@@ -837,7 +837,7 @@ void argmax_max_launch(sycl::queue & q, const float * x, int64_t * y_idx, float 
                                        si[lid] = oi;
                                    }
                                }
-                               it.barrier();
+                               sycl::group_barrier(it.get_group());
                            }
                            if (lid == 0) {
                                y_idx[row] = si[0];
@@ -927,10 +927,10 @@ static void reduce_rows_launch(sycl::queue & q, const T * x, U * y, int64_t oute
             U acc = init;
             for (int64_t k = lane; k < axis; k += WG) acc = red_bin<OP>(acc, (U)p[k]);
             part[lane] = acc;
-            it.barrier(sycl::access::fence_space::local_space);
+            sycl::group_barrier(it.get_group());
             for (int stride = WG / 2; stride > 0; stride /= 2) {
                 if (lane < stride) part[lane] = red_bin<OP>(part[lane], part[lane + stride]);
-                it.barrier(sycl::access::fence_space::local_space);
+                sycl::group_barrier(it.get_group());
             }
             if (lane == 0) y[o] = mean ? (U)(part[0] / (U)axis) : part[0];
         });
@@ -1031,13 +1031,13 @@ void softmax_launch(sycl::queue & q, const float * x, float * y, size_t rows, in
                                if (v > mx) mx = v;
                            }
                            red[lane] = mx;
-                           it.barrier();
+                           sycl::group_barrier(it.get_group());
                            for (int s = WG / 2; s > 0; s >>= 1) {
                                if (lane < s && red[lane + s] > red[lane]) red[lane] = red[lane + s];
-                               it.barrier();
+                               sycl::group_barrier(it.get_group());
                            }
                            mx = red[0];
-                           it.barrier();
+                           sycl::group_barrier(it.get_group());
                            // exp and the sum, each lane over its own slice.
                            float sum = 0.0f;
                            for (int64_t i = lane; i < cols; i += WG) {
@@ -1046,10 +1046,10 @@ void softmax_launch(sycl::queue & q, const float * x, float * y, size_t rows, in
                                sum += e;
                            }
                            red[lane] = sum;
-                           it.barrier();
+                           sycl::group_barrier(it.get_group());
                            for (int s = WG / 2; s > 0; s >>= 1) {
                                if (lane < s) red[lane] += red[lane + s];
-                               it.barrier();
+                               sycl::group_barrier(it.get_group());
                            }
                            const float inv = red[0] > 0.0f ? 1.0f / red[0] : 0.0f;
                            for (int64_t i = lane; i < cols; i += WG) yp[i] *= inv;
@@ -1499,10 +1499,10 @@ void topk_launch(sycl::queue & q, const float * x, float * values, int64_t * ind
                 lprefix[0] = 0;
                 lrem[0] = k;
             }
-            it.barrier(sycl::access::fence_space::local_space);
+            sycl::group_barrier(it.get_group());
             for (int shift = 56; shift >= 0; shift -= 8) {
                 for (int i = lane; i < 256; i += WG) hist[i] = 0;
-                it.barrier(sycl::access::fence_space::local_space);
+                sycl::group_barrier(it.get_group());
                 const uint64_t mask = shift == 56 ? 0ULL : (~0ULL << (shift + 8));
                 const uint64_t pref = lprefix[0];
                 for (int64_t c = lane; c < cols; c += WG) {
@@ -1515,7 +1515,7 @@ void topk_launch(sycl::queue & q, const float * x, float * values, int64_t * ind
                         a(hist[b]);
                     a.fetch_add(1);
                 }
-                it.barrier(sycl::access::fence_space::local_space);
+                sycl::group_barrier(it.get_group());
                 if (lane == 0) {
                     const int rem = lrem[0];
                     int acc = 0, b = -1;
@@ -1531,11 +1531,11 @@ void topk_launch(sycl::queue & q, const float * x, float * values, int64_t * ind
                         lrem[0] = rem - (acc - (int)hist[b]);
                     }
                 }
-                it.barrier(sycl::access::fence_space::local_space);
+                sycl::group_barrier(it.get_group());
             }
             const uint64_t cutoff = lprefix[0];
             if (lane == 0) lpos[0] = 0;
-            it.barrier(sycl::access::fence_space::local_space);
+            sycl::group_barrier(it.get_group());
             for (int64_t c = lane; c < cols; c += WG) {
                 const float v = xp[c];
                 const uint64_t key = topk_key(v, c, largest);

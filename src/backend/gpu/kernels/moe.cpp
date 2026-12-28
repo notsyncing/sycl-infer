@@ -886,7 +886,7 @@ static sycl::event moe_router_softmax_topk(queue & q, float * logits, int n_tok,
             if (lane == 0) {
                 red[sg] = mx;
             }
-            it.barrier();
+            sycl::group_barrier(it.get_group());
             mx = red[0];
             if (fast) {
                 // same fmax sequence (fmax is exact and commutative), loads
@@ -916,7 +916,7 @@ static sycl::event moe_router_softmax_topk(queue & q, float * logits, int n_tok,
             for (int e = tid; e < n_expert; e += WG) {
                 pl[e] = (abl == 1) ? p[e] : sycl::exp(p[e] - mx);
             }
-            it.barrier();
+            sycl::group_barrier(it.get_group());
             // the reference's sum: sequential, ascending index, on one lane.
             // Batched 8 loads then 8 dependent adds: the adds keep the
             // reference's order exactly (so 1/sum is bit-identical) while the
@@ -943,7 +943,7 @@ static sycl::event moe_router_softmax_topk(queue & q, float * logits, int n_tok,
                     }
                     red[NSG] = sum;
                 }
-                it.barrier();
+                sycl::group_barrier(it.get_group());
                 inv = (abl == 5) ? 1.f : 1.f / red[NSG];
             }
             for (int e = tid; e < n_expert; e += WG) {
@@ -954,7 +954,7 @@ static sycl::event moe_router_softmax_topk(queue & q, float * logits, int n_tok,
                     p[e] = pl[e];
                 }
             }
-            it.barrier();
+            sycl::group_barrier(it.get_group());
             if (abl == 3) {
                 // valid ids/weights, no selection work (timing only)
                 if (tid < top_k) {
@@ -1006,7 +1006,7 @@ static sycl::event moe_router_softmax_topk(queue & q, float * logits, int n_tok,
                         }
                     }
                 }
-                it.barrier();
+                sycl::group_barrier(it.get_group());
                 // weights, exactly as moe_router_topk<false>
                 if (tid < top_k) {
                     wl[tid] = pl[ids[(size_t)t * top_k + tid]];
@@ -1091,7 +1091,7 @@ static sycl::event moe_router_softmax_topk(queue & q, float * logits, int n_tok,
                     }
                 }
             }
-            it.barrier();
+            sycl::group_barrier(it.get_group());
             if (tid == 0) {
                 float sum = 0.f;
                 int j = 0;
@@ -1114,21 +1114,21 @@ static sycl::event moe_router_softmax_topk(queue & q, float * logits, int n_tok,
                 }
                 red[NSG] = sycl::fmax(sum, 6.103515625e-5f);
             }
-            it.barrier();
+            sycl::group_barrier(it.get_group());
             if (tid < top_k) {
                 wts[(size_t)t * top_k + tid] = wl[tid] / red[NSG];
             }
             if constexpr (FUSE_CSR) {
-                it.barrier();
+                sycl::group_barrier(it.get_group());
                 for (int e = tid; e < n_expert; e += WG) {
                     hist[e] = -1;
                     cur[e] = 0;
                 }
-                it.barrier();
+                sycl::group_barrier(it.get_group());
                 for (int r = tid; r < n_pairs; r += WG) {
                     hist[sel[r]] = r;
                 }
-                it.barrier();
+                sycl::group_barrier(it.get_group());
                 if (csr_par && n_expert <= WG) {
                     const int bit = (tid < n_expert && hist[tid] >= 0) ? 1 : 0;
                     int inc = bit;
@@ -1142,7 +1142,7 @@ static sycl::event moe_router_softmax_topk(queue & q, float * logits, int n_tok,
                     if (lane == 31) {
                         ired[sg] = inc;
                     }
-                    it.barrier();
+                    sycl::group_barrier(it.get_group());
                     int warp_base = 0, total = 0;
                     for (int s = 0; s < NSG; s++) {
                         const int wv = ired[s];
@@ -1278,7 +1278,7 @@ static sycl::event moe_router_softmax_topk_decode(queue & q, float * logits, int
             const sub_group sgg = it.get_sub_group();
             if (gid > 0) {
                 const int warp = sg;
-                int8_t * xq_b = reinterpret_cast<int8_t *>(sh_xq_s.get_pointer().get());
+                int8_t * xq_b = reinterpret_cast<int8_t *>(sh_xq_s.get_multi_ptr<sycl::access::decorated::no>().get());
                 for (int g = warp; g < sh_ng; g += sh_rb) {
                     const int idx = g * 32 + lane;
                     const float v = sh_x[idx];
@@ -1295,8 +1295,8 @@ static sycl::event moe_router_softmax_topk_decode(queue & q, float * logits, int
                     }
                     xq_b[idx] = qv;
                 }
-                it.barrier(sycl::access::fence_space::local_space);
-                const int * xp0 = sh_xq_s.get_pointer().get();
+                sycl::group_barrier(it.get_group());
+                const int * xp0 = sh_xq_s.get_multi_ptr<sycl::access::decorated::no>().get();
                 for (int rr = 0; rr < sh_rpw; rr++) {
                     const int row = ((gid - 1) * sh_rpw + rr) * sh_rb + warp;
                     if (row >= sh_rows) {
@@ -1341,7 +1341,7 @@ static sycl::event moe_router_softmax_topk_decode(queue & q, float * logits, int
             if (lane == 0) {
                 red[sg] = mx;
             }
-            it.barrier();
+            sycl::group_barrier(it.get_group());
             mx = red[0];
             if (fast) {
                 int s = 1;
@@ -1368,7 +1368,7 @@ static sycl::event moe_router_softmax_topk_decode(queue & q, float * logits, int
             for (int e = tid; e < n_expert; e += WG) {
                 pl[e] = sycl::exp(p[e] - mx);
             }
-            it.barrier();
+            sycl::group_barrier(it.get_group());
             float inv;
             {
                 if (tid == 0) {
@@ -1391,13 +1391,13 @@ static sycl::event moe_router_softmax_topk_decode(queue & q, float * logits, int
                     }
                     red[NSG] = sum;
                 }
-                it.barrier();
+                sycl::group_barrier(it.get_group());
                 inv = 1.f / red[NSG];
             }
             for (int e = tid; e < n_expert; e += WG) {
                 pl[e] *= inv;
             }
-            it.barrier();
+            sycl::group_barrier(it.get_group());
             for (int e = tid; e < n_expert; e += WG) {
                 const float pe = pl[e];
                 int rank = 0;
@@ -1434,7 +1434,7 @@ static sycl::event moe_router_softmax_topk_decode(queue & q, float * logits, int
                     hist[e] = rank;
                 }
             }
-            it.barrier();
+            sycl::group_barrier(it.get_group());
             if (tid < top_k) {
                 float sum = 0.f;
                 int j = 0;
@@ -1471,7 +1471,7 @@ static sycl::event moe_router_softmax_topk_decode(queue & q, float * logits, int
             if (lane == 31) {
                 ired[sg] = inc;
             }
-            it.barrier();
+            sycl::group_barrier(it.get_group());
             int warp_base = 0, total = 0;
             for (int s = 0; s < NSG; s++) {
                 const int wv = ired[s];
@@ -1653,7 +1653,7 @@ static sycl::event moe_router_logits_shared_decode(queue & q, const void * gate_
             // Shared-expert gate/up: exact quantizer + row loop of
             // moe_router_softmax_topk_decode's extra work-groups (2 rows/warp).
             const int sh_gid = gid - gate_wg - 1;
-            int8_t * xq_b = reinterpret_cast<int8_t *>(sh_xq_s.get_pointer().get());
+            int8_t * xq_b = reinterpret_cast<int8_t *>(sh_xq_s.get_multi_ptr<sycl::access::decorated::no>().get());
             for (int g = warp; g < sh_ng; g += SH_RB) {
                 const int idx = g * 32 + lane;
                 const float v = x[idx];
@@ -1670,8 +1670,8 @@ static sycl::event moe_router_logits_shared_decode(queue & q, const void * gate_
                 }
                 xq_b[idx] = qv;
             }
-            it.barrier(sycl::access::fence_space::local_space);
-            const int * xp0 = sh_xq_s.get_pointer().get();
+            sycl::group_barrier(it.get_group());
+            const int * xp0 = sh_xq_s.get_multi_ptr<sycl::access::decorated::no>().get();
             for (int rr = 0; rr < SH_RPW; rr++) {
                 const int row = (sh_gid * SH_RPW + rr) * SH_RB + warp;
                 if (row >= sh_rows) {
@@ -1738,7 +1738,7 @@ static sycl::event moe_router_softmax_topk_shdown(
             const int sg = tid >> 5;
             const sub_group sgg = it.get_sub_group();
             if (gid > 0) {
-                int8_t * xq_b = reinterpret_cast<int8_t *>(shd_xq_s.get_pointer().get());
+                int8_t * xq_b = reinterpret_cast<int8_t *>(shd_xq_s.get_multi_ptr<sycl::access::decorated::no>().get());
                 for (int g = sg; g < shd_ng; g += 8) {
                     const int idx = g * 32 + lane;
                     float v = shd_x[idx];
@@ -1756,8 +1756,8 @@ static sycl::event moe_router_softmax_topk_shdown(
                     }
                     xq_b[idx] = qv;
                 }
-                it.barrier(sycl::access::fence_space::local_space);
-                const int * xp0 = shd_xq_s.get_pointer().get();
+                sycl::group_barrier(it.get_group());
+                const int * xp0 = shd_xq_s.get_multi_ptr<sycl::access::decorated::no>().get();
                 const int total_warps = shd_wgs * 8;
                 const int gw = (gid - 1) * 8 + sg;
                 const int rpw = (shd_nrows + total_warps - 1) / total_warps;
@@ -1803,7 +1803,7 @@ static sycl::event moe_router_softmax_topk_shdown(
             if (lane == 0) {
                 red[sg] = mx;
             }
-            it.barrier();
+            sycl::group_barrier(it.get_group());
             mx = red[0];
             if (fast) {
                 int s = 1;
@@ -1830,7 +1830,7 @@ static sycl::event moe_router_softmax_topk_shdown(
             for (int e = tid; e < n_expert; e += WG) {
                 pl[e] = sycl::exp(p[e] - mx);
             }
-            it.barrier();
+            sycl::group_barrier(it.get_group());
             float inv;
             {
                 if (tid == 0) {
@@ -1853,13 +1853,13 @@ static sycl::event moe_router_softmax_topk_shdown(
                     }
                     red[NSG] = sum;
                 }
-                it.barrier();
+                sycl::group_barrier(it.get_group());
                 inv = 1.f / red[NSG];
             }
             for (int e = tid; e < n_expert; e += WG) {
                 pl[e] *= inv;
             }
-            it.barrier();
+            sycl::group_barrier(it.get_group());
             for (int e = tid; e < n_expert; e += WG) {
                 const float pe = pl[e];
                 int rank = 0;
@@ -1896,7 +1896,7 @@ static sycl::event moe_router_softmax_topk_shdown(
                     hist[e] = rank;
                 }
             }
-            it.barrier();
+            sycl::group_barrier(it.get_group());
             if (tid < top_k) {
                 float sum = 0.f;
                 int j = 0;
@@ -1933,7 +1933,7 @@ static sycl::event moe_router_softmax_topk_shdown(
             if (lane == 31) {
                 ired[sg] = inc;
             }
-            it.barrier();
+            sycl::group_barrier(it.get_group());
             int warp_base = 0, total = 0;
             for (int s = 0; s < NSG; s++) {
                 const int wv = ired[s];
@@ -2679,7 +2679,7 @@ void moe_csr_build_launch(queue & q, const int32_t * ids, int n_pairs, int n_exp
                 cur[e] = 0;
                 off[e] = 0;
             }
-            it.barrier(sycl::access::fence_space::local_space);
+            sycl::group_barrier(it.get_group());
             for (int p = tid; p < n_pairs; p += WG) {
                 const int e = ids[p];
                 if (e >= 0 && e < n_expert) {
@@ -2689,7 +2689,7 @@ void moe_csr_build_launch(queue & q, const int32_t * ids, int n_pairs, int n_exp
                     a.fetch_add(1);
                 }
             }
-            it.barrier(sycl::access::fence_space::local_space);
+            sycl::group_barrier(it.get_group());
             if (n_expert <= WG) {
                 // Parallel prefix over the counts + a compacted active list
                 // (same output order as the serial scan; one WG barrier instead
@@ -2713,7 +2713,7 @@ void moe_csr_build_launch(queue & q, const int32_t * ids, int n_pairs, int n_exp
                     wsum[sg] = inc_c;
                     wsum[NSG + sg] = inc_b;
                 }
-                it.barrier(sycl::access::fence_space::local_space);
+                sycl::group_barrier(it.get_group());
                 int base_c = 0, base_b = 0, total_c = 0, total_b = 0;
 #pragma unroll
                 for (int s = 0; s < NSG; s++) {
@@ -2755,7 +2755,7 @@ void moe_csr_build_launch(queue & q, const int32_t * ids, int n_pairs, int n_exp
                 active[na] = -1;
                 n_active[0] = na;
             }
-            it.barrier(sycl::access::fence_space::global_and_local);
+            sycl::group_barrier(it.get_group());
             for (int p = tid; p < n_pairs; p += WG) {
                 const int e = ids[p];
                 if (e < 0 || e >= n_expert) {
@@ -2801,7 +2801,7 @@ static void moe_csr_build_actq_impl(queue & q, const int32_t * ids, int n_pairs,
                     cur[e] = 0;
                     off[e] = 0;
                 }
-                it.barrier(sycl::access::fence_space::local_space);
+                sycl::group_barrier(it.get_group());
                 for (int p = tid; p < n_pairs; p += WG) {
                     const int e = ids[p];
                     if (e >= 0 && e < n_expert) {
@@ -2811,7 +2811,7 @@ static void moe_csr_build_actq_impl(queue & q, const int32_t * ids, int n_pairs,
                         a.fetch_add(1);
                     }
                 }
-                it.barrier(sycl::access::fence_space::local_space);
+                sycl::group_barrier(it.get_group());
                 if (n_expert <= WG) {
                     const int e = tid;
                     const int c = e < n_expert ? hist[e] : 0;
@@ -2830,7 +2830,7 @@ static void moe_csr_build_actq_impl(queue & q, const int32_t * ids, int n_pairs,
                         wsum[sg] = inc_c;
                         wsum[NSG + sg] = inc_b;
                     }
-                    it.barrier(sycl::access::fence_space::local_space);
+                    sycl::group_barrier(it.get_group());
                     int base_c = 0, base_b = 0, total_c = 0, total_b = 0;
 #pragma unroll
                     for (int s = 0; s < NSG; s++) {
@@ -2872,7 +2872,7 @@ static void moe_csr_build_actq_impl(queue & q, const int32_t * ids, int n_pairs,
                     active[na] = -1;
                     n_active[0] = na;
                 }
-                it.barrier(sycl::access::fence_space::global_and_local);
+                sycl::group_barrier(it.get_group());
                 for (int p = tid; p < n_pairs; p += WG) {
                     const int e = ids[p];
                     if (e < 0 || e >= n_expert) {
@@ -3330,7 +3330,7 @@ static void moe_grp_impl(queue & q, const char * w0, const char * w1, size_t pla
                                 access::address_space::global_space> cur(cursor[0]);
                     l_item[0] = cur.fetch_add(1);
                 }
-                it.barrier(sycl::access::fence_space::local_space);
+                sycl::group_barrier(it.get_group());
                 const int item = l_item[0];
                 if (item >= total) {
                     return; // this work-group's share is done, and now uniformly so
@@ -3444,7 +3444,7 @@ static void moe_grp_impl(queue & q, const char * w0, const char * w1, size_t pla
                                 sp[(size_t)m * (size_t)ngc + i] = asa[(size_t)trowv[m] * (size_t)ng + kc / 32 + i];
                             }
                         }
-                        it.barrier(access::fence_space::local_space);
+                        sycl::group_barrier(it.get_group());
                     }
                     const int koff = kc;
                     for (int sbi = 0; sbi < ((KC > 0) ? (KC / 256) : nsb); sbi++) {
@@ -3466,7 +3466,7 @@ static void moe_grp_impl(queue & q, const char * w0, const char * w1, size_t pla
                             }
                             l_w[(size_t)widx] = wval;
                         }
-                        it.barrier(access::fence_space::local_space);
+                        sycl::group_barrier(it.get_group());
                     }
                     // d/dmin and the block base, once per (bank, column,
                     // superblock): scalars only, and `sbp` is loop-invariant in gg.
@@ -3820,13 +3820,13 @@ static void moe_grp_impl(queue & q, const char * w0, const char * w1, size_t pla
                     } // gg
                     } // SB128
                     if constexpr (COAL) {
-                        it.barrier(access::fence_space::local_space); // before the next superblock overwrites l_w
+                        sycl::group_barrier(it.get_group()); // before the next superblock overwrites l_w
                     }
                     } // sbi
                     if constexpr (KC > 0) {
                         // every thread must arrive before the next chunk restages
                         // over the same SLM
-                        it.barrier(access::fence_space::local_space);
+                        sycl::group_barrier(it.get_group());
                     }
                 } // kc
                 // one cross-lane step for the whole tile, then the store.  `pair[]` is built
@@ -3869,7 +3869,7 @@ static void moe_grp_impl(queue & q, const char * w0, const char * w1, size_t pla
                                 }
                                 l_q[(size_t)(lid / SG)] = vv;
                             }
-                            it.barrier(access::fence_space::local_space);
+                            sycl::group_barrier(it.get_group());
                             if (lid == 0) {
                                 float mx = 0.f;
                                 for (int i = 0; i < RB; i++) {
@@ -3879,7 +3879,7 @@ static void moe_grp_impl(queue & q, const char * w0, const char * w1, size_t pla
                                 l_q[(size_t)RB] = sc;
                                 l_q[(size_t)RB + 1] = sc > 0.f ? (127.0f / mx) : 0.f;
                             }
-                            it.barrier(access::fence_space::local_space);
+                            sycl::group_barrier(it.get_group());
                             if (lid < 32) {
                                 const float vv = l_q[(size_t)lid];
                                 const int qi = (int)sycl::round(vv * l_q[(size_t)RB + 1]);
@@ -3887,7 +3887,7 @@ static void moe_grp_impl(queue & q, const char * w0, const char * w1, size_t pla
                                 out_xq[(size_t)pair_row * (size_t)N + (size_t)cb * 32 + (size_t)lid] = q8;
                                 l_q[(size_t)lid] = (float)q8;
                             }
-                            it.barrier(access::fence_space::local_space);
+                            sycl::group_barrier(it.get_group());
                             if (lid == 0) {
                                 int s = 0;
                                 for (int i = 0; i < 32; i++) {
@@ -3900,7 +3900,7 @@ static void moe_grp_impl(queue & q, const char * w0, const char * w1, size_t pla
                                 out_asa[gidx] = bits;
                                 out_xs[gidx] = (float)s;
                             }
-                            it.barrier(access::fence_space::local_space);
+                            sycl::group_barrier(it.get_group());
                         } else if (lane == 0) {
                             out[(size_t)pair[i0 + m] * (size_t)out_stride + n0 + c] =
                                 (FUSE == 2) ? silu_f(v[0]) * v[1] : v[0];
@@ -5095,7 +5095,7 @@ static void moe_grp_down_tail_hoist_impl(queue & q, const char * dbank, size_t s
             if (lane == 0 && j < top_k && n < N) {
                 vs[(size_t)j * NC + (size_t)slice] = v;
             }
-            it.barrier();
+            sycl::group_barrier(it.get_group());
             if (tid < NC) {
                 const int col = cb * NC + tid;
                 if (col < N) {
@@ -5221,7 +5221,7 @@ static void moe_down_tail_q51_impl(queue & q, const char * dbank, size_t slot_db
             if (lane == 0 && j < top_k) {
                 vs[j] = v;
             }
-            it.barrier();
+            sycl::group_barrier(it.get_group());
             if (tid == 0) {
                 float a = 0.f;
                 for (int j2 = 0; j2 < top_k; j2++) {
@@ -5314,7 +5314,7 @@ static void moe_down_tail_q8_impl(queue & q, const char * dbank, size_t slot_db,
             if (lane == 0 && j < top_k) {
                 vs[j] = v;
             }
-            it.barrier();
+            sycl::group_barrier(it.get_group());
             if (tid == 0) {
                 float a = 0.f;
                 for (int j2 = 0; j2 < top_k; j2++) {
@@ -6417,7 +6417,7 @@ void moe_reduce_launch(queue & q, const float * acc, const float * wts, int top_
                     if (tid == 0) {
                         red[0] = sigmoid_f(sgate[t]);
                     }
-                    it.barrier(sycl::access::fence_space::local_space);
+                    sycl::group_barrier(it.get_group());
                 }
                 if (e >= n_embd) {
                     return;
@@ -6460,7 +6460,7 @@ void moe_reduce_launch(queue & q, const float * acc, const float * wts, int top_
                     if (it.get_local_id(0) == 0) {
                         red[0] = sigmoid_f(sgate[t]);
                     }
-                    it.barrier(sycl::access::fence_space::local_space);
+                    sycl::group_barrier(it.get_group());
                 }
                 if (e >= n_embd) {
                     return;
@@ -6953,7 +6953,7 @@ static void moe_u4_gemv_impl(queue & q, const uint8_t * bank, size_t plane_bytes
                     l_xs[i] = xsr[i];
                 }
             }
-            it.barrier(sycl::access::fence_space::local_space);
+            sycl::group_barrier(it.get_group());
             const int n = n0 + sg;
             if (n >= N) {
                 return;
@@ -7227,7 +7227,7 @@ static bool moe_u4_gateup_siluq_impl(queue & q, const uint8_t * bank, size_t pla
                 l_scale[(size_t)r * ngp + g] = scale[src];
                 l_off[(size_t)r * ngp + g] = off[src];
             }
-            it.barrier(sycl::access::fence_space::local_space);
+            sycl::group_barrier(it.get_group());
             const sub_group sgg = it.get_sub_group();
             // One output row per pass.  Four rows fused into one loop made
             // LLVM keep every row's weight/nibble temporaries live (SIMD32
@@ -7293,7 +7293,7 @@ static bool moe_u4_gateup_siluq_impl(queue & q, const uint8_t * bank, size_t pla
                 }
             }
 #undef GU_ROW_PASS
-            it.barrier(sycl::access::fence_space::local_space);
+            sycl::group_barrier(it.get_group());
             if (sg != 0) {
                 return;
             }

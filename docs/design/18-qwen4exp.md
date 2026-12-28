@@ -849,7 +849,10 @@ type qualify, with host fallbacks:
   the paged KV rows, using the classic per-(row, head, split) arithmetic and
   key order.  Partials are bit-identical to gather + classic attention
   (`test_kernel_units_moe_qsa`, f16/i8, non-identity source table, ragged
-  counts, block crossings: `max|diff|=0`).  It covers f16 and i8 when
+  counts, block crossings: `max|diff|=0`).  The direct, indexer-batch and fused
+  softmax+pack kernels use `grf_size<256>` + `sub_group_size<32>` kernel properties
+  (`grf_kernel_sg32`) and are spill-free; paired A/B measured +13.8% 16k and +25%
+  128k cold prefill and +1.2-2.0% 4k decode (see [`../hardware/arc-a770.md`](../hardware/arc-a770.md) §4.11).  It covers f16 and i8 when
   `head_dim == 256` and K/V dtypes are equal; **i4 and mixed dtypes keep the
   compact gather fallback** (`qsa_gather_rows_launch` + classic attention),
   and `PF_QSA_DIRECT=0` restores gather for all.  The model-free 16k-shape

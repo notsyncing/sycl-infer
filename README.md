@@ -2,7 +2,7 @@
 
 > **Experiment project to explore whether AI can be used to create an inference engine.**
 
-sycl-infer is a from-scratch C++17/SYCL inference engine for quantized GGUF
+sycl-infer is a from-scratch C++23/SYCL inference engine for quantized GGUF
 models on Intel GPUs or the host CPU. It loads GGUF files directly (single file
 or split shards), serves them through an OpenAI-compatible HTTP API or a CLI,
 and selects the model through a **pluggable architecture registry**. The same
@@ -90,10 +90,10 @@ profile at load. Adding an architecture starts with
 
 ## Requirements
 
-- Linux, C++17, CMake ≥ 3.20
-- Intel oneAPI DPC++ compiler (`icpx`), tested with oneAPI 2026.2
-- oneDNN 2026.0 (optional prefill path; default `/opt/intel/oneapi/dnnl/2026.0`,
-  override with `-DDNNL_ROOT=`; 2026.1 also works)
+- Linux, C++23, CMake ≥ 3.20
+- Intel oneAPI DPC++ compiler (`icpx`), tested with oneAPI 2026.3
+- oneDNN 2026.1 (prefill path; default `/opt/intel/oneapi/dnnl/2026.1`,
+  override with `-DDNNL_ROOT=`)
 - An Intel GPU with SYCL support (developed on Iris Xe-LP; 27B-class models on
   two Arc A770). The CPU backend (`--device cpu`) needs no GPU. NPU execution
   of ONNX/embedding graphs needs a Lunar Lake NPU with the Level Zero graph

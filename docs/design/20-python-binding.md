@@ -624,7 +624,7 @@ wheel 元数据记录 `oneapi_version` / `dnnl_version` / `igc_version`，`docto
   同一个 pipeline 在 `source setvars.sh` 前清掉镜像导出的 `SETVARS_COMPLETED`：否则第二次 source
   只打印 usage（最后一行就是那条 32-bit 说明）并返回 3，`set -e` 会把整个 stage 判失败。
 * wheel 的 `METADATA` 增加自定义字段（或 `sycl_infer/_build.json`）：
-  `{"build": "jit", "aot_device": null, "oneapi": "2026.2", "dnnl": "3.13"}`。
+  `{"build": "jit", "aot_device": null, "oneapi": "2026.3", "dnnl": "3.13"}`。
 
 ### 5.6 runtime discovery 与 RPATH
 
@@ -788,7 +788,7 @@ python -m sycl_infer.doctor
 * Python 包版本与 C ABI 解耦：`0.1.x` 可以包含 ABI 1；ABI major 变化 -> Python
   包 major 变化。
 * wheel 元数据：
-  * `Requires-Dist: intel-sycl-rt==2026.2.0`（slim profile）；
+  * `Requires-Dist: intel-sycl-rt==2026.3.0`（slim profile）；
   * `Provides-Extra: cuda` 不适用；
   * `sycl_infer/_build.json` 记录构建环境。
 * 发布矩阵：

@@ -500,7 +500,7 @@ static void df_topk_slice(queue & q, const float * logits, int n, int32_t * pids
                     cnt++;
                 }
             }
-            it.barrier(access::fence_space::local_space);
+            sycl::group_barrier(it.get_group());
             constexpr int32_t kNone = std::numeric_limits<int32_t>::max();
             const int rbase = r * S;
             for (int rk = 0; rk < K_; rk++) {
@@ -509,12 +509,12 @@ static void df_topk_slice(queue & q, const float * logits, int n, int32_t * pids
                     v = sycl::fmax(v, lv[k * WG + tid]);
                 }
                 red[tid] = v;
-                it.barrier(access::fence_space::local_space);
+                sycl::group_barrier(it.get_group());
                 for (int st = WG / 2; st > 0; st >>= 1) {
                     if (tid < st) {
                         red[tid] = sycl::fmax(red[tid], red[tid + st]);
                     }
-                    it.barrier(access::fence_space::local_space);
+                    sycl::group_barrier(it.get_group());
                 }
                 const float gv = red[0];
                 int32_t gi = kNone;
@@ -524,12 +524,12 @@ static void df_topk_slice(queue & q, const float * logits, int n, int32_t * pids
                     }
                 }
                 rid[tid] = gi;
-                it.barrier(access::fence_space::local_space);
+                sycl::group_barrier(it.get_group());
                 for (int st = WG / 2; st > 0; st >>= 1) {
                     if (tid < st) {
                         rid[tid] = std::min(rid[tid], rid[tid + st]);
                     }
-                    it.barrier(access::fence_space::local_space);
+                    sycl::group_barrier(it.get_group());
                 }
                 gi = rid[0];
                 if (tid == 0) {
@@ -538,14 +538,14 @@ static void df_topk_slice(queue & q, const float * logits, int n, int32_t * pids
                     lv[WG * K_] = gv;
                     li[WG * K_] = gi;
                 }
-                it.barrier(access::fence_space::local_space);
+                sycl::group_barrier(it.get_group());
                 for (int k = 0; k < cnt; k++) {
                     if (li[k * WG + tid] == li[WG * K_]) {
                         lv[k * WG + tid] = kNinf;
                         li[k * WG + tid] = kNone;
                     }
                 }
-                it.barrier(access::fence_space::local_space);
+                sycl::group_barrier(it.get_group());
             }
         });
     });
@@ -593,7 +593,7 @@ void df_topk_launch(queue & q, const float * logits, int n, int32_t * ids, float
                     cnt++;
                 }
             }
-            it.barrier(access::fence_space::local_space);
+            sycl::group_barrier(it.get_group());
             // 2. K rounds of "take the global max, emit it, remove it".  A merge
             //    tree would be marginally faster, but 16 rounds over the SLM lists
             //    costs microseconds and is obviously correct.  Ties resolve to the
@@ -605,7 +605,7 @@ void df_topk_launch(queue & q, const float * logits, int n, int32_t * ids, float
                     v = sycl::fmax(v, lv[k * WG + tid]);
                 }
                 red[tid] = v;
-                it.barrier(access::fence_space::local_space);
+                sycl::group_barrier(it.get_group());
                 // SLM tree over the 256 lanes (no sub-group permutes: this kernel's
                 // sub-group range is a runtime value and the tree keeps the code
                 // independent of it)
@@ -613,7 +613,7 @@ void df_topk_launch(queue & q, const float * logits, int n, int32_t * ids, float
                     if (tid < st) {
                         red[tid] = sycl::fmax(red[tid], red[tid + st]);
                     }
-                    it.barrier(access::fence_space::local_space);
+                    sycl::group_barrier(it.get_group());
                 }
                 // the winner is the lowest-index entry equal to the winning value
                 int32_t ix = kNone;
@@ -623,7 +623,7 @@ void df_topk_launch(queue & q, const float * logits, int n, int32_t * ids, float
                     }
                 }
                 rid[tid] = ix;
-                it.barrier(access::fence_space::local_space);
+                sycl::group_barrier(it.get_group());
                 // every lane now holds the same global value in red[0]; pick the
                 // lowest-index lane that holds it
                 const float gv = red[0];
@@ -634,12 +634,12 @@ void df_topk_launch(queue & q, const float * logits, int n, int32_t * ids, float
                     }
                 }
                 rid[tid] = gi;
-                it.barrier(access::fence_space::local_space);
+                sycl::group_barrier(it.get_group());
                 for (int st = WG / 2; st > 0; st >>= 1) {
                     if (tid < st) {
                         rid[tid] = std::min(rid[tid], rid[tid + st]);
                     }
-                    it.barrier(access::fence_space::local_space);
+                    sycl::group_barrier(it.get_group());
                 }
                 gi = rid[0];
                 if (tid == 0) {
@@ -648,7 +648,7 @@ void df_topk_launch(queue & q, const float * logits, int n, int32_t * ids, float
                     lv[WG * K_] = gv;
                     li[WG * K_] = gi;
                 }
-                it.barrier(access::fence_space::local_space);
+                sycl::group_barrier(it.get_group());
                 // remove the winner: every index appears in exactly one lane
                 for (int k = 0; k < cnt; k++) {
                     if (li[k * WG + tid] == li[WG * K_]) {
@@ -656,7 +656,7 @@ void df_topk_launch(queue & q, const float * logits, int n, int32_t * ids, float
                         li[k * WG + tid] = kNone;
                     }
                 }
-                it.barrier(access::fence_space::local_space);
+                sycl::group_barrier(it.get_group());
             }
             // ggml's top_k swaps the first two entries after the sort ("emphasize
             // that the order is not important").  DFlash2's selector is NOT
@@ -721,7 +721,7 @@ static void df_topk_merge(queue & q, int32_t * pids, float * pvals, int32_t * id
                     cnt++;
                 }
             }
-            it.barrier(access::fence_space::local_space);
+            sycl::group_barrier(it.get_group());
             constexpr int32_t kNone = std::numeric_limits<int32_t>::max();
             for (int rk = 0; rk < K_; rk++) {
                 float v = kNinf;
@@ -729,12 +729,12 @@ static void df_topk_merge(queue & q, int32_t * pids, float * pvals, int32_t * id
                     v = sycl::fmax(v, lv[k * WG + tid]);
                 }
                 red[tid] = v;
-                it.barrier(access::fence_space::local_space);
+                sycl::group_barrier(it.get_group());
                 for (int st = WG / 2; st > 0; st >>= 1) {
                     if (tid < st) {
                         red[tid] = sycl::fmax(red[tid], red[tid + st]);
                     }
-                    it.barrier(access::fence_space::local_space);
+                    sycl::group_barrier(it.get_group());
                 }
                 const float gv = red[0];
                 int32_t gi = kNone;
@@ -744,12 +744,12 @@ static void df_topk_merge(queue & q, int32_t * pids, float * pvals, int32_t * id
                     }
                 }
                 rid[tid] = gi;
-                it.barrier(access::fence_space::local_space);
+                sycl::group_barrier(it.get_group());
                 for (int st = WG / 2; st > 0; st >>= 1) {
                     if (tid < st) {
                         rid[tid] = std::min(rid[tid], rid[tid + st]);
                     }
-                    it.barrier(access::fence_space::local_space);
+                    sycl::group_barrier(it.get_group());
                 }
                 gi = rid[0];
                 if (tid == 0) {
@@ -758,14 +758,14 @@ static void df_topk_merge(queue & q, int32_t * pids, float * pvals, int32_t * id
                     lv[WG * K_] = gv;
                     li[WG * K_] = gi;
                 }
-                it.barrier(access::fence_space::local_space);
+                sycl::group_barrier(it.get_group());
                 for (int k = 0; k < cnt; k++) {
                     if (li[k * WG + tid] == li[WG * K_]) {
                         lv[k * WG + tid] = kNinf;
                         li[k * WG + tid] = kNone;
                     }
                 }
-                it.barrier(access::fence_space::local_space);
+                sycl::group_barrier(it.get_group());
             }
             // ggml's top_k swaps the first two entries after the sort.  DFlash2's
             // selector is NOT order-insensitive - the lattice walk treats
@@ -883,7 +883,7 @@ void df_sel_launch(queue & q, const int32_t * ids, const float * vals, const flo
                     }
                 }
             }
-            it.barrier(access::fence_space::local_space);
+            sycl::group_barrier(it.get_group());
             if (tid < K_ * K_) {
                 const int pp = tid / K_;
                 const int cc = tid % K_;

@@ -33,7 +33,7 @@ endif()
 set_source_files_properties(src/server/server.cpp
                             PROPERTIES COMPILE_DEFINITIONS "SI_SERVER_GIT_REV=\"${SI_GIT_REV}\"")
 
-set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 # libsycl_infer links the engine core into a shared object, so every core
 # translation unit must be PIC (the CLI pays a negligible cost for it).
@@ -561,7 +561,7 @@ set_source_files_properties(third_party/unicode.cpp PROPERTIES COMPILE_OPTIONS "
 # PF_GEMM_DNNL=1 runs the mode-2 prefill GEMMs through oneDNN's GPU int8
 # matmul; the default path does not use it.  Additive: only the include dir,
 # the library and an rpath entry so the binaries find libdnnl.so.
-set(DNNL_ROOT "/opt/intel/oneapi/dnnl/2026.0" CACHE PATH "oneDNN install prefix")
+set(DNNL_ROOT "/opt/intel/oneapi/dnnl/2026.1" CACHE PATH "oneDNN install prefix")
 find_library(DNNL_LIBRARY NAMES dnnl PATHS "${DNNL_ROOT}/lib" NO_DEFAULT_PATH)
 if(NOT DNNL_LIBRARY)
     message(FATAL_ERROR "libdnnl not found under ${DNNL_ROOT}/lib")
@@ -612,7 +612,7 @@ endif()
 
 # --------------------------------------------------------------------- router
 # The multi-model front end (docs/design/16-router.md).  It is a plain host
-# C++17 program: no SYCL device pass, no oneDNN, and it does NOT link
+# C++23 program: no SYCL device pass, no oneDNN, and it does NOT link
 # sycl_infer_core - so its container is tiny and its tests need neither a GPU
 # nor a model.  `-fno-sycl` has to come after the global `-fsycl`, so it is a
 # TARGET option, not a source property: source properties are directory
@@ -816,7 +816,7 @@ if(NOT SI_ROUTER_ONLY AND SI_ONNX)
     set_target_properties(test_onnx_api PROPERTIES BUILD_RPATH "${CMAKE_BINARY_DIR}")
     if(UNIX AND NOT APPLE)
         target_link_options(test_onnx_api PRIVATE
-            "-Wl,-rpath-link,/opt/intel/oneapi/compiler/2026.2/lib"
+            "-Wl,-rpath-link,/opt/intel/oneapi/compiler/2026.3/lib"
             "-Wl,-rpath-link,/opt/intel/oneapi/dnnl/2026.1/lib")
     endif()
 
@@ -832,7 +832,7 @@ if(NOT SI_ROUTER_ONLY AND SI_ONNX)
     set_target_properties(test_onnx_batch PROPERTIES BUILD_RPATH "${CMAKE_BINARY_DIR}")
     if(UNIX AND NOT APPLE)
         target_link_options(test_onnx_batch PRIVATE
-            "-Wl,-rpath-link,/opt/intel/oneapi/compiler/2026.2/lib"
+            "-Wl,-rpath-link,/opt/intel/oneapi/compiler/2026.3/lib"
             "-Wl,-rpath-link,/opt/intel/oneapi/dnnl/2026.1/lib")
     endif()
 
@@ -914,7 +914,7 @@ if(NOT SI_ROUTER_ONLY AND SI_C_API)
         # libdnnl's NEEDED libsvml/imf/intlc/irng live in the oneAPI compiler
         # tree; the test links the shared engine, so give ld their directories.
         target_link_options(test_capi PRIVATE
-            "-Wl,-rpath-link,/opt/intel/oneapi/compiler/2026.2/lib"
+            "-Wl,-rpath-link,/opt/intel/oneapi/compiler/2026.3/lib"
             "-Wl,-rpath-link,/opt/intel/oneapi/dnnl/2026.1/lib")
     endif()
 
@@ -925,7 +925,7 @@ if(NOT SI_ROUTER_ONLY AND SI_C_API)
     set_target_properties(test_capi_ffn PROPERTIES BUILD_RPATH "${CMAKE_BINARY_DIR}")
     if(UNIX AND NOT APPLE)
         target_link_options(test_capi_ffn PRIVATE
-            "-Wl,-rpath-link,/opt/intel/oneapi/compiler/2026.2/lib"
+            "-Wl,-rpath-link,/opt/intel/oneapi/compiler/2026.3/lib"
             "-Wl,-rpath-link,/opt/intel/oneapi/dnnl/2026.1/lib")
     endif()
 endif()

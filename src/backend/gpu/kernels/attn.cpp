@@ -235,7 +235,7 @@ static void attn_flash_kernel(queue & q, const float * qbuf, const KV * kp_base,
                     s_ks[i] = kv_row_scales(ksc_base, unit, ko, head_dim)[jj];
                     s_vs[i] = kv_row_scales(vsc_base, unit, ko, head_dim)[jj];
                 }
-                it.barrier();
+                sycl::group_barrier(it.get_group());
                 if (valid) {
                     for (int k = 0; k < nk; k++) {
                         if (k0 + k > pos) {
@@ -268,7 +268,7 @@ static void attn_flash_kernel(queue & q, const float * qbuf, const KV * kp_base,
                         m = mnew;
                     }
                 }
-                it.barrier();
+                sycl::group_barrier(it.get_group());
             }
             if (valid) {
                 if (lane == 0) {
@@ -1154,7 +1154,7 @@ void attn_combine_launch(queue & q, const float * partials, const float * gate, 
                     for (int s = role; s < nl; s += L) {
                         buf[(size_t)s * G + dl] = part[s * pstride + 2 + d];
                     }
-                    it.barrier(sycl::access::fence_space::local_space);
+                    sycl::group_barrier(it.get_group());
                     if (role != 0) {
                         return;
                     }
@@ -1213,7 +1213,7 @@ void attn_combine_launch(queue & q, const float * partials, const float * gate, 
                         wbuf[s] = sycl::exp(part[s * pstride] - M);
                     }
                 }
-                it.barrier(sycl::access::fence_space::local_space);
+                sycl::group_barrier(it.get_group());
                 float sum = 0.f, acc = 0.f;
                 int s = 0;
                 for (; s + 3 < n_splits; s += 4) {
@@ -1302,7 +1302,7 @@ void attn_combine_flat_launch(queue & q, const float * partials, const float * g
                     wbuf[s] = sycl::exp(part[s * pstride] - M);
                 }
             }
-            it.barrier(sycl::access::fence_space::local_space);
+            sycl::group_barrier(it.get_group());
             float sum = 0.f, acc = 0.f;
             int s = 0;
             for (; s + 3 < n_splits; s += 4) {

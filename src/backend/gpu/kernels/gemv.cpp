@@ -89,7 +89,7 @@ static void gemv_multi_kernel(queue & q, const gemv_seg * segs, int n_segs, int 
                                                xs[t * 256 + i] = v;
                                            }
                                        }
-                                       it.barrier();
+                                       sycl::group_barrier(it.get_group());
                                    }
                                    for (int r = 0; r < RPS; r++) {
                                        const int row = row_in_seg + r;
@@ -123,7 +123,7 @@ static void gemv_multi_kernel(queue & q, const gemv_seg * segs, int n_segs, int 
                                        }
                                    }
                                    if constexpr (TB > 1) {
-                                       it.barrier();
+                                       sycl::group_barrier(it.get_group());
                                    }
                                }
                            }
@@ -471,7 +471,7 @@ static void gemv_dec_q8_split_kernel(queue & q, const gemv_seg * segs, int n_seg
                            if (lane == 0) {
                                part[w] = acc;
                            }
-                           it.barrier();
+                           sycl::group_barrier(it.get_group());
                            if (it.get_local_id(0) == 0) {
                                float v = 0.f;
                                for (int i = 0; i < WPR; i++) {
@@ -540,7 +540,7 @@ static void gemv_dec_f32_split_kernel(queue & q, const gemv_seg * segs, int n_se
                            if (lane == 0) {
                                part[w] = acc;
                            }
-                           it.barrier();
+                           sycl::group_barrier(it.get_group());
                            if (it.get_local_id(0) == 0) {
                                float v = 0.f;
                                for (int i = 0; i < WPR; i++) {
@@ -668,7 +668,7 @@ static void gemv_mix_q8_f32_kernel(queue & q, const gemv_seg * segs, int n_segs,
                                if (lane == 0) {
                                    part[(size_t)rr * wpr0 + w] = acc;
                                }
-                               it.barrier();
+                               sycl::group_barrier(it.get_group());
                                if (row < n0 && w == 0 && lane == 0 && seg_idx >= 0) {
                                    const gemv_seg sgd = segs[seg_idx];
                                    float v = 0.f;

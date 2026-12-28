@@ -23,9 +23,9 @@ pipeline {
 
     parameters {
         string(name: 'ONEAPI_IMAGE',
-               defaultValue: 'intel/oneapi-toolkit:2026.2.0-devel-ubuntu26.04',
+               defaultValue: 'intel/oneapi-toolkit:2026.3.0-devel-ubuntu26.04',
                description: 'Version-pinned oneAPI toolkit image used for the build')
-        string(name: 'DNNL_VERSION', defaultValue: '2026.2',
+        string(name: 'DNNL_VERSION', defaultValue: '2026.1',
                description: 'oneDNN version used only when the image does not ship one')
         string(name: 'BUILD_JOBS', defaultValue: '4',
                description: 'parallel compile jobs; keep low on a memory-constrained agent')

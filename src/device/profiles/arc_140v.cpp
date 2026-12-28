@@ -196,6 +196,7 @@ static const profile arc_140v = {
         .tiled = 1,
         .gu_tile = 32,
         .dn_tile = 96,
+        .w4_qfuse = 1,
         .sb128 = 0,      // PF_MOE_SB128: off until an end-to-end A/B pins it
         .grp_bn = 128,   // INHERITED from the pre-BN-tile default (not re-measured on this card)
         .q5_dp4a = 0,      // INHERITED: kernel not measured on this card
@@ -203,7 +204,6 @@ static const profile arc_140v = {
         .q5_dp4a_bn = 256,  // INHERITED: unmeasured card keeps BN=256
         .q6_dp4a = 0,      // INHERITED: kernel not measured on this card
         .u4_fuse = 0,      // INHERITED: not measured on this card
-        .w4_qfuse = 1,
         // MEASURED here (docs/PERFORMANCE.md §5.6): Xe2's matrix engine beats
         // the vector grouped path ~10x at the matrix level.  Int8 DPAS gate/up
         // + Q6_K/Q5_K DPAS down measured prefill 329-339 tok/s against 224

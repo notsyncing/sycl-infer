@@ -646,7 +646,7 @@ static void acc_sum_launch(sycl::queue & q, const int32_t * acc, size_t n, int64
         sycl::local_accessor<int64_t, 1> red(W, h);
         h.parallel_for(sycl::nd_range<1>((size_t)n, W), [=](sycl::nd_item<1> it) {
             red[it.get_local_id(0)] = (int64_t)acc[it.get_global_id(0)];
-            it.barrier();
+            sycl::group_barrier(it.get_group());
             if (it.get_local_id(0) == 0) {
                 int64_t t = 0;
                 for (int k = 0; k < W; k++) {

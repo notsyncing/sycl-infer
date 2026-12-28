@@ -49,7 +49,7 @@ python -m sycl_infer.doctor
 sycl_infer 0.1.0 (abi 1)
 extension : /.../site-packages/sycl_infer/_sycl_infer.cpython-312-x86_64-linux-gnu.so
 runtime   : /.../site-packages/sycl_infer/_lib
-build     : jit, oneapi 2026.2, dnnl 3.13
+build     : jit, oneapi 2026.3, dnnl 3.13
 runpath   : $ORIGIN/_lib
 status    : ok
 ```

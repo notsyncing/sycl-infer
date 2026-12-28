@@ -225,7 +225,7 @@ void ds41_router_launch(queue & q, const void * gate_inp, uint32_t type, const f
                            if (lane == 0) {
                                part[warp] = acc;
                            }
-                           it.barrier(sycl::access::fence_space::local_space);
+                           sycl::group_barrier(it.get_group());
                            if (lane == 0 && sp == 0 && e < E) {
                                float v = 0.f;
                                for (int s = 0; s < kSplit; s++) {
@@ -344,12 +344,12 @@ void ds41_select_launch(queue & q, const float * scores, int n, int k, int32_t *
                 lprefix[0] = 0;
                 lrem[0] = k;
             }
-            it.barrier(sycl::access::fence_space::local_space);
+            sycl::group_barrier(it.get_group());
             for (int shift = 56; shift >= 0; shift -= 8) {
                 for (int i = lane; i < 256; i += WG) {
                     hist[i] = 0;
                 }
-                it.barrier(sycl::access::fence_space::local_space);
+                sycl::group_barrier(it.get_group());
                 const uint64_t mask = shift == 56 ? 0ULL : (~0ULL << (shift + 8));
                 const uint64_t pref = lprefix[0];
                 for (int c = lane; c < n; c += WG) {
@@ -364,7 +364,7 @@ void ds41_select_launch(queue & q, const float * scores, int n, int k, int32_t *
                         a(hist[b]);
                     a.fetch_add(1);
                 }
-                it.barrier(sycl::access::fence_space::local_space);
+                sycl::group_barrier(it.get_group());
                 if (lane == 0) {
                     const int rem = lrem[0];
                     int acc = 0, b = -1;
@@ -380,13 +380,13 @@ void ds41_select_launch(queue & q, const float * scores, int n, int k, int32_t *
                         lrem[0] = rem - (acc - (int)hist[b]);
                     }
                 }
-                it.barrier(sycl::access::fence_space::local_space);
+                sycl::group_barrier(it.get_group());
             }
             const uint64_t cutoff = lprefix[0];
             if (lane == 0) {
                 lpos[0] = 0;
             }
-            it.barrier(sycl::access::fence_space::local_space);
+            sycl::group_barrier(it.get_group());
             for (int c = lane; c < n; c += WG) {
                 const float v = (scores[c] == 0.f) ? 0.f : scores[c];
                 const uint64_t key = rank_key(v, c);
@@ -401,13 +401,13 @@ void ds41_select_launch(queue & q, const float * scores, int n, int k, int32_t *
                     sk[slot] = (int32_t)c;
                 }
             }
-            it.barrier(sycl::access::fence_space::local_space);
+            sycl::group_barrier(it.get_group());
             for (int i = lane; i < cap; i += WG) {
                 if (i >= k) {
                     sk[i] = INT_MAX;
                 }
             }
-            it.barrier(sycl::access::fence_space::local_space);
+            sycl::group_barrier(it.get_group());
             // One compare-exchange pass over the whole cap; each lane owns a
             // strided subset of the disjoint partner pairs.  cap may exceed
             // the work-group size.
@@ -424,7 +424,7 @@ void ds41_select_launch(queue & q, const float * scores, int n, int k, int32_t *
                             }
                         }
                     }
-                    it.barrier(sycl::access::fence_space::local_space);
+                    sycl::group_barrier(it.get_group());
                 }
             }
             for (int i = lane; i < k; i += WG) {
@@ -473,14 +473,14 @@ void ds41_cand_blocks_launch(queue & q, const float * score, int n_vis, int bloc
                 bmax[b] = m;
                 lk[b] = 0;
             }
-            it.barrier(sycl::access::fence_space::local_space);
+            sycl::group_barrier(it.get_group());
             if (tid == 0) {
                 const int last = (n_vis - 1) / block;
                 if (last >= 0 && last < nblk) {
                     bmax[last] = INFINITY;
                 }
             }
-            it.barrier(sycl::access::fence_space::local_space);
+            sycl::group_barrier(it.get_group());
 
             if (take <= 0 || take >= nblk) {
                 for (int b = tid; b < nblk; b += WG) {
@@ -491,12 +491,12 @@ void ds41_cand_blocks_launch(queue & q, const float * score, int n_vis, int bloc
                     lprefix[0] = 0;
                     lrem[0] = take;
                 }
-                it.barrier(sycl::access::fence_space::local_space);
+                sycl::group_barrier(it.get_group());
                 for (int shift = 56; shift >= 0; shift -= 8) {
                     for (int i = tid; i < 256; i += WG) {
                         hist[i] = 0;
                     }
-                    it.barrier(sycl::access::fence_space::local_space);
+                    sycl::group_barrier(it.get_group());
                     const uint64_t mask = shift == 56 ? 0ULL : (~0ULL << (shift + 8));
                     const uint64_t pref = lprefix[0];
                     for (int b = tid; b < nblk; b += WG) {
@@ -511,7 +511,7 @@ void ds41_cand_blocks_launch(queue & q, const float * score, int n_vis, int bloc
                             a(hist[bb]);
                         a.fetch_add(1);
                     }
-                    it.barrier(sycl::access::fence_space::local_space);
+                    sycl::group_barrier(it.get_group());
                     if (tid == 0) {
                         const int rem = lrem[0];
                         int acc = 0, b = -1;
@@ -527,7 +527,7 @@ void ds41_cand_blocks_launch(queue & q, const float * score, int n_vis, int bloc
                             lrem[0] = rem - (acc - (int)hist[b]);
                         }
                     }
-                    it.barrier(sycl::access::fence_space::local_space);
+                    sycl::group_barrier(it.get_group());
                 }
                 const uint64_t cutoff = lprefix[0];
                 for (int b = tid; b < nblk; b += WG) {
@@ -535,7 +535,7 @@ void ds41_cand_blocks_launch(queue & q, const float * score, int n_vis, int bloc
                     lk[b] = (key >= cutoff && bmax[b] > -INFINITY) ? 1 : 0;
                 }
             }
-            it.barrier(sycl::access::fence_space::local_space);
+            sycl::group_barrier(it.get_group());
             for (int b = tid; b < nblk; b += WG) {
                 keep[b] = lk[b];
             }
@@ -671,7 +671,7 @@ void ds41_engram_apply_launch(queue & q, float * h, const float * kv, const floa
                                 pk[sub] = ssk;
                                 pd[sub] = sd;
                             }
-                            it.barrier(sycl::access::fence_space::local_space);
+                            sycl::group_barrier(it.get_group());
                             if (tid == 0) {
                                 float th = 0.f, tk = 0.f, td = 0.f;
                                 for (int s = 0; s < WG / 32; s++) {
@@ -701,7 +701,7 @@ void ds41_engram_apply_launch(queue & q, float * h, const float * kv, const floa
                                                                      dot)));
                                 lg[0] = g;
                             }
-                            it.barrier(sycl::access::fence_space::local_space);
+                            sycl::group_barrier(it.get_group());
                             const float g = lg[0];
                             for (int i = tid; i < d; i += WG) {
                                 hk[i] += g * value[i];

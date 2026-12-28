@@ -81,7 +81,7 @@ RapidDoc 通过 `SYCL_INFER_ONNX_LIB` 找库（默认会找相邻的
 
 ```bash
 export SYCL_INFER_ONNX_LIB="$PWD/../sycl-infer/build-rel2/libsycl_infer_onnx.so.1.0.0"
-export LD_LIBRARY_PATH="/opt/intel/oneapi/2026.2/lib:/opt/intel/oneapi/compiler/2026.2/lib:/opt/intel/oneapi/dnnl/2026.1/lib:$LD_LIBRARY_PATH"
+export LD_LIBRARY_PATH="/opt/intel/oneapi/2026.3/lib:/opt/intel/oneapi/compiler/2026.3/lib:/opt/intel/oneapi/dnnl/2026.1/lib:$LD_LIBRARY_PATH"
 ```
 
 设备默认是 `GPU`；显式 `GPU.0` 可选多卡，`CPU` 用于无 GPU 或显存不足。

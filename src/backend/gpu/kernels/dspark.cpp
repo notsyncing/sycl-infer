@@ -56,12 +56,12 @@ void dspark_block_input_launch(queue & q, const float * anchor_embd, const float
                 ss += v * v;
             }
             red[lane] = ss;
-            it.barrier();
+            sycl::group_barrier(it.get_group());
             for (int off = gsz / 2; off > 0; off >>= 1) {
                 if (lane < off) {
                     red[lane] += red[lane + off];
                 }
-                it.barrier();
+                sycl::group_barrier(it.get_group());
             }
             const float rms = std::sqrt(red[0] / (float)n_embd + eps);
             const float inv = rms > 0.f ? 1.f / rms : 0.f;
@@ -242,7 +242,7 @@ void dspark_logit_fold_launch(queue & q, const float * base_logits, const float 
             // reduce (value, index): ties resolve to the lower index
             bv[lane] = best;
             bi[lane] = bidx;
-            it.barrier();
+            sycl::group_barrier(it.get_group());
             for (int off = gsz / 2; off > 0; off >>= 1) {
                 if (lane < off) {
                     const float o = bv[lane + off];
@@ -252,7 +252,7 @@ void dspark_logit_fold_launch(queue & q, const float * base_logits, const float 
                         bi[lane] = oi;
                     }
                 }
-                it.barrier();
+                sycl::group_barrier(it.get_group());
             }
             if (lane == 0) {
                 next_tok[r] = bi[0];

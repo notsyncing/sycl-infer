@@ -4819,3 +4819,100 @@ Also superseded on 2026-12-27: forcing oneDNN int8 dense at M=28/32 reached 202.
 but failed `test_q4_concurrent` (32-row worst flip margin 2.047 >= 2); routing 16-row HC through
 the M=16 verify kernels measured 179.0/181.2 tok/s at N=16 but failed the same 16-row margin
 (2.047) and was reverted.
+
+
+<a id="refresh-dec-28"></a>
+## 9. Superseded qwen4exp §5.1 / §5.2 / §5.4 tables (before 2026-12-28 oneAPI 2026.3 + GRF-256 refresh)
+
+_Historical snapshot — superseded; not current documentation._  Conditions: 2x Intel Arc A770,
+AOT Release `acm-g10`, oneAPI 2026.2, oneDNN 2026.1, PC on, one process per cell, measured
+2026-12-27. Replaced by the 2026-12-28 tables in [docs/PERFORMANCE.md](../PERFORMANCE.md) §5.1/§5.2/§5.4.
+
+### 5.1 Context depth, one stream (PC on, latest bench)
+
+Conditions: 2x Intel Arc A770 16 GB, AOT Release `acm-g10`, oneAPI 2026.2, oneDNN 2026.1,
+main `df0b5e5` (A770 QSA `attn.qsa_i8_dp4a=1`/`attn.qsa_score_p=32`, DPAS raw-Q5/cb4 expert
+tiles, GDN DPAS prefill `PF_GDN_DPAS=1`, batched-decode M>=20 grouped experts/KT16, separate
+HC decode kernels), model `Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf`, layer map
+`0-19:gpu.0,20-39:gpu.1`, `--max-slots 1 --engram-ram-mb 65536`, PC on, greedy; final combined
+sweep measured 2026-12-27 with `sycl-infer bench --json --pp 512 --tg 128 --depths D --reps 2
+--warmup 1 --prefix-cache on` (64k/128k `--reps 1`; 512 used `--ctx 1024`, others bench-auto
+ctx; one process per depth). Prompt = D-128 from the bench's fixed 27-text filler; cold uses a
+unique nonce, warm primes the same prompt, and `--warmup 1` absorbs bank calibration (old table
+included first-bank calibration and server scheduling). `pp`/`tg` are tok/s; ms/token shown
+secondary.  Per-change paired A/B (QSA DP4A/score-P32, expert DPAS, GDN DPAS, HC decode) are in
+[history/qwen4exp-performance.md](history/qwen4exp-performance.md).
+
+| ctx | prompt tok | KV | down-i8 | cold pp tok/s (wall) | warm cached / suffix | warm pp eff / suffix | cold tg | warm tg |
+|---:|---:|---:|:--:|---:|---|---:|---:|---:|
+| 512 | 384 | f16 | 17 | **1881.4** (0.204 s) | 0 / 384 (no state) | 1870.5 / 1870.5 (0.205 s) | **57.54** | **57.44** |
+| 4 096 | 3 968 | f16 | 17 | **3869.8** (1.025 s) | 3 072 / 896 | **9891.9** / 2233.7 (0.401 s) | **51.17** | **51.41** |
+| 16 384 | 16 256 | f16 | 17 | **3752.5** (4.332 s) | 15 360 / 896 | **32177.3** / 1773.6 (0.505 s) | **50.71** | **51.10** |
+| 65 536 | 65 408 | f16 | 13 | **3508.5** (18.642 s) | 64 512 / 896 | **115401.4** / 1580.8 (0.567 s) | **49.89** | **50.43** |
+| 131 072 | 130 944 | i8 | 11 | **3226.4** (40.585 s) | 130 048 / 896 | **203363.0** / 1391.5 (0.644 s) | **48.88** | **49.16** |
+
+`pp` is prompt tokens / prefill wall; `tg` is the best of the `--tg 128` decode steps including
+per-step sync, logit fetch and host argmax; 64k/128k are single rep (`reps 1`).  The 128k i8
+cell gains from `PF_QSA_I8_DP4A` (32-dim query int8 group + dp4a K dot; V stays f32-scaled),
+`PF_QSA_SCORE_P=32` (tile SLM), DPAS raw-Q5/cb4 experts and GDN DPAS prefill; f16 tg also gains
+from the separate HC decode kernels.  The old 381-token cells are archived; the 512 prompt is
+below the 1024-token checkpoint grid, so warm has `cached=0` and full recompute.  PC-on cold and
+warm cells are separated; the warm effective column is full prompt / warm prefill wall (cached
+tokens counted), suffix is uncached tokens / prefill wall.  128k uses i8 KV (f16 pool too
+large), 64k/128k shed more down-i8 layers with the full KV pools.  The old 2026-12-24 PC-on
+table and server concurrency/MTP/PC rows are in
+[history/qwen4exp-performance.md](history/qwen4exp-performance.md).
+
+### 5.2 Concurrency at 0 initial context (PC on, latest bench)
+
+`sycl-infer bench --json --pp 512 --tg 64 --depths 512 --batch N --reps 1 --warmup 0
+--prefix-cache on --ctx 1024 --blocks 640 --max-slots 32 --kv-type f16`; independent cold
+512-token prompts with distinct first token, `cached=0`, one process per N, shared box.
+`bench` prefills rows serially then runs one `decode_batch` loop (`decode_aggregate =
+N*64 / decode wall`; `prefill_aggregate = N*512 / sum row prefill`), so these are direct-engine
+cells, not server queue-overlap cells; the fixed 32-slot pool keeps down-i8 at 9 layers.  Old
+server table (128 gen tokens, per-N slot pools, 92/140/190/204 agg) is archived in history.
+Measured 2026-12-27, AOT Release `acm-g10`, commit `e6078c3` + batched-decode working tree
+(paired base/final binaries in one session; the superseded §5.2 table is in
+[history/qwen4exp-performance.md](history/qwen4exp-performance.md)).
+
+| N | prefill agg tok/s | prefill / stream | decode agg tok/s | decode / stream | derived total wall s |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 2181.85 | 2181.85 | 57.37 | 57.37 | 1.355 |
+| 2 | 2134.47 | 1067.23 | 55.40 | 27.70 | 2.790 |
+| 4 | 2140.72 | 535.18 | **90.48** | 22.62 | 3.786 |
+| 8 | 2138.88 | 267.36 | **133.03** | 16.63 | 5.764 |
+| 16 | 2141.68 | 133.85 | **173.96** | 10.87 | 9.712 |
+| 32 | 2142.08 | 66.94 | **214.07** | 6.69 | 17.216 |
+
+N=1/2 stay on the one-row recorded graph (`min_decode_batch=3`, so N=2 decode aggregate ~55 is
+serial); N>=3 batch rows in one direct forward: aggregate decode 90.5/133.0/174.0/214.1 tok/s at
+N=4/8/16/32 vs ~57 serialized.  Serial prefill aggregate stays ~2140 tok/s across N; steady
+state N=32 is higher than the aggregate (ramp-up rows decode 1-row while others prefill).
+Batched-decode A/B (paired base -> final): N=20 182.7 -> 186.7 (+2.2%), N=24 190.9 -> 201.1
+(+5.3%), N=28 172.4 -> 202.2 (+17.3%), N=32 179.7 -> 214.1 (+19.1% cold; 179.9 -> 213.8 warm);
+N=1/4/8/16 and prefill aggregate unchanged within noise.  N=32 step 178.0 -> 149.5 ms.
+Two changes: `nat_gemm_big` uses KT=16 for M>=28 (bit-identical: M=32 unit test max|diff|=0;
+M=28 172.4 -> 191.2 alone) and batched decode `n_tok>=20` routes routed experts through the
+prefill-shaped grouped path (each expert's weight read once per tile; `PF_Q4_DEC_MROW_MIN=20`
+default, 0/33 restores per-pair decode kernels).  `test_q4_concurrent` 8/20/32 rows passes
+(32-row worst flip margin 1.416 < 2, KL<=0.243); `test_sched` (incl. decode batch of 20 rows)
+and `test_decode_vs_prefill` on 35B (8/8 lengths) pass.  Rejected: forcing oneDNN int8 dense at
+M=28/32 (`PF_Q4_NAT_MAX_M=24`) reached 202.9 tok/s at N=32 but flipped a confident row (margin
+2.047 >= 2) in `test_q4_concurrent`; routing 16-row HC through the verify M-row kernels
+(M=16 exists) was slower to pass for the same confident flip (2.047) and was reverted.
+
+### 5.4 Prefix-cache behavior (128k)
+
+Same bench 128k cell (ctx 131072, i8 KV, PC on, down-i8 11, prompt 130,944 tokens):
+
+| arm | request | prefill+decode s | prefill ms | pp tok/s | cached tokens | tg tok/s |
+|---:|---|---:|---:|---:|---:|---:|
+| PC on | cold | 43.204 | 40 585.0 | **3226.4** | 0 (8 captured states) | 48.88 |
+| PC on | warm hit | 3.248 | **644.0** | **203 363** (eff; suffix 1391.5) | **130 048 / 130 944** (99.32%) | 49.16 |
+
+The warm hit replaces a 40.6 s full recompute with a 0.644 s suffix prefill (896 uncached
+tokens); PC-on cold vs warm logits/stream parity is covered by `test_q4_pp`/prefix-cache tests
+(old byte-identical 128k server cell and PC-off diagnostic archived in history).  Checkpoint
+mechanism is unchanged: resume only at the 1024-token chunk grid, state blob 112.2 MB per
+checkpoint (GDN/conv) plus PLE history/QSA pool, default pool 8.

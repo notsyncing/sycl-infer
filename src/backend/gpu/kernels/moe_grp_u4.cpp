@@ -257,7 +257,7 @@ void grp_u4_impl(queue & q, const uint8_t * bank, size_t plane_bytes, const int3
                         scs[i] = scl[s];
                         ofs[i] = ofl[s];
                     }
-                    it.barrier(access::fence_space::local_space);
+                    sycl::group_barrier(it.get_group());
                     // rows[] is visible after this barrier; the activation
                     // staging below reads it.
                     for (int i = tid; do_stage && i < active_rows * (kKC / 16); i += kTX) {
@@ -283,7 +283,7 @@ void grp_u4_impl(queue & q, const uint8_t * bank, size_t plane_bytes, const int3
                             xss[i] = 0.f;
                         }
                     }
-                    it.barrier(access::fence_space::local_space);
+                    sycl::group_barrier(it.get_group());
 
                     // ---- compute: TM rows x TC columns per thread.  A lane
                     // whose whole row group is padding writes nothing, so skip
@@ -354,7 +354,7 @@ void grp_u4_impl(queue & q, const uint8_t * bank, size_t plane_bytes, const int3
                                                       acc[m][c]);
                     }
                     }
-                    it.barrier(access::fence_space::local_space);
+                    sycl::group_barrier(it.get_group());
                 }
 
                 // ---- epilogue: pair rows, optional silu(gate)*acc
@@ -374,7 +374,7 @@ void grp_u4_impl(queue & q, const uint8_t * bank, size_t plane_bytes, const int3
                         out[o + c] = gate ? silu_f(gate[o + c]) * acc[m][c] : acc[m][c];
                     }
                 }
-                it.barrier(access::fence_space::local_space);
+                sycl::group_barrier(it.get_group());
             }
         });
     });
@@ -468,7 +468,7 @@ void grp_u4_fuse_impl(queue & q, const uint8_t * bank, size_t plane_bytes, const
                         accg[i][j] = 0.f;
                         accu[i][j] = 0.f;
                     }
-                it.barrier(access::fence_space::local_space);
+                sycl::group_barrier(it.get_group());
 
                 auto * wg = wsg.get_multi_ptr<access::decorated::no>().get();
                 auto * wu = wsu.get_multi_ptr<access::decorated::no>().get();
@@ -540,7 +540,7 @@ void grp_u4_fuse_impl(queue & q, const uint8_t * bank, size_t plane_bytes, const
                             xss[i] = 0.f;
                         }
                     }
-                    it.barrier(access::fence_space::local_space);
+                    sycl::group_barrier(it.get_group());
 
                     // A lane whose whole row group is padding writes no output;
                     // skip its dp4a/fma work (staging above and barriers stay
@@ -640,7 +640,7 @@ void grp_u4_fuse_impl(queue & q, const uint8_t * bank, size_t plane_bytes, const
                             }
                     }
                     }
-                    it.barrier(access::fence_space::local_space);
+                    sycl::group_barrier(it.get_group());
                 }
 
 #pragma unroll
@@ -653,7 +653,7 @@ void grp_u4_fuse_impl(queue & q, const uint8_t * bank, size_t plane_bytes, const
 #pragma unroll
                     for (int c = 0; c < TC; c++) out[o + c] = silu_f(accg[m][c]) * accu[m][c];
                 }
-                it.barrier(access::fence_space::local_space);
+                sycl::group_barrier(it.get_group());
             }
         });
     });
@@ -754,7 +754,7 @@ void grp_u4_fuse_seq_impl(queue & q, const uint8_t * bank, size_t plane_bytes, c
                         accg[i][j] = 0.f;
                         accu[i][j] = 0.f;
                     }
-                it.barrier(access::fence_space::local_space);
+                sycl::group_barrier(it.get_group());
 
                 auto * wg = ws.get_multi_ptr<access::decorated::no>().get();
                 auto * aptr = as.get_multi_ptr<access::decorated::no>().get();
@@ -820,7 +820,7 @@ void grp_u4_fuse_seq_impl(queue & q, const uint8_t * bank, size_t plane_bytes, c
                                 }
                             }
                         }
-                        it.barrier(access::fence_space::local_space);
+                        sycl::group_barrier(it.get_group());
 
                         if (m0 < nv) {
                         for (int gt = 0; gt < kKG; gt++) {
@@ -895,7 +895,7 @@ void grp_u4_fuse_seq_impl(queue & q, const uint8_t * bank, size_t plane_bytes, c
                             }
                         }
                         }
-                        it.barrier(access::fence_space::local_space);
+                        sycl::group_barrier(it.get_group());
                     }
                 }
 
@@ -909,7 +909,7 @@ void grp_u4_fuse_seq_impl(queue & q, const uint8_t * bank, size_t plane_bytes, c
 #pragma unroll
                     for (int c = 0; c < TC; c++) out[o + c] = silu_f(accg[m][c]) * accu[m][c];
                 }
-                it.barrier(access::fence_space::local_space);
+                sycl::group_barrier(it.get_group());
             }
         });
     });

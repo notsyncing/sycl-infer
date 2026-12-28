@@ -1164,7 +1164,7 @@ C API 不改变引擎的容量模型。`max_seq`/`max_slots`/`kv_type`/`moe_vram
 
 | 维度 | 值 |
 |---|---|
-| 编译器 | icpx 2026.2（2026.1 亦可） |
+| 编译器 | icpx 2026.3（2026.2 亦可） |
 | 构建 | Release JIT、Release AOT（acm-g10） |
 | backend | CPU、单 GPU、双 GPU layer-map |
 | 模型 | 0.8B（tied embedding）、27B（multi-device）、35B A3B（MoE）、qwen4exp（split） |

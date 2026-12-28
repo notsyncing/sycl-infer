@@ -8,11 +8,11 @@
 
 ### 1.1 工具链
 
-* C++17，CMake ≥ 3.20，编译器必须是 `icpx`（CMake 显式设置 `CMAKE_CXX_COMPILER`），链接 `-fsycl`。
+* C++23，CMake ≥ 3.20，编译器必须是 `icpx`（CMake 显式设置 `CMAKE_CXX_COMPILER`），链接 `-fsycl`。
 * Release 默认 `-O3 -DNDEBUG`；全局 `-Wall -Wextra -Wno-unused-parameter`。
 * **Debug 构建强制设备代码 `-O2`**（`CMakeLists.txt:16-23`）：icpx 默认 `-O0` 会让 IGC 生成的设备镜像
   膨胀约 20 倍、翻译耗时数分钟（看起来像挂起）。不要删除这条。
-* oneDNN 期望在 `/opt/intel/oneapi/dnnl/2026.0`（`-DDNNL_ROOT=` 覆盖），缺失直接 fatal。
+* oneDNN 期望在 `/opt/intel/oneapi/dnnl/2026.1`（`-DDNNL_ROOT=` 覆盖），缺失直接 fatal。
 * OpenSSL 是**可选**的：`find_package(OpenSSL QUIET)` 找到才定义 `CPPHTTPLIB_OPENSSL_SUPPORT` 并链接
   `OpenSSL::SSL`/`OpenSSL::Crypto`（`CMakeLists.txt:207-216`）。没有它 http:// 的 `image_url` 仍可用，
   https:// 会显式报错。
@@ -24,7 +24,7 @@
 | 选项 | 默认 | 作用 |
 |---|---|---|
 | `CMAKE_BUILD_TYPE` | `Release` | `Release` 给 `-O3 -DNDEBUG`（`CMakeLists.txt:13`） |
-| `DNNL_ROOT` | `/opt/intel/oneapi/dnnl/2026.0` | oneDNN 前缀，找不到 `libdnnl` 直接 fatal |
+| `DNNL_ROOT` | `/opt/intel/oneapi/dnnl/2026.1` | oneDNN 前缀，找不到 `libdnnl` 直接 fatal |
 | `SYCL_INFER_AOT` | `OFF` | AOT 编译设备镜像，避免运行期 JIT（见 §1.4） |
 | `SYCL_INFER_AOT_DEVICE` | `adl-p` | ocloc target。`adl-p` = Iris Xe，`acm-g10` = A770/DG2 |
 | `SYCL_INFER_AOT_PROFILE` | 空 | 把 device profile key 烤进二进制（`SI_FORCE_DEVICE_PROFILE`）；空 = 运行时按设备名自选 |
@@ -131,10 +131,10 @@ cmake --build build --target sycl-infer -j$(nproc)   # 只构建二进制，不�
 其余都是手工单文件编译——每个工具都会在链接期重新 lower 设备镜像：
 
 ```bash
-icpx -fsycl -std=c++17 -O2 dev/<tool>.cpp -o dev/<tool> \
+icpx -fsycl -std=c++23 -O2 dev/<tool>.cpp -o dev/<tool> \
   -Isrc -Isrc/common -Isrc/backend -Isrc/backend/cpu -Isrc/backend/gpu/kernels \
   -Isrc/model -Isrc/mm -Isrc/engine -Isrc/server -Ithird_party \
-  -I/opt/intel/oneapi/dnnl/2026.0/include -Lbuild -lsycl_infer_core -ldnnl
+  -I/opt/intel/oneapi/dnnl/2026.1/include -Lbuild -lsycl_infer_core -ldnnl
 ```
 
 `build/libsycl_infer_core.a` 必须是最新的，否则链接会在**该工具最后改动过的那个 launcher** 上失败
@@ -501,7 +501,7 @@ M27=/path/to/Qwen3.8-27B-UD-Q4_K_M.gguf
 ### 3.5 include-cleaner lint（`Diagnostics.UnusedIncludes: Strict` 必须干净）
 
 ```bash
-clang-tidy -p build --extra-arg=-I/opt/intel/oneapi/compiler/2026.2/include \
+clang-tidy -p build --extra-arg=-I/opt/intel/oneapi/compiler/2026.3/include \
   -checks='-*,misc-include-cleaner' <changed files>
 ```
 
@@ -522,7 +522,7 @@ find src tests -name '*.cpp' -o -name '*.h' | xargs touch
 CI 式的最小覆盖是：
 
 ```bash
-export LD_LIBRARY_PATH=/opt/intel/oneapi/2026.2/lib:/opt/intel/oneapi/compiler/2026.2/lib:$LD_LIBRARY_PATH
+export LD_LIBRARY_PATH=/opt/intel/oneapi/2026.3/lib:/opt/intel/oneapi/compiler/2026.3/lib:$LD_LIBRARY_PATH
 ```
 
 `ld.bfd` 关于 `libsvml.so` / `libimf.so` / `libintlc.so.5`（`libdnnl.so` 需要）的告警是**良性**的：它们

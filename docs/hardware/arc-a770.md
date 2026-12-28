@@ -756,6 +756,62 @@ thermal/load state changes).  Follow these rules when claiming a number:
   hardware constant measured on A770 belongs in the device profile, not in a
   source literal or a generic-file `if (model == ...)`.
 
+### 4.11 Register spills and selective GRF-256 kernels (qwen4exp, 2026-12-28)
+
+IGC reports spills through shader dumps, not a normal build log: compile embedded CL
+kernels with `ocloc compile -device acm-g10` under `IGC_ShaderDumpEnable=1
+IGC_DumpToCustomDir=...`, and SYCL AOT kernels by compiling each TU with
+`-fsycl-targets=spir64_gen` and linking with `-Xs "-device acm-g10"` plus the same dump
+env.  A TU can emit several `.progbin` images; disassemble all of them and match
+`dis/.text.*.asm` to the dump header.  `//.spill size N` in the final image header is the
+per-thread scratch footprint in bytes (`numGRF=128` for all SYCL kernels by default);
+the `ocloc` warning `spilled around Y` equals `N/32` and is not emitted for every
+spilling kernel or may describe a rejected retry.  Dynamic-indexed local arrays count
+as scratch too; check `spilled -> Scratch` declarations before assuming pure RA spill.
+
+Audit inventory (qwen4exp-relevant TUs, 2026-12-28, all 128-GRF unless noted):
+`q4_ple` 0/22, `attn_xmx` 0/16, `moe_tiled` 0/19, `moe_q6_dp4a` 0/6,
+`moe_batch` 0/4, `moe_dpas` 0/10, `rmsnorm`/`embed`/`mtp`/`conv`/`gated_norm`/`copy_row`
+0; `moe_dpas_ocl` CL 0 at 256-GRF (128-GRF mt4 would spill 112/16 B); `attn_dpas_f16`
+CL `gemm_f16_dpas` 64 B; `moe_grp_u4` 4/19 max 256 B; `moe_q5_dp4a` 2/6 max 128 B;
+`q4exp` 21/74 max 8512 B (`hc_down_quant_rows_impl<9>`, MTP-verify multi-row; default
+decode HC kernels `hc_combine_norm_quant` etc. are spill-free or small); `qsa` 6/47 max
+2368 B (`qsa_indexer_batch_gemm`, direct int8 V2 1312-1760 B, direct f16 288-544 B);
+`attn_dpas_f16` SYCL `softmax_pack_impl<8/16/32,false>` 4064-4288 B; `qk_norm_rope`
+25/26 max 6240 B on 21 KV variants; `gdn` 86/94 max 12000 B (default prefill
+`gdn_row_kernel<8>` 6784 B; default decode `gdn_f4_shared_kernel<1,8,true,true,2>`
+128 B); `q4_mixer` 8/15 max 1408 B; `q4_verify` 42/86 max 3840 B (MTP verify);
+`moe` grouped prefill 69/387 max 13984 B (`moe_grp_impl<13u,...>`, Q5_K);
+`gemv` 675/685 max 10336 B (`gemv_multi_kernel` TB=8 fallback, not the recorded
+decode path); `w4_gemv` default max 3488 B (opt-in `w4_gemm_tn` 42848 B);
+`dp4a_gemm` is generic backend, no qwen4exp call site.  `raw_q6_mt8` CL remains
+544 B at 256-GRF.
+
+**Applied:** `si::grf_kernel_sg32<Fn>` in `src/backend/gpu/kernels/kernel_utils.h`
+passes compile-time kernel properties `grf_size<256>` + `sub_group_size<32>` to the
+kernel functor.  It wraps the three hot QSA/attention lambdas: `qsa_direct_impl`
+(all f16/i8/V2/QDP4A variants, 288-1760 B), `qsa_indexer_batch_gemm` (2368 B) and
+`softmax_pack_impl<8/16/32,false>` (4064-4288 B).  All become spill-free (0 B;
+no IGC spill warnings), generated tokens are identical, and paired same-session A/B
+on the final build gives: 4k decode 50.06-50.15 -> 50.62-51.12 tok/s (+1.2-2.0%),
+16k cold prefill 3298.9 -> 3755.0 (+13.8%), 128k cold prefill 2466.8 -> 3088.3
+(+25.0%) and 128k warm tg 47.94 -> 48.52 (+1.2%); 512 and 4k prefill unchanged
+within noise (current cells in `docs/PERFORMANCE.md` §5).
+
+Validation: `test_kernel_units_moe_qsa` (qsa_direct/indexer/softmax pack) and
+`test_kernel_units_attn2` pass; `test_q4_pp`, `test_sched`, `test_decode_vs_prefill`
+(8/8) pass on 35B; `test_q4_concurrent` 8/17-row phases pass at max-slots 32 (its 32-row
+near-tie margin 2.348 at 16 down-i8 layers is identical on the clean HEAD baseline, see
+`PERFORMANCE.md` §5.2).
+
+**Explored and not enabled:** `qk_norm_rope` at 256-GRF cuts 6240 -> 544-800 B but is
+end-to-end neutral (its spills are mostly cold-branch/array scratch, and occupancy
+halves); `gdn_row_kernel<8>` at 256-GRF clears 6784 -> 0 B but prefill is neutral.
+Persistent grids must keep their 128-GRF residency assumptions (`gdn_conv_persist_wgs`
+128 WGs); a global `-cl-intel-256-GRF-per-thread` flag is not used because it halves
+warps/EU for every kernel (A770 8 -> 4 warps/EU at 256-GRF).  The 256-GRF property
+only pays where per-thread scratch was on a hot path large enough to dominate.
+
 ---
 
 ## 5. Rejected / dead-end patterns (quick list)
@@ -834,7 +890,11 @@ conditions.
      (`slm.budget_bytes`), with exact fit checks (e.g. `nat_gemm` APAD 32/48,
      `w4` rows/WG 8/16/32, MTP verify SLM paths).  Do not assume the whole 64 KiB.
    * Keep accumulator/register pressure under the 128-register pressure point;
-     vector lanes wider than 16 dims or extra preload often spill (measured).
+     vector lanes wider than 16 dims or extra preload often spill (measured). For a
+     hot kernel whose spill cannot be removed at 128-GRF, test the compile-time
+     `grf_size<256>` property selectively (see §4.11 for the QSA/softmax win and
+     the `qk_norm_rope`/`gdn_row` neutral cases); check persistent-grid occupancy
+     before applying it.
    * Handle tails, partial tiles, inactive rows/slots and partial work-groups
      with fixed seeds; a tail bug in a wide kernel can be invisible on aligned
      shapes.

@@ -66,7 +66,7 @@ static void gdn_norm_quant_gemv_impl(queue & q, const i8_grp_seg & seg, const fl
             const int lid = (int)it.get_local_id(0);
             const int sg = lid / 32;
             const int lane = lid % 32;
-            int8_t * xq_b = reinterpret_cast<int8_t *>(xq_s.get_pointer().get());
+            int8_t * xq_b = reinterpret_cast<int8_t *>(xq_s.get_multi_ptr<sycl::access::decorated::no>().get());
             const sub_group sgg = it.get_sub_group();
             // phase 1: gated_norm_launch's per-head RMSNorm + gate, then the
             // activation quantizer's per-32-group int8 quantization.
@@ -103,7 +103,7 @@ static void gdn_norm_quant_gemv_impl(queue & q, const i8_grp_seg & seg, const fl
                     xq_b[g * 32 + lane] = qv;
                 }
             }
-            it.barrier(sycl::access::fence_space::local_space);
+            sycl::group_barrier(it.get_group());
             if constexpr (!FAST) {
                 for (int i = lid; i < RB * ng; i += TX) {
                     const int g = i / RB;
@@ -114,7 +114,7 @@ static void gdn_norm_quant_gemv_impl(queue & q, const i8_grp_seg & seg, const fl
                     }
                     meta[i] = bits;
                 }
-                it.barrier(sycl::access::fence_space::local_space);
+                sycl::group_barrier(it.get_group());
             }
             const int row = (int)it.get_group(0) * RB + sg;
             if (row >= S.n_rows) {
@@ -125,7 +125,7 @@ static void gdn_norm_quant_gemv_impl(queue & q, const i8_grp_seg & seg, const fl
             for (int g = lane; g < ng; g += 32) {
                 const uint4 w0 = *reinterpret_cast<const uint4 *>(wrow + (size_t)g * 32);
                 const uint4 w1 = *reinterpret_cast<const uint4 *>(wrow + (size_t)g * 32 + 16);
-                const int * xp = xq_s.get_pointer().get() + (size_t)g * 8;
+                const int * xp = xq_s.get_multi_ptr<sycl::access::decorated::no>().get() + (size_t)g * 8;
                 int32_t qd = 0;
                 if constexpr (FAST) {
                     qd = dp4a_s8s8(xp[0], w0.x(), qd);
@@ -184,7 +184,7 @@ static void gdn_norm_quant_gemv_spec_impl(queue & q, const i8_grp_seg & seg, con
             const int lid = (int)it.get_local_id(0);
             const int sg = lid / 32;
             const int lane = lid % 32;
-            int8_t * xq_b = reinterpret_cast<int8_t *>(xq_s.get_pointer().get());
+            int8_t * xq_b = reinterpret_cast<int8_t *>(xq_s.get_multi_ptr<sycl::access::decorated::no>().get());
             const sub_group sgg = it.get_sub_group();
             {
                 const int hd = sg;
@@ -217,7 +217,7 @@ static void gdn_norm_quant_gemv_spec_impl(queue & q, const i8_grp_seg & seg, con
                     xq_b[g * 32 + lane] = qv;
                 }
             }
-            it.barrier(sycl::access::fence_space::local_space);
+            sycl::group_barrier(it.get_group());
             const int row = (int)it.get_group(0) * RB + sg;
             if (row >= S.n_rows) {
                 return;
@@ -227,7 +227,7 @@ static void gdn_norm_quant_gemv_spec_impl(queue & q, const i8_grp_seg & seg, con
             for (int g = lane; g < ng; g += 32) {
                 const uint4 w0 = *reinterpret_cast<const uint4 *>(wrow + (size_t)g * 32);
                 const uint4 w1 = *reinterpret_cast<const uint4 *>(wrow + (size_t)g * 32 + 16);
-                const int * xp = xq_s.get_pointer().get() + (size_t)g * 8;
+                const int * xp = xq_s.get_multi_ptr<sycl::access::decorated::no>().get() + (size_t)g * 8;
                 int32_t qd = 0;
                 qd = dp4a_s8s8(xp[0], w0.x(), qd);
                 qd = dp4a_s8s8(xp[1], w0.y(), qd);
@@ -318,8 +318,8 @@ static void q4_gdn_conv_gemv_impl(queue & q, const i8_grp_seg & s0, const i8_grp
             const int lid = (int)it.get_local_id(0);
             const int sg = lid / 32;
             const int lane = lid % 32;
-            int8_t * xq_b = reinterpret_cast<int8_t *>(xq_s.get_pointer().get());
-            const int * xq_i = xq_s.get_pointer().get();
+            int8_t * xq_b = reinterpret_cast<int8_t *>(xq_s.get_multi_ptr<sycl::access::decorated::no>().get());
+            const int * xq_i = xq_s.get_multi_ptr<sycl::access::decorated::no>().get();
             const sub_group sgg = it.get_sub_group();
             // phase 1: the same 32-value group activation quantizer
             for (int g = sg; g < ng; g += RB) {
@@ -338,8 +338,8 @@ static void q4_gdn_conv_gemv_impl(queue & q, const i8_grp_seg & s0, const i8_grp
                 }
                 xq_b[idx] = qv;
             }
-            it.barrier(sycl::access::fence_space::local_space);
-            const uint16_t * asa = asa_s.get_pointer().get();
+            sycl::group_barrier(it.get_group());
+            const uint16_t * asa = asa_s.get_multi_ptr<sycl::access::decorated::no>().get();
             const int grp = (int)it.get_group(0);
             auto beta_alpha_head = [&](int h) {
                 const float tb = q4_i8_row_tot(xq_i, asa, s2, h, K, ng, sgg, lane);
@@ -464,8 +464,8 @@ static void q4_gdn_conv_gemv_persist_impl(queue & q, const i8_grp_seg & s0, cons
             const int lid = (int)it.get_local_id(0);
             const int sg = lid / 32;
             const int lane = lid % 32;
-            int8_t * xq_b = reinterpret_cast<int8_t *>(xq_s.get_pointer().get());
-            const int * xq_i = xq_s.get_pointer().get();
+            int8_t * xq_b = reinterpret_cast<int8_t *>(xq_s.get_multi_ptr<sycl::access::decorated::no>().get());
+            const int * xq_i = xq_s.get_multi_ptr<sycl::access::decorated::no>().get();
             const sub_group sgg = it.get_sub_group();
             for (int g = sg; g < ng; g += RB) {
                 const int idx = g * 32 + lane;
@@ -483,8 +483,8 @@ static void q4_gdn_conv_gemv_persist_impl(queue & q, const i8_grp_seg & s0, cons
                 }
                 xq_b[idx] = qv;
             }
-            it.barrier(sycl::access::fence_space::local_space);
-            const uint16_t * asa = asa_s.get_pointer().get();
+            sycl::group_barrier(it.get_group());
+            const uint16_t * asa = asa_s.get_multi_ptr<sycl::access::decorated::no>().get();
             const int grp = (int)it.get_group(0);
             auto beta_alpha_head = [&](int h) {
                 const float tb = q4_i8_row_tot(xq_i, asa, s2, h, K, ng, sgg, lane);
@@ -714,7 +714,7 @@ bool q4_gdn_conv_gemv_launch(queue & q, const i8_grp_seg * segs, int n_segs, con
 // self-resetting across launches and across command-graph replays with no host
 // memset per call.
 static inline void q4_gdn_grid_sync(uint32_t * bar, uint32_t nwg, nd_item<1> & it) {
-    it.barrier(sycl::access::fence_space::global_and_local);
+    sycl::group_barrier(it.get_group());
     if ((int)it.get_local_id(0) == 0) {
         using A = sycl::atomic_ref<uint32_t, sycl::memory_order::seq_cst, sycl::memory_scope::device,
                                    sycl::access::address_space::global_space>;
@@ -730,7 +730,7 @@ static inline void q4_gdn_grid_sync(uint32_t * bar, uint32_t nwg, nd_item<1> & i
             }
         }
     }
-    it.barrier(sycl::access::fence_space::global_and_local);
+    sycl::group_barrier(it.get_group());
 }
 
 static bool q4_gdn_mega_geom_ok(int K, int conv_dim) {
@@ -780,9 +780,9 @@ static void q4_gdn_mega_impl(queue & q, const i8_grp_seg s0, const i8_grp_seg s1
             const int sg = lid / 32;
             const int lane = lid % 32;
             const sub_group sgg = it.get_sub_group();
-            int8_t * xq_b = reinterpret_cast<int8_t *>(xq_s.get_pointer().get());
-            const int * xq_i = xq_s.get_pointer().get();
-            const uint16_t * asa = asa_s.get_pointer().get();
+            int8_t * xq_b = reinterpret_cast<int8_t *>(xq_s.get_multi_ptr<sycl::access::decorated::no>().get());
+            const int * xq_i = xq_s.get_multi_ptr<sycl::access::decorated::no>().get();
+            const uint16_t * asa = asa_s.get_multi_ptr<sycl::access::decorated::no>().get();
 
             // ---- phase 0: qkv/wgate/beta/alpha GEMV + conv ----------------
             if constexpr (DO_CONV) {
@@ -802,7 +802,7 @@ static void q4_gdn_mega_impl(queue & q, const i8_grp_seg s0, const i8_grp_seg s1
                     }
                     xq_b[idx] = qv;
                 }
-                it.barrier(sycl::access::fence_space::local_space);
+                sycl::group_barrier(it.get_group());
                 auto row_job = [&](const i8_grp_seg &S, int kind, int n) {
                     const float tot = q4_i8_row_tot(xq_i, asa, S, n, K, ng_a, sgg, lane);
                     if (lane == 0) {
@@ -889,7 +889,7 @@ static void q4_gdn_mega_impl(queue & q, const i8_grp_seg s0, const i8_grp_seg s1
                     bg_s[0] = bt;
                     bg_s[1] = gv;
                 }
-                it.barrier(sycl::access::fence_space::local_space);
+                sycl::group_barrier(it.get_group());
                 if (valid) {
                     const int j0 = 4 * lane;
                     const int slot = info->slot[0];
@@ -994,7 +994,7 @@ static void q4_gdn_mega_impl(queue & q, const i8_grp_seg s0, const i8_grp_seg s1
                         xq_b[g * 32 + lane] = qv;
                     }
                 }
-                it.barrier(sycl::access::fence_space::local_space);
+                sycl::group_barrier(it.get_group());
                 const int row = grp * RB + sg;
                 if (row < S.n_rows) {
                     const int8_t * wrow = S.w8 + (size_t)row * kK2;

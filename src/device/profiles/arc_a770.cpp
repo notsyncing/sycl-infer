@@ -196,6 +196,7 @@ static const profile arc_a770 = {
         .tiled = 1, // measured on A770: 35B prefill +21% @3.4k / +23% @16k, output byte-identical; PF_MOE_TILED=0 opts out
         .gu_tile = 0,
         .dn_tile = 128,
+        .w4_qfuse = 0,
         .sb128 = 1,      // measured on A770: neutral on the banked config, +3% all-raw (23.15->22.48 ms/tok); test_decode_vs_prefill 8/8, test_moe_grp_sb128 the oracle
         .grp_bn = 64,    // measured on A770: u4 grouped gate/up BN=64 > BN=128 (1024-token prefill 857->878, 2048 848->864 tok/s), test_decode_vs_prefill 8/8
         .q5_dp4a = 1,      // measured: raw Q5_K gate/up and down DP4A tiled kernel beats fp32-SLM tiled (test_moe_tiled Q5_K oracle)
@@ -203,7 +204,6 @@ static const profile arc_a770 = {
         .q5_dp4a_bn = 128,  // measured on A770: BN=128 beats 256 for Q5 gate/down and Q6 down (fewer columns/WG, more work-groups)
         .q6_dp4a = 1,      // measured on A770: Q6_K down DP4A tiled kernel replaces fp32-SLM tiled
         .u4_fuse = 1,      // measured on A770: fused gate+up u4/cb4 prefill (bit-identical, shared activation staging)
-        .w4_qfuse = 0,
         // The XMX/DPAS routed-expert kernels are the Xe2 (Arc 140V) path; the
         // A770 runs the measured vector grouped/tiled path, so they stay off.
         .dpas_expert = 0,

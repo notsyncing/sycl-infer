@@ -37,6 +37,7 @@ const arch_ops kArchOps[] = {
         // generic post-destroy hist_report call must not print it a second time.
         .hist_report = nullptr,
         .generate = nullptr,
+        .mtp_generate = &arch_ops_registry::q4_mtp_generate_op,
         .prefill_text = &arch_ops_registry::q4_prefill_text,
         .prefill_mm = &arch_ops_registry::q4_prefill_mm,
         .decode_batch = &arch_ops_registry::q4_decode_batch,
@@ -49,7 +50,6 @@ const arch_ops kArchOps[] = {
         .pc_clear = &arch_ops_registry::q4_pc_clear,
         .pc_resume_prefixes = &arch_ops_registry::q4_pc_resume_prefixes,
         .pc_block_aligned_capture = &arch_ops_registry::q4_pc_block_aligned_capture,
-        .mtp_generate = &arch_ops_registry::q4_mtp_generate_op,
     },
     {
         .kind = model_profile::fwd_kind::inkling2,

@@ -8,13 +8,13 @@
 //   attention_one's gather / window ring write, apply_engram_rows.
 //
 // Build (JIT, standalone):
-//   icpx -fsycl -std=c++17 -O2 \
+//   icpx -fsycl -std=c++23 -O2 \
 //     tests/backend/gpu/kernels/test_ds41_ops.cpp \
 //     src/backend/gpu/kernels/ds41_ops.cpp -o dev/test_ds41_ops \
 //     -Isrc -Isrc/common -Isrc/backend -Isrc/backend/cpu \
 //     -Isrc/backend/gpu/kernels -Isrc/model -Isrc/mm -Isrc/engine \
 //     -Isrc/server -Ithird_party \
-//     -I/opt/intel/oneapi/dnnl/2026.0/include \
+//     -I/opt/intel/oneapi/dnnl/2026.1/include \
 //     -Lbuild-ds41-jit -lsycl_infer_core -ldnnl
 //
 // Serialise GPU runs with: flock /tmp/ds41_gpu.lock -c '<command>'

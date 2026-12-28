@@ -11,7 +11,7 @@
 #     Check `ocloc query` rather than inheriting a default.
 #
 # The base image was renamed from `intel/oneapi-basekit` to
-# `intel/oneapi-toolkit`; the 2026.2 tag is `2026.2.0-devel-ubuntu26.04`.
+# `intel/oneapi-toolkit`; the 2026.3 tag is `2026.3.0-devel-ubuntu26.04`.
 # Ubuntu 26.04 matches the host's glibc (2.43), so the binary does not need a
 # second build for the container.
 #
@@ -19,7 +19,7 @@
 # for the 35B prefill than 2026.1 (467 vs 544-558 tok/s on the same prompt and
 # binary).  Pin `--build-arg ONEAPI_VERSION=2026.1.1` when the documented rate
 # matters (and set DNNL_VERSION to that toolkit's bundled oneDNN, 2026.0 on the
-# host's 2026.1 install); 2026.2 is the default because it is the newest tag.
+# host's 2026.1 install); 2026.3 is the default because it is the newest tag.
 #
 # `intel-ocloc` is NOT part of the toolkit image: AOT lowering is done by IGC's
 # ocloc, which ships in the Intel graphics PPA.  The same PPA provides the
@@ -29,7 +29,7 @@
 #
 # Build (from the repository root):
 #   docker build -f docker/Dockerfile.worker \
-#     --build-arg ONEAPI_VERSION=2026.2.0 \
+#     --build-arg ONEAPI_VERSION=2026.3.0 \
 #     --build-arg UBUNTU_TAG=ubuntu26.04 \
 #     --build-arg AOT_DEVICE=lnl \
 #     -t sycl-infer/worker:latest .
@@ -40,7 +40,7 @@
 #     sycl-infer/worker:latest --model /models/x.gguf --port 8081 \
 #       --control-host 0.0.0.0 --control-port 8082 serve
 
-ARG ONEAPI_VERSION=2026.2.0
+ARG ONEAPI_VERSION=2026.3.0
 ARG UBUNTU_TAG=ubuntu26.04
 # The runtime base is normally the slim oneAPI runtime.  A network or
 # registry restriction can make that image unavailable; the toolkit image

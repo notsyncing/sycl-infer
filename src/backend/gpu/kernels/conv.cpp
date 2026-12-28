@@ -56,12 +56,12 @@ void conv_l2_launch(queue & q, const float * qkv_raw, float * conv_state, const 
             v = silu_f(v);
             if (grp < n_norm_groups) {
                 red[lane] = v * v;
-                it.barrier();
+                sycl::group_barrier(it.get_group());
                 for (int s = 64; s > 0; s >>= 1) {
                     if (lane < s) {
                         red[lane] += red[lane + s];
                     }
-                    it.barrier();
+                    sycl::group_barrier(it.get_group());
                 }
                 v *= 1.0f / sycl::fmax(sycl::sqrt(red[0]), eps);
             }

@@ -529,7 +529,7 @@ void ink_mix_launch(sycl::queue & q, const float * blocks, int n_blocks, const f
             const int sg = tid / 32;
             const int lane = tid % 32;
             auto sub = it.get_sub_group();
-            float *sq = sc.get_pointer();
+            float *sq = sc.get_multi_ptr<sycl::access::decorated::no>().get();
             float *dt = sq + 16;      // dt[qi][s], padded stride 16
             float *w = dt + 64;       // w[qi][s], padded stride 16
             for (int s = sg; s < S; s += 8) {
@@ -554,7 +554,7 @@ void ink_mix_launch(sycl::queue & q, const float * blocks, int n_blocks, const f
                     dt[32 + s] = a3;
                 }
             }
-            it.barrier();
+            sycl::group_barrier(it.get_group());
             const float rs = 1.f / sycl::sqrt((float)embd);
             for (int qi = 0; qi < nq; qi++) {
                 float mx = -1e30f;
@@ -575,7 +575,7 @@ void ink_mix_launch(sycl::queue & q, const float * blocks, int n_blocks, const f
                     w[qi * 16 + s] *= inv * (1.f / sycl::sqrt(sq[s] / (float)embd + 1e-6f));
                 }
             }
-            it.barrier();
+            sycl::group_barrier(it.get_group());
             // One pass over the depth blocks for all `nq` outputs: each state
             // element feeds every query from registers.  The per-query form read
             // every state element `nq` times (340 MB against 170 MB at nq=3,
@@ -852,7 +852,7 @@ void ink_ctrl_fused_launch(sycl::queue & q, const float * cur0, const float * cu
                 gate[d] = cc[d] * f;
                 gate[E + d] = m[d] * f;
             }
-            it.barrier();
+            sycl::group_barrier(it.get_group());
             const float * dw = c == 0 ? d0 : (c == 1 ? d1 : (c == 2 ? d2 : d3));
             // down: R ranks x 4 ways each over the 2E dot.  Groups of four
             // consecutive threads share a rank, so the four partials reduce
@@ -869,13 +869,13 @@ void ink_ctrl_fused_launch(sycl::queue & q, const float * cur0, const float * cu
                     a += wr[k] * gate[k];
                 }
                 part[(size_t)r * 4 + w] = a;
-                it.barrier();
+                sycl::group_barrier(it.get_group());
                 if (w == 0) {
                     gs[r] = part[(size_t)r * 4] + part[(size_t)r * 4 + 1] + part[(size_t)r * 4 + 2] +
                             part[(size_t)r * 4 + 3];
                 }
             }
-            it.barrier();
+            sycl::group_barrier(it.get_group());
             const float * gw = c == 0 ? gn0 : (c == 1 ? gn1 : (c == 2 ? gn2 : gn3));
             const float * fw = c == 0 ? fg0 : (c == 1 ? fg1 : (c == 2 ? fg2 : fg3));
             for (int d = tid; d < E; d += 256) {
@@ -922,7 +922,7 @@ void ink_mix_row_launch(sycl::queue & q, const float * blocks, int n_blocks, con
         h.parallel_for(nd_range<1>(256, 256), [=](nd_item<1> it) {
             const int tid = (int)it.get_local_id(0);
             auto grp = it.get_group();
-            float * sq = sc.get_pointer();
+            float * sq = sc.get_multi_ptr<sycl::access::decorated::no>().get();
             float * wq = sq + 16;
             float ss = 0.f, dt = 0.f;
             for (int s = 0; s < S; s++) {
@@ -941,7 +941,7 @@ void ink_mix_row_launch(sycl::queue & q, const float * blocks, int n_blocks, con
                     sq[s] = a0;
                     wq[s] = a1;
                 }
-                it.barrier();
+                sycl::group_barrier(it.get_group());
             }
             const float rs = 1.f / sycl::sqrt((float)embd);
             float mx = -1e30f;
@@ -960,7 +960,7 @@ void ink_mix_row_launch(sycl::queue & q, const float * blocks, int n_blocks, con
             for (int s = 0; s < S; s++) {
                 wq[s] *= inv * (1.f / sycl::sqrt(sq[s] / (float)embd + 1e-6f));
             }
-            it.barrier();
+            sycl::group_barrier(it.get_group());
             for (int d = tid; d < embd; d += 256) {
                 float v = 0.f;
                 for (int s = 0; s < S; s++) {

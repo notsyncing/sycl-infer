@@ -94,7 +94,7 @@ cc -std=c11 main.c \
   -o my_app
 
 # 动态库：让 loader 找到 libsycl_infer 及其依赖
-export LD_LIBRARY_PATH=/opt/sycl-infer/lib:/opt/intel/oneapi/2026.2/lib:$LD_LIBRARY_PATH
+export LD_LIBRARY_PATH=/opt/sycl-infer/lib:/opt/intel/oneapi/2026.3/lib:$LD_LIBRARY_PATH
 ```
 
 生产环境不要依赖 `LD_LIBRARY_PATH`：把库和 oneAPI runtime 放到 `RUNPATH` 里，

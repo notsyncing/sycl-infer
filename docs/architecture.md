@@ -7,7 +7,7 @@
 
 ## 1. 目标与设计原则
 
-`sycl-infer` 是一个从零实现的 C++17 + SYCL 的 LLM 推理引擎，面向 Intel GPU 上的量化 GGUF 模型。
+`sycl-infer` 是一个从零实现的 C++23 + SYCL 的 LLM 推理引擎，面向 Intel GPU 上的量化 GGUF 模型。
 开发与验证的参考模型是 **Qwen3.5-0.8B Q4_K_M**（Intel Iris Xe-LP），但引擎本身不绑定具体模型。
 
 核心设计原则：

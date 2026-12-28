@@ -21,7 +21,7 @@ namespace si {
 class prefill_progress {
 public:
     prefill_progress(int n, bool enabled)
-        : total_(n), on_(enabled && n >= 64), next_mark_(0), printed_(-1) {
+        : total_(n), next_mark_(0), printed_(-1), on_(enabled && n >= 64) {
         step_ = (n + 31) / 32;
         if (step_ < 1) {
             step_ = 1;

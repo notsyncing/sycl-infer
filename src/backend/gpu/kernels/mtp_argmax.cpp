@@ -109,12 +109,12 @@ void mtp_gather_launch(queue & q, const int32_t * ids, int cap, const int8_t * w
                 }
             }
             sv[lid] = acc;
-            it.barrier(access::fence_space::local_space);
+            sycl::group_barrier(it.get_group());
             for (int s = WG / 2; s > 0; s >>= 1) {
                 if (lid < s) {
                     sv[lid] += sv[lid + s];
                 }
-                it.barrier(access::fence_space::local_space);
+                sycl::group_barrier(it.get_group());
             }
             if (lid == 0) {
                 vals[c] = (id >= 0 && id < N) ? sv[0] : -std::numeric_limits<float>::infinity();
@@ -147,7 +147,7 @@ void mtp_gather_argmax_launch(queue & q, const float * vals, const int32_t * ids
             }
             sv[lid] = best;
             si[lid] = bid;
-            it.barrier(access::fence_space::local_space);
+            sycl::group_barrier(it.get_group());
             for (int s = WG / 2; s > 0; s >>= 1) {
                 if (lid < s) {
                     const float ov = sv[lid + s];
@@ -157,7 +157,7 @@ void mtp_gather_argmax_launch(queue & q, const float * vals, const int32_t * ids
                         si[lid] = oi;
                     }
                 }
-                it.barrier(access::fence_space::local_space);
+                sycl::group_barrier(it.get_group());
             }
             if (lid == 0) {
                 out_id[0] = si[0];
@@ -206,7 +206,7 @@ static void mtp_argmax_one_impl(queue & q, const float * logits, int n, int32_t 
             }
             sv[lid] = best;
             si[lid] = bidx;
-            it.barrier(access::fence_space::local_space);
+            sycl::group_barrier(it.get_group());
             for (int s = WG / 2; s > 0; s >>= 1) {
                 if (lid < s) {
                     const float ov = sv[lid + s];
@@ -216,7 +216,7 @@ static void mtp_argmax_one_impl(queue & q, const float * logits, int n, int32_t 
                         si[lid] = oi;
                     }
                 }
-                it.barrier(access::fence_space::local_space);
+                sycl::group_barrier(it.get_group());
             }
             if (lid == 0) {
                 out_idx[0] = si[0];
@@ -250,7 +250,7 @@ static void mtp_argmax_impl(queue & q, const float * logits, int n, int32_t * ou
             }
             sv[lid] = best;
             si[lid] = bidx;
-            it.barrier(access::fence_space::local_space);
+            sycl::group_barrier(it.get_group());
             for (int s = WG / 2; s > 0; s >>= 1) {
                 if (lid < s) {
                     const float ov = sv[lid + s];
@@ -261,7 +261,7 @@ static void mtp_argmax_impl(queue & q, const float * logits, int n, int32_t * ou
                         si[lid] = oi;
                     }
                 }
-                it.barrier(access::fence_space::local_space);
+                sycl::group_barrier(it.get_group());
             }
             if (lid == 0) {
                 out_idx[r] = si[0];

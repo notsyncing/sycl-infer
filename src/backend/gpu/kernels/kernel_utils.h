@@ -13,6 +13,7 @@
 #include <type_traits>
 
 #include <sycl/sycl.hpp> // IWYU pragma: keep
+#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 
 #include "dp4a.h" // IWYU pragma: keep (re-exported for the dp4a GEMV/GEMM TUs)
 #include "kernels.h"
@@ -20,6 +21,16 @@
 #include "w8.h"
 
 namespace si {
+
+template <typename Fn, unsigned Grf = 256>
+struct grf_kernel_sg32 : Fn {
+    explicit grf_kernel_sg32(const Fn & fn) : Fn(fn) {}
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<Grf>,
+            sycl::ext::oneapi::experimental::sub_group_size<32>};
+    }
+};
 namespace kd {
 
 using namespace sycl;
@@ -271,7 +282,7 @@ template <uint32_t TYPE> inline void dequant_sb_lane_typed(const char * sb, int 
             const float d = fast_h2f(b->d), dm = fast_h2f(b->dmin);
             const uint32_t q0 = (uint32_t)b->qs[lane] | ((uint32_t)b->qs[32 + lane] << 8) |
                                 ((uint32_t)b->qs[64 + lane] << 16) | ((uint32_t)b->qs[96 + lane] << 24);
-            const uint32_t sc0 = b->scales[0], sc1 = b->scales[4], sc2 = b->scales[8], sc3 = b->scales[12];
+            const uint32_t sc0 = b->scales[0], sc1 = b->scales[4], sc2 = b->scales[8], sc3 = b->qs[0];
             const float one = (float)((q0 ^ sc0 ^ sc1 ^ sc2 ^ sc3 ^ (uint32_t)(d + dm)) & 1u);
 #pragma unroll
             for (int i = 0; i < 8; i++) {
@@ -283,7 +294,7 @@ template <uint32_t TYPE> inline void dequant_sb_lane_typed(const char * sb, int 
             const float d = fast_h2f(b->d), dm = fast_h2f(b->dmin);
             const uint32_t q0 = (uint32_t)b->qs[lane] | ((uint32_t)b->qs[32 + lane] << 8) |
                                 ((uint32_t)b->qs[64 + lane] << 16) | ((uint32_t)b->qs[96 + lane] << 24);
-            const uint32_t sc0 = b->scales[0], sc1 = b->scales[4], sc2 = b->scales[8], sc3 = b->scales[12];
+            const uint32_t sc0 = b->scales[0], sc1 = b->scales[4], sc2 = b->scales[8], sc3 = b->qh[0];
             const uint32_t qh = b->qh[lane];
             const float one = (float)((q0 ^ qh ^ sc0 ^ sc1 ^ sc2 ^ sc3 ^ (uint32_t)(d + dm)) & 1u);
 #pragma unroll

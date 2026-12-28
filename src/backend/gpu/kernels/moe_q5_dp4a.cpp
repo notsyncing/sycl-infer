@@ -124,7 +124,7 @@ void moe_q5_dp4a_impl(queue & q, const char * bank, size_t slot_stride, const in
                     S->rows[BM + tid] = pr;
                     S->rows[tid] = (pr >= 0) ? ((top_k > 0) ? (pr / top_k) : pr) : -1;
                 }
-                it.barrier(access::fence_space::local_space);
+                sycl::group_barrier(it.get_group());
 
                 float acc[TM][kTN];
 #pragma unroll
@@ -205,7 +205,7 @@ void moe_q5_dp4a_impl(queue & q, const char * bank, size_t slot_stride, const in
                             S->xsum[tid] = 0.f;
                         }
                     }
-                    it.barrier(access::fence_space::local_space);
+                    sycl::group_barrier(it.get_group());
 
                     // A lane whose whole TM-row group is padding writes no
                     // output; skip its dp4a/fma chain (barriers stay uniform).
@@ -258,7 +258,7 @@ void moe_q5_dp4a_impl(queue & q, const char * bank, size_t slot_stride, const in
                             acc[i][c] = sycl::fma(sa, stv[c] * (float)dot[i][c] + ofv[c] * xr, acc[i][c]);
                     }
                     }
-                    it.barrier(access::fence_space::local_space);
+                    sycl::group_barrier(it.get_group());
                 }
 
                 // Epilogue: pair rows, optional silu(gate)*acc.
@@ -279,7 +279,7 @@ void moe_q5_dp4a_impl(queue & q, const char * bank, size_t slot_stride, const in
                     }
                 }
                 if ((pt + 1) * BM < np) {
-                    it.barrier(access::fence_space::local_space);
+                    sycl::group_barrier(it.get_group());
                 }
             }
         });

@@ -631,7 +631,7 @@ static void gdn_pf_l16_kernel(queue & q, const float * conv_out, const float * a
                         }
                     }
                 }
-                it.barrier(sycl::access::fence_space::local_space);
+                sycl::group_barrier(it.get_group());
                 if (tcnt == TB) {
                     for (int bi = 0; bi < TB; bi++) {
                         step(t0 + bi, bi);
@@ -642,7 +642,7 @@ static void gdn_pf_l16_kernel(queue & q, const float * conv_out, const float * a
                     }
                 }
                 if (tb + 1 < nblk) {
-                    it.barrier(sycl::access::fence_space::local_space);
+                    sycl::group_barrier(it.get_group());
                 }
             }
             if (!info->mtp_dry) {
@@ -747,7 +747,7 @@ static void gdn_f4_shared_kernel(queue & q, const float * conv_out, const float 
                         *reinterpret_cast<float4 *>(&qk[dst + head_dim + 4 * w]) = v;
                     }
                 }
-                it.barrier(sycl::access::fence_space::local_space);
+                sycl::group_barrier(it.get_group());
                 for (int bi = 0; bi < tcnt; bi++) {
                 const int t = t0 + bi;
                 const int qbase = bi * (2 * head_dim);
@@ -820,7 +820,7 @@ static void gdn_f4_shared_kernel(queue & q, const float * conv_out, const float 
                 }
                 }
                 if (tb + 1 < nblk) {
-                    it.barrier(sycl::access::fence_space::local_space);
+                    sycl::group_barrier(it.get_group());
                 }
             }
             if (!info->mtp_dry) {
@@ -927,7 +927,7 @@ static void gdn_head_kernel(queue & q, const float * qkv_raw, float * conv_state
             const int pbase = info->pos[rr];
             for (int t = 0; t < n_real; t++) {
                 // stage this token's q/k (and alpha/beta) once per work-group
-                it.barrier();
+                sycl::group_barrier(it.get_group());
 #pragma unroll 1
                 for (int i = lid; i < 2 * head_dim; i += wg) {
                     const size_t src = (size_t)(rr * tpb + t) * conv_dim + qk_head * head_dim
@@ -938,7 +938,7 @@ static void gdn_head_kernel(queue & q, const float * qkv_raw, float * conv_state
                     sh[2 * head_dim] = alpha[(size_t)(rr * tpb + t) * n_heads + head];
                     sh[2 * head_dim + 1] = beta[(size_t)(rr * tpb + t) * n_heads + head];
                 }
-                it.barrier();
+                sycl::group_barrier(it.get_group());
                 const float bt = sigmoid_f(sh[2 * head_dim + 1]);
                 const float sp = sycl::log(1.0f + sycl::exp(sh[2 * head_dim] + dtb));
                 const float gmul = sycl::exp(A * sp);
@@ -1007,7 +1007,7 @@ static void gdn_head_kernel(queue & q, const float * qkv_raw, float * conv_state
             // gated norm: one warp per token of this head, exactly the
             // gated_norm_launch body (32 lanes x head_dim/32 values).
             if (fuse_gated) {
-                it.barrier();
+                sycl::group_barrier(it.get_group());
                 for (int t = wid; t < n_real; t += col_groups) {
                     const int row = rr * tpb + t;
                     const float * a = attn_out + (size_t)row * n_heads * head_dim + head * head_dim;
@@ -1142,7 +1142,7 @@ static void gdn_conv_wg4_kernel(queue & q, const float * qkv_raw, float * conv_s
             float v = silu_f(acc);
             if (grp < n_norm_groups) {
                 vals[k * 32 + lane] = v;
-                it.barrier(sycl::access::fence_space::local_space);
+                sycl::group_barrier(it.get_group());
                 if (k == 0) {
                     const float v0 = vals[0 * 32 + lane];
                     const float v1 = vals[1 * 32 + lane];
@@ -1156,7 +1156,7 @@ static void gdn_conv_wg4_kernel(queue & q, const float * qkv_raw, float * conv_s
                         invs[0] = 1.0f / sycl::fmax(sycl::sqrt(ss), eps);
                     }
                 }
-                it.barrier(sycl::access::fence_space::local_space);
+                sycl::group_barrier(it.get_group());
                 v *= invs[0];
             }
             if (pre_heads > 0 && grp >= n_norm_groups && grp < n_norm_groups + pre_heads && k == 0 && lane == 0) {
@@ -1879,7 +1879,7 @@ static void gdn_dpas_prep(sycl::queue & q, const float * conv_out, const float *
                 Kt[d * STR + tok] = kv;
                 Qt[d * STR + tok] = qv;
             }
-            it.barrier(sycl::access::fence_space::local_space);
+            sycl::group_barrier(it.get_group());
             // Lower-triangle DK/DQ dots (warps 2..18) overlap with both value
             // heads' parallel log-decay scans and scalar meta planes (warps 0/1).
             const sub_group sgg = it.get_sub_group();
@@ -1941,7 +1941,7 @@ static void gdn_dpas_prep(sycl::queue & q, const float * conv_out, const float *
                     DQ[t * C + j] = sq;
                 }
             }
-            it.barrier(sycl::access::fence_space::local_space);
+            sycl::group_barrier(it.get_group());
             sycl::half * b1h = reinterpret_cast<sycl::half *>(b1) + (size_t)qh * nch * (8 * 8 * 128)
                                + (size_t)ch * (8 * 8 * 128);
             sycl::half * b2h = reinterpret_cast<sycl::half *>(b2) + (size_t)qh * nch * (16 * 2 * 128)
@@ -1966,7 +1966,7 @@ static void gdn_dpas_prep(sycl::queue & q, const float * conv_out, const float *
                     L[t * C + j] = (j < t) ? bta[t] * ratio * DK[t * C + j] : 0.f;
                     M[t * C + j] = ratio * DQ[t * C + j];
                 }
-                it.barrier(sycl::access::fence_space::local_space);
+                sycl::group_barrier(it.get_group());
                 // Invert unit-lower L into a fully-defined LI.
                 {
                     const int j = warp;
@@ -1986,7 +1986,7 @@ static void gdn_dpas_prep(sycl::queue & q, const float * conv_out, const float *
                         LI[lane * C + j] = (lane == j) ? 1.f : 0.f;
                     }
                 }
-                it.barrier(sycl::access::fence_space::local_space);
+                sycl::group_barrier(it.get_group());
                 // Pack LM tiles for this head (LI full, M masked to the lower triangle).
                 sycl::half * lmh = reinterpret_cast<sycl::half *>(lm) + (size_t)hh * nch * (2 * 8 * 128)
                                    + (size_t)ch * (2 * 8 * 128);
@@ -2004,7 +2004,7 @@ static void gdn_dpas_prep(sycl::queue & q, const float * conv_out, const float *
                     }
                     gdn_store4_half(lmh + which * 1024 + tile * 128 + lane * 4, 0, vv[0], vv[1], vv[2], vv[3]);
                 }
-                it.barrier(sycl::access::fence_space::local_space);
+                sycl::group_barrier(it.get_group());
             }
             // Pack B1/B2 once per q/k head.
             for (int tile = warp; tile < 64; tile += 32) {
