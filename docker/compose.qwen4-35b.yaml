@@ -8,7 +8,7 @@
 #
 #   docker compose -f docker/compose.qwen4-35b.yaml up -d
 #
-# API: http://<host>:18080/v1   (no auth - keep it on a private network)
+# API: http://<host>:18080/v1 or http://<host>:8080/v1 (no auth - keep it on a private network)
 
 services:
   router:
@@ -16,7 +16,8 @@ services:
     container_name: sycl-infer-qwen4-35b
     restart: unless-stopped
     ports:
-      - "18080:8080"
+      - "8080:8080"   # standard OpenAI-compatible port used by Giraffe configs
+      - "18080:8080"  # documented host port
     devices:
       - "/dev/dri:/dev/dri"
     # Host group ids: 44 = video, 990 = render (the image has no `render`).

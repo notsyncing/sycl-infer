@@ -62,7 +62,10 @@
         // Host RAM tiers: the box has 247 GB, so these are generous on
         // purpose.  The router maps max_slots -> --max-slots; the per-slot
         // recurrent state (HC streams, GDN/conv) is the large non-weight
-        // allocation, and the qwen4exp scheduler decodes one row at a time.
+        // allocation.  4 slots let concurrent clients overlap (Giraffe's
+        // concurrency=4 checks need server-evidenced stream overlap) while the
+        // 1M-context hot expert bank still holds 251/256 slots per layer; more
+        // slots push the tighter card below that.
         "--engram-ram-mb", "65536",
         "--pc-ram-mb", "16384",
         "--pc-disk-mb", "65536"
@@ -80,7 +83,7 @@
         // Admission budget over the two cards (2 x 15360 MiB).
         "vram_budget_mb": 30720,
         "kv_cap_mb": 6144,
-        "max_slots": 1,
+        "max_slots": 4,
         "prefix_cache_vram_mb": 128,
         "prefix_cache_dir": "/var/lib/sycl-infer/pc/qwen4-35b"
       }
