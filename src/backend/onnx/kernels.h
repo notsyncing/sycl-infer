@@ -327,6 +327,12 @@ void gather_elements_launch(sycl::queue & q, const void * data, const void * idx
 enum pad_mode { kPadConstant = 0, kPadReflect = 1, kPadEdge = 2, kPadWrap = 3 };
 void pad_launch(sycl::queue & q, const float * x, float * y, int rank, const int64_t * in_shape,
                 const int64_t * out_shape, const int64_t * pad_begin, int mode, float fill);
+// Constant-mode fast path for rank 1..4: no per-element divisions; the last
+// axis is the fastest work-item dimension (coalesced), and rank 4 loops the
+// batch dimension inside each work-item so batched padding has the same grid.
+void pad_constant_fast_launch(sycl::queue & q, const float * x, float * y, int rank,
+                              const int64_t * in_shape, const int64_t * out_shape,
+                              const int64_t * pad_begin, float fill);
 
 // A gather along an axis with a list of indices.
 void gather_launch(sycl::queue & q, const float * x, const int64_t * idx, float * y,

@@ -7,11 +7,13 @@
 #include "ops.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <map>
 #include <stdexcept>
+#include <thread>
 
 #include "kernels.h"
 #include "conv_dnnl.h"
@@ -2529,9 +2531,35 @@ void exec_pad(op_ctx & c) {
         }
     }
     const int esz = (int)runtime_elem_size(x->dtype);
+    bool all_zero_pads = true;
+    for (int64_t d = 0; d < 2 * rank; ++d) {
+        if (pads[(size_t)d] != 0) {
+            all_zero_pads = false;
+            break;
+        }
+    }
+    if (all_zero_pads) {
+        if (x->dtype == onnxpb::FLOAT && x->dev && c.out[0]->dev) {
+            q_copy_dev(c.q, x->dev, c.out[0]->dev, n * 4);
+            c.out[0]->on_host = false;
+            return;
+        }
+        ensure_host(c.q, const_cast<tensor *>(x));
+        std::vector<uint8_t> raw(n * (size_t)esz, 0);
+        if (x->host.size() >= raw.size()) std::memcpy(raw.data(), x->host.data(), raw.size());
+        c.out[0]->host = std::move(raw);
+        c.out[0]->on_host = true;
+        return;
+    }
     if (x->dtype == onnxpb::FLOAT && rank <= 8 && rank > 0 && x->dev && c.out[0]->dev) {
-        pad_launch(c.q, (const float *)x->dev, (float *)c.out[0]->dev, (int)rank, x->shape.data(),
-                   out_shape.data(), pads.data(), mode, (float)fill_value);
+        if (mode == kPadConstant && rank <= 4) {
+            pad_constant_fast_launch(c.q, (const float *)x->dev, (float *)c.out[0]->dev,
+                                     (int)rank, x->shape.data(), out_shape.data(), pads.data(),
+                                     (float)fill_value);
+        } else {
+            pad_launch(c.q, (const float *)x->dev, (float *)c.out[0]->dev, (int)rank,
+                       x->shape.data(), out_shape.data(), pads.data(), mode, (float)fill_value);
+        }
         c.out[0]->on_host = false;
         return;
     }
@@ -2666,29 +2694,37 @@ bool size_nms(op_ctx & c, std::vector<std::vector<int64_t>> & out) {
     }
     std::vector<int64_t> selected;
     if (max_out > 0 && B > 0 && N > 0 && C > 0) {
-        for (int64_t b = 0; b < B; ++b) {
-            for (int64_t cl = 0; cl < C; ++cl) {
-                const float * sc = sv.data() + (size_t)((b * C + cl) * N);
-                std::vector<std::pair<float, int64_t>> cand;
-                cand.reserve((size_t)N);
-                for (int64_t i = 0; i < N; ++i) {
-                    if (has_thr && !(sc[i] > (float)score_thr)) continue;
-                    cand.push_back({sc[i], i});
-                }
-                if (cand.empty()) continue;
-                std::stable_sort(cand.begin(), cand.end(),
-                                 [](const std::pair<float, int64_t> & a,
-                                    const std::pair<float, int64_t> & b) {
-                                     return a.first > b.first;
-                                 });
-                std::vector<int64_t> kept;
-                kept.reserve((size_t)std::min<int64_t>(max_out, (int64_t)cand.size()));
-                for (const auto & pr : cand) {
-                    if ((int64_t)kept.size() >= max_out) break;
-                    const box & cb = corners[(size_t)(b * N + pr.second)];
-                    bool suppress = false;
+        const int64_t tasks = B * C;
+        std::vector<std::vector<int64_t>> task_selected((size_t)tasks);
+        const float score_f = (float)score_thr;
+        auto run_task = [&](int64_t task) {
+            const int64_t b = task / C;
+            const int64_t cl = task % C;
+            const float * sc = sv.data() + (size_t)((b * C + cl) * N);
+            std::vector<std::pair<float, int64_t>> cand;
+            cand.reserve((size_t)std::min<int64_t>(N, 1024));
+            for (int64_t i = 0; i < N; ++i) {
+                if (has_thr && !(sc[i] > score_f)) continue;
+                cand.push_back({sc[i], i});
+            }
+            if (cand.empty()) return;
+            std::stable_sort(cand.begin(), cand.end(),
+                             [](const std::pair<float, int64_t> & a,
+                                const std::pair<float, int64_t> & b) {
+                                 return a.first > b.first;
+                             });
+            std::vector<int64_t> kept;
+            kept.reserve((size_t)std::min<int64_t>(max_out, (int64_t)cand.size()));
+            std::vector<int64_t> & sel = task_selected[(size_t)task];
+            const bool no_suppress = iou_thr >= 1.0;
+            const size_t base = (size_t)(b * N);
+            for (const auto & pr : cand) {
+                if ((int64_t)kept.size() >= max_out) break;
+                const box & cb = corners[base + (size_t)pr.second];
+                bool suppress = false;
+                if (!no_suppress && !kept.empty()) {
                     for (int64_t kj : kept) {
-                        const box & kb = corners[(size_t)(b * N + kj)];
+                        const box & kb = corners[base + (size_t)kj];
                         const float ix1 = cb.x1 > kb.x1 ? cb.x1 : kb.x1;
                         const float iy1 = cb.y1 > kb.y1 ? cb.y1 : kb.y1;
                         const float ix2 = cb.x2 < kb.x2 ? cb.x2 : kb.x2;
@@ -2703,14 +2739,41 @@ bool size_nms(op_ctx & c, std::vector<std::vector<int64_t>> & out) {
                             break;
                         }
                     }
-                    if (suppress) continue;
-                    kept.push_back(pr.second);
-                    selected.push_back(b);
-                    selected.push_back(cl);
-                    selected.push_back(pr.second);
                 }
+                if (suppress) continue;
+                kept.push_back(pr.second);
+                sel.push_back(b);
+                sel.push_back(cl);
+                sel.push_back(pr.second);
             }
+        };
+        const int64_t score_elems = B * C * N;
+        int nthreads = 1;
+        if (tasks > 1 && score_elems >= 400000) {
+            const unsigned hc = std::thread::hardware_concurrency();
+            nthreads = (int)std::min<int64_t>({(int64_t)tasks, (int64_t)(hc ? hc : 4), 8});
         }
+        if (nthreads <= 1) {
+            for (int64_t task = 0; task < tasks; ++task) run_task(task);
+        } else {
+            std::atomic<int64_t> next{0};
+            std::vector<std::thread> threads;
+            threads.reserve((size_t)nthreads);
+            for (int t = 0; t < nthreads; ++t) {
+                threads.emplace_back([&] {
+                    for (;;) {
+                        const int64_t task = next.fetch_add(1);
+                        if (task >= tasks) break;
+                        run_task(task);
+                    }
+                });
+            }
+            for (auto & th : threads) th.join();
+        }
+        size_t total = 0;
+        for (const auto & v : task_selected) total += v.size();
+        selected.reserve(total);
+        for (const auto & v : task_selected) selected.insert(selected.end(), v.begin(), v.end());
     }
     const size_t rows = selected.size() / 3;
     std::vector<uint8_t> raw(selected.size() * 8, 0);

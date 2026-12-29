@@ -455,10 +455,15 @@ shape, so its size function performs the host-side selection and stores the
 selected indices in the output's host bytes; the execute step publishes those
 bytes.  It matches ONNX Runtime's per-batch/per-class score order, stable
 index tie-break, strict `IoU > threshold` suppression and `score > threshold`
-filter.  `Pad` and
-`GatherElements` use device kernels for float data (with host fallbacks for
-integer types), and `Expand` computes the right-aligned broadcast of the input
-shape with its target, not the target shape alone.
+filter.  `Pad` and `GatherElements` use device kernels for float data (with host
+fallbacks for integer types); the constant `Pad` fast path for ranks 1-4 is
+division-free, keeps the last axis as the coalesced work-item dimension and
+loops the leading batch axis inside each work-item (batched `[32,48,48,768]`
+padding is ~5x faster than the generic division kernel, and zero pads use a
+device copy).  The host `NonMaxSuppression` skips uploading host-resident
+inputs and parallelises the independent (batch, class) selections across
+host threads when the batch is large.  `Expand` computes the right-aligned
+broadcast of the input shape with its target, not the target shape alone.
 
 Two of them are the sub-graph operators, and they are where the
 sub-graph rules live:

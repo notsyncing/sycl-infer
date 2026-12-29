@@ -2052,7 +2052,11 @@ void executor::run(const std::vector<onnxwire::tensor> & inputs,
         }
         if (!mirror_chk_) {
             const std::string & ty = op.node->op_type;
-            if (ty == "Shape" || ty == "Range") {
+            if (ty == "Shape" || ty == "Range" || ty == "NonMaxSuppression") {
+                // NonMaxSuppression reads its boxes/scores on the host (the
+                // data-dependent output is selected there); uploading a
+                // host-resident input pair only to download it again in the
+                // size function was two bus trips per call.
                 host_inputs_only = true;
             } else if (ty == "Concat" || ty == "Slice" || ty == "Tile" || ty == "Expand" ||
                        ty == "Gather" || ty == "Split" || ty == "Transpose" ||

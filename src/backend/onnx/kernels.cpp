@@ -1463,6 +1463,110 @@ void pad_launch(sycl::queue & q, const float * x, float * y, int rank, const int
     });
 }
 
+void pad_constant_fast_launch(sycl::queue & q, const float * x, float * y, int rank,
+                              const int64_t * in_shape, const int64_t * out_shape,
+                              const int64_t * pad_begin, float fill) {
+    if (rank == 4) {
+        struct geom {
+            int64_t i0, i1, i2, i3, o0, o1, o2, o3, b0, b1, b2, b3;
+            float fill;
+        };
+        const geom g{in_shape[0], in_shape[1], in_shape[2], in_shape[3],
+                     out_shape[0], out_shape[1], out_shape[2], out_shape[3],
+                     pad_begin[0], pad_begin[1], pad_begin[2], pad_begin[3], fill};
+        const int64_t ob = g.o1 * g.o2 * g.o3;
+        const int64_t ib = g.i1 * g.i2 * g.i3;
+        const int64_t ot = g.o2 * g.o3;
+        const int64_t it = g.i2 * g.i3;
+        q.submit([&](sycl::handler & h) {
+            h.parallel_for(sycl::range<3>((size_t)g.o3, (size_t)g.o2, (size_t)g.o1),
+                           [=](sycl::item<3> item) {
+                               const int64_t c3 = (int64_t)item.get_id(0);
+                               const int64_t c2 = (int64_t)item.get_id(1);
+                               const int64_t c1 = (int64_t)item.get_id(2);
+                               const int64_t s1 = c1 - g.b1;
+                               const int64_t s2 = c2 - g.b2;
+                               const int64_t s3 = c3 - g.b3;
+                               const int64_t dst_tail = c1 * ot + c2 * g.o3 + c3;
+                               const bool bad = s1 < 0 || s1 >= g.i1 || s2 < 0 || s2 >= g.i2 ||
+                                                s3 < 0 || s3 >= g.i3;
+                               const int64_t src_tail = bad ? 0 : s1 * it + s2 * g.i3 + s3;
+                               if (bad) {
+                                   for (int64_t b = 0; b < g.o0; ++b) y[b * ob + dst_tail] = g.fill;
+                               } else {
+                                   for (int64_t b = 0; b < g.o0; ++b) {
+                                       const int64_t s0 = b - g.b0;
+                                       y[b * ob + dst_tail] =
+                                               (s0 < 0 || s0 >= g.i0)
+                                                       ? g.fill
+                                                       : x[s0 * ib + src_tail];
+                                   }
+                               }
+                           });
+        });
+        return;
+    }
+    if (rank == 3) {
+        struct geom {
+            int64_t i0, i1, i2, o0, o1, o2, b0, b1, b2;
+            float fill;
+        };
+        const geom g{in_shape[0], in_shape[1], in_shape[2],
+                     out_shape[0], out_shape[1], out_shape[2],
+                     pad_begin[0], pad_begin[1], pad_begin[2], fill};
+        const int64_t it = g.i1 * g.i2;
+        const int64_t ot = g.o1 * g.o2;
+        q.submit([&](sycl::handler & h) {
+            h.parallel_for(sycl::range<3>((size_t)g.o2, (size_t)g.o1, (size_t)g.o0),
+                           [=](sycl::item<3> item) {
+                               const int64_t c2 = (int64_t)item.get_id(0);
+                               const int64_t c1 = (int64_t)item.get_id(1);
+                               const int64_t c0 = (int64_t)item.get_id(2);
+                               const int64_t s0 = c0 - g.b0;
+                               const int64_t s1 = c1 - g.b1;
+                               const int64_t s2 = c2 - g.b2;
+                               const bool bad = s0 < 0 || s0 >= g.i0 || s1 < 0 || s1 >= g.i1 ||
+                                                s2 < 0 || s2 >= g.i2;
+                               const int64_t d = c0 * ot + c1 * g.o2 + c2;
+                               y[d] = bad ? g.fill : x[s0 * it + s1 * g.i2 + s2];
+                           });
+        });
+        return;
+    }
+    if (rank == 2) {
+        struct geom {
+            int64_t i0, i1, o0, o1, b0, b1;
+            float fill;
+        };
+        const geom g{in_shape[0], in_shape[1], out_shape[0], out_shape[1],
+                     pad_begin[0], pad_begin[1], fill};
+        q.submit([&](sycl::handler & h) {
+            h.parallel_for(sycl::range<2>((size_t)g.o1, (size_t)g.o0),
+                           [=](sycl::item<2> item) {
+                               const int64_t c1 = (int64_t)item.get_id(0);
+                               const int64_t c0 = (int64_t)item.get_id(1);
+                               const int64_t s0 = c0 - g.b0;
+                               const int64_t s1 = c1 - g.b1;
+                               const bool bad = s0 < 0 || s0 >= g.i0 || s1 < 0 || s1 >= g.i1;
+                               y[c0 * g.o1 + c1] = bad ? g.fill : x[s0 * g.i1 + s1];
+                           });
+        });
+        return;
+    }
+    if (rank == 1) {
+        const int64_t i0 = in_shape[0], o0 = out_shape[0], b0 = pad_begin[0];
+        q.submit([&](sycl::handler & h) {
+            h.parallel_for(sycl::range<1>((size_t)o0), [=](sycl::item<1> item) {
+                const int64_t c0 = (int64_t)item.get_id(0);
+                const int64_t s0 = c0 - b0;
+                y[c0] = (s0 < 0 || s0 >= i0) ? fill : x[s0];
+            });
+        });
+        return;
+    }
+    pad_launch(q, x, y, rank, in_shape, out_shape, pad_begin, kPadConstant, fill);
+}
+
 void gather_launch(sycl::queue & q, const float * x, const int64_t * idx, float * y, int64_t outer,
                    int64_t axis_dim, int64_t inner, int64_t n_idx) {
     const int64_t total = outer * n_idx * inner;
