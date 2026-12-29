@@ -141,6 +141,9 @@ exec_graph build_graph_from_graph(const onnxpb::graph_proto & graph, int64_t ops
         for (size_t i = 0; i < scope->tensors.size(); ++i) {
             scope_slot.emplace(scope->tensors[i].name, (int)i);
         }
+        for (const auto & kv : scope->alias_slots) {
+            scope_slot.emplace(kv.first, kv.second);
+        }
     }
     // The input of an operator: the value it reads is the subgraph's own if
     // the subgraph has it, and the *enclosing* graph's otherwise.
@@ -370,7 +373,7 @@ exec_graph build_graph_from_graph(const onnxpb::graph_proto & graph, int64_t ops
             n.op_type == "Equal" || n.op_type == "GreaterOrEqual" ||
             n.op_type == "LessOrEqual" || n.op_type == "And" || n.op_type == "Or" ||
             n.op_type == "Sign" || n.op_type == "Max" || n.op_type == "Min" ||
-            n.op_type == "Mod")) {
+            n.op_type == "Mod" || n.op_type == "Sin" || n.op_type == "Cos")) {
             op.kind = op_kind::elementwise;
         }
         // The activation fused into an elementwise operator's epilogue.
@@ -591,6 +594,18 @@ exec_graph build_graph_from_graph(const onnxpb::graph_proto & graph, int64_t ops
     for (size_t i = 0; i < values.size(); ++i) {
         g.tensors[i] = values[i].t;
         g.tensors[i].name = names[i];
+    }
+    // The names that the Identity/fusion alias map resolved away are still
+    // visible to a subgraph built later (the Loop body of the large formula
+    // recogniser reads a value through such a name), so record the slot each
+    // alias name resolves to for the subgraph's outer-scope lookup.
+    for (const auto & kv : alias) {
+        std::string name = kv.first;
+        for (int guard = 0; guard < 64 && alias.count(name); ++guard) name = alias[name];
+        auto it = slot.find(name);
+        if (it != slot.end() && (size_t)it->second < g.tensors.size()) {
+            g.alias_slots[kv.first] = it->second;
+        }
     }
     if (getenv("SI_ONNX_LOOPDBG")) {
         si::logf("[onnx] the builder: %s: %zu ops, %zu tensors\n", path.c_str(), g.ops.size(),

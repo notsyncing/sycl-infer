@@ -443,8 +443,22 @@ memory plan, the wire protocol, the HTTP service, and the operators
 family, `Identity`, `Shape`, `Reshape`, `Flatten`, `Transpose`, `Gather`,
 `Slice`, `TopK`, `ArgMax`, `Where`, `Squeeze`, `Unsqueeze`, `Cast`,
 `Clip`, `ConstantOfShape`, `Range`, `Split`, `Tile`, `Expand`, `Not`,
-`GridSample`, `GatherND`, `ScatterND`, `ScatterElements`, `Einsum`,
-`Mod`, `BatchNormalization`, `OneHot`, `Loop` and `If`.
+`GridSample`, `GatherElements`, `GatherND`, `ScatterND`, `ScatterElements`,
+`Einsum`, `Mod`, `Sin`, `Cos`, `Pad`, `NonMaxSuppression`,
+`BatchNormalization`, `OneHot`, `Loop` and `If`.
+
+A zero-sized output (a zero dimension in its shape, e.g. a cropped `Pad` or
+an empty `NonMaxSuppression`) is a real empty tensor: the executor keeps its
+count at zero, skips the producer, and publishes zero host bytes instead of
+coercing it to a scalar.  `NonMaxSuppression` has a data-dependent output
+shape, so its size function performs the host-side selection and stores the
+selected indices in the output's host bytes; the execute step publishes those
+bytes.  It matches ONNX Runtime's per-batch/per-class score order, stable
+index tie-break, strict `IoU > threshold` suppression and `score > threshold`
+filter.  `Pad` and
+`GatherElements` use device kernels for float data (with host fallbacks for
+integer types), and `Expand` computes the right-aligned broadcast of the input
+shape with its target, not the target shape alone.
 
 Two of them are the sub-graph operators, and they are where the
 sub-graph rules live:

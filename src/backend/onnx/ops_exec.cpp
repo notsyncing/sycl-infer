@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <stdexcept>
 
@@ -75,7 +76,9 @@ bool shape_resize(const op_ctx &, std::vector<std::vector<int64_t>> &);
 bool shape_reduce(const op_ctx &, std::vector<std::vector<int64_t>> &);
 bool shape_concat(const op_ctx &, std::vector<std::vector<int64_t>> &);
 bool shape_grid_sample(const op_ctx &, std::vector<std::vector<int64_t>> &);
+bool shape_gather_elements(const op_ctx &, std::vector<std::vector<int64_t>> &);
 bool shape_gather_nd(const op_ctx &, std::vector<std::vector<int64_t>> &);
+bool shape_pad(const op_ctx &, std::vector<std::vector<int64_t>> &);
 bool shape_scatter_nd(const op_ctx &, std::vector<std::vector<int64_t>> &);
 bool shape_scatter_elements(const op_ctx &, std::vector<std::vector<int64_t>> &);
 bool shape_constant_of_shape(const op_ctx &, std::vector<std::vector<int64_t>> &);
@@ -188,6 +191,8 @@ ew_op ew_from_name(const std::string & n) {
     if (n == "Max") return ew_op::max_;
     if (n == "Min") return ew_op::min_;
     if (n == "Mod") return ew_op::mod_;
+    if (n == "Sin") return ew_op::sin;
+    if (n == "Cos") return ew_op::cos;
     if (n == "none" || n.empty()) return ew_op::none;
     throw std::runtime_error("unknown elementwise operator " + n);
 }
@@ -311,6 +316,8 @@ float ew_host(ew_op op, float a, float b, const std::vector<float> & params) {
         if (b == 0.0f) return 0.0f;
         return a - b * std::floor(a / b);
     }
+    case ew_op::sin: return std::sin(a);
+    case ew_op::cos: return std::cos(a);
     default: break;
     }
     (void)params;
@@ -343,6 +350,8 @@ bool ew_host_ok(ew_op op) {
     case ew_op::max_:
     case ew_op::min_:
     case ew_op::mod_:
+    case ew_op::sin:
+    case ew_op::cos:
         return true;
     default:
         return false;
@@ -2223,10 +2232,58 @@ void exec_topk(op_ctx & c) {
     const int64_t cols = x->shape.empty() ? 0 : x->shape.back();
     if (cols <= 0) throw std::runtime_error("the TopK's input has no columns");
     const size_t rows = (size_t)(x->count / cols);
+    // The `largest` attribute: 0 picks the smallest k (the layout model's
+    // anchor selection), and picking the largest instead reorders every
+    // anchor - the boxes come out in the wrong places.
+    const bool largest = c.attr_i("largest", 1) != 0;
+    // An integer TopK (the layout model sorts the selected class ids with a
+    // largest=0 TopK on an int64 tensor) must compare integers, not read the
+    // int64 buffer as float32.  Its rows are small, so the sort is on the
+    // host and preserves the ascending-index tie order ONNX Runtime uses.
+    if (is_int(x)) {
+        ensure_host(c.q, const_cast<tensor *>(x));
+        const std::vector<int64_t> vals = host_i64(x);
+        const bool out32 = c.out[0]->dtype == onnxpb::INT32;
+        const size_t vesz = out32 ? 4 : 8;
+        const size_t nk = rows * (size_t)k;
+        std::vector<uint8_t> rawv(nk * vesz, 0), rawi(nk * 8, 0);
+        std::vector<int64_t> order((size_t)cols);
+        for (size_t r = 0; r < rows; ++r) {
+            for (int64_t j = 0; j < cols; ++j) order[(size_t)j] = j;
+            const int64_t base = (int64_t)(r * (size_t)cols);
+            std::partial_sort(order.begin(), order.begin() + (size_t)k, order.end(),
+                              [&](int64_t a, int64_t b) {
+                                  const int64_t va = base + a < (int64_t)vals.size() ? vals[(size_t)(base + a)] : 0;
+                                  const int64_t vb = base + b < (int64_t)vals.size() ? vals[(size_t)(base + b)] : 0;
+                                  if (va != vb) return largest ? va > vb : va < vb;
+                                  return a < b;
+                              });
+            for (int64_t j = 0; j < k; ++j) {
+                const int64_t oi = (int64_t)(r * (size_t)k + (size_t)j);
+                const int64_t id = order[(size_t)j];
+                const int64_t v = base + id < (int64_t)vals.size() ? vals[(size_t)(base + id)] : 0;
+                if (out32) {
+                    const int32_t w = (int32_t)v;
+                    std::memcpy(rawv.data() + (size_t)oi * 4, &w, 4);
+                } else {
+                    std::memcpy(rawv.data() + (size_t)oi * 8, &v, 8);
+                }
+                std::memcpy(rawi.data() + (size_t)oi * 8, &id, 8);
+            }
+        }
+        c.out[0]->host = std::move(rawv);
+        c.out[0]->on_host = true;
+        if (c.out.size() > 1) {
+            c.out[1]->host = std::move(rawi);
+            c.out[1]->on_host = true;
+            c.out[1]->count = nk;
+        }
+        return;
+    }
+    const size_t n = (size_t)(rows * k);
     // The values and the indices: the indices are int64, and they are
     // written by the kernel *on the device* (a host array would be freed
     // before the kernel runs).
-    const size_t n = (size_t)(rows * k);
     // The indices go straight into the output's device buffer.  The old form
     // wrote them into a workspace and downloaded the workspace here, and the
     // download waits for the whole (in-order) queue - so a 38 KB index array
@@ -2238,10 +2295,6 @@ void exec_topk(op_ctx & c) {
     // (a shape parameter, or an operator with no device path) materialises
     // it at its own point of use.
     if (!c.out[1]->dev) throw std::runtime_error("the top-k has no device buffer for its indices");
-    // The `largest` attribute: 0 picks the smallest k (the layout model's
-    // anchor selection), and picking the largest instead reorders every
-    // anchor - the boxes come out in the wrong places.
-    const bool largest = c.attr_i("largest", 1) != 0;
     topk_launch(c.q, (const float *)x->dev, (float *)c.out[0]->dev, (int64_t *)c.out[1]->dev,
                 rows, cols, (int)k, largest);
     c.out[1]->count = n;
@@ -2363,6 +2416,329 @@ void exec_copy(op_ctx & c) {
     if (copy_i64(c)) return;
     if (copy_host_small(c)) return;
     q_copy_dev(c.q, (const float *)c.in[0]->dev, (float *)c.out[0]->dev, c.in[0]->count * 4);
+}
+
+// GatherElements: for every output coordinate, read the input at the same
+// coordinate with the axis position replaced by the index value.
+void exec_gather_elements(op_ctx & c) {
+    const tensor * data = c.in[0];
+    const tensor * idx = c.in[1];
+    const int64_t rank = (int64_t)data->shape.size();
+    int64_t axis = c.attr_i("axis", 0);
+    if (axis < 0) axis += rank;
+    if (axis < 0 || axis >= rank) axis = 0;
+    const size_t n = c.out[0]->count;
+    if (n == 0) return;
+    const int dsz = (int)runtime_elem_size(data->dtype);
+    const int isz = (int)runtime_elem_size(idx->dtype);
+    if (rank > 0 && rank <= 8 && n > 0 && data->dev && idx->dev && c.out[0]->dev &&
+        (dsz == 4 || dsz == 8) && (isz == 4 || isz == 8)) {
+        std::vector<int64_t> ds((size_t)rank), is((size_t)rank);
+        for (size_t d = 0; d < (size_t)rank; ++d) {
+            ds[d] = data->shape[d];
+            is[d] = idx->shape.size() > d ? idx->shape[d] : 1;
+        }
+        gather_elements_launch(c.q, data->dev, idx->dev, c.out[0]->dev, dsz, isz, (int)rank,
+                               ds.data(), is.data(), axis, (int64_t)n);
+        c.out[0]->on_host = false;
+        return;
+    }
+    // Host fallback for unusual ranks or widths.
+    ensure_host(c.q, const_cast<tensor *>(data));
+    ensure_host(c.q, const_cast<tensor *>(idx));
+    const std::vector<int64_t> ids = host_i64(idx);
+    std::vector<uint8_t> raw(n * (size_t)dsz, 0);
+    std::vector<int64_t> ds((size_t)rank), stride((size_t)rank, 1);
+    for (size_t d = 0; d < (size_t)rank; ++d) ds[d] = data->shape[d] > 0 ? data->shape[d] : 1;
+    for (int64_t d = rank - 2; d >= 0; --d) stride[(size_t)d] = stride[(size_t)d + 1] * ds[(size_t)d + 1];
+    const std::vector<int64_t> & os = idx->shape;
+    for (size_t o = 0; o < n; ++o) {
+        int64_t rem = (int64_t)o, off = 0;
+        bool bad = false;
+        for (int64_t d = rank - 1; d >= 0; --d) {
+            const int64_t dim = os[(size_t)d] > 0 ? os[(size_t)d] : 1;
+            const int64_t co = rem % dim;
+            rem /= dim;
+            if (d == axis) {
+                int64_t pick = o < ids.size() ? ids[o] : 0;
+                if (pick < 0) pick += ds[(size_t)d];
+                if (pick < 0 || pick >= ds[(size_t)d]) {
+                    bad = true;
+                    break;
+                }
+                off += pick * stride[(size_t)d];
+            } else {
+                if (co < 0 || co >= ds[(size_t)d]) {
+                    bad = true;
+                    break;
+                }
+                off += co * stride[(size_t)d];
+            }
+        }
+        if (!bad && off >= 0 && (size_t)off < data->count && (size_t)off * dsz < data->host.size()) {
+            std::memcpy(raw.data() + o * dsz, data->host.data() + (size_t)off * dsz, dsz);
+        }
+    }
+    c.out[0]->host = raw;
+    c.out[0]->on_host = true;
+}
+
+// A mode name from the Pad operator's attribute.
+int pad_mode_from_name(const std::string & m) {
+    if (m.empty() || m == "constant") return kPadConstant;
+    if (m == "reflect") return kPadReflect;
+    if (m == "edge") return kPadEdge;
+    if (m == "wrap") return kPadWrap;
+    throw std::runtime_error("the Pad's mode " + m + " is not implemented");
+}
+
+void exec_pad(op_ctx & c) {
+    const tensor * x = c.in[0];
+    const int64_t rank = (int64_t)x->shape.size();
+    std::vector<int64_t> pads;
+    if (c.in.size() > 1 && is_int(c.in[1])) pads = read_i64(c.in[1]);
+    if (pads.empty()) pads = c.attr_ints("pads");
+    if ((int64_t)pads.size() != 2 * rank) {
+        throw std::runtime_error("the Pad's pads do not match its input rank");
+    }
+    const int mode = pad_mode_from_name(c.attr_s("mode"));
+    double fill_value = 0.0;
+    if (c.in.size() > 2 && c.in[2]) {
+        ensure_host(c.q, const_cast<tensor *>(c.in[2]));
+        const std::vector<double> v = host_values_any(c.q, c.in[2]);
+        if (!v.empty()) fill_value = v[0];
+    } else {
+        const std::vector<float> v = c.attr_floats("value");
+        if (!v.empty()) fill_value = v[0];
+    }
+    const size_t n = c.out[0]->count;
+    if (n == 0) return;
+    std::vector<int64_t> out_shape((size_t)rank);
+    for (int64_t d = 0; d < rank; ++d) {
+        const int64_t dim = x->shape[(size_t)d] + pads[(size_t)d] + pads[(size_t)(rank + d)];
+        out_shape[(size_t)d] = dim > 0 ? dim : 0;
+    }
+    if (rank == 0) {
+        if (x->dtype == onnxpb::FLOAT) {
+            const int esz = 4;
+            ensure_host(c.q, const_cast<tensor *>(x));
+            c.out[0]->host.assign(n * esz, 0);
+            if (x->host.size() >= (size_t)esz) std::memcpy(c.out[0]->host.data(), x->host.data(), esz);
+            c.out[0]->on_host = true;
+            return;
+        }
+    }
+    const int esz = (int)runtime_elem_size(x->dtype);
+    if (x->dtype == onnxpb::FLOAT && rank <= 8 && rank > 0 && x->dev && c.out[0]->dev) {
+        pad_launch(c.q, (const float *)x->dev, (float *)c.out[0]->dev, (int)rank, x->shape.data(),
+                   out_shape.data(), pads.data(), mode, (float)fill_value);
+        c.out[0]->on_host = false;
+        return;
+    }
+    // Host path for integer/other types and for unusual ranks.
+    ensure_host(c.q, const_cast<tensor *>(x));
+    std::vector<uint8_t> raw(n * (size_t)esz, 0);
+    uint8_t fill_bytes[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    if (x->dtype == onnxpb::FLOAT) {
+        const float f = (float)fill_value;
+        std::memcpy(fill_bytes, &f, 4);
+    } else if (x->dtype == onnxpb::DOUBLE) {
+        std::memcpy(fill_bytes, &fill_value, 8);
+    } else if (x->dtype == onnxpb::INT64) {
+        const int64_t v = (int64_t)fill_value;
+        std::memcpy(fill_bytes, &v, 8);
+    } else if (x->dtype == onnxpb::INT32) {
+        const int32_t v = (int32_t)fill_value;
+        std::memcpy(fill_bytes, &v, 4);
+    }
+    std::vector<int64_t> stride((size_t)rank, 1);
+    std::vector<int64_t> ishape((size_t)rank);
+    for (int64_t d = 0; d < rank; ++d) ishape[(size_t)d] = x->shape[(size_t)d] > 0 ? x->shape[(size_t)d] : 1;
+    for (int64_t d = rank - 2; d >= 0; --d) stride[(size_t)d] = stride[(size_t)d + 1] * ishape[(size_t)d + 1];
+    for (size_t o = 0; o < n; ++o) {
+        int64_t rem = (int64_t)o, off = 0;
+        bool pad = false;
+        for (int64_t d = rank - 1; d >= 0; --d) {
+            const int64_t oc = out_shape[(size_t)d] > 0 ? (int64_t)(rem % out_shape[(size_t)d]) : 0;
+            if (out_shape[(size_t)d] > 0) rem /= out_shape[(size_t)d];
+            int64_t sc = oc - pads[(size_t)d];
+            const int64_t dim = ishape[(size_t)d];
+            if (sc < 0 || sc >= dim) {
+                if (mode == kPadConstant) {
+                    pad = true;
+                    break;
+                } else if (mode == kPadEdge) {
+                    sc = sc < 0 ? 0 : dim - 1;
+                } else if (mode == kPadWrap) {
+                    sc %= dim;
+                    if (sc < 0) sc += dim;
+                } else {
+                    if (dim <= 1) sc = 0;
+                    else {
+                        const int64_t period = 2 * (dim - 1);
+                        sc %= period;
+                        if (sc < 0) sc += period;
+                        if (sc >= dim) sc = period - sc;
+                    }
+                }
+            }
+            off += sc * stride[(size_t)d];
+        }
+        if (pad) {
+            std::memcpy(raw.data() + o * (size_t)esz, fill_bytes, (size_t)esz);
+        } else if (off >= 0 && (size_t)off < x->count && (size_t)off * (size_t)esz < x->host.size()) {
+            std::memcpy(raw.data() + o * (size_t)esz, x->host.data() + (size_t)off * (size_t)esz,
+                        (size_t)esz);
+        }
+    }
+    c.out[0]->host = raw;
+    c.out[0]->on_host = true;
+}
+
+bool shape_nms(const op_ctx &, std::vector<std::vector<int64_t>> &) { return false; }
+
+// Expands a scalar from an optional NMS input, materialising a device value
+// if necessary.
+double nms_scalar(op_ctx & c, size_t pos, double def, bool & present) {
+    present = false;
+    if (pos >= c.in.size() || !c.in[pos]) return def;
+    present = true;
+    ensure_host(c.q, const_cast<tensor *>(c.in[pos]));
+    const std::vector<double> v = host_values_any(c.q, c.in[pos]);
+    return v.empty() ? def : v[0];
+}
+
+// The NonMaxSuppression's data-dependent output.  The selection is done on
+// the host and its result is stored in the output's host bytes; the executor
+// allocates and plans from the shape computed here, and exec_nms only
+// publishes the already-computed bytes.
+bool size_nms(op_ctx & c, std::vector<std::vector<int64_t>> & out) {
+    if (c.out.empty()) return false;
+    if (c.in.size() < 2 || !c.in[0] || !c.in[1]) return false;
+    const tensor * boxes = c.in[0];
+    const tensor * scores = c.in[1];
+    if (boxes->shape.size() != 3 || scores->shape.size() != 3) {
+        throw std::runtime_error("the NonMaxSuppression expects 3-D boxes and scores");
+    }
+    const int64_t B = boxes->shape[0];
+    const int64_t N = boxes->shape[1];
+    const int64_t C = scores->shape[1];
+    if (scores->shape[0] != B || scores->shape[2] != N) {
+        throw std::runtime_error("the NonMaxSuppression's boxes and scores dimensions disagree");
+    }
+    bool has_max = false, has_iou = false, has_thr = false;
+    const int64_t max_out = (int64_t)nms_scalar(c, 2, 0.0, has_max);
+    const double iou_thr = nms_scalar(c, 3, 0.0, has_iou);
+    (void)has_max;
+    (void)has_iou;
+    const double score_thr = nms_scalar(c, 4, -std::numeric_limits<double>::infinity(), has_thr);
+    const int center_point_box = (int)c.attr_i("center_point_box", 0);
+
+    std::vector<float> bv = read_host_floats(c.q, boxes);
+    std::vector<float> sv = read_host_floats(c.q, scores);
+    if ((int64_t)bv.size() < B * N * 4 || (int64_t)sv.size() < B * C * N) {
+        throw std::runtime_error("the NonMaxSuppression's inputs are truncated");
+    }
+    struct box {
+        float x1, y1, x2, y2, area;
+    };
+    std::vector<box> corners((size_t)(B * N));
+    for (int64_t b = 0; b < B; ++b) {
+        for (int64_t i = 0; i < N; ++i) {
+            const size_t p = (size_t)((b * N + i) * 4);
+            const float v0 = bv[p + 0], v1 = bv[p + 1], v2 = bv[p + 2], v3 = bv[p + 3];
+            float x1, y1, x2, y2;
+            if (center_point_box == 1) {
+                x1 = v0 - v2 * 0.5f;
+                x2 = v0 + v2 * 0.5f;
+                y1 = v1 - v3 * 0.5f;
+                y2 = v1 + v3 * 0.5f;
+            } else {
+                x1 = v0;
+                x2 = v2;
+                y1 = v1;
+                y2 = v3;
+            }
+            if (x1 > x2) std::swap(x1, x2);
+            if (y1 > y2) std::swap(y1, y2);
+            corners[(size_t)(b * N + i)] = {x1, y1, x2, y2, (x2 - x1) * (y2 - y1)};
+        }
+    }
+    std::vector<int64_t> selected;
+    if (max_out > 0 && B > 0 && N > 0 && C > 0) {
+        for (int64_t b = 0; b < B; ++b) {
+            for (int64_t cl = 0; cl < C; ++cl) {
+                const float * sc = sv.data() + (size_t)((b * C + cl) * N);
+                std::vector<std::pair<float, int64_t>> cand;
+                cand.reserve((size_t)N);
+                for (int64_t i = 0; i < N; ++i) {
+                    if (has_thr && !(sc[i] > (float)score_thr)) continue;
+                    cand.push_back({sc[i], i});
+                }
+                if (cand.empty()) continue;
+                std::stable_sort(cand.begin(), cand.end(),
+                                 [](const std::pair<float, int64_t> & a,
+                                    const std::pair<float, int64_t> & b) {
+                                     return a.first > b.first;
+                                 });
+                std::vector<int64_t> kept;
+                kept.reserve((size_t)std::min<int64_t>(max_out, (int64_t)cand.size()));
+                for (const auto & pr : cand) {
+                    if ((int64_t)kept.size() >= max_out) break;
+                    const box & cb = corners[(size_t)(b * N + pr.second)];
+                    bool suppress = false;
+                    for (int64_t kj : kept) {
+                        const box & kb = corners[(size_t)(b * N + kj)];
+                        const float ix1 = cb.x1 > kb.x1 ? cb.x1 : kb.x1;
+                        const float iy1 = cb.y1 > kb.y1 ? cb.y1 : kb.y1;
+                        const float ix2 = cb.x2 < kb.x2 ? cb.x2 : kb.x2;
+                        const float iy2 = cb.y2 < kb.y2 ? cb.y2 : kb.y2;
+                        const float iw = ix2 > ix1 ? ix2 - ix1 : 0.0f;
+                        const float ih = iy2 > iy1 ? iy2 - iy1 : 0.0f;
+                        const float inter = iw * ih;
+                        const float uni = cb.area + kb.area - inter;
+                        const double iou = uni > 0.0f ? (double)inter / (double)uni : 0.0;
+                        if (iou > iou_thr) {
+                            suppress = true;
+                            break;
+                        }
+                    }
+                    if (suppress) continue;
+                    kept.push_back(pr.second);
+                    selected.push_back(b);
+                    selected.push_back(cl);
+                    selected.push_back(pr.second);
+                }
+            }
+        }
+    }
+    const size_t rows = selected.size() / 3;
+    std::vector<uint8_t> raw(selected.size() * 8, 0);
+    if (!selected.empty()) std::memcpy(raw.data(), selected.data(), selected.size() * 8);
+    // The host bytes are the result; exec_nms sets the final count (a
+    // zero-row result stays empty instead of becoming a scalar).
+    tensor & o = *c.out[0];
+    o.host = std::move(raw);
+    o.on_host = true;
+    o.dtype = onnxpb::INT64;
+    o.count = rows * 3;
+    o.shape = {(int64_t)rows, 3};
+    out.assign(c.out.size(), {});
+    for (size_t k = 0; k < c.out.size(); ++k) out[k] = {(int64_t)rows, 3};
+    return true;
+}
+
+void exec_nms(op_ctx & c) {
+    if (c.out.empty()) return;
+    tensor & o = *c.out[0];
+    // size_nms already produced the host bytes.
+    const size_t rows = o.host.size() / 24;
+    o.count = rows * 3;
+    o.dtype = onnxpb::INT64;
+    o.shape = {(int64_t)rows, 3};
+    o.on_host = true;
+    if (rows == 0) o.host.clear();
+    else if (o.host.size() != rows * 3 * 8) o.host.resize(rows * 3 * 8, 0);
 }
 
 // The ScatterElements: the updates are scattered into the data along the
@@ -2565,6 +2941,33 @@ void exec_cumsum(op_ctx & c) {
         cumsum_i_launch(c.q, x->dev, c.out[0]->dev, x->dtype == onnxpb::INT64 ? 8 : 4, outer,
                         axis_len, inner, exclusive);
         c.out[0]->on_host = false;
+        return;
+    }
+    // A float CumSum (the table transformer's sinusoidal position
+    // embedding) is a float accumulation, not an integer one: reading the
+    // float host bytes as int64 gave garbage (and an eight-byte output
+    // stride into a four-byte buffer).
+    if (x->dtype == onnxpb::FLOAT) {
+        ensure_host(c.q, const_cast<tensor *>(x));
+        std::vector<float> v((size_t)n, 0.0f);
+        if (x->host.size() >= (size_t)n * 4) std::memcpy(v.data(), x->host.data(), (size_t)n * 4);
+        std::vector<float> res((size_t)n, 0.0f);
+        for (int64_t o = 0; o < outer; ++o) {
+            for (int64_t i = 0; i < inner; ++i) {
+                float acc = 0.0f;
+                for (int64_t a = 0; a < is[(size_t)axis]; ++a) {
+                    const int64_t e = o * is[(size_t)axis] * inner + a * inner + i;
+                    const float xv = (e >= 0 && e < (int64_t)v.size()) ? v[(size_t)e] : 0.0f;
+                    if (!exclusive) acc += xv;
+                    if (e >= 0 && e < (int64_t)res.size()) res[(size_t)e] = acc;
+                    if (exclusive) acc += xv;
+                }
+            }
+        }
+        std::vector<uint8_t> raw((size_t)n * 4, 0);
+        if (n) std::memcpy(raw.data(), res.data(), (size_t)n * 4);
+        c.out[0]->host = std::move(raw);
+        c.out[0]->on_host = true;
         return;
     }
     ensure_host(c.q, const_cast<tensor *>(x));
@@ -2848,13 +3251,53 @@ void exec_clip(op_ctx & c) {
 }
 
 void exec_constant_of_shape(op_ctx & c) {
-    // The value is an attribute; the default is zero.
+    // The value is an attribute; the default is zero.  Its type matters:
+    // the large table transformer builds its Expand target shape with an
+    // int64 ConstantOfShape, and writing a float 1.0 into the int64 buffer
+    // (four bytes of eight) made the shape come out as a huge garbage value.
     float v = 0.0f;
+    int64_t vi = 0;
+    bool is_double = false;
+    double vd = 0.0;
     for (const onnxpb::attribute & a : c.node.attribute) {
         if (a.name != "value" || a.type_ != onnxpb::attribute::type::t) continue;
-        if (a.t.raw.size() >= 4) std::memcpy(&v, a.t.raw.data(), 4);
+        if (a.t.data_type == onnxpb::INT64 || a.t.data_type == onnxpb::INT32) {
+            if (a.t.raw.size() >= 8) std::memcpy(&vi, a.t.raw.data(), 8);
+            else if (a.t.raw.size() >= 4) {
+                int32_t x = 0;
+                std::memcpy(&x, a.t.raw.data(), 4);
+                vi = x;
+            }
+        } else if (a.t.data_type == onnxpb::DOUBLE) {
+            is_double = true;
+            if (a.t.raw.size() >= 8) std::memcpy(&vd, a.t.raw.data(), 8);
+        } else if (a.t.raw.size() >= 4) {
+            std::memcpy(&v, a.t.raw.data(), 4);
+        }
     }
     const size_t n = c.out[0]->count;
+    if (c.out[0]->dtype == onnxpb::INT64 || c.out[0]->dtype == onnxpb::INT32) {
+        const size_t esz = c.out[0]->dtype == onnxpb::INT64 ? 8 : 4;
+        std::vector<uint8_t> raw(n * esz, 0);
+        for (size_t i = 0; i < n; ++i) {
+            if (esz == 4) {
+                const int32_t w = (int32_t)vi;
+                std::memcpy(raw.data() + i * 4, &w, 4);
+            } else {
+                std::memcpy(raw.data() + i * 8, &vi, 8);
+            }
+        }
+        c.out[0]->host = std::move(raw);
+        c.out[0]->on_host = true;
+        return;
+    }
+    if (c.out[0]->dtype == onnxpb::DOUBLE || is_double) {
+        std::vector<uint8_t> raw(n * 8, 0);
+        for (size_t i = 0; i < n; ++i) std::memcpy(raw.data() + i * 8, &vd, 8);
+        c.out[0]->host = std::move(raw);
+        c.out[0]->on_host = true;
+        return;
+    }
     float * y = (float *)c.out[0]->dev;
     c.q.submit([&](sycl::handler & h) {
         h.parallel_for(sycl::range<1>(n), [=](sycl::item<1> it) { y[it.get_id(0)] = v; });
@@ -3418,8 +3861,13 @@ const op_entry kOps[] = {
     {"Max", shape_elementwise, exec_elementwise},
     {"Min", shape_elementwise, exec_elementwise},
     {"Mod", shape_elementwise, exec_elementwise},
+    {"Sin", shape_elementwise, exec_elementwise},
+    {"Cos", shape_elementwise, exec_elementwise},
     {"GridSample", shape_grid_sample, exec_grid_sample},
+    {"GatherElements", shape_gather_elements, exec_gather_elements},
     {"GatherND", shape_gather_nd, exec_gather_nd},
+    {"Pad", shape_pad, exec_pad},
+    {"NonMaxSuppression", shape_nms, exec_nms},
     {"ScatterND", shape_scatter_nd, exec_scatter_nd},
     {"ScatterElements", shape_scatter_elements, exec_scatter_elements},
     {"OneHot", shape_one_hot, exec_one_hot},
@@ -3478,6 +3926,7 @@ struct size_entry {
 
 const size_entry kSizeOps[] = {
     {"Resize", size_resize},
+    {"NonMaxSuppression", size_nms},
 };
 
 const size_fn * find_size_fn(const std::string & op_type) {

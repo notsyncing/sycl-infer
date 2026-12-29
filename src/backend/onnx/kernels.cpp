@@ -87,6 +87,8 @@ struct ew_functor {
             const float lo = params[0], hi = params[1];
             return a < lo ? lo : (a > hi ? hi : a);
         }
+        case ew_op::sin: return std::sin(a);
+        case ew_op::cos: return std::cos(a);
         case ew_op::none: return a;
         }
         return 0.0f;
@@ -1321,6 +1323,142 @@ void strided_copy_launch(sycl::queue & q, const float * x, float * y, const int6
                 dst += dim * ds[d];
             }
             y[dst] = x[src];
+        });
+    });
+}
+
+void gather_elements_launch(sycl::queue & q, const void * data, const void * idx, void * out,
+                            int data_elem_size, int idx_elem_size, int rank,
+                            const int64_t * data_shape, const int64_t * idx_shape, int64_t axis,
+                            int64_t total) {
+    if (total == 0) return;
+    struct geom {
+        int rank;
+        int64_t axis;
+        int64_t axis_dim;
+        int64_t ds[8];
+        int64_t ishape[8];
+        int64_t oshape[8];
+        int64_t dshape[8];
+    };
+    geom g{};
+    g.rank = rank > 8 ? 8 : rank;
+    g.axis = axis;
+    const int r = g.rank;
+    for (int d = 0; d < r; ++d) {
+        g.ishape[d] = idx_shape[d] > 0 ? idx_shape[d] : 1;
+        g.oshape[d] = idx_shape[d] > 0 ? idx_shape[d] : 1;
+        g.dshape[d] = data_shape[d] > 0 ? data_shape[d] : 1;
+    }
+    g.axis_dim = g.dshape[g.axis];
+    int64_t s = 1;
+    for (int d = r - 1; d >= 0; --d) {
+        g.ds[d] = s;
+        s *= g.dshape[d];
+    }
+    const bool data64 = data_elem_size == 8;
+    const bool idx64 = idx_elem_size == 8;
+    q.submit([&](sycl::handler & h) {
+        h.parallel_for(sycl::range<1>(total), [=](sycl::item<1> it) {
+            const int64_t o = (int64_t)it.get_id(0);
+            int64_t rem = o;
+            int64_t off = 0;
+            bool bad = false;
+            for (int d = r - 1; d >= 0; --d) {
+                const int64_t c = rem % g.oshape[d];
+                rem /= g.oshape[d];
+                if (d == (int)g.axis) {
+                    int64_t pick = idx64 ? ((const int64_t *)idx)[o]
+                                         : (int64_t)((const int32_t *)idx)[o];
+                    if (pick < 0) pick += g.axis_dim;
+                    if (pick < 0 || pick >= g.axis_dim) {
+                        bad = true;
+                        break;
+                    }
+                    off += pick * g.ds[d];
+                } else {
+                    if (c < 0 || c >= g.dshape[d]) {
+                        bad = true;
+                        break;
+                    }
+                    off += c * g.ds[d];
+                }
+            }
+            if (data64) {
+                ((uint64_t *)out)[o] = bad ? 0ULL : ((const uint64_t *)data)[off];
+            } else {
+                ((uint32_t *)out)[o] = bad ? 0U : ((const uint32_t *)data)[off];
+            }
+        });
+    });
+}
+
+void pad_launch(sycl::queue & q, const float * x, float * y, int rank, const int64_t * in_shape,
+                const int64_t * out_shape, const int64_t * pad_begin, int mode, float fill) {
+    struct geom {
+        int rank;
+        int mode;
+        float fill;
+        int64_t in_shape[8];
+        int64_t out_shape[8];
+        int64_t in_stride[8];
+        int64_t begin[8];
+    };
+    geom g{};
+    g.rank = rank > 8 ? 8 : rank;
+    g.mode = mode;
+    g.fill = fill;
+    int64_t total = 1;
+    for (int d = 0; d < g.rank; ++d) {
+        g.in_shape[d] = in_shape[d];
+        g.out_shape[d] = out_shape[d];
+        g.begin[d] = pad_begin[d];
+        total *= out_shape[d];
+    }
+    if (total == 0) return;
+    int64_t s = 1;
+    for (int d = g.rank - 1; d >= 0; --d) {
+        g.in_stride[d] = s;
+        s *= g.in_shape[d];
+    }
+    q.submit([&](sycl::handler & h) {
+        h.parallel_for(sycl::range<1>(total), [=](sycl::item<1> it) {
+            const int64_t o = (int64_t)it.get_id(0);
+            int64_t rem = o;
+            int64_t off = 0;
+            bool pad = false;
+            for (int d = g.rank - 1; d >= 0; --d) {
+                const int64_t oc = rem % g.out_shape[d];
+                rem /= g.out_shape[d];
+                int64_t sc = oc - g.begin[d];
+                const int64_t dim = g.in_shape[d];
+                if (sc < 0 || sc >= dim) {
+                    if (g.mode == 0) {
+                        pad = true;
+                        break;
+                    } else if (g.mode == kPadEdge) {
+                        sc = sc < 0 ? 0 : (dim > 0 ? dim - 1 : 0);
+                    } else if (g.mode == kPadWrap) {
+                        if (dim <= 0) {
+                            pad = true;
+                            break;
+                        }
+                        sc %= dim;
+                        if (sc < 0) sc += dim;
+                    } else {
+                        if (dim <= 1) {
+                            sc = 0;
+                        } else {
+                            const int64_t period = 2 * (dim - 1);
+                            sc %= period;
+                            if (sc < 0) sc += period;
+                            if (sc >= dim) sc = period - sc;
+                        }
+                    }
+                }
+                off += sc * g.in_stride[d];
+            }
+            y[o] = pad ? g.fill : x[off];
         });
     });
 }

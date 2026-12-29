@@ -670,7 +670,7 @@ bool host_elementwise_op(const std::string & ty) {
            ty == "Neg" || ty == "Abs" || ty == "Floor" || ty == "Ceil" || ty == "Sign" ||
            ty == "Greater" || ty == "Less" || ty == "Equal" || ty == "GreaterOrEqual" ||
            ty == "LessOrEqual" || ty == "And" || ty == "Or" || ty == "Not" || ty == "Max" ||
-           ty == "Min" || ty == "Mod";
+           ty == "Min" || ty == "Mod" || ty == "Sin" || ty == "Cos";
 }
 
 } // namespace
@@ -2404,7 +2404,10 @@ void executor::run(const std::vector<onnxwire::tensor> & inputs,
                 throw std::runtime_error("the operator '" + op.node->op_type +
                                          "' does not know the shape of its output");
             }
-            if (ctx.out[k]->count == 0) ctx.out[k]->count = 1;
+            // A scalar has an empty shape, whose element count is already
+            // one; a zero dimension is a genuinely empty tensor and must stay
+            // empty (its producer is skipped and the output is zero bytes).
+            if (ctx.out[k]->count == 0 && ctx.out[k]->shape.empty()) ctx.out[k]->count = 1;
             if (trace_) {
                 for (int64_t d : ctx.out[k]->shape) {
                     if (d == 0) {
@@ -2557,8 +2560,18 @@ void executor::run(const std::vector<onnxwire::tensor> & inputs,
             }
         }
         try {
+            bool all_zero = true;
             for (size_t k = 0; k < ctx.out.size(); ++k) {
                 const size_t bytes = ctx.out[k]->bytes();
+                if (bytes != 0) all_zero = false;
+                if (bytes == 0) {
+                    // An empty output (a zero dimension) needs no device
+                    // buffer and no operator work; the write-back publishes
+                    // its empty shape and zero-length host bytes.
+                    out_dev[k] = nullptr;
+                    ctx.out[k]->dev = nullptr;
+                    continue;
+                }
                 if (k == 0 && borrow_slot >= 0) {
                     out_dev[k] = state_[borrow_slot].dev;
                     ctx.out[k]->dev = out_dev[k];
@@ -2590,6 +2603,7 @@ void executor::run(const std::vector<onnxwire::tensor> & inputs,
                 if (kGuard) q_.memset((uint8_t *)out_dev[k] + bytes, 0xAB, kGuard);
                 ctx.out[k]->dev = out_dev[k];
             }
+            if (all_zero) skip_exec = true;
             const auto ta1 = hosttime ? std::chrono::steady_clock::now() : tp{};
             if (hosttime) {
                 ht_upload += std::chrono::duration<double, std::milli>(tu1 - tu0).count();
@@ -2773,7 +2787,7 @@ void executor::run(const std::vector<onnxwire::tensor> & inputs,
             throw std::runtime_error(what);
         }
         for (size_t k = 0; k < ctx.out.size(); ++k) {
-            if (kGuard) {
+            if (kGuard && ctx.out[k]->dev) {
                 // The guard is read back with a copy, for the same reason.
                 std::vector<uint8_t> guard(kGuard);
                 q_download(q_, (const uint8_t *)ctx.out[k]->dev + ctx.out[k]->bytes(), guard.data(),
@@ -3061,7 +3075,7 @@ void executor::run(const std::vector<onnxwire::tensor> & inputs,
                 continue;
             }
         }
-        if (st.dev && g_.tensors[s].host.empty()) {
+        if (st.dev && g_.tensors[s].host.empty() && st.bytes) {
             g_.tensors[s].host.resize(st.bytes);
             // Enqueue every output copy and wait once.  `q_download` waits on
             // the whole (in-order) queue per call, and a Loop-body run reads

@@ -35,7 +35,7 @@ enum class ew_op : int {
     add = 0, sub, mul, div, pow, neg, exp, log, sqrt, erf, floor, ceil, round,
     relu, sigmoid, tanh, hardsigmoid, hardswish, gelu, silu, softplus, abs,
     greater, less, equal, greater_equal, less_equal, logical_and, logical_or, logical_not, sign,
-    max_, min_, clip, mod_,
+    max_, min_, clip, mod_, sin, cos,
     // The identity: no activation at all.
     none,
 };
@@ -316,6 +316,17 @@ void strided_copy_launch(sycl::queue & q, const float * x, float * y, const int6
 void strided_copy_typed_launch(sycl::queue & q, const void * x, void * y,
                                const int64_t * src_stride, const int64_t * dst_stride,
                                const int64_t * out_shape, int rank, int64_t total, int elem_size);
+
+// GatherElements along one axis: out[i] = data[i with axis replaced by idx[i]].
+void gather_elements_launch(sycl::queue & q, const void * data, const void * idx, void * out,
+                            int data_elem_size, int idx_elem_size, int rank,
+                            const int64_t * data_shape, const int64_t * idx_shape, int64_t axis,
+                            int64_t total);
+
+// Pad: a general N-D pad (constant, reflect, edge, wrap) around the input.
+enum pad_mode { kPadConstant = 0, kPadReflect = 1, kPadEdge = 2, kPadWrap = 3 };
+void pad_launch(sycl::queue & q, const float * x, float * y, int rank, const int64_t * in_shape,
+                const int64_t * out_shape, const int64_t * pad_begin, int mode, float fill);
 
 // A gather along an axis with a list of indices.
 void gather_launch(sycl::queue & q, const float * x, const int64_t * idx, float * y,

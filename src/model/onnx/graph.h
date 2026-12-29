@@ -153,6 +153,10 @@ struct exec_graph {
     // built on its own cannot resolve such a name, so the builder records
     // the reference and the executor copies the value in.
     std::vector<std::pair<int, int>> outer_refs;
+    // The names that alias-elimination (Identity and the fused epilogues)
+    // removed, mapped to the slot that now holds their value.  A subgraph
+    // built later resolves its outer-scope reads through these names.
+    std::map<std::string, int> alias_slots;
 };
 
 // Build the executable graph from a model file.  Throws std::runtime_error

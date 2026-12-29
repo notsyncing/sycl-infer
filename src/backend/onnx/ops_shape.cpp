@@ -653,6 +653,35 @@ bool shape_slice(const op_ctx & c, std::vector<std::vector<int64_t>> & out) {
 
 // The ScatterElements: the output has the data's shape.  The updates are
 // scattered into it along the axis.
+// GatherElements: the output has the *indices'* shape and the data's type.
+bool shape_gather_elements(const op_ctx & c, std::vector<std::vector<int64_t>> & out) {
+    if (c.in.size() < 2) return false;
+    out.assign(c.out.size(), c.in[1]->shape);
+    for (tensor * t : c.out) t->dtype = c.in[0]->dtype;
+    return true;
+}
+
+// Pad: the output is the input's shape expanded by the begin/end pads.
+bool shape_pad(const op_ctx & c, std::vector<std::vector<int64_t>> & out) {
+    if (c.in.empty()) return false;
+    const tensor * x = c.in[0];
+    const int64_t rank = (int64_t)x->shape.size();
+    std::vector<int64_t> pads;
+    if (c.in.size() > 1 && is_int(c.in[1])) {
+        pads = read_i64(c.in[1]);
+    }
+    if (pads.empty()) pads = c.attr_ints("pads");
+    if ((int64_t)pads.size() != 2 * rank) return false;
+    std::vector<int64_t> shape = x->shape;
+    for (int64_t d = 0; d < rank; ++d) {
+        const int64_t dim = shape[(size_t)d] + pads[(size_t)d] + pads[(size_t)(rank + d)];
+        shape[(size_t)d] = dim > 0 ? dim : 0;
+    }
+    out.assign(c.out.size(), shape);
+    for (tensor * t : c.out) t->dtype = x->dtype;
+    return true;
+}
+
 bool shape_scatter_elements(const op_ctx & c, std::vector<std::vector<int64_t>> & out) {
     out.assign(c.out.size(), c.in[0]->shape);
     return true;
@@ -769,8 +798,24 @@ bool shape_where(const op_ctx & c, std::vector<std::vector<int64_t>> & out) {
 
 bool shape_expand(const op_ctx & c, std::vector<std::vector<int64_t>> & out) {
     if (c.in.size() < 2 || !c.in[1]->on_host) return false;
+    // Expand broadcasts the input to the target shape: the result is the
+    // right-aligned broadcast of the input's shape and the target's, not the
+    // target shape alone.  The table transformer expands its [1,125,256]
+    // query embedding with a target of [1,1,1]; returning the target shape
+    // collapsed the decoder to a single query and the output was [1,1,7].
     const std::vector<int64_t> shape = read_i64(c.in[1]);
-    out.assign(c.out.size(), shape);
+    const std::vector<int64_t> & in = c.in[0]->shape;
+    const size_t rank = std::max(in.size(), shape.size());
+    std::vector<int64_t> res(rank, 1);
+    for (size_t i = 0; i < rank; ++i) {
+        const int64_t a = i < in.size() ? in[in.size() - 1 - i] : 1;
+        const int64_t b = i < shape.size() ? shape[shape.size() - 1 - i] : 1;
+        if (a == b) res[rank - 1 - i] = a;
+        else if (a == 1) res[rank - 1 - i] = b;
+        else if (b == 1) res[rank - 1 - i] = a;
+        else return false;
+    }
+    out.assign(c.out.size(), res);
     return true;
 }
 
