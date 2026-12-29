@@ -842,6 +842,23 @@ if(NOT SI_ROUTER_ONLY AND SI_ONNX)
     add_executable(test_onnx_pv tests/onnx/test_onnx_pv.cpp)
     target_link_libraries(test_onnx_pv PRIVATE si_onnx_core)
 
+    # Every ONNX operator through the in-process C ABI: 103 tiny fixtures
+    # covering all registered operators plus Loop/If.  The cases.json
+    # manifest also records the operator list so a newly added operator
+    # without a test is caught by the runner.
+    add_executable(test_onnx_ops tests/onnx/test_onnx_ops.cpp)
+    target_link_libraries(test_onnx_ops PRIVATE sycl_infer_onnx_c)
+    target_include_directories(test_onnx_ops PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/third_party")
+    target_compile_definitions(test_onnx_ops PRIVATE
+        SI_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/onnx/data")
+    set_target_properties(test_onnx_ops PROPERTIES BUILD_RPATH "${CMAKE_BINARY_DIR}")
+    if(UNIX AND NOT APPLE)
+        target_link_options(test_onnx_ops PRIVATE
+            "-Wl,-rpath-link,/opt/intel/oneapi/compiler/2026.3/lib"
+            "-Wl,-rpath-link,/opt/intel/oneapi/dnnl/2026.1/lib")
+    endif()
+
     # The independent NPU path: a checked-in tiny ONNX graph, compiled by the
     # NPU driver through the Level Zero graph extension and run on the device.
     # Skips itself when no NPU is present.
@@ -1300,7 +1317,9 @@ foreach(name IN ITEMS test_ds41_ops test_gpu_stages test_gpu_vs_ref test_forward
         if(SI_ONNX)
             add_test(NAME test_onnx_batch COMMAND test_onnx_batch)
             add_test(NAME test_onnx_pv COMMAND test_onnx_pv)
-            set_tests_properties(test_onnx_batch test_onnx_pv PROPERTIES LABELS "hermetic;gpu;onnx")
+            add_test(NAME test_onnx_ops COMMAND test_onnx_ops)
+            set_tests_properties(test_onnx_batch test_onnx_pv test_onnx_ops
+                PROPERTIES LABELS "hermetic;gpu;onnx")
         endif()
         add_test(NAME test_pc_cpu COMMAND test_pc_cpu "${SI_TEST_08B_MODEL}")
         set_tests_properties(test_pc_cpu PROPERTIES LABELS "cpu;model-0.8b")

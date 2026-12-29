@@ -1,0 +1,5501 @@
+{
+ "all_ops": [
+  "Add",
+  "Sub",
+  "Mul",
+  "Div",
+  "Pow",
+  "Neg",
+  "Exp",
+  "Log",
+  "Sqrt",
+  "Erf",
+  "Floor",
+  "Ceil",
+  "Round",
+  "Relu",
+  "Sigmoid",
+  "Tanh",
+  "HardSigmoid",
+  "HardSwish",
+  "Gelu",
+  "Silu",
+  "Softplus",
+  "Abs",
+  "Greater",
+  "GreaterOrEqual",
+  "Less",
+  "LessOrEqual",
+  "Equal",
+  "And",
+  "Or",
+  "Not",
+  "BitwiseNot",
+  "BitwiseAnd",
+  "BitwiseOr",
+  "CumSum",
+  "Sign",
+  "Max",
+  "Min",
+  "Mod",
+  "Sin",
+  "Cos",
+  "GridSample",
+  "GatherElements",
+  "GatherND",
+  "Pad",
+  "NonMaxSuppression",
+  "ScatterND",
+  "ScatterElements",
+  "OneHot",
+  "Einsum",
+  "Conv",
+  "ConvTranspose",
+  "MaxPool",
+  "AveragePool",
+  "GlobalAveragePool",
+  "Resize",
+  "ReduceMean",
+  "ReduceMax",
+  "ReduceMin",
+  "ReduceSum",
+  "Concat",
+  "Softmax",
+  "LayerNormalization",
+  "MatMul",
+  "MaskBox",
+  "BatchNormalization",
+  "Gemm",
+  "Identity",
+  "Shape",
+  "Reshape",
+  "Flatten",
+  "Transpose",
+  "Gather",
+  "Slice",
+  "TopK",
+  "ArgMax",
+  "Where",
+  "Squeeze",
+  "Unsqueeze",
+  "Cast",
+  "Clip",
+  "ConstantOfShape",
+  "EyeLike",
+  "NonZero",
+  "RoiAlign",
+  "Constant",
+  "Range",
+  "Split",
+  "Tile",
+  "Expand",
+  "Loop",
+  "If"
+ ],
+ "cases": [
+  {
+   "name": "neg",
+   "op": "Neg",
+   "model": "models/neg.onnx",
+   "inputs": [
+    {
+     "name": "x",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      1.0,
+      -2.5,
+      3.5,
+      0.0,
+      4.0,
+      -0.5
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      -1.0,
+      2.5,
+      -3.5,
+      -0.0,
+      -4.0,
+      0.5
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "exp",
+   "op": "Exp",
+   "model": "models/exp.onnx",
+   "inputs": [
+    {
+     "name": "x",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      -1.0,
+      0.0,
+      0.5,
+      1.5,
+      -2.0,
+      0.25
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      0.3678794503211975,
+      1.0,
+      1.6487212181091309,
+      4.481688976287842,
+      0.1353352814912796,
+      1.2840254306793213
+     ]
+    }
+   ],
+   "rtol": 1e-05,
+   "atol": 0.0001
+  },
+  {
+   "name": "log",
+   "op": "Log",
+   "model": "models/log.onnx",
+   "inputs": [
+    {
+     "name": "x",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      0.5,
+      1.0,
+      2.5,
+      0.125,
+      4.0,
+      8.0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      -0.6931471824645996,
+      0.0,
+      0.9162907600402832,
+      -2.079441547393799,
+      1.3862943649291992,
+      2.079441547393799
+     ]
+    }
+   ],
+   "rtol": 1e-05,
+   "atol": 0.0001
+  },
+  {
+   "name": "sqrt",
+   "op": "Sqrt",
+   "model": "models/sqrt.onnx",
+   "inputs": [
+    {
+     "name": "x",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      0.0,
+      1.0,
+      4.0,
+      9.0,
+      0.25,
+      16.0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      0.0,
+      1.0,
+      2.0,
+      3.0,
+      0.5,
+      4.0
+     ]
+    }
+   ],
+   "rtol": 1e-05,
+   "atol": 0.0001
+  },
+  {
+   "name": "erf",
+   "op": "Erf",
+   "model": "models/erf.onnx",
+   "inputs": [
+    {
+     "name": "x",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      -1.0,
+      0.0,
+      0.5,
+      1.5,
+      -2.0,
+      0.25
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      -0.8427007794380188,
+      0.0,
+      0.5204998850822449,
+      0.9661051630973816,
+      -0.9953222870826721,
+      0.27632638812065125
+     ]
+    }
+   ],
+   "rtol": 1e-05,
+   "atol": 0.0001
+  },
+  {
+   "name": "floor",
+   "op": "Floor",
+   "model": "models/floor.onnx",
+   "inputs": [
+    {
+     "name": "x",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      1.2000000476837158,
+      -1.7000000476837158,
+      2.5,
+      0.0,
+      -0.10000000149011612,
+      3.9000000953674316
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      1.0,
+      -2.0,
+      2.0,
+      0.0,
+      -1.0,
+      3.0
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "ceil",
+   "op": "Ceil",
+   "model": "models/ceil.onnx",
+   "inputs": [
+    {
+     "name": "x",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      1.2000000476837158,
+      -1.7000000476837158,
+      2.5,
+      0.0,
+      -0.10000000149011612,
+      3.9000000953674316
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      2.0,
+      -1.0,
+      3.0,
+      0.0,
+      -0.0,
+      4.0
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "round",
+   "op": "Round",
+   "model": "models/round.onnx",
+   "inputs": [
+    {
+     "name": "x",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      1.2000000476837158,
+      -1.7000000476837158,
+      2.5,
+      0.5,
+      1.5,
+      -2.5
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      1.0,
+      -2.0,
+      2.0,
+      0.0,
+      2.0,
+      -2.0
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "relu",
+   "op": "Relu",
+   "model": "models/relu.onnx",
+   "inputs": [
+    {
+     "name": "x",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      -2.0,
+      0.0,
+      2.0,
+      -0.5,
+      0.5,
+      3.0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      0.0,
+      0.0,
+      2.0,
+      0.0,
+      0.5,
+      3.0
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "sigmoid",
+   "op": "Sigmoid",
+   "model": "models/sigmoid.onnx",
+   "inputs": [
+    {
+     "name": "x",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      -2.0,
+      -0.5,
+      0.0,
+      0.5,
+      1.5,
+      3.0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      0.11920291185379028,
+      0.3775407075881958,
+      0.5,
+      0.6224592924118042,
+      0.8175744414329529,
+      0.9525741338729858
+     ]
+    }
+   ],
+   "rtol": 1e-05,
+   "atol": 0.0001
+  },
+  {
+   "name": "tanh",
+   "op": "Tanh",
+   "model": "models/tanh.onnx",
+   "inputs": [
+    {
+     "name": "x",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      -2.0,
+      -0.5,
+      0.0,
+      0.5,
+      1.5,
+      3.0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      -0.9640275835990906,
+      -0.46211716532707214,
+      0.0,
+      0.46211716532707214,
+      0.9051482081413269,
+      0.9950547218322754
+     ]
+    }
+   ],
+   "rtol": 1e-05,
+   "atol": 0.0001
+  },
+  {
+   "name": "hard_sigmoid",
+   "op": "HardSigmoid",
+   "model": "models/hard_sigmoid.onnx",
+   "inputs": [
+    {
+     "name": "x",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      -2.0,
+      -0.5,
+      0.0,
+      0.5,
+      1.5,
+      3.0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      0.09999999403953552,
+      0.4000000059604645,
+      0.5,
+      0.6000000238418579,
+      0.800000011920929,
+      1.0
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "hard_swish",
+   "op": "HardSwish",
+   "model": "models/hard_swish.onnx",
+   "inputs": [
+    {
+     "name": "x",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      -2.0,
+      -0.5,
+      0.0,
+      0.5,
+      1.5,
+      3.0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      -0.3333333134651184,
+      -0.2083333283662796,
+      0.0,
+      0.2916666567325592,
+      1.125,
+      3.0
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "gelu",
+   "op": "Gelu",
+   "model": "models/gelu.onnx",
+   "inputs": [
+    {
+     "name": "x",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      -2.0,
+      -0.5,
+      0.0,
+      0.5,
+      1.5,
+      3.0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      -0.04550027847290039,
+      -0.1542687714099884,
+      0.0,
+      0.3457312285900116,
+      1.3997892141342163,
+      2.995950222015381
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "gelu_tanh",
+   "op": "Gelu",
+   "model": "models/gelu_tanh.onnx",
+   "inputs": [
+    {
+     "name": "x",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      -2.0,
+      -0.5,
+      0.0,
+      0.5,
+      1.5,
+      3.0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      -0.045402348041534424,
+      -0.1542859971523285,
+      0.0,
+      0.3457140028476715,
+      1.3995715379714966,
+      2.9963626861572266
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "silu",
+   "op": "Silu",
+   "model": "models/silu.onnx",
+   "inputs": [
+    {
+     "name": "x",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      -2.0,
+      -0.5,
+      0.0,
+      0.5,
+      1.5,
+      3.0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      -0.23840586841106415,
+      -0.1887703388929367,
+      0.0,
+      0.3112296760082245,
+      1.2263617515563965,
+      2.857722520828247
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "softplus",
+   "op": "Softplus",
+   "model": "models/softplus.onnx",
+   "inputs": [
+    {
+     "name": "x",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      -2.0,
+      -0.5,
+      0.0,
+      0.5,
+      1.5,
+      3.0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      0.12692800164222717,
+      0.4740769863128662,
+      0.6931471824645996,
+      0.9740769863128662,
+      1.7014132738113403,
+      3.0485873222351074
+     ]
+    }
+   ],
+   "rtol": 1e-05,
+   "atol": 0.0001
+  },
+  {
+   "name": "abs",
+   "op": "Abs",
+   "model": "models/abs.onnx",
+   "inputs": [
+    {
+     "name": "x",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      -2.0,
+      0.0,
+      3.0,
+      -0.5,
+      0.25,
+      1.5
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      2.0,
+      0.0,
+      3.0,
+      0.5,
+      0.25,
+      1.5
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "sign",
+   "op": "Sign",
+   "model": "models/sign.onnx",
+   "inputs": [
+    {
+     "name": "x",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      -2.0,
+      0.0,
+      3.0,
+      -0.5,
+      0.25,
+      1.5
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      -1.0,
+      0.0,
+      1.0,
+      -1.0,
+      1.0,
+      1.0
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "sin",
+   "op": "Sin",
+   "model": "models/sin.onnx",
+   "inputs": [
+    {
+     "name": "x",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      -2.0,
+      -0.5,
+      0.0,
+      0.5,
+      1.5,
+      3.0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      -0.9092974066734314,
+      -0.4794255495071411,
+      0.0,
+      0.4794255495071411,
+      0.9974949955940247,
+      0.14112000167369843
+     ]
+    }
+   ],
+   "rtol": 1e-05,
+   "atol": 0.0001
+  },
+  {
+   "name": "cos",
+   "op": "Cos",
+   "model": "models/cos.onnx",
+   "inputs": [
+    {
+     "name": "x",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      -2.0,
+      -0.5,
+      0.0,
+      0.5,
+      1.5,
+      3.0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      -0.41614681482315063,
+      0.8775825500488281,
+      1.0,
+      0.8775825500488281,
+      0.07073719799518585,
+      -0.9899924993515015
+     ]
+    }
+   ],
+   "rtol": 1e-05,
+   "atol": 0.0001
+  },
+  {
+   "name": "add",
+   "op": "Add",
+   "model": "models/add.onnx",
+   "inputs": [
+    {
+     "name": "a",
+     "dtype": "f32",
+     "shape": [
+      2,
+      1
+     ],
+     "data": [
+      2.0,
+      5.0
+     ]
+    },
+    {
+     "name": "b",
+     "dtype": "f32",
+     "shape": [
+      1,
+      3
+     ],
+     "data": [
+      1.5,
+      2.5,
+      4.0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      3.5,
+      4.5,
+      6.0,
+      6.5,
+      7.5,
+      9.0
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "sub",
+   "op": "Sub",
+   "model": "models/sub.onnx",
+   "inputs": [
+    {
+     "name": "a",
+     "dtype": "f32",
+     "shape": [
+      2,
+      1
+     ],
+     "data": [
+      2.0,
+      5.0
+     ]
+    },
+    {
+     "name": "b",
+     "dtype": "f32",
+     "shape": [
+      1,
+      3
+     ],
+     "data": [
+      1.5,
+      2.5,
+      4.0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      0.5,
+      -0.5,
+      -2.0,
+      3.5,
+      2.5,
+      1.0
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "mul",
+   "op": "Mul",
+   "model": "models/mul.onnx",
+   "inputs": [
+    {
+     "name": "a",
+     "dtype": "f32",
+     "shape": [
+      2,
+      1
+     ],
+     "data": [
+      2.0,
+      5.0
+     ]
+    },
+    {
+     "name": "b",
+     "dtype": "f32",
+     "shape": [
+      1,
+      3
+     ],
+     "data": [
+      1.5,
+      2.5,
+      4.0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      3.0,
+      5.0,
+      8.0,
+      7.5,
+      12.5,
+      20.0
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "div",
+   "op": "Div",
+   "model": "models/div.onnx",
+   "inputs": [
+    {
+     "name": "a",
+     "dtype": "f32",
+     "shape": [
+      2,
+      1
+     ],
+     "data": [
+      2.0,
+      5.0
+     ]
+    },
+    {
+     "name": "b",
+     "dtype": "f32",
+     "shape": [
+      1,
+      3
+     ],
+     "data": [
+      1.5,
+      2.5,
+      4.0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      1.3333333730697632,
+      0.800000011920929,
+      0.5,
+      3.3333332538604736,
+      2.0,
+      1.25
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "pow",
+   "op": "Pow",
+   "model": "models/pow.onnx",
+   "inputs": [
+    {
+     "name": "a",
+     "dtype": "f32",
+     "shape": [
+      2,
+      1
+     ],
+     "data": [
+      2.0,
+      3.0
+     ]
+    },
+    {
+     "name": "b",
+     "dtype": "f32",
+     "shape": [
+      1,
+      3
+     ],
+     "data": [
+      1.0,
+      2.0,
+      3.0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      2.0,
+      4.0,
+      8.0,
+      3.0,
+      9.0,
+      27.0
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "max",
+   "op": "Max",
+   "model": "models/max.onnx",
+   "inputs": [
+    {
+     "name": "a",
+     "dtype": "f32",
+     "shape": [
+      2,
+      1
+     ],
+     "data": [
+      2.0,
+      5.0
+     ]
+    },
+    {
+     "name": "b",
+     "dtype": "f32",
+     "shape": [
+      1,
+      3
+     ],
+     "data": [
+      1.5,
+      2.5,
+      4.0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      2.0,
+      2.5,
+      4.0,
+      5.0,
+      5.0,
+      5.0
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "min",
+   "op": "Min",
+   "model": "models/min.onnx",
+   "inputs": [
+    {
+     "name": "a",
+     "dtype": "f32",
+     "shape": [
+      2,
+      1
+     ],
+     "data": [
+      2.0,
+      5.0
+     ]
+    },
+    {
+     "name": "b",
+     "dtype": "f32",
+     "shape": [
+      1,
+      3
+     ],
+     "data": [
+      1.5,
+      2.5,
+      4.0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      1.5,
+      2.0,
+      2.0,
+      1.5,
+      2.5,
+      4.0
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "mod",
+   "op": "Mod",
+   "model": "models/mod.onnx",
+   "inputs": [
+    {
+     "name": "a",
+     "dtype": "f32",
+     "shape": [
+      2,
+      1
+     ],
+     "data": [
+      5.0,
+      7.0
+     ]
+    },
+    {
+     "name": "b",
+     "dtype": "f32",
+     "shape": [
+      1,
+      3
+     ],
+     "data": [
+      3.0,
+      4.0,
+      5.0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      2.0,
+      1.0,
+      0.0,
+      1.0,
+      3.0,
+      2.0
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "and",
+   "op": "And",
+   "model": "models/and.onnx",
+   "inputs": [
+    {
+     "name": "a",
+     "dtype": "bool",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      0,
+      1,
+      0,
+      1,
+      0,
+      1
+     ]
+    },
+    {
+     "name": "b",
+     "dtype": "bool",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      1,
+      1,
+      0,
+      1,
+      0,
+      0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "bool",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      0,
+      1,
+      0,
+      1,
+      0,
+      0
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "or",
+   "op": "Or",
+   "model": "models/or.onnx",
+   "inputs": [
+    {
+     "name": "a",
+     "dtype": "bool",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      0,
+      1,
+      0,
+      1,
+      0,
+      1
+     ]
+    },
+    {
+     "name": "b",
+     "dtype": "bool",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      0,
+      0,
+      0,
+      0,
+      1,
+      0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "bool",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      0,
+      1,
+      0,
+      1,
+      1,
+      1
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "not",
+   "op": "Not",
+   "model": "models/not.onnx",
+   "inputs": [
+    {
+     "name": "x",
+     "dtype": "bool",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      0,
+      1,
+      0,
+      1,
+      0,
+      1
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "bool",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      1,
+      0,
+      1,
+      0,
+      1,
+      0
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "greater",
+   "op": "Greater",
+   "model": "models/greater.onnx",
+   "inputs": [
+    {
+     "name": "a",
+     "dtype": "f32",
+     "shape": [
+      2,
+      1
+     ],
+     "data": [
+      2.0,
+      5.0
+     ]
+    },
+    {
+     "name": "b",
+     "dtype": "f32",
+     "shape": [
+      1,
+      3
+     ],
+     "data": [
+      1.5,
+      2.5,
+      4.0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "bool",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      1,
+      0,
+      0,
+      1,
+      1,
+      1
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "greater_or_equal",
+   "op": "GreaterOrEqual",
+   "model": "models/greater_or_equal.onnx",
+   "inputs": [
+    {
+     "name": "a",
+     "dtype": "f32",
+     "shape": [
+      2,
+      1
+     ],
+     "data": [
+      2.0,
+      5.0
+     ]
+    },
+    {
+     "name": "b",
+     "dtype": "f32",
+     "shape": [
+      1,
+      3
+     ],
+     "data": [
+      1.5,
+      2.5,
+      4.0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "bool",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      1,
+      0,
+      0,
+      1,
+      1,
+      1
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "less",
+   "op": "Less",
+   "model": "models/less.onnx",
+   "inputs": [
+    {
+     "name": "a",
+     "dtype": "f32",
+     "shape": [
+      2,
+      1
+     ],
+     "data": [
+      2.0,
+      5.0
+     ]
+    },
+    {
+     "name": "b",
+     "dtype": "f32",
+     "shape": [
+      1,
+      3
+     ],
+     "data": [
+      1.5,
+      2.5,
+      4.0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "bool",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      0,
+      1,
+      1,
+      0,
+      0,
+      0
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "less_or_equal",
+   "op": "LessOrEqual",
+   "model": "models/less_or_equal.onnx",
+   "inputs": [
+    {
+     "name": "a",
+     "dtype": "f32",
+     "shape": [
+      2,
+      1
+     ],
+     "data": [
+      2.0,
+      5.0
+     ]
+    },
+    {
+     "name": "b",
+     "dtype": "f32",
+     "shape": [
+      1,
+      3
+     ],
+     "data": [
+      1.5,
+      2.5,
+      4.0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "bool",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      0,
+      1,
+      1,
+      0,
+      0,
+      0
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "equal",
+   "op": "Equal",
+   "model": "models/equal.onnx",
+   "inputs": [
+    {
+     "name": "a",
+     "dtype": "f32",
+     "shape": [
+      2,
+      1
+     ],
+     "data": [
+      1.0,
+      2.0
+     ]
+    },
+    {
+     "name": "b",
+     "dtype": "f32",
+     "shape": [
+      1,
+      3
+     ],
+     "data": [
+      1.0,
+      2.0,
+      3.0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "bool",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      1,
+      0,
+      0,
+      0,
+      1,
+      0
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "bitwise_not",
+   "op": "BitwiseNot",
+   "model": "models/bitwise_not.onnx",
+   "inputs": [
+    {
+     "name": "x",
+     "dtype": "i64",
+     "shape": [
+      4
+     ],
+     "data": [
+      0,
+      1,
+      -1,
+      7
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "i64",
+     "shape": [
+      4
+     ],
+     "data": [
+      -1,
+      -2,
+      0,
+      -8
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "bitwise_and",
+   "op": "BitwiseAnd",
+   "model": "models/bitwise_and.onnx",
+   "inputs": [
+    {
+     "name": "a",
+     "dtype": "i64",
+     "shape": [
+      3
+     ],
+     "data": [
+      7,
+      12,
+      -1
+     ]
+    },
+    {
+     "name": "b",
+     "dtype": "i64",
+     "shape": [
+      3
+     ],
+     "data": [
+      3,
+      10,
+      255
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "i64",
+     "shape": [
+      3
+     ],
+     "data": [
+      3,
+      8,
+      255
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "bitwise_or",
+   "op": "BitwiseOr",
+   "model": "models/bitwise_or.onnx",
+   "inputs": [
+    {
+     "name": "a",
+     "dtype": "i64",
+     "shape": [
+      3
+     ],
+     "data": [
+      1,
+      2,
+      8
+     ]
+    },
+    {
+     "name": "b",
+     "dtype": "i64",
+     "shape": [
+      3
+     ],
+     "data": [
+      2,
+      4,
+      1
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "i64",
+     "shape": [
+      3
+     ],
+     "data": [
+      3,
+      6,
+      9
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "cumsum",
+   "op": "CumSum",
+   "model": "models/cumsum.onnx",
+   "inputs": [
+    {
+     "name": "x",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      1.0,
+      2.0,
+      3.0,
+      4.0,
+      5.0,
+      6.0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      1.0,
+      3.0,
+      6.0,
+      4.0,
+      9.0,
+      15.0
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "cumsum_i64",
+   "op": "CumSum",
+   "model": "models/cumsum_i64.onnx",
+   "inputs": [
+    {
+     "name": "x",
+     "dtype": "i64",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "i64",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      1,
+      2,
+      3,
+      5,
+      7,
+      9
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "clip",
+   "op": "Clip",
+   "model": "models/clip.onnx",
+   "inputs": [
+    {
+     "name": "x",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      -2.0,
+      0.25,
+      3.0,
+      1.0,
+      -0.5,
+      2.0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      -1.0,
+      0.25,
+      2.0,
+      1.0,
+      -0.5,
+      2.0
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "softmax",
+   "op": "Softmax",
+   "model": "models/softmax.onnx",
+   "inputs": [
+    {
+     "name": "x",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      1.0,
+      2.0,
+      3.0,
+      -1.0,
+      0.0,
+      1.0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      0.09003057330846786,
+      0.2447284758090973,
+      0.6652409434318542,
+      0.09003057330846786,
+      0.2447284758090973,
+      0.6652409434318542
+     ]
+    }
+   ],
+   "rtol": 1e-05,
+   "atol": 0.0001
+  },
+  {
+   "name": "layer_norm",
+   "op": "LayerNormalization",
+   "model": "models/layer_norm.onnx",
+   "inputs": [
+    {
+     "name": "x",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      1.0,
+      2.0,
+      3.0,
+      -1.0,
+      0.5,
+      2.0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      -0.7247356176376343,
+      -1.0,
+      2.6994712352752686,
+      -0.724740743637085,
+      -1.0,
+      2.69948148727417
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "batch_norm",
+   "op": "BatchNormalization",
+   "model": "models/batch_norm.onnx",
+   "inputs": [
+    {
+     "name": "x",
+     "dtype": "f32",
+     "shape": [
+      1,
+      2,
+      2,
+      2
+     ],
+     "data": [
+      0.0,
+      1.0,
+      2.0,
+      3.0,
+      4.0,
+      5.0,
+      6.0,
+      7.0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "f32",
+     "shape": [
+      1,
+      2,
+      2,
+      2
+     ],
+     "data": [
+      0.1439342498779297,
+      1.2045917510986328,
+      2.265249252319336,
+      3.325906753540039,
+      0.4499988555908203,
+      0.6999986171722412,
+      0.9499982595443726,
+      1.199997901916504
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "identity",
+   "op": "Identity",
+   "model": "models/identity.onnx",
+   "inputs": [
+    {
+     "name": "x",
+     "dtype": "f32",
+     "shape": [
+      2,
+      2
+     ],
+     "data": [
+      1.0,
+      2.0,
+      3.0,
+      4.0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "f32",
+     "shape": [
+      2,
+      2
+     ],
+     "data": [
+      1.0,
+      2.0,
+      3.0,
+      4.0
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "reshape",
+   "op": "Reshape",
+   "model": "models/reshape.onnx",
+   "inputs": [
+    {
+     "name": "x",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      0.0,
+      1.0,
+      2.0,
+      3.0,
+      4.0,
+      5.0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "f32",
+     "shape": [
+      3,
+      2
+     ],
+     "data": [
+      0.0,
+      1.0,
+      2.0,
+      3.0,
+      4.0,
+      5.0
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "flatten",
+   "op": "Flatten",
+   "model": "models/flatten.onnx",
+   "inputs": [
+    {
+     "name": "x",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3,
+      4
+     ],
+     "data": [
+      0.0,
+      1.0,
+      2.0,
+      3.0,
+      4.0,
+      5.0,
+      6.0,
+      7.0,
+      8.0,
+      9.0,
+      10.0,
+      11.0,
+      12.0,
+      13.0,
+      14.0,
+      15.0,
+      16.0,
+      17.0,
+      18.0,
+      19.0,
+      20.0,
+      21.0,
+      22.0,
+      23.0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "f32",
+     "shape": [
+      2,
+      12
+     ],
+     "data": [
+      0.0,
+      1.0,
+      2.0,
+      3.0,
+      4.0,
+      5.0,
+      6.0,
+      7.0,
+      8.0,
+      9.0,
+      10.0,
+      11.0,
+      12.0,
+      13.0,
+      14.0,
+      15.0,
+      16.0,
+      17.0,
+      18.0,
+      19.0,
+      20.0,
+      21.0,
+      22.0,
+      23.0
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "transpose",
+   "op": "Transpose",
+   "model": "models/transpose.onnx",
+   "inputs": [
+    {
+     "name": "x",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      1.0,
+      2.0,
+      3.0,
+      4.0,
+      5.0,
+      6.0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "f32",
+     "shape": [
+      3,
+      2
+     ],
+     "data": [
+      1.0,
+      4.0,
+      2.0,
+      5.0,
+      3.0,
+      6.0
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "squeeze",
+   "op": "Squeeze",
+   "model": "models/squeeze.onnx",
+   "inputs": [
+    {
+     "name": "x",
+     "dtype": "f32",
+     "shape": [
+      1,
+      3,
+      1
+     ],
+     "data": [
+      1.0,
+      2.0,
+      3.0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "f32",
+     "shape": [
+      3
+     ],
+     "data": [
+      1.0,
+      2.0,
+      3.0
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "unsqueeze",
+   "op": "Unsqueeze",
+   "model": "models/unsqueeze.onnx",
+   "inputs": [
+    {
+     "name": "x",
+     "dtype": "f32",
+     "shape": [
+      3
+     ],
+     "data": [
+      1.0,
+      2.0,
+      3.0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "f32",
+     "shape": [
+      3,
+      1
+     ],
+     "data": [
+      1.0,
+      2.0,
+      3.0
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "concat",
+   "op": "Concat",
+   "model": "models/concat.onnx",
+   "inputs": [
+    {
+     "name": "a",
+     "dtype": "f32",
+     "shape": [
+      2,
+      2
+     ],
+     "data": [
+      1.0,
+      2.0,
+      3.0,
+      4.0
+     ]
+    },
+    {
+     "name": "b",
+     "dtype": "f32",
+     "shape": [
+      2,
+      1
+     ],
+     "data": [
+      5.0,
+      6.0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      1.0,
+      2.0,
+      5.0,
+      3.0,
+      4.0,
+      6.0
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "shape",
+   "op": "Shape",
+   "model": "models/shape.onnx",
+   "inputs": [
+    {
+     "name": "x",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3,
+      4
+     ],
+     "data": [
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "i64",
+     "shape": [
+      3
+     ],
+     "data": [
+      2,
+      3,
+      4
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "cast",
+   "op": "Cast",
+   "model": "models/cast.onnx",
+   "inputs": [
+    {
+     "name": "x",
+     "dtype": "f32",
+     "shape": [
+      2,
+      2
+     ],
+     "data": [
+      1.899999976158142,
+      -2.0999999046325684,
+      0.0,
+      3.5
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "i64",
+     "shape": [
+      2,
+      2
+     ],
+     "data": [
+      1,
+      -2,
+      0,
+      3
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "constant",
+   "op": "Constant",
+   "model": "models/constant.onnx",
+   "inputs": [],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "f32",
+     "shape": [
+      2,
+      2
+     ],
+     "data": [
+      1.5,
+      -2.0,
+      3.0,
+      4.5
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "constant_of_shape",
+   "op": "ConstantOfShape",
+   "model": "models/constant_of_shape.onnx",
+   "inputs": [],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "f32",
+     "shape": [
+      2,
+      2
+     ],
+     "data": [
+      2.5,
+      2.5,
+      2.5,
+      2.5
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "eye_like",
+   "op": "EyeLike",
+   "model": "models/eye_like.onnx",
+   "inputs": [
+    {
+     "name": "x",
+     "dtype": "f32",
+     "shape": [
+      3,
+      3
+     ],
+     "data": [
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "f32",
+     "shape": [
+      3,
+      3
+     ],
+     "data": [
+      0.0,
+      1.0,
+      0.0,
+      0.0,
+      0.0,
+      1.0,
+      0.0,
+      0.0,
+      0.0
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "range",
+   "op": "Range",
+   "model": "models/range.onnx",
+   "inputs": [],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "i64",
+     "shape": [
+      3
+     ],
+     "data": [
+      0,
+      2,
+      4
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "tile",
+   "op": "Tile",
+   "model": "models/tile.onnx",
+   "inputs": [
+    {
+     "name": "x",
+     "dtype": "f32",
+     "shape": [
+      2,
+      2
+     ],
+     "data": [
+      1.0,
+      2.0,
+      3.0,
+      4.0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "f32",
+     "shape": [
+      4,
+      2
+     ],
+     "data": [
+      1.0,
+      2.0,
+      3.0,
+      4.0,
+      1.0,
+      2.0,
+      3.0,
+      4.0
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "expand",
+   "op": "Expand",
+   "model": "models/expand.onnx",
+   "inputs": [
+    {
+     "name": "x",
+     "dtype": "f32",
+     "shape": [
+      2,
+      1
+     ],
+     "data": [
+      1.0,
+      2.0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      1.0,
+      1.0,
+      1.0,
+      2.0,
+      2.0,
+      2.0
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "where",
+   "op": "Where",
+   "model": "models/where.onnx",
+   "inputs": [
+    {
+     "name": "c",
+     "dtype": "bool",
+     "shape": [
+      2,
+      2
+     ],
+     "data": [
+      1,
+      0,
+      0,
+      1
+     ]
+    },
+    {
+     "name": "a",
+     "dtype": "f32",
+     "shape": [
+      2,
+      2
+     ],
+     "data": [
+      1.0,
+      2.0,
+      3.0,
+      4.0
+     ]
+    },
+    {
+     "name": "b",
+     "dtype": "f32",
+     "shape": [
+      2,
+      2
+     ],
+     "data": [
+      -1.0,
+      -2.0,
+      -3.0,
+      -4.0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "f32",
+     "shape": [
+      2,
+      2
+     ],
+     "data": [
+      1.0,
+      -2.0,
+      -3.0,
+      4.0
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "gather",
+   "op": "Gather",
+   "model": "models/gather.onnx",
+   "inputs": [
+    {
+     "name": "x",
+     "dtype": "f32",
+     "shape": [
+      3,
+      2
+     ],
+     "data": [
+      1.0,
+      2.0,
+      3.0,
+      4.0,
+      5.0,
+      6.0
+     ]
+    },
+    {
+     "name": "idx",
+     "dtype": "i64",
+     "shape": [
+      2
+     ],
+     "data": [
+      2,
+      -1
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "f32",
+     "shape": [
+      2,
+      2
+     ],
+     "data": [
+      5.0,
+      6.0,
+      5.0,
+      6.0
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "gather_elements_float",
+   "op": "GatherElements",
+   "model": "models/gather_elements_float.onnx",
+   "inputs": [
+    {
+     "name": "x",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      1.0,
+      2.0,
+      3.0,
+      4.0,
+      5.0,
+      6.0
+     ]
+    },
+    {
+     "name": "idx",
+     "dtype": "i64",
+     "shape": [
+      2,
+      2
+     ],
+     "data": [
+      0,
+      2,
+      1,
+      0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "f32",
+     "shape": [
+      2,
+      2
+     ],
+     "data": [
+      1.0,
+      3.0,
+      5.0,
+      4.0
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "gather_elements_i64",
+   "op": "GatherElements",
+   "model": "models/gather_elements_i64.onnx",
+   "inputs": [
+    {
+     "name": "x",
+     "dtype": "i64",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      10,
+      20,
+      30,
+      40,
+      50,
+      60
+     ]
+    },
+    {
+     "name": "idx",
+     "dtype": "i64",
+     "shape": [
+      2,
+      2
+     ],
+     "data": [
+      2,
+      -1,
+      0,
+      1
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "i64",
+     "shape": [
+      2,
+      2
+     ],
+     "data": [
+      30,
+      30,
+      40,
+      50
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "gather_nd",
+   "op": "GatherND",
+   "model": "models/gather_nd.onnx",
+   "inputs": [
+    {
+     "name": "x",
+     "dtype": "f32",
+     "shape": [
+      3,
+      4
+     ],
+     "data": [
+      0.0,
+      1.0,
+      2.0,
+      3.0,
+      4.0,
+      5.0,
+      6.0,
+      7.0,
+      8.0,
+      9.0,
+      10.0,
+      11.0
+     ]
+    },
+    {
+     "name": "idx",
+     "dtype": "i64",
+     "shape": [
+      2,
+      1
+     ],
+     "data": [
+      0,
+      2
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "f32",
+     "shape": [
+      2,
+      4
+     ],
+     "data": [
+      0.0,
+      1.0,
+      2.0,
+      3.0,
+      8.0,
+      9.0,
+      10.0,
+      11.0
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "scatter_elements",
+   "op": "ScatterElements",
+   "model": "models/scatter_elements.onnx",
+   "inputs": [
+    {
+     "name": "x",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0
+     ]
+    },
+    {
+     "name": "idx",
+     "dtype": "i64",
+     "shape": [
+      2,
+      2
+     ],
+     "data": [
+      0,
+      2,
+      1,
+      1
+     ]
+    },
+    {
+     "name": "u",
+     "dtype": "f32",
+     "shape": [
+      2,
+      2
+     ],
+     "data": [
+      1.0,
+      2.0,
+      3.0,
+      4.0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      1.0,
+      0.0,
+      2.0,
+      0.0,
+      4.0,
+      0.0
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "scatter_nd",
+   "op": "ScatterND",
+   "model": "models/scatter_nd.onnx",
+   "inputs": [
+    {
+     "name": "x",
+     "dtype": "f32",
+     "shape": [
+      4,
+      2
+     ],
+     "data": [
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0
+     ]
+    },
+    {
+     "name": "idx",
+     "dtype": "i64",
+     "shape": [
+      2,
+      1
+     ],
+     "data": [
+      1,
+      3
+     ]
+    },
+    {
+     "name": "u",
+     "dtype": "f32",
+     "shape": [
+      2,
+      2
+     ],
+     "data": [
+      5.0,
+      6.0,
+      7.0,
+      8.0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "f32",
+     "shape": [
+      4,
+      2
+     ],
+     "data": [
+      0.0,
+      0.0,
+      5.0,
+      6.0,
+      0.0,
+      0.0,
+      7.0,
+      8.0
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "slice",
+   "op": "Slice",
+   "model": "models/slice.onnx",
+   "inputs": [
+    {
+     "name": "x",
+     "dtype": "f32",
+     "shape": [
+      3,
+      4
+     ],
+     "data": [
+      0.0,
+      1.0,
+      2.0,
+      3.0,
+      4.0,
+      5.0,
+      6.0,
+      7.0,
+      8.0,
+      9.0,
+      10.0,
+      11.0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "f32",
+     "shape": [
+      2,
+      2
+     ],
+     "data": [
+      4.0,
+      6.0,
+      8.0,
+      10.0
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "topk",
+   "op": "TopK",
+   "model": "models/topk.onnx",
+   "inputs": [
+    {
+     "name": "x",
+     "dtype": "f32",
+     "shape": [
+      2,
+      4
+     ],
+     "data": [
+      1.0,
+      4.0,
+      2.0,
+      3.0,
+      5.0,
+      0.0,
+      2.0,
+      1.0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "vals",
+     "dtype": "f32",
+     "shape": [
+      2,
+      2
+     ],
+     "data": [
+      4.0,
+      3.0,
+      5.0,
+      2.0
+     ]
+    },
+    {
+     "name": "idx",
+     "dtype": "i64",
+     "shape": [
+      2,
+      2
+     ],
+     "data": [
+      1,
+      3,
+      0,
+      2
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "topk_smallest",
+   "op": "TopK",
+   "model": "models/topk_smallest.onnx",
+   "inputs": [
+    {
+     "name": "x",
+     "dtype": "f32",
+     "shape": [
+      1,
+      4
+     ],
+     "data": [
+      3.0,
+      1.0,
+      4.0,
+      2.0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "vals",
+     "dtype": "f32",
+     "shape": [
+      1,
+      2
+     ],
+     "data": [
+      1.0,
+      2.0
+     ]
+    },
+    {
+     "name": "idx",
+     "dtype": "i64",
+     "shape": [
+      1,
+      2
+     ],
+     "data": [
+      1,
+      3
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "topk_i64",
+   "op": "TopK",
+   "model": "models/topk_i64.onnx",
+   "inputs": [
+    {
+     "name": "x",
+     "dtype": "i64",
+     "shape": [
+      5
+     ],
+     "data": [
+      5,
+      1,
+      5,
+      2,
+      5
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "vals",
+     "dtype": "i64",
+     "shape": [
+      3
+     ],
+     "data": [
+      5,
+      5,
+      5
+     ]
+    },
+    {
+     "name": "idx",
+     "dtype": "i64",
+     "shape": [
+      3
+     ],
+     "data": [
+      0,
+      2,
+      4
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "argmax",
+   "op": "ArgMax",
+   "model": "models/argmax.onnx",
+   "inputs": [
+    {
+     "name": "x",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      1.0,
+      4.0,
+      2.0,
+      5.0,
+      0.0,
+      2.0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "i64",
+     "shape": [
+      2,
+      1
+     ],
+     "data": [
+      1,
+      0
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "nonzero",
+   "op": "NonZero",
+   "model": "models/nonzero.onnx",
+   "inputs": [
+    {
+     "name": "x",
+     "dtype": "f32",
+     "shape": [
+      2,
+      2
+     ],
+     "data": [
+      0.0,
+      2.0,
+      3.0,
+      0.0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "i64",
+     "shape": [
+      2,
+      2
+     ],
+     "data": [
+      0,
+      1,
+      1,
+      0
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "one_hot",
+   "op": "OneHot",
+   "model": "models/one_hot.onnx",
+   "inputs": [
+    {
+     "name": "idx",
+     "dtype": "i64",
+     "shape": [
+      2
+     ],
+     "data": [
+      0,
+      2
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      1.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      1.0
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "split",
+   "op": "Split",
+   "model": "models/split.onnx",
+   "inputs": [
+    {
+     "name": "x",
+     "dtype": "f32",
+     "shape": [
+      2,
+      4
+     ],
+     "data": [
+      0.0,
+      1.0,
+      2.0,
+      3.0,
+      4.0,
+      5.0,
+      6.0,
+      7.0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y0",
+     "dtype": "f32",
+     "shape": [
+      2,
+      2
+     ],
+     "data": [
+      0.0,
+      1.0,
+      4.0,
+      5.0
+     ]
+    },
+    {
+     "name": "y1",
+     "dtype": "f32",
+     "shape": [
+      2,
+      2
+     ],
+     "data": [
+      2.0,
+      3.0,
+      6.0,
+      7.0
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "reduce_sum",
+   "op": "ReduceSum",
+   "model": "models/reduce_sum.onnx",
+   "inputs": [
+    {
+     "name": "x",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      1.0,
+      5.0,
+      -2.0,
+      4.0,
+      0.0,
+      3.0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "f32",
+     "shape": [
+      2,
+      1
+     ],
+     "data": [
+      4.0,
+      7.0
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "reduce_mean",
+   "op": "ReduceMean",
+   "model": "models/reduce_mean.onnx",
+   "inputs": [
+    {
+     "name": "x",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      1.0,
+      5.0,
+      -2.0,
+      4.0,
+      0.0,
+      3.0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "f32",
+     "shape": [
+      2,
+      1
+     ],
+     "data": [
+      1.3333333730697632,
+      2.3333332538604736
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "reduce_max",
+   "op": "ReduceMax",
+   "model": "models/reduce_max.onnx",
+   "inputs": [
+    {
+     "name": "x",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      1.0,
+      5.0,
+      -2.0,
+      4.0,
+      0.0,
+      3.0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "f32",
+     "shape": [
+      2,
+      1
+     ],
+     "data": [
+      5.0,
+      4.0
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "reduce_min",
+   "op": "ReduceMin",
+   "model": "models/reduce_min.onnx",
+   "inputs": [
+    {
+     "name": "x",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      1.0,
+      5.0,
+      -2.0,
+      4.0,
+      0.0,
+      3.0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "f32",
+     "shape": [
+      2,
+      1
+     ],
+     "data": [
+      -2.0,
+      0.0
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "pad_constant",
+   "op": "Pad",
+   "model": "models/pad_constant.onnx",
+   "inputs": [
+    {
+     "name": "x",
+     "dtype": "f32",
+     "shape": [
+      1,
+      2,
+      3,
+      4
+     ],
+     "data": [
+      0.0,
+      1.0,
+      2.0,
+      3.0,
+      4.0,
+      5.0,
+      6.0,
+      7.0,
+      8.0,
+      9.0,
+      10.0,
+      11.0,
+      12.0,
+      13.0,
+      14.0,
+      15.0,
+      16.0,
+      17.0,
+      18.0,
+      19.0,
+      20.0,
+      21.0,
+      22.0,
+      23.0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "f32",
+     "shape": [
+      1,
+      2,
+      4,
+      5
+     ],
+     "data": [
+      1.5,
+      1.5,
+      1.5,
+      1.5,
+      1.5,
+      0.0,
+      1.0,
+      2.0,
+      3.0,
+      1.5,
+      4.0,
+      5.0,
+      6.0,
+      7.0,
+      1.5,
+      8.0,
+      9.0,
+      10.0,
+      11.0,
+      1.5,
+      1.5,
+      1.5,
+      1.5,
+      1.5,
+      1.5,
+      12.0,
+      13.0,
+      14.0,
+      15.0,
+      1.5,
+      16.0,
+      17.0,
+      18.0,
+      19.0,
+      1.5,
+      20.0,
+      21.0,
+      22.0,
+      23.0,
+      1.5
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "pad_edge",
+   "op": "Pad",
+   "model": "models/pad_edge.onnx",
+   "inputs": [
+    {
+     "name": "x",
+     "dtype": "f32",
+     "shape": [
+      1,
+      2,
+      3,
+      4
+     ],
+     "data": [
+      0.0,
+      1.0,
+      2.0,
+      3.0,
+      4.0,
+      5.0,
+      6.0,
+      7.0,
+      8.0,
+      9.0,
+      10.0,
+      11.0,
+      12.0,
+      13.0,
+      14.0,
+      15.0,
+      16.0,
+      17.0,
+      18.0,
+      19.0,
+      20.0,
+      21.0,
+      22.0,
+      23.0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "f32",
+     "shape": [
+      1,
+      2,
+      4,
+      5
+     ],
+     "data": [
+      0.0,
+      1.0,
+      2.0,
+      3.0,
+      3.0,
+      0.0,
+      1.0,
+      2.0,
+      3.0,
+      3.0,
+      4.0,
+      5.0,
+      6.0,
+      7.0,
+      7.0,
+      8.0,
+      9.0,
+      10.0,
+      11.0,
+      11.0,
+      12.0,
+      13.0,
+      14.0,
+      15.0,
+      15.0,
+      12.0,
+      13.0,
+      14.0,
+      15.0,
+      15.0,
+      16.0,
+      17.0,
+      18.0,
+      19.0,
+      19.0,
+      20.0,
+      21.0,
+      22.0,
+      23.0,
+      23.0
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "pad_reflect",
+   "op": "Pad",
+   "model": "models/pad_reflect.onnx",
+   "inputs": [
+    {
+     "name": "x",
+     "dtype": "f32",
+     "shape": [
+      1,
+      2,
+      3,
+      4
+     ],
+     "data": [
+      0.0,
+      1.0,
+      2.0,
+      3.0,
+      4.0,
+      5.0,
+      6.0,
+      7.0,
+      8.0,
+      9.0,
+      10.0,
+      11.0,
+      12.0,
+      13.0,
+      14.0,
+      15.0,
+      16.0,
+      17.0,
+      18.0,
+      19.0,
+      20.0,
+      21.0,
+      22.0,
+      23.0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "f32",
+     "shape": [
+      1,
+      2,
+      4,
+      5
+     ],
+     "data": [
+      4.0,
+      5.0,
+      6.0,
+      7.0,
+      6.0,
+      0.0,
+      1.0,
+      2.0,
+      3.0,
+      2.0,
+      4.0,
+      5.0,
+      6.0,
+      7.0,
+      6.0,
+      8.0,
+      9.0,
+      10.0,
+      11.0,
+      10.0,
+      16.0,
+      17.0,
+      18.0,
+      19.0,
+      18.0,
+      12.0,
+      13.0,
+      14.0,
+      15.0,
+      14.0,
+      16.0,
+      17.0,
+      18.0,
+      19.0,
+      18.0,
+      20.0,
+      21.0,
+      22.0,
+      23.0,
+      22.0
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "pad_wrap",
+   "op": "Pad",
+   "model": "models/pad_wrap.onnx",
+   "inputs": [
+    {
+     "name": "x",
+     "dtype": "f32",
+     "shape": [
+      1,
+      2,
+      3,
+      4
+     ],
+     "data": [
+      0.0,
+      1.0,
+      2.0,
+      3.0,
+      4.0,
+      5.0,
+      6.0,
+      7.0,
+      8.0,
+      9.0,
+      10.0,
+      11.0,
+      12.0,
+      13.0,
+      14.0,
+      15.0,
+      16.0,
+      17.0,
+      18.0,
+      19.0,
+      20.0,
+      21.0,
+      22.0,
+      23.0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "f32",
+     "shape": [
+      1,
+      2,
+      4,
+      5
+     ],
+     "data": [
+      8.0,
+      9.0,
+      10.0,
+      11.0,
+      8.0,
+      0.0,
+      1.0,
+      2.0,
+      3.0,
+      0.0,
+      4.0,
+      5.0,
+      6.0,
+      7.0,
+      4.0,
+      8.0,
+      9.0,
+      10.0,
+      11.0,
+      8.0,
+      20.0,
+      21.0,
+      22.0,
+      23.0,
+      20.0,
+      12.0,
+      13.0,
+      14.0,
+      15.0,
+      12.0,
+      16.0,
+      17.0,
+      18.0,
+      19.0,
+      16.0,
+      20.0,
+      21.0,
+      22.0,
+      23.0,
+      20.0
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "pad_rank2_i64",
+   "op": "Pad",
+   "model": "models/pad_rank2_i64.onnx",
+   "inputs": [
+    {
+     "name": "x",
+     "dtype": "i64",
+     "shape": [
+      2,
+      2
+     ],
+     "data": [
+      1,
+      2,
+      3,
+      4
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "i64",
+     "shape": [
+      4,
+      2
+     ],
+     "data": [
+      7,
+      7,
+      1,
+      2,
+      3,
+      4,
+      7,
+      7
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "resize_nearest",
+   "op": "Resize",
+   "model": "models/resize_nearest.onnx",
+   "inputs": [
+    {
+     "name": "x",
+     "dtype": "f32",
+     "shape": [
+      1,
+      1,
+      2,
+      2
+     ],
+     "data": [
+      0.0,
+      1.0,
+      2.0,
+      3.0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "f32",
+     "shape": [
+      1,
+      1,
+      4,
+      4
+     ],
+     "data": [
+      0.0,
+      0.0,
+      1.0,
+      1.0,
+      0.0,
+      0.0,
+      1.0,
+      1.0,
+      2.0,
+      2.0,
+      3.0,
+      3.0,
+      2.0,
+      2.0,
+      3.0,
+      3.0
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "resize_sizes",
+   "op": "Resize",
+   "model": "models/resize_sizes.onnx",
+   "inputs": [
+    {
+     "name": "x",
+     "dtype": "f32",
+     "shape": [
+      1,
+      1,
+      2,
+      2
+     ],
+     "data": [
+      0.0,
+      1.0,
+      2.0,
+      3.0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "f32",
+     "shape": [
+      1,
+      1,
+      4,
+      4
+     ],
+     "data": [
+      0.0,
+      0.0,
+      1.0,
+      1.0,
+      0.0,
+      0.0,
+      1.0,
+      1.0,
+      2.0,
+      2.0,
+      3.0,
+      3.0,
+      2.0,
+      2.0,
+      3.0,
+      3.0
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "conv",
+   "op": "Conv",
+   "model": "models/conv.onnx",
+   "inputs": [
+    {
+     "name": "x",
+     "dtype": "f32",
+     "shape": [
+      1,
+      1,
+      4,
+      4
+     ],
+     "data": [
+      0.0,
+      1.0,
+      2.0,
+      3.0,
+      4.0,
+      5.0,
+      6.0,
+      7.0,
+      8.0,
+      9.0,
+      10.0,
+      11.0,
+      12.0,
+      13.0,
+      14.0,
+      15.0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "f32",
+     "shape": [
+      1,
+      1,
+      3,
+      3
+     ],
+     "data": [
+      -2.75,
+      -2.25,
+      -1.75,
+      -0.75,
+      -0.25,
+      0.25,
+      1.25,
+      1.75,
+      2.25
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "conv_transpose",
+   "op": "ConvTranspose",
+   "model": "models/conv_transpose.onnx",
+   "inputs": [
+    {
+     "name": "x",
+     "dtype": "f32",
+     "shape": [
+      1,
+      1,
+      3,
+      3
+     ],
+     "data": [
+      0.0,
+      1.0,
+      2.0,
+      3.0,
+      4.0,
+      5.0,
+      6.0,
+      7.0,
+      8.0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "f32",
+     "shape": [
+      1,
+      1,
+      4,
+      4
+     ],
+     "data": [
+      0.0,
+      1.0,
+      2.0,
+      0.0,
+      3.0,
+      4.5,
+      5.0,
+      -2.0,
+      7.5,
+      6.0,
+      6.5,
+      -5.0,
+      3.0,
+      -2.5,
+      -3.0,
+      -8.0
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "max_pool",
+   "op": "MaxPool",
+   "model": "models/max_pool.onnx",
+   "inputs": [
+    {
+     "name": "x",
+     "dtype": "f32",
+     "shape": [
+      1,
+      1,
+      4,
+      4
+     ],
+     "data": [
+      0.0,
+      1.0,
+      2.0,
+      3.0,
+      4.0,
+      5.0,
+      6.0,
+      7.0,
+      8.0,
+      9.0,
+      10.0,
+      11.0,
+      12.0,
+      13.0,
+      14.0,
+      15.0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "f32",
+     "shape": [
+      1,
+      1,
+      2,
+      2
+     ],
+     "data": [
+      5.0,
+      7.0,
+      13.0,
+      15.0
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "avg_pool",
+   "op": "AveragePool",
+   "model": "models/avg_pool.onnx",
+   "inputs": [
+    {
+     "name": "x",
+     "dtype": "f32",
+     "shape": [
+      1,
+      1,
+      4,
+      4
+     ],
+     "data": [
+      0.0,
+      1.0,
+      2.0,
+      3.0,
+      4.0,
+      5.0,
+      6.0,
+      7.0,
+      8.0,
+      9.0,
+      10.0,
+      11.0,
+      12.0,
+      13.0,
+      14.0,
+      15.0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "f32",
+     "shape": [
+      1,
+      1,
+      2,
+      2
+     ],
+     "data": [
+      2.5,
+      4.5,
+      10.5,
+      12.5
+     ]
+    }
+   ],
+   "rtol": 1e-05,
+   "atol": 0.0001
+  },
+  {
+   "name": "global_avg_pool",
+   "op": "GlobalAveragePool",
+   "model": "models/global_avg_pool.onnx",
+   "inputs": [
+    {
+     "name": "x",
+     "dtype": "f32",
+     "shape": [
+      1,
+      2,
+      3,
+      3
+     ],
+     "data": [
+      0.0,
+      1.0,
+      2.0,
+      3.0,
+      4.0,
+      5.0,
+      6.0,
+      7.0,
+      8.0,
+      9.0,
+      10.0,
+      11.0,
+      12.0,
+      13.0,
+      14.0,
+      15.0,
+      16.0,
+      17.0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "f32",
+     "shape": [
+      1,
+      2,
+      1,
+      1
+     ],
+     "data": [
+      4.0,
+      13.0
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "matmul",
+   "op": "MatMul",
+   "model": "models/matmul.onnx",
+   "inputs": [
+    {
+     "name": "a",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      1.0,
+      2.0,
+      3.0,
+      4.0,
+      5.0,
+      6.0
+     ]
+    },
+    {
+     "name": "b",
+     "dtype": "f32",
+     "shape": [
+      3,
+      2
+     ],
+     "data": [
+      1.0,
+      2.0,
+      3.0,
+      1.0,
+      0.0,
+      -1.0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "f32",
+     "shape": [
+      2,
+      2
+     ],
+     "data": [
+      7.0,
+      1.0,
+      19.0,
+      7.0
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "matmul_batched",
+   "op": "MatMul",
+   "model": "models/matmul_batched.onnx",
+   "inputs": [
+    {
+     "name": "a",
+     "dtype": "f32",
+     "shape": [
+      2,
+      2,
+      3
+     ],
+     "data": [
+      0.0,
+      1.0,
+      2.0,
+      3.0,
+      4.0,
+      5.0,
+      6.0,
+      7.0,
+      8.0,
+      9.0,
+      10.0,
+      11.0
+     ]
+    },
+    {
+     "name": "b",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3,
+      2
+     ],
+     "data": [
+      0.0,
+      1.0,
+      2.0,
+      3.0,
+      4.0,
+      5.0,
+      6.0,
+      7.0,
+      8.0,
+      9.0,
+      10.0,
+      11.0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "f32",
+     "shape": [
+      2,
+      2,
+      2
+     ],
+     "data": [
+      10.0,
+      13.0,
+      28.0,
+      40.0,
+      172.0,
+      193.0,
+      244.0,
+      274.0
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "gemm",
+   "op": "Gemm",
+   "model": "models/gemm.onnx",
+   "inputs": [
+    {
+     "name": "a",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3
+     ],
+     "data": [
+      1.0,
+      2.0,
+      3.0,
+      4.0,
+      5.0,
+      6.0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "f32",
+     "shape": [
+      2,
+      2
+     ],
+     "data": [
+      7.5,
+      0.5,
+      19.5,
+      6.5
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "einsum",
+   "op": "Einsum",
+   "model": "models/einsum.onnx",
+   "inputs": [
+    {
+     "name": "a",
+     "dtype": "f32",
+     "shape": [
+      2,
+      2,
+      3
+     ],
+     "data": [
+      0.0,
+      1.0,
+      2.0,
+      3.0,
+      4.0,
+      5.0,
+      6.0,
+      7.0,
+      8.0,
+      9.0,
+      10.0,
+      11.0
+     ]
+    },
+    {
+     "name": "b",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3,
+      2
+     ],
+     "data": [
+      0.0,
+      1.0,
+      2.0,
+      3.0,
+      4.0,
+      5.0,
+      6.0,
+      7.0,
+      8.0,
+      9.0,
+      10.0,
+      11.0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "f32",
+     "shape": [
+      2,
+      2,
+      2
+     ],
+     "data": [
+      10.0,
+      13.0,
+      28.0,
+      40.0,
+      172.0,
+      193.0,
+      244.0,
+      274.0
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "grid_sample",
+   "op": "GridSample",
+   "model": "models/grid_sample.onnx",
+   "inputs": [
+    {
+     "name": "x",
+     "dtype": "f32",
+     "shape": [
+      1,
+      1,
+      3,
+      3
+     ],
+     "data": [
+      0.0,
+      1.0,
+      2.0,
+      3.0,
+      4.0,
+      5.0,
+      6.0,
+      7.0,
+      8.0
+     ]
+    },
+    {
+     "name": "g",
+     "dtype": "f32",
+     "shape": [
+      1,
+      2,
+      2,
+      2
+     ],
+     "data": [
+      0.0,
+      0.0,
+      0.5,
+      -0.5,
+      -0.5,
+      0.5,
+      0.25,
+      0.25
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "f32",
+     "shape": [
+      1,
+      1,
+      2,
+      2
+     ],
+     "data": [
+      4.0,
+      2.5,
+      5.5,
+      5.5
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "roi_align",
+   "op": "RoiAlign",
+   "model": "models/roi_align.onnx",
+   "inputs": [
+    {
+     "name": "x",
+     "dtype": "f32",
+     "shape": [
+      1,
+      1,
+      4,
+      4
+     ],
+     "data": [
+      0.0,
+      1.0,
+      2.0,
+      3.0,
+      4.0,
+      5.0,
+      6.0,
+      7.0,
+      8.0,
+      9.0,
+      10.0,
+      11.0,
+      12.0,
+      13.0,
+      14.0,
+      15.0
+     ]
+    },
+    {
+     "name": "rois",
+     "dtype": "f32",
+     "shape": [
+      2,
+      4
+     ],
+     "data": [
+      0.5,
+      0.5,
+      3.0,
+      3.0,
+      1.0,
+      1.0,
+      2.5,
+      2.5
+     ]
+    },
+    {
+     "name": "bi",
+     "dtype": "i64",
+     "shape": [
+      2
+     ],
+     "data": [
+      0,
+      0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "f32",
+     "shape": [
+      2,
+      1,
+      2,
+      2
+     ],
+     "data": [
+      3.125,
+      4.375,
+      8.125,
+      9.375,
+      4.375,
+      5.125,
+      7.375,
+      8.125
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "mask_box",
+   "op": "MaskBox",
+   "model": "models/mask_box.onnx",
+   "inputs": [
+    {
+     "name": "logits",
+     "dtype": "f32",
+     "shape": [
+      2,
+      4
+     ],
+     "data": [
+      0.0,
+      1.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0
+     ]
+    },
+    {
+     "name": "ga",
+     "dtype": "f32",
+     "shape": [
+      2,
+      2
+     ],
+     "data": [
+      0.0,
+      1.0,
+      2.0,
+      3.0
+     ]
+    },
+    {
+     "name": "gb",
+     "dtype": "f32",
+     "shape": [
+      2,
+      2
+     ],
+     "data": [
+      10.0,
+      20.0,
+      30.0,
+      40.0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "any",
+     "dtype": "bool",
+     "shape": [
+      2
+     ],
+     "data": [
+      1,
+      0
+     ]
+    },
+    {
+     "name": "maxa",
+     "dtype": "f32",
+     "shape": [
+      2
+     ],
+     "data": [
+      1.0,
+      0.0
+     ]
+    },
+    {
+     "name": "maxb",
+     "dtype": "f32",
+     "shape": [
+      2
+     ],
+     "data": [
+      20.0,
+      0.0
+     ]
+    },
+    {
+     "name": "mina",
+     "dtype": "f32",
+     "shape": [
+      2
+     ],
+     "data": [
+      1.0,
+      999.0
+     ]
+    },
+    {
+     "name": "minb",
+     "dtype": "f32",
+     "shape": [
+      2
+     ],
+     "data": [
+      20.0,
+      999.0
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "nms",
+   "op": "NonMaxSuppression",
+   "model": "models/nms.onnx",
+   "inputs": [
+    {
+     "name": "boxes",
+     "dtype": "f32",
+     "shape": [
+      1,
+      4,
+      4
+     ],
+     "data": [
+      0.0,
+      0.0,
+      10.0,
+      10.0,
+      0.0,
+      0.0,
+      10.0,
+      10.0,
+      0.0,
+      0.0,
+      5.0,
+      5.0,
+      20.0,
+      20.0,
+      30.0,
+      30.0
+     ]
+    },
+    {
+     "name": "scores",
+     "dtype": "f32",
+     "shape": [
+      1,
+      2,
+      4
+     ],
+     "data": [
+      0.8999999761581421,
+      0.8999999761581421,
+      0.800000011920929,
+      0.699999988079071,
+      0.10000000149011612,
+      0.5,
+      0.4000000059604645,
+      0.30000001192092896
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "i64",
+     "shape": [
+      6,
+      3
+     ],
+     "data": [
+      0,
+      0,
+      0,
+      0,
+      0,
+      2,
+      0,
+      0,
+      3,
+      0,
+      1,
+      1,
+      0,
+      1,
+      2,
+      0,
+      1,
+      3
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "nms_batch",
+   "op": "NonMaxSuppression",
+   "model": "models/nms_batch.onnx",
+   "inputs": [
+    {
+     "name": "boxes",
+     "dtype": "f32",
+     "shape": [
+      2,
+      3,
+      4
+     ],
+     "data": [
+      5.0,
+      5.0,
+      10.0,
+      10.0,
+      5.0,
+      5.0,
+      10.0,
+      10.0,
+      0.0,
+      0.0,
+      4.0,
+      4.0,
+      2.0,
+      2.0,
+      4.0,
+      4.0,
+      10.0,
+      10.0,
+      2.0,
+      2.0,
+      0.0,
+      0.0,
+      3.0,
+      3.0
+     ]
+    },
+    {
+     "name": "scores",
+     "dtype": "f32",
+     "shape": [
+      2,
+      2,
+      3
+     ],
+     "data": [
+      0.8999999761581421,
+      0.800000011920929,
+      0.699999988079071,
+      0.10000000149011612,
+      0.20000000298023224,
+      0.30000001192092896,
+      0.5,
+      0.4000000059604645,
+      0.30000001192092896,
+      0.8999999761581421,
+      0.6000000238418579,
+      0.5
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "i64",
+     "shape": [
+      8,
+      3
+     ],
+     "data": [
+      0,
+      0,
+      0,
+      0,
+      0,
+      2,
+      0,
+      1,
+      2,
+      0,
+      1,
+      1,
+      1,
+      0,
+      0,
+      1,
+      0,
+      1,
+      1,
+      1,
+      0,
+      1,
+      1,
+      1
+     ]
+    }
+   ],
+   "rtol": 0.0001,
+   "atol": 0.0001
+  },
+  {
+   "name": "loop",
+   "op": "Loop",
+   "model": "models/loop.onnx",
+   "inputs": [
+    {
+     "name": "trip",
+     "dtype": "i64",
+     "shape": [],
+     "data": [
+      3
+     ]
+    },
+    {
+     "name": "cond",
+     "dtype": "bool",
+     "shape": [],
+     "data": [
+      1
+     ]
+    },
+    {
+     "name": "v0",
+     "dtype": "f32",
+     "shape": [
+      2
+     ],
+     "data": [
+      1.0,
+      2.0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "v_final",
+     "dtype": "f32",
+     "shape": [
+      2
+     ],
+     "data": [
+      4.0,
+      5.0
+     ]
+    }
+   ],
+   "rtol": 1e-05,
+   "atol": 0.0001
+  },
+  {
+   "name": "if_true",
+   "op": "If",
+   "model": "models/if_true.onnx",
+   "inputs": [
+    {
+     "name": "cond",
+     "dtype": "bool",
+     "shape": [],
+     "data": [
+      1
+     ]
+    },
+    {
+     "name": "x",
+     "dtype": "f32",
+     "shape": [
+      2
+     ],
+     "data": [
+      2.0,
+      -3.0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "f32",
+     "shape": [
+      2
+     ],
+     "data": [
+      3.0,
+      -2.0
+     ]
+    }
+   ],
+   "rtol": 1e-05,
+   "atol": 0.0001
+  },
+  {
+   "name": "if_false",
+   "op": "If",
+   "model": "models/if_false.onnx",
+   "inputs": [
+    {
+     "name": "cond",
+     "dtype": "bool",
+     "shape": [],
+     "data": [
+      0
+     ]
+    },
+    {
+     "name": "x",
+     "dtype": "f32",
+     "shape": [
+      2
+     ],
+     "data": [
+      2.0,
+      -3.0
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "y",
+     "dtype": "f32",
+     "shape": [
+      2
+     ],
+     "data": [
+      1.0,
+      -4.0
+     ]
+    }
+   ],
+   "rtol": 1e-05,
+   "atol": 0.0001
+  }
+ ]
+}

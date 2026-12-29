@@ -201,6 +201,11 @@ ew_op ew_from_name(const std::string & n) {
 
 // The activation parameters of the activations that have them.
 std::vector<float> act_params(const op_ctx & c, const std::string & name) {
+    if (name == "Gelu") {
+        // approximate="tanh" selects the tanh approximation; the default
+        // (and "none") is the exact erf form.
+        return {c.attr_s("approximate") == "tanh" ? 1.0f : 0.0f};
+    }
     if (name == "HardSigmoid") {
         // alpha and beta, or ONNX's defaults of 0.2 and 0.5, in the linear
         // form the epilogue computes.
@@ -2861,8 +2866,13 @@ void exec_scatter_elements(op_ctx & c) {
     // with a blocking wait, and the inputs are already here.
     const bool small_int_host = ints && data->count <= (size_t)8192 && data->on_host &&
                                 idx->on_host && upd->on_host;
-    if (!small_int_host && okind >= 0 && ikind >= 0 && L > 0 && T > 0 && dim > 0 && data->dev &&
-        idx->dev && upd->dev && c.out[0]->dev) {
+    // The device kernel walks one index per (outer, inner) position (or the
+    // legacy slice form where updates have the data's shape).  Standard
+    // ScatterElements can have several indices along the scattered axis, so
+    // those models fall through to the host's full coordinate scatter.
+    const bool kernel_shape_ok = (int64_t)idx->count == L * T;
+    if (!small_int_host && kernel_shape_ok && okind >= 0 && ikind >= 0 && L > 0 && T > 0 &&
+        dim > 0 && data->dev && idx->dev && upd->dev && c.out[0]->dev) {
         q_copy_dev(c.q, data->dev, c.out[0]->dev, data->count * runtime_elem_size(data->dtype));
         scatter_elements_launch(c.q, data->dev, idx->dev, ikind, (int64_t)idx->count, upd->dev,
                                 (int64_t)upd->count, c.out[0]->dev, L, T, dim, slice_form, okind);
@@ -2892,7 +2902,32 @@ void exec_scatter_elements(op_ctx & c) {
         si::logf("\n");
     }
     // The updates carry a slice of the axis dim, or one value per index.
-    const bool host_slice_form = u.size() >= (size_t)(data->count) && data->count > 0;
+    const bool host_slice_form = u.size() >= (size_t)data->count && data->count > 0 &&
+                                 ids.size() == (size_t)(L * T);
+    if (!host_slice_form) {
+        // Standard ScatterElements: every index entry is one element of
+        // updates, at the same coordinates except for the scattered axis.
+        // (Duplicates are last-wins, matching ONNX Runtime.)
+        for (size_t n = 0; n < ids.size(); ++n) {
+            int64_t id = ids[n];
+            if (id < 0) id += dim;
+            if (id < 0 || id >= dim) continue;
+            int64_t rem = (int64_t)n, off = 0;
+            for (int64_t d = rank - 1; d >= 0; --d) {
+                const int64_t ed = idx->shape.size() > (size_t)d && idx->shape[(size_t)d] > 0
+                                           ? idx->shape[(size_t)d]
+                                           : 1;
+                const int64_t c = rem % ed;
+                rem /= ed;
+                off += (d == axis ? id : c) * stride[(size_t)d];
+            }
+            if (off >= 0 && off < (int64_t)res.size() && n < u.size()) {
+                res[(size_t)off] = u[n];
+            }
+        }
+        write_host_values(c, res);
+        return;
+    }
     for (int64_t l = 0; l < L; ++l) {
         // The leading coordinates, in the data's dims.
         int64_t base = 0, rem = l;

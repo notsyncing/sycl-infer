@@ -34,7 +34,7 @@ struct ew_functor {
         case ew_op::erf: return std::erf(a);
         case ew_op::floor: return std::floor(a);
         case ew_op::ceil: return std::ceil(a);
-        case ew_op::round: return std::round(a);
+        case ew_op::round: return std::nearbyint(a);
         case ew_op::relu: return a > 0.0f ? a : 0.0f;
         case ew_op::sigmoid: {
             // Numerically stable: the exponent is never positive, so it
@@ -58,8 +58,13 @@ struct ew_functor {
             return a * c;
         }
         case ew_op::gelu: {
-            const float c = 0.7978845608028654f;
-            return 0.5f * a * (1.0f + std::tanh(c * (a + 0.044715f * a * a * a)));
+            // ONNX Gelu defaults to the exact erf form; approximate="tanh"
+            // selects the tanh form (params[0] is the selector).
+            if (params[0] > 0.5f) {
+                const float c = 0.7978845608028654f;
+                return 0.5f * a * (1.0f + std::tanh(c * (a + 0.044715f * a * a * a)));
+            }
+            return 0.5f * a * (1.0f + std::erf(a * 0.7071067811865475f));
         }
         case ew_op::silu: return a / (1.0f + std::exp(-a));
         case ew_op::softplus: return std::log1p(std::exp(a));
@@ -117,10 +122,7 @@ float apply_act(float v, ew_op act, const act_params_t & params) {
         const float c = t < 0.0f ? 0.0f : (t > 1.0f ? 1.0f : t);
         return v * c;
     }
-    case ew_op::gelu: {
-        const float c = 0.7978845608028654f;
-        return 0.5f * v * (1.0f + std::tanh(c * (v + 0.044715f * v * v * v)));
-    }
+    case ew_op::gelu: return 0.5f * v * (1.0f + std::erf(v * 0.7071067811865475f));
     case ew_op::silu: return v / (1.0f + std::exp(-v));
     case ew_op::clip: return v < params.p[0] ? params.p[0] : (v > params.p[1] ? params.p[1] : v);
     case ew_op::tanh: return std::tanh(v);
