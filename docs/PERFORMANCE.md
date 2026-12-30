@@ -105,7 +105,7 @@ compare builds with; the server's is the number a user feels.
 | Qwen3.8-27B | `Qwen3.8-27B-UD-Q4_K_M.gguf` | `qwen35` - dense | two cards: `--layer-map 0-31:gpu.0,32-63:gpu.1` |
 | Qwen3.6-35B-A3B | `Qwen3.6-35B-A3B-UD-Q4_K_M.gguf` | `qwen35moe` - routed MoE, 256 experts, 8 active | two cards: `--layer-map 0-19:gpu.0,20-39:gpu.1` |
 | Qwen3.8-Flash-Next | `Qwen3.8-Flash-Next-UD-Q4_K_XL-0000N-of-00004.gguf` | `qwen4exp` - HC + PLE + QSA, 512 routed experts (top-10) | two cards; host-resident expert bank (§4.4) |
-| Qwen4-35B-A3B | `Qwen4-35B-A3B-UD-Q4_K_M-0000N-of-00002.gguf` | `qwen4exp` - HC + PLE + QSA, 40 layers + bundled NextN, 256 experts (top-8), merged tensors | two cards; 40/40 layers x 256/256 experts resident at 1M i4 KV — see §5 |
+| Qwen4-35B-A3B | `Qwen4-35B-A3B-UD-Q4_K_M-0000N-of-00002.gguf` | `qwen4exp` - HC + PLE + QSA, 40 layers + bundled NextN, 256 experts (top-8), merged tensors | two cards; all 40 layers resident, ~251/256 experts/layer at 1M i4 KV (`--max-slots 4`, balanced 20/20 split) — see §5 |
 | DeepSeek-V4.1-Flash | `DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-0000N-of-00007.gguf` (+ Engram) | `deepseek41` - all-MoE, MLA/DSA, mHC, Engram, DSpark sidecar | two cards + host Engram bank (§6.4) |
 | Inkling-2-Mini | `Inkling-2-Mini-UD-Q4_K_M.gguf` | `inkling2_loop` - looped-MoE, no RoPE, DSpark sidecar | two cards (§12) |
 | MinerU2.5-Pro-2605-1.2B | `MinerU2.5-Pro-2605-1.2B-*.gguf` + mmproj | `qwen2vl` - dense Qwen2-VL decoder | one card (§8.4) |
@@ -273,7 +273,7 @@ margins move by <1 logit — a near-tie-level accumulation change); `test_moe_gr
 a 5.3 GiB dense trunk and a 71.7 GiB host-resident expert bank behind a per-expert LRU on the
 cards.  **Configuration** (AOT Release, 2x Arc A770, main `5556a78`, oneAPI 2026.2, oneDNN
 2026.1; 2026-12-26 bench): `--layer-map 0-19:gpu.0,20-47:gpu.1 --moe-vram-mb 14000 --kv-type f16
---max-slots 16`, tail-skip 0 (exact expert set), pooled QSA (`PF_QSA_POOL`) with the device
+--max-slots 16`, tail-skip 0 (exact expert set), exact per-token QSA KV with the device
 selector, PC **on** for the current table (PC-off diagnostic listed separately), the defaults
 `PF_Q4_PREFILL_K32=1`, `PF_Q4_PF_SUPER=0` and PLE auto IO selecting buffered io_uring on the
 disk-backed table (RAM tier 2560 MiB).  The 20/28 split is the x8 slot, so the x16 card gets

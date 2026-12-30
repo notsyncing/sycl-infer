@@ -354,6 +354,11 @@ scalar 下是 `nullptr`（CPU kernel `common.cpp` 的 scalar ISA 分支），而
 
 ### 6.2 权重转换
 
+当设备 profile `wt.dense_native=1`（A770 默认；`PF_DENSE_NATIVE` 覆盖）时，`add_weight_rows`
+先按原生宽度路由（见 §6.6）：Q8_0 直接存无损 grouped 布局，BF16 存原始 BF16，Q5_K/Q6_K/Q3_K/
+cb4/u4/Q2_0/raw-FP 各存原生平面，**只有非原生或显式 `PF_DENSE_NATIVE=0` 才走下面的 int8 转换**。
+下面的转换仍是 `PF_DENSE_NATIVE=0`、旧 profile 以及部分视觉/非原生张量的路径。
+
 每个 GGUF 量化张量在主机侧逐行反量化，重化为**行主序 int8 `[N][K]`**，权重 scale 是
 **每 32 值一组**的 f16 `[K/32][N]`（对应 oneDNN 的 grouped WEIGHTS scale，`mask=1, groups={32,1}`，
 `"ba"` 权重布局 + f32 dst）——与 K-quant 原生网格一致，比原来的每行 scale 精度高得多。
@@ -482,6 +487,26 @@ primitive 与两个 SYCL kernel 各跑一次，把一次性 kernel 加载挡在�
 （`gen0/gen1/ref` 220/220/567 对 248068/271/271），而所有单设备测试都通过；`PF_NAT=0` 是对应的
 二分开关（`dnnl_gemm.cpp:2320-2324`）。格式与守卫条件都在这里，kernel 侧的展开与发射几何见
 [03-kernels.md §5.8](03-kernels.md)。
+
+### 6.6 原生宽度 dense store（`PF_DENSE_NATIVE` / `wt.dense_native`，A770 默认开）
+
+`wt.dense_native=1`（A770 profile，Xe2/140v/iris 默认 0；可用 `PF_DENSE_NATIVE=0/1` 覆盖）时，
+`dnnl_gemm::add_weight*` 先按原生宽度路由，而不是构建一份有损的 dense int8 转换副本：
+
+| GGUF 类型 | 存储 / 精度 | 消费路径 |
+|---|---|---|
+| Q8_0(8) | 原生 grouped 布局（s8 值 + g-major f16 scale，**无损、1.0625 B/w**） | `gemm()`：M>=2 走 oneDNN grouped-int8 `nq8`（`PF_DENSE_Q8_DNNL=1`，~28–33 T-MAC/s）；M==1 走 `i8_grp_gemv` / `gemm_i8_quant_group_fast`。`weight_i8_group_planes()`、共享 CSR、head split 与 Q8-only 融合仍可直接读该布局 |
+| BF16(30) | 原始 BF16 行（**精确**） | `gemm()` M>=2 oneDNN BF16 XMX（~26–30 T-MAC/s）；M==1 `gemv_dec_vt`（K%256==0）或 native BF16 内核 |
+| Q5_K(13)/Q6_K(14)/Q3_K(11)/cb4(20,23)/u4(2,3,12)/Q2_0(42)/F16/F32 | 各原生平面 | `dense_k5_gemm_launch`/`k5_gemv`、`dense_q6_gemm_launch`/`q6_gemv`、`dense_q3_gemm_launch`/`q3_gemv`、`dense_cb4_gemm_launch`/`cb4_gemv`、u4 GEMM/`w4_gemv`、raw FP 内核 |
+| Q8_0 当 `PF_DENSE_NATIVE=0` | 旧 oneDNN int8 转换副本（1.0625 B/w，有损/f16 舍入） | 旧 `i8` grouped 路径，A/B 用 |
+
+接口：`weight_kind(key)` 返回 `native_width` / `int8_converted` / `none`，`has_weight_native(key)`
+只对原生宽度返回 true，`has_weight(key)` 对两种 GPU store 都返回 true（PP 门控据此判断该
+层的 dense 权重是否有 per-device store）。dense OCL 状态按 queue 维护（per-queue scratch，
+锁保护首次初始化、之后无锁/线程局部），因此两个 PP stage 线程各自操作自己的 device store
+与 scratch 是安全的。dense 路径的 M=1 原生 GEMV（u4/k5/q3）必须 `do_split=true` 写入偶/奇
+平面，调用方（qwen4exp `gemv`/`gemv_many`/`shared_*`/MTP）在 M==1 与 verify 都请求
+`do_split=true` 并对 M==1 请求 `need_sums=true`（见 §4.4/§6.5）。
 
 ---
 

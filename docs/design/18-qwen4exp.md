@@ -11,9 +11,10 @@ attention (QSA) and a routed MoE FFN.  One architecture key covers two files:
   the model-owned MTP path.
 * **`Qwen4-35B-A3B`** — the 35B variant (two shards, 40 trunk layers plus a
   bundled `blk.40.nextn.*` block, 256 routed experts top-8, `n_embd` 2048).
-  On 2x16 GB it is fully resident (40/40 layers x 256/256 experts) and packs a
-  capacity-gated u4 gate/up bank.  This is the model that uses the model-owned
-  MTP/NextN path.
+  On 2x16 GB all 40 layers are resident and the hot expert bank fills to nearly
+  all 256 experts per layer at short context; the 1M i4-KV deployment holds
+  ~251/256 experts per layer with `--max-slots 4`.  The u4 gate/up bank is
+  capacity-gated.  This is the model that uses the model-owned MTP/NextN path.
 
 The forward is model-owned (`arch_ops` row `hc_ple_qsa`): the generic
 `seg_plan`/`record_forward` machinery cannot express HC/PLE/QSA, so the walk,
@@ -218,7 +219,9 @@ it.  A map is synthesised when none is given (35B tier 17/40, 104 GiB even; the
 allocated before the bank is sized, so `q4_alloc_banks` clamps each card to
 what is free and logs the fit (`PF_Q4_BANK_RESERVE_MB`, default 128).
 `--max-slots` bounds recurrent state and QSA per-slot pools as well as
-sequences; 1M context requires `--max-slots 1`.
+sequences; the 1M deployment (`docker/router.qwen4-35b.json`) uses
+`--max-slots 4` with the balanced `0-19/20-39` split (hot bank ~251/256 experts
+per layer).
 
 ### 4.2 Prefill chunking and dense path
 
@@ -235,15 +238,36 @@ The scheduler calls `prefill_text` for the whole remaining prompt
   throttled progress line).
 * Multimodal prompts use the same chunker (`q4_prefill_mm`); see §4.6.
 
-Dense prefill uses the shared oneDNN int8 dense store and grouped-int8 GEMV
-groups.  `q4_forward` quantizes with `do_split=true` for prefill/verify so
-`dnnl_gemm::gemm` selects the batched `nat_gemm` path; GDN/attention groups
-share activation quantisation.  A `mode 1` tail with exactly one token is the
-edge case: `M==1` makes `dnnl_gemm::gemm` select its grouped-GEMV branch, which
-consumes activation group sums.  The dense `gemv()`, shared-expert and
-shared-down quantizers therefore request `need_sums=true` whenever `nr == 1`
-(or `ntok == 1`); otherwise that tail token reads stale sums and the whole
-stream degenerates (regression phase `tail_one` in `test_q4_concurrent`).  The HC `up` M>1 path through `gemv()` now takes the
+Dense prefill uses per-device native-width dense stores (`wt.dense_native=1`
+on A770; `PF_DENSE_NATIVE=0` restores the legacy oneDNN int8 conversion copy).
+A Q8_0 tensor keeps its native grouped layout (s8 values + g-major f16 scales)
+and runs the lossless oneDNN grouped-int8 `nq8` matmul (`PF_DENSE_Q8_DNNL=1`,
+~28–33 T-MAC/s) or `i8_grp_gemv`/fast GEMV at M==1; BF16 stays raw BF16 and
+runs oneDNN BF16 XMX (`~26–30 T-MAC/s`) with `gemv_dec_vt` at M==1; Q5_K/Q6_K/
+Q3_K/cb4/u4/Q2_0/raw-F16/F32 use their native kernels (`dense_k5_gemm_launch`,
+`dense_q6_gemm_launch`, `dense_q3_gemm_launch`, `dense_cb4_gemm_launch`,
+`w4_gemv`/u4 GEMM, raw FP).  There is no dense int8 expansion copy on the
+default A770 path.  `q4_dense_dnnl_dec_` defaults on when `rep.dnnl_int8` or
+any device resolves `dense_native`; `PF_Q4_DNNL_DEC=0/1` overrides only the
+diagnostic A/B.  The dense stores are per-device (`dnnl_for(d)`), including
+the native OCL/oneDNN scratch and per-queue `dense_ocl` state, so the two PP
+stage threads keep isolated stores/scratch.
+`q4_forward` quantizes with `do_split=true` for prefill/verify and for native
+u4/k5/q3 M==1 GEMVs so `dnnl_gemm::gemm` selects the batched `nat_gemm` path
+and the split-native GEMV branches; GDN/attention groups share activation
+quantisation.  A `mode 1` tail with exactly one token is the edge case: `M==1`
+makes `dnnl_gemm::gemm` select its grouped-GEMV branch, which consumes
+activation group sums.  The dense `gemv()`, shared-expert and shared-down
+quantizers therefore request `need_sums=true` whenever `nr == 1` (or
+`ntok == 1`), and the native split planes need `do_split=true` even at M==1
+(one row cannot reuse the unsplit grouped form for u4/k5/q3); otherwise that
+tail token reads stale sums/planes and the whole stream degenerates
+(regression `tail_one` in `test_q4_concurrent`).  Shared prefill uses the
+grouped-int8 CSR GEMM for Q8/int8 stores directly on the routed activation
+tile; a non-Q8 native shared store quantizes into the per-device `dnnl_gemm`
+instance scratch and runs the native GEMM path instead (no engine-global host
+buffer; `weight_concat_token` is disabled under PP/capture because it lazily
+allocates and waits on its queue).  The HC `up` M>1 path through `gemv()` now takes the
 oneDNN int8 GEMM (`nat_gemm`, grouped K%32 store) for the 104 GiB K=320 weight
 too (`PF_Q4_PREFILL_K32=1` default; `=0` restores the decode
 `q4_up_gemv_launch` one-workgroup-per-token-column kernel).  This is a
@@ -253,7 +277,8 @@ hc_ffn 1.91 s -> 0.08 s) and the 4k confident answer and PC cold/warm
 bit-identical logits are preserved (`17/4`, logits `16(25.6465) ...`); the 1k
 prompt top1-top2 margin is <1 (near-tie policy).  PLE prefill
 projections default to the device (`PF_Q4_PLEGPU_PF=1`) and BF16 PLE weights
-use the int8 store (`rep.dense_bf16_int8`).
+use the native BF16 store (exact raw BF16; the legacy int8 conversion is only
+built when `PF_DENSE_NATIVE=0`).
 
 Dense attention above `idx_top_k` is only reached when QSA is off or a
 prefix-cache/unsupported path falls back; the shared `attn_xmx_launch` path
@@ -288,9 +313,15 @@ safety gates always fall back to serial, even when forced:
 * two GPU backends with a contiguous `0..split-1` / `split..n-1` layer map
   and a valid slot (`slot < state_slots_`, so multi-slot servers work when the
   bank is full-resident);
-* every layer has the full-residency expert bank and the on-device oneDNN
-  shared-expert store (non-DNNL, host-router, `PF_Q4_NO_SHGPU`, `PF_Q4_HIST`,
-  `PF_Q4_FFCMP`, `PF_Q4_PREF_DEV_IDS=0`, ablation flags all refuse);
+* every layer has the full-residency expert bank and every dense weight that a
+  stage thread can consume resolves to a per-device GPU store (native-width
+  or the oneDNN int8 fallback store) on that layer's device, including the
+  shared-expert gate/up/down (`has_dense_store`/`all_shared_dense`); the PP
+  gate records `dense_native` from the resolved stores rather than requiring
+  oneDNN int8 conversion.  Non-DNNL, host-router, `PF_Q4_NO_SHGPU`,
+  `PF_Q4_HIST`, `PF_Q4_FFCMP`, `PF_Q4_PREF_DEV_IDS=0`, ablation flags all
+  refuse; the shared-expert host fallback and engine-global `q4_host_mix_`/
+  `q4_moe_sh_`/`q4_moe_shout_` scratch are never used by a stage thread;
 * no multimodal prompt (`q4_prefill_mm` passes a non-null `mm_prompt`), no
   MTP/NextN draft (`mtp.mtp_on`, `draft_requested_`, `q4_mtp_enabled`), no
   verify (`q4_verify_on_`), PLE layer in stage 0;
@@ -811,7 +842,8 @@ implement the same canonical rule.  The cache stores the **raw** indexer key
 and ring per (attention layer, slot).  The fixed 4/8/... pool width is a
 loader fact, not a literal.  Selection sets are exact on the measured cells;
 sparse device prefill/decode attention is bit-identical to the gather path
-for f16/i8, while dense <=2048-key output is byte-identical.  `PF_Q4_QSADBG`
+for f16/i8 and near-exact for A770 i4 DPAS/scalar HPT2 (`rel≈3.8e-4` DPAS,
+`max|diff|≈1e-5` HPT2; see §5.2), while dense <=2048-key output is byte-identical.  `PF_Q4_QSADBG`
 and the `PF_QSA_*` dump variables are diagnostics.
 
 ### 5.2 Device selector, sparse prefill and decode attention
@@ -835,30 +867,72 @@ type qualify, with host fallbacks:
   device ring/pool owns the slot while it runs and the host `slot_state` is
   synced back lazily (`qsa_idx_sync_host`) before the host selector/update
   reads it.  The selector/update kernels are KV-type independent; i8/i4 are
-  supported.  Per-layer f16 device pools are the default while they fit; when
-  the per-device pool estimate exceeds **48 MB/card** (~>155k context; 128k
-  per-layer is ~40 MB/card and fits beside the full-resident bank and i8 KV),
-  the host keeps the pool authoritative, updates it from the device's raw
-  keys, and stages the current layer's pool into one per-device f16 buffer.
-  At 128k the per-layer path is 1232 tok/s vs staged 907 tok/s (+36.5%); the
-  staged path still tiles selection/attention at `kQsaSelRows = 8`, with
-  `PF_QSA_PF_WAVE` default 8 and `PF_QSA_PF_NSP` override.
+  supported.  Per-layer f16 device pools are the default while they fit;
+  the layout is chosen dynamically at startup from each device's free memory
+  after KV/dense/activation allocations, comparing the full per-layer QSA
+  footprint (slot pools plus the whole-chunk score scratch, `R` rows x all
+  pools) against the full raw expert bank, head-split half and bank reserve.
+  If any device cannot hold that, the host keeps the pool authoritative,
+  updates it from the device's raw keys, and stages the current layer's pool
+  into one per-device f16 buffer (`kQsaSelRows = 8` tiles, with
+  `PF_QSA_PF_WAVE` default 8 and `PF_QSA_PF_NSP` override).  Measured 512k /
+  4 slots: per-layer fits (+1.2-1.8 GiB margin) and runs 3008 tok/s cold vs
+  2393 staged; 1M / 4 slots is short (-0.6/-1.2 GiB) and stages.  At 128k
+  the per-layer path is 1232 tok/s vs staged 907 tok/s (+36.5%).
 * **Sparse prefill attention — direct selection** (`qsa_attn_direct_launch`,
   `PF_QSA_DIRECT`, default on): each attention warp resolves a selected key
   (`sp = sel[r][kk]`, block `src_table[sp/32]`, offset `sp%32`) directly from
   the paged KV rows, using the classic per-(row, head, split) arithmetic and
-  key order.  Partials are bit-identical to gather + classic attention
-  (`test_kernel_units_moe_qsa`, f16/i8, non-identity source table, ragged
-  counts, block crossings: `max|diff|=0`).  The direct, indexer-batch and fused
-  softmax+pack kernels use `grf_size<256>` + `sub_group_size<32>` kernel properties
-  (`grf_kernel_sg32`) and are spill-free; paired A/B measured +13.8% 16k and +25%
-  128k cold prefill and +1.2-2.0% 4k decode (see [`../hardware/arc-a770.md`](../hardware/arc-a770.md) §4.11).  It covers f16 and i8 when
-  `head_dim == 256` and K/V dtypes are equal; **i4 and mixed dtypes keep the
-  compact gather fallback** (`qsa_gather_rows_launch` + classic attention),
-  and `PF_QSA_DIRECT=0` restores gather for all.  The model-free 16k-shape
-  probe measured f16 67.2 -> 27.4 ms/attention layer and i8 56.8 -> 35.1 ms
-  (gather + attention + combine vs direct + combine).  Both host-selected and
-  device-selected prefill entry points use it.
+  key order.  Partials are bit-identical to gather + classic attention for
+  f16/i8 (`max|diff|=0`) and for the scalar i4 HPT2 fallback to ~1e-5; the A770
+  i4 DPAS default is near-exact (`rel≈3.8e-4`) from its 32-dim int8 query
+  quantization.  `test_kernel_units_moe_qsa` pins all f16/i8/i4 arms with
+  non-identity source table, ragged counts and block crossings.  The direct,
+  indexer-batch and fused softmax+pack kernels use `grf_size<256>` +
+  `sub_group_size<32>` kernel properties (`grf_kernel_sg32`) and are
+  spill-free; paired A/B measured +13.8% 16k and +25% 128k cold prefill and
+  +1.2-2.0% 4k decode (see [`../hardware/arc-a770.md`](../hardware/arc-a770.md)
+  §4.11).  It covers f16, i8 and i4 when `head_dim == 256` and K/V dtypes are
+  equal: i4 rows are packed nibbles (loaded through `i4_ld4` in the scalar
+  path) and both K and V apply the per-32 f16 scale plane; i4 scalar fallback
+  defaults to HPT2 (two query heads sharing one K/V unpack, `max|diff|≈1e-5`)
+  and classic-order V2 off (`PF_QSA_I4_HPT`, `PF_QSA_I4_V2`).  **Mixed K:V and
+  unsupported geometries keep the compact gather fallback**
+  (`qsa_gather_rows_launch` + classic attention), and `PF_QSA_DIRECT=0`
+  restores gather for all.  The model-free 16k-shape probe measured f16
+  67.2 -> 27.4 ms/attention layer and i8 56.8 -> 35.1 ms (gather + attention
+  + combine vs direct + combine).  Both host-selected and device-selected
+  prefill entry points use it.
+* **i4 mixed DPAS direct path (`PF_QSA_I4_DPAS`, A770 profile
+  `attn.qsa_i4_dpas=1`):** A770 i4 direct attention uses the embedded
+  `qsa_i4_dpas.cl` OpenCL kernel (built with ocloc at 128-GRF; `qsa_i4_dpas_zebin.h`).
+  Each 32-thread work-group handles one (row, KV head, split); subgroup 0
+  computes the K score tiles with the mixed `intel_sub_group_i8_i4_matrix_mad_k32`
+  builtin (SG8, M=8 query heads of one KV head, N=8 selected keys, K=32 = one
+  per-32-dim scale group), while all 32 lanes accumulate V with each key's
+  packed nibbles unpacked once per subgroup and per-chunk (8-key) online
+  softmax producing the combine kernel's m/l/partial layout.  The compiler
+  consumes signed i4 nibbles on this stack (a 0xF nibble multiplies as -1), so
+  packed two's-complement KV rows are fed directly; the K dot only adds the
+  shared 32-dim int8 query quantization (absmax/127) of the i8 DP4A contract.
+  Remote A770 A/B (2026-12-29; 320 rows, nsel=2051, 16 heads / 2 KV heads,
+  i4 scale/nibble pool, scale 1/16): DPAS prefill at nsp=4 measured 3.20 ms
+  attention / 3.36 ms + flat combine vs scalar HPT2 5.984 / 6.109 ms (1.90x
+  attention, 1.82x total); nsp=8 is the DPAS optimum at 3.145 / 3.347 ms and
+  the engine keeps flat nsp=8 for i4 DPAS (classic direct stays at 4).
+  Fallback gather+classic measured 68.83 / 69.21 ms (20.6x total vs DPAS).
+  Decode at nsp=96 measured 0.0452 ms DPAS attention, 0.0704 ms + combine vs
+  scalar HPT2 0.0537 / 0.0786 ms (1.12x total) and fallback 0.1398 ms (1.99x).
+  The prototype at 256-GRF measured 5.48 ms vs 3.15 ms at 128-GRF on the same
+  prefill shape, so the kernel is compiled at default 128-GRF occupancy.
+  Correctness: integrated harness prefill partials `max|diff|=0.171`
+  (`rel=3.5e-4`), decode `max|diff|=0.00825`, model-free test
+  `max|diff|=0.00463` (`rel=3.8e-4`), comparable to the i8 DP4A contract;
+  `PF_QSA_I4_DPAS=0` restores the scalar HPT2 unpack+simd fallback.  Remaining
+  limit: only K moved to DPAS; softmax and V accumulation remain scalar (the
+  per-key f32 weights and per-32 V scales do not fit a DPAS tile without
+  another quantization), and the DPAS path is shape-specific to 8 query heads
+  per KV head (`n_head == 8*n_head_kv`, the qwen4exp geometry).
 * **i8 K dot DP4A (`PF_QSA_I8_DP4A`, A770 profile `attn.qsa_i8_dp4a=1`):** the
   i8 direct kernel was instruction-bound (16k sparse attention 22.6 ms/layer
   vs f16 13 ms).  Each warp now quantizes its query per 32-dim group
@@ -879,8 +953,10 @@ type qualify, with host fallbacks:
   halves the 32 KiB SLM tile to 16 KiB for more resident WGs (score 0.94 ->
   0.73 ms/layer at 16k, 64k cold/warm pp +1.4%/+1.8%; arithmetic per pair
   unchanged).  Flat sparse prefill caps the split count at 4 on the A770
-  (`PF_QSA_PF_NSP` overrides), and the direct path defaults to the
-  hardware-exp/fma online-softmax V2 (`PF_QSA_DIRECT_V2=1`).  These cut serial
+  (`PF_QSA_PF_NSP` overrides; i4 DPAS defaults to 8), and the direct path
+  defaults to the hardware-exp/fma online-softmax V2 for f16/i8
+  (`PF_QSA_DIRECT_V2=1`; i4 scalar fallback profile default is classic order 0,
+  V2 on/off measured equal on i4 within noise).  These cut serial
   64k prefill 1538→1751 tok/s and 128k 1246→1429 tok/s (+14–15%) with
   identical generated tokens; the selector pool is **f16**, so an int8
   selector is a separate quality-sensitive approximation, not a layout change
@@ -901,7 +977,7 @@ type qualify, with host fallbacks:
   loads in the original k order; the update kernel parallelises the
   kp-boundary average/norm/RoPE with the same arithmetic order.  Both decode
   entry points (`qsa_devattn_run` host-selected and `qsa_devattn_run_dev`
-  device-selected/graph) use `qsa_attn_direct_launch` for f16/i8 when
+  device-selected/graph) use `qsa_attn_direct_launch` for f16/i8/i4 when
   `head_dim == 256` and K/V dtypes match; it takes the key count from a fixed
   scalar, the row counts, or the device `qsa_dyn_info` (sparse graph) and
   fills the scratch `step_info` that `attn_combine` reads from warp 0.  QSA
@@ -930,9 +1006,9 @@ type qualify, with host fallbacks:
   skips the O(pos) host-to-f16 conversion and pool H2D and sends only the kp
   ring.  `sync_host`/slot release clears the flag.  At 128k this removes 84
   MB of H2D and ~42M host conversions.
-* **Lazy scratch.** With direct f16/i8 attention covering decode and prefill,
+* **Lazy scratch.** With direct f16/i8/i4 attention covering decode and prefill,
   `qsa_devattn_ensure` does not allocate the compact gather pool; a new
-  `qsa_compact_ensure` allocates it only on the i4/mixed/bf16/f32 or
+  `qsa_compact_ensure` allocates it only on the mixed/bf16/f32 or
   `PF_QSA_DIRECT=0` fallback.  The per-layer pinned prefill staging
   (`hsel`/`hcnt`, 8.13 MiB/layer = 81.3 MiB for the 35B's 10 attention layers)
   is allocated only on the host-selector prefill fallback
@@ -1010,13 +1086,18 @@ dequantisation in the un-graphed attention path decays deeply with context).
 `--max-slots` bounds concurrent sequences and the per-slot recurrent state and
 QSA pools.
 
-The 1M-context 35B deployment uses i4 KV (`kv_cap_mb 6144`; ~5.1 GiB total
-KV), `--max-slots 1`, the full 40/40-layer raw expert bank resident, and
-declines the u4 gate/up bank because its ~1.0 GiB extra does not fit beside
-the KV and QSA scratch.  QSA decode selector/attention buffers are allocated
-before the expert bank is sized (allocating them after bank sizing OOMs at
-long context).  The split LM head and model-owned MTP draft state are now
-prewarmed **before** the bank is sized so the bank sees their real footprint.
+The 1M-context 35B deployment (`docker/router.qwen4-35b.json`) uses i4 KV
+(`kv_cap_mb 6144`; ~5.1 GiB total KV), the balanced
+`0-19:gpu.0,20-39:gpu.1` split, `--max-slots 4`, `--engram-ram-mb 65536`, and
+`PF_HEAD_U4=0`/`PF_MOE_DOWN_I8=0` to leave VRAM for the hot expert bank.  All
+40 layers are resident and the 4 slots still leave the hot bank at ~251/256
+experts per layer; more slots push the tighter card below that.  The u4 gate/up
+bank is capacity-gated and declined at 1M because its ~1.0 GiB extra does not
+fit beside the exact 6 GB KV and 4-slot state.  QSA decode selector/attention
+buffers are allocated before the expert bank is sized (allocating them after
+bank sizing OOMs at long context).  The split LM head and model-owned MTP draft
+state are now prewarmed **before** the bank is sized so the bank sees their real
+footprint.
 If the selected/auto KV type (including explicit `--kv-type f32/bf16/f16`)
 leaves too little room for the full bank plus draft, `kv_downgrade_for_mtp()`
 steps K/V down (f32 -> f16 -> i8 -> i4, bf16 -> i8) before bank allocation,
@@ -1048,9 +1129,13 @@ layer map 0-19/20-39, `PF_PREFIX_CACHE=0`, greedy:
   4k/64k/128k; warm hits resume the suffix with the same state.
 * Long-context QSA selection/attention is the dominant depth-growing cost:
   post-optimization 64k is roughly sparse attention 29%, selector 6%, routed
-  experts 33%, HC 14%, GDN 13%.  The selector pool is kept per-layer up to
-  48 MB/card (~155k context); at 128k per-layer fits and is 36.5% faster than
-  staged.  `PF_QSA_PF_STAGED` forces either path for A/B.
+  experts 33%, HC 14%, GDN 13%.  The selector layout is chosen dynamically
+  from free memory (per-layer if the whole-chunk score scratch still leaves
+  room for the full raw expert bank + head split + reserve; otherwise
+  staged).  At 512k/4-slot per-layer fits (+1.2-1.8 GiB) and is ~26% faster
+  cold than staged; at 1M/4-slot it is short and stages.  At 128k per-layer
+  fits and is 36.5% faster than staged.  `PF_QSA_PF_STAGED` forces either
+  path for A/B.
 * Decode is depth-flat in the short-to-128k range once QSA direct sparse
   attention, parallel indexer norm/RoPE, fused top-k, sparse decode graph and
   lazy scratch are active; see PERFORMANCE §5 for the current tok/s by depth.
@@ -1379,13 +1464,21 @@ diverges from the reference beyond 2048 keys.
   does not inherit the prior queue copy's dependency (`ev1.wait()`).
   Per-cycle residual staging falls from 0.33 to 0.06 ms.
 * **Draft dense weights and fusions.** Sidecar Q8_0 dense matrices
-  (`wq/wk/wv/wo`, shared expert gate/up/down, HC down/up, `eh_proj`,
-  `hc_head` down/up) are uploaded losslessly as grouped-int8 planes (`w8`
+  (`wq/wk/wv/wo`, shared expert gate/up/down, HC down/up/inject, `eh_proj`,
+  `hc_head` down/up) are uploaded verbatim as grouped-int8 planes (`w8`
   row-major int8 + g-major f16 `wsc`; `PF_Q4_MTP_I8GEMV=1`); bundled Q5_K
-  dense planes are dequantised/re-quantised once to the same layout
-  (`mtp_convert_i8`), and the Q5_K HC inject slice becomes a 128 KB F32 plane.
-  Activation quantisation follows the trunk 32-group rule; routed experts stay
-  raw Q8_0.  Draft dense attention now uses the device decode occupancy
+  dense planes keep their native 5-bit layout (`k5_pack` -> `k5t` vals/hi/
+  scale/off) and run `dense_k5_gemm_launch` for single-row draft steps,
+  M-row HC/MoE prefixes and batched prompt commit (`PF_Q4_MTP_EH_SHARED` is
+  Q8-only; the native k5 scratch `k5_xq/asa/xs` and `cb_gate` are preallocated
+  for the graph/commit shapes).  There is no dense int8 re-quantisation copy
+  for the bundled Q5_K block; the HC inject slice keeps its packed native
+  k5/GQ8 planes instead of an F32 dequant plane.  The Q8-only fused router/
+  shared and HC combine+down/up+mix kernels are gated off for k5 (the native
+  path runs norm -> dense_k5 down -> silu(x/hc) -> dense_k5 up -> mix, with
+  inject as a separate native k5 GEMM); activation quantisation follows the
+  trunk 32-group rule (`moe_actq_launch`), and routed experts stay raw
+  Q8_0/Q5_K.  Draft dense attention now uses the device decode occupancy
   schedule (`decode.attn_nsp_depth`, floor 16, cap 64) instead of
   `(nkv+511)/512`, cutting draft steps from ~9-13 ms to ~6-9 ms.  `eh_proj` is
   the four HC streams as four segments of one `gemv_group`
@@ -1521,8 +1614,10 @@ generated greedy tokens; full tables in [`../PERFORMANCE.md`](../PERFORMANCE.md)
 §5.3): sidecar auto-detected, acceptance prompt-dependent (e.g. 512/prompt381
 ~1.27/cycle, 4k/prompt3508 ~1.21-1.63, 4k/prompt992 **3.78**, 64k ~1.87).
 Prompt992 warm sidecar cycle-only **114.8 tok/s**, e2e decode incl stage
-**109.2 tok/s**; bundled after Q5_K draft conversion 82.7/80.4 tok/s at the
-same prompt.  At 512/4k/64k measured prose MTP is slower than plain decode
+**109.2 tok/s**; bundled Q5_K draft 82.7/80.4 tok/s at the same prompt
+(pre-native-k5-plane measurement; see history; the ctx-96 harness now gives
+sidecar 1.65 ms/step draft / 0.17 ms/commit, bundled native k5 7.91 / 1.12 ms,
+acceptance 72.2% vs 74.7%).  At 512/4k/64k measured prose MTP is slower than plain decode
 (plain warm 58.6/53.6/53.0 tok/s vs sidecar 47/35/47 cycle-only; acceptance is
 prompt-dependent).  Verify M=5 already uses single-weight-read M-row kernels;
 VBENCH M=5 29.3 ms vs M=1 22.8 ms; 64k repeat-2 now completes after the block
@@ -1578,6 +1673,7 @@ meaningful value reads the raw env with a `-1` sentinel.
 | `PF_Q4_PF_PIPE=0` / `PF_Q4_PF_ONEPASS=1` / `PF_Q4_PF_WMIN=N` | on / off / profile | two-pass prefill prefetch and batching controls |
 | `PF_PREFIX_CACHE=0` / `PF_Q4_PF_STATS=1` | on / off | disable prefix cache / prefill stats |
 | `PF_Q4_PP=0/1` (unset auto) / `PF_Q4_PP_CHUNK=N` | auto / 1024 | two-stage PP pipeline (unset auto when gates pass; 0 serial; 1 force; 512 only PC off) |
+| `PF_DENSE_NATIVE=0/1` (unset profile) / `PF_DENSE_Q8_DNNL=0/1` / `PF_Q4_DNNL_DEC=0/1` | A770 profile on / on / auto (on with native or int8 store) | per-device native dense stores (Q8 lossless grouped, BF16 raw, Q5/Q6/Q3/cb4/u4 native); Q8 oneDNN grouped-int8 `nq8` vs native DPAS A/B; dense decode GEMM switch A/B |
 | `PF_Q4_PF_SUPER=N` | 0 (off) | experimental layer-major super-chunk up to N tokens (partial-bank 3.8 geometry; PC-on captures 1024-grid checkpoints) |
 | `PF_Q4_PF_SUPER_SACC=0` | 1 | A/B only: old per-batch shared-acc zero+reduce instead of the lazy per-chunk accumulator |
 | `PF_Q4_PF_COALESCE=0` | 1 | A/B only: old frequency-sorted per-expert super-chunk uploads instead of adjacent-id slabs with coalesced plane copies |
@@ -1585,6 +1681,7 @@ meaningful value reads the raw env with a `-1` sentinel.
 | `PF_Q4_PF_TIME=1` | off | diagnostic: per-super-chunk host phase timing (pre/moe/post) |
 | `PF_Q4_HEAD_LOGITS=1` | off | diagnostic: print top-5 prefill head logits (near-tie/margin checks) |
 | `PF_Q4_DN_I8=0` / `PF_Q4_DN_I8_RESERVE_MB=N` / `PF_Q4_MTP_MEM_RESERVE_MB=N` | on / 512 / 1800 | Q5_K/Q6_K down predecoded int8 store and VRAM reserves |
+| `PF_Q4_MTP_I8GEMV=0/1` (unset on) | on | dense draft path: Q8_0 sidecar verbatim grouped-int8 planes, bundled Q5_K native k5t planes via `dense_k5_gemm_launch`; no dense int8 conversion copy |
 | `PF_Q4_SH_REUSE=0` / `PF_Q4_CSR_ACTQ_FUSE=0` / `PF_Q4_DOWN_F32=0` | on | shared-prefill activation reuse, fused CSR+actq, fused down quantize+AP pack |
 | `PF_Q4_HC_NOXN=0`, `PF_Q4_HC_INJCOMB=0`, `PF_Q4_HC_MIXQ=1`, `PF_Q4_HC_PF=0`, `PF_Q4_HC_PF_Q=0`, `PF_Q4_HC_SILUQ=0`, `PF_Q4_INJECT_TOKS=N` | on / on / off(opt-in) / on / on / on / 4 | HC prefill no-xn, inject-combine, opt-in quantized mix, fusion knobs |
 | `PF_Q4_PLE_PREAD=0` / `PF_Q4_PLE_THREADS=N` / `PF_Q4_PLE_HIT_THREADS=N` | on / 128 / 8 | cold-miss parallel pread (`PF_Q4_PLE_MINCORE=1` old filter, `PF_Q4_PLE_PARDEQ=0` serial dequant) and warm-hit parallel gather |
@@ -1607,14 +1704,17 @@ meaningful value reads the raw env with a `-1` sentinel.
 | `PF_Q4_ATTN_NSP_DEPTH=0`, `PF_Q4_ATTN_DEC_NS=N`, `PF_Q4_ATTN_NSP_MIN=N`, `PF_Q4_ATTN_NSP_PF=N`, `PF_ATTN_COMBINE_FAST=0`, `PF_QK_NORM_SPLIT=0`, `PF_Q4_GEMV_PERSIST=0`, `PF_Q4_GEMV_SLOTS=N` | profile defaults | attention split schedule/cap, combine staging, split qk norm, persistent fast GEMV |
 | `PF_Q4_ROUTER_FUSE=0`, `PF_Q4_FUSE_RTQ=0`, `PF_MOE_RT_FAST2=0`, `PF_MOE_RT_RANK=0`, `PF_MOE_RT_CSRPAR=0`, `PF_Q4_SHROUTER=0`, `PF_Q4_SHOVER=0`, `PF_Q4_SHPREF=0`, `PF_Q4_FUSE_FFN=0`, `PF_Q4_FUSE_GUQ=0`, `PF_Q4_FUSE_GUQ5=0`, `PF_MOE_DOWN_TAIL=0`, `PF_MOE_DOWN_HOIST=0`, `PF_Q4_GUQ_WG=512/1024`, `PF_MOE_SB128=0` | profile A770 on | router/shared/tail/gate-up fusions and tile/hoist controls |
 | `PF_Q4_PLE_DEV=0`, `PF_Q4_PLE_XACT=0`, `PF_Q4_PLEGPU=1`, `PF_Q4_PLEGPU_PF=0`, `PF_Q4_PLE_FUSE=0`, `PF_Q4_PLE_GEMV_WGS=N`, `PF_Q4_PLE_CHUNK=0`, `PF_Q4_PLE_THREADS=N`, `PF_Q4_PREFILL_K32=0` | profile/on; PLEGPU off | PLE device epilogue, exact device BF16 projection, opt-in device GEMV, fusion/grid, gather threads |
-| `PF_QSA_DIRECT=0` | on | restore compact gather + classic attention for f16/i8 (i4/mixed always gather) |
+| `PF_QSA_DIRECT=0` | on | restore compact gather + classic attention (mixed/unsupported KV types always gather; f16/i8/i4 direct) |
 | `PF_QSA_DEVATTN=0` | on | force the host sparse decode/prefill attention |
 | `PF_QSA_IDX_DEV=0` | on | host indexer projection instead of the device indexer |
 | `PF_QSA_EARLY=0`, `PF_QSA_DEFER=0` | on | old copy placement/blocking waits; inline dense indexer update |
 | `PF_QSA_SEL_DEV=0/1`, `PF_QSA_SEL_DEV_DEPTH=N` | auto, profile 2048 | host/device decode selector selection and crossover (2048 = every sparse position; host fallback explicit) |
 | `PF_QSA_PF_SEL_DEV=0`, `PF_QSA_PF_DEV=0` | on | host sparse-prefill selector / host sparse-prefill attention |
-| `PF_QSA_PF_STAGED=0/1`, `PF_QSA_PF_WAVE=N`, `PF_QSA_PF_NSP=N` | auto >48 MB/card, 8, profile | staged long-context pool, prefill wave and split count |
-| `PF_QSA_SCORE_TILE=0/1/2`, `PF_QSA_SCORE_P=16/32/64`, `PF_QSA_DIRECT_V2=0`, `PF_QSA_VFY_DIRECT=0`, `PF_QSA_VFY_NSP=N` | 2 / profile 32 A770 (64 else) / on / on / 0 | tiled selector score and pool tile width, direct-v2 online softmax, verify direct attention/split |
+| `PF_QSA_PF_STAGED=0/1`, `PF_QSA_PF_WAVE=N`, `PF_QSA_PF_NSP=N` | auto dynamic, 8, profile | staged/ per-layer pool chosen from free memory vs full bank+reserve, prefill wave and split count |
+| `PF_QSA_DIRECT_V2=0/1`, `PF_QSA_DIRECT_ORDER=0/1`, `PF_QSA_I4_V2=0/1` | profile: f16/i8 V2 on, i4 V2 off; order on | direct-v2 online softmax, GQA-head-adjacent grid, i4 scalar fallback V2 arm |
+| `PF_QSA_I4_DPAS=0/1` | profile 1 A770 (0 else) | A770 i4 direct attention mixed s8×i4 DPAS K tiles + scalar V (128-GRF embedded OCL); `=0` restores scalar HPT2 unpack+simd |
+| `PF_QSA_I4_HPT=1/2` | profile 2 A770 (1 else) | scalar i4 fallback query heads sharing one K/V unpack per warp; `=1` exact-classic arm |
+| `PF_QSA_SCORE_TILE=0/1/2`, `PF_QSA_SCORE_P=16/32/64`, `PF_QSA_VFY_DIRECT=0`, `PF_QSA_VFY_NSP=N` | 2 / profile 32 A770 (64 else) / on / 0 | tiled selector score and pool tile width, verify direct attention/split |
 | `PF_QSA_I8_DP4A=0/1` | profile 1 A770 (0 else) | i8 direct attention query-quantized dp4a K dot (V f32-scaled); `=0` restores f32-scaled int8 K |
 | `PF_QSA_TOPK_PAR=0`, `PF_QSA_TOPK_SINGLE_MAX=N`, `PF_QSA_TOPK_WG=N` | par on, profile 32768, card WG | exact top-k single-WG vs parallel and width |
 | `PF_QSA_DEC_NSP=N`, `PF_QSA_TIME=1` | profile 96 / off | QSA sparse split count, split timing |
@@ -1648,8 +1748,9 @@ meaningful value reads the raw env with a `-1` sentinel.
 Current qwen4exp gates and model-free kernel tests:
 
 * **Kernel units.** `test_kernel_units_moe_qsa` covers QSA
-  `qsa_attn_direct_launch` prefill/decode f16+i8 (`max|diff|=0` vs
-  gather+classic), fixed/dynamic counts with fused `step_info` fill, exact-tie
+  `qsa_attn_direct_launch` prefill/decode f16+i8 exact (`max|diff|=0` vs
+  gather+classic), scalar i4 HPT2 (`max|diff|≈1e-5`) and A770 i4 DPAS
+  (`max|diff|=0.00463`, `rel=3.84e-4`), fixed/dynamic counts with fused `step_info` fill, exact-tie
   top-k, single-WG/parallel top-k, indexer norm/RoPE, parallel update and the
   dynamic `qsa_dyn` path.  `test_kernel_units_native` covers `q4_verify_gemv`
   (SG8/SG16, C2, M5/M16 arms, bit-exact SG16==SG8), `q4_mtp_eh_batch`

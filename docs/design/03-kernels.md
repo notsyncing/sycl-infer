@@ -186,7 +186,7 @@ nsp 64/128/144/160/168/176 → 3.05/2.18/1.75/1.70/1.74/2.68 ms 等）。`iris_x
 | `PF_MOE_CFG_DEC_MULTI` / `PF_Q4_GUQ5_HLOAD` | profile `moe.cfg_dec_multi` (62) / `moe.guq5_hload` (1) | 多对 decode 的两行 HLOAD tile / Q5_K gate/up FUSE2 superblock hoist |
 | `PF_MOE_Q5_DP4A` / `_BM` / `_BN` / `PF_MOE_Q6_DP4A` / `PF_MOE_U4_FUSE` | profile `moe.q5_dp4a*` / `q6_dp4a` / `u4_fuse`（A770 1/64/128、1、1） | raw Q5_K/Q6_K 分块 DP4A prefill 与融合 u4/cb4 gate+up（§5.11） |
 | `PF_Q4_VERIFY_GU_ORD` / `PF_Q4_VERIFY_RTQ` / `PF_Q4_VERIFY_FUSE` / `PF_Q4_VERIFY_SG` | profile `moe.vfy_gu_ord` (1) / 1 / 1 / `decode.verify_sg` (16) | MTP verify 的 CSR 对序、router logits 量化折叠、GDN/attention M 行融合与 SG16 几何（§5.11、§15） |
-| `PF_QSA_DIRECT` / `PF_QSA_I8_DP4A` / `PF_QSA_SCORE_P` / `PF_QSA_SEL_DEV` / `PF_QSA_PF_SEL_DEV` / `PF_QSA_TOPK_PAR` | 1 / profile 1 A770 / profile 32 A770 (64 else) / 自动（`sel_dev_depth`） / 1 / 1 | QSA 直接稀疏 attention、i8 query-quantized dp4a K dot、score tile 宽度、设备 decode/prefill 选择器与 top-k 形式（§5.11、§7.5） |
+| `PF_QSA_DIRECT` / `PF_QSA_I8_DP4A` / `PF_QSA_I4_DPAS` / `PF_QSA_I4_HPT` / `PF_QSA_SCORE_P` / `PF_QSA_SEL_DEV` / `PF_QSA_PF_SEL_DEV` / `PF_QSA_TOPK_PAR` | 1 / profile 1 A770 / profile 1 A770 (0 else) / profile 2 A770 (1 else) / profile 32 A770 (64 else) / 自动（`sel_dev_depth`） / 1 / 1 | QSA 直接稀疏 attention、i8 query-quantized dp4a K dot、i4 mixed DPAS K tile + scalar V 与 HPT 回退、score tile 宽度、设备 decode/prefill 选择器与 top-k 形式（§5.11、§7.5） |
 | `PF_Q4_PF_WMIN` | profile `moe.pf_wmin` (24)；`-1` = profile | qwen4exp 两遍 prefill 的最小 workspace |
 | `PF_W4_GEMM_MAXM` / `PF_W4_GEMM_U` / `PF_W4_GEMM_TN` | 1 / 1 / 0 | 旧版 `w4_gemm_launch` 的 A/B（§5.8 末尾） |
 | `PF_NAT` | on | 关掉 `nat_gemm_launch`（§5.8） |
@@ -771,10 +771,13 @@ layer-0 `mixed` 逐位相同；96-token decode 的三档 ISA 端到端相同（`
 
 * **直接稀疏 attention（`PF_QSA_DIRECT`，默认开）**：`qsa_attn_direct_launch` 让 attention warp
   通过 `src_table` + `sel` 直接按页读 `kpool`/`vpool` 的选中行，不再先把它们 gather 到 compact
-  pool。支持 KV dtype 相同且为 **f16 或 i8**、`head_dim == 256`；i4 / 混合 K:V / 其它几何返回
-  `false` 并回落到 gather+经典 `attn`。逐 key 的 dot、online softmax 与 split 累加顺序与
-  `qsa_gather_rows_launch + attn_launch` 相同，partials **逐位相同**，因此 prefill、decode、MTP
-  verify 的稀疏 attention 都默认走它；`PF_QSA_DIRECT=0` 恢复 gather。它同时服务三种 key 计数来源：
+  pool。支持 KV dtype 相同且为 **f16、i8 或 i4**、`head_dim == 256`；混合 K:V / 其它几何返回
+  `false` 并回落到 gather+经典 `attn`。i4 行按每字节两个有符号 nibble 读取，K 和 V 都适用每 32 维
+  f16 scale 平面；i4 的 A770 默认走混合 s8×i4 DPAS K tile（32 维 int8 query 量化，partial 相对
+  gather+经典 `attn` rel≈3.8e-4，near-exact），`PF_QSA_I4_DPAS=0` 回落到 scalar HPT2
+  unpack+simd（`PF_QSA_I4_HPT=2`，max|diff|≈1e-5）。f16/i8 的逐 key dot、online softmax 与 split
+  累加顺序与 `qsa_gather_rows_launch + attn_launch` 相同，partials **逐位相同**，因此 prefill、
+  decode、MTP verify 的稀疏 attention 都默认走它；`PF_QSA_DIRECT=0` 恢复 gather。它同时服务三种 key 计数来源：
   host decode（`fixed_count`）、设备 selector / 稀疏命令图（`dyn->n_sel`）和 prefill 波次
   （`counts`）；`info != nullptr` 时由 warp 0 顺带写 scratch `step_info`（替代 gather 的 fused
   `sinfo` 写入）。
@@ -783,6 +786,18 @@ layer-0 `mixed` 逐位相同；96-token decode 的三档 ISA 端到端相同（`
   int8 K（乘 `q_group_scale * k_scale`），V 仍以 f32×scale 累加；f16 KV 不受影响。
   16k 稀疏 attention 22.6→17.0 ms/layer，128k i8 cold pp 2803→3166 tok/s（+12.9%），
   vs 精确 f32-scaled i8 路径 0 confident flips（PPL +0.0008）；`=0` 回精确路径。
+  **i4 混合 DPAS（A770 `attn.qsa_i4_dpas=1`，`PF_QSA_I4_DPAS`）**：内嵌 `qsa_i4_dpas.cl`
+  （128-GRF，默认 8 warps/EU；256-GRF 实测慢 1.74×）每个 32 线程工作组处理一个
+  (row, kv_head, split)；subgroup0 用 `intel_sub_group_i8_i4_matrix_mad_k32`（SG8，M=8 query
+  head × N=8 selected key × K=32 每 scale 组）算 K score tile，32 线程共享每个 key 的 nibble
+  解包并累加 V，按 8-key chunk 做在线 softmax 写回既有 m/l/partial 布局。该栈的 mixed builtin
+  实际消费有符号 i4 nibble（0xF 乘出 -1，不是 u4），所以打包二补码 KV 行直接送入；仅 K 点积
+  使用与 i8 DP4A 同类的 32 维 query int8 量化。远端 A770 实测（320 rows, nsel=2051, 16 heads/2 KV）：
+  prefill nsp=4 3.20 ms attention / 3.36 ms +combine vs scalar HPT2 5.98 / 6.11 ms
+  （1.90×/1.82×）；nsp=8 最优 3.145 / 3.347 ms（engine flat cap 对 i4 DPAS 用 8）；decode
+  nsp=96 0.0704 ms +combine vs scalar 0.0786（1.12×）vs fallback 0.1398（1.99×）。prefill
+  partials rel≈3.5e-4、decode max|diff|=0.00825；剩余瓶颈是仍为标量的 V 累加/softmax（f32
+  per-key 权重与每 key 32 维 V scale 不能直接进 DPAS）及 8-head/KV 几何限定。
 * **gather / compact 回退**：`qsa_sinfo_launch` / `qsa_gather_launch`（单行）与
   `qsa_sinfo_multi_launch` / `qsa_gather_rows_launch`（prefill 波次）把选中行按 paged 布局复制进
   compact pool；后者 dtype-agnostic（按 `krow_bytes`/`vrow_bytes` 字节搬，附带 i8/i4 的每 32
@@ -1083,8 +1098,10 @@ PV   : [M, blk] u8   x  [blk, 256] s8 -> [M, 256] s32
   `PF_XMX_TIME=1` 整个 call 的墙钟，`PF_XMX_DBG` 打印 `M`、`max_nkv` 与每块宽度。
 
 **QSA 稀疏 attention 的对应实现**（`qsa.cpp`，详见 §5.11）：`qsa_attn_direct_launch` 是稀疏
-prefill / decode / MTP verify 的默认 attention，f16/i8 直接从 paged KV 的 `src_table`/`sel`
-读选中行并写出与 gather+经典 `attn` 逐位相同的 partials，i4/混合 K:V 回落 compact gather；
+prefill / decode / MTP verify 的默认 attention，f16/i8/i4 直接从 paged KV 的 `src_table`/`sel`
+读选中行；f16/i8（以及 scalar i4 HPT2 回退）写出与 gather+经典 `attn` 相同/≈1e-5 的 partials，
+A770 i4 默认走混合 s8×i4 DPAS K tile（rel≈3.8e-4，`PF_QSA_I4_DPAS=0` 回 scalar HPT2），混合
+K:V 回落 compact gather；
 host selector decode 用 `fixed_count`，录制稀疏图用设备 `qsa_dyn_info` 的 `n_sel`，prefill 波次用
 `counts`，并可融合写 scratch `step_info`。其上游是 `qsa_indexer_launch` / `qsa_indexer_batch_launch`
 （BF16 投影 + 每头一工作组、RMS 按 host 顺序串行的 norm/RoPE）、并行的

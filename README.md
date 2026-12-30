@@ -76,7 +76,7 @@ Every number, with its conditions, is in
 | Qwen3.8-27B (UD-Q4_K_M) | `qwen35` | dense, 64 layers; needs the two-card split |
 | Qwen3.6-35B-A3B (UD-Q4_K_M) | `qwen35moe` | routed MoE, 256 experts / 8 active, 40 layers; needs the two-card split |
 | Qwen3.8-Flash-Next (UD-Q4_K_XL, 4 shards) | `qwen4exp` | hyper-connections + n-gram PLE + 512-expert MoE + QSA. Recommended: `--layer-map 0-19:gpu.0,20-47:gpu.1 --moe-vram-mb 14000 --ctx 2048 --kv-type f16`. [Design 18](docs/design/18-qwen4exp.md) |
-| Qwen4-35B-A3B (UD-Q4_K_M, 2 shards) | `qwen4exp` | the 35B `qwen4exp` (40 layers + bundled NextN, HC/PLE/QSA, 256 experts top-8). Auto layer map `0-16:gpu.0,17-39:gpu.1`; `--moe-vram-mb 16000` (near-full bank at 1M); KV auto (f16 <=64k, i8 >64k, i4 >256k). MTP: `--mtp 4` with the Q8_0 sidecar. [Design 18](docs/design/18-qwen4exp.md) |
+| Qwen4-35B-A3B (UD-Q4_K_M, 2 shards) | `qwen4exp` | the 35B `qwen4exp` (40 layers + bundled NextN, HC/PLE/QSA, 256 experts top-8). Auto layer map `0-16:gpu.0,17-39:gpu.1`; the 1M deployment uses the balanced `0-19:gpu.0,20-39:gpu.1` split with `--max-slots 4`, `kv_cap_mb 6144`, and `PF_HEAD_U4=0`/`PF_MOE_DOWN_I8=0` (hot bank ~251/256 experts per layer); KV auto (f16 <=64k, i8 >64k, i4 >256k). MTP: `--mtp 4` with the Q8_0 sidecar. [Design 18](docs/design/18-qwen4exp.md) |
 | DeepSeek-V4.1-Flash (UD-Q2_K_XL, 334.8 GB with Engram) | `deepseek41` | 40-layer all-MoE: MLA (K==V 512-wide latent), group-shared compressed KV, two-level DSA, 4-stream mHC, Engram, DSpark sidecar. Needs `--device gpu --layer-map 0-19:gpu.0,20-39:gpu.1 --moe-vram-mb 16000 --ctx 512 --max-slots 1`. [Design 23](docs/design/23-deepseek41.md) |
 | MinerU2.5-Pro-2605-1.2B | `qwen2vl` | dense Qwen2-VL (24 layers, head_dim 64) behind the standalone `sycl-infer-mineru` client; needs its mmproj. [Design 21](docs/design/21-mineru-qwen2vl.md) |
 | BGE-M3 (GGUF BERT) | `bert` | bidirectional encoder, routed away from `engine`; see [Embedding models](#embedding-models) |
@@ -201,8 +201,9 @@ Common flags:
 oneDNN int8 partition (otherwise one `[mtp]` line and plain decode). For
 qwen4exp 35B it uses the bundled `blk.40`+`nextn` head, or a Q8_0 sidecar
 (`PF_Q4_MTP_DRAFT=1 PF_Q4_MTP_DRAFT_FILE=<mtp-*.gguf>`); k=4 is the measured
-optimum and it is a short-context win (it runs dense, so a >2048 `--mtp` run
-differs from the pooled path). `--spec-type dflash2` needs a matching draft
+optimum and it is a short-context win; above the QSA selector budget it takes
+the QSA path when the device selector/attention are available (design 18 §7.1).
+`--spec-type dflash2` needs a matching draft
 GGUF. All are greedy-only and do not compose with batching, so the server keeps
 them off by default.
 
@@ -369,7 +370,7 @@ Runtime tuning is via environment variables; the most useful:
 | `PF_DP4A` / `PF_GEMM_DNNL` / `PF_ATTN_XMX` / `PF_W4` / `PF_K5` / `PF_CB4` | on | compute-path switches; `0` selects the slower reference path |
 | `PF_MTP` / `PF_DFLASH_NMAX` | – / 5 | draft length overrides |
 | `PF_Q4_MTP_DRAFT` / `PF_Q4_MTP_DRAFT_FILE` | off / – | qwen4exp MTP: bind the NextN draft block / use a Q8_0 sidecar GGUF |
-| `PF_QSA_POOL` / `PF_QSA_SEL_DEV_DEPTH` / `PF_QSA_TOPK_PAR` | on / profile (2048 on A770) / 1 | qwen4exp: pooled 1M main K/V, device decode-selector depth, parallel exact top-k |
+| `PF_QSA_SEL_DEV_DEPTH` / `PF_QSA_TOPK_PAR` / `PF_QSA_I4_DPAS` / `PF_QSA_I4_HPT` | profile (2048 on A770) / 1 / 1 on A770 / 2 on A770 | qwen4exp: device decode-selector depth, parallel exact top-k, i4 DPAS direct path, scalar i4 fallback heads/warp |
 | `PF_PF_PROGRESS` | on | llama.cpp-style prompt-processing progress on stderr (`=0` silences) |
 | `PF_DEVICE_PROFILE` / `PF_DEVICE_INFO` / `PF_MODEL_INFO` | – | pin or dump the resolved profiles |
 | `PF_MM_URL_FETCH` / `PF_MM_URL_ALLOW_PRIVATE` | off | allow remote media URLs (the latter also private hosts) |

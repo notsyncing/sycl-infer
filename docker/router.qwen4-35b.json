@@ -27,16 +27,11 @@
       "PF_Q4_MTP_QSA": "1",
       "PF_Q4_MTP_DRAFT": "1",
       "PF_Q4_MTP_DRAFT_FILE": "/models/Qwen4-35B-A3B-GGUF/mtp-Qwen4-35B-A3B-Q8_0.gguf",
-      // Pooled QSA is what makes 1M context fit (per-token KV is capped to the
-      // dense region and the rest is pooled).  It also carries a known crash on
-      // a second long generation in the same process; single long requests are
-      // stable and that is what the 1M path is used for.
-      "PF_QSA_POOL": "0",
-      // These three device stores compete with the hot expert bank for VRAM.
-      // With them the bank held ~135-175 of 256 experts per layer and output
-      // degenerated (a dropped expert contributes nothing); without them it
-      // holds 227-249 and is coherent.  Check the worker log's "holds N of 256
-      // experts" line before re-enabling any of them.
+      // The head-u4 and down-int8 device stores compete with the hot expert
+      // bank for VRAM.  With them the bank held ~135-175 of 256 experts per
+      // layer and output degenerated (a dropped expert contributes nothing);
+      // without them it is coherent.  Check the worker log's "holds N of 256
+      // experts" line before re-enabling either of them.
       "PF_HEAD_U4": "0",
       "PF_MOE_DOWN_I8": "0",
       // The image's default LD_LIBRARY_PATH misses UMF; without it the
