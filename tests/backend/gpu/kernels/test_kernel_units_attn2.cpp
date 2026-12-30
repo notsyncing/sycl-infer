@@ -1177,6 +1177,21 @@ static void test_attn_combine_envs(queue & q) {
     std::vector<float> o3(nout);
     q.memcpy(o3.data(), d_o3, nout * 4).wait();
     check_f32("combine flat vs default", o3, o0, 1e-6, 1e-5);
+    {
+        float * d_o5 = dev<float>(q, nout);
+        setenv("PF_ATTN_COMBINE_VEC", "1", 1);
+        attn_combine_flat_launch(q, d_part, nullptr, d_o5, n_head, hd, nsp, n_rows);
+        unsetenv("PF_ATTN_COMBINE_VEC");
+        std::vector<float> o5(nout);
+        q.memcpy(o5.data(), d_o5, nout * 4).wait();
+        size_t ndiff = 0;
+        for (size_t i = 0; i < nout; i++) {
+            if (o5[i] != o3[i]) ndiff++;
+        }
+        std::printf("%-34s %s (diff=%zu)\n", "combine flat vec bit-exact", ndiff ? "FAIL" : "OK", ndiff);
+        if (ndiff) g_fail++;
+        free(d_o5, q);
+    }
     std::vector<float> gv((size_t)n_rows * n_head * 2 * hd);
     for (size_t i = 0; i < gv.size(); i++) gv[i] = rnd((int)i + 3300) * 2.f;
     float * d_gate = dev<float>(q, gv.size());
@@ -1188,6 +1203,13 @@ static void test_attn_combine_envs(queue & q) {
     q.memcpy(y3.data(), d_o3, nout * 4).wait();
     q.memcpy(y4.data(), d_o4, nout * 4).wait();
     check_f32("combine flat gate vs default", y4, y3, 1e-6, 1e-5);
+    {
+        setenv("PF_ATTN_COMBINE_VEC", "1", 1);
+        attn_combine_flat_launch(q, d_part, d_gate, d_o4, n_head, hd, nsp, n_rows);
+        unsetenv("PF_ATTN_COMBINE_VEC");
+        q.memcpy(y4.data(), d_o4, nout * 4).wait();
+        check_f32("combine flat vec gate vs scalar", y4, y3, 1e-6, 1e-5);
+    }
     setenv("PF_ATTN_COMBINE_HEAD", "1", 1);
     attn_combine_launch(q, d_part, nullptr, d_o4, d_info, n_head, hd, nsp, n_rows, 1);
     unsetenv("PF_ATTN_COMBINE_HEAD");
@@ -1538,7 +1560,189 @@ static void test_attn_xmx_f16(queue & q) {
     kv_dtype_set_kv(kv_dtype_t::i8, kv_dtype_t::i8);
 }
 
+// A770 dense i4 DPAS attention (QSA dense prefix, positions <= idx_top_k):
+// 16 heads / 2 KV heads / head_dim 256, paged i4 K/V with non-identity block
+// maps, partial rows, an inactive row, n_splits with empty splits, plus a
+// dense decode form (tpb=1).  The i8 query quantisation makes this near-exact
+// vs the classic kernel (same tolerance as the sparse i4 DPAS test).
+static void test_attn_i4_dense_dpas(queue & q) {
+    const int n_head = 16, n_kv = 2, hd = 256, tpb = kMaxT, max_blocks = 4, n_slots = 4;
+    const int phys_blocks = 8;
+    const float scale = 1.0f / std::sqrt((float)hd);
+    const int qgate = 2;
+    kv_dtype_set_kv(kv_dtype_t::i4, kv_dtype_t::i4);
+    const size_t row_bytes = kv_dtype_row_bytes(kv_dtype_t::i4, hd);
+    const size_t kv_bytes = (size_t)phys_blocks * n_kv * kBlockSize * row_bytes;
+    const size_t sc_elems = (size_t)phys_blocks * n_kv * kBlockSize * (hd / 32);
+    std::vector<uint8_t> kh(kv_bytes), vh(kv_bytes);
+    for (size_t i = 0; i < kv_bytes; i++) {
+        const int kl = (int)std::floor(rnd((int)i * 2 + 2100, 1.0f) * 8.f);
+        const int kH = (int)std::floor(rnd((int)i * 2 + 2101, 1.0f) * 8.f);
+        const int vl = (int)std::floor(rnd((int)i * 2 + 2300, 1.0f) * 8.f);
+        const int vH = (int)std::floor(rnd((int)i * 2 + 2301, 1.0f) * 8.f);
+        kh[i] = (uint8_t)((kl & 0xF) | ((kH & 0xF) << 4));
+        vh[i] = (uint8_t)((vl & 0xF) | ((vH & 0xF) << 4));
+    }
+    std::vector<sycl::half> hks(sc_elems), hvs(sc_elems);
+    for (size_t i = 0; i < sc_elems; i++) {
+        const uint16_t ha = ggml_float_to_half(0.008f + std::fabs(rnd((int)i + 2500)) * 0.004f);
+        const uint16_t hb = ggml_float_to_half(0.008f + std::fabs(rnd((int)i + 2700)) * 0.004f);
+        __builtin_memcpy(&hks[i], &ha, 2);
+        __builtin_memcpy(&hvs[i], &hb, 2);
+    }
+    uint8_t * d_k = dev<uint8_t>(q, kv_bytes), *d_v = dev<uint8_t>(q, kv_bytes);
+    q.memcpy(d_k, kh.data(), kv_bytes);
+    q.memcpy(d_v, vh.data(), kv_bytes);
+    sycl::half * d_ks = dev<sycl::half>(q, sc_elems), *d_vs = dev<sycl::half>(q, sc_elems);
+    q.memcpy(d_ks, hks.data(), sc_elems * 2);
+    q.memcpy(d_vs, hvs.data(), sc_elems * 2);
+    const int32_t perms[4][4] = {{3, 1, 0, 2}, {2, 0, 3, 1}, {1, 3, 2, 0}, {0, 1, 2, 3}};
+    std::vector<int32_t> tab((size_t)n_slots * max_blocks);
+    for (int sl = 0; sl < n_slots; sl++) {
+        for (int bl = 0; bl < max_blocks; bl++) tab[(size_t)sl * max_blocks + bl] = perms[sl][bl];
+    }
+    int32_t * d_tab = dev<int32_t>(q, tab.size());
+    q.memcpy(d_tab, tab.data(), tab.size() * 4);
+    const int n_rows = 4, n_real = 7;
+    const size_t qstride = (size_t)n_head * qgate * hd;
+    std::vector<float> hq((size_t)n_rows * tpb * qstride);
+    for (size_t i = 0; i < hq.size(); i++) hq[i] = rnd((int)i + 3100) * 0.5f;
+    float * d_q = dev<float>(q, hq.size());
+    q.memcpy(d_q, hq.data(), hq.size() * 4);
+    step_info info{};
+    info.n_rows = n_rows;
+    info.n_real = n_real;
+    info.tpb = tpb;
+    info.pos[0] = 70;
+    info.pos[1] = 33;
+    info.pos[2] = 0;
+    info.pos[3] = 5;
+    info.n_real_row[0] = 0;
+    info.n_real_row[1] = 5;
+    info.n_real_row[2] = 0;
+    info.n_real_row[3] = 0;
+    info.slot[0] = 0;
+    info.slot[1] = 1;
+    info.slot[2] = 2;
+    info.slot[3] = 3;
+    info.active[0] = 1;
+    info.active[1] = 1;
+    info.active[2] = 1;
+    info.active[3] = 0;
+    step_info * d_info = dev<step_info>(q, 1);
+    q.memcpy(d_info, &info, sizeof(info)).wait();
+    const int max_nsp = 8;
+    const size_t part_elems = (size_t)n_rows * tpb * n_head * max_nsp * (2 + hd);
+    const size_t out_elems = (size_t)n_rows * tpb * n_head * hd;
+    float * p_ref = dev<float>(q, part_elems), *p_dir = dev<float>(q, part_elems);
+    float * o_ref = dev<float>(q, out_elems), *o_dir = dev<float>(q, out_elems);
+
+    auto run_case = [&](const char * tag, int nsp, bool decode) {
+        step_info si = info;
+        step_info * dp = d_info;
+        if (decode) {
+            si.n_rows = 2;
+            si.n_real = 1;
+            si.tpb = 1;
+            si.pos[0] = 50;
+            si.pos[1] = 20;
+            si.n_real_row[0] = 0;
+            si.n_real_row[1] = 0;
+            si.slot[0] = 0;
+            si.slot[1] = 1;
+            si.active[0] = 1;
+            si.active[1] = 1;
+            for (int r = 2; r < kMaxB; r++) {
+                si.active[r] = 0;
+                si.n_real_row[r] = 0;
+                si.pos[r] = 0;
+                si.slot[r] = 0;
+            }
+            q.memcpy(d_info, &si, sizeof(si)).wait();
+        }
+        q.memset(p_ref, 0, (size_t)si.n_rows * si.tpb * n_head * nsp * (2 + hd) * 4);
+        q.memset(p_dir, 0, (size_t)si.n_rows * si.tpb * n_head * nsp * (2 + hd) * 4);
+        setenv("PF_ATTN_I4_DPAS", "0", 1);
+        attn_launch(q, d_q, d_q, d_k, d_v, p_ref, d_tab, n_head, n_kv, hd, nsp, dp, scale, max_blocks, si.n_rows,
+                    si.n_real, nullptr, -1, (const void *)d_ks, (const void *)d_vs, &si);
+        setenv("PF_ATTN_I4_DPAS", "1", 1);
+        attn_launch(q, d_q, d_q, d_k, d_v, p_dir, d_tab, n_head, n_kv, hd, nsp, dp, scale, max_blocks, si.n_rows,
+                    si.n_real, nullptr, -1, (const void *)d_ks, (const void *)d_vs, &si);
+        const size_t n = (size_t)si.n_rows * si.tpb * n_head * nsp * (2 + hd);
+        std::vector<float> ref(n), dir(n);
+        q.memcpy(ref.data(), p_ref, n * 4);
+        q.memcpy(dir.data(), p_dir, n * 4).wait();
+        double mx = 0, mrel = 0;
+        bool bad = false;
+        for (int r = 0; r < si.n_rows; r++) {
+            const int rnr = si.n_real_row[r] > 0 ? si.n_real_row[r] : si.n_real;
+            const bool live = si.active[r] && r < 3;
+            for (int t = 0; t < si.n_real; t++) {
+                const size_t row = (size_t)r * si.tpb + t;
+                for (int h = 0; h < n_head; h++) {
+                    for (int s = 0; s < nsp; s++) {
+                        const size_t base = ((row * n_head + h) * nsp + s) * (size_t)(2 + hd);
+                        for (int i = 0; i < 2 + hd; i++) {
+                            const float a = ref[base + i], b = dir[base + i];
+                            if (a == b) continue;
+                            if (!std::isfinite(a) || !std::isfinite(b)) {
+                                bad = true;
+                                continue;
+                            }
+                            const double d = std::fabs((double)a - (double)b);
+                            const double rel = d / std::max(1.0, (double)std::fabs(a));
+                            mx = std::max(mx, d);
+                            mrel = std::max(mrel, rel);
+                            if (!live || t >= rnr) bad = true;
+                            if (d > 1e-2 * std::max(1.0, (double)std::fabs(a))) bad = true;
+                        }
+                    }
+                }
+            }
+        }
+        attn_combine_launch(q, p_ref, d_q, o_ref, dp, n_head, hd, nsp, si.n_rows, si.n_real);
+        attn_combine_launch(q, p_dir, d_q, o_dir, dp, n_head, hd, nsp, si.n_rows, si.n_real);
+        std::vector<float> yr(out_elems), yd(out_elems);
+        q.memcpy(yr.data(), o_ref, out_elems * 4);
+        q.memcpy(yd.data(), o_dir, out_elems * 4).wait();
+        double ymx = 0, ymrel = 0;
+        for (int r = 0; r < si.n_rows; r++) {
+            const int rnr = si.n_real_row[r] > 0 ? si.n_real_row[r] : si.n_real;
+            if (!si.active[r]) continue;
+            for (int t = 0; t < rnr; t++) {
+                const size_t row = (size_t)r * si.tpb + t;
+                for (int i = 0; i < n_head * hd; i++) {
+                    const size_t idx = row * (size_t)n_head * hd + i;
+                    const float a = yr[idx], b = yd[idx];
+                    if (a == b) continue;
+                    if (!std::isfinite(a) || !std::isfinite(b)) {
+                        bad = true;
+                        continue;
+                    }
+                    const double d = std::fabs((double)a - (double)b);
+                    const double rel = d / std::max(1.0, (double)std::fabs(a));
+                    ymx = std::max(ymx, d);
+                    ymrel = std::max(ymrel, rel);
+                    if (d > 1e-2 * std::max(1.0, (double)std::fabs(a))) bad = true;
+                }
+            }
+        }
+        std::printf("%-34s part max|diff|=%.3g rel=%.3g out max|diff|=%.3g rel=%.3g %s\n", tag, mx, mrel, ymx,
+                    ymrel, bad ? "FAIL" : "OK");
+        if (bad) g_fail++;
+    };
+    run_case("attn_i4_dense_dpas nsp1 prefill", 1, false);
+    run_case("attn_i4_dense_dpas nsp2 prefill", 2, false);
+    run_case("attn_i4_dense_dpas nsp3 prefill", 3, false);
+    run_case("attn_i4_dense_dpas nsp8 decode", 8, true);
+    unsetenv("PF_ATTN_I4_DPAS");
+    free(d_k, q); free(d_v, q); free(d_ks, q); free(d_vs, q); free(d_tab, q); free(d_q, q);
+    free(d_info, q); free(p_ref, q); free(p_dir, q); free(o_ref, q); free(o_dir, q);
+    kv_dtype_set_kv(kv_dtype_t::f16, kv_dtype_t::f16);
+}
+
 int main() {
+    setenv("PF_TEST_ENV_RELOAD", "1", 1);
     setenv("PF_GDN_COLS", "8", 1);
     setenv("PF_GDN_COLS_MIN", "1", 1);
     setenv("PF_GDN_VEC", "0", 1);
@@ -1557,6 +1761,7 @@ int main() {
         test_df_sel(q);
         test_attn_xmx(q);
         test_attn_gqa8(q);
+        test_attn_i4_dense_dpas(q);
         test_attn_f16_v2(q);
         test_attn_combine_envs(q);
         test_attn_xmx_f16(q);

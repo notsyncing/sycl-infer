@@ -3,12 +3,21 @@
 #include "kernels.h"
 #include "device/device_profile.h"
 #include "kernel_utils.h"
+#include "qsa_i4_dpas_zebin.h"
 
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include "common/env.h"
+#ifdef SI_HAVE_DPAS_OCL
+#include <sycl/ext/oneapi/backend/level_zero.hpp>
+#include <sycl/ext/oneapi/experimental/raw_kernel_arg.hpp>
+#include <level_zero/ze_api.h>
+#include <map>
+#include <memory>
+#include <mutex>
+#endif
 
 namespace si {
 
@@ -662,6 +671,131 @@ static inline int dec_group_env(const sycl::queue & q) {
     return si::dev::profile_flag(q, "PF_DEC_GROUP", si::dev::for_queue(q).attn.dec_group != 0) ? 1 : 0;
 }
 
+#ifdef SI_HAVE_DPAS_OCL
+// Dense i4 attention for QSA's dense-equivalent prefix (positions <= idx_top_k)
+// on Xe-HPG.  The classic kernel unpacks i4 nibbles per head into scalar f32
+// dot products; this mixed-DPAS K + f16-DPAS P*V kernel processes 8 query heads
+// per workgroup at 32-key chunks (see qsa_i4_dpas.cl).  Loaded from the same
+// embedded OpenCL module as the sparse QSA i4 kernel, under its own kernel name.
+struct attn_i4_dpas_slot {
+    ze_module_handle_t mod = nullptr;
+    ze_kernel_handle_t zk = nullptr;
+    std::unique_ptr<sycl::kernel> sk;
+    bool tried = false;
+    bool ok = false;
+};
+
+std::mutex & attn_i4_dpas_mu() {
+    static std::mutex m;
+    return m;
+}
+
+std::map<const queue *, std::unique_ptr<attn_i4_dpas_slot>> & attn_i4_dpas_reg() {
+    static std::map<const queue *, std::unique_ptr<attn_i4_dpas_slot>> r;
+    return r;
+}
+
+bool load_attn_i4_dpas(queue & q, attn_i4_dpas_slot & s) {
+    if (s.tried) return s.ok;
+    s.tried = true;
+    if (qsa_i4_dpas_zebin::kZebinSize == 0) return false;
+    try {
+        ze_context_handle_t zctx =
+                sycl::get_native<sycl::backend::ext_oneapi_level_zero>(q.get_context());
+        ze_device_handle_t zdev =
+                sycl::get_native<sycl::backend::ext_oneapi_level_zero>(q.get_device());
+        ze_module_desc_t md{};
+        md.stype = ZE_STRUCTURE_TYPE_MODULE_DESC;
+        md.format = ZE_MODULE_FORMAT_NATIVE;
+        md.inputSize = qsa_i4_dpas_zebin::kZebinSize;
+        md.pInputModule = qsa_i4_dpas_zebin::kZebin;
+        if (zeModuleCreate(zctx, zdev, &md, &s.mod, nullptr) != ZE_RESULT_SUCCESS) return false;
+        ze_kernel_desc_t kd{};
+        kd.stype = ZE_STRUCTURE_TYPE_KERNEL_DESC;
+        kd.pKernelName = "qsa_i4_dense_dpas";
+        if (zeKernelCreate(s.mod, &kd, &s.zk) != ZE_RESULT_SUCCESS) {
+            zeModuleDestroy(s.mod);
+            s.mod = nullptr;
+            return false;
+        }
+        zeKernelSetGroupSize(s.zk, 32, 1, 1);
+        auto kb = sycl::make_kernel_bundle<sycl::backend::ext_oneapi_level_zero,
+                                           sycl::bundle_state::executable>(
+                sycl::backend_input_t<sycl::backend::ext_oneapi_level_zero,
+                                      sycl::kernel_bundle<sycl::bundle_state::executable>>{
+                        s.mod, sycl::ext::oneapi::level_zero::ownership::keep},
+                q.get_context());
+        auto sk = sycl::make_kernel<sycl::backend::ext_oneapi_level_zero>(
+                sycl::backend_input_t<sycl::backend::ext_oneapi_level_zero, sycl::kernel>{
+                        kb, s.zk, sycl::ext::oneapi::level_zero::ownership::keep},
+                q.get_context());
+        s.sk = std::make_unique<sycl::kernel>(std::move(sk));
+        s.ok = true;
+    } catch (...) {
+        s.ok = false;
+    }
+    return s.ok;
+}
+
+attn_i4_dpas_slot * attn_i4_dpas_state(queue & q) {
+    std::lock_guard<std::mutex> lk(attn_i4_dpas_mu());
+    auto it = attn_i4_dpas_reg().find(&q);
+    if (it != attn_i4_dpas_reg().end()) return it->second->ok ? it->second.get() : nullptr;
+    auto st = std::make_unique<attn_i4_dpas_slot>();
+    if (std::strcmp(si::dev::for_queue(q).key, "arc_a770") != 0
+        || q.get_device().get_backend() != sycl::backend::ext_oneapi_level_zero || !load_attn_i4_dpas(q, *st)) {
+        attn_i4_dpas_reg().emplace(&q, std::move(st));
+        return nullptr;
+    }
+    auto * raw = st.get();
+    attn_i4_dpas_reg().emplace(&q, std::move(st));
+    return raw;
+}
+
+static bool attn_i4_dense_dpas_launch(queue & q, const float * qbuf, const void * kpool, const void * vpool,
+                                     const void * kscales, const void * vscales, float * partials,
+                                     const int32_t * tables, const step_info * info, int max_blocks,
+                                     int n_head_kv, int n_splits, int n_rows, int n_real, float scale) {
+    attn_i4_dpas_slot * st = attn_i4_dpas_state(q);
+    if (!st || n_rows <= 0 || n_real <= 0 || n_splits <= 0 || n_head_kv <= 0 || max_blocks <= 0 || !info
+        || !tables || !partials) {
+        return false;
+    }
+    const long long total = (long long)n_rows * n_real * n_head_kv * n_splits;
+    if (total <= 0 || total > 0x7fffffffLL / 32) return false;
+    void * p_q = (void *)qbuf;
+    void * p_k = (void *)kpool;
+    void * p_v = (void *)vpool;
+    void * p_ks = (void *)kscales;
+    void * p_vs = (void *)vscales;
+    void * p_part = (void *)partials;
+    void * p_tab = (void *)tables;
+    void * p_info = (void *)info;
+    const sycl::kernel & sk = *st->sk;
+    q.submit([&](sycl::handler & h) {
+        int idx = 0;
+        auto reg = [&](const void * p, size_t sz) {
+            h.set_arg(idx++, sycl::ext::oneapi::experimental::raw_kernel_arg(p, sz));
+        };
+        reg(&p_q, sizeof(p_q));
+        reg(&p_k, sizeof(p_k));
+        reg(&p_v, sizeof(p_v));
+        reg(&p_ks, sizeof(p_ks));
+        reg(&p_vs, sizeof(p_vs));
+        reg(&p_part, sizeof(p_part));
+        reg(&p_tab, sizeof(p_tab));
+        reg(&p_info, sizeof(p_info));
+        reg(&max_blocks, sizeof(max_blocks));
+        reg(&n_head_kv, sizeof(n_head_kv));
+        reg(&n_splits, sizeof(n_splits));
+        reg(&n_real, sizeof(n_real));
+        reg(&scale, sizeof(scale));
+        h.parallel_for(sycl::nd_range<1>((size_t)total * 32, 32), sk);
+    });
+    return true;
+}
+#endif
+
 void attn_launch(queue & q, const float * qbuf, const float * gate, const void * kpool, const void * vpool,
                  float * partials, const int32_t * tables, int n_head, int n_head_kv, int head_dim, int n_splits,
                  const step_info * info, float scale, int max_blocks, int n_rows, int n_real, float * out, int group,
@@ -678,6 +812,20 @@ void attn_launch(queue & q, const float * qbuf, const float * gate, const void *
     const int pstride = 2 + head_dim;
     const bool fuse = out != nullptr && n_splits == 1;
     const int n_wg = n_rows * n_real * n_head * n_splits;
+#ifdef SI_HAVE_DPAS_OCL
+    // Dense i4 QSA prefix: DPAS K + f16 DPAS P*V on the A770 (profile
+    // qsa_i4_dpas).  PF_ATTN_I4_DPAS=0 restores the classic i4 kernels.
+    if (group < 0 && !fuse && head_dim == HD && n_head_kv > 0 && n_head == 8 * n_head_kv && n_rows > 0
+        && n_rows <= kMaxB && n_real > 0 && n_real <= kMaxT && n_splits > 0 && kv_k_dtype() == kv_dtype_t::i4
+        && kv_v_dtype() == kv_dtype_t::i4 && kscales && vscales && partials && tables && info) {
+        const si::dev::profile & dp = si::dev::for_queue(q);
+        if (si::dev::profile_flag(q, "PF_ATTN_I4_DPAS", dp.attn.qsa_i4_dpas != 0) != 0
+            && attn_i4_dense_dpas_launch(q, qbuf, kpool, vpool, kscales, vscales, partials, tables, info, max_blocks,
+                                         n_head_kv, n_splits, n_rows, n_real, scale)) {
+            return;
+        }
+    }
+#endif
     // XMX (oneDNN int8) attention: the fused mode-2 shape and the non-fused
     // (partials) mode-1/tail shape.  Opt-in: PF_ATTN_XMX=1.
     if (n_real > 1 && head_dim == HD) {
@@ -1281,6 +1429,79 @@ void attn_combine_flat_launch(queue & q, const float * partials, const float * g
         return;
     }
     const int chunks = head_dim / G;
+    // Vectorised flat combine: two contiguous dims per thread (float2 loads /
+    // stores; pstride is even for head_dim % 64 == 0).  Same per-dim split
+    // order and gate arithmetic as the scalar form, so partials->out is
+    // bit-identical while halving threads and memory instructions.
+    if (si::env::i32("PF_ATTN_COMBINE_VEC", 0) != 0 && head_dim % 64 == 0) {
+        const int VG = 64;
+        const int vchunks = head_dim / VG;
+        const int vwg = VG / 2;
+        const size_t vtotal = (size_t)n_rows * (size_t)n_head * (size_t)vchunks * (size_t)vwg;
+        q.submit([&](handler & h) {
+            local_accessor<float, 1> wbuf(256, h);
+            h.parallel_for(nd_range<1>(vtotal, (size_t)vwg), [=](nd_item<1> it) {
+                const int gid0 = (int)it.get_group(0);
+                const int chunk = gid0 % vchunks;
+                const int hg = gid0 / vchunks;
+                const int hd = hg % n_head;
+                const int r = hg / n_head;
+                const int lid = (int)it.get_local_id(0);
+                const int d = chunk * VG + lid * 2;
+                const float * part = partials + ((size_t)r * n_head + hd) * n_splits * pstride;
+                if (lid < n_splits) {
+                    float M = -INFINITY;
+                    for (int s = 0; s < n_splits; s++) {
+                        M = sycl::max(M, part[s * pstride]);
+                    }
+                    for (int s = lid; s < n_splits; s += vwg) {
+                        wbuf[s] = sycl::exp(part[s * pstride] - M);
+                    }
+                }
+                sycl::group_barrier(it.get_group());
+                float sum = 0.f, acc0 = 0.f, acc1 = 0.f;
+                int s = 0;
+                for (; s + 3 < n_splits; s += 4) {
+                    const float w0 = wbuf[s], w1 = wbuf[s + 1], w2 = wbuf[s + 2], w3 = wbuf[s + 3];
+                    const float l0 = part[(s + 0) * pstride + 1], l1 = part[(s + 1) * pstride + 1];
+                    const float l2 = part[(s + 2) * pstride + 1], l3 = part[(s + 3) * pstride + 1];
+                    const float2 a0 = *reinterpret_cast<const float2 *>(part + (s + 0) * pstride + 2 + d);
+                    const float2 a1 = *reinterpret_cast<const float2 *>(part + (s + 1) * pstride + 2 + d);
+                    const float2 a2 = *reinterpret_cast<const float2 *>(part + (s + 2) * pstride + 2 + d);
+                    const float2 a3 = *reinterpret_cast<const float2 *>(part + (s + 3) * pstride + 2 + d);
+                    sum += l0 * w0;
+                    sum += l1 * w1;
+                    sum += l2 * w2;
+                    sum += l3 * w3;
+                    acc0 += a0.x() * w0;
+                    acc0 += a1.x() * w1;
+                    acc0 += a2.x() * w2;
+                    acc0 += a3.x() * w3;
+                    acc1 += a0.y() * w0;
+                    acc1 += a1.y() * w1;
+                    acc1 += a2.y() * w2;
+                    acc1 += a3.y() * w3;
+                }
+                for (; s < n_splits; s++) {
+                    const float w = wbuf[s];
+                    sum += part[s * pstride + 1] * w;
+                    const float2 a = *reinterpret_cast<const float2 *>(part + s * pstride + 2 + d);
+                    acc0 += a.x() * w;
+                    acc1 += a.y() * w;
+                }
+                float g0 = 1.f, g1 = 1.f;
+                if (gate) {
+                    const float2 gv = *reinterpret_cast<const float2 *>(
+                            gate + (size_t)r * qstride + hd * 2 * head_dim + head_dim + d);
+                    g0 = sigmoid_f(gv.x());
+                    g1 = sigmoid_f(gv.y());
+                }
+                float2 * o = reinterpret_cast<float2 *>(out + (size_t)r * n_head * head_dim + hd * head_dim + d);
+                *o = float2((sum > 0.f ? acc0 / sum : 0.f) * g0, (sum > 0.f ? acc1 / sum : 0.f) * g1);
+            });
+        });
+        return;
+    }
     const size_t total = (size_t)n_rows * (size_t)n_head * (size_t)chunks * (size_t)G;
     q.submit([&](handler & h) {
         local_accessor<float, 1> wbuf(256, h);
