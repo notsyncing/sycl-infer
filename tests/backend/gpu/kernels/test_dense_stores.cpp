@@ -294,7 +294,7 @@ static bool run_type(dnnl_gemm & D, sycl::queue & q, const type_case & tc) {
             printf("%-8s store-vs-ref max|dw|=%.4g\n", tc.name, mx);
         }
     }
-    const int Ms[] = {1, 7, 17, 65};
+    const int Ms[] = {1, 7, 17, 65, 128, 256, 512};
     for (int M : Ms) {
         if (tc.type == 30 || tc.type == 0 || tc.type == 1) {
             std::vector<std::vector<float>> wq((size_t)N);
@@ -666,7 +666,7 @@ int main() {
         printf("SKIP: this test targets the A770 dense-native default\n");
         return 0;
     }
-    dnnl_gemm D(q, 128, 1024);
+    dnnl_gemm D(q, 512, 1024);
     const type_case cases[] = {
         {8, 64, 17, 2e-4, "Q8_0"},
         {30, 64, 17, 4e-4, "BF16"},

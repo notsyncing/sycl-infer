@@ -22,6 +22,108 @@
 #define DENSE_WG 32
 #endif
 
+static inline int8 dense_unpack_u4_16(uint4 v) {
+    ulong u0 = (ulong)v.x, u1 = (ulong)v.y, u2 = (ulong)v.z, u3 = (ulong)v.w;
+    u0 = (u0 | (u0 << 16)) & 0x0000FFFF0000FFFFUL;
+    u0 = (u0 | (u0 << 8)) & 0x00FF00FF00FF00FFUL;
+    u0 = (u0 | (u0 << 4)) & 0x0F0F0F0F0F0F0F0FUL;
+    u1 = (u1 | (u1 << 16)) & 0x0000FFFF0000FFFFUL;
+    u1 = (u1 | (u1 << 8)) & 0x00FF00FF00FF00FFUL;
+    u1 = (u1 | (u1 << 4)) & 0x0F0F0F0F0F0F0F0FUL;
+    u2 = (u2 | (u2 << 16)) & 0x0000FFFF0000FFFFUL;
+    u2 = (u2 | (u2 << 8)) & 0x00FF00FF00FF00FFUL;
+    u2 = (u2 | (u2 << 4)) & 0x0F0F0F0F0F0F0F0FUL;
+    u3 = (u3 | (u3 << 16)) & 0x0000FFFF0000FFFFUL;
+    u3 = (u3 | (u3 << 8)) & 0x00FF00FF00FF00FFUL;
+    u3 = (u3 | (u3 << 4)) & 0x0F0F0F0F0F0F0F0FUL;
+    return (int8)((int)(uint)u0, (int)(uint)(u0 >> 32), (int)(uint)u1, (int)(uint)(u1 >> 32),
+                  (int)(uint)u2, (int)(uint)(u2 >> 32), (int)(uint)u3, (int)(uint)(u3 >> 32));
+}
+
+static inline void dense_interleave4(uint x, uint *o0, uint *o1) {
+    const uint lo = x & 0x0F0F0F0Fu;
+    const uint hi = (x >> 4) & 0x0F0F0F0Fu;
+    *o0 = (lo & 0xFFu) | ((hi & 0xFFu) << 8) | ((lo & 0xFF00u) << 8) | ((hi & 0xFF00u) << 16);
+    *o1 = ((lo >> 16) & 0xFFu) | (((hi >> 16) & 0xFFu) << 8) | (((lo >> 16) & 0xFF00u) << 8) |
+          (hi & 0xFF000000u);
+}
+
+static inline uint dense_spread4_bits(uint x) {
+    x = (x | (x << 14)) & 0x00030003u;
+    return (x | (x << 7)) & 0x01010101u;
+}
+
+static inline uint dense_himask_nib(uint hw, int j) {
+    const uint lo = (hw >> (uint)(2 * j)) & 3u;
+    const uint hi = (hw >> (uint)(16 + 2 * j)) & 3u;
+    return (lo & 1u) | ((hi & 1u) << 1) | ((lo & 2u) << 1) | ((hi & 2u) << 2);
+}
+
+static inline uint dense_k5_himask(uint hw, int j) {
+    const uint m0 = ((hw >> (uint)(2 * j)) & 1u) << 4;
+    const uint m1 = ((hw >> (uint)(16 + 2 * j)) & 1u) << 12;
+    const uint m2 = ((hw >> (uint)(2 * j + 1)) & 1u) << 20;
+    const uint m3 = ((hw >> (uint)(16 + 2 * j + 1)) & 1u) << 28;
+    return (m0 | m1) | (m2 | m3);
+}
+
+static inline uint dense_q3_himask(uint hw, int j) {
+    return dense_k5_himask(hw, j) >> 2;
+}
+
+static inline uint dense_spread_pairs(uint h) {
+    uint x = (h | (h << 12)) & 0x000F000Fu;
+    return (x | (x << 6)) & 0x03030303u;
+}
+
+static inline uint dense_spread_pairs8(uint h) {
+    return dense_spread_pairs(h) << 4;
+}
+
+static inline uint dense_sub32_bytes(uint u) {
+    return (u + 0x60606060u) ^ 0x80808080u;
+}
+
+__constant ushort kDenseCb4Lut16[256] = {
+0x8181, 0x8198, 0x81ad, 0x81bf, 0x81cf, 0x81dd, 0x81ea, 0x81f6, 0x8101, 0x810d, 0x8119, 0x8126, 0x8135, 0x8145, 0x8159, 0x8171, 0x9881, 0x9898, 0x98ad, 0x98bf, 0x98cf, 0x98dd, 0x98ea, 0x98f6, 0x9801, 0x980d, 0x9819, 0x9826, 0x9835, 0x9845, 0x9859, 0x9871, 0xad81, 0xad98, 0xadad, 0xadbf, 0xadcf, 0xaddd, 0xadea, 0xadf6, 0xad01, 0xad0d, 0xad19, 0xad26, 0xad35, 0xad45, 0xad59, 0xad71, 0xbf81, 0xbf98, 0xbfad, 0xbfbf, 0xbfcf, 0xbfdd, 0xbfea, 0xbff6, 0xbf01, 0xbf0d, 0xbf19, 0xbf26, 0xbf35, 0xbf45, 0xbf59, 0xbf71, 0xcf81, 0xcf98, 0xcfad, 0xcfbf, 0xcfcf, 0xcfdd, 0xcfea, 0xcff6, 0xcf01, 0xcf0d, 0xcf19, 0xcf26, 0xcf35, 0xcf45, 0xcf59, 0xcf71, 0xdd81, 0xdd98, 0xddad, 0xddbf, 0xddcf, 0xdddd, 0xddea, 0xddf6, 0xdd01, 0xdd0d, 0xdd19, 0xdd26, 0xdd35, 0xdd45, 0xdd59, 0xdd71, 0xea81, 0xea98, 0xeaad, 0xeabf, 0xeacf, 0xeadd, 0xeaea, 0xeaf6, 0xea01, 0xea0d, 0xea19, 0xea26, 0xea35, 0xea45, 0xea59, 0xea71, 0xf681, 0xf698, 0xf6ad, 0xf6bf, 0xf6cf, 0xf6dd, 0xf6ea, 0xf6f6, 0xf601, 0xf60d, 0xf619, 0xf626, 0xf635, 0xf645, 0xf659, 0xf671, 0x0181, 0x0198, 0x01ad, 0x01bf, 0x01cf, 0x01dd, 0x01ea, 0x01f6, 0x0101, 0x010d, 0x0119, 0x0126, 0x0135, 0x0145, 0x0159, 0x0171, 0x0d81, 0x0d98, 0x0dad, 0x0dbf, 0x0dcf, 0x0ddd, 0x0dea, 0x0df6, 0x0d01, 0x0d0d, 0x0d19, 0x0d26, 0x0d35, 0x0d45, 0x0d59, 0x0d71, 0x1981, 0x1998, 0x19ad, 0x19bf, 0x19cf, 0x19dd, 0x19ea, 0x19f6, 0x1901, 0x190d, 0x1919, 0x1926, 0x1935, 0x1945, 0x1959, 0x1971, 0x2681, 0x2698, 0x26ad, 0x26bf, 0x26cf, 0x26dd, 0x26ea, 0x26f6, 0x2601, 0x260d, 0x2619, 0x2626, 0x2635, 0x2645, 0x2659, 0x2671, 0x3581, 0x3598, 0x35ad, 0x35bf, 0x35cf, 0x35dd, 0x35ea, 0x35f6, 0x3501, 0x350d, 0x3519, 0x3526, 0x3535, 0x3545, 0x3559, 0x3571, 0x4581, 0x4598, 0x45ad, 0x45bf, 0x45cf, 0x45dd, 0x45ea, 0x45f6, 0x4501, 0x450d, 0x4519, 0x4526, 0x4535, 0x4545, 0x4559, 0x4571, 0x5981, 0x5998, 0x59ad, 0x59bf, 0x59cf, 0x59dd, 0x59ea, 0x59f6, 0x5901, 0x590d, 0x5919, 0x5926, 0x5935, 0x5945, 0x5959, 0x5971, 0x7181, 0x7198, 0x71ad, 0x71bf, 0x71cf, 0x71dd, 0x71ea, 0x71f6, 0x7101, 0x710d, 0x7119, 0x7126, 0x7135, 0x7145, 0x7159, 0x7171
+};
+__constant uint kDenseMask4[16] = {
+0x00000000, 0x000000ff, 0x0000ff00, 0x0000ffff, 0x00ff0000, 0x00ff00ff, 0x00ffff00, 0x00ffffff, 0xff000000, 0xff0000ff, 0xff00ff00, 0xff00ffff, 0xffff0000, 0xffff00ff, 0xffffff00, 0xffffffff
+};
+
+#define DENSE_STORE_TILE(MT, NT, ACC)                                                              \
+    do {                                                                                           \
+        _Pragma("unroll") for (int i_ = 0; i_ < (MT); i_++) {                                      \
+            const int row0_ = m0 + i_ * 8;                                                        \
+            _Pragma("unroll") for (int j_ = 0; j_ < (NT); j_++) {                                  \
+                const int n_ = n0 + j_ * 8 + l;                                                   \
+                if (n_ >= N) continue;                                                            \
+                const float8 a_ = (ACC)[i_][j_];                                                  \
+                DENSE_STORE_ROW_(0, a_.s0);                                                       \
+                DENSE_STORE_ROW_(1, a_.s1);                                                       \
+                DENSE_STORE_ROW_(2, a_.s2);                                                       \
+                DENSE_STORE_ROW_(3, a_.s3);                                                       \
+                DENSE_STORE_ROW_(4, a_.s4);                                                       \
+                DENSE_STORE_ROW_(5, a_.s5);                                                       \
+                DENSE_STORE_ROW_(6, a_.s6);                                                       \
+                DENSE_STORE_ROW_(7, a_.s7);                                                       \
+            }                                                                                     \
+        }                                                                                         \
+    } while (0)
+
+#define DENSE_STORE_ROW_(S, FV)                                                                    \
+    do {                                                                                           \
+        const int row__ = row0_ + (S);                                                             \
+        if (row__ < M) {                                                                           \
+            float v__ = alpha * (FV);                                                              \
+            const long o__ = (long)row__ * (long)out_stride + n_;                                  \
+            if (has_res) v__ += RES[o__];                                                          \
+            C[o__] = v__;                                                                          \
+        }                                                                                          \
+    } while (0)
+
+
+#ifndef DENSE_COMPACT
 __attribute__((intel_reqd_sub_group_size(8)))
 __kernel void dense_i8_gemm(
     const __global char* W,        // [N][K] int8 (native Q8_0 qs)
@@ -538,85 +640,6 @@ __kernel void dense_s8_gemm_ap(
 
 // 16 packed u4 bytes -> 32 signed-int8 bytes (8 dwords) in element order; the
 // packed bytes hold even element in the low nibble and odd in the high nibble.
-static inline int8 dense_unpack_u4_16(uint4 v) {
-    ulong u0 = (ulong)v.x, u1 = (ulong)v.y, u2 = (ulong)v.z, u3 = (ulong)v.w;
-    u0 = (u0 | (u0 << 16)) & 0x0000FFFF0000FFFFUL;
-    u0 = (u0 | (u0 << 8)) & 0x00FF00FF00FF00FFUL;
-    u0 = (u0 | (u0 << 4)) & 0x0F0F0F0F0F0F0F0FUL;
-    u1 = (u1 | (u1 << 16)) & 0x0000FFFF0000FFFFUL;
-    u1 = (u1 | (u1 << 8)) & 0x00FF00FF00FF00FFUL;
-    u1 = (u1 | (u1 << 4)) & 0x0F0F0F0F0F0F0F0FUL;
-    u2 = (u2 | (u2 << 16)) & 0x0000FFFF0000FFFFUL;
-    u2 = (u2 | (u2 << 8)) & 0x00FF00FF00FF00FFUL;
-    u2 = (u2 | (u2 << 4)) & 0x0F0F0F0F0F0F0F0FUL;
-    u3 = (u3 | (u3 << 16)) & 0x0000FFFF0000FFFFUL;
-    u3 = (u3 | (u3 << 8)) & 0x00FF00FF00FF00FFUL;
-    u3 = (u3 | (u3 << 4)) & 0x0F0F0F0F0F0F0F0FUL;
-    return (int8)((int)(uint)u0, (int)(uint)(u0 >> 32), (int)(uint)u1, (int)(uint)(u1 >> 32),
-                  (int)(uint)u2, (int)(uint)(u2 >> 32), (int)(uint)u3, (int)(uint)(u3 >> 32));
-}
-
-static inline void dense_interleave4(uint x, uint *o0, uint *o1) {
-    const uint lo = x & 0x0F0F0F0Fu;
-    const uint hi = (x >> 4) & 0x0F0F0F0Fu;
-    *o0 = (lo & 0xFFu) | ((hi & 0xFFu) << 8) | ((lo & 0xFF00u) << 8) | ((hi & 0xFF00u) << 16);
-    *o1 = ((lo >> 16) & 0xFFu) | (((hi >> 16) & 0xFFu) << 8) | (((lo >> 16) & 0xFF00u) << 8) |
-          (hi & 0xFF000000u);
-}
-
-static inline uint dense_k5_himask(uint hw, int j) {
-    const uint m0 = ((hw >> (uint)(2 * j)) & 1u) << 4;
-    const uint m1 = ((hw >> (uint)(16 + 2 * j)) & 1u) << 12;
-    const uint m2 = ((hw >> (uint)(2 * j + 1)) & 1u) << 20;
-    const uint m3 = ((hw >> (uint)(16 + 2 * j + 1)) & 1u) << 28;
-    return (m0 | m1) | (m2 | m3);
-}
-
-static inline uint dense_sub32_bytes(uint u) {
-    const uint v = u ^ 0x20202020u;
-    const uint m = (v & 0x20202020u) >> 5;
-    const uint se = (m << 7) | (m << 6) | (m << 5);
-    return (v & 0x1F1F1F1Fu) | se;
-}
-
-__constant ushort kDenseCb4Lut16[256] = {
-0x8181, 0x8198, 0x81ad, 0x81bf, 0x81cf, 0x81dd, 0x81ea, 0x81f6, 0x8101, 0x810d, 0x8119, 0x8126, 0x8135, 0x8145, 0x8159, 0x8171, 0x9881, 0x9898, 0x98ad, 0x98bf, 0x98cf, 0x98dd, 0x98ea, 0x98f6, 0x9801, 0x980d, 0x9819, 0x9826, 0x9835, 0x9845, 0x9859, 0x9871, 0xad81, 0xad98, 0xadad, 0xadbf, 0xadcf, 0xaddd, 0xadea, 0xadf6, 0xad01, 0xad0d, 0xad19, 0xad26, 0xad35, 0xad45, 0xad59, 0xad71, 0xbf81, 0xbf98, 0xbfad, 0xbfbf, 0xbfcf, 0xbfdd, 0xbfea, 0xbff6, 0xbf01, 0xbf0d, 0xbf19, 0xbf26, 0xbf35, 0xbf45, 0xbf59, 0xbf71, 0xcf81, 0xcf98, 0xcfad, 0xcfbf, 0xcfcf, 0xcfdd, 0xcfea, 0xcff6, 0xcf01, 0xcf0d, 0xcf19, 0xcf26, 0xcf35, 0xcf45, 0xcf59, 0xcf71, 0xdd81, 0xdd98, 0xddad, 0xddbf, 0xddcf, 0xdddd, 0xddea, 0xddf6, 0xdd01, 0xdd0d, 0xdd19, 0xdd26, 0xdd35, 0xdd45, 0xdd59, 0xdd71, 0xea81, 0xea98, 0xeaad, 0xeabf, 0xeacf, 0xeadd, 0xeaea, 0xeaf6, 0xea01, 0xea0d, 0xea19, 0xea26, 0xea35, 0xea45, 0xea59, 0xea71, 0xf681, 0xf698, 0xf6ad, 0xf6bf, 0xf6cf, 0xf6dd, 0xf6ea, 0xf6f6, 0xf601, 0xf60d, 0xf619, 0xf626, 0xf635, 0xf645, 0xf659, 0xf671, 0x0181, 0x0198, 0x01ad, 0x01bf, 0x01cf, 0x01dd, 0x01ea, 0x01f6, 0x0101, 0x010d, 0x0119, 0x0126, 0x0135, 0x0145, 0x0159, 0x0171, 0x0d81, 0x0d98, 0x0dad, 0x0dbf, 0x0dcf, 0x0ddd, 0x0dea, 0x0df6, 0x0d01, 0x0d0d, 0x0d19, 0x0d26, 0x0d35, 0x0d45, 0x0d59, 0x0d71, 0x1981, 0x1998, 0x19ad, 0x19bf, 0x19cf, 0x19dd, 0x19ea, 0x19f6, 0x1901, 0x190d, 0x1919, 0x1926, 0x1935, 0x1945, 0x1959, 0x1971, 0x2681, 0x2698, 0x26ad, 0x26bf, 0x26cf, 0x26dd, 0x26ea, 0x26f6, 0x2601, 0x260d, 0x2619, 0x2626, 0x2635, 0x2645, 0x2659, 0x2671, 0x3581, 0x3598, 0x35ad, 0x35bf, 0x35cf, 0x35dd, 0x35ea, 0x35f6, 0x3501, 0x350d, 0x3519, 0x3526, 0x3535, 0x3545, 0x3559, 0x3571, 0x4581, 0x4598, 0x45ad, 0x45bf, 0x45cf, 0x45dd, 0x45ea, 0x45f6, 0x4501, 0x450d, 0x4519, 0x4526, 0x4535, 0x4545, 0x4559, 0x4571, 0x5981, 0x5998, 0x59ad, 0x59bf, 0x59cf, 0x59dd, 0x59ea, 0x59f6, 0x5901, 0x590d, 0x5919, 0x5926, 0x5935, 0x5945, 0x5959, 0x5971, 0x7181, 0x7198, 0x71ad, 0x71bf, 0x71cf, 0x71dd, 0x71ea, 0x71f6, 0x7101, 0x710d, 0x7119, 0x7126, 0x7135, 0x7145, 0x7159, 0x7171
-};
-__constant uint kDenseMask4[16] = {
-0x00000000, 0x000000ff, 0x0000ff00, 0x0000ffff, 0x00ff0000, 0x00ff00ff, 0x00ffff00, 0x00ffffff, 0xff000000, 0xff0000ff, 0xff00ff00, 0xff00ffff, 0xffff0000, 0xffff00ff, 0xffffff00, 0xffffffff
-};
-
-#define DENSE_STORE_TILE(MT, NT, ACC)                                                              \
-    do {                                                                                           \
-        _Pragma("unroll") for (int i_ = 0; i_ < (MT); i_++) {                                      \
-            const int row0_ = m0 + i_ * 8;                                                        \
-            _Pragma("unroll") for (int j_ = 0; j_ < (NT); j_++) {                                  \
-                const int n_ = n0 + j_ * 8 + l;                                                   \
-                if (n_ >= N) continue;                                                            \
-                const float8 a_ = (ACC)[i_][j_];                                                  \
-                DENSE_STORE_ROW_(0, a_.s0);                                                       \
-                DENSE_STORE_ROW_(1, a_.s1);                                                       \
-                DENSE_STORE_ROW_(2, a_.s2);                                                       \
-                DENSE_STORE_ROW_(3, a_.s3);                                                       \
-                DENSE_STORE_ROW_(4, a_.s4);                                                       \
-                DENSE_STORE_ROW_(5, a_.s5);                                                       \
-                DENSE_STORE_ROW_(6, a_.s6);                                                       \
-                DENSE_STORE_ROW_(7, a_.s7);                                                       \
-            }                                                                                     \
-        }                                                                                         \
-    } while (0)
-
-#define DENSE_STORE_ROW_(S, FV)                                                                    \
-    do {                                                                                           \
-        const int row__ = row0_ + (S);                                                             \
-        if (row__ < M) {                                                                           \
-            float v__ = alpha * (FV);                                                              \
-            const long o__ = (long)row__ * (long)out_stride + n_;                                  \
-            if (has_res) v__ += RES[o__];                                                          \
-            C[o__] = v__;                                                                          \
-        }                                                                                          \
-    } while (0)
-
 // ---- Q4_K / Q4_0 / Q4_1 native u4 store (vals + f16 step + f16 off) --------
 __attribute__((intel_reqd_sub_group_size(8)))
 __kernel void dense_u4_gemm_ap(
@@ -636,25 +659,38 @@ __kernel void dense_u4_gemm_ap(
     for (int i = 0; i < U4_MT; i++)
 #pragma unroll
         for (int j = 0; j < U4_NT; j++) acc[i][j] = (float8)0.0f;
+    const __global char * ap0 = AP + ((long)l * (long)Mpad + m0) * 4;
+    const long ap_step = (long)8 * (long)Mpad * 4;
+    const __global float * as0 = ASAT + m0, * ax0 = AXT + m0;
+    const long as_step = (long)Mpad;
+    const __global uchar * wj[U4_NT];
+    const __global half * scj[U4_NT], * ofj[U4_NT];
+#pragma unroll
+    for (int j = 0; j < U4_NT; j++) {
+        const int n = n0 + j * 8 + l;
+        const int ns = (n < N) ? n : (N - 1);
+        wj[j] = W + (long)ns * (long)kh;
+        scj[j] = SC + ns;
+        ofj[j] = OFF + ns;
+    }
     for (int g = 0; g < ng; g++) {
         int8 bv[U4_NT];
         float stv[U4_NT], ofv[U4_NT];
 #pragma unroll
         for (int j = 0; j < U4_NT; j++) {
-            const int n = n0 + j * 8 + l;
-            const int nl = (n < N) ? n : (N - 1);
-            const uint4 raw = *((const __global uint4 *)(W + (long)nl * (long)kh + (long)g * 16));
+            const uint4 raw = *((const __global uint4 *)(wj[j] + (long)g * 16));
             bv[j] = dense_unpack_u4_16(raw);
-            stv[j] = (n < N) ? (float)SC[(long)g * (long)N + n] : 0.0f;
-            ofv[j] = (n < N) ? (float)OFF[(long)g * (long)N + n] : 0.0f;
+            stv[j] = (float)scj[j][(long)g * (long)N];
+            ofv[j] = (float)ofj[j][(long)g * (long)N];
         }
 #pragma unroll
         for (int i = 0; i < U4_MT; i++) {
+#ifdef DENSE_TAIL_GUARD
             if (m0 + i * 8 >= M) continue;
-            const int mr = m0 + i * 8;
-            const int8 av = *((const __global int8 *)(AP + ((long)(g * 8 + l) * (long)Mpad + mr) * 4));
-            const float8 asa8 = vload8(0, ASAT + (long)g * Mpad + mr);
-            const float8 ax8 = vload8(0, AXT + (long)g * Mpad + mr);
+#endif
+            const int8 av = *((const __global int8 *)(ap0 + (long)i * 32));
+            const float8 asa8 = vload8(0, as0 + (long)i * 8);
+            const float8 ax8 = vload8(0, ax0 + (long)i * 8);
 #pragma unroll
             for (int j = 0; j < U4_NT; j++) {
                 const int8 r = intel_sub_group_i8_i8_matrix_mad_k32(av, bv[j], zero8);
@@ -664,6 +700,9 @@ __kernel void dense_u4_gemm_ap(
                 acc[i][j] = mad(ax8, ofv[j], acc[i][j]);
             }
         }
+        ap0 += ap_step;
+        as0 += as_step;
+        ax0 += as_step;
     }
     DENSE_STORE_TILE(U4_MT, U4_NT, acc);
 }
@@ -694,26 +733,39 @@ __kernel void dense_u4_i4_gemm_ap(
     for (int i = 0; i < U4_MT; i++)
 #pragma unroll
         for (int j = 0; j < U4_NT; j++) acc[i][j] = (float8)0.0f;
+    const __global char * ap0 = AP + ((long)l * (long)Mpad + m0) * 4;
+    const long ap_step = (long)8 * (long)Mpad * 4;
+    const __global float * as0 = ASAT + m0, * ax0 = AXT + m0;
+    const long as_step = (long)Mpad;
+    const __global uchar * wj[U4_NT];
+    const __global half * scj[U4_NT], * ofj[U4_NT];
+#pragma unroll
+    for (int j = 0; j < U4_NT; j++) {
+        const int n = n0 + j * 8 + l;
+        const int ns = (n < N) ? n : (N - 1);
+        wj[j] = W + (long)ns * (long)kh;
+        scj[j] = SC + ns;
+        ofj[j] = OFF + ns;
+    }
     for (int g = 0; g < ng; g++) {
         int4 bv[U4_NT];
         float stv[U4_NT], ofv[U4_NT];
 #pragma unroll
         for (int j = 0; j < U4_NT; j++) {
-            const int n = n0 + j * 8 + l;
-            const int nl = (n < N) ? n : (N - 1);
-            const uint4 raw = *((const __global uint4 *)(W + (long)nl * (long)kh + (long)g * 16));
+            const uint4 raw = *((const __global uint4 *)(wj[j] + (long)g * 16));
             bv[j] = (int4)((int)(raw.x ^ 0x88888888u), (int)(raw.y ^ 0x88888888u),
                            (int)(raw.z ^ 0x88888888u), (int)(raw.w ^ 0x88888888u));
-            stv[j] = (n < N) ? (float)SC[(long)g * (long)N + n] : 0.0f;
-            ofv[j] = (n < N) ? ((float)OFF[(long)g * (long)N + n] + 8.0f * stv[j]) : 0.0f;
+            stv[j] = (float)scj[j][(long)g * (long)N];
+            ofv[j] = (float)ofj[j][(long)g * (long)N] + 8.0f * stv[j];
         }
 #pragma unroll
         for (int i = 0; i < U4_MT; i++) {
+#ifdef DENSE_TAIL_GUARD
             if (m0 + i * 8 >= M) continue;
-            const int mr = m0 + i * 8;
-            const int8 av = *((const __global int8 *)(AP + ((long)(g * 8 + l) * (long)Mpad + mr) * 4));
-            const float8 asa8 = vload8(0, ASAT + (long)g * Mpad + mr);
-            const float8 ax8 = vload8(0, AXT + (long)g * Mpad + mr);
+#endif
+            const int8 av = *((const __global int8 *)(ap0 + (long)i * 32));
+            const float8 asa8 = vload8(0, as0 + (long)i * 8);
+            const float8 ax8 = vload8(0, ax0 + (long)i * 8);
 #pragma unroll
             for (int j = 0; j < U4_NT; j++) {
                 const int8 r = intel_sub_group_i8_i4_matrix_mad_k32(av, bv[j], zero8);
@@ -723,6 +775,9 @@ __kernel void dense_u4_i4_gemm_ap(
                 acc[i][j] = mad(ax8, ofv[j], acc[i][j]);
             }
         }
+        ap0 += ap_step;
+        as0 += as_step;
+        ax0 += as_step;
     }
     DENSE_STORE_TILE(U4_MT, U4_NT, acc);
 }
@@ -747,15 +802,28 @@ __kernel void dense_k5_gemm_ap(
     for (int i = 0; i < K5_MT; i++)
 #pragma unroll
         for (int j = 0; j < K5_NT; j++) acc[i][j] = (float8)0.0f;
+    const __global char * ap0 = AP + ((long)l * (long)Mpad + m0) * 4;
+    const long ap_step = (long)8 * (long)Mpad * 4;
+    const __global float * as0 = ASAT + m0, * ax0 = AXT + m0;
+    const long as_step = (long)Mpad;
+    const __global uchar * wj[K5_NT], * hij[K5_NT];
+    const __global half * scj[K5_NT], * ofj[K5_NT];
+#pragma unroll
+    for (int j = 0; j < K5_NT; j++) {
+        const int n = n0 + j * 8 + l;
+        const int ns = (n < N) ? n : (N - 1);
+        wj[j] = W + (long)ns * (long)kh;
+        hij[j] = HI + (long)ns * (long)kh8;
+        scj[j] = SC + ns;
+        ofj[j] = OFF + ns;
+    }
     for (int g = 0; g < ng; g++) {
         int8 bv[K5_NT];
         float stv[K5_NT], ofv[K5_NT];
 #pragma unroll
         for (int j = 0; j < K5_NT; j++) {
-            const int n = n0 + j * 8 + l;
-            const int nl = (n < N) ? n : (N - 1);
-            const uint4 raw = *((const __global uint4 *)(W + (long)nl * (long)kh + (long)g * 16));
-            const uint hw = *((const __global uint *)(HI + (long)nl * (long)kh8 + (long)g * 4));
+            const uint4 raw = *((const __global uint4 *)(wj[j] + (long)g * 16));
+            const uint hw = *((const __global uint *)(hij[j] + (long)g * 4));
             uint d[8];
             dense_interleave4(raw.x, &d[0], &d[1]);
             dense_interleave4(raw.y, &d[2], &d[3]);
@@ -765,16 +833,17 @@ __kernel void dense_k5_gemm_ap(
             for (int q = 0; q < 8; q++) d[q] |= dense_k5_himask(hw, q);
             bv[j] = (int8)((int)d[0], (int)d[1], (int)d[2], (int)d[3],
                            (int)d[4], (int)d[5], (int)d[6], (int)d[7]);
-            stv[j] = (n < N) ? (float)SC[(long)g * (long)N + n] : 0.0f;
-            ofv[j] = (n < N) ? (float)OFF[(long)g * (long)N + n] : 0.0f;
+            stv[j] = (float)scj[j][(long)g * (long)N];
+            ofv[j] = (float)ofj[j][(long)g * (long)N];
         }
 #pragma unroll
         for (int i = 0; i < K5_MT; i++) {
+#ifdef DENSE_TAIL_GUARD
             if (m0 + i * 8 >= M) continue;
-            const int mr = m0 + i * 8;
-            const int8 av = *((const __global int8 *)(AP + ((long)(g * 8 + l) * (long)Mpad + mr) * 4));
-            const float8 asa8 = vload8(0, ASAT + (long)g * Mpad + mr);
-            const float8 ax8 = vload8(0, AXT + (long)g * Mpad + mr);
+#endif
+            const int8 av = *((const __global int8 *)(ap0 + (long)i * 32));
+            const float8 asa8 = vload8(0, as0 + (long)i * 8);
+            const float8 ax8 = vload8(0, ax0 + (long)i * 8);
 #pragma unroll
             for (int j = 0; j < K5_NT; j++) {
                 const int8 r = intel_sub_group_i8_i8_matrix_mad_k32(av, bv[j], zero8);
@@ -784,10 +853,149 @@ __kernel void dense_k5_gemm_ap(
                 acc[i][j] = mad(ax8, ofv[j], acc[i][j]);
             }
         }
+        ap0 += ap_step;
+        as0 += as_step;
+        ax0 += as_step;
     }
     DENSE_STORE_TILE(K5_MT, K5_NT, acc);
 }
 
+#endif
+
+#ifndef DENSE_WIDE
+#ifndef K5S_MT
+#define K5S_MT 4
+#endif
+#ifndef K5S_NT
+#define K5S_NT 2
+#endif
+
+static inline void dense_ld_local_i8K(const __local uint * p, int8 * out) {
+    const __local uint4 * v = (const __local uint4 *)p;
+    const uint4 a0 = v[0], a1 = v[1];
+    *out = (int8)((int)a0.x, (int)a0.y, (int)a0.z, (int)a0.w,
+                  (int)a1.x, (int)a1.y, (int)a1.z, (int)a1.w);
+}
+
+// Q5 native store, workgroup-shared decoded B: NSUB subgroups handle different
+// M tiles for the same N tile; all workgroup threads cooperatively decode the
+// B columns into SLM once per group.
+__attribute__((intel_reqd_sub_group_size(8)))
+__kernel void dense_k5_gemm_sb(
+    const __global char * AP, const __global float * ASAT, const __global float * AXT,
+    const __global uchar * W, const __global uchar * HI,
+    const __global half * SC, const __global half * OFF,
+    __global float * C, const __global float * RES,
+    int out_stride, int Mpad, int M, int K, int N, int ng, int my, int nx, float alpha, int has_res) {
+    const int l = (int)get_sub_group_local_id();
+    const int sgid = (int)get_sub_group_id();
+    const int nsub = (int)get_num_sub_groups();
+    const int tid = (int)get_local_id(0);
+    const int wg = (int)get_local_size(0);
+    const int gid = (int)get_group_id(0);
+    const int myw = (my + nsub - 1) / nsub;
+    const int mwx = gid % myw;
+    const int nxi = gid / myw;
+    const int myi = mwx * nsub + sgid;
+    const bool active = (myi < my);
+    const int m0 = myi * (K5S_MT * 8), n0 = nxi * (K5S_NT * 8);
+    const int8 zero8 = (int8)0;
+    const int kh = K / 2, kh8 = K / 8;
+    const int ncols = K5S_NT * 8;
+    const int sbuf_words = ncols * 12;
+    __local uint sB[2 * K5S_NT * 8 * 12];
+
+    float8 acc[K5S_MT][K5S_NT];
+#pragma unroll
+    for (int i = 0; i < K5S_MT; i++)
+#pragma unroll
+        for (int j = 0; j < K5S_NT; j++) acc[i][j] = (float8)0.0f;
+
+    const __global char * ap0 = AP + ((long)l * (long)Mpad + m0) * 4;
+    const __global float * as0 = ASAT + m0, * ax0 = AXT + m0;
+    const long ap_step = (long)8 * (long)Mpad * 4;
+    const long as_step = (long)Mpad;
+    const __global half * scj[K5S_NT], * ofj[K5S_NT];
+#pragma unroll
+    for (int j = 0; j < K5S_NT; j++) {
+        int n = n0 + j * 8 + l;
+        n = (n < N) ? n : (N - 1);
+        scj[j] = SC + n;
+        ofj[j] = OFF + n;
+    }
+
+#define K5S_DECODE(GG, SLOT)                                                                       \
+    do {                                                                                           \
+        const int sb_base = (SLOT) * sbuf_words;                                                   \
+        for (int t = tid; t < ncols * 4; t += wg) {                                                \
+            const int cc = t >> 2, chunk = t & 3;                                                  \
+            const int jj = cc >> 3, ll = cc & 7;                                                   \
+            int ns = n0 + cc;                                                                      \
+            ns = (ns < N) ? ns : (N - 1);                                                          \
+            const uint raw = *((const __global uint *)(W + (long)ns * (long)kh + (long)(GG) * 16 + chunk * 4)); \
+            const uint hw = *((const __global uint *)(HI + (long)ns * (long)kh8 + (long)(GG) * 4)); \
+            uint d0, d1;                                                                           \
+            dense_interleave4(raw, &d0, &d1);                                                      \
+            d0 |= dense_k5_himask(hw, 2 * chunk);                                                  \
+            d1 |= dense_k5_himask(hw, 2 * chunk + 1);                                              \
+            __local uint * dst = sB + sb_base + (jj * 8 + ll) * 12 + chunk * 2;                    \
+            dst[0] = d0;                                                                           \
+            dst[1] = d1;                                                                           \
+        }                                                                                          \
+    } while (0)
+
+    K5S_DECODE(0, 0);
+    barrier(CLK_LOCAL_MEM_FENCE);
+    int slot = 0;
+    for (int g = 0; g < ng; g++) {
+        if (g + 1 < ng) K5S_DECODE(g + 1, slot ^ 1);
+        if (active) {
+            int8 bv[K5S_NT];
+            float stv[K5S_NT], ofv[K5S_NT];
+            const __local uint * sb = sB + slot * sbuf_words;
+#pragma unroll
+            for (int j = 0; j < K5S_NT; j++) {
+                const __local uint * bp = sb + (j * 8 + l) * 12;
+                const __local uint4 * v = (const __local uint4 *)bp;
+                const uint4 a0 = v[0], a1 = v[1];
+                bv[j] = (int8)((int)a0.x, (int)a0.y, (int)a0.z, (int)a0.w,
+                               (int)a1.x, (int)a1.y, (int)a1.z, (int)a1.w);
+                stv[j] = (float)scj[j][(long)g * (long)N];
+                ofv[j] = (float)ofj[j][(long)g * (long)N];
+            }
+#pragma unroll
+            for (int i = 0; i < K5S_MT; i++) {
+#ifdef DENSE_TAIL_GUARD
+            if (m0 + i * 8 >= M) continue;
+#endif
+                const int8 av = *((const __global int8 *)(ap0 + (long)i * 32));
+                const float8 asa8 = vload8(0, as0 + (long)i * 8);
+                const float8 ax8 = vload8(0, ax0 + (long)i * 8);
+#pragma unroll
+                for (int j = 0; j < K5S_NT; j++) {
+                    const int8 r = intel_sub_group_i8_i8_matrix_mad_k32(av, bv[j], zero8);
+                    const float8 f = (float8)((float)r.s0, (float)r.s1, (float)r.s2, (float)r.s3,
+                                              (float)r.s4, (float)r.s5, (float)r.s6, (float)r.s7);
+                    acc[i][j] = mad(f, asa8 * stv[j], acc[i][j]);
+                    acc[i][j] = mad(ax8, ofv[j], acc[i][j]);
+                }
+            }
+            ap0 += ap_step;
+            as0 += as_step;
+            ax0 += as_step;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        slot ^= 1;
+    }
+#undef K5S_DECODE
+
+    if (!active) return;
+    DENSE_STORE_TILE(K5S_MT, K5S_NT, acc);
+}
+
+#endif
+
+#ifndef DENSE_COMPACT
 // ---- IQ4_XS / IQ4_NL codebook 4-bit store (idx + f16 scale) -----------------
 __attribute__((intel_reqd_sub_group_size(8)))
 __kernel void dense_cb4_gemm_ap(
@@ -807,15 +1015,25 @@ __kernel void dense_cb4_gemm_ap(
     for (int i = 0; i < CB4_MT; i++)
 #pragma unroll
         for (int j = 0; j < CB4_NT; j++) acc[i][j] = (float8)0.0f;
+    const __global char * ap0 = AP + ((long)l * (long)Mpad + m0) * 4;
+    const long ap_step = (long)8 * (long)Mpad * 4;
+    const __global float * as0 = ASAT + m0;
+    const long as_step = (long)Mpad;
+    const __global uchar * wj[CB4_NT];
+    const __global half * scj[CB4_NT];
+#pragma unroll
+    for (int j = 0; j < CB4_NT; j++) {
+        const int n = n0 + j * 8 + l;
+        const int ns = (n < N) ? n : (N - 1);
+        wj[j] = IDX + (long)ns * (long)kh;
+        scj[j] = SC + ns;
+    }
     for (int g = 0; g < ng; g++) {
         int8 bv[CB4_NT];
         float stv[CB4_NT];
 #pragma unroll
         for (int j = 0; j < CB4_NT; j++) {
-            const int n = n0 + j * 8 + l;
-            const int nl = (n < N) ? n : (N - 1);
-            const uint4 raw = *((const __global uint4 *)(IDX + (long)nl * (long)kh + (long)g * 16));
-            const uint4 v = raw;
+            const uint4 v = *((const __global uint4 *)(wj[j] + (long)g * 16));
             uint d[8];
             d[0] = (uint)kDenseCb4Lut16[v.x & 0xFFu] | ((uint)kDenseCb4Lut16[(v.x >> 8) & 0xFFu] << 16);
             d[1] = (uint)kDenseCb4Lut16[(v.x >> 16) & 0xFFu] | ((uint)kDenseCb4Lut16[(v.x >> 24) & 0xFFu] << 16);
@@ -827,14 +1045,15 @@ __kernel void dense_cb4_gemm_ap(
             d[7] = (uint)kDenseCb4Lut16[(v.w >> 16) & 0xFFu] | ((uint)kDenseCb4Lut16[(v.w >> 24) & 0xFFu] << 16);
             bv[j] = (int8)((int)d[0], (int)d[1], (int)d[2], (int)d[3],
                            (int)d[4], (int)d[5], (int)d[6], (int)d[7]);
-            stv[j] = (n < N) ? (float)SC[(long)g * (long)N + n] : 0.0f;
+            stv[j] = (float)scj[j][(long)g * (long)N];
         }
 #pragma unroll
         for (int i = 0; i < CB4_MT; i++) {
+#ifdef DENSE_TAIL_GUARD
             if (m0 + i * 8 >= M) continue;
-            const int mr = m0 + i * 8;
-            const int8 av = *((const __global int8 *)(AP + ((long)(g * 8 + l) * (long)Mpad + mr) * 4));
-            const float8 asa8 = vload8(0, ASAT + (long)g * Mpad + mr);
+#endif
+            const int8 av = *((const __global int8 *)(ap0 + (long)i * 32));
+            const float8 asa8 = vload8(0, as0 + (long)i * 8);
 #pragma unroll
             for (int j = 0; j < CB4_NT; j++) {
                 const int8 r = intel_sub_group_i8_i8_matrix_mad_k32(av, bv[j], zero8);
@@ -843,6 +1062,8 @@ __kernel void dense_cb4_gemm_ap(
                 acc[i][j] = mad(f, asa8 * stv[j], acc[i][j]);
             }
         }
+        ap0 += ap_step;
+        as0 += as_step;
     }
     DENSE_STORE_TILE(CB4_MT, CB4_NT, acc);
 }
@@ -861,49 +1082,61 @@ __kernel void dense_q6_gemm_ap(
     const int nxi = task / my, myi = task - nxi * my;
     const int m0 = myi * (Q6_MT * 8), n0 = nxi * (Q6_NT * 8);
     const int8 zero8 = (int8)0;
-    const int kh = K / 2, kh4 = K / 4, nblk = K / 256;
+    const int kh = K / 2, kh4 = K / 4, nblk = K / 256, k16 = K / 16;
     float8 acc[Q6_MT][Q6_NT];
 #pragma unroll
     for (int i = 0; i < Q6_MT; i++)
 #pragma unroll
         for (int j = 0; j < Q6_NT; j++) acc[i][j] = (float8)0.0f;
+    const __global char * ap0 = AP + ((long)l * (long)Mpad + m0) * 4;
+    const long ap_step = (long)8 * (long)Mpad * 4;
+    const __global float * as0 = ASAT + m0;
+    const long as_step = (long)Mpad;
+    const __global uchar * loj[Q6_NT], * h2j[Q6_NT];
+    const __global char * psj[Q6_NT];
+    const __global half * pdj[Q6_NT];
+#pragma unroll
+    for (int j = 0; j < Q6_NT; j++) {
+        const int n = n0 + j * 8 + l;
+        const int ns = (n < N) ? n : (N - 1);
+        loj[j] = LO4 + (long)ns * (long)kh;
+        h2j[j] = HI2 + (long)ns * (long)kh4;
+        psj[j] = PS + (long)ns * (long)k16;
+        pdj[j] = PD + (long)ns * (long)nblk;
+    }
     for (int g = 0; g < ng; g++) {
         int8 blo[Q6_NT], bhi[Q6_NT];
         float st0[Q6_NT], st1[Q6_NT];
 #pragma unroll
         for (int j = 0; j < Q6_NT; j++) {
-            const int n = n0 + j * 8 + l;
-            const int nl = (n < N) ? n : (N - 1);
-            const uint4 raw = *((const __global uint4 *)(LO4 + (long)nl * (long)kh + (long)g * 16));
-            const uint2 rawh = *((const __global uint2 *)(HI2 + (long)nl * (long)kh4 + (long)g * 8));
+            const uint4 raw = *((const __global uint4 *)(loj[j] + (long)g * 16));
+            const uint2 rawh = *((const __global uint2 *)(h2j[j] + (long)g * 8));
             uint d[8];
             dense_interleave4(raw.x, &d[0], &d[1]);
             dense_interleave4(raw.y, &d[2], &d[3]);
             dense_interleave4(raw.z, &d[4], &d[5]);
             dense_interleave4(raw.w, &d[6], &d[7]);
-            uint out[8];
 #pragma unroll
             for (int jj = 0; jj < 8; jj++) {
                 const uint hbyte = (jj < 4) ? ((rawh.x >> (uint)(8 * jj)) & 0xFFu)
                                             : ((rawh.y >> (uint)(8 * (jj - 4))) & 0xFFu);
-                const uint uh = ((hbyte & 3u) << 4) | (((hbyte >> 2) & 3u) << 12) |
-                                (((hbyte >> 4) & 3u) << 20) | (((hbyte >> 6) & 3u) << 28);
-                out[jj] = dense_sub32_bytes(d[jj] | uh);
+                d[jj] = dense_sub32_bytes(d[jj] | dense_spread_pairs8(hbyte));
             }
-            blo[j] = (int8)((int)out[0], (int)out[1], (int)out[2], (int)out[3], 0, 0, 0, 0);
-            bhi[j] = (int8)(0, 0, 0, 0, (int)out[4], (int)out[5], (int)out[6], (int)out[7]);
-            const float dval = (n < N) ? (float)PD[(long)nl * (long)nblk + (long)(g >> 3)] : 0.0f;
-            st0[j] = dval * (float)PS[(long)nl * (long)(K / 16) + (long)(2 * g)];
-            st1[j] = dval * (float)PS[(long)nl * (long)(K / 16) + (long)(2 * g + 1)];
+            blo[j] = (int8)((int)d[0], (int)d[1], (int)d[2], (int)d[3], 0, 0, 0, 0);
+            bhi[j] = (int8)(0, 0, 0, 0, (int)d[4], (int)d[5], (int)d[6], (int)d[7]);
+            const float dval = (float)pdj[j][(long)(g >> 3)];
+            st0[j] = dval * (float)psj[j][(long)(2 * g)];
+            st1[j] = dval * (float)psj[j][(long)(2 * g + 1)];
         }
 #pragma unroll
         for (int i = 0; i < Q6_MT; i++) {
+#ifdef DENSE_TAIL_GUARD
             if (m0 + i * 8 >= M) continue;
-            const int mr = m0 + i * 8;
-            const int8 av = *((const __global int8 *)(AP + ((long)(g * 8 + l) * (long)Mpad + mr) * 4));
+#endif
+            const int8 av = *((const __global int8 *)(ap0 + (long)i * 32));
             const int8 av0 = (l < 4) ? av : zero8;
             const int8 av1 = (l >= 4) ? av : zero8;
-            const float8 asa8 = vload8(0, ASAT + (long)g * Mpad + mr);
+            const float8 asa8 = vload8(0, as0 + (long)i * 8);
 #pragma unroll
             for (int j = 0; j < Q6_NT; j++) {
                 const int8 r0 = intel_sub_group_i8_i8_matrix_mad_k32(av0, blo[j], zero8);
@@ -916,6 +1149,8 @@ __kernel void dense_q6_gemm_ap(
                 acc[i][j] = mad(f1, asa8 * st1[j], acc[i][j]);
             }
         }
+        ap0 += ap_step;
+        as0 += as_step;
     }
     DENSE_STORE_TILE(Q6_MT, Q6_NT, acc);
 }
@@ -939,41 +1174,50 @@ __kernel void dense_q3_gemm_ap(
     for (int i = 0; i < Q3_MT; i++)
 #pragma unroll
         for (int j = 0; j < Q3_NT; j++) acc[i][j] = (float8)0.0f;
+    const __global char * ap0 = AP + ((long)l * (long)Mpad + m0) * 4;
+    const long ap_step = (long)8 * (long)Mpad * 4;
+    const __global float * as0 = ASAT + m0;
+    const long as_step = (long)Mpad;
+    const __global uchar * vj[Q3_NT], * hj[Q3_NT];
+    const __global half * scj[Q3_NT];
+#pragma unroll
+    for (int j = 0; j < Q3_NT; j++) {
+        const int n = n0 + j * 8 + l;
+        const int ns = (n < N) ? n : (N - 1);
+        vj[j] = VALS + (long)ns * (long)k4;
+        hj[j] = HI + (long)ns * (long)k8;
+        scj[j] = SC + ns;
+    }
     for (int g = 0; g < ng; g++) {
         int8 blo[Q3_NT], bhi[Q3_NT];
         float st0[Q3_NT], st1[Q3_NT];
 #pragma unroll
         for (int j = 0; j < Q3_NT; j++) {
-            const int n = n0 + j * 8 + l;
-            const int nl = (n < N) ? n : (N - 1);
-            const uint2 vb = *((const __global uint2 *)(VALS + (long)nl * (long)k4 + (long)g * 8));
-            const uint hw = *((const __global uint *)(HI + (long)nl * (long)k8 + (long)g * 4));
-            uint out[8];
+            const uint2 vb = *((const __global uint2 *)(vj[j] + (long)g * 8));
+            const uint hw = *((const __global uint *)(hj[j] + (long)g * 4));
+            uint d[8];
 #pragma unroll
             for (int jj = 0; jj < 8; jj++) {
                 const uint byte = (jj < 4) ? ((vb.x >> (uint)(8 * jj)) & 0xFFu)
                                            : ((vb.y >> (uint)(8 * (jj - 4))) & 0xFFu);
-                const uint q2 = (byte & 3u) | (((byte >> 2) & 3u) << 8) | (((byte >> 4) & 3u) << 16) |
-                                (((byte >> 6) & 3u) << 24);
-                const uint u = q2 | (dense_k5_himask(hw, jj) >> 2);
-                const uint nb = (u & 0x04040404u) >> 2;
-                const uint neg = 0x01010101u - nb;
-                const uint m = (neg << 7) | (neg << 6) | (neg << 5) | (neg << 4) | (neg << 3) | (neg << 2);
-                out[jj] = (u & 0x03030303u) | m;
+                const uint q2 = dense_spread_pairs(byte);
+                const uint u = q2 | dense_q3_himask(hw, jj);
+                d[jj] = (u + 0x7C7C7C7Cu) ^ 0x80808080u;
             }
-            blo[j] = (int8)((int)out[0], (int)out[1], (int)out[2], (int)out[3], 0, 0, 0, 0);
-            bhi[j] = (int8)(0, 0, 0, 0, (int)out[4], (int)out[5], (int)out[6], (int)out[7]);
-            st0[j] = (n < N) ? (float)SC[(long)(2 * g) * (long)N + n] : 0.0f;
-            st1[j] = (n < N) ? (float)SC[(long)(2 * g + 1) * (long)N + n] : 0.0f;
+            blo[j] = (int8)((int)d[0], (int)d[1], (int)d[2], (int)d[3], 0, 0, 0, 0);
+            bhi[j] = (int8)(0, 0, 0, 0, (int)d[4], (int)d[5], (int)d[6], (int)d[7]);
+            st0[j] = (float)scj[j][(long)(2 * g) * (long)N];
+            st1[j] = (float)scj[j][(long)(2 * g + 1) * (long)N];
         }
 #pragma unroll
         for (int i = 0; i < Q3_MT; i++) {
+#ifdef DENSE_TAIL_GUARD
             if (m0 + i * 8 >= M) continue;
-            const int mr = m0 + i * 8;
-            const int8 av = *((const __global int8 *)(AP + ((long)(g * 8 + l) * (long)Mpad + mr) * 4));
+#endif
+            const int8 av = *((const __global int8 *)(ap0 + (long)i * 32));
             const int8 av0 = (l < 4) ? av : zero8;
             const int8 av1 = (l >= 4) ? av : zero8;
-            const float8 asa8 = vload8(0, ASAT + (long)g * Mpad + mr);
+            const float8 asa8 = vload8(0, as0 + (long)i * 8);
 #pragma unroll
             for (int j = 0; j < Q3_NT; j++) {
                 const int8 r0 = intel_sub_group_i8_i8_matrix_mad_k32(av0, blo[j], zero8);
@@ -986,6 +1230,8 @@ __kernel void dense_q3_gemm_ap(
                 acc[i][j] = mad(f1, asa8 * st1[j], acc[i][j]);
             }
         }
+        ap0 += ap_step;
+        as0 += as_step;
     }
     DENSE_STORE_TILE(Q3_MT, Q3_NT, acc);
 }
@@ -1010,15 +1256,24 @@ __kernel void dense_iq3s_gemm_ap(
     for (int i = 0; i < IQ3S_MT; i++)
 #pragma unroll
         for (int j = 0; j < IQ3S_NT; j++) acc[i][j] = (float8)0.0f;
+    const __global char * ap0 = AP + ((long)l * (long)Mpad + m0) * 4;
+    const long ap_step = (long)8 * (long)Mpad * 4;
+    const __global float * as0 = ASAT + m0;
+    const long as_step = (long)Mpad;
+    const __global uchar * rowj[IQ3S_NT];
+#pragma unroll
+    for (int j = 0; j < IQ3S_NT; j++) {
+        const int n = n0 + j * 8 + l;
+        const int ns = (n < N) ? n : (N - 1);
+        rowj[j] = BLOCKS + (long)ns * rb;
+    }
     for (int g = 0; g < ng; g++) {
         int8 bv[IQ3S_NT];
         float stv[IQ3S_NT];
         const int gl = g & 7, gpair = gl >> 1, ghalf = gl & 1;
 #pragma unroll
         for (int j = 0; j < IQ3S_NT; j++) {
-            const int n = n0 + j * 8 + l;
-            const int nl = (n < N) ? n : (N - 1);
-            const __global uchar * blk = BLOCKS + (long)nl * rb + (long)(g >> 3) * 110;
+            const __global uchar * blk = rowj[j] + (long)(g >> 3) * 110;
             const __global uchar * qs = blk + 2 + gpair * 16 + ghalf * 8;
             const uint qs0 = (uint)qs[0] | ((uint)qs[1] << 8) | ((uint)qs[2] << 16) | ((uint)qs[3] << 24);
             const uint qs1 = (uint)qs[4] | ((uint)qs[5] << 8) | ((uint)qs[6] << 16) | ((uint)qs[7] << 24);
@@ -1048,14 +1303,15 @@ __kernel void dense_iq3s_gemm_ap(
             const float df = (float)as_half((ushort)dbits);
             const uint sb = (uint)blk[106 + (gl >> 1)];
             const uint nib = (gl & 1) ? (sb >> 4) : (sb & 0xFu);
-            stv[j] = (n < N) ? df * (float)(1 + 2 * nib) : 0.0f;
+            stv[j] = df * (float)(1 + 2 * nib);
         }
 #pragma unroll
         for (int i = 0; i < IQ3S_MT; i++) {
+#ifdef DENSE_TAIL_GUARD
             if (m0 + i * 8 >= M) continue;
-            const int mr = m0 + i * 8;
-            const int8 av = *((const __global int8 *)(AP + ((long)(g * 8 + l) * (long)Mpad + mr) * 4));
-            const float8 asa8 = vload8(0, ASAT + (long)g * Mpad + mr);
+#endif
+            const int8 av = *((const __global int8 *)(ap0 + (long)i * 32));
+            const float8 asa8 = vload8(0, as0 + (long)i * 8);
 #pragma unroll
             for (int j = 0; j < IQ3S_NT; j++) {
                 const int8 r = intel_sub_group_i8_i8_matrix_mad_k32(av, bv[j], zero8);
@@ -1064,6 +1320,8 @@ __kernel void dense_iq3s_gemm_ap(
                 acc[i][j] = mad(f, asa8 * stv[j], acc[i][j]);
             }
         }
+        ap0 += ap_step;
+        as0 += as_step;
     }
     DENSE_STORE_TILE(IQ3S_MT, IQ3S_NT, acc);
 }
@@ -1161,7 +1419,9 @@ __kernel void dense_corr_f16_gemm(
         }
 #pragma unroll
         for (int i = 0; i < CORR_MT; i++) {
+#ifdef DENSE_TAIL_GUARD
             if (m0 + i * 8 >= M) continue;
+#endif
             const int mr = m0 + i * 8;
             const int8 av = *((const __global int8 *)(AP2 + (long)(g16 * 8 + l) * (long)Mpad + mr));
 #pragma unroll
@@ -1233,14 +1493,23 @@ __kernel void dense_q2_gemm_ap(
     for (int i = 0; i < Q2_MT; i++)
 #pragma unroll
         for (int j = 0; j < Q2_NT; j++) acc[i][j] = (float8)0.0f;
+    const __global char * ap0 = AP + ((long)l * (long)Mpad + m0) * 4;
+    const long ap_step = (long)8 * (long)Mpad * 4;
+    const __global float * as0 = ASAT + m0;
+    const long as_step = (long)Mpad;
+    const __global uchar * rowj[Q2_NT];
+#pragma unroll
+    for (int j = 0; j < Q2_NT; j++) {
+        const int n = n0 + j * 8 + l;
+        const int ns = (n < N) ? n : (N - 1);
+        rowj[j] = BLOCKS + (long)ns * rb;
+    }
     for (int g = 0; g < ng; g++) {
         int8 bv[Q2_NT];
         float stv[Q2_NT];
 #pragma unroll
         for (int j = 0; j < Q2_NT; j++) {
-            const int n = n0 + j * 8 + l;
-            const int nl = (n < N) ? n : (N - 1);
-            const __global uchar * blk = BLOCKS + (long)nl * rb + (long)(g >> 1) * 18;
+            const __global uchar * blk = rowj[j] + (long)(g >> 1) * 18;
             const __global uchar * qs = blk + 2 + (g & 1) * 8;
             uint d[8];
 #pragma unroll
@@ -1248,14 +1517,15 @@ __kernel void dense_q2_gemm_ap(
             bv[j] = (int8)((int)d[0], (int)d[1], (int)d[2], (int)d[3],
                            (int)d[4], (int)d[5], (int)d[6], (int)d[7]);
             const uint dbits = (uint)blk[0] | ((uint)blk[1] << 8);
-            stv[j] = (n < N) ? (float)as_half((ushort)dbits) : 0.0f;
+            stv[j] = (float)as_half((ushort)dbits);
         }
 #pragma unroll
         for (int i = 0; i < Q2_MT; i++) {
+#ifdef DENSE_TAIL_GUARD
             if (m0 + i * 8 >= M) continue;
-            const int mr = m0 + i * 8;
-            const int8 av = *((const __global int8 *)(AP + ((long)(g * 8 + l) * (long)Mpad + mr) * 4));
-            const float8 asa8 = vload8(0, ASAT + (long)g * Mpad + mr);
+#endif
+            const int8 av = *((const __global int8 *)(ap0 + (long)i * 32));
+            const float8 asa8 = vload8(0, as0 + (long)i * 8);
 #pragma unroll
             for (int j = 0; j < Q2_NT; j++) {
                 const int8 r = intel_sub_group_i8_i8_matrix_mad_k32(av, bv[j], zero8);
@@ -1264,6 +1534,8 @@ __kernel void dense_q2_gemm_ap(
                 acc[i][j] = mad(f, asa8 * stv[j], acc[i][j]);
             }
         }
+        ap0 += ap_step;
+        as0 += as_step;
     }
     DENSE_STORE_TILE(Q2_MT, Q2_NT, acc);
 }
@@ -1326,3 +1598,4 @@ __kernel void dense_iq3s_gemv(
     if (has_res) v += RES[n];
     C[n] = v;
 }
+#endif

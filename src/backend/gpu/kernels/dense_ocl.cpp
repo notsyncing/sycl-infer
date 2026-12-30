@@ -8,6 +8,8 @@
 #include "log.h"
 #include "common/env.h"
 #include "dense_ocl_zebin.h"
+#include "dense_ocl_compact_zebin.h"
+#include "dense_ocl_tail_zebin.h"
 
 #include <cstring>
 #include <map>
@@ -38,14 +40,24 @@ struct dense_state {
     dense_slot k_pack;
     dense_slot k_s8ap;
     dense_slot k_u4;
+    dense_slot k_u4t;
     dense_slot k_u4i4;
+    dense_slot k_u4i4t;
     dense_slot k_k5;
+    dense_slot k_k5t;
+    dense_slot k_k5sb32;
+    dense_slot k_k5sb;
     dense_slot k_cb4;
+    dense_slot k_cb4t;
     dense_slot k_q6;
+    dense_slot k_q6t;
     dense_slot k_q3;
+    dense_slot k_q3t;
     dense_slot k_iq3s;
+    dense_slot k_iq3st;
     dense_slot k_iq3s_gemv;
     dense_slot k_q2;
+    dense_slot k_q2t;
     dense_slot k_packf16;
     dense_slot k_packoff;
     dense_slot k_corrf16;
@@ -62,19 +74,17 @@ struct dense_state {
     bool failed = false;
 };
 
-// Must match DENSE_MT / DENSE_NT in dense_ocl.cl for the dense_s8_gemm_ap
-// instantiation.
-constexpr int kDenseMt = 4;
-constexpr int kDenseNt = 4;
-// Must match U4_MT/NT ... IQ3S_MT/NT in dense_ocl.cl.
-constexpr int kDecMt = 8;
-constexpr int kDecNt = 2;
-// Must match CORR_MT/NT in dense_ocl.cl.
-constexpr int kCorrMt = 8;
-constexpr int kCorrNt = 2;
-// Must match Q2_MT/NT in dense_ocl.cl.
-constexpr int kQ2Mt = 8;
-constexpr int kQ2Nt = 2;
+// Must match the *_MT/_NT defaults in dense_ocl.cl.
+constexpr int kDenseMt = 4, kDenseNt = 4;
+constexpr int kU4Mt = 8, kU4Nt = 2;
+constexpr int kK5Mt = 8, kK5Nt = 2;
+constexpr int kK5SbMt = 4, kK5SbNt = 2;
+constexpr int kCb4Mt = 8, kCb4Nt = 2;
+constexpr int kQ6Mt = 8, kQ6Nt = 2;
+constexpr int kQ3Mt = 8, kQ3Nt = 2;
+constexpr int kIq3sMt = 8, kIq3sNt = 2;
+constexpr int kCorrMt = 8, kCorrNt = 2;
+constexpr int kQ2Mt = 8, kQ2Nt = 2;
 
 // Pack xq [M][K] int8 into the DPAS A layout AP[k4][Mpad][4] and the per-group
 // scale planes ASAT[ng][Mpad] (f32 asa), AXT[ng][Mpad] (asa*xs) into per-queue
@@ -127,12 +137,16 @@ static bool dense_pack_ap(dense_state * st, sycl::queue & q, const int8_t * xq, 
 std::map<const sycl::queue *, std::unique_ptr<dense_state>> g_states;
 std::mutex g_mu;
 
-bool load_dense_kernel(sycl::queue & q, dense_slot & s, const char * name) {
+bool load_dense_kernel(sycl::queue & q, dense_slot & s, const char * name, int force_wg = 0, int module = 0) {
     if (s.tried) {
         return s.ok;
     }
     s.tried = true;
-    if (dense_ocl_zebin::kZebinSize == 0) {
+    const unsigned char * zb = module == 1 ? dense_ocl_compact_zebin::kZebin
+                                           : (module == 2 ? dense_ocl_tail_zebin::kZebin : dense_ocl_zebin::kZebin);
+    const size_t zsz = module == 1 ? dense_ocl_compact_zebin::kZebinSize
+                                   : (module == 2 ? dense_ocl_tail_zebin::kZebinSize : dense_ocl_zebin::kZebinSize);
+    if (zsz == 0) {
         return false;
     }
     try {
@@ -141,8 +155,8 @@ bool load_dense_kernel(sycl::queue & q, dense_slot & s, const char * name) {
         ze_module_desc_t md{};
         md.stype = ZE_STRUCTURE_TYPE_MODULE_DESC;
         md.format = ZE_MODULE_FORMAT_NATIVE;
-        md.inputSize = dense_ocl_zebin::kZebinSize;
-        md.pInputModule = dense_ocl_zebin::kZebin;
+        md.inputSize = zsz;
+        md.pInputModule = zb;
         if (zeModuleCreate(zctx, zdev, &md, &s.mod, nullptr) != ZE_RESULT_SUCCESS) {
             return false;
         }
@@ -154,8 +168,8 @@ bool load_dense_kernel(sycl::queue & q, dense_slot & s, const char * name) {
             s.mod = nullptr;
             return false;
         }
-        s.wg = si::env::i32("PF_DENSE_OCL_WG", 32);
-        s.wg = std::max(16, std::min(64, (s.wg / 8) * 8));
+        s.wg = force_wg > 0 ? force_wg : si::env::i32("PF_DENSE_OCL_WG", 32);
+        s.wg = std::max(8, std::min(256, (s.wg / 8) * 8));
         zeKernelSetGroupSize(s.zk, (uint32_t)s.wg, 1, 1);
         auto kb = sycl::make_kernel_bundle<sycl::backend::ext_oneapi_level_zero,
                                            sycl::bundle_state::executable>(
@@ -205,12 +219,22 @@ dense_state * get_dense_state_locked(sycl::queue & q) {
     load_dense_kernel(q, st->k_u4, "dense_u4_gemm_ap");
     load_dense_kernel(q, st->k_u4i4, "dense_u4_i4_gemm_ap");
     load_dense_kernel(q, st->k_k5, "dense_k5_gemm_ap");
+    load_dense_kernel(q, st->k_k5sb, "dense_k5_gemm_sb", 64, 1);
+    load_dense_kernel(q, st->k_k5sb32, "dense_k5_gemm_sb", 32, 1);
     load_dense_kernel(q, st->k_cb4, "dense_cb4_gemm_ap");
     load_dense_kernel(q, st->k_q6, "dense_q6_gemm_ap");
     load_dense_kernel(q, st->k_q3, "dense_q3_gemm_ap");
     load_dense_kernel(q, st->k_iq3s, "dense_iq3s_gemm_ap");
     load_dense_kernel(q, st->k_iq3s_gemv, "dense_iq3s_gemv");
     load_dense_kernel(q, st->k_q2, "dense_q2_gemm_ap");
+    load_dense_kernel(q, st->k_u4t, "dense_u4_gemm_ap", 0, 2);
+    load_dense_kernel(q, st->k_u4i4t, "dense_u4_i4_gemm_ap", 0, 2);
+    load_dense_kernel(q, st->k_k5t, "dense_k5_gemm_ap", 0, 2);
+    load_dense_kernel(q, st->k_cb4t, "dense_cb4_gemm_ap", 0, 2);
+    load_dense_kernel(q, st->k_q6t, "dense_q6_gemm_ap", 0, 2);
+    load_dense_kernel(q, st->k_q3t, "dense_q3_gemm_ap", 0, 2);
+    load_dense_kernel(q, st->k_iq3st, "dense_iq3s_gemm_ap", 0, 2);
+    load_dense_kernel(q, st->k_q2t, "dense_q2_gemm_ap", 0, 2);
     load_dense_kernel(q, st->k_packf16, "dense_pack_f16_ap");
     load_dense_kernel(q, st->k_packoff, "dense_pack_off_f16");
     if (st->k_packoff.ok) {
@@ -404,9 +428,11 @@ bool dense_ocl_u4_gemm_launch(sycl::queue & q, const uint8_t * vals, const uint1
     dense_state * st = get_dense_state(q);
     if (!st || !st->k_pack.ok) return false;
     const bool use_i4 = si::env::flag("PF_DENSE_U4_I4") && st->k_u4i4.ok;
-    dense_slot & u4slot = use_i4 ? st->k_u4i4 : st->k_u4;
+    const int tileM = kU4Mt * 8, tileN = kU4Nt * 8;
+    const bool tail = (M % tileM) != 0;
+    dense_slot & u4slot = use_i4 ? ((tail && st->k_u4i4t.ok) ? st->k_u4i4t : st->k_u4i4)
+                                 : ((tail && st->k_u4t.ok) ? st->k_u4t : st->k_u4);
     if (!u4slot.ok) return false;
-    const int tileM = kDecMt * 8, tileN = kDecNt * 8;
     const int my = (M + tileM - 1) / tileM, nx = (N + tileN - 1) / tileN, Mpad = my * tileM;
     const int ng = K / 32;
     if (!dense_pack_ap(st, q, xq, asa, xs, M, K, Mpad, ng, xs != nullptr)) return false;
@@ -443,7 +469,14 @@ bool dense_ocl_k5_gemm_launch(sycl::queue & q, const uint8_t * vals, const uint8
     }
     dense_state * st = get_dense_state(q);
     if (!st || !st->k_k5.ok || !st->k_pack.ok) return false;
-    const int tileM = kDecMt * 8, tileN = kDecNt * 8;
+    const int sb_tileM = kK5SbMt * 8;
+    const int my_sb = (M + sb_tileM - 1) / sb_tileM;
+    const bool sb64 = st->k_k5sb.ok && my_sb >= st->k_k5sb.wg / 8;
+    const bool sb32 = !sb64 && st->k_k5sb32.ok && my_sb >= st->k_k5sb32.wg / 8;
+    const bool sb = sb64 || sb32;
+    const int tileM = sb ? sb_tileM : kK5Mt * 8;
+    const int tileN = sb ? kK5SbNt * 8 : kK5Nt * 8;
+    const bool tail = !sb && (M % tileM) != 0;
     const int my = (M + tileM - 1) / tileM, nx = (N + tileN - 1) / tileN, Mpad = my * tileM;
     const int ng = K / 32;
     if (!dense_pack_ap(st, q, xq, asa, xs, M, K, Mpad, ng, xs != nullptr)) return false;
@@ -453,8 +486,11 @@ bool dense_ocl_k5_gemm_launch(sycl::queue & q, const uint8_t * vals, const uint8
     int i_stride = out_stride, iMpad = Mpad, iM = M, iK = K, iN = N, ing = ng, i_my = my, i_nx = nx;
     int i_res = residual ? 1 : 0;
     float falpha = alpha;
-    const int wg = st->k_k5.wg, nsub = wg / 8;
-    const size_t nwg = ((size_t)my * nx + nsub - 1) / nsub;
+    const dense_slot & ks = sb64 ? st->k_k5sb
+                                : (sb32 ? st->k_k5sb32 : ((tail && st->k_k5t.ok) ? st->k_k5t : st->k_k5));
+    const int wg = ks.wg, nsub = wg / 8;
+    const size_t nwg = sb ? (size_t)((my + nsub - 1) / nsub) * (size_t)nx
+                          : ((size_t)my * nx + nsub - 1) / nsub;
     q.submit([&](sycl::handler & h) {
         int idx = 0;
         auto reg = [&](const void * p_, size_t sz) {
@@ -466,7 +502,7 @@ bool dense_ocl_k5_gemm_launch(sycl::queue & q, const uint8_t * vals, const uint8
         reg(&i_stride, sizeof(i_stride)); reg(&iMpad, sizeof(iMpad)); reg(&iM, sizeof(iM));
         reg(&iK, sizeof(iK)); reg(&iN, sizeof(iN)); reg(&ing, sizeof(ing));
         reg(&i_my, sizeof(i_my)); reg(&i_nx, sizeof(i_nx)); reg(&falpha, sizeof(falpha)); reg(&i_res, sizeof(i_res));
-        h.parallel_for(sycl::nd_range<1>(nwg * (size_t)wg, (size_t)wg), *st->k_k5.sk);
+        h.parallel_for(sycl::nd_range<1>(nwg * (size_t)wg, (size_t)wg), *ks.sk);
     });
     return true;
 }
@@ -478,7 +514,8 @@ bool dense_ocl_cb4_gemm_launch(sycl::queue & q, const uint8_t * idx, const uint1
         return false;
     dense_state * st = get_dense_state(q);
     if (!st || !st->k_cb4.ok || !st->k_pack.ok) return false;
-    const int tileM = kDecMt * 8, tileN = kDecNt * 8;
+    const int tileM = kCb4Mt * 8, tileN = kCb4Nt * 8;
+    const bool tail = (M % tileM) != 0;
     const int my = (M + tileM - 1) / tileM, nx = (N + tileN - 1) / tileN, Mpad = my * tileM;
     const int ng = K / 32;
     if (!dense_pack_ap(st, q, xq, asa, nullptr, M, K, Mpad, ng, false)) return false;
@@ -488,7 +525,8 @@ bool dense_ocl_cb4_gemm_launch(sycl::queue & q, const uint8_t * idx, const uint1
     int i_stride = out_stride, iMpad = Mpad, iM = M, iK = K, iN = N, ing = ng, i_my = my, i_nx = nx;
     int i_res = residual ? 1 : 0;
     float falpha = alpha;
-    const int wg = st->k_cb4.wg, nsub = wg / 8;
+    const dense_slot & slot = (tail && st->k_cb4t.ok) ? st->k_cb4t : st->k_cb4;
+    const int wg = slot.wg, nsub = wg / 8;
     const size_t nwg = ((size_t)my * nx + nsub - 1) / nsub;
     q.submit([&](sycl::handler & h) {
         int idx_ = 0;
@@ -500,7 +538,7 @@ bool dense_ocl_cb4_gemm_launch(sycl::queue & q, const uint8_t * idx, const uint1
         reg(&i_stride, sizeof(i_stride)); reg(&iMpad, sizeof(iMpad)); reg(&iM, sizeof(iM)); reg(&iK, sizeof(iK));
         reg(&iN, sizeof(iN)); reg(&ing, sizeof(ing)); reg(&i_my, sizeof(i_my)); reg(&i_nx, sizeof(i_nx));
         reg(&falpha, sizeof(falpha)); reg(&i_res, sizeof(i_res));
-        h.parallel_for(sycl::nd_range<1>(nwg * (size_t)wg, (size_t)wg), *st->k_cb4.sk);
+        h.parallel_for(sycl::nd_range<1>(nwg * (size_t)wg, (size_t)wg), *slot.sk);
     });
     return true;
 }
@@ -513,7 +551,8 @@ bool dense_ocl_q6_gemm_launch(sycl::queue & q, const uint8_t * lo4, const uint8_
         return false;
     dense_state * st = get_dense_state(q);
     if (!st || !st->k_q6.ok || !st->k_pack.ok) return false;
-    const int tileM = kDecMt * 8, tileN = kDecNt * 8;
+    const int tileM = kQ6Mt * 8, tileN = kQ6Nt * 8;
+    const bool tail = (M % tileM) != 0;
     const int my = (M + tileM - 1) / tileM, nx = (N + tileN - 1) / tileN, Mpad = my * tileM;
     const int ng = K / 32;
     if (!dense_pack_ap(st, q, xq, asa, nullptr, M, K, Mpad, ng, false)) return false;
@@ -523,7 +562,8 @@ bool dense_ocl_q6_gemm_launch(sycl::queue & q, const uint8_t * lo4, const uint8_
     int i_stride = out_stride, iMpad = Mpad, iM = M, iK = K, iN = N, ing = ng, i_my = my, i_nx = nx;
     int i_res = residual ? 1 : 0;
     float falpha = alpha;
-    const int wg = st->k_q6.wg, nsub = wg / 8;
+    const dense_slot & slot = (tail && st->k_q6t.ok) ? st->k_q6t : st->k_q6;
+    const int wg = slot.wg, nsub = wg / 8;
     const size_t nwg = ((size_t)my * nx + nsub - 1) / nsub;
     q.submit([&](sycl::handler & h) {
         int idx = 0;
@@ -535,7 +575,7 @@ bool dense_ocl_q6_gemm_launch(sycl::queue & q, const uint8_t * lo4, const uint8_
         reg(&i_stride, sizeof(i_stride)); reg(&iMpad, sizeof(iMpad)); reg(&iM, sizeof(iM)); reg(&iK, sizeof(iK));
         reg(&iN, sizeof(iN)); reg(&ing, sizeof(ing)); reg(&i_my, sizeof(i_my)); reg(&i_nx, sizeof(i_nx));
         reg(&falpha, sizeof(falpha)); reg(&i_res, sizeof(i_res));
-        h.parallel_for(sycl::nd_range<1>(nwg * (size_t)wg, (size_t)wg), *st->k_q6.sk);
+        h.parallel_for(sycl::nd_range<1>(nwg * (size_t)wg, (size_t)wg), *slot.sk);
     });
     return true;
 }
@@ -548,7 +588,8 @@ bool dense_ocl_q3_gemm_launch(sycl::queue & q, const uint8_t * vals, const uint8
         return false;
     dense_state * st = get_dense_state(q);
     if (!st || !st->k_q3.ok || !st->k_pack.ok) return false;
-    const int tileM = kDecMt * 8, tileN = kDecNt * 8;
+    const int tileM = kQ3Mt * 8, tileN = kQ3Nt * 8;
+    const bool tail = (M % tileM) != 0;
     const int my = (M + tileM - 1) / tileM, nx = (N + tileN - 1) / tileN, Mpad = my * tileM;
     const int ng = K / 32;
     if (!dense_pack_ap(st, q, xq, asa, nullptr, M, K, Mpad, ng, false)) return false;
@@ -558,7 +599,8 @@ bool dense_ocl_q3_gemm_launch(sycl::queue & q, const uint8_t * vals, const uint8
     int i_stride = out_stride, iMpad = Mpad, iM = M, iK = K, iN = N, ing = ng, i_my = my, i_nx = nx;
     int i_res = residual ? 1 : 0;
     float falpha = alpha;
-    const int wg = st->k_q3.wg, nsub = wg / 8;
+    const dense_slot & slot = (tail && st->k_q3t.ok) ? st->k_q3t : st->k_q3;
+    const int wg = slot.wg, nsub = wg / 8;
     const size_t nwg = ((size_t)my * nx + nsub - 1) / nsub;
     q.submit([&](sycl::handler & h) {
         int idx = 0;
@@ -570,7 +612,7 @@ bool dense_ocl_q3_gemm_launch(sycl::queue & q, const uint8_t * vals, const uint8
         reg(&i_stride, sizeof(i_stride)); reg(&iMpad, sizeof(iMpad)); reg(&iM, sizeof(iM)); reg(&iK, sizeof(iK));
         reg(&iN, sizeof(iN)); reg(&ing, sizeof(ing)); reg(&i_my, sizeof(i_my)); reg(&i_nx, sizeof(i_nx));
         reg(&falpha, sizeof(falpha)); reg(&i_res, sizeof(i_res));
-        h.parallel_for(sycl::nd_range<1>(nwg * (size_t)wg, (size_t)wg), *st->k_q3.sk);
+        h.parallel_for(sycl::nd_range<1>(nwg * (size_t)wg, (size_t)wg), *slot.sk);
     });
     return true;
 }
@@ -583,7 +625,8 @@ bool dense_ocl_iq3s_gemm_launch(sycl::queue & q, const uint8_t * blocks, const u
         return false;
     dense_state * st = get_dense_state(q);
     if (!st || !st->k_iq3s.ok || !st->k_pack.ok) return false;
-    const int tileM = kDecMt * 8, tileN = kDecNt * 8;
+    const int tileM = kIq3sMt * 8, tileN = kIq3sNt * 8;
+    const bool tail = (M % tileM) != 0;
     const int my = (M + tileM - 1) / tileM, nx = (N + tileN - 1) / tileN, Mpad = my * tileM;
     const int ng = K / 32;
     if (!dense_pack_ap(st, q, xq, asa, nullptr, M, K, Mpad, ng, false)) return false;
@@ -593,7 +636,8 @@ bool dense_ocl_iq3s_gemm_launch(sycl::queue & q, const uint8_t * blocks, const u
     int i_stride = out_stride, iMpad = Mpad, iM = M, iK = K, iN = N, ing = ng, i_my = my, i_nx = nx;
     int i_res = residual ? 1 : 0;
     float falpha = alpha;
-    const int wg = st->k_iq3s.wg, nsub = wg / 8;
+    const dense_slot & slot = (tail && st->k_iq3st.ok) ? st->k_iq3st : st->k_iq3s;
+    const int wg = slot.wg, nsub = wg / 8;
     const size_t nwg = ((size_t)my * nx + nsub - 1) / nsub;
     q.submit([&](sycl::handler & h) {
         int idx = 0;
@@ -605,7 +649,7 @@ bool dense_ocl_iq3s_gemm_launch(sycl::queue & q, const uint8_t * blocks, const u
         reg(&i_stride, sizeof(i_stride)); reg(&iMpad, sizeof(iMpad)); reg(&iM, sizeof(iM)); reg(&iK, sizeof(iK));
         reg(&iN, sizeof(iN)); reg(&ing, sizeof(ing)); reg(&i_my, sizeof(i_my)); reg(&i_nx, sizeof(i_nx));
         reg(&falpha, sizeof(falpha)); reg(&i_res, sizeof(i_res));
-        h.parallel_for(sycl::nd_range<1>(nwg * (size_t)wg, (size_t)wg), *st->k_iq3s.sk);
+        h.parallel_for(sycl::nd_range<1>(nwg * (size_t)wg, (size_t)wg), *slot.sk);
     });
     return true;
 }
@@ -714,6 +758,7 @@ bool dense_ocl_q2_gemm_launch(sycl::queue & q, const uint8_t * blocks, const int
     dense_state * st = get_dense_state(q);
     if (!st || !st->k_q2.ok || !st->k_pack.ok) return false;
     const int tileM = kQ2Mt * 8, tileN = kQ2Nt * 8;
+    const bool tail = (M % tileM) != 0;
     const int my = (M + tileM - 1) / tileM, nx = (N + tileN - 1) / tileN, Mpad = my * tileM;
     const int ng = K / 32;
     if (!dense_pack_ap(st, q, xq, asa, nullptr, M, K, Mpad, ng, false)) return false;
@@ -722,7 +767,8 @@ bool dense_ocl_q2_gemm_launch(sycl::queue & q, const uint8_t * blocks, const int
     int i_stride = out_stride, iMpad = Mpad, iM = M, iK = K, iN = N, ing = ng, i_my = my, i_nx = nx;
     int i_res = residual ? 1 : 0;
     float falpha = alpha;
-    const int wg = st->k_q2.wg, nsub = wg / 8;
+    const dense_slot & slot = (tail && st->k_q2t.ok) ? st->k_q2t : st->k_q2;
+    const int wg = slot.wg, nsub = wg / 8;
     const size_t nwg = ((size_t)my * nx + nsub - 1) / nsub;
     q.submit([&](sycl::handler & h) {
         int idx = 0;
@@ -734,7 +780,7 @@ bool dense_ocl_q2_gemm_launch(sycl::queue & q, const uint8_t * blocks, const int
         reg(&i_stride, sizeof(i_stride)); reg(&iMpad, sizeof(iMpad)); reg(&iM, sizeof(iM));
         reg(&iK, sizeof(iK)); reg(&iN, sizeof(iN)); reg(&ing, sizeof(ing));
         reg(&i_my, sizeof(i_my)); reg(&i_nx, sizeof(i_nx)); reg(&falpha, sizeof(falpha)); reg(&i_res, sizeof(i_res));
-        h.parallel_for(sycl::nd_range<1>(nwg * (size_t)wg, (size_t)wg), *st->k_q2.sk);
+        h.parallel_for(sycl::nd_range<1>(nwg * (size_t)wg, (size_t)wg), *slot.sk);
     });
     return true;
 }

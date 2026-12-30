@@ -322,23 +322,43 @@ else()
 endif()
 
 # Dense native grouped-int8 GEMM (Q8_0 native store) SG8 + SLM OpenCL kernel.
+# Two modules from the same source: wide (256-GRF, all block GEMM kernels) and
+# compact (128-GRF, shared decoded-B kernel only; 8 warps/EU).
 set(DENSE_OCL_SRC "${CMAKE_CURRENT_SOURCE_DIR}/src/backend/gpu/kernels/dense_ocl.cl")
 set(DENSE_OCL_HDR "${CMAKE_CURRENT_BINARY_DIR}/dense_ocl_zebin.h")
-list(APPEND DPAS_OCL_HEADERS "${DENSE_OCL_HDR}")
+set(DENSE_OCL_COMPACT_HDR "${CMAKE_CURRENT_BINARY_DIR}/dense_ocl_compact_zebin.h")
+set(DENSE_OCL_TAIL_HDR "${CMAKE_CURRENT_BINARY_DIR}/dense_ocl_tail_zebin.h")
+list(APPEND DPAS_OCL_HEADERS "${DENSE_OCL_HDR}" "${DENSE_OCL_COMPACT_HDR}" "${DENSE_OCL_TAIL_HDR}")
 if(OCLOC_EXECUTABLE AND EXISTS "${DENSE_OCL_SRC}")
     set(DENSE_OCL_DIR "${CMAKE_CURRENT_BINARY_DIR}/dense_ocl_bin")
-    add_custom_command(OUTPUT "${DENSE_OCL_HDR}"
-        COMMAND ${CMAKE_COMMAND} -E make_directory "${DENSE_OCL_DIR}"
+    set(DENSE_OCL_COMPACT_DIR "${CMAKE_CURRENT_BINARY_DIR}/dense_ocl_compact_bin")
+    set(DENSE_OCL_TAIL_DIR "${CMAKE_CURRENT_BINARY_DIR}/dense_ocl_tail_bin")
+    add_custom_command(OUTPUT "${DENSE_OCL_HDR}" "${DENSE_OCL_COMPACT_HDR}" "${DENSE_OCL_TAIL_HDR}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${DENSE_OCL_DIR}" "${DENSE_OCL_COMPACT_DIR}" "${DENSE_OCL_TAIL_DIR}"
         COMMAND "${OCLOC_EXECUTABLE}" compile -file "${DENSE_OCL_SRC}" -device acm-g10
-                -options "-cl-intel-256-GRF-per-thread -cl-mad-enable"
+                -options "-cl-intel-256-GRF-per-thread -cl-mad-enable -DDENSE_WIDE"
                 -out_dir "${DENSE_OCL_DIR}"
         COMMAND ${CMAKE_COMMAND} "-DIN=${DENSE_OCL_DIR}/dense_ocl_dg2.bin"
                 "-DOUT=${DENSE_OCL_HDR}" "-DNS=dense_ocl_zebin" "-P" "${DPAS_OCL_EMBED}"
+        COMMAND "${OCLOC_EXECUTABLE}" compile -file "${DENSE_OCL_SRC}" -device acm-g10
+                -options "-cl-intel-256-GRF-per-thread -cl-mad-enable -DDENSE_WIDE -DDENSE_TAIL_GUARD"
+                -out_dir "${DENSE_OCL_TAIL_DIR}"
+        COMMAND ${CMAKE_COMMAND} "-DIN=${DENSE_OCL_TAIL_DIR}/dense_ocl_dg2.bin"
+                "-DOUT=${DENSE_OCL_TAIL_HDR}" "-DNS=dense_ocl_tail_zebin" "-P" "${DPAS_OCL_EMBED}"
+        COMMAND "${OCLOC_EXECUTABLE}" compile -file "${DENSE_OCL_SRC}" -device acm-g10
+                -options "-cl-mad-enable -DDENSE_COMPACT"
+                -out_dir "${DENSE_OCL_COMPACT_DIR}"
+        COMMAND ${CMAKE_COMMAND} "-DIN=${DENSE_OCL_COMPACT_DIR}/dense_ocl_dg2.bin"
+                "-DOUT=${DENSE_OCL_COMPACT_HDR}" "-DNS=dense_ocl_compact_zebin" "-P" "${DPAS_OCL_EMBED}"
         DEPENDS "${DENSE_OCL_SRC}" "${DPAS_OCL_EMBED}"
         VERBATIM)
 else()
     file(WRITE "${DENSE_OCL_HDR}"
         "#pragma once\n#include <cstddef>\nnamespace si { namespace dense_ocl_zebin { static const unsigned char kZebin[] = {0}; static const size_t kZebinSize = 0; } }\n")
+    file(WRITE "${DENSE_OCL_COMPACT_HDR}"
+        "#pragma once\n#include <cstddef>\nnamespace si { namespace dense_ocl_compact_zebin { static const unsigned char kZebin[] = {0}; static const size_t kZebinSize = 0; } }\n")
+    file(WRITE "${DENSE_OCL_TAIL_HDR}"
+        "#pragma once\n#include <cstddef>\nnamespace si { namespace dense_ocl_tail_zebin { static const unsigned char kZebin[] = {0}; static const size_t kZebinSize = 0; } }\n")
 endif()
 
 # i4 QSA sparse direct attention (mixed s8 x i4 DPAS K tiles + scalar V):
