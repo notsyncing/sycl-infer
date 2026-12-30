@@ -636,6 +636,100 @@ AGENTS.md and design 18 §4.2.1).  Latest overall PC-on prefill/decode cells are
 PP chunk breakdowns from the pre-refresh build are archived in
 [history/qwen4exp-performance.md](history/qwen4exp-performance.md).
 
+### 5.6 Model-free dense native-block kernel microbench (2026-12-30)
+
+A770 (one card), AOT-free model-free `bench_dense_native` with fixed seed weights
+(K=2048, N=16384); output is the GEMM kernel only (`gemm_T-MAC/s`), one process per
+type/cell, GPU idle (qwen4 server stopped), prefix cache not applicable (no model).
+This is the per-type dense native-width block-kernel microbench, not an
+end-to-end server cell. Old = `HEAD 26084a6`; new = dual-module
+`dense_ocl.cl` (wide/tail 256-GRF + compact 128-GRF Q5 shared-B).
+Command per cell: `./build/bench_dense_native --types <t> --Ms 512` (and
+`--Ms 1,7,32,128,512,1024` for the M sweep).
+
+**M = 512 (ms / T-MAC/s, engine GEMM kernel):**
+
+| type | store / path | old ms | new ms | old T-MAC/s | new T-MAC/s | change |
+|---|---|---:|---:|---:|---:|---:|
+| Q5_0 (6) | native k5 OCL, 128-GRF shared-B | 1.913 | 1.284 | 8.98 | 13.38 | +49% |
+| Q5_K (13) | native k5 OCL, 128-GRF shared-B | 1.907 | 1.271 | 9.01 | 13.51 | +50% |
+| Q6_K (14) | native Q6 OCL, 256-GRF MT8×NT2 | 2.518 | 2.228 | 6.82 | 7.71 | +13% |
+| Q3_K (11) | native Q3 OCL, 256-GRF MT8×NT2 | 2.626 | 2.207 | 6.54 | 7.78 | +19% |
+| IQ4_NL (20) | native cb4 OCL, 256-GRF MT8×NT2 | 1.834 | 1.417 | 9.37 | 12.12 | +29% |
+| IQ4_XS (23) | native cb4 OCL, 256-GRF MT8×NT2 | 1.862 | 1.454 | 9.23 | 11.82 | +28% |
+| IQ3_S (21) | native IQ3_S OCL, 256-GRF MT8×NT2 | 1.912 | 1.805 | 8.98 | 9.52 | +6% |
+| Q2_0 (42) | native Q2 OCL, 256-GRF MT8×NT2 | 1.558 | 1.468 | 11.03 | 11.70 | +6% |
+| Q8_0 (8) | native oneDNN grouped Q8 (lossless) | 0.533 | 0.518 | 32.23 | 33.19 | unchanged |
+| BF16 (30) | native oneDNN BF16 XMX | 0.584 | 0.573 | 29.41 | 30.01 | unchanged |
+| Q4_0/Q4_1/Q4_K (2/3/12) | native oneDNN grouped u4 | 0.909–0.931 | 0.919–0.928 | 18.45–18.90 | 18.51–18.70 | unchanged |
+
+**M sweep (T-MAC/s; same per-type isolated process, K=2048/N=16384):**
+
+| type | old M128 | new M128 | old M1024 | new M1024 |
+|---|---:|---:|---:|---:|
+| Q5_0 (6) | 7.47 | 10.86 | 9.31 | 13.89 |
+| Q5_K (13) | 7.49 | 10.81 | 9.33 | 14.01 |
+| Q6_K (14) | 5.06 | 5.35 | 7.22 | 8.25 |
+| Q3_K (11) | 5.73 | 6.41 | 6.95 | 8.34 |
+| IQ4_NL (20) | 8.34 | 10.18 | 9.84 | 13.00 |
+| IQ4_XS (23) | 8.24 | 10.00 | 9.70 | 12.67 |
+| IQ3_S (21) | 7.17 | 8.23 | 9.23 | 10.12 |
+| Q2_0 (42) | 9.42 | 10.16 | 11.76 | 12.81 |
+
+Partial-M small shapes keep baseline speed through the separately compiled
+`DENSE_TAIL_GUARD` wide-tail module (e.g. M=32 Q6_K 3.24→3.31, cb4 4.47→4.44,
+Q2_0 5.75→5.84; M=7 Q5_0 1.42→1.43, Q6_K 1.06→1.10, Q3_K 1.13→1.30).
+M=1 still uses the native GEMV paths (no regression; Q2_0 0.28→0.28 T-MAC/s).
+
+**Spill gate (IGC `IGC_ShaderDumpEnable=1 IGC_DumpToCustomDir=... ocloc compile`
+at the actual build options):** wide 256-GRF and wide-tail 256-GRF: all 17
+`dense_ocl.cl` kernels have no `//.spill size` and no `spilled -> Scratch` (0 B).
+Compact 128-GRF `dense_k5_gemm_sb`: `//.spill size 64`, 2×32B spilled vectors
+(4 scratch send/fill ops in the group loop). At 256-GRF that kernel is also 0 B
+spill but falls from 13.4 to ~9.0 T-MAC/s at M=512 (4 vs 8 warps/EU), so the
+64B/128-GRF form is the measured default; other kernels stay 256-GRF because
+their MT8×NT2 (128 accumulator registers) spills 2.3–4.3 KB at 128-GRF.
+
+**Hardware limits still standing:** A770 pure DPAS loop ~47 T-MAC/s; adding
+per-group A global loads ~15 T-MAC/s; removing A loads from shared-B Q5 ~31.8
+T-MAC/s; removing scale/offset epilogue or decode only ~12%/~5%. Custom native
+block types are limited by A-tile re-read/issue latency (NT≤2 at 128-GRF
+register budget), and Q6/Q3 pay two DPAS per K=32 group for per-16 scales
+(~2× lower ceiling). oneDNN native grouped paths remain the limit for Q8
+28–33, BF16 26–30, u4 17–19 T-MAC/s. A 2-D SLM A+B tile was slower (6.5–8.3
+T-MAC/s) from reduced residency and is not enabled.
+
+### 5.7 512k context / 4 slots combined check (2026-12-30)
+
+This is the current 2×A770 deployment cell with all native-width dense stores,
+i4 dense-prefix/short full-attention DPAS, i4 sparse direct DPAS K+f16-PV, native
+two-stage PP, dynamic QSA per-layer selector and u4 gate/up bank enabled.
+Conditions: `Qwen4-35B-A3B` UD-Q4_K_M + Q8_0 MTP sidecar, AOT Release
+(oneAPI 2026.3, oneDNN 2026.1), `--layer-map 0-19:gpu.0,20-39:gpu.1`,
+`--ctx 524288 --kv-cap-mb 3072 --max-slots 4`, `kv_type=i4:i4` (5 KB/token),
+`PF_PREFIX_CACHE=1`, `PF_HEAD_U4=0`, `PF_MOE_DOWN_I8=0`, greedy, one process,
+GPU idle before the cell.  QSA layout is per-layer (dynamic +1793/+1226 MB
+margin); full-residency bank is 40/40 × 256 experts, u4 gate/up bank 20+12
+layers, PP auto-on (`[q4pp] split=20+20 chunks=4`); MTP draft remains disabled
+(full bank+u4 does not fit beside the 1.9 GiB draft), so decode is plain.
+
+Command:
+`./build-aot/sycl-infer <model> --device gpu --layer-map ... --ctx 524288
+--max-slots 4 --kv-cap-mb 3072 --pc-vram-mb 128 --pc-ram-mb 16384
+--pc-disk-mb 65536 --engram-ram-mb 65536 --mtp 4 bench --pp 4096 --tg 32
+--depths 4096 --reps 1 --warmup 1 --prefix-cache on --json`
+
+| cell | result |
+|---|---:|
+| cold prefill 4096 | **3692.3 tok/s** (0.2708 ms/token; pre-optimization 3008, +23%) |
+| warm PC hit 3072 + suffix 1024 | suffix effective **1707.3 tok/s** (bench reports 6829.1 = 4096 total tokens / 0.600 s) |
+| decode at depth 4096 | **47.8 tok/s** (MTP off) |
+| GPU used / free_bytes / driver_free | 15.466/15.311 GB / 1.613/1.768 GB / 0.546/0.661 GB |
+
+The `[prefill]` cumulative log lines for the cold cell progress from sparse
+entries to 3693.7/3709.7 tok/s; warm-suffix lines are depth-3072 sparse QSA at
+1707.3 tok/s.  This cell is not a substitute for §5.1 depth/concurrency tables.
+
 ## 6. Qwen3.8-27B — the dense model
 
 `Qwen3.8-27B-UD-Q4_K_M.gguf`, `qwen35`: 64 layers, 16 full-attention (24 query heads over 4 kv

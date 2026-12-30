@@ -552,29 +552,43 @@ Neutral / negative (keep off unless a new measurement overrides):
   2803 -> 3166 tok/s (+12.9%), 0 confident flips / PPL delta +0.0008 vs exact.
   Also default `attn.qsa_score_p=32` halves the score tile SLM (32->16 KiB):
   0.94 -> 0.73 ms/layer at 16k, 64k cold/warm pp +1.4%/+1.8% (bit-identical).
-* **i4 direct attention: mixed s8×i4 DPAS K tiles beat nibble-unpack+simd.**
-  `qsa_i4_dpas.cl` runs at the default **128-GRF** (a 256-GRF build measured
-  5.48 vs 3.15 ms on the same 320-row prefill wave; 8→4 warps/EU wins).  A
-  32-thread work-group handles one (row, KV head, split): subgroup 0 issues
-  `intel_sub_group_i8_i4_matrix_mad_k32` (SG8, M=8 query heads × N=8 keys ×
-  K=32 = one per-32-scale group) for the K score tiles, all 32 lanes’ lanes
-  accumulate V with each key's packed nibbles unpacked once per subgroup, and
-  per-8-key online softmax writes the existing m/l/partial layout.  The mixed
-  builtin consumes signed i4 nibbles on this stack (0xF multiplies as -1), so
-  packed two's-complement KV rows feed directly without bias/offset code.
-  Remote A770 A/B (320 rows, nsel=2051, 16 heads/2 KV, 64 MiB i4 pool):
-  prefill nsp=4 ~3.20 ms attention vs scalar HPT2 5.984 ms (1.90×; +flat
-  combine 3.36 vs 6.109 =1.82×), nsp=8 3.145/3.347 ms (DPAS optimum; engine
-  flat cap is 8 for i4 DPAS); decode nsp=96 0.0452 ms attention /
-  0.0704 ms +combine vs scalar 0.0537/0.0786 ms (1.12× total) and fallback
-  0.1398 ms (1.99×).  Correctness vs gather+classic: prefill max|diff|=0.171
-  rel=3.5e-4, decode max|diff|=0.00825, unit test rel=3.8e-4 (i8-DP4A
-  contract).  Remaining limit: V accumulation and softmax stay scalar
-  (per-(head,key) f32 weights and per-key/per-32 V scales do not map to a
-  DPAS tile without another quantization); the DPAS shape is qwen4exp's
-  8 query heads per KV head.  `PF_QSA_I4_DPAS=0` restores scalar HPT2
-  (HPT2 shares K/V unpack across two query heads; 1.43× prefill vs HPT1)
-   and non-A770 profiles keep the scalar path.
+* **i4 direct attention: 32-key mixed s8×i4 DPAS K + f16 DPAS P×V.**
+  `qsa_i4_dpas.cl` runs at 128-GRF (256-GRF measured 5.48 vs 3.15 ms before
+  the rewrite; 8 vs 4 warps/EU).  The rewritten sparse kernel processes a
+  32-key chunk per work-group: four SG8 subgroups run one 8-key K-score
+  `intel_sub_group_i8_i4_matrix_mad_k32` tile each (2× K-DPAS parallelism,
+  half the chunks/barriers); softmax is computed four-way across subgroups;
+  and V accumulation uses f16 DPAS `intel_sub_group_f16_f16_matrix_mad_k16`
+  (M=8 output dims × N=8 heads × K=16 keys, per-subgroup 64 output dims /
+  two 32-dim scale groups, per-key/group probabilities rounded to f16, V i4
+  nibbles exact small integers) instead of scalar lanes.  K/V/scales load via
+  `uint4`/`half8`; SLM rows padded (stride 36) for conflict-free float4; tail
+  paths skip unused K/V subgroups.  Remote A770 (320 rows, nsel=2051, 16
+  heads/2 KV, 128k/512k i4 pool): prefill attention **3.163→1.511 ms
+  (2.09×)**, attention+flat-combine **3.374→1.704 ms (1.98×)**; decode
+  nsp96 attention **46.3→35.9 µs**, +combine **72.1→61.1 µs**.  Correctness
+  vs classic oracle `rel=5.20255e-4` (baseline 5.20193e-4), unit test
+  `rel=3.84e-4`; `test_decode_vs_prefill` i4 lengths 9..2064 all OK with no
+  confident flips.  Memory traffic ≈425 MB/call → ≈281 GB/s at 1.511 ms,
+  near the ≈310 GB/s A770 vectorized read ceiling; further gains would need
+  fewer bytes/compressed partials, not more kernel math.  `PF_QSA_I4_DPAS=0`
+  restores scalar HPT2.  `intel_sub_group_i4_i4_matrix_mad_k64` (pure INT4
+  K64) compiles but IGC silently drops it on DG2 (final asm has 0 DPAS);
+  query i4 quantization with mixed DPAS gave rel 7.7e-3 (~15× worse) and no
+  speed benefit, so mixed s8×i4 with i8 quantized query stays default.
+* **i4 dense-prefix attention (`qsa_i4_dense_dpas`, `PF_ATTN_I4_DPAS`).**
+  QSA dense prefix / short-context full attention for hpg=8, head_dim=256,
+  i4/i4 now takes a second kernel in `qsa_i4_dpas.cl` from `attn_launch`
+  (default profile `attn.qsa_i4_dpas=1`; `=0` falls back to classic).
+  Isolated 1024-token dense chunk: 4.263→0.945 ms (maxkv1024, 4.5×),
+  12.861→2.427 ms (maxkv2048, 5.3×), +combine 4.433→1.183 / 13.031→2.661 ms.
+  Full model (35B, i4:i4): 2048-token dense prompt prefill 0.758 s / 2683
+  tok/s vs 1.271 s / 1605 (1.68×); 4k prompt at 512k ctx/3072 cap 1.493 s /
+  2572.6 tok/s vs 4k f16 reference 1.510 s / 2546.3 tok/s.  Partials rel
+  3.62e-4; unit/partial/inactive/non-identity table cases pass.  Final
+  embedded kernels `qsa_i4_dpas` (4202 inst) and `qsa_i4_dense_dpas` (5162
+  inst) are 0 B spill at 128-GRF.  `PF_ATTN_COMBINE_VEC=1` opt-in float2
+  flat combine: 0.1388→0.1367 ms (1.5%), no-gate bit-identical; default off.
 * **Staged-prefill pool handoff:** at 128k/1M the last staged prefill chunk
   already wrote the full pool into the slot's f16 device pool; the first decode
   `qsa_idx_handoff` reuses it and sends only the kp-token ring, removing 84 MB
@@ -628,6 +642,35 @@ authoritative.
   per-expert M (~32) are faster in the grouped OpenCL int8 DPAS kernel; its
   effective rate is ~7–10 T-MAC/s (core-only ~14). Do not replace oneDNN dense
   with the expert kernel or vice versa.
+* **Native-width dense block GEMM retune (2026-12-30, model-free
+  `bench_dense_native`, K=2048/N=16384, one process per type/cell).** The
+  custom SG8 block kernels now build as three embedded `dense_ocl.cl` modules:
+  256-GRF wide and 256-GRF wide-tail (`-DDENSE_TAIL_GUARD`, partial-M row skip)
+  plus 128-GRF compact (`dense_k5_gemm_sb` only). Wide tiles are per-type
+  MT/NT=8×2 for u4/Q5/cb4/Q6/Q3/IQ3_S/Q2 and 4×4 for s8; 128-GRF was rejected
+  globally because MT8×NT2's 128 accumulator registers spill 2.3–4.3 KB per
+  kernel, and at 256-GRF a 4-warps/EU tile beats the 128-GRF 8-warps/EU 8×2
+  alternative only by about 5–8% at M=512 (e.g. Q6 7.7 vs 7.5; Q2 11.7 vs
+  9.7), so the per-type split is intentional. Q5/Q5_K additionally gets a
+  128-GRF shared-decoded-B workgroup kernel (`MT4×NT2`, NSUB=8 at wg64 for
+  M>=256, NSUB=4 at wg32 for M=128; B decoded once into SLM and shared across
+  M-tiles), which removes 4–8× B decode/load work. Measured M=512 T-MAC/s
+  (baseline -> new): Q5_0 9.0→13.4, Q5_K 9.0→13.4, Q6_K 6.8→7.7, Q3_K
+  6.5→7.8, IQ4_NL 9.4→12.1, IQ4_XS 9.2→11.7, IQ3_S 9.0→9.5, Q2_0 11.0→11.7;
+  Q8_0/BF16/Q4 stay on the native oneDNN grouped paths (33.2/29.9/18.5
+  T-MAC/s). M=128 and M=1024 cells scale similarly (M=1024 Q5_K 9.3→14.0,
+  Q6_K 7.2→8.3, cb4 9.8→13.0). M=7/32 partial tiles keep baseline speed via
+  the tail module (Q6 M=32 3.24→3.31, Q5 M=7 1.42→1.43, cb4 M=32 4.47→4.44).
+  **Limit/lower bound diagnosis:** a pure DPAS register loop reaches ~47
+  T-MAC/s on this A770; adding the per-group A vector global load drops it to
+  ~15 T-MAC/s, while removing A loads from the shared-B Q5 kernel raises it to
+  ~31.8 T-MAC/s. Removing scale/offset epilogue or decode only gives ~12%/~5%
+  (decode was already shared), so the remaining ceiling is A-tile re-read
+  bandwidth/latency and instruction issue, not DPAS issue rate or epilogue ALU.
+  Q6/Q3 use two DPAS per K=32 group (per-16 scales) and therefore have an
+  inherent ~2× lower ceiling. A 2-D SLM A+B shared prototype (MG2×NG4,
+  4.5–9 KB SLM/workgroup) dropped to 6.5–8.3 T-MAC/s because it cut resident
+  EUs/Xe-core; it was rejected, not hidden.
 * **MoE tile/register facts.** The u4/cb4 gate/up kernel uses MT=4/NT=4
   (32-row tile) and unpacks weights once per 32 rows; MT8/NT2 and MT4/NT8 were
   slower from register pressure/spills. `-cl-fast-relaxed-math` helps only
@@ -842,7 +885,11 @@ Audit inventory (qwen4exp-relevant TUs, 2026-12-28, all 128-GRF unless noted):
 `q4_ple` 0/22, `attn_xmx` 0/16, `moe_tiled` 0/19, `moe_q6_dp4a` 0/6,
 `moe_batch` 0/4, `moe_dpas` 0/10, `rmsnorm`/`embed`/`mtp`/`conv`/`gated_norm`/`copy_row`
 0; `moe_dpas_ocl` CL 0 at 256-GRF (128-GRF mt4 would spill 112/16 B); `attn_dpas_f16`
-CL `gemm_f16_dpas` 64 B, `qsa_i4_dpas` CL 0 B at 128-GRF; `moe_grp_u4` 4/19 max 256 B; `moe_q5_dp4a` 2/6 max 128 B;
+CL `gemm_f16_dpas` 64 B, `qsa_i4_dpas`/`qsa_i4_dense_dpas` CL 0 B at 128-GRF; `moe_grp_u4` 4/19 max 256 B; `moe_q5_dp4a` 2/6 max 128 B;
+`dense_ocl.cl` wide 0/17 and wide-tail 0/17 at 256-GRF (all `//.spill size` absent,
+no `spilled -> Scratch`); compact `dense_k5_gemm_sb` 64 B at 128-GRF (2×32B vectors,
+4 scratch send/fill ops in the group loop; 0 B at 256-GRF but throughput drops
+13.4→~9.0 T-MAC/s from 8→4 warps/EU, so 128-GRF is the measured best default);
 `q4exp` 21/74 max 8512 B (`hc_down_quant_rows_impl<9>`, MTP-verify multi-row; default
 decode HC kernels `hc_combine_norm_quant` etc. are spill-free or small); `qsa` 6/47 max
 2368 B (`qsa_indexer_batch_gemm`, direct int8 V2 1312-1760 B, direct f16 288-544 B,
@@ -883,6 +930,11 @@ Persistent grids must keep their 128-GRF residency assumptions (`gdn_conv_persis
 128 WGs); a global `-cl-intel-256-GRF-per-thread` flag is not used because it halves
 warps/EU for every kernel (A770 8 -> 4 warps/EU at 256-GRF).  The 256-GRF property
 only pays where per-thread scratch was on a hot path large enough to dominate.
+Dense block GEMMs are split per module instead of flipping the whole binary: wide
+256-GRF kernels are spill-free with MT8×NT2 (or s8 MT4×NT4) accumulators, while the
+128-GRF compact Q5 shared-B kernel (64B spill) is 1.5× faster than its spill-free
+256-GRF form (13.4 vs 9.0 T-MAC/s at M=512) because 8 warps/EU hide the A-load and
+shared-B latency; 256-GRF remains the measured choice for every other block type.
 
 ---
 

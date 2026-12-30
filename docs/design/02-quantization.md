@@ -497,7 +497,7 @@ primitive 与两个 SYCL kernel 各跑一次，把一次性 kernel 加载挡在�
 |---|---|---|
 | Q8_0(8) | 原生 grouped 布局（s8 值 + g-major f16 scale，**无损、1.0625 B/w**） | `gemm()`：M>=2 走 oneDNN grouped-int8 `nq8`（`PF_DENSE_Q8_DNNL=1`，~28–33 T-MAC/s）；M==1 走 `i8_grp_gemv` / `gemm_i8_quant_group_fast`。`weight_i8_group_planes()`、共享 CSR、head split 与 Q8-only 融合仍可直接读该布局 |
 | BF16(30) | 原始 BF16 行（**精确**） | `gemm()` M>=2 oneDNN BF16 XMX（~26–30 T-MAC/s）；M==1 `gemv_dec_vt`（K%256==0）或 native BF16 内核 |
-| Q5_K(13)/Q6_K(14)/Q3_K(11)/cb4(20,23)/u4(2,3,12)/Q2_0(42)/F16/F32 | 各原生平面 | `dense_k5_gemm_launch`/`k5_gemv`、`dense_q6_gemm_launch`/`q6_gemv`、`dense_q3_gemm_launch`/`q3_gemv`、`dense_cb4_gemm_launch`/`cb4_gemv`、u4 GEMM/`w4_gemv`、raw FP 内核 |
+| Q5_K(13)/Q6_K(14)/Q3_K(11)/cb4(20,23)/u4(2,3,12)/Q2_0(42)/F16/F32 | 各原生平面 | `dense_k5_gemm_launch`/`k5_gemv`、`dense_q6_gemm_launch`/`q6_gemv`、`dense_q3_gemm_launch`/`q3_gemv`、`dense_cb4_gemm_launch`/`cb4_gemv`、u4 GEMM/`w4_gemv`、raw FP 内核。M>=2 的 A770 原生块 GEMM 走 `dense_ocl.cl` 的双模块：256-GRF wide/tail（各类型按实测 tile，Q5/Q6/Q3/cb4/IQ3_S/Q2 在 M=512 达到 13.4/7.7/7.8/12.1/9.5/11.7 T-MAC/s）以及 128-GRF compact 的 workgroup-shared decoded-B Q5 kernel（M>=128，13.4 T-MAC/s；`DENSE_TAIL_GUARD` 只在 partial-M tile 时启用按行跳过，避免 M=7/32 退化为计算填充行）。详见 [03-kernels.md §5.12](../03-kernels.md) 与 [arc-a770.md §4.10/§4.11](../hardware/arc-a770.md) |
 | Q8_0 当 `PF_DENSE_NATIVE=0` | 旧 oneDNN int8 转换副本（1.0625 B/w，有损/f16 舍入） | 旧 `i8` grouped 路径，A/B 用 |
 
 接口：`weight_kind(key)` 返回 `native_width` / `int8_converted` / `none`，`has_weight_native(key)`

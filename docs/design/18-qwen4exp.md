@@ -903,36 +903,39 @@ type qualify, with host fallbacks:
   67.2 -> 27.4 ms/attention layer and i8 56.8 -> 35.1 ms (gather + attention
   + combine vs direct + combine).  Both host-selected and device-selected
   prefill entry points use it.
-* **i4 mixed DPAS direct path (`PF_QSA_I4_DPAS`, A770 profile
-  `attn.qsa_i4_dpas=1`):** A770 i4 direct attention uses the embedded
-  `qsa_i4_dpas.cl` OpenCL kernel (built with ocloc at 128-GRF; `qsa_i4_dpas_zebin.h`).
-  Each 32-thread work-group handles one (row, KV head, split); subgroup 0
-  computes the K score tiles with the mixed `intel_sub_group_i8_i4_matrix_mad_k32`
-  builtin (SG8, M=8 query heads of one KV head, N=8 selected keys, K=32 = one
-  per-32-dim scale group), while all 32 lanes accumulate V with each key's
-  packed nibbles unpacked once per subgroup and per-chunk (8-key) online
-  softmax producing the combine kernel's m/l/partial layout.  The compiler
-  consumes signed i4 nibbles on this stack (a 0xF nibble multiplies as -1), so
-  packed two's-complement KV rows are fed directly; the K dot only adds the
-  shared 32-dim int8 query quantization (absmax/127) of the i8 DP4A contract.
-  Remote A770 A/B (2026-12-29; 320 rows, nsel=2051, 16 heads / 2 KV heads,
-  i4 scale/nibble pool, scale 1/16): DPAS prefill at nsp=4 measured 3.20 ms
-  attention / 3.36 ms + flat combine vs scalar HPT2 5.984 / 6.109 ms (1.90x
-  attention, 1.82x total); nsp=8 is the DPAS optimum at 3.145 / 3.347 ms and
-  the engine keeps flat nsp=8 for i4 DPAS (classic direct stays at 4).
-  Fallback gather+classic measured 68.83 / 69.21 ms (20.6x total vs DPAS).
-  Decode at nsp=96 measured 0.0452 ms DPAS attention, 0.0704 ms + combine vs
-  scalar HPT2 0.0537 / 0.0786 ms (1.12x total) and fallback 0.1398 ms (1.99x).
-  The prototype at 256-GRF measured 5.48 ms vs 3.15 ms at 128-GRF on the same
-  prefill shape, so the kernel is compiled at default 128-GRF occupancy.
-  Correctness: integrated harness prefill partials `max|diff|=0.171`
-  (`rel=3.5e-4`), decode `max|diff|=0.00825`, model-free test
-  `max|diff|=0.00463` (`rel=3.8e-4`), comparable to the i8 DP4A contract;
-  `PF_QSA_I4_DPAS=0` restores the scalar HPT2 unpack+simd fallback.  Remaining
-  limit: only K moved to DPAS; softmax and V accumulation remain scalar (the
-  per-key f32 weights and per-32 V scales do not fit a DPAS tile without
-  another quantization), and the DPAS path is shape-specific to 8 query heads
-  per KV head (`n_head == 8*n_head_kv`, the qwen4exp geometry).
+* **i4 direct attention: 32-key mixed s8×i4 DPAS K + f16 DPAS P×V
+  (`PF_QSA_I4_DPAS`, A770 profile `attn.qsa_i4_dpas=1`):** the embedded
+  `qsa_i4_dpas.cl` kernel (128-GRF, 8 warps/EU; 256-GRF measured slower)
+  processes 32 keys per work-group: four SG8 subgroups each compute an 8-key
+  K-score tile with `intel_sub_group_i8_i4_matrix_mad_k32` (M=8 query heads
+  of one KV head, N=8 keys, K=32 per-32-scale group), softmax runs four-way
+  across subgroups, and V accumulation uses f16 DPAS
+  `intel_sub_group_f16_f16_matrix_mad_k16` (per-key/group probabilities
+  rounded to f16, V i4 nibbles exact) instead of scalar lanes.  Signed i4
+  nibbles are consumed directly (no +8 bias); K uses the same per-32 int8
+  query quantization as i8 DP4A.  Remote A770 (320 rows, nsel=2051, 16
+  heads/2 KV): prefill **3.163→1.511 ms (2.09×)**, +flat-combine
+  **3.374→1.704 ms (1.98×)**; decode nsp96 **46.3→35.9 µs**, +combine
+  **72.1→61.1 µs**; correctness vs classic rel 5.20255e-4 (baseline
+  5.20193e-4), unit test rel=3.84e-4, `test_decode_vs_prefill` i4 all OK.
+  ≈425 MB/call at 1.511 ms ≈281 GB/s, near the ≈310 GB/s vectorized read
+  ceiling.  Pure int4×int4 K64 builtin is silently dropped by IGC on DG2
+  (0 DPAS in asm); query-i4 quantization gave rel 7.7e-3 and no gain, so
+  mixed s8×i4 + i8 query stays default.  `PF_QSA_I4_DPAS=0` restores scalar
+  HPT2.  nsp sweep confirms nsp=8 optimum; `PF_ATTN_COMBINE_VEC=1` is an
+  opt-in float2 flat combine (0.139→0.137 ms, default off).
+* **i4 dense-prefix attention (`PF_ATTN_I4_DPAS`, default profile
+  `attn.qsa_i4_dpas=1`):** the QSA dense prefix / short-context full
+  attention for hpg=8, head_dim=256, i4/i4 takes `qsa_i4_dense_dpas` from
+  `attn_launch` (same embedded module, 128-GRF, 0 spill) with `step_info`
+  driven rows/tpb/pos/slot/active and classic fallback for unsupported shapes
+  (`PF_ATTN_I4_DPAS=0`).  Isolated 1024-token chunk: **4.263→0.945 ms**
+  (maxkv1024 4.5×), **12.861→2.427 ms** (maxkv2048 5.3×); full model 2048
+  dense prompt prefill **0.758 s / 2683 tok/s** vs 1.271 s / 1605 (1.68×),
+  and 4k prompt at 512k ctx / 3072 cap **1.493 s / 2572.6 tok/s** vs 4k f16
+  reference 1.510 s / 2546.3 tok/s.  Partials rel 3.62e-4; non-identity
+  block tables, partial/inactive rows and empty splits covered by
+  `test_kernel_units_attn2`.
 * **i8 K dot DP4A (`PF_QSA_I8_DP4A`, A770 profile `attn.qsa_i8_dp4a=1`):** the
   i8 direct kernel was instruction-bound (16k sparse attention 22.6 ms/layer
   vs f16 13 ms).  Each warp now quantizes its query per 32-dim group
@@ -1712,8 +1715,10 @@ meaningful value reads the raw env with a `-1` sentinel.
 | `PF_QSA_PF_SEL_DEV=0`, `PF_QSA_PF_DEV=0` | on | host sparse-prefill selector / host sparse-prefill attention |
 | `PF_QSA_PF_STAGED=0/1`, `PF_QSA_PF_WAVE=N`, `PF_QSA_PF_NSP=N` | auto dynamic, 8, profile | staged/ per-layer pool chosen from free memory vs full bank+reserve, prefill wave and split count |
 | `PF_QSA_DIRECT_V2=0/1`, `PF_QSA_DIRECT_ORDER=0/1`, `PF_QSA_I4_V2=0/1` | profile: f16/i8 V2 on, i4 V2 off; order on | direct-v2 online softmax, GQA-head-adjacent grid, i4 scalar fallback V2 arm |
-| `PF_QSA_I4_DPAS=0/1` | profile 1 A770 (0 else) | A770 i4 direct attention mixed s8×i4 DPAS K tiles + scalar V (128-GRF embedded OCL); `=0` restores scalar HPT2 unpack+simd |
+| `PF_QSA_I4_DPAS=0/1` | profile 1 A770 (0 else) | A770 i4 direct attention 32-key mixed s8×i4 DPAS K + f16 DPAS P×V (128-GRF embedded OCL); `=0` restores scalar HPT2 unpack+simd |
 | `PF_QSA_I4_HPT=1/2` | profile 2 A770 (1 else) | scalar i4 fallback query heads sharing one K/V unpack per warp; `=1` exact-classic arm |
+| `PF_ATTN_I4_DPAS=0/1` | profile `attn.qsa_i4_dpas` (1 A770) | i4 dense-prefix/short full attention DPAS kernel (`qsa_i4_dense_dpas`); `=0` classic |
+| `PF_ATTN_COMBINE_VEC=0/1` | 0 (opt-in) | float2 flat combine for head_dim%64==0 (1.5% faster, gate diff 6e-8) |
 | `PF_QSA_SCORE_TILE=0/1/2`, `PF_QSA_SCORE_P=16/32/64`, `PF_QSA_VFY_DIRECT=0`, `PF_QSA_VFY_NSP=N` | 2 / profile 32 A770 (64 else) / on / 0 | tiled selector score and pool tile width, verify direct attention/split |
 | `PF_QSA_I8_DP4A=0/1` | profile 1 A770 (0 else) | i8 direct attention query-quantized dp4a K dot (V f32-scaled); `=0` restores f32-scaled int8 K |
 | `PF_QSA_TOPK_PAR=0`, `PF_QSA_TOPK_SINGLE_MAX=N`, `PF_QSA_TOPK_WG=N` | par on, profile 32768, card WG | exact top-k single-WG vs parallel and width |

@@ -186,7 +186,8 @@ nsp 64/128/144/160/168/176 → 3.05/2.18/1.75/1.70/1.74/2.68 ms 等）。`iris_x
 | `PF_MOE_CFG_DEC_MULTI` / `PF_Q4_GUQ5_HLOAD` | profile `moe.cfg_dec_multi` (62) / `moe.guq5_hload` (1) | 多对 decode 的两行 HLOAD tile / Q5_K gate/up FUSE2 superblock hoist |
 | `PF_MOE_Q5_DP4A` / `_BM` / `_BN` / `PF_MOE_Q6_DP4A` / `PF_MOE_U4_FUSE` | profile `moe.q5_dp4a*` / `q6_dp4a` / `u4_fuse`（A770 1/64/128、1、1） | raw Q5_K/Q6_K 分块 DP4A prefill 与融合 u4/cb4 gate+up（§5.11） |
 | `PF_Q4_VERIFY_GU_ORD` / `PF_Q4_VERIFY_RTQ` / `PF_Q4_VERIFY_FUSE` / `PF_Q4_VERIFY_SG` | profile `moe.vfy_gu_ord` (1) / 1 / 1 / `decode.verify_sg` (16) | MTP verify 的 CSR 对序、router logits 量化折叠、GDN/attention M 行融合与 SG16 几何（§5.11、§15） |
-| `PF_QSA_DIRECT` / `PF_QSA_I8_DP4A` / `PF_QSA_I4_DPAS` / `PF_QSA_I4_HPT` / `PF_QSA_SCORE_P` / `PF_QSA_SEL_DEV` / `PF_QSA_PF_SEL_DEV` / `PF_QSA_TOPK_PAR` | 1 / profile 1 A770 / profile 1 A770 (0 else) / profile 2 A770 (1 else) / profile 32 A770 (64 else) / 自动（`sel_dev_depth`） / 1 / 1 | QSA 直接稀疏 attention、i8 query-quantized dp4a K dot、i4 mixed DPAS K tile + scalar V 与 HPT 回退、score tile 宽度、设备 decode/prefill 选择器与 top-k 形式（§5.11、§7.5） |
+| `PF_QSA_DIRECT` / `PF_QSA_I8_DP4A` / `PF_QSA_I4_DPAS` / `PF_QSA_I4_HPT` / `PF_QSA_SCORE_P` / `PF_QSA_SEL_DEV` / `PF_QSA_PF_SEL_DEV` / `PF_QSA_TOPK_PAR` | 1 / profile 1 A770 / profile 1 A770 (0 else) / profile 2 A770 (1 else) / profile 32 A770 (64 else) / 自动（`sel_dev_depth`） / 1 / 1 | QSA 直接稀疏/i4 dense-prefix attention、i8 query-quantized dp4a K dot、i4 mixed DPAS K + f16 DPAS P×V 与 HPT 回退、score tile 宽度、设备 decode/prefill 选择器与 top-k 形式（§5.11、§7.5） |
+| `PF_ATTN_I4_DPAS` / `PF_ATTN_COMBINE_VEC` | profile `attn.qsa_i4_dpas` (1 A770) / 0 opt-in | i4 hpg=8 dense-prefix DPAS kernel；opt-in float2 flat combine（1.5%，默认保持精确） |
 | `PF_Q4_PF_WMIN` | profile `moe.pf_wmin` (24)；`-1` = profile | qwen4exp 两遍 prefill 的最小 workspace |
 | `PF_W4_GEMM_MAXM` / `PF_W4_GEMM_U` / `PF_W4_GEMM_TN` | 1 / 1 / 0 | 旧版 `w4_gemm_launch` 的 A/B（§5.8 末尾） |
 | `PF_NAT` | on | 关掉 `nat_gemm_launch`（§5.8） |
@@ -787,17 +788,22 @@ layer-0 `mixed` 逐位相同；96-token decode 的三档 ISA 端到端相同（`
   16k 稀疏 attention 22.6→17.0 ms/layer，128k i8 cold pp 2803→3166 tok/s（+12.9%），
   vs 精确 f32-scaled i8 路径 0 confident flips（PPL +0.0008）；`=0` 回精确路径。
   **i4 混合 DPAS（A770 `attn.qsa_i4_dpas=1`，`PF_QSA_I4_DPAS`）**：内嵌 `qsa_i4_dpas.cl`
-  （128-GRF，默认 8 warps/EU；256-GRF 实测慢 1.74×）每个 32 线程工作组处理一个
-  (row, kv_head, split)；subgroup0 用 `intel_sub_group_i8_i4_matrix_mad_k32`（SG8，M=8 query
-  head × N=8 selected key × K=32 每 scale 组）算 K score tile，32 线程共享每个 key 的 nibble
-  解包并累加 V，按 8-key chunk 做在线 softmax 写回既有 m/l/partial 布局。该栈的 mixed builtin
-  实际消费有符号 i4 nibble（0xF 乘出 -1，不是 u4），所以打包二补码 KV 行直接送入；仅 K 点积
-  使用与 i8 DP4A 同类的 32 维 query int8 量化。远端 A770 实测（320 rows, nsel=2051, 16 heads/2 KV）：
-  prefill nsp=4 3.20 ms attention / 3.36 ms +combine vs scalar HPT2 5.98 / 6.11 ms
-  （1.90×/1.82×）；nsp=8 最优 3.145 / 3.347 ms（engine flat cap 对 i4 DPAS 用 8）；decode
-  nsp=96 0.0704 ms +combine vs scalar 0.0786（1.12×）vs fallback 0.1398（1.99×）。prefill
-  partials rel≈3.5e-4、decode max|diff|=0.00825；剩余瓶颈是仍为标量的 V 累加/softmax（f32
-  per-key 权重与每 key 32 维 V scale 不能直接进 DPAS）及 8-head/KV 几何限定。
+  （128-GRF，默认 8 warps/EU；256-GRF 实测慢 1.74×）每个 32 线程工作组处理 32 个 key：
+  4 个 subgroup 各用 `intel_sub_group_i8_i4_matrix_mad_k32`（SG8，M=8 query head × N=8 key ×
+  K=32 每 scale 组）算 8-key K score tile；softmax 按 subgroup 四路并行；V 累加用 f16 DPAS
+  `intel_sub_group_f16_f16_matrix_mad_k16`（M=8 输出维 × N=8 head × K=16 key，概率逐 key/组
+  转 f16，V i4 nibble 为精确小整数）。该栈 mixed builtin 消费有符号 i4 nibble（0xF 乘出 -1，
+  不是 u4），打包二补码 KV 行直接送入；仅 K 点积使用与 i8 DP4A 同类的 32 维 query int8 量化。
+  远端 A770（320 rows, nsel=2051, 16 heads/2 KV）：prefill **3.163→1.511 ms（2.09×）**，
+  +combine **3.374→1.704 ms（1.98×）**；decode nsp96 **46.3→35.9 µs**，+combine
+  **72.1→61.1 µs**；rel 5.20255e-4（baseline 5.20193e-4）。≈425 MB/call → ≈281 GB/s，接近
+  ≈310 GB/s 向量化读上限。`PF_QSA_I4_DPAS=0` 回 scalar HPT2。纯 `i4_i4_matrix_mad_k64` 在
+  DG2 被 IGC 丢弃（0 DPAS），query i4 量化 rel 7.7e-3 无收益；默认保持 mixed s8×i4。
+  **dense 前缀**（`qsa_i4_dense_dpas`，`PF_ATTN_I4_DPAS`）按 `step_info` 处理 hpg=8
+  dense/short full attention：1024-token chunk 4.263→0.945 ms（maxkv1024 4.5×）、
+  12.861→2.427 ms（maxkv2048 5.3×）；全模型 4k prompt @512k/3072 cap 2572.6 tok/s，
+  已追平 4k f16 reference 2546.3 tok/s。两个 kernel 128-GRF 均 0 B spill。
+  `PF_ATTN_COMBINE_VEC=1` 为 opt-in float2 flat combine（0.139→0.137 ms，默认关）。
 * **gather / compact 回退**：`qsa_sinfo_launch` / `qsa_gather_launch`（单行）与
   `qsa_sinfo_multi_launch` / `qsa_gather_rows_launch`（prefill 波次）把选中行按 paged 布局复制进
   compact pool；后者 dtype-agnostic（按 `krow_bytes`/`vrow_bytes` 字节搬，附带 i8/i4 的每 32
@@ -880,6 +886,54 @@ slot map 是纯主机侧决定，kernel 仍然只判断 `slot < 0` 就返回。b
   N 已经切满、K-split 会翻 near-tie，所以"再切一刀"没有空间。
 
 ---
+
+### 5.12 原生宽度 dense block GEMM（`dense_ocl.cl`，2026-12-30）
+
+A770 上 M>=2 的原生宽度 dense 量化块 GEMM 在 `src/backend/gpu/kernels/dense_ocl.cl`
+中由按类型特化的 SG8 DPAS kernel 实现；launcher 是 `dense_ocl.cpp` 的
+`dense_ocl_{u4,k5,cb4,q6,q3,iq3s,q2,...}_gemm_launch`，由 `dnnl_gemm.cpp` 的
+native-width 分发调用。权重始终直接读原生平面，不做 dense int8 展开副本；激活由
+`dense_pack_ap_i8` 一次性 repack 成 DPAS A 布局 `AP[k4][Mpad][4]`（4 K 字节/行/块）
+和 `ASAT[ng][Mpad]`/`AXT[ng][Mpad]` f32 scale 平面（尾部 M 行写零，因此无 M 检查的安全
+计算只在输出的 store 侧丢弃）。
+
+**双模块与 tile。** `CMakeLists.txt` 从同一份 `dense_ocl.cl` 生成三个嵌入模块：
+
+| 模块 | 编译选项 | kernel | 用途 |
+|---|---|---|---|
+| wide | `-cl-intel-256-GRF-per-thread` | `dense_*_gemm_ap` (17 个) | A770 默认；每类型 8×8 DPAS tile 形状 = MT/NT：u4 8/2、Q5 8/2、cb4 8/2、Q6 8/2、Q3 8/2、IQ3_S 8/2、Q2 8/2、s8 4/4；`dense_corr_f16_gemm` 8/2；O(64–128) 累加器寄存器 |
+| wide-tail | 同 wide + `-DDENSE_TAIL_GUARD` | 同 wide，但 `i` 循环带 `if (m0 + i*8 >= M) continue` | 仅在 `M % tileM != 0` 的 partial-M 调用（M=1/7/17/32/65…）由 launcher 自动选择；full tile 走无分支 wide，避免 M=7/32 计算 7/8 填充行，也保住 M=512/1024 的 hot loop |
+| compact | 128-GRF | `dense_k5_gemm_sb` | Q5/Q5_K M>=128 的 workgroup-shared decoded-B kernel：NSUB=8（wg64，M>=256）或 4（wg32，M=128）个 subgroup 处理同 N tile 的不同 M tile，workgroup 全部线程合作把 B 列 decode 到 SLM（每列 32B，stride 12 dword 无 bank conflict，双缓冲按 group 推进），每个 subgroup MT4×NT2；解码 ALU/权重读在 4–8 个 M tile 间共享；A 仍按 subgroup 从 global 读（MT4 向量/group） |
+
+`PF_DENSE_OCL_WG` 仍可调 wide 模块 workgroup（默认 32）；compact 的 k5sb 由
+launcher 固定 wg=64（`my>=8`）或 wg=32（`my>=4`）。
+
+**实测（A770，K=2048/N=16384，M=512，单类型独立进程；one process per cell，
+prefix cache/模型无关）**：Q5/Q5_K 9.0→13.4 T-MAC/s，cb4 9.3→12.1/11.7，Q3 6.5→7.8，
+Q6 6.8→7.7，IQ3_S 9.0→9.5，Q2 11.0→11.7；M=128 同比例（Q5 7.5→10.9，cb4 8.3→10.2）；
+M=1024 最高到 14.0（Q5_K）。oneDNN 原生 grouped 路径保持 Q8 28–33 / BF16 26–30 /
+Q4 17–19 T-MAC/s。完整表、spill 审计和瓶颈分析在
+[`docs/PERFORMANCE.md` §5.6](../PERFORMANCE.md)
+与 [`docs/hardware/arc-a770.md` §4.10/§4.11](../hardware/arc-a770.md)。
+
+**Spill 硬门。** 用 `IGC_ShaderDumpEnable=1 IGC_DumpToCustomDir=... ocloc compile` 在
+实际构建 GRF 设置下检查 `.asm` 的 `//.spill size` 与 `spilled -> Scratch`：
+wide 与 wide-tail 的 17 个 kernel 全部 0 spill；compact 的 `dense_k5_gemm_sb` 在
+128-GRF 有 64 B（2 个 32B 向量）spill（hot loop 内 4 条 scratch send/fill），换 256-GRF
+后 spill 0 但占用率从 8→4 warps/EU，实测 Q5 M=512 从 13.4 掉到 ~9.0 T-MAC/s；因此保留
+128-GRF + 64B 作为有数值依据的 tradeoff。不要在 wide 模块全局改 128-GRF：MT8×NT2 的
+128 个累加器寄存器会大面积 spill（IGC 实测 u4/q6/q3/s8 等 2.3–4.3 KB）。
+
+**限制因素（实测诊断）：** A770 纯 DPAS 循环的上限 ~47 T-MAC/s（与 oneDNN plain s8
+41–44 同量级）。custom block kernel 在纯 DPAS 上加入每 group 的 A 向量 global load 后
+掉到 ~15 T-MAC/s；在 shared-B Q5 里去掉 A load 可回到 ~31.8 T-MAC/s，说明 A tile 的
+重复载入（NT 小，A 被每个 N tile 重读）和 load 延迟/发射是主限制，decode/scale epilogue
+其次（去掉 epilogue 仅 +~12%，去掉 decode +~5%）。扩大 NT 需要更多累加器（MT4NT4=128
+只在 256-GRF 可行且 4 warps/EU）；用 2-D SLM 同时共享 A/B 的试验（MG2×NG4）因每工作组
+4.6–9 KB SLM 把 16 EUs/Xe-core 的驻留数压低，实测只有 6.5–8.3 T-MAC/s，不保留。Q6/Q3
+每个 K=32 group 需要两次 DPAS（per-16 scale）且结果加倍 epilogue，硬件上限约为单 DPAS
+类型的一半。后续若继续突破，需要在不牺牲驻留的前提下同时减少 A/B 的全局/共享载入
+（例如更大的寄存器 tile + 分块 K 的 A 复用），而不是继续微调 epilogue ALU。
 
 ## 6. `qk_norm_rope_launch`（`qk_norm_rope.cpp:94-409`）
 
@@ -1100,7 +1154,7 @@ PV   : [M, blk] u8   x  [blk, 256] s8 -> [M, 256] s32
 **QSA 稀疏 attention 的对应实现**（`qsa.cpp`，详见 §5.11）：`qsa_attn_direct_launch` 是稀疏
 prefill / decode / MTP verify 的默认 attention，f16/i8/i4 直接从 paged KV 的 `src_table`/`sel`
 读选中行；f16/i8（以及 scalar i4 HPT2 回退）写出与 gather+经典 `attn` 相同/≈1e-5 的 partials，
-A770 i4 默认走混合 s8×i4 DPAS K tile（rel≈3.8e-4，`PF_QSA_I4_DPAS=0` 回 scalar HPT2），混合
+A770 i4 默认走 32-key mixed s8×i4 DPAS K + f16 DPAS P×V（rel≈3.8e-4，`PF_QSA_I4_DPAS=0` 回 scalar HPT2），混合
 K:V 回落 compact gather；
 host selector decode 用 `fixed_count`，录制稀疏图用设备 `qsa_dyn_info` 的 `n_sel`，prefill 波次用
 `counts`，并可融合写 scratch `step_info`。其上游是 `qsa_indexer_launch` / `qsa_indexer_batch_launch`

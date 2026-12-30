@@ -370,7 +370,7 @@ Runtime tuning is via environment variables; the most useful:
 | `PF_DP4A` / `PF_GEMM_DNNL` / `PF_ATTN_XMX` / `PF_W4` / `PF_K5` / `PF_CB4` | on | compute-path switches; `0` selects the slower reference path |
 | `PF_MTP` / `PF_DFLASH_NMAX` | – / 5 | draft length overrides |
 | `PF_Q4_MTP_DRAFT` / `PF_Q4_MTP_DRAFT_FILE` | off / – | qwen4exp MTP: bind the NextN draft block / use a Q8_0 sidecar GGUF |
-| `PF_QSA_SEL_DEV_DEPTH` / `PF_QSA_TOPK_PAR` / `PF_QSA_I4_DPAS` / `PF_QSA_I4_HPT` | profile (2048 on A770) / 1 / 1 on A770 / 2 on A770 | qwen4exp: device decode-selector depth, parallel exact top-k, i4 DPAS direct path, scalar i4 fallback heads/warp |
+| `PF_QSA_SEL_DEV_DEPTH` / `PF_QSA_TOPK_PAR` / `PF_QSA_I4_DPAS` / `PF_QSA_I4_HPT` / `PF_ATTN_I4_DPAS` | profile (2048 on A770) / 1 / 1 on A770 / 2 on A770 / profile | qwen4exp: device decode-selector depth, parallel exact top-k, i4 DPAS direct + f16-PV path, scalar i4 fallback heads/warp, i4 dense-prefix DPAS |
 | `PF_PF_PROGRESS` | on | llama.cpp-style prompt-processing progress on stderr (`=0` silences) |
 | `PF_DEVICE_PROFILE` / `PF_DEVICE_INFO` / `PF_MODEL_INFO` | – | pin or dump the resolved profiles |
 | `PF_MM_URL_FETCH` / `PF_MM_URL_ALLOW_PRIVATE` | off | allow remote media URLs (the latter also private hosts) |
