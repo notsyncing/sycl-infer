@@ -10,6 +10,13 @@
 
 namespace si {
 
+// PF_QSA_PF_SEL_DEV processes per-row scores/top-k in tiles of this many
+// rows.  The score scratch is rows x pools and the score kernel's grid is
+// rows * ceil(pools/8) * 256; 8 rows keeps the tiled selector within a few
+// extra launches while bounding that scratch.  The per-layer path keeps the
+// whole chunk (R rows) instead.
+inline constexpr int kQsaSelRows = 8;
+
 struct layer_t; // model.h; only a pointer is held here
 
 // QSA runtime state: the host-side indexer cache, the deferred per-layer

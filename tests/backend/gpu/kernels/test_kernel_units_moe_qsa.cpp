@@ -1155,9 +1155,10 @@ static void test_qsa_topk_rows(queue & q) {
 
 // Direct sparse-prefill attention must produce the exact partials the existing
 // gather-into-compact-pool + classic attention produces for the same selected
-// paged rows (f16 and i8, non-identity source table, partial/ragged key counts
-// and a block boundary inside a selection).  The classic compact-pool kernel is
-// the oracle, so a match is bit-exactness of the arithmetic and the indexing.
+// paged rows (f16, i8 and i4, non-identity source table, partial/ragged key
+// counts and a block boundary inside a selection).  The classic compact-pool
+// kernel is the oracle, so a match is bit-exactness of the arithmetic and the
+// indexing.
 static void test_qsa_direct(queue & q) {
     const int nh = 4, nkv = 2, hd = 256, nsp = 4, n_rows = 2;
     const int bs = kBlockSize;
@@ -1203,19 +1204,40 @@ static void test_qsa_direct(queue & q) {
 
     auto run_dtype = [&](kv_dtype_t dt, const char * name) {
         kv_dtype_set_kv(dt, dt);
+        const bool is_i8 = dt == kv_dtype_t::i8;
+        const bool is_i4 = dt == kv_dtype_t::i4;
+        const bool has_scales = kv_dtype_has_scales(dt);
+        const char * tag = dt == kv_dtype_t::f16 ? "f16" : (is_i8 ? "i8" : "i4");
+        const size_t row_bytes = kv_dtype_row_bytes(dt, hd);
+        const size_t kv_bytes = (size_t)phys_blocks * nkv * bs * row_bytes;
         const size_t kv_elems = (size_t)phys_blocks * nkv * bs * hd;
         const size_t nq = hd / 32;
         const size_t sc_elems = (size_t)phys_blocks * nkv * bs * nq;
-        std::vector<int8_t> ki(kv_elems), vi(kv_elems);
-        std::vector<sycl::half> kh(kv_elems), vh(kv_elems);
+        std::vector<int8_t> ki(is_i8 ? kv_elems : 0), vi(is_i8 ? kv_elems : 0);
+        std::vector<uint8_t> k4(is_i4 ? kv_bytes : 0), v4(is_i4 ? kv_bytes : 0);
+        std::vector<sycl::half> kh(dt == kv_dtype_t::f16 ? kv_elems : 0);
+        std::vector<sycl::half> vh(dt == kv_dtype_t::f16 ? kv_elems : 0);
         std::vector<uint16_t> ks(sc_elems), vs(sc_elems);
-        for (size_t i = 0; i < kv_elems; i++) {
-            const float a = rnd((int)i + (int)(dt == kv_dtype_t::i8 ? 700 : 200), 1.0f);
-            const float b = rnd((int)i + (int)(dt == kv_dtype_t::i8 ? 900 : 400), 1.0f);
-            if (dt == kv_dtype_t::i8) {
+        if (is_i8) {
+            for (size_t i = 0; i < kv_elems; i++) {
+                const float a = rnd((int)i + 700, 1.0f);
+                const float b = rnd((int)i + 900, 1.0f);
                 ki[i] = (int8_t)(int)(a * 120.f);
                 vi[i] = (int8_t)(int)(b * 120.f);
-            } else {
+            }
+        } else if (is_i4) {
+            for (size_t i = 0; i < kv_bytes; i++) {
+                const int kl = (int)std::floor(rnd((int)i * 2 + 250, 1.0f) * 8.f);
+                const int kh4 = (int)std::floor(rnd((int)i * 2 + 251, 1.0f) * 8.f);
+                const int vl = (int)std::floor(rnd((int)i * 2 + 450, 1.0f) * 8.f);
+                const int vh4 = (int)std::floor(rnd((int)i * 2 + 451, 1.0f) * 8.f);
+                k4[i] = (uint8_t)((kl & 0xF) | ((kh4 & 0xF) << 4));
+                v4[i] = (uint8_t)((vl & 0xF) | ((vh4 & 0xF) << 4));
+            }
+        } else {
+            for (size_t i = 0; i < kv_elems; i++) {
+                const float a = rnd((int)i + 200, 1.0f);
+                const float b = rnd((int)i + 400, 1.0f);
                 kh[i] = sycl::half(a);
                 vh[i] = sycl::half(b);
             }
@@ -1226,9 +1248,17 @@ static void test_qsa_direct(queue & q) {
         }
         void * d_k = nullptr; void * d_v = nullptr;
         sycl::half * d_ks = nullptr, *d_vs = nullptr;
-        if (dt == kv_dtype_t::i8) {
-            int8_t * dk = dev<int8_t>(q, kv_elems), *dv = dev<int8_t>(q, kv_elems);
+        if (is_i8) {
+            int8_t * dk = dev<int8_t>(q, kv_bytes), *dv = dev<int8_t>(q, kv_bytes);
             up(q, dk, ki); up(q, dv, vi); d_k = dk; d_v = dv;
+            d_ks = dev<sycl::half>(q, sc_elems); d_vs = dev<sycl::half>(q, sc_elems);
+            q.memcpy(d_ks, ks.data(), sc_elems * 2).wait();
+            q.memcpy(d_vs, vs.data(), sc_elems * 2).wait();
+        } else if (is_i4) {
+            uint8_t * dk = dev<uint8_t>(q, kv_bytes), *dv = dev<uint8_t>(q, kv_bytes);
+            q.memcpy(dk, k4.data(), kv_bytes).wait();
+            q.memcpy(dv, v4.data(), kv_bytes).wait();
+            d_k = dk; d_v = dv;
             d_ks = dev<sycl::half>(q, sc_elems); d_vs = dev<sycl::half>(q, sc_elems);
             q.memcpy(d_ks, ks.data(), sc_elems * 2).wait();
             q.memcpy(d_vs, vs.data(), sc_elems * 2).wait();
@@ -1246,17 +1276,20 @@ static void test_qsa_direct(queue & q) {
         up(q, d_htab, htab);
         void * d_ck = nullptr, * d_cv = nullptr;
         sycl::half * d_cks = nullptr, *d_cvs = nullptr;
-        const size_t c_elems = (size_t)n_rows * cap_blocks * nkv * bs * hd;
-        if (dt == kv_dtype_t::i8) {
-            d_ck = dev<int8_t>(q, c_elems); d_cv = dev<int8_t>(q, c_elems);
+        const size_t c_bytes = (size_t)n_rows * cap_blocks * nkv * bs * row_bytes;
+        if (is_i8) {
+            d_ck = dev<int8_t>(q, c_bytes); d_cv = dev<int8_t>(q, c_bytes);
+            d_cks = dev<sycl::half>(q, (size_t)n_rows * cap_blocks * nkv * bs * nq);
+            d_cvs = dev<sycl::half>(q, (size_t)n_rows * cap_blocks * nkv * bs * nq);
+        } else if (is_i4) {
+            d_ck = dev<uint8_t>(q, c_bytes); d_cv = dev<uint8_t>(q, c_bytes);
             d_cks = dev<sycl::half>(q, (size_t)n_rows * cap_blocks * nkv * bs * nq);
             d_cvs = dev<sycl::half>(q, (size_t)n_rows * cap_blocks * nkv * bs * nq);
         } else {
-            d_ck = dev<sycl::half>(q, c_elems); d_cv = dev<sycl::half>(q, c_elems);
+            d_ck = dev<sycl::half>(q, c_bytes / 2); d_cv = dev<sycl::half>(q, c_bytes / 2);
         }
         qsa_gather_rows_launch(q, d_k, d_v, d_tab, d_sel, d_counts, row_stride, cap_blocks, n_rows, nkv, hd, bs,
-                               d_ck, d_cv, d_ks, d_vs, d_cks, d_cvs, (int)kv_dtype_row_bytes(dt, hd),
-                               (int)kv_dtype_row_bytes(dt, hd), (int)nq);
+                               d_ck, d_cv, d_ks, d_vs, d_cks, d_cvs, (int)row_bytes, (int)row_bytes, (int)nq);
         // info for the compact pool: each row's keys start at compact row r
         step_info sc{};
         sc.n_rows = n_rows;
@@ -1271,14 +1304,16 @@ static void test_qsa_direct(queue & q) {
         step_info * d_sc = dev<step_info>(q, 1);
         up(q, d_sc, {sc});
         attn_launch(q, d_q, d_q, d_ck, d_cv, d_part_ref, d_htab, nh, nkv, hd, nsp, d_sc, 1.0f / std::sqrt((float)hd),
-                    cap_blocks, n_rows, 1, nullptr, 0, dt == kv_dtype_t::i8 ? (const void *)d_cks : nullptr,
-                    dt == kv_dtype_t::i8 ? (const void *)d_cvs : nullptr, &sc);
+                    cap_blocks, n_rows, 1, nullptr, 0, has_scales ? (const void *)d_cks : nullptr,
+                    has_scales ? (const void *)d_cvs : nullptr, &sc);
         // direct attention reading the same paged rows through src_tab
         // (classic arithmetic: PF_QSA_DIRECT_V2 defaults on now, so pin the
         // exact arm explicitly for the gather+attn oracle; the A770 profile
         // defaults PF_QSA_I8_DP4A on, so pin that off for the exact oracle)
         setenv("PF_QSA_DIRECT_V2", "0", 1);
         setenv("PF_QSA_I8_DP4A", "0", 1);
+        setenv("PF_QSA_I4_HPT", "1", 1);
+        setenv("PF_QSA_I4_DPAS", "0", 1);
         const bool ok = qsa_attn_direct_launch(q, d_q, d_k, d_v, d_ks, d_vs, d_part_dir, d_tab, d_sel, d_counts,
                                                row_stride, nh, nkv, hd, nsp, n_rows, 1.0f / std::sqrt((float)hd));
         std::vector<float> ref((size_t)n_rows * nh * nsp * pstride), dir(ref.size());
@@ -1307,7 +1342,7 @@ static void test_qsa_direct(queue & q) {
                 bado = true;
             }
             char lab[64];
-            std::snprintf(lab, sizeof(lab), "qsa_attn_direct order %s", dt == kv_dtype_t::f16 ? "f16" : "i8");
+            std::snprintf(lab, sizeof(lab), "qsa_attn_direct order %s", tag);
             std::printf("%-32s %s (max|diff|=%.3g)\n", lab, bado ? "FAIL" : "OK", mxo);
             if (bado) g_fail++;
         }
@@ -1337,7 +1372,7 @@ static void test_qsa_direct(queue & q) {
                 if (d > 5e-4 * std::max(1.0, (double)std::fabs(ref[i]))) bad2 = true;
             }
             char lab[64];
-            std::snprintf(lab, sizeof(lab), "qsa_attn_direct_v2 %s", dt == kv_dtype_t::f16 ? "f16" : "i8");
+            std::snprintf(lab, sizeof(lab), "qsa_attn_direct_v2 %s", tag);
             std::printf("%-32s %s (max|diff|=%.3g rel=%.3g)\n", lab, bad2 ? "FAIL" : "OK", mx2, mrel2);
             if (bad2) g_fail++;
             if (dt == kv_dtype_t::i8) {
@@ -1370,29 +1405,99 @@ static void test_qsa_direct(queue & q) {
                 setenv("PF_QSA_I8_DP4A", "0", 1);
             }
             unsetenv("PF_QSA_DIRECT_V2");
-            const bool ok_def = qsa_attn_direct_launch(q, d_q, d_k, d_v, d_ks, d_vs, d_part_dir, d_tab, d_sel,
-                                                       d_counts, row_stride, nh, nkv, hd, nsp, n_rows,
-                                                       1.0f / std::sqrt((float)hd));
-            std::vector<float> dir3(ref.size());
-            q.memcpy(dir3.data(), d_part_dir, dir3.size() * 4).wait();
-            bool def_eq = ok_def;
+            if (!is_i4) {
+                const bool ok_def = qsa_attn_direct_launch(q, d_q, d_k, d_v, d_ks, d_vs, d_part_dir, d_tab, d_sel,
+                                                           d_counts, row_stride, nh, nkv, hd, nsp, n_rows,
+                                                           1.0f / std::sqrt((float)hd));
+                std::vector<float> dir3(ref.size());
+                q.memcpy(dir3.data(), d_part_dir, dir3.size() * 4).wait();
+                bool def_eq = ok_def;
+                for (size_t i = 0; i < ref.size(); i++) {
+                    if (dir3[i] != dir2[i]) {
+                        def_eq = false;
+                        break;
+                    }
+                }
+                char labd[64];
+                std::snprintf(labd, sizeof(labd), "qsa_attn_direct_v2 default %s", tag);
+                std::printf("%-32s %s\n", labd, def_eq ? "OK" : "FAIL");
+                if (!def_eq) g_fail++;
+            } else {
+                // i4 profile default V2 is off (classic order); unset V2 must
+                // reproduce the pinned classic direct partials exactly.
+                const bool ok_def = qsa_attn_direct_launch(q, d_q, d_k, d_v, d_ks, d_vs, d_part_dir, d_tab, d_sel,
+                                                           d_counts, row_stride, nh, nkv, hd, nsp, n_rows,
+                                                           1.0f / std::sqrt((float)hd));
+                std::vector<float> dir3(ref.size());
+                q.memcpy(dir3.data(), d_part_dir, dir3.size() * 4).wait();
+                bool def_eq = ok_def;
+                for (size_t i = 0; i < ref.size(); i++) {
+                    if (dir3[i] != dir[i]) {
+                        def_eq = false;
+                        break;
+                    }
+                }
+                char labd[64];
+                std::snprintf(labd, sizeof(labd), "qsa_attn_direct_v2 default %s", tag);
+                std::printf("%-32s %s\n", labd, def_eq ? "OK" : "FAIL");
+                if (!def_eq) g_fail++;
+            }
+            setenv("PF_QSA_DIRECT_V2", "0", 1);
+        }
+        if (is_i4) {
+            // Scalar HPT2 fallback (profile default on A770, explicit here):
+            // shared K/V unpack across two query heads; same arithmetic per
+            // head up to compiler fma contraction, near-exact vs classic.
+            setenv("PF_QSA_I4_HPT", "2", 1);
+            setenv("PF_QSA_DIRECT_V2", "0", 1);
+            const bool ok_h = qsa_attn_direct_launch(q, d_q, d_k, d_v, d_ks, d_vs, d_part_dir, d_tab, d_sel,
+                                                     d_counts, row_stride, nh, nkv, hd, nsp, n_rows,
+                                                     1.0f / std::sqrt((float)hd));
+            std::vector<float> dirh(ref.size());
+            q.memcpy(dirh.data(), d_part_dir, dirh.size() * 4).wait();
+            double mxh = 0, mrelh = 0;
+            bool badh = !ok_h;
             for (size_t i = 0; i < ref.size(); i++) {
-                if (dir3[i] != dir2[i]) {
-                    def_eq = false;
+                if (ref[i] == dirh[i]) continue;
+                if (!std::isfinite(ref[i]) || !std::isfinite(dirh[i])) {
+                    badh = true;
+                    continue;
+                }
+                const double d = std::fabs((double)ref[i] - (double)dirh[i]);
+                const double rel = d / std::max(1.0, (double)std::fabs(ref[i]));
+                mxh = std::max(mxh, d);
+                mrelh = std::max(mrelh, rel);
+                if (d > 5e-4 * std::max(1.0, (double)std::fabs(ref[i]))) badh = true;
+            }
+            char labh[64];
+            std::snprintf(labh, sizeof(labh), "qsa_attn_direct_i4_hpt2");
+            std::printf("%-32s %s (max|diff|=%.3g rel=%.3g)\n", labh, badh ? "FAIL" : "OK", mxh, mrelh);
+            if (badh) g_fail++;
+            unsetenv("PF_QSA_DIRECT_V2");
+            const bool ok_hd = qsa_attn_direct_launch(q, d_q, d_k, d_v, d_ks, d_vs, d_part_dir, d_tab, d_sel,
+                                                      d_counts, row_stride, nh, nkv, hd, nsp, n_rows,
+                                                      1.0f / std::sqrt((float)hd));
+            std::vector<float> dirhd(ref.size());
+            q.memcpy(dirhd.data(), d_part_dir, dirhd.size() * 4).wait();
+            bool hdeq = ok_hd;
+            for (size_t i = 0; i < ref.size(); i++) {
+                if (dirhd[i] != dirh[i]) {
+                    hdeq = false;
                     break;
                 }
             }
-            char labd[64];
-            std::snprintf(labd, sizeof(labd), "qsa_attn_direct_v2 default %s",
-                          dt == kv_dtype_t::f16 ? "f16" : "i8");
-            std::printf("%-32s %s\n", labd, def_eq ? "OK" : "FAIL");
-            if (!def_eq) g_fail++;
+            std::snprintf(labh, sizeof(labh), "qsa_attn_direct_i4_hpt2 default");
+            std::printf("%-32s %s\n", labh, hdeq ? "OK" : "FAIL");
+            if (!hdeq) g_fail++;
             setenv("PF_QSA_DIRECT_V2", "0", 1);
+            setenv("PF_QSA_I4_HPT", "1", 1);
         }
         // Single-row decode form: scalar key count + fill of the scratch
         // step_info, which the qwen4exp decode path uses instead of gather
         // (and its fused sinfo write).  Row 0 of the reference partials is
-        // the same slice.
+        // the same slice.  HPT1 keeps this arm exact against the oracle.
+        setenv("PF_QSA_I4_HPT", "1", 1);
+        setenv("PF_QSA_I4_DPAS", "0", 1);
         step_info * d_sd = dev<step_info>(q, 1);
         const int nsel0 = counts[0];
         const bool ok_dec = qsa_attn_direct_launch(q, d_q, d_k, d_v, d_ks, d_vs, d_part_dir, d_tab, d_sel, nullptr,
@@ -1417,14 +1522,177 @@ static void test_qsa_direct(queue & q) {
         free(d_htab, q); free(d_sc, q);
         unsetenv("PF_QSA_DIRECT_V2");
         unsetenv("PF_QSA_I8_DP4A");
+        unsetenv("PF_QSA_I4_HPT");
+        unsetenv("PF_QSA_I4_DPAS");
     };
     run_dtype(kv_dtype_t::f16, "qsa_attn_direct_launch f16");
     run_dtype(kv_dtype_t::i8, "qsa_attn_direct_launch i8");
+    run_dtype(kv_dtype_t::i4, "qsa_attn_direct_launch i4");
+    // Mixed K:V is not a direct-kernel shape; it must fall back to gather.
+    {
+        kv_dtype_set_kv(kv_dtype_t::i4, kv_dtype_t::i8);
+        const bool ok_mix = qsa_attn_direct_launch(q, d_q, d_tab, d_tab, d_tab, d_tab, d_part_dir, d_tab, d_sel,
+                                                    d_counts, row_stride, nh, nkv, hd, nsp, n_rows,
+                                                    1.0f / std::sqrt((float)hd));
+        std::printf("%-32s %s\n", "qsa_attn_direct mixed fallback", ok_mix ? "FAIL" : "OK");
+        if (ok_mix) g_fail++;
+    }
     kv_dtype_set_kv(kv_dtype_t::f16, kv_dtype_t::f16);
     free(d_q, q); free(d_sel, q); free(d_counts, q); free(d_tab, q); free(d_part_ref, q); free(d_part_dir, q);
     free(d_info, q);
 }
 
+
+// A770 i4 DPAS direct path: 8 query heads per KV head so the mixed s8 x i4
+// SG8 DPAS tile (M=8 heads, N=8 keys, K=32 scale group) is valid.  The DPAS
+// K dot uses 32-dim int8 query quantization, so the partials are near-exact
+// vs gather+classic attention (same contract as the i8 DP4A path); pin the
+// oracle tolerance rather than bit identity.
+static void test_qsa_direct_dpas(queue & q) {
+    kv_dtype_set_kv(kv_dtype_t::i4, kv_dtype_t::i4);
+    const int nh = 16, nkv = 2, hd = 256, bs = kBlockSize;
+    const int n_rows = 2, nsp = 4, row_stride = 96;
+    const int phys_blocks = 3;
+    const int max_keys = 88;
+    const int cap_blocks = (max_keys + bs - 1) / bs;
+    std::vector<int32_t> src_tab{2, 0, 1};
+    std::vector<int32_t> sel((size_t)n_rows * row_stride, 0), counts(n_rows);
+    {
+        int n = 0;
+        for (int k = 0; k < max_keys; k++) sel[(size_t)0 * row_stride + n++] = k;
+        counts[0] = n;
+        n = 0;
+        for (int k = 5; k < 91 && n < 70; k += 2) sel[(size_t)1 * row_stride + n++] = k;
+        counts[1] = n;
+    }
+    const int qstride = nh * 2 * hd, pstride = 2 + hd;
+    std::vector<float> hq((size_t)n_rows * qstride);
+    for (size_t i = 0; i < hq.size(); i++) hq[i] = rnd((int)i + 3100) * 0.5f;
+    const size_t row_bytes = kv_dtype_row_bytes(kv_dtype_t::i4, hd);
+    const size_t kv_bytes = (size_t)phys_blocks * nkv * bs * row_bytes;
+    const size_t nq = hd / 32;
+    const size_t sc_elems = (size_t)phys_blocks * nkv * bs * nq;
+    std::vector<uint8_t> k4(kv_bytes), v4(kv_bytes);
+    for (size_t i = 0; i < kv_bytes; i++) {
+        const int kl = (int)std::floor(rnd((int)i * 2 + 3250, 1.0f) * 8.f);
+        const int kh = (int)std::floor(rnd((int)i * 2 + 3251, 1.0f) * 8.f);
+        const int vl = (int)std::floor(rnd((int)i * 2 + 3450, 1.0f) * 8.f);
+        const int vh = (int)std::floor(rnd((int)i * 2 + 3451, 1.0f) * 8.f);
+        k4[i] = (uint8_t)((kl & 0xF) | ((kh & 0xF) << 4));
+        v4[i] = (uint8_t)((vl & 0xF) | ((vh & 0xF) << 4));
+    }
+    std::vector<sycl::half> hks(sc_elems), hvs(sc_elems);
+    for (size_t i = 0; i < sc_elems; i++) {
+        uint16_t ha = ggml_float_to_half(0.01f + std::fabs(rnd((int)i + 3600)) * 0.002f);
+        uint16_t hb = ggml_float_to_half(0.01f + std::fabs(rnd((int)i + 3700)) * 0.002f);
+        __builtin_memcpy(&hks[i], &ha, 2);
+        __builtin_memcpy(&hvs[i], &hb, 2);
+    }
+    float * d_q = dev<float>(q, hq.size());
+    up(q, d_q, hq);
+    uint8_t * d_k = dev<uint8_t>(q, kv_bytes), *d_v = dev<uint8_t>(q, kv_bytes);
+    up(q, d_k, k4);
+    up(q, d_v, v4);
+    sycl::half * d_ks = dev<sycl::half>(q, sc_elems), *d_vs = dev<sycl::half>(q, sc_elems);
+    up(q, d_ks, hks);
+    up(q, d_vs, hvs);
+    int32_t * d_sel = dev<int32_t>(q, sel.size()), *d_counts = dev<int32_t>(q, counts.size());
+    int32_t * d_tab = dev<int32_t>(q, src_tab.size());
+    up(q, d_sel, sel); up(q, d_counts, counts); up(q, d_tab, src_tab);
+    float * d_ref = dev<float>(q, (size_t)n_rows * nh * nsp * pstride);
+    float * d_dir = dev<float>(q, (size_t)n_rows * nh * nsp * pstride);
+
+    // gather+classic attention oracle over the same selected rows
+    std::vector<int32_t> htab((size_t)n_rows * cap_blocks);
+    for (size_t i = 0; i < htab.size(); i++) htab[i] = (int32_t)i;
+    int32_t * d_htab = dev<int32_t>(q, htab.size());
+    up(q, d_htab, htab);
+    const size_t c_bytes = (size_t)n_rows * cap_blocks * nkv * bs * row_bytes;
+    const size_t c_sc = (size_t)n_rows * cap_blocks * nkv * bs * nq;
+    uint8_t * d_ck = dev<uint8_t>(q, c_bytes), *d_cv = dev<uint8_t>(q, c_bytes);
+    sycl::half * d_cks = dev<sycl::half>(q, c_sc), *d_cvs = dev<sycl::half>(q, c_sc);
+    qsa_gather_rows_launch(q, d_k, d_v, d_tab, d_sel, d_counts, row_stride, cap_blocks, n_rows, nkv, hd, bs,
+                           d_ck, d_cv, d_ks, d_vs, d_cks, d_cvs, (int)row_bytes, (int)row_bytes, (int)nq);
+    step_info sc{};
+    sc.n_rows = n_rows;
+    sc.tpb = 1;
+    sc.n_real = 1;
+    for (int r = 0; r < n_rows; r++) {
+        sc.n_real_row[r] = 1;
+        sc.active[r] = 1;
+        sc.pos[r] = counts[(size_t)r] - 1;
+        sc.slot[r] = r;
+    }
+    step_info * d_sc = dev<step_info>(q, 1);
+    up(q, d_sc, {sc});
+    attn_launch(q, d_q, d_q, d_ck, d_cv, d_ref, d_htab, nh, nkv, hd, nsp, d_sc, 1.0f / std::sqrt((float)hd),
+                cap_blocks, n_rows, 1, nullptr, 0, (const void *)d_cks, (const void *)d_cvs, &sc);
+
+    setenv("PF_QSA_I4_DPAS", "1", 1);
+    const bool ok = qsa_attn_direct_launch(q, d_q, d_k, d_v, d_ks, d_vs, d_dir, d_tab, d_sel, d_counts,
+                                           row_stride, nh, nkv, hd, nsp, n_rows, 1.0f / std::sqrt((float)hd));
+    const size_t n = (size_t)n_rows * nh * nsp * pstride;
+    std::vector<float> ref(n), dir(n);
+    q.memcpy(ref.data(), d_ref, n * 4).wait();
+    q.memcpy(dir.data(), d_dir, n * 4).wait();
+    double mx = 0, mrel = 0;
+    bool bad = !ok;
+    for (size_t i = 0; i < n; i++) {
+        if (ref[i] == dir[i]) continue;
+        if (!std::isfinite(ref[i]) || !std::isfinite(dir[i])) {
+            bad = true;
+            continue;
+        }
+        const double d = std::fabs((double)ref[i] - (double)dir[i]);
+        const double rel = d / std::max(1.0, (double)std::fabs(ref[i]));
+        mx = std::max(mx, d);
+        mrel = std::max(mrel, rel);
+        if (d > 1e-2 * std::max(1.0, (double)std::fabs(ref[i]))) bad = true;
+    }
+    std::printf("%-32s %s (max|diff|=%.3g rel=%.3g)\n", "qsa_attn_direct_i4_dpas", bad ? "FAIL" : "OK", mx,
+                mrel);
+    if (bad) g_fail++;
+
+    // decode form via device dyn geometry + inline step_info write
+    qsa_dyn_info hdyn{};
+    hdyn.n_sel = counts[0];
+    qsa_dyn_info * d_dyn = dev<qsa_dyn_info>(q, 1);
+    up(q, d_dyn, {hdyn});
+    step_info * d_sd = dev<step_info>(q, 1);
+    const bool ok_dec = qsa_attn_direct_launch(q, d_q, d_k, d_v, d_ks, d_vs, d_dir, d_tab, d_sel, nullptr,
+                                               row_stride, nh, nkv, hd, nsp, 1, 1.0f / std::sqrt((float)hd),
+                                               d_dyn, d_sd, 0);
+    step_info sd{};
+    q.memcpy(&sd, d_sd, sizeof(sd)).wait();
+    const size_t dec_n = (size_t)nh * nsp * pstride;
+    std::vector<float> dec(dec_n);
+    q.memcpy(dec.data(), d_dir, dec_n * 4).wait();
+    double mxd = 0, mreld = 0;
+    bool badd = !ok_dec;
+    for (size_t i = 0; i < dec_n; i++) {
+        if (ref[i] == dec[i]) continue;
+        if (!std::isfinite(ref[i]) || !std::isfinite(dec[i])) {
+            badd = true;
+            continue;
+        }
+        const double d = std::fabs((double)ref[i] - (double)dec[i]);
+        const double rel = d / std::max(1.0, (double)std::fabs(ref[i]));
+        mxd = std::max(mxd, d);
+        mreld = std::max(mreld, rel);
+        if (d > 1e-2 * std::max(1.0, (double)std::fabs(ref[i]))) badd = true;
+    }
+    const bool info_ok = sd.n_rows == 1 && sd.tpb == 1 && sd.n_real == 1 && sd.n_real_row[0] == 1
+                         && sd.active[0] == 1 && sd.pos[0] == counts[0] - 1 && sd.slot[0] == 0;
+    std::printf("%-32s %s (max|diff|=%.3g rel=%.3g info=%d)\n", "qsa_attn_direct_i4_dpas decode",
+                (badd || !info_ok) ? "FAIL" : "OK", mxd, mreld, (int)info_ok);
+    if (badd || !info_ok) g_fail++;
+    unsetenv("PF_QSA_I4_DPAS");
+    kv_dtype_set_kv(kv_dtype_t::f16, kv_dtype_t::f16);
+    free(d_q, q); free(d_k, q); free(d_v, q); free(d_ks, q); free(d_vs, q);
+    free(d_sel, q); free(d_counts, q); free(d_tab, q); free(d_ref, q); free(d_dir, q);
+    free(d_htab, q); free(d_ck, q); free(d_cv, q); free(d_cks, q); free(d_cvs, q);
+    free(d_sc, q); free(d_dyn, q); free(d_sd, q);
+}
 
 static void qsa_dyn_set(queue & q, qsa_dyn_info * dy, int pos, int kp, int n_top_max) {
     qsa_dyn_info h{};
@@ -1658,6 +1926,7 @@ int main() {
         test_mtp(q);
         test_qsa(q);
         test_qsa_direct(q);
+        test_qsa_direct_dpas(q);
         test_qsa_dyn(q);
         test_qsa_topk_par(q);
         test_qsa_indexer(q);

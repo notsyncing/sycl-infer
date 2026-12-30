@@ -55,16 +55,6 @@ namespace si {
 
 namespace {
 
-// PF_QSA_PF_SEL_DEV processes the per-row score/top-k in tiles of this many
-// rows.  Two constraints set it: the score scratch is rows x pools, and the
-// score kernel's grid is rows * ceil(pools/8) * 256 - at 128k (32k pools) a
-// 128-row tile is exactly 2^27 work-items, which the Level Zero backend
-// rejects with UR_RESULT_ERROR_OUT_OF_DEVICE_MEMORY at the final chunk.  16
-// rows is 2^24 and 2 MB of scratch at the largest pool.
-// 8 rows: d.r_scores is rows x n_pool x 4 B; at 1M that is 8 MiB/card less
-// than 16 while keeping the tiled selector within a few extra launches.
-constexpr int kQsaSelRows = 8;
-
 double qsa_now_ms() {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
@@ -708,7 +698,8 @@ void engine::qsa_devattn_run_dev(int a, int dev, int slot, int pos, int nsel, co
     compute_backend & cbe = multi_dev ? *backends_[(size_t)dev] : *be;
     const bool direct_ok = si::env::i32("PF_QSA_DIRECT", 1) != 0 && hd == 256
                            && kv_k_dtype() == kv_v_dtype()
-                           && (kv_k_dtype() == kv_dtype_t::f16 || kv_k_dtype() == kv_dtype_t::i8);
+                           && (kv_k_dtype() == kv_dtype_t::f16 || kv_k_dtype() == kv_dtype_t::i8
+                               || kv_k_dtype() == kv_dtype_t::i4);
     if (direct_ok
         && qsa_attn_direct_launch(q, qbuf, kp, vp, ksc, vsc, part, src_tab, d.dsel, nullptr, d.cap_keys, nh, nkv, hd,
                                   nsp, 1, hp.attn_scale, dy, x.sinfo, nsel)) {
@@ -1243,7 +1234,7 @@ void engine::qsa_devattn_ensure(int dev) {
     sycl::queue & q = dev_queue(dev);
     // The compact-pool buffers (d.ck/d.cv/cks/cvs) are allocated lazily by
     // qsa_compact_ensure() only when a caller actually takes the gather path
-    // (direct sparse attention covers the shipped f16/i8 path for both decode
+    // (direct sparse attention covers the shipped f16/i8/i4 path for both decode
     // and prefill, so the compact pool is dead device scratch there).
     // The staged selector/attention is tiled at kQsaSelRows rows (one tile of
     // ids live); the per-layer path runs the whole chunk at once, as e757018.
@@ -1292,8 +1283,8 @@ void engine::qsa_devattn_ensure(int dev) {
 
 // Allocate the compact gather pool on first use.  The direct sparse-attention
 // path reads the paged KV rows through the block table and never needs it; on
-// the shipped f16/i8 models it is only reached for i4/mixed-KV or when
-// PF_QSA_DIRECT=0 requests the gather fallback.
+// the shipped equal-KV models it is only reached for mixed-KV/unsupported types
+// or when PF_QSA_DIRECT=0 requests the gather fallback.
 void engine::qsa_compact_ensure(int dev) {
     qsa_devattn_ensure(dev);
     const hparams & hp = m.hp;
@@ -1430,7 +1421,8 @@ void engine::qsa_devattn_run(int a, int dev, int slot, int pos, const std::vecto
     compute_backend & cbe = multi_dev ? *backends_[(size_t)dev] : *be;
     const bool direct_ok = si::env::i32("PF_QSA_DIRECT", 1) != 0 && hd == 256
                            && kv_k_dtype() == kv_v_dtype()
-                           && (kv_k_dtype() == kv_dtype_t::f16 || kv_k_dtype() == kv_dtype_t::i8);
+                           && (kv_k_dtype() == kv_dtype_t::f16 || kv_k_dtype() == kv_dtype_t::i8
+                               || kv_k_dtype() == kv_dtype_t::i4);
     if (direct_ok
         && qsa_attn_direct_launch(q, qbuf, kp, vp, ksc, vsc, part, src_tab, d.dsel, nullptr, nsel, nh, nkv, hd, nsp,
                                   1, hp.attn_scale, nullptr, x.sinfo, nsel)) {
@@ -1577,7 +1569,8 @@ void engine::qsa_devattn_prefill_run(int a, int dev, int n_tok, int slot, const 
     const int nsp = (nsp_env > 0 && nsp_env <= nsp_max) ? nsp_env : nsp_fit;
     const bool direct_ok = si::env::i32("PF_QSA_DIRECT", 1) != 0 && hd == 256
                            && kv_k_dtype() == kv_v_dtype()
-                           && (kv_k_dtype() == kv_dtype_t::f16 || kv_k_dtype() == kv_dtype_t::i8);
+                           && (kv_k_dtype() == kv_dtype_t::f16 || kv_k_dtype() == kv_dtype_t::i8
+                               || kv_k_dtype() == kv_dtype_t::i4);
     for (int w = 0; w < n_tok; w += W) {
         const int T = std::min(W, n_tok - w);
         qsa_sinfo_multi_launch(q, x.sinfo, d.dcounts + w, T);
@@ -1653,7 +1646,8 @@ void engine::qsa_devattn_prefill_run_dev(int a, int dev, int n_tok, int slot, co
     int nsp = (nsp_env > 0 && nsp_env <= nsp_max) ? nsp_env : nsp_fit;
     const bool direct_ok = si::env::i32("PF_QSA_DIRECT", 1) != 0 && hd == 256
                            && kv_k_dtype() == kv_v_dtype()
-                           && (kv_k_dtype() == kv_dtype_t::f16 || kv_k_dtype() == kv_dtype_t::i8);
+                           && (kv_k_dtype() == kv_dtype_t::f16 || kv_k_dtype() == kv_dtype_t::i8
+                               || kv_k_dtype() == kv_dtype_t::i4);
     // MTP verify has only 2..9 rows.  The dense-masked XMX-f16 path loops the
     // whole context in 1024-key blocks with a DPAS GEMM + softmax + DPAS PV
     // per block, so it pays the fixed per-block launch/epilogue cost for a
@@ -1700,7 +1694,8 @@ void engine::qsa_devattn_prefill_run_dev(int a, int dev, int n_tok, int slot, co
     // on the kQsaSelRows path.
     const bool flat_req = si::env::i32("PF_QSA_FLAT", 1) != 0;
     const bool flat_ok = flat_req && direct_ok && !q4x_.qsa.pf_staged && nsp <= 256 && (nh % nkv) == 0
-                         && (kv_k_dtype() == kv_dtype_t::f16 || (ksc != nullptr && vsc != nullptr));
+                         && (kv_k_dtype() == kv_dtype_t::f16
+                             || (kv_dtype_has_scales(kv_k_dtype()) && ksc != nullptr && vsc != nullptr));
     // Flat prefill waves: cap the split count at 4 on cards with a measured
     // QSA split count so a long-context wave covers up to
     // pdec_rows*dec_splits/4 rows (480 on the A770, 4x the legacy 60-row wave)
@@ -1711,6 +1706,14 @@ void engine::qsa_devattn_prefill_run_dev(int a, int dev, int n_tok, int slot, co
     if (flat_ok && !(nsp_env > 0 && nsp_env <= nsp_max) && nsp > 4 && !vfy_direct
         && si::dev::for_queue(q).attn.qsa_dec_nsp > 0) {
         nsp = 4;
+        // The i4 DPAS kernel is launch/occupancy bound rather than partial
+        // combine bound: 320-row A/B on A770 measured 3.139 ms at nsp=8 vs
+        // 3.211 ms at nsp=4 (3.345 vs 3.365 ms with flat combine).  Keep the
+        // classic 4-split cap for f16/i8 and when DPAS is switched off.
+        if (kv_k_dtype() == kv_dtype_t::i4
+            && si::dev::profile_flag(q, "PF_QSA_I4_DPAS", si::dev::for_queue(q).attn.qsa_i4_dpas != 0) != 0) {
+            nsp = 8;
+        }
     }
     if (vfy_direct) {
         const int vn = si::env::i32("PF_QSA_VFY_NSP", 0);
@@ -2491,10 +2494,9 @@ bool engine::qsa_attention(int a, const layer_t & L, int dev, int n_tok, const s
     //  * one token (decode): row 0 of the compact pool;
     //  * a prefill chunk (n_tok > 1): `cap_wave` rows per wave, and every row
     //    must name the same slot because the compact table is per sequence.
-    // Dense forwards, CPU, a non-f16/i8 KV type and a mixed-slot chunk keep the
-    // Stage 1 host path, including the mirror update.  Decode stays f16-only
-    // (`dev_path`); only the prefill wave (`dev_pf`) accepts i8, because 128k
-    // cannot run f16 at all and the compact gather now carries the i8 scales.
+    // Dense forwards, CPU, an unsupported KV type and a mixed-slot chunk keep
+    // the Stage 1 host path, including the mirror update.  The device paths
+    // accept every supported KV tier (f16/i8/i4) with matching K/V dtypes.
     const kv_dtype_t dkd = kv_k_dtype(), dvd = kv_v_dtype();
     const bool devkv = dkd == dvd && (dkd == kv_dtype_t::f16 || dkd == kv_dtype_t::i8 || dkd == kv_dtype_t::i4);
     const bool dev_path = q4x_.qsa.devattn && need && n_tok == 1 && !is_cpu(dev) && devkv

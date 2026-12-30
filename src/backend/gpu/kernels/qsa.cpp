@@ -2,8 +2,8 @@
 //
 // The selector stays on the host.  These two kernels only bridge to the
 // existing paged-attention kernels:
-//   * qsa_gather_launch copies the selected key rows out of the paged f16 K/V
-//     pool into a compact pool laid out exactly like the paged one
+//   * qsa_gather_launch copies the selected key rows out of the paged K/V pool
+//     into a compact pool laid out exactly like the paged one
 //     ([block][kv head][kBlockSize token][head_dim]), so `attn` can read it
 //     with a sequential block table;
 //   * qsa_sinfo_launch writes the scratch step_info that makes that compact
@@ -12,6 +12,11 @@
 //     before the previous attention kernel had read it.
 #include <cassert>
 #include <climits>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <memory>
+#include <mutex>
 #include <type_traits>
 
 #include <algorithm>
@@ -20,7 +25,13 @@
 #include "kernel_utils.h"
 #include "device/device_profile.h"
 #include "common/env.h"
+#include "qsa_i4_dpas_zebin.h"
 #include <sycl/ext/oneapi/bfloat16.hpp>
+#ifdef SI_HAVE_DPAS_OCL
+#include <sycl/ext/oneapi/backend/level_zero.hpp>
+#include <sycl/ext/oneapi/experimental/raw_kernel_arg.hpp>
+#include <level_zero/ze_api.h>
+#endif
 
 namespace si {
 
@@ -147,17 +158,21 @@ void qsa_gather_rows_launch(queue & q, const void * kpool, const void * vpool, c
 
 // Direct sparse-prefill attention: read the selected paged KV rows through
 // `src_table` instead of copying them into the compact pool first.  The
-// arithmetic is the classic vectorized kernel's, key for key in split order, so
-// the partials match gather + attn bit for bit.  `counts[r]` is the number of
+// scalar arithmetic is the classic vectorized kernel's, key for key in split
+// order, so f16/i8 (and the classic scalar i4 arm) partials match gather + attn
+// bit for bit; the A770 i4 mixed-DPAS K path is near-exact (32-dim int8 query
+// quantization, rel ~3.8e-4 against classic) and falls back to scalar HPT2
+// when disabled or outside the 8-head/KV geometry.  `counts[r]` is the number of
 // selected keys for row r and `sel[r]` names their sequence positions.
 namespace {
 
-// PF_QSA_DIRECT_V2 (default off): sparse direct attention with the classic
-// d0/d1 dot/scale layout (identical dot association and i8 scale pair) and
-// only the softmax changed — hardware exp (sycl::native::exp, first-key -inf
-// guarded, clamped at -87) and a single-fma new-max rescale.  Compiled as a
-// separate kernel so the default path stays the exact classic arithmetic and
-// carries no extra branches/registers (an earlier single kernel with runtime
+// PF_QSA_DIRECT_V2 (env override; f16/i8 profile default on, scalar i4 profile
+// default off): sparse direct attention with the classic d0/d1 dot/scale layout
+// (identical dot association and i8 scale pair) and only the softmax changed —
+// hardware exp (sycl::native::exp, first-key -inf guarded, clamped at -87) and
+// a single-fma new-max rescale.  Compiled as a separate kernel so the classic
+// path stays the exact arithmetic and carries no extra branches/registers (an
+// earlier single kernel with runtime
 // mode branches cost ~100 ms/chunk on the sparse prefill shape).
 template <typename KV, bool V2, bool QDP4A = false>
 static void qsa_direct_impl(queue & q, const float * qbuf, const KV * kp_base, const KV * vp_base,
@@ -166,8 +181,9 @@ static void qsa_direct_impl(queue & q, const float * qbuf, const KV * kp_base, c
                             const qsa_dyn_info * dyn, int fixed_count, int row_stride, int n_head, int n_head_kv,
                             int head_dim, int n_splits, int n_rows, float scale, step_info * info, bool order) {
     constexpr int HD = 256;
-    constexpr bool SC = std::is_same_v<KV, int8_t>;
-    constexpr bool QD = QDP4A && SC;
+    constexpr bool I4 = std::is_same_v<KV, uint8_t>;
+    constexpr bool SC = std::is_same_v<KV, int8_t> || I4;
+    constexpr bool QD = QDP4A && std::is_same_v<KV, int8_t>;
     const int qstride = n_head * 2 * head_dim;
     const int pstride = 2 + head_dim;
     const int total_warps = n_rows * n_head * n_splits;
@@ -262,8 +278,14 @@ static void qsa_direct_impl(queue & q, const float * qbuf, const KV * kp_base, c
                            const size_t unit = (size_t)kb * n_head_kv + kvh;
                            const KV * kp = kd::kv_row_data(kp_base, unit, ko, head_dim);
                            const KV * vp = kd::kv_row_data(vp_base, unit, ko, head_dim);
-                           const sycl::float4 va = kd::kv_ld4(vp + d0);
-                           const sycl::float4 vb = kd::kv_ld4(vp + d1);
+                           sycl::float4 va, vb;
+                           if constexpr (I4) {
+                               va = kd::i4_ld4(vp, d0);
+                               vb = kd::i4_ld4(vp, d1);
+                           } else {
+                               va = kd::kv_ld4(vp + d0);
+                               vb = kd::kv_ld4(vp + d1);
+                           }
                            float dot;
                            float vsA = 1.f, vsB = 1.f;
                            if constexpr (SC) {
@@ -279,6 +301,10 @@ static void qsa_direct_impl(queue & q, const float * qbuf, const KV * kp_base, c
                                    __builtin_memcpy(&ku1, kp + d1, sizeof(ku1));
                                    dot = (float)dp4a_s8s8((int32_t)q8a, (int32_t)ku0, 0) * (qsa * sA)
                                          + (float)dp4a_s8s8((int32_t)q8b, (int32_t)ku1, 0) * (qsb * sB);
+                               } else if constexpr (I4) {
+                                   const sycl::float4 ka = kd::i4_ld4(kp, d0);
+                                   const sycl::float4 kb4 = kd::i4_ld4(kp, d1);
+                                   dot = kd::dot4(qa, ka) * sA + kd::dot4(qb, kb4) * sB;
                                } else {
                                    const sycl::float4 ka = kd::kv_ld4(kp + d0);
                                    const sycl::float4 kb4 = kd::kv_ld4(kp + d1);
@@ -341,6 +367,306 @@ static void qsa_direct_impl(queue & q, const float * qbuf, const KV * kp_base, c
     q.parallel_for(nd_range<1>((size_t)total_warps * 32, 32), si::grf_kernel_sg32<decltype(kfn)>{kfn});
 }
 
+// i4-specialised direct attention.  HPT query heads that share one KV head are
+// processed together by one warp: the packed K/V nibbles and their per-32 f16
+// scales are loaded and unpacked once per key and reused across the HPT heads
+// (the 16 query / 2 KV geometry has 8 heads per KV head).  This is the scalar
+// fallback for the A770 mixed s8 x i4 DPAS kernel and the primary path on
+// profiles without DPAS; the per-head arithmetic/order stays the classic
+// kernel's up to the compiler's fma contraction.
+#ifdef SI_HAVE_DPAS_OCL
+struct qsa_dpas_slot {
+    ze_module_handle_t mod = nullptr;
+    ze_kernel_handle_t zk = nullptr;
+    std::unique_ptr<sycl::kernel> sk;
+    bool tried = false;
+    bool ok = false;
+};
+
+std::mutex & qsa_dpas_mu() {
+    static std::mutex m;
+    return m;
+}
+
+std::map<const queue *, std::unique_ptr<qsa_dpas_slot>> & qsa_dpas_reg() {
+    static std::map<const queue *, std::unique_ptr<qsa_dpas_slot>> r;
+    return r;
+}
+
+bool load_qsa_dpas(queue & q, qsa_dpas_slot & s) {
+    if (s.tried) return s.ok;
+    s.tried = true;
+    if (qsa_i4_dpas_zebin::kZebinSize == 0) return false;
+    try {
+        ze_context_handle_t zctx =
+                sycl::get_native<sycl::backend::ext_oneapi_level_zero>(q.get_context());
+        ze_device_handle_t zdev =
+                sycl::get_native<sycl::backend::ext_oneapi_level_zero>(q.get_device());
+        ze_module_desc_t md{};
+        md.stype = ZE_STRUCTURE_TYPE_MODULE_DESC;
+        md.format = ZE_MODULE_FORMAT_NATIVE;
+        md.inputSize = qsa_i4_dpas_zebin::kZebinSize;
+        md.pInputModule = qsa_i4_dpas_zebin::kZebin;
+        if (zeModuleCreate(zctx, zdev, &md, &s.mod, nullptr) != ZE_RESULT_SUCCESS) return false;
+        ze_kernel_desc_t kd{};
+        kd.stype = ZE_STRUCTURE_TYPE_KERNEL_DESC;
+        kd.pKernelName = "qsa_i4_dpas";
+        if (zeKernelCreate(s.mod, &kd, &s.zk) != ZE_RESULT_SUCCESS) {
+            zeModuleDestroy(s.mod);
+            s.mod = nullptr;
+            return false;
+        }
+        zeKernelSetGroupSize(s.zk, 32, 1, 1);
+        auto kb = sycl::make_kernel_bundle<sycl::backend::ext_oneapi_level_zero,
+                                           sycl::bundle_state::executable>(
+                sycl::backend_input_t<sycl::backend::ext_oneapi_level_zero,
+                                      sycl::kernel_bundle<sycl::bundle_state::executable>>{
+                        s.mod, sycl::ext::oneapi::level_zero::ownership::keep},
+                q.get_context());
+        auto sk = sycl::make_kernel<sycl::backend::ext_oneapi_level_zero>(
+                sycl::backend_input_t<sycl::backend::ext_oneapi_level_zero, sycl::kernel>{
+                        kb, s.zk, sycl::ext::oneapi::level_zero::ownership::keep},
+                q.get_context());
+        s.sk = std::make_unique<sycl::kernel>(std::move(sk));
+        s.ok = true;
+    } catch (...) {
+        s.ok = false;
+    }
+    return s.ok;
+}
+
+qsa_dpas_slot * qsa_dpas_state(queue & q) {
+    std::lock_guard<std::mutex> lk(qsa_dpas_mu());
+    auto it = qsa_dpas_reg().find(&q);
+    if (it != qsa_dpas_reg().end()) return it->second->ok ? it->second.get() : nullptr;
+    auto st = std::make_unique<qsa_dpas_slot>();
+    if (std::strcmp(si::dev::for_queue(q).key, "arc_a770") != 0
+        || q.get_device().get_backend() != sycl::backend::ext_oneapi_level_zero || !load_qsa_dpas(q, *st)) {
+        qsa_dpas_reg().emplace(&q, std::move(st));
+        return nullptr;
+    }
+    auto * raw = st.get();
+    qsa_dpas_reg().emplace(&q, std::move(st));
+    return raw;
+}
+#endif
+
+static bool qsa_i4_dpas_launch(queue & q, const float * qbuf, const uint8_t * kp, const uint8_t * vp,
+                               const sycl::half * ksc, const sycl::half * vsc, float * partials,
+                               const int32_t * src_table, const int32_t * sel, const int32_t * counts,
+                               const qsa_dyn_info * dyn, int fixed_count, int row_stride, int n_head,
+                               int n_head_kv, int head_dim, int n_splits, int n_rows, float scale,
+                               step_info * info) {
+#ifdef SI_HAVE_DPAS_OCL
+    qsa_dpas_slot * st = qsa_dpas_state(q);
+    if (!st || n_rows <= 0 || n_splits <= 0 || n_head_kv <= 0 || n_head != 8 * n_head_kv) return false;
+    const int total_tasks = n_rows * n_head_kv * n_splits;
+    if (total_tasks <= 0) return false;
+    void * p_q = (void *)qbuf;
+    void * p_k = (void *)kp;
+    void * p_v = (void *)vp;
+    void * p_ks = (void *)ksc;
+    void * p_vs = (void *)vsc;
+    void * p_part = (void *)partials;
+    void * p_tab = (void *)src_table;
+    void * p_sel = (void *)sel;
+    void * p_cnt = (void *)counts;
+    const int32_t * dyn_nsel = dyn != nullptr ? reinterpret_cast<const int32_t *>(dyn) + 4 : nullptr;
+    void * p_dyn = (void *)dyn_nsel;
+    void * p_info = (void *)info;
+    const sycl::kernel & sk = *st->sk;
+    q.submit([&](sycl::handler & h) {
+        int idx = 0;
+        auto reg = [&](const void * p, size_t sz) {
+            h.set_arg(idx++, sycl::ext::oneapi::experimental::raw_kernel_arg(p, sz));
+        };
+        reg(&p_q, sizeof(p_q));
+        reg(&p_k, sizeof(p_k));
+        reg(&p_v, sizeof(p_v));
+        reg(&p_ks, sizeof(p_ks));
+        reg(&p_vs, sizeof(p_vs));
+        reg(&p_part, sizeof(p_part));
+        reg(&p_tab, sizeof(p_tab));
+        reg(&p_sel, sizeof(p_sel));
+        reg(&p_cnt, sizeof(p_cnt));
+        reg(&row_stride, sizeof(row_stride));
+        reg(&n_head, sizeof(n_head));
+        reg(&n_head_kv, sizeof(n_head_kv));
+        reg(&head_dim, sizeof(head_dim));
+        reg(&n_splits, sizeof(n_splits));
+        reg(&n_rows, sizeof(n_rows));
+        reg(&fixed_count, sizeof(fixed_count));
+        reg(&scale, sizeof(scale));
+        reg(&p_dyn, sizeof(p_dyn));
+        reg(&p_info, sizeof(p_info));
+        h.parallel_for(sycl::nd_range<1>((size_t)total_tasks * 32, 32), sk);
+    });
+    return true;
+#else
+    (void)q; (void)qbuf; (void)kp; (void)vp; (void)ksc; (void)vsc; (void)partials; (void)src_table; (void)sel;
+    (void)counts; (void)dyn; (void)fixed_count; (void)row_stride; (void)n_head; (void)n_head_kv; (void)head_dim;
+    (void)n_splits; (void)n_rows; (void)scale; (void)info;
+    return false;
+#endif
+}
+
+template <int HPT, bool V2>
+static void qsa_direct_i4_impl(queue & q, const float * qbuf, const uint8_t * kp_base, const uint8_t * vp_base,
+                               const sycl::half * ksc_base, const sycl::half * vsc_base, float * partials,
+                               const int32_t * src_table, const int32_t * sel, const int32_t * counts,
+                               const qsa_dyn_info * dyn, int fixed_count, int row_stride, int n_head,
+                               int n_head_kv, int head_dim, int n_splits, int n_rows, float scale,
+                               step_info * info, bool order) {
+    constexpr int HD = 256;
+    const int qstride = n_head * 2 * head_dim;
+    const int pstride = 2 + head_dim;
+    const int hpg_global = (n_head_kv > 0 && n_head % n_head_kv == 0) ? n_head / n_head_kv : 0;
+    const int per_r = (n_head / HPT) * n_splits;
+    const size_t total_warps = (size_t)n_rows * (size_t)per_r;
+    auto kfn = [=](nd_item<1> it) {
+        const int lw = (int)it.get_group(0);
+        const int r = lw / per_r;
+        const int rem0 = lw % per_r;
+        int hg, s;
+        if (order && hpg_global > 0) {
+            const int hgpk = hpg_global / HPT;
+            const int hgl = rem0 % hgpk;
+            const int tmp = rem0 / hgpk;
+            s = tmp % n_splits;
+            const int kvh_o = tmp / n_splits;
+            hg = kvh_o * hgpk + hgl;
+        } else {
+            hg = rem0 / n_splits;
+            s = rem0 % n_splits;
+        }
+        const int h0 = hg * HPT;
+        const int kvh = (h0 * n_head_kv) / n_head;
+        const int lane = (int)it.get_local_id(0);
+        const sub_group sgg = it.get_sub_group();
+        const int n_kv = dyn != nullptr ? dyn->n_sel : (counts != nullptr ? counts[r] : fixed_count);
+        if (info != nullptr && r == 0 && h0 == 0 && s == 0 && lane == 0) {
+            info->n_rows = 1;
+            info->tpb = 1;
+            info->n_real = 1;
+            info->n_real_row[0] = 1;
+            info->active[0] = 1;
+            info->pos[0] = n_kv - 1;
+            info->slot[0] = 0;
+        }
+        const int chunk = (n_kv + n_splits - 1) / n_splits;
+        const int t0 = s * chunk;
+        const int t1 = sycl::min(t0 + chunk, n_kv);
+        if (t0 >= t1) {
+#pragma unroll
+            for (int hj = 0; hj < HPT; hj++) {
+                float * part = partials + (((size_t)r * n_head + (size_t)(h0 + hj)) * n_splits + (size_t)s) * pstride;
+                if (lane == 0) {
+                    part[0] = -INFINITY;
+                    part[1] = 0.f;
+                }
+#pragma unroll
+                for (int i = 0; i < HD / 32; i++) {
+                    part[2 + lane + 32 * i] = 0.f;
+                }
+            }
+            return;
+        }
+        const int d0 = lane * 4;
+        const int d1 = d0 + HD / 2;
+        sycl::float4 qa[HPT], qb[HPT];
+#pragma unroll
+        for (int hj = 0; hj < HPT; hj++) {
+            const float * qh = qbuf + (size_t)r * qstride + (size_t)(h0 + hj) * 2 * head_dim;
+            qa[hj] = *reinterpret_cast<const sycl::float4 *>(qh + d0);
+            qb[hj] = *reinterpret_cast<const sycl::float4 *>(qh + d1);
+        }
+        const int32_t * selr = sel + (size_t)r * row_stride;
+        sycl::float4 aa[HPT], ab[HPT];
+        float m[HPT], l[HPT];
+#pragma unroll
+        for (int hj = 0; hj < HPT; hj++) {
+            aa[hj] = sycl::float4(0.f, 0.f, 0.f, 0.f);
+            ab[hj] = sycl::float4(0.f, 0.f, 0.f, 0.f);
+            m[hj] = -INFINITY;
+            l[hj] = 0.f;
+        }
+        for (int kk = t0; kk < t1; kk++) {
+            const int sp = selr[kk];
+            const int ko = sp % kBlockSize;
+            const int kb = src_table[sp / kBlockSize];
+            const size_t unit = (size_t)kb * n_head_kv + kvh;
+            const uint8_t * kp = kd::kv_row_data(kp_base, unit, ko, head_dim);
+            const uint8_t * vp = kd::kv_row_data(vp_base, unit, ko, head_dim);
+            const sycl::float4 va = kd::i4_ld4(vp, d0);
+            const sycl::float4 vb = kd::i4_ld4(vp, d1);
+            const sycl::half * ks = kd::kv_row_scales(ksc_base, unit, ko, head_dim);
+            const sycl::half * vs = kd::kv_row_scales(vsc_base, unit, ko, head_dim);
+            const float sA = (float)ks[lane / 8];
+            const float sB = (float)ks[4 + lane / 8];
+            const float vsA = (float)vs[lane / 8];
+            const float vsB = (float)vs[4 + lane / 8];
+            const sycl::float4 ka = kd::i4_ld4(kp, d0);
+            const sycl::float4 kb4 = kd::i4_ld4(kp, d1);
+            float dot[HPT];
+#pragma unroll
+            for (int hj = 0; hj < HPT; hj++) {
+                dot[hj] = kd::dot4(qa[hj], ka) * sA + kd::dot4(qb[hj], kb4) * sB;
+            }
+#pragma unroll
+            for (int mask = 16; mask > 0; mask >>= 1) {
+#pragma unroll
+                for (int hj = 0; hj < HPT; hj++) {
+                    dot[hj] += sycl::permute_group_by_xor(sgg, dot[hj], mask);
+                }
+            }
+#pragma unroll
+            for (int hj = 0; hj < HPT; hj++) {
+                const float dc = dot[hj] * scale;
+                if constexpr (V2) {
+                    if (dc > m[hj]) {
+                        const float corr = (m[hj] == -INFINITY)
+                                               ? 0.f
+                                               : sycl::native::exp(sycl::fmax(m[hj] - dc, -87.f));
+                        m[hj] = dc;
+                        l[hj] = l[hj] * corr + 1.0f;
+                        aa[hj] = kd::fma4(va, vsA, kd::mul4(aa[hj], corr));
+                        ab[hj] = kd::fma4(vb, vsB, kd::mul4(ab[hj], corr));
+                    } else {
+                        const float e = sycl::native::exp(sycl::fmax(dc - m[hj], -87.f));
+                        l[hj] += e;
+                        aa[hj] = kd::fma4(va, e * vsA, aa[hj]);
+                        ab[hj] = kd::fma4(vb, e * vsB, ab[hj]);
+                    }
+                } else {
+                    if (dc > m[hj]) {
+                        const float corr = sycl::exp(m[hj] - dc);
+                        m[hj] = dc;
+                        l[hj] = l[hj] * corr + 1.0f;
+                        aa[hj] = kd::fma4(va, vsA, kd::mul4(aa[hj], corr));
+                        ab[hj] = kd::fma4(vb, vsB, kd::mul4(ab[hj], corr));
+                    } else {
+                        const float e = sycl::exp(dc - m[hj]);
+                        l[hj] += e;
+                        aa[hj] = kd::fma4(va, e * vsA, aa[hj]);
+                        ab[hj] = kd::fma4(vb, e * vsB, ab[hj]);
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (int hj = 0; hj < HPT; hj++) {
+            float * part = partials + (((size_t)r * n_head + (size_t)(h0 + hj)) * n_splits + (size_t)s) * pstride;
+            if (lane == 0) {
+                part[0] = m[hj];
+                part[1] = l[hj];
+            }
+            *reinterpret_cast<sycl::float4 *>(part + 2 + d0) = aa[hj];
+            *reinterpret_cast<sycl::float4 *>(part + 2 + d1) = ab[hj];
+        }
+    };
+    q.parallel_for(nd_range<1>(total_warps * 32, 32), si::grf_kernel_sg32<decltype(kfn)>{kfn});
+}
+
 template <typename KV>
 static void qsa_direct_dispatch(queue & q, const float * qbuf, const void * kpool, const void * vpool,
                                 const void * kscales, const void * vscales, float * partials, const int32_t * src_table,
@@ -351,10 +677,36 @@ static void qsa_direct_dispatch(queue & q, const float * qbuf, const void * kpoo
     const KV * vp = (const KV *)vpool;
     const sycl::half * ksc = (const sycl::half *)kscales;
     const sycl::half * vsc = (const sycl::half *)vscales;
-    const bool v2 = si::env::i32("PF_QSA_DIRECT_V2", 1) > 0;
+    const auto & dp = si::dev::for_queue(q);
+    const bool v2 = si::dev::profile_flag(q, "PF_QSA_DIRECT_V2",
+                                          std::is_same_v<KV, uint8_t> ? (dp.attn.qsa_i4_v2 != 0) : true)
+                    != 0;
     const bool order = si::env::i32("PF_QSA_DIRECT_ORDER", 1) > 0;
-    const bool i8_dp4a =
-            si::dev::profile_flag(q, "PF_QSA_I8_DP4A", si::dev::for_queue(q).attn.qsa_i8_dp4a != 0) != 0;
+    const bool i8_dp4a = si::dev::profile_flag(q, "PF_QSA_I8_DP4A", dp.attn.qsa_i8_dp4a != 0) != 0;
+    if constexpr (std::is_same_v<KV, uint8_t>) {
+        const bool i4_dpas = si::dev::profile_flag(q, "PF_QSA_I4_DPAS", dp.attn.qsa_i4_dpas != 0) != 0;
+        if (i4_dpas && n_head == 8 * n_head_kv
+            && qsa_i4_dpas_launch(q, qbuf, kp, vp, ksc, vsc, partials, src_table, sel, counts, dyn, fixed_count,
+                                  row_stride, n_head, n_head_kv, head_dim, n_splits, n_rows, scale, info)) {
+            return;
+        }
+        const int hpt_req = si::dev::profile_int(q, "PF_QSA_I4_HPT", dp.attn.qsa_i4_hpt);
+        const bool hpt2 = hpt_req == 2 && n_head % 2 == 0
+                          && (n_head_kv <= 0
+                              || (n_head % n_head_kv == 0 && (n_head / n_head_kv) % 2 == 0));
+        if (hpt2) {
+            if (v2) {
+                qsa_direct_i4_impl<2, true>(q, qbuf, kp, vp, ksc, vsc, partials, src_table, sel, counts, dyn,
+                                            fixed_count, row_stride, n_head, n_head_kv, head_dim, n_splits, n_rows,
+                                            scale, info, order);
+            } else {
+                qsa_direct_i4_impl<2, false>(q, qbuf, kp, vp, ksc, vsc, partials, src_table, sel, counts, dyn,
+                                             fixed_count, row_stride, n_head, n_head_kv, head_dim, n_splits, n_rows,
+                                             scale, info, order);
+            }
+            return;
+        }
+    }
     if (v2) {
         if constexpr (std::is_same_v<KV, int8_t>) {
             if (i8_dp4a) {
@@ -388,20 +740,24 @@ bool qsa_attn_direct_launch(queue & q, const float * qbuf, const void * kpool, c
     if (dk != dv) {
         return false;
     }
-    if (dk != kv_dtype_t::f16 && dk != kv_dtype_t::i8) {
+    if (dk != kv_dtype_t::f16 && dk != kv_dtype_t::i8 && dk != kv_dtype_t::i4) {
         return false;
     }
-    if (dk == kv_dtype_t::i8 && (!kscales || !vscales)) {
+    if (kv_dtype_has_scales(dk) && (!kscales || !vscales)) {
         return false;
     }
     if (dk == kv_dtype_t::f16) {
         qsa_direct_dispatch<sycl::half>(q, qbuf, kpool, vpool, kscales, vscales, partials, src_table, sel, counts,
                                         dyn, fixed_count, row_stride, n_head, n_head_kv, head_dim, n_splits, n_rows,
                                         scale, info);
-    } else {
+    } else if (dk == kv_dtype_t::i8) {
         qsa_direct_dispatch<int8_t>(q, qbuf, kpool, vpool, kscales, vscales, partials, src_table, sel, counts, dyn,
                                     fixed_count, row_stride, n_head, n_head_kv, head_dim, n_splits, n_rows, scale,
                                     info);
+    } else {
+        qsa_direct_dispatch<uint8_t>(q, qbuf, kpool, vpool, kscales, vscales, partials, src_table, sel, counts, dyn,
+                                     fixed_count, row_stride, n_head, n_head_kv, head_dim, n_splits, n_rows, scale,
+                                     info);
     }
     return true;
 }

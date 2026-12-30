@@ -341,6 +341,27 @@ else()
         "#pragma once\n#include <cstddef>\nnamespace si { namespace dense_ocl_zebin { static const unsigned char kZebin[] = {0}; static const size_t kZebinSize = 0; } }\n")
 endif()
 
+# i4 QSA sparse direct attention (mixed s8 x i4 DPAS K tiles + scalar V):
+# default 128-GRF build measured 1.8x faster than the unpack+simd i4 direct
+# kernel at 16k-class prefill (3.15 vs 5.67 ms per 320-row wave, 8 splits).
+set(QSA_I4_DPAS_SRC "${CMAKE_CURRENT_SOURCE_DIR}/src/backend/gpu/kernels/qsa_i4_dpas.cl")
+set(QSA_I4_DPAS_HDR "${CMAKE_CURRENT_BINARY_DIR}/qsa_i4_dpas_zebin.h")
+list(APPEND DPAS_OCL_HEADERS "${QSA_I4_DPAS_HDR}")
+if(OCLOC_EXECUTABLE AND EXISTS "${QSA_I4_DPAS_SRC}")
+    set(QSA_I4_DPAS_DIR "${CMAKE_CURRENT_BINARY_DIR}/qsa_i4_dpas_bin")
+    add_custom_command(OUTPUT "${QSA_I4_DPAS_HDR}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${QSA_I4_DPAS_DIR}"
+        COMMAND "${OCLOC_EXECUTABLE}" compile -file "${QSA_I4_DPAS_SRC}" -device acm-g10
+                -out_dir "${QSA_I4_DPAS_DIR}"
+        COMMAND ${CMAKE_COMMAND} "-DIN=${QSA_I4_DPAS_DIR}/qsa_i4_dpas_dg2.bin"
+                "-DOUT=${QSA_I4_DPAS_HDR}" "-DNS=qsa_i4_dpas_zebin" "-P" "${DPAS_OCL_EMBED}"
+        DEPENDS "${QSA_I4_DPAS_SRC}" "${DPAS_OCL_EMBED}"
+        VERBATIM)
+else()
+    file(WRITE "${QSA_I4_DPAS_HDR}"
+        "#pragma once\n#include <cstddef>\nnamespace si { namespace qsa_i4_dpas_zebin { static const unsigned char kZebin[] = {0}; static const size_t kZebinSize = 0; } }\n")
+endif()
+
 add_custom_target(moe_dpas_ocl_zebin DEPENDS ${DPAS_OCL_HEADERS})
 
 add_library(sycl_infer_core STATIC
