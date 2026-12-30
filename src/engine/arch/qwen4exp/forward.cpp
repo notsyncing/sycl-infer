@@ -173,6 +173,7 @@ void engine::q4_alloc() {
     // Resolve the per-device profile/env defaults once: the layer loop used to
     // lock the env-cache mutex and walk its table dozens of times per token.
     const int nd0 = (int)q4x_.q4b_.size();
+    q4x_.q4_dense_native_.assign((size_t)nd0, 0);
     q4x_.q4_gs_on_.assign((size_t)nd0, 0);
     q4x_.q4_info_on_.assign((size_t)nd0, 0);
     q4x_.q4_gdnpre_on_.assign((size_t)nd0, 0);
@@ -199,6 +200,8 @@ void engine::q4_alloc() {
     for (int d = 0; d < nd0; d++) {
         sycl::queue & qs = dev_queue(d);
         const si::dev::profile & dpr = si::dev::for_queue(qs);
+        q4x_.q4_dense_native_[(size_t)d] =
+                si::dev::profile_flag(qs, "PF_DENSE_NATIVE", dpr.wt.dense_native != 0) ? 1 : 0;
         q4x_.q4_gs_on_[(size_t)d] =
                 si::dev::profile_flag(qs, "PF_Q4_GEMVSEG", dpr.caps.desc_ring != 0) ? 1 : 0;
         q4x_.q4_info_on_[(size_t)d] =
@@ -395,7 +398,15 @@ void engine::q4_alloc() {
             }
         }
     }
-    q4x_.q4_dense_dnnl_dec_ = si::env::i32("PF_Q4_DNNL_DEC", (mp_ && mp_->rep.dnnl_int8) ? 1 : 0) != 0;
+    {
+        const char * ddec = si::env::str("PF_Q4_DNNL_DEC");
+        bool any_native = false;
+        for (char v : q4x_.q4_dense_native_) {
+            any_native = any_native || v != 0;
+        }
+        q4x_.q4_dense_dnnl_dec_ = ddec ? si::env::i32("PF_Q4_DNNL_DEC", 0) != 0
+                                       : (((mp_ && mp_->rep.dnnl_int8) || any_native) ? 1 : 0);
+    }
     q4x_.q4_host_res_ = (float *)sycl::malloc_host((size_t)R * hc_dim * sizeof(float), q);
     q4x_.q4_host_mix_ = (float *)sycl::malloc_host((size_t)R * hp.n_embd * sizeof(float), q);
     q4x_.q4_host_out_ = (float *)sycl::malloc_host((size_t)R * hp.n_embd * sizeof(float), q);
@@ -474,39 +485,6 @@ void engine::q4_alloc() {
                   && q4_hp(hp).idx_n_head > 0 && !si::env::flag("PF_Q4_NOQSA");
     if (q4x_.qsa.on) {
         q4x_.qsa.max_seq = max_seq;
-        // Choose the selector-state layout by context depth.  The per-(layer,
-        // slot) f16 pools are the fast path but their size grows with ctx; at
-        // 128k they are ~40 MB/card and still fit on 2x A770 beside the
-        // committed i8 KV and the full-residency expert bank (engine-owned
-        // +~137 MB/card, driver free 475-673 MB).  The staged form keeps one
-        // pool per device (host-authoritative) for ~8 MB but serializes the
-        // selector through host D2H/full-pool H2D.  Measured greedy 2x A770:
-        // 64k per-layer 1526 tok/s; 128k per-layer 1238 vs staged 907 (+36.5%).
-        // Keep staged above ~48 MB/card (~>155k context) for memory headroom.
-        {
-            const int per = q4_hp(hp).idx_kpool > 1 ? q4_hp(hp).idx_kpool : 4;
-            std::vector<int> na;
-            for (int al = 0; al < attn_layers(); al++) {
-                int dv = attn_dev(al);
-                if (dv < 0) {
-                    dv = 0;
-                }
-                if ((int)na.size() <= dv) {
-                    na.resize((size_t)dv + 1, 0);
-                }
-                na[(size_t)dv]++;
-            }
-            int maxna = 0;
-            for (int n : na) {
-                maxna = std::max(maxna, n);
-            }
-            const size_t pool_bytes = (size_t)maxna * ((size_t)max_seq / (size_t)per + 2)
-                                      * (size_t)q4_hp(hp).idx_head_dim * sizeof(sycl::half);
-            const int forced = si::env::i32("PF_QSA_PF_STAGED", -1);
-            q4x_.qsa.pf_staged = forced >= 0 ? (forced != 0) : (pool_bytes > (48ull << 20));
-            si::logf("[q4] QSA: selector pool %s (per-layer pool %.1f MB/card)\n",
-                    q4x_.qsa.pf_staged ? "staged per device (long context)" : "per layer", (double)pool_bytes / 1048576.0);
-        }
         // Default on where the f16 read is a hardware conversion; the scalar
         // fallback keeps the f32 mirror unless F16MIR is set explicitly.
         // Stage 2: on by default for the f16 GPU sparse path; it is 6.6%
@@ -611,6 +589,142 @@ void engine::q4_alloc() {
         q4x_.qsa.pc_cap.resize((size_t)attn_layers());
         si::logf("[q4] QSA: host indexer, top-%d of %d-key pools (ctx %d > %d)\n", q4_hp(hp).idx_top_k, q4_hp(hp).idx_kpool,
                 max_seq, q4_hp(hp).idx_top_k);
+        // Choose the selector-state layout from the actual per-device free
+        // memory after KV/dense/activation allocations, not a fixed context
+        // threshold.  The per-layer layout avoids the host-authoritative pool
+        // copies but holds the whole chunk's score scratch (R rows x all
+        // pools); the staged layout tiles at kQsaSelRows and keeps only a
+        // host mirror.  Only take the per-layer layout when every GPU with
+        // attention layers can still hold the full raw expert bank plus the
+        // decode head-split half and the bank reserve; otherwise keep staged.
+        // PF_QSA_PF_STAGED=0/1 still forces either path for A/B.
+        {
+            const int per = q4_hp(hp).idx_kpool > 1 ? q4_hp(hp).idx_kpool : 4;
+            const size_t ndv = nb;
+            std::vector<int> na(ndv, 0);
+            for (int al = 0; al < attn_layers(); al++) {
+                int dv = attn_dev(al);
+                if (dv < 0) {
+                    dv = 0;
+                }
+                if ((size_t)dv < na.size()) {
+                    na[(size_t)dv]++;
+                }
+            }
+            int maxna = 0;
+            for (int n : na) {
+                maxna = std::max(maxna, n);
+            }
+            const long long npool_ll = (long long)max_seq / (long long)per + 2;
+            const size_t npool = (size_t)std::max(1LL, npool_ll);
+            const size_t id = (size_t)std::max(1, q4_hp(hp).idx_head_dim);
+            const size_t one_pool = npool * id * sizeof(sycl::half);
+            const size_t pool_bytes = (size_t)maxna * one_pool;
+            const size_t need_keys = (size_t)q4_hp(hp).idx_top_k + (size_t)per + 1;
+            const size_t cap_keys = ((need_keys + (size_t)kBlockSize - 1) / (size_t)kBlockSize) * (size_t)kBlockSize;
+            const int wave = std::max(1, std::min(kMaxB, q4x_.qsa.pf_wave));
+            auto qsa_dev_bytes = [&](size_t dv, bool staged) -> size_t {
+                const size_t maxna_d = dv < na.size() ? (size_t)na[dv] : 0;
+                size_t bytes = 0;
+                if (q4x_.qsa.devattn) {
+                    if (staged && !q4x_.qsa.sel_dev) {
+                        bytes += one_pool;
+                    } else {
+                        bytes += maxna_d * one_pool;
+                    }
+                }
+                if (q4x_.qsa.pf_sel_dev) {
+                    const size_t rows = staged ? (size_t)std::min(R, kQsaSelRows) : (size_t)R;
+                    bytes += rows * npool * sizeof(float);
+                    bytes += rows * 512ull * sizeof(int32_t);
+                }
+                const size_t dsel_rows = (size_t)std::max(staged ? kQsaSelRows : R, wave);
+                bytes += dsel_rows * cap_keys * (size_t)sizeof(int32_t);
+                return bytes;
+            };
+            // Full raw expert bank bytes per device: the baseline the bank
+            // will try to retain after QSA/u4/draft/head-split are sized.
+            std::vector<size_t> bank_need(ndv, 0), head_need(ndv, 0);
+            for (int il = 0; il < hp.n_layer; il++) {
+                const int dv = (multi_dev && il < (int)layer_dev_.size()) ? layer_dev_[(size_t)il] : 0;
+                if (dv < 0 || (size_t)dv >= ndv) {
+                    continue;
+                }
+                if (multi_dev && (size_t)dv < dev_kind_.size() && dev_kind_[(size_t)dv] == 1) {
+                    continue;
+                }
+                const layer_t & L = m.layers[(size_t)il];
+                if (L.moe.ok()) {
+                    bank_need[(size_t)dv] += L.moe.bytes();
+                }
+            }
+            if (multi_dev && ndv >= 2 && dev_kind_.size() >= 2 && dev_kind_[0] == 0 && dev_kind_[1] == 0
+                && m.output.data && m.output.K == hp.n_embd && m.output.K > 0 && (m.output.K % 32) == 0
+                && m.output.N > 1) {
+                const bool split_want =
+                        si::env::i32("PF_Q4_HEAD_SPLIT", (mp_ && mp_->policy.head_split) ? 1 : 0) != 0;
+                if (split_want) {
+                    const size_t n_hi = (size_t)m.output.N - (size_t)m.output.N / 2;
+                    const size_t K = (size_t)hp.n_embd;
+                    // oneDNN grouped int8 plane: int8 values + f16 scale / 32
+                    head_need[1] += n_hi * K + (K / 32) * n_hi * sizeof(uint16_t);
+                }
+            }
+            size_t reserve_mb = (size_t)std::max(0, si::env::i32("PF_Q4_BANK_RESERVE_MB", 128));
+            const size_t reserve = reserve_mb * 1048576ull;
+            auto dev_avail = [&](int dv) -> size_t {
+                sycl::queue & qd = dev_queue(dv);
+                try {
+                    const sycl::device d = qd.get_device();
+                    const uint64_t total = d.get_info<sycl::info::device::global_mem_size>();
+                    uint64_t freeb = 0;
+                    if (d.has(sycl::aspect::ext_intel_free_memory)) {
+                        freeb = d.get_info<sycl::ext::intel::info::device::free_memory>();
+                    }
+                    const size_t own = (size_t)dv < dev_used_bytes_.size() ? dev_used_bytes_[(size_t)dv] : 0;
+                    const size_t own_avail = total > own ? (size_t)(total - own) : 0;
+                    const bool clamp_on = si::dev::profile_flag(
+                            qd, "PF_Q4_BANK_CLAMP", si::dev::for_queue(qd).caps.trust_free_mem != 0);
+                    return (freeb && clamp_on) ? (size_t)std::min<uint64_t>(freeb, own_avail) : own_avail;
+                } catch (...) {
+                    return (size_t)0;
+                }
+            };
+            const int forced = si::env::i32("PF_QSA_PF_STAGED", -1);
+            bool use_staged = true;
+            if (forced >= 0) {
+                use_staged = forced != 0;
+            } else {
+                bool per_layer_ok = true;
+                bool checked = false;
+                for (size_t dv = 0; dv < ndv; dv++) {
+                    if (na[dv] <= 0) {
+                        continue;
+                    }
+                    if (multi_dev && dv < dev_kind_.size() && dev_kind_[dv] == 1) {
+                        continue;
+                    }
+                    checked = true;
+                    const size_t avail = dev_avail((int)dv);
+                    const size_t qsa_b = qsa_dev_bytes(dv, false);
+                    const size_t need = qsa_b + bank_need[dv] + head_need[dv] + reserve;
+                    const bool fit = avail != 0 && avail >= need;
+                    per_layer_ok = per_layer_ok && fit;
+                    si::logf("[q4] QSA: layout check dev %zu: avail %.0f MB, per-layer qsa %.0f MB, full bank %.0f MB, "
+                             "head %.0f MB, reserve %.0f MB -> %s (margin %.0f MB)\n",
+                            dv, (double)avail / 1048576.0, (double)qsa_b / 1048576.0,
+                            (double)bank_need[dv] / 1048576.0, (double)head_need[dv] / 1048576.0,
+                            (double)reserve / 1048576.0, fit ? "fits" : "staged",
+                            ((double)avail - (double)need) / 1048576.0);
+                }
+                use_staged = !(per_layer_ok && checked);
+            }
+            q4x_.qsa.pf_staged = use_staged;
+            si::logf("[q4] QSA: selector pool %s (per-layer pool %.1f MB/card, %s)\n",
+                    q4x_.qsa.pf_staged ? "staged per device (long context)" : "per layer",
+                    (double)pool_bytes / 1048576.0,
+                    forced >= 0 ? "forced by PF_QSA_PF_STAGED" : "dynamic from free memory");
+        }
    }
 
     if (q4x_.qsa.on) {
@@ -1886,7 +2000,20 @@ void engine::q4_prefill_common(const std::vector<int> & toks, int slot, int n, i
         pp_g.scoring = score_active_;
         pp_g.two_gpu = backends_.size() == 2 && dev_kind_.size() >= 2 && dev_kind_[0] == 0
                        && dev_kind_[1] == 0;
-        pp_g.has_dnnl = (dnnl_for(0) != nullptr) && (dnnl_for(1) != nullptr);
+        auto dense_key = [&](int dv, const wt & t) -> const void * {
+            if (!t.data || !dnnl_for(dv)) {
+                return nullptr;
+            }
+            dnnl_gemm * D = dnnl_for(dv);
+            if (D->has_weight(t.data)) {
+                return t.data;
+            }
+            const void * kd = wkey(dv, t.data);
+            if (kd && kd != t.data && D->has_weight(kd)) {
+                return kd;
+            }
+            return nullptr;
+        };
         pp_g.split = layer_dev_.size() >= (size_t)hp.n_layer
                          ? q4pp::split_index(layer_dev_.data(), hp.n_layer)
                          : -1;
@@ -1907,20 +2034,54 @@ void engine::q4_prefill_common(const std::vector<int> & toks, int slot, int n, i
                 pp_g.all_full_bank = false;
             }
         }
-        // The shared expert must take the on-device oneDNN store for every
-        // layer: a host shared-expert fallback uses the engine's single
-        // q4_host_mix_/q4_moe_sh_/q4_moe_shout_ scratch and is not stage-safe
-        // (and DNNL off is not supported for PP).
-        pp_g.all_shared_dnnl = pp_g.has_dnnl && layer_dev_.size() >= (size_t)hp.n_layer;
-        for (int il = 0; il < hp.n_layer && pp_g.all_shared_dnnl; il++) {
-            const int dv = layer_dev_[(size_t)il];
-            const layer_t & L = m.layers[(size_t)il];
-            dnnl_gemm * D = dnnl_for(dv);
-            if (!D || !D->has_weight(L.ffn_gate.data) || !D->has_weight(L.ffn_up.data)
-                || !D->has_weight(L.ffn_down.data)) {
-                pp_g.all_shared_dnnl = false;
+        // Native dense stores (Q8_0 lossless grouped planes, BF16, Q5_K/...)
+        // and the legacy oneDNN int8 fallback store are both per-device GPU
+        // stores, so either satisfies the gate.  Every dense tensor a stage
+        // thread can consume must be backed by one of them; otherwise a fallback
+        // raw GEMV would read a weight whose host pages were released, or a host
+        // shared-expert fallback would use the engine's single q4_host_mix_/
+        // q4_moe_sh_/q4_moe_shout_ scratch (not stage-safe).
+        bool dense_ok = (dnnl_for(0) != nullptr) && (dnnl_for(1) != nullptr)
+                        && layer_dev_.size() >= (size_t)hp.n_layer;
+        bool native_ok = dense_ok && q4x_.q4_dense_native_.size() >= 2 && q4x_.q4_dense_native_[0]
+                         && q4x_.q4_dense_native_[1];
+        bool shared_ok = dense_ok;
+        auto check_dense = [&](int dv, const wt & t) {
+            if (!t.data) {
+                return;
+            }
+            const void * k = dense_key(dv, t);
+            if (!k) {
+                dense_ok = false;
+                native_ok = false;
+                return;
+            }
+            if (!dnnl_for(dv)->has_weight_native(k)) {
+                native_ok = false;
+            }
+        };
+        for (int il = 0; il < hp.n_layer; il++) {
+            const int dv = layer_dev_.size() > (size_t)il ? layer_dev_[(size_t)il] : 0;
+            layer_t & L = m.layers[(size_t)il];
+            layer_t::wl wls[7];
+            const int nw = L.lay_wts(wls, /*with_w8t=*/false);
+            for (int i = 0; i < nw; i++) {
+                check_dense(dv, *wls[i].w);
+            }
+            if (L.recurrent) {
+                check_dense(dv, L.ssm_beta);
+                check_dense(dv, L.ssm_alpha);
+            }
+            if (L.extras) {
+                L.extras->visit_dense_wts([&](const wt & t) { check_dense(dv, t); });
+            }
+            if (!dense_key(dv, L.ffn_gate) || !dense_key(dv, L.ffn_up) || !dense_key(dv, L.ffn_down)) {
+                shared_ok = false;
             }
         }
+        pp_g.has_dense_store = dense_ok;
+        pp_g.all_shared_dense = shared_ok;
+        pp_g.dense_native = dense_ok && native_ok;
         int pp_chunk = si::env::i32("PF_Q4_PP_CHUNK", 1024);
         pp_chunk = (pp_chunk / kMaxT) * kMaxT;
         if (pp_chunk < kMaxT) {
@@ -3567,10 +3728,11 @@ void engine::q4_forward_impl(int mode, int n_tok, bool with_head, int pp_stage, 
                 }
                 if (DD && DD->has_weight(key)) {
                     // M>1 (multi-row decode / verify): do_split=true writes the
-                    // grouped activation form nat_gemm consumes; on A770 the
-                    // native batched GEMM beats oneDNN small-M matmul and has
-                    // no interop-stream round trip.  M=1 stays grouped GEMV.
-                    const bool split = nr > 1;
+                    // grouped activation form nat_gemm consumes, and also feeds
+                    // the native u4/k5/q3 M=1 GEMVs; on A770 the native batched
+                    // GEMM beats oneDNN small-M matmul and has no interop-stream
+                    // round trip.  Q8_0's grouped GEMV ignores the split planes.
+                    const bool split = true;
                     const int nr_m = nr > 1 ? q4_nat_m_pad(nr) : nr;
                     act_view v = DD->quantize(x, nullptr, xs, 0, nr_m, w.K, split, /*need_sums=*/true);
                     if (v.valid() && DD->gemm(v, key, nullptr, 1.0f, nr_m, w.K, out, os)) {
@@ -3583,16 +3745,16 @@ void engine::q4_forward_impl(int mode, int n_tok, bool with_head, int pp_stage, 
         if (mode != 0 && nb_use > 0 && !is_cpu(d) && prefill_k_ok && w.N >= 8 &&
             (!q2_0_prefill || w.type != 42)) {
             dnnl_gemm * D = dnnl_for(d);
-            // q4exp keeps the raw device copy as well as the oneDNN conversion,
-            // so wkey() resolves to the device pointer while the conversion was
-            // keyed by the host pointer.  Address the oneDNN table by the host
-            // pointer explicitly.
-            const void * key = w.data;
-            if (D && D->has_weight(key)) {
+            // q4exp keeps a raw device copy only for non-converted tensors;
+            // resolve the store key through dense_weight_key (host pointer
+            // first, then the uploaded device key).
+            const void * key = dense_weight_key(d, w);
+            if (D && key) {
                 // MTP verify: do_split=true makes the grouped activation view
                 // splittable so gemm() can take the batched nat_gemm kernel
                 // (M >= 2 reads the weights once; oneDNN's small-M matmul is
-                // ~2-3x slower per byte).  Prefill keeps do_split=false.
+                // ~2-3x slower per byte).  A one-row prefill tail also needs
+                // the even/odd planes for the native u4/k5/q3 GEMVs.
                 act_view v;
                 bool reused = false;
                 static const bool reuse_env = si::env::i32("PF_Q4_ACTQ_REUSE", 1) != 0;
@@ -3607,7 +3769,7 @@ void engine::q4_forward_impl(int mode, int n_tok, bool with_head, int pp_stage, 
                     // otherwise quantizes without them, so include M==1 or the
                     // tail token reads stale/zero sums and the stream degenerates.
                     const bool need_sums = q4x_.q4_verify_on_ || nr == 1;
-                    v = D->quantize(x, nullptr, xs, 0, nr, w.K, q4x_.q4_verify_on_, need_sums);
+                    v = D->quantize(x, nullptr, xs, 0, nr, w.K, q4x_.q4_verify_on_ || nr == 1, need_sums);
                     if (ac && !cap && v.valid()) {
                         ac->x = x;
                         ac->xs = xs;
@@ -3757,7 +3919,7 @@ void engine::q4_forward_impl(int mode, int n_tok, bool with_head, int pp_stage, 
                 if (kh) {
                     const int m_g = n_tok > 1 ? q4_nat_m_pad(n_tok) : n_tok;
                     if (!mv.valid() || mv_k != w.K) {
-                        mv = DM->quantize(x, nullptr, xs, 0, m_g, w.K, q4x_.q4_verify_on_ || n_tok > 1,
+                        mv = DM->quantize(x, nullptr, xs, 0, m_g, w.K, /*do_split=*/true,
                                           /*need_sums=*/true);
                         mv_k = w.K;
                     }
@@ -4964,7 +5126,7 @@ void engine::q4_forward_impl(int mode, int n_tok, bool with_head, int pp_stage, 
         if (!ok) {
             // Multi-row decode: same grouped activation form as verify so the
             // batched shared gate/up/down take nat_gemm instead of oneDNN.
-            const bool vsplit = q4x_.q4_verify_on_ || (mode == 0 && ntok > 1);
+            const bool vsplit = q4x_.q4_verify_on_ || ntok == 1 || (mode == 0 && ntok > 1);
             const bool i8_dense = D->has_weight(L.ffn_gate.data) && D->has_weight(L.ffn_up.data)
                                   && D->has_weight(L.ffn_down.data);
             // M==1 (a one-token prefill tail) takes gemm's grouped GEMV, which
@@ -4972,7 +5134,7 @@ void engine::q4_forward_impl(int mode, int n_tok, bool with_head, int pp_stage, 
             const bool nsums = !i8_dense || vsplit || ntok == 1;
             static const bool sh_concat = si::env::i32("PF_Q4_SH_CONCAT", 1) != 0;
             const void * ckey = nullptr;
-            if (sh_concat && ntok >= 16 && i8_dense) {
+            if (sh_concat && ntok >= 16 && i8_dense && !pp && !cap) {
                 ckey = D->weight_concat_token(L.ffn_gate.data, L.ffn_up.data, n_embd, hp.n_ff, hp.n_ff);
             }
             const int m_pad = vsplit && ntok > 1 ? q4_nat_m_pad(ntok) : ntok;
@@ -5004,24 +5166,44 @@ void engine::q4_forward_impl(int mode, int n_tok, bool with_head, int pp_stage, 
     // overwrites A.xq; down stays after the routed chain so A.shout is still
     // hot for the fused reduce+gate-add.  Fallback is shared_gemms() when the
     // shape/weights or PF_Q4_SH_REUSE=0 do not take this path.
-    auto shared_prefill_gu = [&](int d, const layer_t & L, int ntok, moe_act & A, const int8_t * xq,
-                                 const uint16_t * asa, const float * xs) -> bool {
+    auto shared_prefill_gu = [&](int d, const layer_t & L, int ntok, const float * mixed, moe_act & A,
+                                 const int8_t * xq, const uint16_t * asa, const float * xs) -> bool {
         dnnl_gemm * D = dnnl_for(d);
         if (!D || !xq || !asa || !xs || (hp.n_embd % 256) != 0 || !D->has_weight(L.ffn_gate.data)
             || !D->has_weight(L.ffn_up.data) || !D->has_weight(L.ffn_down.data)) {
             return false;
         }
         static const bool sh_concat = si::env::i32("PF_Q4_SH_CONCAT", 1) != 0;
+        // Grouped-int8/Q8 native stores can bind the routed activation tile
+        // directly through gemm_i8_csr.  A non-Q8 native store (Q5_K/BF16/...)
+        // is not in that map, so quantize into the per-device dnnl instance
+        // scratch and run the native gemm path; this keeps PP stages isolated
+        // on their own dnnl_gemm (no engine-global host or device scratch).
+        const void * kg = dense_weight_key(d, L.ffn_gate);
+        const void * ku = dense_weight_key(d, L.ffn_up);
+        if (!kg || !ku) {
+            return false;
+        }
         const void * ckey = nullptr;
-        if (sh_concat && ntok >= 16) {
+        if (sh_concat && ntok >= 16 && !pp && !cap) {
             ckey = D->weight_concat_token(L.ffn_gate.data, L.ffn_up.data, hp.n_embd, hp.n_ff, hp.n_ff);
         }
-        if (ckey) {
-            return D->gemm_i8_csr(ckey, xq, asa, xs, nullptr, ntok, hp.n_embd, A.sh, 2 * hp.n_ff);
+        if (ckey && D->gemm_i8_csr(ckey, xq, asa, xs, nullptr, ntok, hp.n_embd, A.sh, 2 * hp.n_ff)) {
+            return true;
         }
-        return D->gemm_i8_csr(L.ffn_gate.data, xq, asa, xs, nullptr, ntok, hp.n_embd, A.sh, 2 * hp.n_ff)
-               && D->gemm_i8_csr(L.ffn_up.data, xq, asa, xs, nullptr, ntok, hp.n_embd, A.sh + hp.n_ff,
-                                 2 * hp.n_ff);
+        if (D->gemm_i8_csr(kg, xq, asa, xs, nullptr, ntok, hp.n_embd, A.sh, 2 * hp.n_ff)
+            && D->gemm_i8_csr(ku, xq, asa, xs, nullptr, ntok, hp.n_embd, A.sh + hp.n_ff, 2 * hp.n_ff)) {
+            return true;
+        }
+        if (!mixed) {
+            return false;
+        }
+        const bool vsplit = q4x_.q4_verify_on_ || ntok == 1;
+        const bool nsums = vsplit || ntok == 1;
+        act_view v = D->quantize(mixed, nullptr, hp.n_embd, 0, ntok, hp.n_embd, vsplit, nsums);
+        return v.valid()
+               && D->gemm(v, kg, nullptr, 1.0f, ntok, hp.n_embd, A.sh, 2 * hp.n_ff)
+               && D->gemm(v, ku, nullptr, 1.0f, ntok, hp.n_embd, A.sh + hp.n_ff, 2 * hp.n_ff);
     };
     auto shared_prefill_down = [&](int d, const layer_t & L, int ntok, moe_act & A) -> bool {
         dnnl_gemm * D = dnnl_for(d);
@@ -5029,12 +5211,16 @@ void engine::q4_forward_impl(int mode, int n_tok, bool with_head, int pp_stage, 
             || !D->has_weight(L.ffn_down.data)) {
             return false;
         }
-        const bool vsplit = q4x_.q4_verify_on_;
+        const void * kd = dense_weight_key(d, L.ffn_down);
+        if (!kd) {
+            return false;
+        }
+        const bool vsplit = q4x_.q4_verify_on_ || ntok == 1;
         const bool nsums = vsplit || ntok == 1;
         act_view vd =
             D->quantize(A.sh, A.sh + hp.n_ff, 2 * hp.n_ff, 2 * hp.n_ff, ntok, hp.n_ff, vsplit, nsums);
         return vd.valid()
-               && D->gemm(vd, L.ffn_down.data, nullptr, 1.0f, ntok, hp.n_ff, A.shout, hp.n_embd);
+               && D->gemm(vd, kd, nullptr, 1.0f, ntok, hp.n_ff, A.shout, hp.n_embd);
     };
 
     // In a recorded phase the layer loop is one contiguous device run, so
@@ -5154,7 +5340,7 @@ void engine::q4_forward_impl(int mode, int n_tok, bool with_head, int pp_stage, 
                 int8_t * tq = sd.sub_tok_xq + (size_t)soff * (size_t)n_embd;
                 uint16_t * ta = sd.sub_tok_asa + (size_t)soff * (size_t)ne32;
                 float * tx = sd.sub_tok_xs + (size_t)soff * (size_t)ne32;
-                if (shared_prefill_gu(dev, L, n_tok, A, tq, ta, tx)) {
+                if (shared_prefill_gu(dev, L, n_tok, b.mixed, A, tq, ta, tx)) {
                     sh_ok = shared_prefill_down(dev, L, n_tok, A);
                 }
             }
@@ -7251,7 +7437,7 @@ void engine::q4_forward_impl(int mode, int n_tok, bool with_head, int pp_stage, 
                 if (sh_reuse_env && mode != 0 && n_tok >= 16 && !abl_nosh && !no_shgpu_flag
                     && !q4x_.q4_verify_on_ && !is_cpu(dev) && !gate_up_quantized && !gate_up_in_csr && A.xq
                     && A.asa && A.xs) {
-                    if (shared_prefill_gu(dev, L, n_tok, A, A.xq, A.asa, A.xs)) {
+                    if (shared_prefill_gu(dev, L, n_tok, b.mixed, A, A.xq, A.asa, A.xs)) {
                         sh_pf_gu_done = true;
                     }
                 }

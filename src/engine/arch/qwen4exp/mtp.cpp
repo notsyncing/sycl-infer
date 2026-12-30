@@ -43,6 +43,7 @@
 #include "backend/cpu/cpu_types.h"
 #include "backend/gpu/kernels/kv_type.h"
 #include "common/quant.h"
+#include "common/w4.h"
 #include "sampler.h"
 
 namespace si {
@@ -524,54 +525,30 @@ static void mtp_head_gemv(engine & e, q4_mtp_gpu_state & st, const float * x, in
 // Grouped-int8 dense weights (PF_Q4_MTP_I8GEMV).  A Q8_0 block is
 // {f16 d; int8 qs[32]}, so that conversion is lossless: qs -> w8 row-major int8
 // and d -> the g-major f16 scale plane the shared i8 GEMV kernels read.  The
-// bundled draft block's dense weights are Q5_K (the sidecar is all Q8_0); a
-// Q5_K plane cannot feed the grouped-int8 draft/verify kernels directly, which
-// left the bundled path on the per-token raw staging (307 ms at 381 tokens,
-// 51.6 s at 64k!) and the slow raw draft block.  Dequantize the row and
-// re-quantize symmetrically per 32-value group into the same w8/wsc layout
-// (same 8-bit precision the prefill down store uses, near-tie contract).
-static void mtp_convert_i8(const wt & w, std::vector<int8_t> & w8, std::vector<uint16_t> & wsc) {
+// bundled draft block's dense weights are Q5_K (the sidecar is all Q8_0); Q5_K
+// keeps its native k5t planes (4-bit nibble + fifth-bit + f16 step/off) read by
+// dense_k5_gemm_launch, with no dense int8 conversion copy.
+static bool mtp_copy_q8_verbatim(const wt & w, std::vector<int8_t> & w8, std::vector<uint16_t> & wsc) {
+    if (w.type != 8) {
+        return false;
+    }
     const int ng = w.K / 32;
     w8.resize((size_t)w.N * (size_t)w.K);
     wsc.resize((size_t)ng * (size_t)w.N);
     const char * src = (const char *)w.data;
-    if (w.type == 8) {
-        const size_t rb = (size_t)ng * 34;
-        for (int n = 0; n < w.N; n++) {
-            const char * row = src + (size_t)n * rb;
-            int8_t * dst = w8.data() + (size_t)n * (size_t)w.K;
-            for (int g = 0; g < ng; g++) {
-                const char * blk = row + (size_t)g * 34;
-                std::memcpy(dst + (size_t)g * 32, blk + 2, 32);
-                uint16_t dbits;
-                std::memcpy(&dbits, blk, 2);
-                wsc[(size_t)g * (size_t)w.N + (size_t)n] = dbits;
-            }
-        }
-        return;
-    }
-    const size_t rb = quant_row_bytes(w.type, w.K);
-    std::vector<float> rowbuf((size_t)w.K);
+    const size_t rb = (size_t)ng * 34;
     for (int n = 0; n < w.N; n++) {
         const char * row = src + (size_t)n * rb;
-        dequantize_row(w.type, (const char *)row, rowbuf.data(), w.K);
         int8_t * dst = w8.data() + (size_t)n * (size_t)w.K;
         for (int g = 0; g < ng; g++) {
-            const float * x = rowbuf.data() + (size_t)g * 32;
-            float amax = 0.f;
-            for (int i = 0; i < 32; i++) {
-                amax = std::max(amax, std::fabs(x[i]));
-            }
-            const float sc = amax > 0.f ? amax / 127.0f : 0.f;
-            const float inv = amax > 0.f ? 127.0f / amax : 0.f;
-            for (int i = 0; i < 32; i++) {
-                int qi = (int)std::lround(x[i] * inv);
-                qi = std::max(-127, std::min(127, qi));
-                dst[(size_t)g * 32 + (size_t)i] = (int8_t)qi;
-            }
-            wsc[(size_t)g * (size_t)w.N + (size_t)n] = ggml_float_to_half(sc);
+            const char * blk = row + (size_t)g * 34;
+            std::memcpy(dst + (size_t)g * 32, blk + 2, 32);
+            uint16_t dbits;
+            std::memcpy(&dbits, blk, 2);
+            wsc[(size_t)g * (size_t)w.N + (size_t)n] = dbits;
         }
     }
+    return true;
 }
 
 static i8_grp_seg mtp_i8seg(const q4_mtp_i8w & w, float * out) {
@@ -587,25 +564,70 @@ static i8_grp_seg mtp_i8seg(const q4_mtp_i8w & w, float * out) {
     return s;
 }
 
+// Native Q5_K dense draft path (bundled blk.40): per-32-group activation
+// quantization into the state's preallocated scratch, then dense_k5_gemm_launch
+// over the packed k5t planes.  Pure kernel launches, so the draft command graph
+// records them.
+static bool mtp_k5_quant(q4_mtp_gpu_state & st, sycl::queue & q, const float * x, int x_stride, int M, int K) {
+    if (!st.k5_xq || !st.k5_asa || !st.k5_xs || M <= 0 || K <= 0 || (K % 32) != 0 || M > st.k5_rows_cap
+        || K > st.k5_k_cap) {
+        return false;
+    }
+    moe_actq_launch(q, x, x_stride, M, K, st.k5_xq, st.k5_asa, st.k5_xs);
+    return true;
+}
+
+static bool mtp_k5_apply(const q4_mtp_gpu_state & st, sycl::queue & q, const q4_mtp_i8w & w, int M, int K,
+                         float * out, int out_stride, const float * residual = nullptr, float alpha = 1.0f) {
+    if (!w.is_k5() || w.K != K || !st.k5_xq || !st.k5_asa || !st.k5_xs || M <= 0 || M > st.k5_rows_cap
+        || K > st.k5_k_cap) {
+        return false;
+    }
+    return dense_k5_gemm_launch(q, w.k5_vals, w.k5_hi, w.k5_scales, w.k5_off, st.k5_xs, st.k5_xq, st.k5_asa, M, K,
+                                w.N, out, out_stride, residual, alpha);
+}
+
 // NextN input projection on the grouped-int8 planes: quantize the [hc] cat rows
 // once and let rows_multi read the shared weight rows once for all hc streams.
 static void mtp_i8_eh(q4_mtp_gpu_state & st, sycl::queue & q, const float * cat_dev) {
     const int n_embd = st.n_embd;
     const int K = 2 * n_embd;
+    if (st.k5_dense) {
+        if (mtp_k5_quant(st, q, cat_dev, K, st.hc, K)) {
+            mtp_k5_apply(st, q, st.i8_eh, st.hc, K, st.res, n_embd);
+        }
+        return;
+    }
     moe_actq_launch(q, cat_dev, K, st.hc, K, st.eh_xq, st.eh_asa, st.eh_xs);
     i8_grp_seg s = mtp_i8seg(st.i8_eh, st.res);
     s.out_stride = n_embd;
     i8_grp_gemv_rows_multi_launch(q, &s, 1, n_embd, st.eh_xq, st.eh_asa, st.eh_xs, st.hc, K);
 }
 
-// One draft HC sublayer on the grouped-int8 planes: norm -> down (silu fused
+// One draft HC sublayer on the dense planes: norm -> down (silu fused
 // via post_silu_scale) -> up -> [inject] -> mix.  `inj == nullptr` skips the
 // inject projection (the NextN head has none, and a prefix commit never uses
-// its inject output).
+// its inject output).  The native Q5_K path uses the packed k5 planes and
+// separate silu/mix launches; the Q8_0 sidecar keeps the grouped-int8 kernels.
 static void mtp_i8_hc(q4_mtp_gpu_state & st, sycl::queue & q, const float * norm, const q4_mtp_i8w & down,
-                      const q4_mtp_i8w & up, const void * inj, uint32_t inj_type, float * mixed_out, float eps) {
+                      const q4_mtp_i8w & up, const void * inj, uint32_t inj_type, float * mixed_out, float eps,
+                      const q4_mtp_i8w * injW = nullptr) {
     const int n_embd = st.n_embd, hc = st.hc, hc_dim = st.hc_dim;
     q4_hc_norm_launch(q, st.res, norm, st.xn, 1, n_embd, hc, eps);
+    if (st.k5_dense) {
+        if (!mtp_k5_quant(st, q, st.xn, hc_dim, 1, hc_dim) || !mtp_k5_apply(st, q, down, 1, hc_dim, st.lo, down.N)) {
+            return;
+        }
+        if (inj && injW && injW->is_k5()) {
+            mtp_k5_apply(st, q, *injW, 1, hc_dim, st.inj, hc);
+        }
+        q4_silu_scale_launch(q, st.lo, down.N, 1.0f / (float)hc);
+        if (!mtp_k5_quant(st, q, st.lo, up.K, 1, up.K) || !mtp_k5_apply(st, q, up, 1, up.K, st.gate, hc_dim)) {
+            return;
+        }
+        q4_hc_mix_launch(q, st.xn, st.gate, mixed_out, 1, n_embd, hc);
+        return;
+    }
     i8_grp_seg sd = mtp_i8seg(down, st.lo);
     i8_grp_quant_gemv_launch(q, &sd, 1, down.N, st.xn, nullptr, down.K, 1.0f / (float)hc);
     i8_grp_seg su = mtp_i8seg(up, st.gate);
@@ -622,8 +644,8 @@ static void mtp_i8_hc(q4_mtp_gpu_state & st, sycl::queue & q, const float * norm
 // slices are Q8_0 in the sidecar).
 static bool mtp_hc_fuse_ok(const q4_mtp_gpu_state & st) {
     static const bool on = si::env::i32("PF_Q4_MTP_HC_FUSE", 1) != 0;
-    return st.i8_dense && on && st.hc == 4 && st.n_embd == 2048 && st.low_rank == 256 && st.hc_dim == 8192
-           && st.hca_inject_wt.type == 8 && st.hcf_inject_wt.type == 8 && st.res2;
+    return st.i8_dense && !st.k5_dense && on && st.hc == 4 && st.n_embd == 2048 && st.low_rank == 256
+           && st.hc_dim == 8192 && st.hca_inject_wt.type == 8 && st.hcf_inject_wt.type == 8 && st.res2;
 }
 
 static void mtp_hc_combine_down(q4_mtp_gpu_state & st, sycl::queue & q, const float * residual_in,
@@ -667,7 +689,7 @@ static bool mtp_router_call(q4_mtp_gpu_state & st, sycl::queue & q, bool & sh_ga
     sh_gateup_done = false;
     sh_down_done = false;
     static const bool rtfuse = si::env::i32("PF_Q4_MTP_ROUTER_FUSE", 1) != 0;
-    if (st.i8_dense && rtfuse) {
+    if (st.i8_dense && !st.k5_dense && rtfuse) {
         return moe_router_launch(q, st.gate_inp, st.gate_inp_type, st.mixed, st.n_embd, 1, st.n_embd, st.n_expert,
                                  st.top_k, st.moe_logits, st.ids, st.wts, st.mixed, st.n_embd, st.moe_xq,
                                  st.moe_asa, st.moe_xs, st.csr_off, st.csr_cur, st.csr_active, st.csr_nact,
@@ -802,9 +824,9 @@ int mtp_run_block(engine & e, q4_mtp_gpu_state & st, int32_t tok, const float * 
     dbg_rms("eh_proj", st.res, hc_dim);
     pmark(p_eh);
 
-    auto run_hc = [&](const gpu_hc & H, const q4_mtp_i8w & dW, const q4_mtp_i8w & uW) {
+    auto run_hc = [&](const gpu_hc & H, const q4_mtp_i8w & dW, const q4_mtp_i8w & uW, const q4_mtp_i8w * injW) {
         if (st.i8_dense) {
-            mtp_i8_hc(st, q, H.norm, dW, uW, H.inj, H.it, st.mixed, hp.rms_eps);
+            mtp_i8_hc(st, q, H.norm, dW, uW, H.inj, H.it, st.mixed, hp.rms_eps, injW);
             return;
         }
         q4_hc_norm_launch(q, st.res, H.norm, st.xn, 1, n_embd, hc, hp.rms_eps);
@@ -832,7 +854,7 @@ int mtp_run_block(engine & e, q4_mtp_gpu_state & st, int32_t tok, const float * 
         i8_grp_quant_gemv_launch(q, &sd, 1, st.i8_hca_down.N, st.xn, nullptr, st.i8_hca_down.K, 1.0f / (float)hc);
         mtp_hc_up_mix(st, q, st.i8_hca_up, st.hca_inject, st.hca_inject_wt.type, st.mixed, hc);
     } else {
-        run_hc(hca2, st.i8_hca_down, st.i8_hca_up);
+        run_hc(hca2, st.i8_hca_down, st.i8_hca_up, &st.i8_hca_inject);
     }
     pmark(p_hca);
     dbg_rms("hc_mix", st.mixed, n_embd);
@@ -840,7 +862,13 @@ int mtp_run_block(engine & e, q4_mtp_gpu_state & st, int32_t tok, const float * 
     const int qdim = st.n_head * 2 * st.head_dim;
     const int odim = st.n_head * st.head_dim;
     const int kdim = st.n_head_kv * st.head_dim;
-    if (st.i8_dense) {
+    if (st.k5_dense) {
+        if (mtp_k5_quant(st, q, st.mixed, n_embd, 1, n_embd)) {
+            mtp_k5_apply(st, q, st.i8_wq, 1, n_embd, st.qbuf, qdim);
+            mtp_k5_apply(st, q, st.i8_wk, 1, n_embd, st.kbuf, kdim);
+            mtp_k5_apply(st, q, st.i8_wv, 1, n_embd, st.vbuf, kdim);
+        }
+    } else if (st.i8_dense) {
         i8_grp_seg sv[3] = {mtp_i8seg(st.i8_wq, st.qbuf), mtp_i8seg(st.i8_wk, st.kbuf),
                             mtp_i8seg(st.i8_wv, st.vbuf)};
         i8_grp_quant_gemv_fast_launch(q, sv, 3, qdim + 2 * kdim, st.mixed, nullptr, n_embd, 0.f);
@@ -874,7 +902,11 @@ int mtp_run_block(engine & e, q4_mtp_gpu_state & st, int32_t tok, const float * 
         }
     }
     dbg_rms("attn_out", st.attn_out, odim);
-    if (st.i8_dense) {
+    if (st.k5_dense) {
+        if (mtp_k5_quant(st, q, st.attn_out, odim, 1, odim)) {
+            mtp_k5_apply(st, q, st.i8_wo, 1, odim, st.block, n_embd);
+        }
+    } else if (st.i8_dense) {
         i8_grp_seg sw = mtp_i8seg(st.i8_wo, st.block);
         i8_grp_quant_gemv_fast_launch(q, &sw, 1, n_embd, st.attn_out, nullptr, odim, 0.f);
     } else {
@@ -897,7 +929,7 @@ int mtp_run_block(engine & e, q4_mtp_gpu_state & st, int32_t tok, const float * 
     if (hcfuse) {
         mtp_hc_up_mix(st, q, st.i8_hcf_up, st.hcf_inject, st.hcf_inject_wt.type, st.mixed, hc);
     } else {
-        run_hc(hcf, st.i8_hcf_down, st.i8_hcf_up);
+        run_hc(hcf, st.i8_hcf_down, st.i8_hcf_up, &st.i8_hcf_inject);
     }
     pmark(p_hcf);
     float * inj_ffn = st.inj;
@@ -944,7 +976,19 @@ int mtp_run_block(engine & e, q4_mtp_gpu_state & st, int32_t tok, const float * 
     pmark(p_sh);
     // shared expert: gate/up, silu-gated down, sigmoid gate added to the routed
     // result by the epilogue.
-    if (st.i8_dense) {
+    if (st.k5_dense) {
+        if (!sh_gu_done && mtp_k5_quant(st, q, st.mixed, n_embd, 1, n_embd)) {
+            mtp_k5_apply(st, q, st.i8_ffn_gate, 1, n_embd, st.sh, 2 * st.n_ff);
+            mtp_k5_apply(st, q, st.i8_ffn_up, 1, n_embd, st.sh + st.n_ff, 2 * st.n_ff);
+            sh_gu_done = true;
+        }
+        if (!sh_dn_done && sh_gu_done) {
+            vit_silu_mul_launch(q, st.sh, st.sh + st.n_ff, 2 * st.n_ff, st.gate, 1, st.n_ff);
+            if (mtp_k5_quant(st, q, st.gate, st.n_ff, 1, st.n_ff)) {
+                mtp_k5_apply(st, q, st.i8_ffn_down, 1, st.n_ff, st.shout, n_embd);
+            }
+        }
+    } else if (st.i8_dense) {
         if (!sh_gu_done) {
             i8_grp_seg sg2[2] = {mtp_i8seg(st.i8_ffn_gate, st.sh), mtp_i8seg(st.i8_ffn_up, st.sh + st.n_ff)};
             i8_grp_quant_gemv_launch(q, sg2, 2, 2 * st.n_ff, st.mixed, nullptr, n_embd, 0.f);
@@ -1229,9 +1273,9 @@ static void mtp_chain_body(engine & e, q4_mtp_gpu_state & st, int nsp) {
         }
     }
 
-    auto run_hc = [&](const gpu_hc & H, const q4_mtp_i8w & dW, const q4_mtp_i8w & uW) {
+    auto run_hc = [&](const gpu_hc & H, const q4_mtp_i8w & dW, const q4_mtp_i8w & uW, const q4_mtp_i8w * injW) {
         if (st.i8_dense) {
-            mtp_i8_hc(st, q, H.norm, dW, uW, H.inj, H.it, st.mixed, hp.rms_eps);
+            mtp_i8_hc(st, q, H.norm, dW, uW, H.inj, H.it, st.mixed, hp.rms_eps, injW);
             return;
         }
         q4_hc_norm_launch(q, st.res, H.norm, st.xn, 1, n_embd, hc, hp.rms_eps);
@@ -1256,14 +1300,20 @@ static void mtp_chain_body(engine & e, q4_mtp_gpu_state & st, int nsp) {
         i8_grp_quant_gemv_launch(q, &sd, 1, st.i8_hca_down.N, st.xn, nullptr, st.i8_hca_down.K, 1.0f / (float)hc);
         mtp_hc_up_mix(st, q, st.i8_hca_up, st.hca_inject, st.hca_inject_wt.type, st.mixed, hc);
     } else {
-        run_hc(hca2, st.i8_hca_down, st.i8_hca_up);
+        run_hc(hca2, st.i8_hca_down, st.i8_hca_up, &st.i8_hca_inject);
     }
 
     float * inj_attn = st.inj;
     const int qdim = st.n_head * 2 * st.head_dim;
     const int odim = st.n_head * st.head_dim;
     const int kdim = st.n_head_kv * st.head_dim;
-    if (st.i8_dense) {
+    if (st.k5_dense) {
+        if (mtp_k5_quant(st, q, st.mixed, n_embd, 1, n_embd)) {
+            mtp_k5_apply(st, q, st.i8_wq, 1, n_embd, st.qbuf, qdim);
+            mtp_k5_apply(st, q, st.i8_wk, 1, n_embd, st.kbuf, kdim);
+            mtp_k5_apply(st, q, st.i8_wv, 1, n_embd, st.vbuf, kdim);
+        }
+    } else if (st.i8_dense) {
         i8_grp_seg sv[3] = {mtp_i8seg(st.i8_wq, st.qbuf), mtp_i8seg(st.i8_wk, st.kbuf),
                             mtp_i8seg(st.i8_wv, st.vbuf)};
         i8_grp_quant_gemv_fast_launch(q, sv, 3, qdim + 2 * kdim, st.mixed, nullptr, n_embd, 0.f);
@@ -1284,7 +1334,11 @@ static void mtp_chain_body(engine & e, q4_mtp_gpu_state & st, int nsp) {
             be.attn_combine(st.partials, st.qbuf, st.attn_out, st.info_dev, st.n_head, st.head_dim, nsp, 1, 1);
         }
     }
-    if (st.i8_dense) {
+    if (st.k5_dense) {
+        if (mtp_k5_quant(st, q, st.attn_out, odim, 1, odim)) {
+            mtp_k5_apply(st, q, st.i8_wo, 1, odim, st.block, n_embd);
+        }
+    } else if (st.i8_dense) {
         i8_grp_seg sw = mtp_i8seg(st.i8_wo, st.block);
         i8_grp_quant_gemv_fast_launch(q, &sw, 1, n_embd, st.attn_out, nullptr, odim, 0.f);
     } else {
@@ -1303,7 +1357,7 @@ static void mtp_chain_body(engine & e, q4_mtp_gpu_state & st, int nsp) {
     if (hcfuse) {
         mtp_hc_up_mix(st, q, st.i8_hcf_up, st.hcf_inject, st.hcf_inject_wt.type, st.mixed, hc);
     } else {
-        run_hc(hcf, st.i8_hcf_down, st.i8_hcf_up);
+        run_hc(hcf, st.i8_hcf_down, st.i8_hcf_up, &st.i8_hcf_inject);
     }
     float * inj_ffn = st.inj;
     const int npairs = st.top_k;
@@ -1335,7 +1389,19 @@ static void mtp_chain_body(engine & e, q4_mtp_gpu_state & st, int nsp) {
     }
     q.memset(st.block, 0, (size_t)n_embd * sizeof(float));
     moe_reduce_launch(q, st.moe_acc, st.wts, st.top_k, 1, n_embd, n_embd, st.block, n_embd);
-    if (st.i8_dense) {
+    if (st.k5_dense) {
+        if (!sh_gu_done && mtp_k5_quant(st, q, st.mixed, n_embd, 1, n_embd)) {
+            mtp_k5_apply(st, q, st.i8_ffn_gate, 1, n_embd, st.sh, 2 * st.n_ff);
+            mtp_k5_apply(st, q, st.i8_ffn_up, 1, n_embd, st.sh + st.n_ff, 2 * st.n_ff);
+            sh_gu_done = true;
+        }
+        if (!sh_dn_done && sh_gu_done) {
+            vit_silu_mul_launch(q, st.sh, st.sh + st.n_ff, 2 * st.n_ff, st.gate, 1, st.n_ff);
+            if (mtp_k5_quant(st, q, st.gate, st.n_ff, 1, st.n_ff)) {
+                mtp_k5_apply(st, q, st.i8_ffn_down, 1, st.n_ff, st.shout, n_embd);
+            }
+        }
+    } else if (st.i8_dense) {
         if (!sh_gu_done) {
             i8_grp_seg sg2[2] = {mtp_i8seg(st.i8_ffn_gate, st.sh), mtp_i8seg(st.i8_ffn_up, st.sh + st.n_ff)};
             i8_grp_quant_gemv_launch(q, sg2, 2, 2 * st.n_ff, st.mixed, nullptr, n_embd, 0.f);
@@ -1726,24 +1792,42 @@ bool q4_mtp_gpu_init(engine & e, q4_mtp_gpu_state & st, int cap, int dev) {
     const auto dense_ok = [](const wt & w) {
         return w.data && w.K > 0 && w.N > 0 && (w.K % 32) == 0 && quant_row_bytes(w.type, w.K) > 0;
     };
-    const bool want_i8 = si::env::i32("PF_Q4_MTP_I8GEMV", 1) != 0 && st.hc == 4 && (st.n_embd % 32) == 0
-                         && (st.low_rank % 32) == 0 && (st.n_ff % 32) == 0 && dense_ok(L.wq) && dense_ok(L.wk)
-                         && dense_ok(L.wv) && dense_ok(L.wo) && dense_ok(L.ffn_gate) && dense_ok(L.ffn_up)
-                         && dense_ok(L.ffn_down) && dense_ok(X.hc_attn.down) && dense_ok(X.hc_attn.up)
-                         && dense_ok(X.hc_ffn.down) && dense_ok(X.hc_ffn.up) && dense_ok(MX.draft_eh_proj)
-                         && dense_ok(MX.draft_head.down) && dense_ok(MX.draft_head.up) && L.wq.K == st.n_embd
-                         && L.wk.K == st.n_embd && L.wv.K == st.n_embd && L.wo.K == st.n_head * st.head_dim
-                         && L.ffn_gate.K == st.n_embd && L.ffn_up.K == st.n_embd && L.ffn_down.K == st.n_ff
-                         && X.hc_attn.down.K == st.hc_dim && X.hc_attn.up.K == st.low_rank
-                         && X.hc_ffn.down.K == st.hc_dim && X.hc_ffn.up.K == st.low_rank
-                         && MX.draft_eh_proj.K == 2 * st.n_embd && MX.draft_head.down.K == st.hc_dim
-                         && MX.draft_head.up.K == st.low_rank;
-    st.i8_dense = want_i8;
+    const wt * dense_wts[] = {&L.wq,          &L.wk,          &L.wv,          &L.wo,
+                              &L.ffn_gate,    &L.ffn_up,      &L.ffn_down,    &X.hc_attn.down,
+                              &X.hc_attn.up,  &X.hc_attn.inject, &X.hc_ffn.down, &X.hc_ffn.up,
+                              &X.hc_ffn.inject, &MX.draft_eh_proj, &MX.draft_head.down, &MX.draft_head.up};
+    const bool want_dense = si::env::i32("PF_Q4_MTP_I8GEMV", 1) != 0 && st.hc == 4 && (st.n_embd % 32) == 0
+                            && (st.low_rank % 32) == 0 && (st.n_ff % 32) == 0 && L.wq.K == st.n_embd
+                            && L.wk.K == st.n_embd && L.wv.K == st.n_embd && L.wo.K == st.n_head * st.head_dim
+                            && L.ffn_gate.K == st.n_embd && L.ffn_up.K == st.n_embd
+                            && L.ffn_down.K == st.n_ff && X.hc_attn.down.K == st.hc_dim
+                            && X.hc_attn.up.K == st.low_rank && X.hc_attn.inject.K == st.hc_dim
+                            && X.hc_attn.inject.N == st.hc && X.hc_ffn.down.K == st.hc_dim
+                            && X.hc_ffn.up.K == st.low_rank && X.hc_ffn.inject.K == st.hc_dim
+                            && X.hc_ffn.inject.N == st.hc && MX.draft_eh_proj.K == 2 * st.n_embd
+                            && MX.draft_head.down.K == st.hc_dim && MX.draft_head.up.K == st.low_rank;
+    bool dense_all_ok = want_dense;
+    bool all_q8 = true, all_k5 = true;
+    for (const wt * w : dense_wts) {
+        if (!dense_ok(*w)) {
+            dense_all_ok = false;
+            break;
+        }
+        if (w->type != 8) {
+            all_q8 = false;
+        }
+        if (w->type != 13) {
+            all_k5 = false;
+        }
+    }
+    st.i8_dense = dense_all_ok && (all_q8 || all_k5);
+    st.k5_dense = st.i8_dense && all_k5;
     const int cb_req = si::env::i32("PF_Q4_MTP_COMMIT_BATCH", 16);
     const bool cb_geom = st.i8_dense && cb_req > 1 && st.hc == 4 && st.n_embd == 2048 && st.low_rank == 256
                          && st.hc_dim == 8192 && X.hc_attn.inject.data && X.hc_attn.inject.K == st.hc_dim
                          && X.hc_attn.inject.N == st.hc && si::dev::wg_clamped_for_queue(q, 512) >= 512;
-    const bool cb_eh_shared = cb_geom && si::env::i32("PF_Q4_MTP_EH_SHARED", 1) != 0 && (st.n_embd % 32) == 0;
+    const bool cb_eh_shared = cb_geom && !st.k5_dense && si::env::i32("PF_Q4_MTP_EH_SHARED", 1) != 0
+                              && (st.n_embd % 32) == 0;
     const bool cb_big = cb_geom && si::env::i32("PF_Q4_MTP_BIG_BATCH", 1) != 0 && cb_req > 8;
     const int cb_max = cb_geom ? std::min(cb_big ? 16 : 8, cb_req) : 1;
     st.cb_eh_shared = cb_eh_shared;
@@ -1754,6 +1838,14 @@ bool q4_mtp_gpu_init(engine & e, q4_mtp_gpu_state & st, int cap, int dev) {
         st.eh_xq = (int8_t *)mtp_alloc(e, st, devi, (size_t)st.hc * K);
         st.eh_asa = (uint16_t *)mtp_alloc(e, st, devi, (size_t)st.hc * ng * sizeof(uint16_t));
         st.eh_xs = mtp_f32(e, st, devi, (size_t)st.hc * ng);
+        if (st.k5_dense) {
+            st.k5_rows_cap = std::max(16, 16 * st.hc);
+            st.k5_k_cap = std::max({2 * st.n_embd, st.hc_dim, st.n_embd, st.low_rank, st.n_ff});
+            st.k5_xq = (int8_t *)mtp_alloc(e, st, devi, (size_t)st.k5_rows_cap * (size_t)st.k5_k_cap);
+            st.k5_asa = (uint16_t *)mtp_alloc(e, st, devi,
+                                              (size_t)st.k5_rows_cap * (size_t)(st.k5_k_cap / 32) * sizeof(uint16_t));
+            st.k5_xs = mtp_f32(e, st, devi, (size_t)st.k5_rows_cap * (size_t)(st.k5_k_cap / 32));
+        }
         for (int ci = 0; ci < 2; ci++) {
             st.commit_cat_dev[ci] = mtp_f32(e, st, devi, (size_t)cb_max * st.hc * 2 * (size_t)st.n_embd);
             st.commit_cat_host[ci] = (float *)sycl::malloc_host(
@@ -1774,11 +1866,24 @@ bool q4_mtp_gpu_init(engine & e, q4_mtp_gpu_state & st, int cap, int dev) {
         }
     }
     auto up_i8 = [&](const wt & w, q4_mtp_i8w & dst) {
-        std::vector<int8_t> w8;
-        std::vector<uint16_t> wsc;
-        mtp_convert_i8(w, w8, wsc);
-        dst.w8 = (const int8_t *)up.up(w8.data(), w8.size());
-        dst.wsc = (const uint16_t *)up.up(wsc.data(), wsc.size() * sizeof(uint16_t));
+        if (w.type == 8) {
+            std::vector<int8_t> w8;
+            std::vector<uint16_t> wsc;
+            if (!mtp_copy_q8_verbatim(w, w8, wsc)) {
+                throw std::runtime_error("q4 mtp gpu: Q8_0 dense plane copy failed");
+            }
+            dst.w8 = (const int8_t *)up.up(w8.data(), w8.size());
+            dst.wsc = (const uint16_t *)up.up(wsc.data(), wsc.size() * sizeof(uint16_t));
+        } else {
+            si::k5t kt;
+            if (!si::k5_pack(w.type, w.data, w.K, w.N, kt)) {
+                throw std::runtime_error("q4 mtp gpu: native Q5_K dense plane pack failed");
+            }
+            dst.k5_vals = (const uint8_t *)up.up(kt.vals.data(), kt.vals.size());
+            dst.k5_hi = (const uint8_t *)up.up(kt.hi.data(), kt.hi.size());
+            dst.k5_scales = (const uint16_t *)up.up(kt.scale.data(), kt.scale.size() * sizeof(uint16_t));
+            dst.k5_off = (const uint16_t *)up.up(kt.off.data(), kt.off.size() * sizeof(uint16_t));
+        }
         dst.K = w.K;
         dst.N = w.N;
     };
@@ -1792,8 +1897,10 @@ bool q4_mtp_gpu_init(engine & e, q4_mtp_gpu_state & st, int cap, int dev) {
         up_i8(L.ffn_down, st.i8_ffn_down);
         up_i8(X.hc_attn.down, st.i8_hca_down);
         up_i8(X.hc_attn.up, st.i8_hca_up);
+        up_i8(X.hc_attn.inject, st.i8_hca_inject);
         up_i8(X.hc_ffn.down, st.i8_hcf_down);
         up_i8(X.hc_ffn.up, st.i8_hcf_up);
+        up_i8(X.hc_ffn.inject, st.i8_hcf_inject);
         up_i8(MX.draft_eh_proj, st.i8_eh);
         up_i8(MX.draft_head.down, st.i8_hc_head_down);
         up_i8(MX.draft_head.up, st.i8_hc_head_up);
@@ -1821,11 +1928,11 @@ bool q4_mtp_gpu_init(engine & e, q4_mtp_gpu_state & st, int cap, int dev) {
     st.hcf_inject = up.wt(X.hc_ffn.inject);
     st.hca_inject_wt = X.hc_attn.inject;
     st.hcf_inject_wt = X.hc_ffn.inject;
-    if (st.i8_dense) {
+    if (st.i8_dense && !st.k5_dense) {
         // q4_up_gemv only understands Q8_0(8)/bf16(30)/Q5_1(7)/F32; the bundled
-        // draft's HC inject slice is Q5_K.  Dequantize it once to a tiny F32
-        // plane [4][8192] (128 KB) so the grouped-int8 draft path and the batch
-        // staging kernel can consume it without mislabelling Q5_K as F32.
+        // draft's HC inject slice is Q5_K, which now keeps its native k5 planes
+        // instead of being re-quantized.  The sidecar Q8_0 inject already has a
+        // native raw copy for q4_up_gemv.
         auto inj_f32 = [&](const wt & w, const float *& dst) {
             if (w.type == 8 || w.type == 30 || w.type == 7) {
                 return;
@@ -1872,6 +1979,7 @@ bool q4_mtp_gpu_init(engine & e, q4_mtp_gpu_state & st, int cap, int dev) {
         st.cb_q = mtp_f32(e, st, devi, (size_t)T * (size_t)qdim);
         st.cb_k = mtp_f32(e, st, devi, (size_t)T * (size_t)kdim);
         st.cb_v = mtp_f32(e, st, devi, (size_t)T * (size_t)kdim);
+        st.cb_gate = mtp_f32(e, st, devi, (size_t)T * (size_t)st.hc_dim);
         st.cb_eh_xq = (int8_t *)mtp_alloc(e, st, devi, (size_t)eh_rows * (size_t)(2 * st.n_embd));
         st.cb_eh_asa = (uint16_t *)mtp_alloc(e, st, devi, (size_t)eh_rows * ng_cat * sizeof(uint16_t));
         st.cb_eh_xs = mtp_f32(e, st, devi, (size_t)eh_rows * ng_cat);
@@ -1882,13 +1990,15 @@ bool q4_mtp_gpu_init(engine & e, q4_mtp_gpu_state & st, int cap, int dev) {
         st.cb_qkv_asa = (uint16_t *)mtp_alloc(e, st, devi, (size_t)T * ng_emb * sizeof(uint16_t));
         st.cb_qkv_xs = mtp_f32(e, st, devi, (size_t)T * ng_emb);
         std::vector<uint16_t> wst((size_t)st.low_rank * ng_dn);
-        {
+        if (!st.k5_dense) {
             // Row-major [N][ng] weight scales for the M-row HC down kernel; the
             // grouped-int8 planes store the transposed g-major plane, so derive
             // the scales from the same conversion instead of assuming Q8_0.
             std::vector<int8_t> dummy8;
             std::vector<uint16_t> gsc;
-            mtp_convert_i8(X.hc_attn.down, dummy8, gsc);
+            if (!mtp_copy_q8_verbatim(X.hc_attn.down, dummy8, gsc)) {
+                throw std::runtime_error("q4 mtp gpu: HC down Q8_0 scale plane failed");
+            }
             for (int n = 0; n < st.low_rank; n++) {
                 for (size_t g = 0; g < ng_dn; g++) {
                     wst[(size_t)n * ng_dn + g] = gsc[g * (size_t)st.low_rank + (size_t)n];
@@ -1896,9 +2006,9 @@ bool q4_mtp_gpu_init(engine & e, q4_mtp_gpu_state & st, int cap, int dev) {
             }
             st.cb_dn_wsc_t = (uint16_t *)up.up(wst.data(), wst.size() * sizeof(uint16_t));
         }
-        if (st.hca_inject_f32) {
+        if (!st.k5_dense && st.hca_inject_f32) {
             st.cb_inj_f32 = const_cast<float *>(st.hca_inject_f32);
-        } else {
+        } else if (!st.k5_dense) {
             std::vector<float> if32((size_t)st.hc * (size_t)st.hc_dim);
             const wt & iw = X.hc_attn.inject;
             const size_t rb = quant_row_bytes(iw.type, st.hc_dim);
@@ -2067,6 +2177,10 @@ void q4_mtp_gpu_free(engine & e, q4_mtp_gpu_state & st) {
     fr(st.cb_q, q);
     fr(st.cb_k, q);
     fr(st.cb_v, q);
+    fr(st.cb_gate, q);
+    fr(st.k5_xq, q);
+    fr(st.k5_asa, q);
+    fr(st.k5_xs, q);
     fr(st.cb_eh_xq, q);
     fr(st.cb_eh_asa, q);
     fr(st.cb_eh_xs, q);
@@ -2718,46 +2832,51 @@ static void q4_mtp_gpu_commit_batch(engine & e, q4_mtp_gpu_state & st, const int
         inf->slot[0] = 0;
         inf->active[0] = 1;
         inf->mrope_on = 0;
-        for (int t0 = 0; t0 < T; t0 += 2) {
-            const int m_tok = std::min(2, T - t0);
-            const int rows = m_tok * hc;
-            const float * catp = st.commit_cat_dev[sl] + (size_t)t0 * one_cat;
-            i8_grp_seg s = mtp_i8seg(st.i8_eh, st.cb_res + (size_t)t0 * (size_t)hc_dim);
-            s.out_stride = n_embd;
-            // The verify multi-row GEMV stages the M activation rows in SLM once
-            // per work-group and reuses them across RB output rows; rows_multi
-            // re-read the whole activation for every output row (L2-bound).
-            if (!q4_verify_i8_gemv_launch(q, &s, 1, n_embd, catp, 2 * n_embd, rows, 2 * n_embd)) {
-                moe_actq_launch(q, catp, 2 * n_embd, rows, 2 * n_embd, st.cb_eh_xq, st.cb_eh_asa, st.cb_eh_xs);
-                i8_grp_gemv_rows_multi_launch(q, &s, 1, n_embd, st.cb_eh_xq, st.cb_eh_asa, st.cb_eh_xs, rows,
-                                              2 * n_embd);
+        if (st.k5_dense) {
+            const int rows = T * hc;
+            if (!mtp_k5_quant(st, q, st.commit_cat_dev[sl], 2 * n_embd, rows, 2 * n_embd)
+                || !mtp_k5_apply(st, q, st.i8_eh, rows, 2 * n_embd, st.cb_res, n_embd)) {
+                q.wait();
+                for (int t = 0; t < T; t++) {
+                    const float * h = (pos0 + t > 0) ? (hres + (size_t)(pos0 + t - 1) * (size_t)hc_dim) : nullptr;
+                    q4_mtp_gpu_commit(e, st, prompt[pos0 + t], h, pos0 + t);
+                }
+                return;
+            }
+        } else {
+            for (int t0 = 0; t0 < T; t0 += 2) {
+                const int m_tok = std::min(2, T - t0);
+                const int rows = m_tok * hc;
+                const float * catp = st.commit_cat_dev[sl] + (size_t)t0 * one_cat;
+                i8_grp_seg s = mtp_i8seg(st.i8_eh, st.cb_res + (size_t)t0 * (size_t)hc_dim);
+                s.out_stride = n_embd;
+                // The verify multi-row GEMV stages the M activation rows in SLM once
+                // per work-group and reuses them across RB output rows; rows_multi
+                // re-read the whole activation for every output row (L2-bound).
+                if (!q4_verify_i8_gemv_launch(q, &s, 1, n_embd, catp, 2 * n_embd, rows, 2 * n_embd)) {
+                    moe_actq_launch(q, catp, 2 * n_embd, rows, 2 * n_embd, st.cb_eh_xq, st.cb_eh_asa, st.cb_eh_xs);
+                    i8_grp_gemv_rows_multi_launch(q, &s, 1, n_embd, st.cb_eh_xq, st.cb_eh_asa, st.cb_eh_xs, rows,
+                                                  2 * n_embd);
+                }
             }
         }
         tgroup(tp_ph, g_mtp_stage_prof.eh);
     }
     step_info * inf = st.commit_info[sl];
     q4_hc_norm_launch(q, st.cb_res, st.hca_norm, st.cb_xn, T, n_embd, hc, hp.rms_eps);
-    moe_actq_launch(q, st.cb_xn, hc_dim, T, hc_dim, st.cb_dn_xq, st.cb_dn_asa, st.cb_dn_xs);
-    if (!q4_hc_down_quant_rows_launch(q, st.cb_dn_xq, st.cb_dn_asa, st.i8_hca_down.w8, st.cb_dn_wsc_t, st.cb_lo, T,
-                                      hc_dim, lr, 1.0f / (float)hc)
-        || !q4_hc_up_mix_verify_launch(q, st.cb_lo, st.i8_hca_up.w8, st.i8_hca_up.wsc, hc_dim, st.cb_inj_f32, hc_dim,
-                                       hc, st.cb_xn, st.cb_inj, st.cb_mixed, nullptr, T, n_embd, hc)) {
-        // Geometry rejected by the M-row HC kernels on this card: fall back to
-        // the per-token commit for these positions (it overwrites the same KV).
-        // Drain the queue first: the fallback rewrites the pinned cat slot that
-        // the batch's async memcpy may still be reading.
-        q.wait();
-        for (int t = 0; t < T; t++) {
-            const float * h = (pos0 + t > 0) ? (hres + (size_t)(pos0 + t - 1) * (size_t)hc_dim) : nullptr;
-            q4_mtp_gpu_commit(e, st, prompt[pos0 + t], h, pos0 + t);
+    if (st.k5_dense) {
+        bool hc_ok = mtp_k5_quant(st, q, st.cb_xn, hc_dim, T, hc_dim)
+                     && mtp_k5_apply(st, q, st.i8_hca_down, T, hc_dim, st.cb_lo, lr)
+                     && mtp_k5_apply(st, q, st.i8_hca_inject, T, hc_dim, st.cb_inj, hc);
+        if (hc_ok) {
+            q4_silu_scale_launch(q, st.cb_lo, T * lr, 1.0f / (float)hc);
+            hc_ok = mtp_k5_quant(st, q, st.cb_lo, lr, T, lr)
+                    && mtp_k5_apply(st, q, st.i8_hca_up, T, lr, st.cb_gate, hc_dim);
+            if (hc_ok) {
+                q4_hc_mix_launch(q, st.cb_xn, st.cb_gate, st.cb_mixed, T, n_embd, hc);
+            }
         }
-        return;
-    }
-    tgroup(tp_ph, g_mtp_stage_prof.hc);
-    i8_grp_seg sv[3] = {mtp_i8seg(st.i8_wq, st.cb_q), mtp_i8seg(st.i8_wk, st.cb_k),
-                        mtp_i8seg(st.i8_wv, st.cb_v)};
-    if (!q4_verify_i8_gemv_launch(q, sv, 3, qdim + 2 * kdim, st.cb_mixed, n_embd, T, n_embd)) {
-        if (T > 9) {
+        if (!hc_ok) {
             q.wait();
             for (int t = 0; t < T; t++) {
                 const float * h = (pos0 + t > 0) ? (hres + (size_t)(pos0 + t - 1) * (size_t)hc_dim) : nullptr;
@@ -2765,9 +2884,53 @@ static void q4_mtp_gpu_commit_batch(engine & e, q4_mtp_gpu_state & st, const int
             }
             return;
         }
-        moe_actq_launch(q, st.cb_mixed, n_embd, T, n_embd, st.cb_qkv_xq, st.cb_qkv_asa, st.cb_qkv_xs);
-        i8_grp_gemv_rows_multi_launch(q, sv, 3, qdim + 2 * kdim, st.cb_qkv_xq, st.cb_qkv_asa, st.cb_qkv_xs, T,
-                                      n_embd);
+    } else {
+        moe_actq_launch(q, st.cb_xn, hc_dim, T, hc_dim, st.cb_dn_xq, st.cb_dn_asa, st.cb_dn_xs);
+        if (!q4_hc_down_quant_rows_launch(q, st.cb_dn_xq, st.cb_dn_asa, st.i8_hca_down.w8, st.cb_dn_wsc_t, st.cb_lo,
+                                          T, hc_dim, lr, 1.0f / (float)hc)
+            || !q4_hc_up_mix_verify_launch(q, st.cb_lo, st.i8_hca_up.w8, st.i8_hca_up.wsc, hc_dim, st.cb_inj_f32,
+                                           hc_dim, hc, st.cb_xn, st.cb_inj, st.cb_mixed, nullptr, T, n_embd, hc)) {
+            // Geometry rejected by the M-row HC kernels on this card: fall back
+            // to the per-token commit for these positions (it overwrites the
+            // same KV).  Drain the queue first: the fallback rewrites the pinned
+            // cat slot that the batch's async memcpy may still be reading.
+            q.wait();
+            for (int t = 0; t < T; t++) {
+                const float * h = (pos0 + t > 0) ? (hres + (size_t)(pos0 + t - 1) * (size_t)hc_dim) : nullptr;
+                q4_mtp_gpu_commit(e, st, prompt[pos0 + t], h, pos0 + t);
+            }
+            return;
+        }
+    }
+    tgroup(tp_ph, g_mtp_stage_prof.hc);
+    if (st.k5_dense) {
+        if (!mtp_k5_quant(st, q, st.cb_mixed, n_embd, T, n_embd)
+            || !mtp_k5_apply(st, q, st.i8_wq, T, n_embd, st.cb_q, qdim)
+            || !mtp_k5_apply(st, q, st.i8_wk, T, n_embd, st.cb_k, kdim)
+            || !mtp_k5_apply(st, q, st.i8_wv, T, n_embd, st.cb_v, kdim)) {
+            q.wait();
+            for (int t = 0; t < T; t++) {
+                const float * h = (pos0 + t > 0) ? (hres + (size_t)(pos0 + t - 1) * (size_t)hc_dim) : nullptr;
+                q4_mtp_gpu_commit(e, st, prompt[pos0 + t], h, pos0 + t);
+            }
+            return;
+        }
+    } else {
+        i8_grp_seg sv[3] = {mtp_i8seg(st.i8_wq, st.cb_q), mtp_i8seg(st.i8_wk, st.cb_k),
+                            mtp_i8seg(st.i8_wv, st.cb_v)};
+        if (!q4_verify_i8_gemv_launch(q, sv, 3, qdim + 2 * kdim, st.cb_mixed, n_embd, T, n_embd)) {
+            if (T > 9) {
+                q.wait();
+                for (int t = 0; t < T; t++) {
+                    const float * h = (pos0 + t > 0) ? (hres + (size_t)(pos0 + t - 1) * (size_t)hc_dim) : nullptr;
+                    q4_mtp_gpu_commit(e, st, prompt[pos0 + t], h, pos0 + t);
+                }
+                return;
+            }
+            moe_actq_launch(q, st.cb_mixed, n_embd, T, n_embd, st.cb_qkv_xq, st.cb_qkv_asa, st.cb_qkv_xs);
+            i8_grp_gemv_rows_multi_launch(q, sv, 3, qdim + 2 * kdim, st.cb_qkv_xq, st.cb_qkv_asa, st.cb_qkv_xs, T,
+                                          n_embd);
+        }
     }
     tgroup(tp_ph, g_mtp_stage_prof.qkv);
     kv_scope ks(kv_dtype_t::f16, kv_dtype_t::f16);
@@ -2845,9 +3008,17 @@ void q4_mtp_gpu_commit(engine & e, q4_mtp_gpu_state & st, int32_t tok, const flo
         inf->pos[0] = pos;
         mtp_i8_eh(st, q, st.commit_cat_dev[sl]);
         mtp_i8_hc_upmix(st, q, st.hca_norm, st.i8_hca_down, st.i8_hca_up, st.mixed, hp.rms_eps);
-        i8_grp_seg sv[3] = {mtp_i8seg(st.i8_wq, st.qbuf), mtp_i8seg(st.i8_wk, st.kbuf),
-                            mtp_i8seg(st.i8_wv, st.vbuf)};
-        i8_grp_quant_gemv_fast_launch(q, sv, 3, qdim + 2 * kdim, st.mixed, nullptr, n_embd, 0.f);
+        if (st.k5_dense) {
+            if (mtp_k5_quant(st, q, st.mixed, n_embd, 1, n_embd)) {
+                mtp_k5_apply(st, q, st.i8_wq, 1, n_embd, st.qbuf, qdim);
+                mtp_k5_apply(st, q, st.i8_wk, 1, n_embd, st.kbuf, kdim);
+                mtp_k5_apply(st, q, st.i8_wv, 1, n_embd, st.vbuf, kdim);
+            }
+        } else {
+            i8_grp_seg sv[3] = {mtp_i8seg(st.i8_wq, st.qbuf), mtp_i8seg(st.i8_wk, st.kbuf),
+                                mtp_i8seg(st.i8_wv, st.vbuf)};
+            i8_grp_quant_gemv_fast_launch(q, sv, 3, qdim + 2 * kdim, st.mixed, nullptr, n_embd, 0.f);
+        }
         kv_scope ks(kv_dtype_t::f16, kv_dtype_t::f16);
         be.qk_norm_rope(st.qbuf, st.kbuf, st.vbuf, st.q_norm, st.k_norm, st.kv_k, st.kv_v, st.tables, inf,
                         st.n_head, st.n_head_kv, st.head_dim, st.n_rot, st.rope_base, e.rope_freqs_for(dev), 1.0f,
@@ -2881,9 +3052,17 @@ void q4_mtp_gpu_commit(engine & e, q4_mtp_gpu_state & st, int32_t tok, const flo
         // The inject output is dead for a commit; only the attention mixer's
         // `mixed` feeds q/k/v.
         mtp_i8_hc_upmix(st, q, st.hca_norm, st.i8_hca_down, st.i8_hca_up, st.mixed, hp.rms_eps);
-        i8_grp_seg sv[3] = {mtp_i8seg(st.i8_wq, st.qbuf), mtp_i8seg(st.i8_wk, st.kbuf),
-                            mtp_i8seg(st.i8_wv, st.vbuf)};
-        i8_grp_quant_gemv_fast_launch(q, sv, 3, qdim + 2 * kdim, st.mixed, nullptr, n_embd, 0.f);
+        if (st.k5_dense) {
+            if (mtp_k5_quant(st, q, st.mixed, n_embd, 1, n_embd)) {
+                mtp_k5_apply(st, q, st.i8_wq, 1, n_embd, st.qbuf, qdim);
+                mtp_k5_apply(st, q, st.i8_wk, 1, n_embd, st.kbuf, kdim);
+                mtp_k5_apply(st, q, st.i8_wv, 1, n_embd, st.vbuf, kdim);
+            }
+        } else {
+            i8_grp_seg sv[3] = {mtp_i8seg(st.i8_wq, st.qbuf), mtp_i8seg(st.i8_wk, st.kbuf),
+                                mtp_i8seg(st.i8_wv, st.vbuf)};
+            i8_grp_quant_gemv_fast_launch(q, sv, 3, qdim + 2 * kdim, st.mixed, nullptr, n_embd, 0.f);
+        }
     } else {
         static const bool eh_fuse = si::env::i32("PF_Q4_MTP_EH_FUSE", 1) != 0;
         if (eh_fuse && hc <= 4) {

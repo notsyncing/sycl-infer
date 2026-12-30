@@ -28,9 +28,18 @@
 #include "engine.h"
 #include "arch/qwen4exp/hparams.h"
 #include "arch/qwen4exp/mtp.h"
+#include "arch/qwen4exp/accessors.h"
 
 using namespace si;
 using clk = std::chrono::steady_clock;
+static int g_fail = 0;
+#define CHECK(cond)                                                                                                    \
+    do {                                                                                                               \
+        if (!(cond)) {                                                                                                 \
+            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);                                            \
+            g_fail++;                                                                                                  \
+        }                                                                                                              \
+    } while (0)
 static double ms_since(clk::time_point a) {
     return std::chrono::duration<double, std::milli>(clk::now() - a).count();
 }
@@ -168,6 +177,32 @@ int main(int argc, char ** argv) {
             return 1;
         }
         printf("gpu draft init %.1fs (dev %d)\n", ms_since(gi) / 1000.0, gdev);
+        // Native dense draft path: the Q8_0 sidecar keeps its lossless grouped
+        // planes, while the bundled Q5_K block must take the native k5t planes
+        // read by dense_k5_gemm_launch (no dense int8 conversion copy).  A
+        // mis-selected path here would silently fall back to the raw GEMV or
+        // feed the int8 kernels stale/null planes on the first draft step.
+        const qwen4exp_model_extras & MX = q4_model(e.m);
+        bool all_k5 = MX.draft_layer != nullptr;
+        const layer_t * DL = MX.draft_layer.get();
+        if (DL) {
+            const wt * dw[] = {&DL->wq,        &DL->wk,        &DL->wv,          &DL->wo,
+                               &DL->ffn_gate,  &DL->ffn_up,    &DL->ffn_down};
+            for (const wt * w : dw) {
+                if (w->type != 13) {
+                    all_k5 = false;
+                }
+            }
+        }
+        CHECK(gst.i8_dense);
+        CHECK(gst.k5_dense == all_k5);
+        if (all_k5) {
+            CHECK(gst.k5_xq && gst.k5_asa && gst.k5_xs);
+            CHECK(gst.i8_wq.is_k5() && !gst.i8_wq.is_q8());
+        } else {
+            CHECK(!gst.k5_dense && gst.i8_wq.is_q8());
+        }
+        printf("dense draft path: %s\n", gst.k5_dense ? "native Q5_K k5t planes" : "Q8_0 grouped verbatim");
     } else {
         q4_mtp_init(e, st, ctx + 8);
     }
@@ -289,5 +324,9 @@ int main(int argc, char ** argv) {
            ttot[0] ? 100.0 * thit[0] / ttot[0] : 0.0, ttot[1] ? 100.0 * thit[1] / ttot[1] : 0.0,
            ttot[2] ? 100.0 * thit[2] / ttot[2] : 0.0, ttot[3] ? 100.0 * thit[3] / ttot[3] : 0.0,
            ttt ? 100.0 * tth / ttt : 0.0);
+    if (g_fail) {
+        fprintf(stderr, "test_q4exp_mtp_accept: %d check(s) failed\n", g_fail);
+        return 1;
+    }
     return 0;
 }

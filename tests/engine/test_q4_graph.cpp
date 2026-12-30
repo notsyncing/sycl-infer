@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "engine.h"
+#include "device/device_profile.h"
 
 using namespace si;
 
@@ -55,6 +56,22 @@ int main(int argc, char ** argv) {
         engine e(ec);
 
         const int nvoc = e.m.hp.n_vocab;
+        {
+            const char * dn_env = si::env::str("PF_DENSE_NATIVE");
+            for (size_t d = 0; d < e.q4x_.q4_dense_native_.size(); d++) {
+                const bool want =
+                        dn_env ? std::atoi(dn_env) != 0 : si::dev::for_queue(e.dev_queue((int)d)).wt.dense_native != 0;
+                if ((e.q4x_.q4_dense_native_[d] != 0) != want) {
+                    fprintf(stderr, "test_q4_graph: dense-native flag mismatch on device %zu\n", d);
+                    return 1;
+                }
+            }
+            int ndn = 0;
+            for (char v : e.q4x_.q4_dense_native_) {
+                ndn += v ? 1 : 0;
+            }
+            fprintf(stderr, "[q4graph] dense stores: native devices=%d/%zu\n", ndn, e.q4x_.q4_dense_native_.size());
+        }
         std::vector<int> base = e.tk.encode(
             "A graphics processing unit executes a matrix multiplication by tiling it into sub-blocks that fit "
             "in its on-chip memory. The arithmetic intensity of a quantized neural network is the ratio of "

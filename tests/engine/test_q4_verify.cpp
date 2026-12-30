@@ -30,6 +30,8 @@
 #include <vector>
 
 #include "engine.h"
+#include "device/device_profile.h"
+#include "model/arch/qwen4exp/accessors.h"
 
 using namespace si;
 
@@ -73,6 +75,76 @@ int main(int argc, char ** argv) {
         ec.layer_map = lm ? lm : "0-23:gpu.0,24-47:gpu.1";
         ec.moe_vram_mb = mv ? (size_t)strtoull(mv, nullptr, 10) : (size_t)17500;
         engine e(ec);
+
+        {
+            // Native dense store plumbing: on an A770 (dense_native profile)
+            // the Q8_0 shared-expert linears must resolve to native-width grouped
+            // planes (lossless Q8 layout) and the BF16 PLE projections to the
+            // native BF16 store, with no dense int8 conversion copy.
+            const char * dn_env = si::env::str("PF_DENSE_NATIVE");
+            const bool expected = dn_env ? std::atoi(dn_env) != 0
+                                         : si::dev::for_queue(e.dev_queue(0)).wt.dense_native != 0;
+            if (expected && e.m.extras && e.m.extras->k == arch_model_extras::kind::qwen4exp) {
+                const int nd = e.multi_dev ? (int)e.backends_.size() : 1;
+                auto native_any = [&](const wt & t) {
+                    if (!t.data) {
+                        return false;
+                    }
+                    for (int d = 0; d < nd; d++) {
+                        dnnl_gemm * D = e.dnnl_for(d);
+                        if (D && D->has_weight_native(t.data)) {
+                            return true;
+                        }
+                    }
+                    return false;
+                };
+                auto planes_any = [&](const wt & t) {
+                    if (!t.data) {
+                        return false;
+                    }
+                    for (int d = 0; d < nd; d++) {
+                        dnnl_gemm * D = e.dnnl_for(d);
+                        const int8_t * w8 = nullptr;
+                        const uint16_t * wsc = nullptr;
+                        int K = 0, N = 0;
+                        if (D && D->weight_i8_group_planes(t.data, &w8, &wsc, &K, &N)) {
+                            return true;
+                        }
+                    }
+                    return false;
+                };
+                int q8_n = 0, q8_nat = 0, q8_planes = 0;
+                int bf16_n = 0, bf16_nat = 0;
+                for (layer_t & L : e.m.layers) {
+                    layer_t::wl wls[7];
+                    const int nw = L.lay_wts(wls, true);
+                    for (int i = 0; i < nw; i++) {
+                        if (wls[i].w && wls[i].w->type == 8) {
+                            q8_n++;
+                            q8_nat += native_any(*wls[i].w) ? 1 : 0;
+                            q8_planes += planes_any(*wls[i].w) ? 1 : 0;
+                        }
+                    }
+                    const qwen4exp_layer & QL = q4_layer(L);
+                    if (QL.ple.ok()) {
+                        for (const wt * t : {&QL.ple.key, &QL.ple.value}) {
+                            if (t->data && t->type == 30) {
+                                bf16_n++;
+                                bf16_nat += native_any(*t) ? 1 : 0;
+                            }
+                        }
+                    }
+                }
+                fprintf(stderr, "[q4verify] dense native: Q8_0 %d/%d native (%d grouped planes), BF16 %d/%d native\n",
+                        q8_nat, q8_n, q8_planes, bf16_nat, bf16_n);
+                if ((q8_n > 0 && (q8_nat != q8_n || q8_planes != q8_n))
+                    || (bf16_n > 0 && bf16_nat != bf16_n)) {
+                    fprintf(stderr, "FAIL: dense native store plumbing mismatch (Q8_0 %d/%d nat %d planes, BF16 %d/%d nat)\n",
+                            q8_nat, q8_n, q8_planes, bf16_nat, bf16_n);
+                    return 1;
+                }
+            }
+        }
 
         const int NWARM = 96; // 3 full kMaxT rows: one mode-2 forward
         const int NCALL = 6;  // n = 1..6 drafted-token verify widths

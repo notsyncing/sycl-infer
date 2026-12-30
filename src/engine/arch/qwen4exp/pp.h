@@ -36,7 +36,7 @@ enum class reason {
     not_two_gpu,
     mtp_active,
     verify_active,
-    dnnl_missing,
+    dense_missing,
     host_router,
     hist,
     ffcmp,
@@ -44,7 +44,7 @@ enum class reason {
     pref_dev_ids,
     ablation,
     bank_incomplete,
-    shared_dnnl_missing,
+    shared_dense_missing,
     layer_split,
     ple_split,
     pc_grid,
@@ -63,7 +63,7 @@ inline const char * reason_str(reason r) {
     case reason::not_two_gpu: return "not-two-gpu";
     case reason::mtp_active: return "mtp-active";
     case reason::verify_active: return "verify-active";
-    case reason::dnnl_missing: return "non-dnnl";
+    case reason::dense_missing: return "no-dense-store";
     case reason::host_router: return "host-router";
     case reason::hist: return "moe-hist";
     case reason::ffcmp: return "ffcmp";
@@ -71,7 +71,7 @@ inline const char * reason_str(reason r) {
     case reason::pref_dev_ids: return "host-routed-ids";
     case reason::ablation: return "ablation";
     case reason::bank_incomplete: return "bank-not-full-residency";
-    case reason::shared_dnnl_missing: return "shared-expert-not-dnnl";
+    case reason::shared_dense_missing: return "shared-expert-no-dense-store";
     case reason::layer_split: return "bad-layer-split";
     case reason::ple_split: return "ple-layer-not-stage0";
     case reason::pc_grid: return "pc-chunk-grid-mismatch";
@@ -171,7 +171,7 @@ struct gate_input {
     bool q4_mtp_enabled = false;
     bool verify_on = false;
     bool two_gpu = false;
-    bool has_dnnl = false;
+    bool has_dense_store = false;
     bool host_router = false;
     bool hist = false;
     bool ffcmp = false;
@@ -179,7 +179,11 @@ struct gate_input {
     bool pref_dev_ids = true;
     bool ablation = false;
     bool all_full_bank = false;
-    bool all_shared_dnnl = false;
+    // Native dense stores and the oneDNN-int8 fallback store are both
+    // per-device, GPU-resident dense stores.  The flag means every layer's
+    // shared gate/up/down is backed by one (not a host fallback).
+    bool dense_native = false;
+    bool all_shared_dense = false;
     int split = -1;
     bool ple_split_ok = true;
     bool pc_enabled = false;
@@ -224,8 +228,8 @@ inline gate_result evaluate(policy pol, const gate_input & g, int n, int kMaxT) 
     if (g.scoring) {
         return {false, reason::scoring};
     }
-    if (!g.has_dnnl) {
-        return {false, reason::dnnl_missing};
+    if (!g.has_dense_store) {
+        return {false, reason::dense_missing};
     }
     if (g.host_router) {
         return {false, reason::host_router};
@@ -248,8 +252,9 @@ inline gate_result evaluate(policy pol, const gate_input & g, int n, int kMaxT) 
     if (!g.all_full_bank) {
         return {false, reason::bank_incomplete};
     }
-    if (!g.all_shared_dnnl) {
-        return {false, reason::shared_dnnl_missing};
+    (void)g.dense_native;
+    if (!g.all_shared_dense) {
+        return {false, reason::shared_dense_missing};
     }
     if (g.split <= 0) {
         return {false, reason::layer_split};

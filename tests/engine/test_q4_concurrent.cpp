@@ -33,6 +33,7 @@
 #include <vector>
 
 #include "engine.h"
+#include "device/device_profile.h"
 
 using namespace si;
 
@@ -277,6 +278,19 @@ int main(int argc, char ** argv) {
                 e.m.hp.n_layer, nvoc, (int)e.pc_enabled, ec.max_slots, e.state_slots(), nr, steps);
         CHECK(e.pc_enabled);
         CHECK(e.state_slots() >= std::min(ec.max_slots, kMaxB));
+        {
+            const char * dn_env = si::env::str("PF_DENSE_NATIVE");
+            for (size_t d = 0; d < e.q4x_.q4_dense_native_.size(); d++) {
+                const bool want =
+                        dn_env ? std::atoi(dn_env) != 0 : si::dev::for_queue(e.dev_queue((int)d)).wt.dense_native != 0;
+                CHECK((e.q4x_.q4_dense_native_[d] != 0) == want);
+            }
+            int ndn = 0;
+            for (char v : e.q4x_.q4_dense_native_) {
+                ndn += v ? 1 : 0;
+            }
+            fprintf(stderr, "[q4conc] dense stores: native devices=%d/%zu\n", ndn, e.q4x_.q4_dense_native_.size());
+        }
 
         std::vector<int> stream((size_t)std::max(steps, 4));
         for (size_t i = 0; i < stream.size(); i++) {

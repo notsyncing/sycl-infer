@@ -21,9 +21,10 @@ static gate_input good_gate() {
     g.slot = 0;
     g.state_slots = 1;
     g.two_gpu = true;
-    g.has_dnnl = true;
+    g.has_dense_store = true;
     g.all_full_bank = true;
-    g.all_shared_dnnl = true;
+    g.all_shared_dense = true;
+    g.dense_native = true;
     g.split = 20;
     g.ple_split_ok = true;
     g.pp_chunk = 1024;
@@ -173,11 +174,30 @@ int main() {
     }
     {
         gate_input g = good_gate();
-        g.has_dnnl = false;
-        expect_reason(policy::force, g, 3508, reason::dnnl_missing);
+        g.has_dense_store = false;
+        expect_reason(policy::force, g, 3508, reason::dense_missing);
+        // Native dense stores satisfy the gate (dense_native=true).
         g = good_gate();
-        g.all_shared_dnnl = false;
-        expect_reason(policy::force, g, 3508, reason::shared_dnnl_missing);
+        g.dense_native = true;
+        g.all_shared_dense = true;
+        {
+            const gate_result r = evaluate(policy::force, g, 3508, 32);
+            CHECK(r.run);
+        }
+        // oneDNN-int8 fallback stores also satisfy the gate (A/B path).
+        g = good_gate();
+        g.dense_native = false;
+        g.all_shared_dense = true;
+        {
+            const gate_result r = evaluate(policy::force, g, 3508, 32);
+            CHECK(r.run);
+        }
+        // Missing shared dense store on any layer must fall back serial even
+        // with native dense enabled elsewhere.
+        g = good_gate();
+        g.dense_native = true;
+        g.all_shared_dense = false;
+        expect_reason(policy::force, g, 3508, reason::shared_dense_missing);
     }
     {
         gate_input g = good_gate();

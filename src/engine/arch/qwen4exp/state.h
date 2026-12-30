@@ -246,6 +246,9 @@ struct qwen4exp_state {
     // loop used to re-resolve them for every layer, every token.
     std::vector<char> q4_gs_on_, q4_info_on_, q4_gdnpre_on_, q4_hcq_on_, q4_hc_injf32_on_;
     std::vector<char> q4_mixer_fast_, q4_shfast_, q4_gdn_fuse_, q4_nsp_depth_, q4_ple_dev_, q4_down_tail_;
+    // Resolved once per device in q4_alloc: the dense-store representation is
+    // native-width (PF_DENSE_NATIVE / profile wt.dense_native).
+    std::vector<char> q4_dense_native_;
     std::vector<char> q4_gdn_mega_;
     std::vector<int> q4_gdn_mega_wgs_;
     std::vector<char> q4_hc_q_ready_; // scratch per forward (prequantized HC down)

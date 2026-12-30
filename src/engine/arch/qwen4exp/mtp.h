@@ -72,15 +72,28 @@ struct q4_mtp_state {
 // LM head on the primary device.  The draft block's tensors are uploaded once
 // (they live outside `model::layers`, so the generic upload never sees them).
 //
-// Dense Q8_0 weights can be uploaded as the grouped-int8 planes the shared
-// `i8_grp_*` GEMV kernels consume (`w8` row-major int8, `wsc` the g-major f16
-// per-32-group scales): the Q8_0 bytes are copied losslessly, only the
-// activation is quantized per 32-group exactly as the trunk decode does
-// (PF_Q4_MTP_I8GEMV).  The routed experts stay in their raw Q8_0 block layout.
+// Draft dense weight stores.  Two native forms are kept:
+//   * Q8_0 sidecar: the GGUF Q8_0 blocks are copied verbatim into the grouped
+//     layout the shared `i8_grp_*` GEMV kernels consume (`w8` row-major int8,
+//     `wsc` the g-major f16 per-32-group scales).  No re-quantization.
+//   * Q5_K bundled block: the native Q5_K grid is packed into the `k5t` planes
+//     (4-bit nibble + 5th-bit planes + per-32 f16 step/off) and consumed by
+//     dense_k5_gemm_launch / the native k5 kernels; no int8 conversion copy.
+// The routed experts stay in their raw GGUF block layout.
 struct q4_mtp_i8w {
     const int8_t * w8 = nullptr;
     const uint16_t * wsc = nullptr;
+    const uint8_t * k5_vals = nullptr;
+    const uint8_t * k5_hi = nullptr;
+    const uint16_t * k5_scales = nullptr;
+    const uint16_t * k5_off = nullptr;
     int K = 0, N = 0;
+    bool is_k5() const {
+        return k5_vals != nullptr;
+    }
+    bool is_q8() const {
+        return w8 != nullptr;
+    }
 };
 
 struct q4_mtp_gpu_state {
@@ -177,13 +190,22 @@ struct q4_mtp_gpu_state {
     const void *gate_inp = nullptr, *gate_inp_shexp = nullptr;
     uint32_t gate_inp_type = 0, gate_inp_shexp_type = 0;
     wt hca_inject_wt{}, hcf_inject_wt{}, eh_proj_wt{};
-    // Deinterleaved grouped-int8 dense weight planes (PF_Q4_MTP_I8GEMV).
+    // Native dense weight planes (PF_Q4_MTP_I8GEMV): Q8_0 sidecar (verbatim
+    // grouped planes, i8_dense) or bundled Q5_K (native k5t planes, k5_dense).
     bool i8_dense = false;
+    bool k5_dense = false;
     q4_mtp_i8w i8_wq, i8_wk, i8_wv, i8_wo;
     q4_mtp_i8w i8_ffn_gate, i8_ffn_up, i8_ffn_down;
-    q4_mtp_i8w i8_hca_down, i8_hca_up, i8_hcf_down, i8_hcf_up;
+    q4_mtp_i8w i8_hca_down, i8_hca_up, i8_hca_inject, i8_hcf_down, i8_hcf_up, i8_hcf_inject;
     q4_mtp_i8w i8_hc_head_down, i8_hc_head_up;
     q4_mtp_i8w i8_eh;
+    // Native 5-bit (Q5_K) dense path scratch: grouped activation tile for
+    // dense_k5_gemm_launch (xq [rows][K], asa [rows][K/32], xs [rows][K/32]).
+    int8_t * k5_xq = nullptr;
+    uint16_t * k5_asa = nullptr;
+    float * k5_xs = nullptr;
+    int k5_rows_cap = 0;
+    int k5_k_cap = 0;
     int8_t * eh_xq = nullptr;   // [hc][2*n_embd] quantized NextN input tile
     uint16_t * eh_asa = nullptr; // [hc][2*n_embd/32]
     float * eh_xs = nullptr;    // [hc][2*n_embd/32]
@@ -195,6 +217,7 @@ struct q4_mtp_gpu_state {
     int commit_big_cap = 0;
     float * cb_res = nullptr, * cb_xn = nullptr, * cb_lo = nullptr, * cb_inj = nullptr, * cb_mixed = nullptr;
     float * cb_q = nullptr, * cb_k = nullptr, * cb_v = nullptr;
+    float * cb_gate = nullptr; // [T][hc_per_token] for the native k5 M-row HC mixer
     int8_t * cb_eh_xq = nullptr;
     uint16_t * cb_eh_asa = nullptr;
     float * cb_eh_xs = nullptr;

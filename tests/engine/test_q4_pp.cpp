@@ -37,6 +37,7 @@
 #include <vector>
 
 #include "engine.h"
+#include "device/device_profile.h"
 #include "engine/arch/qwen4exp/mtp.h"
 #include "mm/multimodal.h"
 
@@ -252,6 +253,17 @@ int main(int argc, char ** argv) {
                 "mtp_on=%d mtp_enabled=%d\n",
                 e.m.hp.n_layer, nvoc, (int)pc_on, ec.max_slots, e.state_slots(),
                 (unsigned long long)e.q4x_.q4_pp_runs_, (int)e.mtp.mtp_on, (int)q4_mtp_enabled(e));
+        {
+            const char * dn_env = si::env::str("PF_DENSE_NATIVE");
+            for (size_t d = 0; d < e.q4x_.q4_dense_native_.size(); d++) {
+                const bool want =
+                        dn_env ? std::atoi(dn_env) != 0 : si::dev::for_queue(e.dev_queue((int)d)).wt.dense_native != 0;
+                CHECK((e.q4x_.q4_dense_native_[d] != 0) == want);
+            }
+            if (e.q4x_.q4_dense_native_.size() >= 2 && e.q4x_.q4_dense_native_[0] && e.q4x_.q4_dense_native_[1]) {
+                fprintf(stderr, "[q4pptest] dense stores: native on both devices (PP dense-native gate)\n");
+            }
+        }
 
         if (mtp_kv) {
             // ---- model-owned MTP: repeat block cleanup + KV precision fallback ----
