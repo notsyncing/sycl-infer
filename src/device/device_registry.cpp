@@ -74,6 +74,11 @@ const profile & unknown_profile() {
         // the 32-pool score tile); an unmeasured card keeps the exact i8 path
         // and the conservative 64-pool f32 tile.
         u.attn.qsa_i8_dp4a = 0;
+        // A770-only i4 mixed-DPAS path and HPT2 scalar fallback: an
+        // unmeasured card keeps scalar HPT1 and no DPAS kernel.
+        u.attn.qsa_i4_dpas = 0;
+        u.attn.qsa_i4_hpt = 1;
+        u.attn.qsa_i4_v2 = 0;
         u.attn.qsa_score_p = 64;
         // MTP-verify M-row fast paths are measured on the A770 geometry only;
         // an unmeasured card keeps the generic nat_gemm/oneDNN route.

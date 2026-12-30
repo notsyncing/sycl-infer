@@ -103,6 +103,25 @@ struct dnnl_gemm {
     bool add_weight(const void * key, const void * host_data, uint32_t ggml_type, int K, int N, bool eager = true,
                     bool lazy = false);
     bool has_weight(const void * key) const;
+    // What table currently backs `key`, so callers (qwen4exp PP/shared path
+    // gates and similar) do not have to infer native availability from
+    // PF_DENSE_NATIVE, the GGUF type or internal map layout:
+    //   native_width    - stored in the tensor's native GGUF width/grid:
+    //                     Q8_0 values+per-32 f16 scales verbatim, raw
+    //                     BF16/F32/F16/Q2_0/IQ3_S block planes, native Q4_K/
+    //                     Q4_0/Q4_1 u4 grid, Q5_K/Q5_0/Q5_1 k5, Q6_K, Q3_K,
+    //                     IQ4_XS/IQ4_NL codebook.  No dense int8 conversion
+    //                     copy exists for this key.
+    //   int8_converted  - legacy grouped-int8 conversion store (the old oneDNN
+    //                     int8 path; lossy for non-Q8 types; used when
+    //                     dense_native is off or native packing was rejected).
+    //   other_converted - a non-native re-encoded store (generic 2-bit/u4
+    //                     draft packs that are not an exact GGUF grid).
+    //   none            - key is not registered.
+    enum class weight_store_kind { none = 0, native_width = 1, int8_converted = 2, other_converted = 3 };
+    weight_store_kind weight_kind(const void * key) const;
+    // Boolean shorthand for weight_kind(key) == native_width.
+    bool has_weight_native(const void * key) const;
     // F32 router matmul: out[M][N] = x[M][K] @ weight[N][K]^T (weight row-major
     // [N][K], both device USM).  Used by the MoE prefill router when a single
     // dense f32 matmul beats the tiled router kernel.  The primitive is cached
@@ -230,7 +249,15 @@ struct dnnl_gemm {
     // bf16_gemv_launch, which converts f16->f32 with a bit shift.  M>1 falls
     // back (the int8 prefill primitive).
     bool add_weight_bf16(const void * key, const void * host_data, uint32_t ggml_type, int K, int N);
+    bool add_weight_bf16_rows(const void * key, const char * const * rows, int K, int N);
     bool has_weight_bf16(const void * key) const;
+    // Native-width Q6_K planes (0.8203 B/weight): lo4/hi2 6-bit split,
+    // per-16 int8 scales and f16 d.  Serviced by dense_q6_gemm_launch via gemm().
+    bool add_weight_q6(const void * key, const void * host_data, uint32_t ggml_type, int K, int N);
+    bool has_weight_q6(const void * key) const;
+    // Raw native F32/F16 rows (no re-quantization), for the vision/audio mmproj.
+    bool add_weight_fp(const void * key, const void * host_data, uint32_t ggml_type, int K, int N);
+    bool has_weight_fp(const void * key) const;
 
     // ---- native-width 5-bit weights (Q5_K, see common/w4.h) ---------------
     // The 4-bit nibble plane plus a 1-bit fifth-bit plane and the same two

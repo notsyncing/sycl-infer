@@ -2,8 +2,9 @@
 // Weights: per-expert plane bank[e]: vals [N2][K/2] nibbles (low=even K),
 // f16 step [ng][N2], f16 off [ng][N2].  Activations: AP [K/4][M_stride][4]
 // int8, asaT/axT [ng][M_stride] f32 (ax = asa * sum_x_group).
-// DPAS is the OpenCL SG8 int8xint8 K32 builtin (BPrecision u4 is not exposed
-// in OpenCL C); nibbles (0..15) are expanded in registers to signed int8.
+// DPAS is the OpenCL SG8 int8xint8 K32 builtin; nibbles (0..15) are expanded
+// in registers to signed int8 (Xe-HPG also exposes the mixed s8 x u4 builtin,
+// but this kernel keeps the int8 builtin).
 #ifndef MT
 #define MT 4
 #endif

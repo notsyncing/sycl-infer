@@ -3277,10 +3277,11 @@ void engine::upload_device_weights(int dev) {
         // gate is its own flag rather than rep.dnnl_int8.
         const bool dnnl_replaces_raw = mp_->rep.dnnl_int8 || arch_dense_store();
         if (dnnl_replaces_raw && dev < (int)dnnl_dev_.size() && dnnl_dev_[(size_t)dev] && t.dims.size() >= 2
-            && (t.dims[0] % 256) == 0 && t.dims[1] >= 8) {
+            && t.dims[0] >= 8 && t.dims[1] >= 8) {
             dnnl_gemm * DR = dnnl_dev_[(size_t)dev].get();
             auto converted_host = [&](const void * h) {
-                return DR->has_weight(h) || DR->has_weight_w4(h) || DR->has_weight_k5(h) || DR->has_weight_cb4(h);
+                return DR->has_weight(h) || DR->has_weight_w4(h) || DR->has_weight_k5(h) || DR->has_weight_cb4(h)
+                       || DR->has_weight_q6(h) || DR->has_weight_fp(h);
             };
             // The whole tensor may be a merge of several bound views (an
             // interior slice for the second half); only skip the raw copy when
@@ -3771,17 +3772,22 @@ bool engine::setup_md_dnnl() {
         // measurement, hence the profile default.  PF_W4=0 restores pure int8.
         const bool w4_on = si::dev::profile_flag(dq, "PF_W4", si::dev::for_queue(dq).wt.w4 != 0);
         int n_w4 = 0, n_i8 = 0, n_cb = 0, n_k5 = 0, n_q3 = 0, n_q20 = 0, n_bf16 = 0;
+        int n_q6 = 0, n_q8 = 0, n_fp = 0, n_iq3s = 0;
+        // PF_DENSE_NATIVE (profile default 1 on A770, PF_DENSE_NATIVE=0 A/B):
+        // dense linears use their native-width/block representation and the
+        // XMX DPAS dense GEMMs; no lossy per-tensor int8 copy is built.
+        const bool dense_native = si::dev::profile_flag(dq, "PF_DENSE_NATIVE", si::dev::for_queue(dq).wt.dense_native != 0);
         // PF_K5=0 keeps Q5_K on the int8 conversion (A/B knob)
         const bool add_k5 = si::dev::profile_flag(dq, "PF_K5", si::dev::for_queue(dq).wt.k5 != 0);
         // PF_CB4=0 keeps IQ4_XS/IQ4_NL on the int8 conversion (A/B knob)
         const bool add_cb = si::dev::profile_flag(dq, "PF_CB4", si::dev::for_queue(dq).wt.cb4 != 0);
         // PF_Q3=0 keeps Q3_K on the int8 conversion; the native q3 store keeps
         // the 16-wide ggml grid (2-bit + high bit with f16 step/offset).
-        const bool add_q3 = si::env::i32("PF_Q3", 0) != 0;
+        const bool add_q3 = si::dev::profile_flag(dq, "PF_Q3", dense_native);
         // The Q2_0 and BF16 native stores are exact-when-possible A/B paths;
-        // both are off by default until their end-to-end numbers are measured.
+        // BF16 becomes the dense native default with dense_native.
         const bool add_q20 = si::q20_enabled();
-        const bool add_bf16 = si::bf16_enabled();
+        const bool add_bf16 = si::dev::profile_flag(dq, "PF_BF16_NATIVE", dense_native);
         const bool rep_dense_bf16_int8_ = mp_ && mp_->rep.dense_bf16_int8;
         // PF_W4_ALL_LAYER=<il>[,PF_W4_ALL_SLOT=<i>]: convert only that layer's
         // tensors through PF_W4_ALL (slot = lay_wts index).  Diagnostic
@@ -3825,6 +3831,10 @@ bool engine::setup_md_dnnl() {
                 dev_ok = true;
                 n_q3++;
                 converted = true;
+            } else if (dense_native && D->add_weight_q6(t.data, t.data, t.type, t.K, t.N)) {
+                dev_ok = true;
+                n_q6++;
+                converted = true;
             } else if (add_q20 && D->add_weight_w2(t.data, t.data, t.type, t.K, t.N)) {
                 dev_ok = true;
                 n_q20++;
@@ -3848,8 +3858,20 @@ bool engine::setup_md_dnnl() {
                 // leaving the fp32 fallback to read a released mmap on the
                 // device (DEVICE_LOST).
                 dev_ok = true;
-                n_i8++;
                 converted = true;
+                if (dense_native && t.type == 8) {
+                    n_q8++;
+                } else if (dense_native && (t.type == 2 || t.type == 3)) {
+                    n_w4++;
+                } else if (dense_native && (t.type == 6 || t.type == 7)) {
+                    n_k5++;
+                } else if (dense_native && t.type == 21) {
+                    n_iq3s++;
+                } else if (dense_native && (t.type == 0 || t.type == 1)) {
+                    n_fp++;
+                } else {
+                    n_i8++;
+                }
             }
             if (converted && !mp_->rep.raw_gemv_decode) {
                 // the host read is done and the tensor lives on the device now,
@@ -4113,8 +4135,9 @@ bool engine::setup_md_dnnl() {
             lt.lap(lb);
         }
         if (dev_ok) {
-            si::logf("[dev] device %zu weights: %d u4, %d k5, %d codebook, %d q3, %d q20, %d bf16, %d int8, %.1f MiB on device\n",
-                     d, n_w4, n_k5, n_cb, n_q3, n_q20, n_bf16, n_i8,
+            si::logf("[dev] device %zu weights: %d u4, %d k5, %d codebook, %d q3, %d q6, %d q8, %d bf16, %d fp, "
+                     "%d q20, %d int8, %.1f MiB on device\n",
+                     d, n_w4, n_k5, n_cb, n_q3, n_q6, n_q8, n_bf16, n_fp, n_q20, n_i8,
                      (double)D->weight_bytes() / (1024.0 * 1024.0));
             // The stores live in the oneDNN partition, which allocates them
             // itself, so the engine's own allocation counter does not see

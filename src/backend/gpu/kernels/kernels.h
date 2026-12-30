@@ -317,6 +317,96 @@ void cb4_gemv_launch(sycl::queue & q, const uint8_t * idx, const uint16_t * lut1
 // out[n*K + k] = the codebook value of index k, in element order
 void cb4_expand_launch(sycl::queue & q, const uint8_t * idx, const uint16_t * lut16, int8_t * out, int K, int N);
 
+// Native-width dense GEMMs (A770 XMX).  Pure launches over caller-owned
+// device operands: no shared scratch, so two prefill stage threads on distinct
+// queues/instances are stage-safe.  See dense_gemm.cpp for the layouts.
+//   Q8_0 / grouped int8: out = sum_g asa * (scale * dot(w8, xq) + off * xs)
+//   (off/xs may be null; Q8_0 native has neither).
+bool dense_s8_gemm_launch(sycl::queue & q, const int8_t * w, const uint16_t * scale, const uint16_t * off,
+                          const float * xs, const int8_t * xq, const uint16_t * asa, int M, int K, int N, float * out,
+                          int out_stride, const float * residual, float alpha);
+// SG8 + SLM workgroup-tiled (64x128) OpenCL DPAS grouped-int8 dense GEMM for
+// the native Q8_0 store (PF_DENSE_OCL=0 disables; A770 Level Zero only).
+bool dense_ocl_enabled(sycl::queue & q);
+bool dense_ocl_i8_gemm_launch(sycl::queue & q, const int8_t * w, const uint16_t * scale, const int8_t * xq,
+                              const uint16_t * asa, int M, int K, int N, float * out, int out_stride,
+                              const float * residual, float alpha);
+bool dense_ocl_bf16_gemm_launch(sycl::queue & q, const uint16_t * w, const float * x, int x_stride, int M, int K, int N,
+                                float * out, int out_stride, const float * residual, float alpha);
+// Native-width 4/5-bit and codebook dense DPAS launches (A770 Level Zero
+// OpenCL modules, same packed-activation scheme; no dense int8 expansion copy).
+bool dense_ocl_u4_gemm_launch(sycl::queue & q, const uint8_t * vals, const uint16_t * scale, const uint16_t * off,
+                              const float * xs, const int8_t * xq, const uint16_t * asa, int M, int K, int N,
+                              float * out, int out_stride, const float * residual, float alpha);
+bool dense_ocl_k5_gemm_launch(sycl::queue & q, const uint8_t * vals, const uint8_t * hi, const uint16_t * scale,
+                              const uint16_t * off, const float * xs, const int8_t * xq, const uint16_t * asa, int M,
+                              int K, int N, float * out, int out_stride, const float * residual, float alpha);
+bool dense_ocl_cb4_gemm_launch(sycl::queue & q, const uint8_t * idx, const uint16_t * scale, const int8_t * xq,
+                               const uint16_t * asa, int M, int K, int N, float * out, int out_stride,
+                               const float * residual, float alpha);
+bool dense_ocl_q6_gemm_launch(sycl::queue & q, const uint8_t * lo4, const uint8_t * hi2, const int8_t * sc,
+                              const uint16_t * d, const int8_t * xq, const uint16_t * asa, int M, int K, int N,
+                              float * out, int out_stride, const float * residual, float alpha);
+bool dense_ocl_q3_gemm_launch(sycl::queue & q, const uint8_t * vals, const uint8_t * hi, const uint16_t * scale,
+                              const int8_t * xq, const uint16_t * asa, int M, int K, int N, float * out,
+                              int out_stride, const float * residual, float alpha);
+bool dense_ocl_iq3s_gemm_launch(sycl::queue & q, const uint8_t * blocks, const uint32_t * lut, const int8_t * xq,
+                                const uint16_t * asa, int M, int K, int N, float * out, int out_stride,
+                                const float * residual, float alpha);
+bool dense_ocl_iq3s_gemv_launch(sycl::queue & q, const uint8_t * blocks, const uint32_t * lut, const int8_t * xq,
+                                const uint16_t * asa, int N, int K, float * out, const float * residual, float alpha);
+bool dense_ocl_q2_gemm_launch(sycl::queue & q, const uint8_t * blocks, const int8_t * xq, const uint16_t * asa, int M,
+                             int K, int N, float * out, int out_stride, const float * residual, float alpha);
+// f16 XMX offset-correction GEMM folded into finishing out:
+// out = alpha*(main + corrsrc[M][ng] f16 * off[ng][N] f16) + residual.
+bool dense_ocl_corr_f16_launch(sycl::queue & q, const uint16_t * corrsrc, const uint16_t * off, const float * main,
+                               const float * residual, float * out, int out_stride, int M, int ng, int N, float alpha);
+// Native BF16: raw BF16 weights [N][K], f32 activations rounded to BF16 (the
+// XMX bf16 operand type), f32 accumulation, fused silu(x)*up when up != null.
+bool dense_bf16_gemm_launch(sycl::queue & q, const uint16_t * w, const float * x, int x_stride, const float * up,
+                            int up_stride, int M, int K, int N, float * out, int out_stride, const float * residual,
+                            float alpha);
+// f32 activations [M][x_stride] (optionally silu(x)*up) rounded RTNE to BF16
+// into a compact [M][K] plane for the native BF16 XMX GEMM / oneDNN bf16 path.
+void dense_pack_bf16_launch(sycl::queue & q, const float * x, int x_stride, const float * up, int up_stride,
+                            uint16_t * out, int M, int K);
+// Native u4 (Q4_K/Q4_0/Q4_1), k5 (Q5_K/Q5_0/Q5_1) and cb4 (IQ4_XS/NL)
+// dense GEMMs: the native value planes + f16 per-32 (step, offset) metadata,
+// grouped per-32 activation xq/asa and group sums xs.
+bool dense_u4_gemm_launch(sycl::queue & q, const uint8_t * vals, const uint16_t * scale, const uint16_t * off,
+                          const float * xs, const int8_t * xq, const uint16_t * asa, int M, int K, int N, float * out,
+                          int out_stride, const float * residual, float alpha);
+bool dense_k5_gemm_launch(sycl::queue & q, const uint8_t * vals, const uint8_t * hi, const uint16_t * scale,
+                          const uint16_t * off, const float * xs, const int8_t * xq, const uint16_t * asa, int M, int K,
+                          int N, float * out, int out_stride, const float * residual, float alpha);
+bool dense_cb4_gemm_launch(sycl::queue & q, const uint8_t * idx, const uint16_t * scale, const int8_t * xq,
+                           const uint16_t * asa, int M, int K, int N, float * out, int out_stride,
+                           const float * residual, float alpha);
+// Q6_K / Q3_K native GEMMs: 16-element scale groups (two DPAS halves per
+// 32-value activation group).  Q6 planes: lo4/hi2 (unsigned 6-bit split),
+// per-16 int8 `sc`, f16 `d` per 256 block; Q3 planes: 2-bit `vals`, k5t-order
+// high bits, per-16 f16 `scale`.
+bool dense_q6_gemm_launch(sycl::queue & q, const uint8_t * lo4, const uint8_t * hi2, const int8_t * sc,
+                          const uint16_t * d, const int8_t * xq, const uint16_t * asa, int M, int K, int N, float * out,
+                          int out_stride, const float * residual, float alpha);
+bool dense_q6_gemv_launch(sycl::queue & q, const uint8_t * lo4, const uint8_t * hi2, const int8_t * sc,
+                          const uint16_t * d, const int8_t * xq, const uint16_t * asa, float * out, int out_stride,
+                          const float * residual, float alpha, int K, int N);
+bool dense_q3_gemm_launch(sycl::queue & q, const uint8_t * vals, const uint8_t * hi, const uint16_t * scale,
+                          const int8_t * xq, const uint16_t * asa, int M, int K, int N, float * out, int out_stride,
+                          const float * residual, float alpha);
+// Raw F32/F16/BF16 dense fallback (exact f32 accumulation, f32 activations;
+// type = 0 F32, 1 F16, 30 BF16).  Used for float shapes whose K/stride do not
+// meet the BF16 XMX operand alignment or for the vision/audio float linears.
+bool dense_fp_gemm_launch(sycl::queue & q, uint32_t type, const void * w, const float * x, int x_stride,
+                          const float * up, int up_stride, int M, int K, int N, float * out, int out_stride,
+                          const float * residual, float alpha);
+// Raw native IQ3_S blocks (type 21) decoded in-kernel to signed int8 grid
+// values with the per-32 scale, grouped-int8 DPAS.
+bool dense_iq3s_gemm_launch(sycl::queue & q, const uint8_t * blocks, const uint32_t * lut, const int8_t * xq,
+                            const uint16_t * asa, int M, int K, int N, float * out, int out_stride,
+                            const float * residual, float alpha);
+
 void gemv_group_launch(sycl::queue & q, uint32_t type, const gemv_seg * segs, int n_segs, int total_rows, int TB,
                        int nsb, int n_tok_blocks = 0);
 // Exact fp32 M=1 decode GEMV for the dense-trunk GGUF types F16 (1), BF16 (30),
@@ -394,9 +484,12 @@ void qsa_gather_rows_launch(sycl::queue & q, const void * kpool, const void * vp
 // Direct sparse-prefill attention (qsa_attention PF_QSA_DIRECT): the selected
 // key lists name paged KV rows through `src_table`, and the attention warps
 // read those rows directly instead of gathering them into a compact pool.
-// Bit-identical to qsa_gather_rows_launch + attn_launch on the compact pool;
-// supports equal f16 and i8 K/V (returns false otherwise, so i4 keeps the
-// gather path).  `sel` is [n_rows][row_stride], `counts` is [n_rows].  For the
+// Bit-identical to qsa_gather_rows_launch + attn_launch on the compact pool for
+// f16/i8 and classic scalar direct; the A770 i4 DPAS path (`PF_QSA_I4_DPAS`)
+// is near-exact (32-dim int8 query quantization shared with i8 DP4A).
+// Supports equal f16, i8 and i4 K/V (returns false for mixed/unsupported
+// types, which keep the gather path).  `sel` is [n_rows][row_stride],
+// `counts` is [n_rows].  For the
 // single-row decode path (`dyn != nullptr`, or `counts == nullptr` with
 // `fixed_count > 0`) the key count comes from device geometry / a scalar, and
 // `info` (when non-null) is filled with the compact step_info the combine

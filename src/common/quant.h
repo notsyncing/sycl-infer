@@ -1345,6 +1345,8 @@ static inline size_t quant_row_bytes(uint32_t type, int64_t n) {
     case 13: return (size_t)(n / QK_K) * sizeof(block_q5_K);
     case 14: return (size_t)(n / QK_K) * sizeof(block_q6_K);
     case 8: return (size_t)(n / QK8_0) * sizeof(block_q8_0);
+    case 2: return (size_t)(n / 32) * 18; // Q4_0: f16 d + 16 bytes nibbles
+    case 3: return (size_t)(n / 32) * 20; // Q4_1: f16 d,m + 16 bytes nibbles
     case 6: return (size_t)(n / QK8_0) * sizeof(block_q5_0);
     case 7: return (size_t)(n / QK8_0) * sizeof(block_q5_1);
     case 1:

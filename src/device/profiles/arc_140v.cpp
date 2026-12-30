@@ -148,6 +148,9 @@ static const profile arc_140v = {
         .qsa_dec_nsp = 0,
         .qsa_topk_single_max_pools = 0,
         .qsa_i8_dp4a = 0,       // i8 QSA direct: dp4a query-quantized K dot, measured +11% 128k-class prefill
+        .qsa_i4_dpas = 0,
+        .qsa_i4_hpt = 1,
+        .qsa_i4_v2 = 0,
         .qsa_score_p = 64,
     },
 
@@ -174,6 +177,7 @@ static const profile arc_140v = {
         // comparison went the other way because that library has no XMX kernel
         // at all.  PF_NAT=1 forces it on for a re-measure on another workload.
         .nat_gemm = 0,
+        .dense_native = 0,
     },
 
     // The grouped tile cases and grids are INHERITED.  row_gemv is the Xe2

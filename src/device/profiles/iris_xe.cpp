@@ -159,6 +159,9 @@ static const profile iris_xe = {
         .qsa_dec_nsp = 0,
         .qsa_topk_single_max_pools = 0,
         .qsa_i8_dp4a = 0,       // i8 QSA direct: dp4a query-quantized K dot, measured +11% 128k-class prefill
+        .qsa_i4_dpas = 0,
+        .qsa_i4_hpt = 1,
+        .qsa_i4_v2 = 0,
         .qsa_score_p = 64,
     },
 
@@ -172,6 +175,7 @@ static const profile iris_xe = {
         // INHERITED from the A770 (same Xe-LP class, same oneDNN 3.11 build with
         // no XMX GEMM kernel, same sub-group lattice); NOT re-measured here.
         .nat_gemm = 1,
+        .dense_native = 0,
     },
 
     // INHERITED, ALL OF IT: the tile cases, the flat grid, the dp4a gates and

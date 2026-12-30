@@ -321,6 +321,26 @@ else()
         "#pragma once\n#include <cstddef>\nnamespace si { namespace attn_dpas_f16_zebin { static const unsigned char kZebin[] = {0}; static const size_t kZebinSize = 0; } }\n")
 endif()
 
+# Dense native grouped-int8 GEMM (Q8_0 native store) SG8 + SLM OpenCL kernel.
+set(DENSE_OCL_SRC "${CMAKE_CURRENT_SOURCE_DIR}/src/backend/gpu/kernels/dense_ocl.cl")
+set(DENSE_OCL_HDR "${CMAKE_CURRENT_BINARY_DIR}/dense_ocl_zebin.h")
+list(APPEND DPAS_OCL_HEADERS "${DENSE_OCL_HDR}")
+if(OCLOC_EXECUTABLE AND EXISTS "${DENSE_OCL_SRC}")
+    set(DENSE_OCL_DIR "${CMAKE_CURRENT_BINARY_DIR}/dense_ocl_bin")
+    add_custom_command(OUTPUT "${DENSE_OCL_HDR}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${DENSE_OCL_DIR}"
+        COMMAND "${OCLOC_EXECUTABLE}" compile -file "${DENSE_OCL_SRC}" -device acm-g10
+                -options "-cl-intel-256-GRF-per-thread -cl-mad-enable"
+                -out_dir "${DENSE_OCL_DIR}"
+        COMMAND ${CMAKE_COMMAND} "-DIN=${DENSE_OCL_DIR}/dense_ocl_dg2.bin"
+                "-DOUT=${DENSE_OCL_HDR}" "-DNS=dense_ocl_zebin" "-P" "${DPAS_OCL_EMBED}"
+        DEPENDS "${DENSE_OCL_SRC}" "${DPAS_OCL_EMBED}"
+        VERBATIM)
+else()
+    file(WRITE "${DENSE_OCL_HDR}"
+        "#pragma once\n#include <cstddef>\nnamespace si { namespace dense_ocl_zebin { static const unsigned char kZebin[] = {0}; static const size_t kZebinSize = 0; } }\n")
+endif()
+
 add_custom_target(moe_dpas_ocl_zebin DEPENDS ${DPAS_OCL_HEADERS})
 
 add_library(sycl_infer_core STATIC
@@ -368,6 +388,8 @@ add_library(sycl_infer_core STATIC
     src/backend/gpu/kernels/gemv.cpp
     src/backend/gpu/kernels/gemv_q2_0.cpp
     src/backend/gpu/kernels/gemv_dec_vt.cpp
+    src/backend/gpu/kernels/dense_gemm.cpp
+    src/backend/gpu/kernels/dense_ocl.cpp
     src/backend/gpu/kernels/w4_gemv.cpp
     src/backend/gpu/kernels/qk_norm_rope.cpp
     src/backend/gpu/kernels/attn.cpp
@@ -1074,6 +1096,10 @@ si_add_test(test_dev_profile tests/backend/cpu/test_dev_profile.cpp)
 si_add_test(test_dev_resolve tests/backend/gpu/test_dev_resolve.cpp)
 si_add_test(test_gemv        tests/backend/gpu/kernels/test_gemv.cpp)
 si_add_test(test_gemv_dec_vt tests/backend/gpu/kernels/test_gemv_dec_vt.cpp)
+si_add_test(test_dense_native tests/backend/gpu/kernels/test_dense_native.cpp)
+si_add_test(test_dense_stores tests/backend/gpu/kernels/test_dense_stores.cpp)
+add_executable(bench_dense_native tests/backend/gpu/kernels/bench_dense_native.cpp)
+target_link_libraries(bench_dense_native PRIVATE sycl_infer_core)
 si_add_test(test_q2_0_gemv   tests/backend/gpu/kernels/test_q2_0_gemv.cpp)
 si_add_test(test_iq_dequant  tests/backend/gpu/kernels/test_iq_dequant.cpp)
 si_add_test(test_gemv_stride tests/backend/gpu/kernels/test_gemv_stride.cpp)

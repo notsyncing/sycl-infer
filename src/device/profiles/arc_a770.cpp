@@ -35,10 +35,10 @@ static const profile arc_a770 = {
 
         // Xe-HPG (DG2): HAS the XMX / DPAS unit.  QUERIED at run time from the
         // driver's advertised extensions (cl_intel_subgroup_matrix_multiply_
-        // accumulate); this is only the fallback.  Measured: dpas<8,8,float> and
-        // dpas<8,8,int32_t,...,u4,s8,64,32,64> both JIT here, and a
-        // register-resident already-packed-operand DPAS reaches 14.5 T-MAC/s
-        // (dev/dpas_slm arm C).
+        // accumulate); this is only the fallback.  Measured: dpas<8,8,float>
+        // and mixed s8 x u4 (IGC intel_sub_group_i8_i4_matrix_mad_k32) both JIT
+        // here, and a register-resident already-packed-operand DPAS reaches
+        // 14.5 T-MAC/s (dev/dpas_slm arm C).
         .has_dpas = 1,
 
         // Xe-HPG reports sub-group sizes {8, 16, 32}; measured (sycl-ls /
@@ -154,6 +154,9 @@ static const profile arc_a770 = {
         // crossover for the decode depths this profile serves.
         .qsa_topk_single_max_pools = 32768,
         .qsa_i8_dp4a = 1,       // i8 QSA direct: dp4a query-quantized K dot, measured +11% 128k-class prefill
+        .qsa_i4_dpas = 1,
+        .qsa_i4_hpt = 2,
+        .qsa_i4_v2 = 0,
         .qsa_score_p = 32,
     },
 
@@ -172,6 +175,7 @@ static const profile arc_a770 = {
         // the 11x-slower reference nat_gemm beats at M=512 and by ~1.4x at the
         // verify's M.  sub_group8 = 1 keeps the measured SG=8 instantiation.
         .nat_gemm = 1,
+        .dense_native = 1,
     },
 
     // MEASURED (35B A3B / qwen4exp on 2x A770): cfg 43 is moe_grp_go's M=8

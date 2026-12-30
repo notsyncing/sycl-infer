@@ -312,6 +312,20 @@ struct profile {
         // near-tie flips, 0 confident flips vs the f32-scaled i8 K path.
         // f16 KV is unchanged (the kernel's non-i8 branch does not quantize).
         int qsa_i8_dp4a;
+        // PF_QSA_I4_DPAS: i4 QSA direct attention on A770 through the embedded
+        // mixed s8 x i4 DPAS kernel (8 query heads x 8 keys per SG8 DPAS tile for
+        // K, scalar V).  Measured 3.15 vs 5.67 ms/layer at 16k-class prefill
+        // (320 rows, 8 splits) with max|dlogit| within the i8 DP4A contract;
+        // =0 restores the scalar HPT2 unpack+simd direct kernel.
+        int qsa_i4_dpas;
+        // PF_QSA_I4_HPT: scalar i4 direct fallback query heads per warp that
+        // share one KV head and one unpacked K/V row (1/2; must divide
+        // n_head/n_head_kv).  A770 measured HPT2 1.43x faster prefill than HPT1.
+        int qsa_i4_hpt;
+        // PF_QSA_I4_V2: default V2 softmax arm for the scalar i4 fallback
+        // (0 = classic exp/order; A770 measured V2 on/off equal within noise on
+        // the HPT2 fallback, while classic order keeps that arm reproducible).
+        int qsa_i4_v2;
         // PF_QSA_SCORE_P: pool columns per score-tile work-group (R=8 rows
         // fixed).  P=32 halves the SLM tile from 32 KiB to 16 KiB and raises
         // resident work-group count; A770 16k/64k prefill score 0.94 -> 0.73
@@ -348,6 +362,13 @@ struct profile {
         // (PF_NAT=1 on Xe2 runs the SG=16 form, PF_NAT=0 on the A770 keeps the
         // oneDNN matmul).
         int nat_gemm;
+        // PF_DENSE_NATIVE: build dense linears in their native-width/block GGUF
+        // representation (Q8_0 int8+f16 per-32 scales, raw BF16, Q6_K, Q3_K,
+        // Q5_0/Q5_1 via k5, Q4_0/Q4_1 via u4, IQ4_I/Q4_XS codebook, F16/F32 raw)
+        // with XMX DPAS dense GEMMs, instead of the lossy oneDNN per-32 int8
+        // copy.  On (A770) this is the required default; the env switch keeps
+        // the old oneDNN conversion for A/B validation.
+        int dense_native;
     } wt;
 
     // Routed-expert GEMM and qwen4exp expert-bank tuning.
