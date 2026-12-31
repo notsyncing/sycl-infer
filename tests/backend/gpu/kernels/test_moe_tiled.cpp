@@ -45,6 +45,8 @@
 #include <vector>
 
 #include "kernels.h"
+#include "common/env.h"
+#include "device/device_profile.h"
 #include "moe_tiled.h"
 #include "quant.h"
 
@@ -324,6 +326,24 @@ void run_projection(const char * what, queue & q, const bank & b, const csr & c,
 
     float * out = d_out_base + (size_t)kGuard * out_stride;
     dcsr d = upload_csr(q, c);
+    float * d_h = nullptr;
+    if (kind == 5 || kind == 6) {
+        // Reconstruct an f32 hidden tile whose exact quantizer result is act:
+        // h = xq * group-scale.  The fused f32-source launcher must then match
+        // the same scalar oracle bit-for-bit (same scale, rounding, sum).
+        const int gstr = b.K / 32;
+        std::vector<float> hv((size_t)act.n_rows * (size_t)b.K);
+        for (int r = 0; r < act.n_rows; r++) {
+            for (int g = 0; g < gstr; g++) {
+                const float sc = ggml_half_to_float(act.asa[(size_t)r * gstr + g]);
+                for (int k = 0; k < 32; k++)
+                    hv[(size_t)r * (size_t)b.K + (size_t)g * 32 + k] =
+                            (float)act.xq[(size_t)r * (size_t)b.K + (size_t)g * 32 + k] * sc;
+            }
+        }
+        d_h = malloc_device<float>(hv.size(), q);
+        q.memcpy(d_h, hv.data(), hv.size() * sizeof(float)).wait();
+    }
     int32_t * d_tpref = nullptr;
     if (tpref != nullptr) {
         d_tpref = malloc_device<int32_t>(tpref->size(), q);
@@ -337,11 +357,32 @@ void run_projection(const char * what, queue & q, const bank & b, const csr & c,
                               ? moe_q6_dp4a_launch(q, b.dev, b.slot_stride, d.slot, d.off, d.pair, d.active,
                                                    d.nact, c.n_act_max, act.d_xq, act.d_asa, out, out_stride,
                                                    b.K, b.N, bm_env)
-                              : moe_tiled_gemm_launch(q, b.dev, b.slot_stride, d.slot, d.off, d.pair,
-                                                      d.active, d.nact, c.n_act_max, act.d_xq, act.d_asa, out,
-                                                      out_stride, b.K, b.N, c.top_k, b.type, d_gate, -1,
-                                                      d_tpref, d_tpref ? tpref->back() : 0);
+                          : kind == 3
+                                ? moe_dpas_down_q5_layer_launch(q, b.dev, b.slot_stride, d.slot, d.off, d.pair,
+                                                                d.active, d.nact, c.n_act_max, act.d_xq, act.d_asa,
+                                                                out, out_stride, b.K, b.N, c.n_pairs)
+                            : kind == 4
+                                  ? moe_dpas_down_q6_layer_launch(q, b.dev, b.slot_stride, d.slot, d.off,
+                                                                  d.pair, d.active, d.nact, c.n_act_max,
+                                                                  act.d_xq, act.d_asa, out, out_stride, b.K, b.N,
+                                                                  c.n_pairs)
+                              : kind == 5
+                                    ? moe_dpas_down_q5_f32_layer_launch(q, b.dev, b.slot_stride, d.slot, d.off,
+                                                                        d.pair, d.active, d.nact, c.n_act_max,
+                                                                        d_h, b.K, out, out_stride, b.K, b.N,
+                                                                        c.n_pairs)
+                                : kind == 6
+                                      ? moe_dpas_down_q6_f32_layer_launch(q, b.dev, b.slot_stride, d.slot, d.off,
+                                                                          d.pair, d.active, d.nact, c.n_act_max,
+                                                                          d_h, b.K, out, out_stride, b.K, b.N,
+                                                                          c.n_pairs)
+                                      : moe_tiled_gemm_launch(q, b.dev, b.slot_stride, d.slot, d.off, d.pair,
+                                                              d.active, d.nact, c.n_act_max, act.d_xq,
+                                                              act.d_asa, out, out_stride, b.K, b.N, c.top_k,
+                                                              b.type, d_gate, -1, d_tpref,
+                                                              d_tpref ? tpref->back() : 0);
     q.wait();
+    if (d_h) sycl::free(d_h, q);
     if (d_tpref) sycl::free(d_tpref, q);
     q.memcpy(after.data(), d_out_base, nfloat * sizeof(float)).wait();
     if (!ok) {
@@ -593,6 +634,7 @@ int main(int argc, char ** argv) {
         // memcpy immediately before the launch that reads it, and SYCL 2020's
         // default is out-of-order (a race here silently corrupts the CSR and
         // the activation, which looks exactly like a kernel unpack bug).
+        setenv("PF_TEST_ENV_RELOAD", "1", 0);
         queue q{gpu_selector_v, property::queue::in_order()};
         const std::string dev = q.get_device().get_info<info::device::name>();
         printf("device: %s  (local mem %zu B, work-group %zu)\n", dev.c_str(),
@@ -666,6 +708,24 @@ int main(int argc, char ** argv) {
         run_projection("down Q5_K dp4a BM32", q, bank_dn5, c_down, act_dn, d_dn, N_dn, nullptr, 1, 32);
         reset_dn();
         run_projection("down Q6_K dp4a BM32", q, bank_dn6, c_down, act_dn, d_dn, N_dn, nullptr, 2, 32);
+        // BN=64/256 tile geometries: narrower/multi-block column loops and the
+        // tail expert (40/4/4) at each BM.
+        {
+            const struct { int bn; int bm; int kind; const char * name; } bncases[] = {
+                {64, 64, 1, "down Q5_K dp4a BN64 BM64"},   {64, 32, 2, "down Q6_K dp4a BN64 BM32"},
+                {256, 32, 1, "down Q5_K dp4a BN256 BM32"}, {256, 64, 2, "down Q6_K dp4a BN256 BM64"},
+            };
+            for (const auto & bc : bncases) {
+                const std::string sv = std::to_string(bc.bn);
+                setenv("PF_MOE_Q5_DP4A_BN", sv.c_str(), 1);
+                setenv("PF_MOE_Q6_DP4A_BN", sv.c_str(), 1);
+                reset_dn();
+                run_projection(bc.name, q, bc.kind == 1 ? bank_dn5 : bank_dn6, c_down, act_dn, d_dn, N_dn,
+                               nullptr, bc.kind, bc.bm);
+            }
+            unsetenv("PF_MOE_Q5_DP4A_BN");
+            unsetenv("PF_MOE_Q6_DP4A_BN");
+        }
 
         // Split pair-tile schedule: skewed experts with 3 / 1 / 2 BM=64 pair
         // tiles each (prefix 0,3,4,6); every WG handles exactly one tile and
@@ -700,6 +760,29 @@ int main(int argc, char ** argv) {
         reset_dn();
         const csr c_nr = make_csr({40, 4, 4}, 0, {2, -1, 0}, 34);
         run_projection("down Q4_K slot -1 expert", q, bank_dn4, c_nr, act_dn, d_dn, N_dn, nullptr);
+
+        // N8 raw DPAS down kernels: same oracle, including the two-tile/tail
+        // expert, zero-pair retire, n_active cap and non-resident slot.
+        if (si::dev::has_dpas_for_queue(q)) {
+            reset_dn();
+            run_projection("down Q5_K dpas raw", q, bank_dn5, c_down, act_dn, d_dn, N_dn, nullptr, 3);
+            reset_dn();
+            run_projection("down Q6_K dpas raw", q, bank_dn6, c_down, act_dn, d_dn, N_dn, nullptr, 4);
+            reset_dn();
+            run_projection("down Q5_K dpas 0-pair", q, bank_dn5, c_zero, act_dn, d_dn, N_dn, nullptr, 3);
+            reset_dn();
+            run_projection("down Q6_K dpas n_active", q, bank_dn6, c_cap, act_dn, d_dn, N_dn, nullptr, 4);
+            reset_dn();
+            run_projection("down Q5_K dpas slot -1", q, bank_dn5, c_nr, act_dn, d_dn, N_dn, nullptr, 3);
+            reset_dn();
+            run_projection("down Q5_K dpas f32", q, bank_dn5, c_down, act_dn, d_dn, N_dn, nullptr, 5);
+            reset_dn();
+            run_projection("down Q6_K dpas f32", q, bank_dn6, c_down, act_dn, d_dn, N_dn, nullptr, 6);
+            reset_dn();
+            run_projection("down Q5_K dpas f32 cap", q, bank_dn5, c_cap, act_dn, d_dn, N_dn, nullptr, 5);
+            reset_dn();
+            run_projection("down Q6_K dpas f32 0pair", q, bank_dn6, c_zero, act_dn, d_dn, N_dn, nullptr, 6);
+        }
 
         // ---- 640-dim geometry: Q4_K gate/up with N=640 (partial BN=256 tail
         // column block) and Q5_1/Q8_0 down with K=640 group32 blocks, plus a

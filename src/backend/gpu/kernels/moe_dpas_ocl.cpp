@@ -37,6 +37,18 @@
 #include "moe_dpas_raw_ocl_zebin_q6_mt8.h"
 #include "moe_dpas_raw_ocl_zebin_q5_fuse.h"
 #include "moe_dpas_raw_ocl_zebin_q5_fuse_mt4.h"
+#include "moe_dpas_raw4_ocl_zebin_q4_mt4nt4.h"
+#include "moe_dpas_raw4_ocl_zebin_q4_mt4nt2.h"
+#include "moe_dpas_raw4_ocl_zebin_q4_mt2nt4.h"
+#include "moe_dpas_raw4_ocl_zebin_q4_mt8nt2.h"
+#include "moe_dpas_raw4_ocl_zebin_q4_mt4nt2_g128.h"
+#include "moe_dpas_raw4_ocl_zebin_q4_mt2nt4_g128.h"
+#include "moe_dpas_raw4_ocl_zebin_iq4_mt4nt4.h"
+#include "moe_dpas_raw4_ocl_zebin_iq4_mt4nt2.h"
+#include "moe_dpas_raw4_ocl_zebin_iq4_mt2nt4.h"
+#include "moe_dpas_raw4_ocl_zebin_iq4_mt8nt2.h"
+#include "moe_dpas_raw4_ocl_zebin_iq4_mt4nt2_g128.h"
+#include "moe_dpas_raw4_ocl_zebin_iq4_mt2nt4_g128.h"
 
 #ifdef SI_HAVE_DPAS_OCL
 #include <level_zero/ze_api.h>
@@ -68,6 +80,8 @@ struct ocl_queue_state {
     kernel_slot kdu;   // uniform u4 down store (single-plane, direct pair)
     kernel_slot kr[5]; // 0 q5 mt2, 1 q5 mt8, 2 q6 mt2, 3 q6 mt8, 4 q5 mt4
     kernel_slot kq[2]; // q5 fused gate/up->h: 0 MT8, 1 MT4
+    kernel_slot kq4[6]; // raw Q4_K fused gate/up: mt4nt4, mt4nt2, mt2nt4, mt8nt2, mt4nt2-128, mt2nt4-128
+    kernel_slot ki4[6]; // raw IQ4_XS fused gate/up: same variant order
     uint8_t *ap = nullptr;
     size_t ap_cap = 0;
     float *asaT = nullptr, *axT = nullptr;
@@ -223,6 +237,39 @@ ocl_queue_state *get_state(sycl::queue &q) {
     load_kernel(q, st->kq[1], moe_dpas_raw_ocl_zebin_q5_fuse_mt4::kZebin,
                 moe_dpas_raw_ocl_zebin_q5_fuse_mt4::kZebinSize, w8, 4, 2, "gemm_raw_kq",
                 "q5-fuse-mt4");
+    // Native raw Q4_K / IQ4_XS gate/up variants.  Default remains variant 0
+    // (MT4/NT4, 256-GRF); env PF_Q4_DPAS_OCL_{Q4,IQ4}_V selects the A/B slot.
+    const char *rw4e = si::env::str("PF_Q4_DPAS_OCL_RAW4_W");
+    const int rw4 = (rw4e && std::atoi(rw4e) > 0) ? std::atoi(rw4e) : 48;
+    const int rw4_2 = (rw4e && std::atoi(rw4e) > 0) ? std::atoi(rw4e) : 32;
+    load_kernel(q, st->kq4[0], moe_dpas_raw4_ocl_zebin_q4_mt4nt4::kZebin,
+                moe_dpas_raw4_ocl_zebin_q4_mt4nt4::kZebinSize, rw4, 4, 4, "gemm_raw_kq", "q4-mt4nt4");
+    load_kernel(q, st->kq4[1], moe_dpas_raw4_ocl_zebin_q4_mt4nt2::kZebin,
+                moe_dpas_raw4_ocl_zebin_q4_mt4nt2::kZebinSize, rw4, 4, 2, "gemm_raw_kq", "q4-mt4nt2");
+    load_kernel(q, st->kq4[2], moe_dpas_raw4_ocl_zebin_q4_mt2nt4::kZebin,
+                moe_dpas_raw4_ocl_zebin_q4_mt2nt4::kZebinSize, rw4_2, 2, 4, "gemm_raw_kq", "q4-mt2nt4");
+    load_kernel(q, st->kq4[3], moe_dpas_raw4_ocl_zebin_q4_mt8nt2::kZebin,
+                moe_dpas_raw4_ocl_zebin_q4_mt8nt2::kZebinSize, rw4, 8, 2, "gemm_raw_kq", "q4-mt8nt2");
+    load_kernel(q, st->kq4[4], moe_dpas_raw4_ocl_zebin_q4_mt4nt2_g128::kZebin,
+                moe_dpas_raw4_ocl_zebin_q4_mt4nt2_g128::kZebinSize, rw4_2, 4, 2, "gemm_raw_kq",
+                "q4-mt4nt2-128");
+    load_kernel(q, st->kq4[5], moe_dpas_raw4_ocl_zebin_q4_mt2nt4_g128::kZebin,
+                moe_dpas_raw4_ocl_zebin_q4_mt2nt4_g128::kZebinSize, rw4_2, 2, 4, "gemm_raw_kq",
+                "q4-mt2nt4-128");
+    load_kernel(q, st->ki4[0], moe_dpas_raw4_ocl_zebin_iq4_mt4nt4::kZebin,
+                moe_dpas_raw4_ocl_zebin_iq4_mt4nt4::kZebinSize, rw4, 4, 4, "gemm_raw_kq", "iq4-mt4nt4");
+    load_kernel(q, st->ki4[1], moe_dpas_raw4_ocl_zebin_iq4_mt4nt2::kZebin,
+                moe_dpas_raw4_ocl_zebin_iq4_mt4nt2::kZebinSize, rw4, 4, 2, "gemm_raw_kq", "iq4-mt4nt2");
+    load_kernel(q, st->ki4[2], moe_dpas_raw4_ocl_zebin_iq4_mt2nt4::kZebin,
+                moe_dpas_raw4_ocl_zebin_iq4_mt2nt4::kZebinSize, rw4_2, 2, 4, "gemm_raw_kq", "iq4-mt2nt4");
+    load_kernel(q, st->ki4[3], moe_dpas_raw4_ocl_zebin_iq4_mt8nt2::kZebin,
+                moe_dpas_raw4_ocl_zebin_iq4_mt8nt2::kZebinSize, rw4, 8, 2, "gemm_raw_kq", "iq4-mt8nt2");
+    load_kernel(q, st->ki4[4], moe_dpas_raw4_ocl_zebin_iq4_mt4nt2_g128::kZebin,
+                moe_dpas_raw4_ocl_zebin_iq4_mt4nt2_g128::kZebinSize, rw4_2, 4, 2, "gemm_raw_kq",
+                "iq4-mt4nt2-128");
+    load_kernel(q, st->ki4[5], moe_dpas_raw4_ocl_zebin_iq4_mt2nt4_g128::kZebin,
+                moe_dpas_raw4_ocl_zebin_iq4_mt2nt4_g128::kZebinSize, rw4_2, 2, 4, "gemm_raw_kq",
+                "iq4-mt2nt4-128");
     auto *raw = st.get();
     g_states.emplace(&q, std::move(st));
     return raw;
@@ -346,9 +393,13 @@ bool raw_layer_launch_locked(sycl::queue &q, int qtype, const uint8_t *bank, siz
                              int top_k, bool direct, bool allow_fuse = false, const float *src_f32 = nullptr,
                              int src_f32_stride = 0) {
     const int N2 = direct ? N : 2 * N;
-    if (qtype != 5 && qtype != 6 && qtype != 128 && qtype != 129) return false;
+    const bool raw4 = (qtype == 12 || qtype == 23);
+    if (qtype != 5 && qtype != 6 && qtype != 12 && qtype != 23 && qtype != 128 && qtype != 129)
+        return false;
+    if (raw4 && (direct || !allow_fuse)) return false;
     if (!direct) {
-        const char *e = si::env::str("PF_Q4_DPAS_OCL_Q5GU");
+        const char *e = raw4 ? si::env::str(qtype == 12 ? "PF_Q4_DPAS_OCL_Q4" : "PF_Q4_DPAS_OCL_IQ4")
+                             : si::env::str("PF_Q4_DPAS_OCL_Q5GU");
         if (e && std::atoi(e) == 0) return false;
     } else {
         // Raw Q5_K/Q6_K down: default on (measured 992-token prefill 1892 -> 1938
@@ -378,16 +429,24 @@ bool raw_layer_launch_locked(sycl::queue &q, int qtype, const uint8_t *bank, siz
     // variant, same N tile width) are the default; Q5_TILE4=0 restores MT8.
     const char *tile_env = si::env::str("PF_Q4_DPAS_OCL_Q5_TILE4");
     const bool q5_mt4 = !(tile_env && std::atoi(tile_env) == 0);
-    const int base = (qtype == 6) ? 2 : 0;
     const kernel_slot *cold = (qtype == 6) ? &st->kr[3]
                                            : (q5_mt4 && st->kr[4].loaded ? &st->kr[4] : &st->kr[1]);
     const kernel_slot *hot = cold;
     const char *fuse_env = si::env::str("PF_Q4_DPAS_OCL_Q5GU_FUSE");
     const int fuse_slot = (q5_mt4 && st->kq[1].loaded) ? 1 : 0;
-    const bool raw_fuse = allow_fuse && !(fuse_env && std::atoi(fuse_env) == 0) &&
-                          qtype == 5 && st->kq[fuse_slot].loaded;
+    bool raw_fuse = allow_fuse && !(fuse_env && std::atoi(fuse_env) == 0) && qtype == 5 &&
+                    st->kq[fuse_slot].loaded;
     const char *force_env = si::env::str("PF_Q4_DPAS_OCL_FORCE_MT");
-    if (qtype == 128) {
+    if (raw4) {
+        const char *ve = si::env::str(qtype == 12 ? "PF_Q4_DPAS_OCL_Q4_V" : "PF_Q4_DPAS_OCL_IQ4_V");
+        // Defaults measured on the A770 (MT2/NT4 256-GRF spill-free for Q4_K,
+        // MT4/NT2 128-GRF occupancy winner for IQ4_XS).
+        int vi = (ve && *ve) ? std::atoi(ve) : (qtype == 12 ? 2 : 4);
+        if (vi < 0 || vi >= 6) vi = qtype == 12 ? 2 : 4;
+        const kernel_slot *arr = (qtype == 12) ? st->kq4 : st->ki4;
+        cold = hot = &arr[vi];
+        raw_fuse = cold->loaded;
+    } else if (qtype == 128) {
         cold = hot = &st->kd;
     } else if (qtype == 129) {
         cold = hot = &st->kdu;
@@ -778,6 +837,8 @@ void moe_dpas_ocl_release(sycl::queue &q) {
     for (auto &slot : st.kf) destroy_slot(slot);
     for (auto &slot : st.kr) destroy_slot(slot);
     for (auto &slot : st.kq) destroy_slot(slot);
+    for (auto &slot : st.kq4) destroy_slot(slot);
+    for (auto &slot : st.ki4) destroy_slot(slot);
     auto fr = [&](auto *p) { if (p) sycl::free(p, q); };
     fr(st.ap); fr(st.asaT); fr(st.axT); fr(st.src_row); fr(st.cfg_c); fr(st.cfg_h);
     for (plan_buf *pb : {&st.p2, &st.p4}) {
@@ -1137,6 +1198,30 @@ bool moe_dpas_ocl_gate_up_q5_layer_launch(
                                    np, top_k, false, true);
 }
 
+bool moe_dpas_ocl_gate_up_q4_layer_launch(
+        sycl::queue &q, const uint8_t *bank_g, size_t gp, const uint8_t *bank_u, size_t gu_p,
+        const int32_t *smap, const int32_t *off_dev, int n_expert, const int32_t *pair_dev,
+        const int8_t *tok_xq, const uint16_t *tok_asa, const float *tok_xs, float *gu, float *h,
+        int h_stride, int rows_total, int K, int N, int np, int top_k) {
+    (void)rows_total;
+    std::lock_guard<std::mutex> lk(g_mu);
+    return raw_layer_launch_locked(q, 12, bank_g, gp, bank_u, gu_p, smap, off_dev, n_expert,
+                                   pair_dev, tok_xq, tok_asa, tok_xs, gu, 2 * N, h, h_stride, K, N,
+                                   np, top_k, false, true);
+}
+
+bool moe_dpas_ocl_gate_up_iq4xs_layer_launch(
+        sycl::queue &q, const uint8_t *bank_g, size_t gp, const uint8_t *bank_u, size_t gu_p,
+        const int32_t *smap, const int32_t *off_dev, int n_expert, const int32_t *pair_dev,
+        const int8_t *tok_xq, const uint16_t *tok_asa, const float *tok_xs, float *gu, float *h,
+        int h_stride, int rows_total, int K, int N, int np, int top_k) {
+    (void)rows_total;
+    std::lock_guard<std::mutex> lk(g_mu);
+    return raw_layer_launch_locked(q, 23, bank_g, gp, bank_u, gu_p, smap, off_dev, n_expert,
+                                   pair_dev, tok_xq, tok_asa, tok_xs, gu, 2 * N, h, h_stride, K, N,
+                                   np, top_k, false, true);
+}
+
 bool moe_dpas_ocl_down_q5_layer_launch(
         sycl::queue &q, const uint8_t *bank_d, size_t pd, const int32_t *smap,
         const int32_t *off_dev, int n_expert, const int32_t *pair_dev, const int8_t *tok_xq,
@@ -1187,6 +1272,18 @@ bool moe_dpas_ocl_gate_up_layer_launch(sycl::queue &, const uint8_t *, size_t, c
     return false;
 }
 bool moe_dpas_ocl_gate_up_q5_layer_launch(
+        sycl::queue &, const uint8_t *, size_t, const uint8_t *, size_t, const int32_t *,
+        const int32_t *, int, const int32_t *, const int8_t *, const uint16_t *, const float *,
+        float *, float *, int, int, int, int, int, int) {
+    return false;
+}
+bool moe_dpas_ocl_gate_up_q4_layer_launch(
+        sycl::queue &, const uint8_t *, size_t, const uint8_t *, size_t, const int32_t *,
+        const int32_t *, int, const int32_t *, const int8_t *, const uint16_t *, const float *,
+        float *, float *, int, int, int, int, int, int) {
+    return false;
+}
+bool moe_dpas_ocl_gate_up_iq4xs_layer_launch(
         sycl::queue &, const uint8_t *, size_t, const uint8_t *, size_t, const int32_t *,
         const int32_t *, int, const int32_t *, const int8_t *, const uint16_t *, const float *,
         float *, float *, int, int, int, int, int, int) {

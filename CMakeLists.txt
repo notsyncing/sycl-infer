@@ -301,6 +301,55 @@ foreach(v IN ITEMS ${DPAS_RAW_OCL_NAMES})
             "#pragma once\n#include <cstddef>\nnamespace si { namespace moe_dpas_raw_ocl_zebin_${v} { static const unsigned char kZebin[] = {0}; static const size_t kZebinSize = 0; } }\n")
     endif()
 endforeach()
+# Native GGUF-layout Q4_K / IQ4_XS routed-expert gate/up DPAS variants
+# (same ocloc/embed path): fused gate/up+SiLU output at pair rows, raw 144-byte
+# Q4_K / 136-byte IQ4_XS superblocks, no u4 expansion copy.
+set(DPAS_RAW4_OCL_SRC "${CMAKE_SOURCE_DIR}/src/backend/gpu/kernels/moe_dpas_raw4_ocl.cl")
+set(DPAS_RAW4_OCL_NAMES
+    q4_mt4nt4 q4_mt4nt2 q4_mt2nt4 q4_mt8nt2 q4_mt4nt2_g128 q4_mt2nt4_g128
+    iq4_mt4nt4 iq4_mt4nt2 iq4_mt2nt4 iq4_mt8nt2 iq4_mt4nt2_g128 iq4_mt2nt4_g128)
+foreach(v IN ITEMS ${DPAS_RAW4_OCL_NAMES})
+    if(v MATCHES "^iq4_")
+        set(DPAS_RAW4_QTYPE 23)
+    else()
+        set(DPAS_RAW4_QTYPE 12)
+    endif()
+    if(v MATCHES "mt8nt2")
+        set(DPAS_RAW4_MT 8)
+        set(DPAS_RAW4_NT 2)
+    elseif(v MATCHES "mt4nt4")
+        set(DPAS_RAW4_MT 4)
+        set(DPAS_RAW4_NT 4)
+    elseif(v MATCHES "mt4nt2")
+        set(DPAS_RAW4_MT 4)
+        set(DPAS_RAW4_NT 2)
+    else()
+        set(DPAS_RAW4_MT 2)
+        set(DPAS_RAW4_NT 4)
+    endif()
+    if(v MATCHES "_g128$")
+        set(DPAS_RAW4_GRF "")
+    else()
+        set(DPAS_RAW4_GRF "-cl-intel-256-GRF-per-thread ")
+    endif()
+    set(DPAS_RAW4_OCL_HDR "${CMAKE_CURRENT_BINARY_DIR}/moe_dpas_raw4_ocl_zebin_${v}.h")
+    list(APPEND DPAS_OCL_HEADERS "${DPAS_RAW4_OCL_HDR}")
+    if(OCLOC_EXECUTABLE AND EXISTS "${DPAS_RAW4_OCL_SRC}")
+        set(DPAS_RAW4_OCL_DIR "${CMAKE_CURRENT_BINARY_DIR}/moe_dpas_raw4_ocl_bin_${v}")
+        add_custom_command(OUTPUT "${DPAS_RAW4_OCL_HDR}"
+            COMMAND ${CMAKE_COMMAND} -E make_directory "${DPAS_RAW4_OCL_DIR}"
+            COMMAND "${OCLOC_EXECUTABLE}" compile -file "${DPAS_RAW4_OCL_SRC}" -device acm-g10
+                    -options "${DPAS_RAW4_GRF}-cl-mad-enable -DMT=${DPAS_RAW4_MT} -DNT=${DPAS_RAW4_NT} -DQTYPE=${DPAS_RAW4_QTYPE} -DFUSE_GU=1"
+                    -out_dir "${DPAS_RAW4_OCL_DIR}"
+            COMMAND ${CMAKE_COMMAND} "-DIN=${DPAS_RAW4_OCL_DIR}/moe_dpas_raw4_ocl_dg2.bin"
+                    "-DOUT=${DPAS_RAW4_OCL_HDR}" "-DNS=moe_dpas_raw4_ocl_zebin_${v}" "-P" "${DPAS_OCL_EMBED}"
+            DEPENDS "${DPAS_RAW4_OCL_SRC}" "${DPAS_OCL_EMBED}"
+            VERBATIM)
+    else()
+        file(WRITE "${DPAS_RAW4_OCL_HDR}"
+            "#pragma once\n#include <cstddef>\nnamespace si { namespace moe_dpas_raw4_ocl_zebin_${v} { static const unsigned char kZebin[] = {0}; static const size_t kZebinSize = 0; } }\n")
+    endif()
+endforeach()
 # f16 DPAS attention GEMM (QK/PV) for A770: same ocloc/embed path.
 set(ATTN_DPAS_SRC "${CMAKE_CURRENT_SOURCE_DIR}/src/backend/gpu/kernels/attn_dpas_f16.cl")
 set(ATTN_DPAS_HDR "${CMAKE_CURRENT_BINARY_DIR}/attn_dpas_f16_zebin.h")
@@ -452,6 +501,7 @@ add_library(sycl_infer_core STATIC
     src/backend/gpu/kernels/inkling2_attn.cpp
     src/backend/gpu/kernels/inkling2_moe.cpp
     src/backend/gpu/kernels/moe_tiled.cpp
+    src/backend/gpu/kernels/moe_raw_gemv.cpp
     src/backend/gpu/kernels/moe_q5_dp4a.cpp
     src/backend/gpu/kernels/moe_q6_dp4a.cpp
     src/backend/gpu/kernels/moe_grp_u4.cpp
@@ -1102,6 +1152,7 @@ si_add_test(test_q4_batch tests/engine/test_q4_batch.cpp)
 si_add_test(test_q4_concurrent tests/engine/test_q4_concurrent.cpp)
 si_add_test(test_q4_graph tests/engine/test_q4_graph.cpp)
 si_add_test(test_moe_dpas_ocl tests/backend/gpu/kernels/test_moe_dpas_ocl.cpp)
+si_add_test(test_moe_raw_native tests/backend/gpu/kernels/test_moe_raw_native.cpp)
 si_add_test(test_inkling2_batch tests/engine/test_inkling2_batch.cpp)
 si_add_test(test_inkling2_spec tests/engine/test_inkling2_spec.cpp)
 si_add_test(test_ds41_spec tests/engine/test_ds41_spec.cpp)
@@ -1363,7 +1414,7 @@ foreach(name IN ITEMS test_ds41_ops test_gpu_stages test_gpu_vs_ref test_forward
         # These kernel tests need the GPU but no model; they were built and
         # never registered, so a regression could only be found by running the
         # binary by hand.
-        foreach(name IN ITEMS test_kernel_units test_kernel_units_native test_kernel_units_moe_qsa test_kernel_units_moe2 test_kernel_units_attn2 test_moe_batch_units test_moe_dpas_ocl test_vit_m_bucket test_moe_kernels test_moe_tiled test_moe_grp_q6 test_moe_grp_sb128 test_enc_own test_dflash_kernels test_dspark_kernels test_inkling_ops test_inkling_tower test_inkling2_units test_inkling2_moe_units)
+        foreach(name IN ITEMS test_kernel_units test_kernel_units_native test_kernel_units_moe_qsa test_kernel_units_moe2 test_kernel_units_attn2 test_moe_batch_units test_moe_dpas_ocl test_moe_raw_native test_vit_m_bucket test_moe_kernels test_moe_tiled test_moe_grp_q6 test_moe_grp_sb128 test_enc_own test_dflash_kernels test_dspark_kernels test_inkling_ops test_inkling_tower test_inkling2_units test_inkling2_moe_units)
             add_test(NAME ${name} COMMAND ${name})
             # GPU-only (no model), and test_moe_tiled is >15 min under JIT:
             # keep them out of -L hermetic so that label stays CPU-only and fast.

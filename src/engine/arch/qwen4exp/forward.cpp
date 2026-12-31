@@ -775,7 +775,35 @@ void engine::q4_alloc() {
     // PF_Q4_U4_ALL: build the uniform 4-bit gate/up+down device store first;
     // when it covers a device, moe_u4_setup_all() skips those layers.
     q4_setup_uniform_all();
-    moe_u4_setup_all();
+    // Native raw Q4_K/IQ4_XS gate/up kernels supersede the fused u4 gate/up
+    // bank on the A770: 512k cold prefill 3775 vs 3704 tok/s, ~1.1 GiB less
+    // device memory, and the 1M raw bank now reaches 40/40 full residency with
+    // PP (kv-cap 5184).  Default raw on devices with the DPAS OCL profile;
+    // PF_Q4_U4BANK=1 forces the fused u4 bank for A/B, =0 stays raw.  Other
+    // profiles (or PF_Q4_DPAS_OCL=0) keep the old u4-capability default.
+    bool prior_u4_default = false;
+    {
+        const int nd = multi_dev ? (int)backends_.size() : 1;
+        prior_u4_default = true;
+        for (int d = 0; d < nd; d++) {
+            if (d >= (int)dev_kind_.size() || dev_kind_[(size_t)d] != 0) {
+                continue;
+            }
+            if (!dev_queues_[(size_t)d]) {
+                prior_u4_default = false;
+                break;
+            }
+            const sycl::queue & qd = *dev_queues_[(size_t)d];
+            if (!si::dev::profile_flag(qd, "PF_Q4_DPAS_OCL",
+                                       si::dev::for_queue(qd).moe.dpas_ocl != 0)) {
+                prior_u4_default = false;
+                break;
+            }
+        }
+    }
+    if (si::env::str("PF_Q4_U4BANK") != nullptr || !prior_u4_default) {
+        moe_u4_setup_all();
+    }
     // Allocate the split LM-head half and prewarm the model-owned MTP draft
     // state (weights + ring + verify buffers) BEFORE the expert bank is sized.
     // The bank uses the remaining free memory, so prewarming first lets it see
@@ -943,11 +971,28 @@ void engine::q4_alloc() {
         const int nd = multi_dev ? (int)backends_.size() : 1;
         std::vector<bool> need((size_t)nd, false);
         for (size_t il = 0; il < q4x_.q4_bank_layer_.size(); il++) {
-            if (!q4x_.q4_bank_layer_[il].u4_slots) {
+            const bool slots = q4x_.q4_bank_layer_[il].u4_slots;
+            const int dev = multi_dev ? layer_dev_[(size_t)il] : 0;
+            if (dev < 0 || (size_t)dev >= need.size()) {
                 continue;
             }
-            const int dev = multi_dev ? layer_dev_[il] : 0;
-            if (dev >= 0 && (size_t)dev < need.size()) {
+            if (slots) {
+                need[(size_t)dev] = true;
+                continue;
+            }
+            // Native raw gate/up (Q4_K/IQ4_XS OCL DPAS + raw decode fused
+            // gate/up+silu+quant, plus the existing raw Q5_K paths) consumes
+            // the same CSR scratch; allocate it for any raw-banked layer on a
+            // device with the DPAS OCL profile so a raw-only configuration
+            // does not silently fall back to the tiled/grouped paths.
+            const qwen4exp_state::q4_bank_t & bl = q4x_.q4_bank_layer_[il];
+            const uint32_t gt = (size_t)il < m.layers.size() ? m.layers[(size_t)il].moe.gate_exps.type : 0;
+            const bool raw_gu = bl.g && bl.u && !bl.u4 && (gt == 12 || gt == 13 || gt == 23);
+            if (!raw_gu) {
+                continue;
+            }
+            sycl::queue & qd = dev_queue(dev);
+            if (si::dev::profile_flag(qd, "PF_Q4_DPAS_OCL", si::dev::for_queue(qd).moe.dpas_ocl != 0)) {
                 need[(size_t)dev] = true;
             }
         }

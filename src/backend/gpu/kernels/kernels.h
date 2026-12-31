@@ -1452,6 +1452,17 @@ bool moe_cb4_gateup_siluq_launch(sycl::queue & q, const uint8_t * bank, size_t p
                                  const int32_t * slot_map, const int32_t * ids, int n_pairs, const int8_t * xq,
                                  const uint16_t * asa, const float * xs, int K, int n_ff, int8_t * out_xq,
                                  uint16_t * out_asa, float * out_xs, float * out_h, int out_h_stride, int top_k);
+// Native raw GGUF-layout decode gate/up + silu + per-32-group activation
+// quantization (moe_raw_gemv.cpp): reads separate raw gate/up planes directly
+// (Q4_K 144-byte or IQ4_XS 136-byte superblocks), gtype 12 / 23.  Same output
+// contract as moe_u4_gateup_siluq_launch (quantized hidden tile at pair rows,
+// optional f32 h).  Non-null `pair` selects the router CSR pair-major grid.
+bool moe_raw_gateup_siluq_launch(sycl::queue & q, const uint8_t * gbank, const uint8_t * ubank,
+                                 size_t slot_gb, size_t slot_ub, const int32_t * slot_map,
+                                 const int32_t * ids, const int32_t * pair, int n_pairs, const int8_t * xq,
+                                 const uint16_t * asa, const float * xs, int K, int n_ff, int8_t * out_xq,
+                                 uint16_t * out_asa, float * out_xs, float * out_h, int out_h_stride,
+                                 int top_k, uint32_t gtype);
 // Ordered per-pair MTP-verify sibling of moe_u4_gateup_siluq_launch: identical
 // work and arithmetic per pair, but the grid is ordered by the router's CSR pair
 // list (pair[q] = original pair id) with the column block outer, so duplicate
@@ -1571,6 +1582,20 @@ bool moe_dpas_ocl_gate_up_q5_layer_launch(
         const int32_t * smap, const int32_t * off_dev, int n_expert, const int32_t * pair_dev,
         const int8_t * tok_xq, const uint16_t * tok_asa, const float * tok_xs, float * gu,
         float * h, int h_stride, int rows_total, int K, int N, int np, int top_k);
+// A770 native GGUF-layout routed-expert gate/up DPAS kernels (moe_dpas_raw4_ocl.cl
+// embedded zebins): raw 144-byte Q4_K / 136-byte IQ4_XS superblocks are read
+// directly with no u4 expansion copy, gate/up are fused and silu*up is written
+// at the pair rows (same contract as the fused u4/Q5 paths).
+bool moe_dpas_ocl_gate_up_q4_layer_launch(
+        sycl::queue & q, const uint8_t * bank_g, size_t gp, const uint8_t * bank_u, size_t gu_p,
+        const int32_t * smap, const int32_t * off_dev, int n_expert, const int32_t * pair_dev,
+        const int8_t * tok_xq, const uint16_t * tok_asa, const float * tok_xs, float * gu,
+        float * h, int h_stride, int rows_total, int K, int N, int np, int top_k);
+bool moe_dpas_ocl_gate_up_iq4xs_layer_launch(
+        sycl::queue & q, const uint8_t * bank_g, size_t gp, const uint8_t * bank_u, size_t gu_p,
+        const int32_t * smap, const int32_t * off_dev, int n_expert, const int32_t * pair_dev,
+        const int8_t * tok_xq, const uint16_t * tok_asa, const float * tok_xs, float * gu,
+        float * h, int h_stride, int rows_total, int K, int N, int np, int top_k);
 bool moe_dpas_ocl_down_q5_layer_launch(
         sycl::queue & q, const uint8_t * bank_d, size_t pd, const int32_t * smap,
         const int32_t * off_dev, int n_expert, const int32_t * pair_dev, const int8_t * tok_xq,
@@ -1615,6 +1640,21 @@ bool moe_dpas_down_q5_layer_launch(sycl::queue & q, const void * bank_d, size_t 
                                    const int32_t * active, const int32_t * n_active, int n_act_max,
                                    const int8_t * xq, const uint16_t * asa, float * out, int out_stride,
                                    int K, int N, int n_pairs);
+// Fused f32-source siblings of the Q5_K/Q6_K N8 DPAS down kernels: quantize
+// the f32 hidden tile (pair rows, moe_actq_fast8 bit-identical arithmetic) into
+// the CSR int8 activation tile with transposed scales/xsum in the same launch.
+bool moe_dpas_down_q6_f32_layer_launch(sycl::queue & q, const void * bank_d, size_t slot_stride,
+                                       const int32_t * slot_map, const int32_t * off,
+                                       const int32_t * pair, const int32_t * active,
+                                       const int32_t * n_active, int n_act_max, const float * src_h,
+                                       int h_stride, float * out, int out_stride, int K, int N,
+                                       int n_pairs);
+bool moe_dpas_down_q5_f32_layer_launch(sycl::queue & q, const void * bank_d, size_t slot_stride,
+                                       const int32_t * slot_map, const int32_t * off,
+                                       const int32_t * pair, const int32_t * active,
+                                       const int32_t * n_active, int n_act_max, const float * src_h,
+                                       int h_stride, float * out, int out_stride, int K, int N,
+                                       int n_pairs);
 // Xe2 fp16 DPAS gate/up for Q5_K raw banks (separate gate/up planes, slot-map
 // addressed): gate into a temp, up into h, then silu(gate)*up in place.
 bool moe_dpas_gate_up_q5_layer_launch(sycl::queue & q, const void * bank_g, size_t stride_g,

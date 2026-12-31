@@ -202,10 +202,16 @@ void engine::q4_build_down_i8() {
     // kernel reads it directly, skipping the Q5_K/Q6_K bit decode and the
     // half-zero second DPAS (measured Q6_K 2.04 -> 0.74 ms/layer, Q5_K
     // 1.12 -> 0.78 ms/layer standalone).
-    static const bool dn_i8_dev_on = [] {
-        const char * e = si::env::str("PF_Q4_DN_I8");
-        return !(e && std::atoi(e) == 0);
-    }();
+    // Measured on 2xA770 (raw gate/up bank + native Q6 down): the store only
+    // fits ~4 layers at 512k (1088 MiB) and ~1 at 1M (272 MiB), and at that
+    // capacity the fused raw/native prefill path matches it within run noise
+    // (final A/B 512k cold 3744.1 vs 3748.9 tok/s, warm 6868 vs 6721; no-store
+    // frees 1088 MiB and avoids the lossy per-32 int8 re-quantization). At
+    // short/mid context many more layers fit (12 at 8k, +1.5% cold prefill), so
+    // the default stays on there.
+    // PF_Q4_DN_I8=0/1 always overrides.
+    const char * dn_i8_env = si::env::str("PF_Q4_DN_I8");
+    const bool dn_i8_dev_on = dn_i8_env != nullptr ? (std::atoi(dn_i8_env) != 0) : (max_seq < 262144);
     if (dn_i8_dev_on && hp.n_expert > 0 && q4x_.q4_bank_layer_.size() >= (size_t)hp.n_layer) {
         const long cap_mb = (long)si::env::i32("PF_Q4_DN_I8_MB", 0);
         const size_t reserve_b =

@@ -835,6 +835,31 @@ void engine::q4_moe_gate_up(const q4_expert_ctx & c, const q4_moe_plan & p, cons
             }
         }
     }
+    // Raw Q4_K / IQ4_XS gate/up through the native 256-GRF OpenCL/L0 DPAS
+    // module (moe_dpas_raw4_ocl.cl): reads the raw GGUF superblocks directly
+    // with no fused-u4 expansion copy, gate/up fused into silu*up at the pair
+    // rows.  Same bank layout as the raw decode path, so u4 can be dropped
+    // when capacity is tight.
+    if (!ok && !dec && p.bank_kind == q4_moe_bank_kind::raw &&
+        (p.gate_type == 12 || p.gate_type == 23) && p.up_type == p.gate_type &&
+        bank->g && bank->u && bank->sg && bank->su && A.h && A.xq && A.asa && A.xs &&
+        A.off && A.pair &&
+        si::dev::profile_flag(qd, "PF_Q4_DPAS_OCL", si::dev::for_queue(qd).moe.dpas_ocl != 0)) {
+        // The fused kernel writes h directly; the launcher's validation only
+        // needs a non-null gu slot, so use A.h when the u4 scratch was never
+        // allocated (raw-native default path).
+        float * gu_arg = A.gu ? A.gu : A.h;
+        if (p.gate_type == 12)
+            ok = moe_dpas_ocl_gate_up_q4_layer_launch(
+                    qd, (const uint8_t *)bank->g, bank->sg, (const uint8_t *)bank->u, bank->su,
+                    smap, A.off, n_expert, A.pair, A.xq, A.asa, A.xs, gu_arg, A.h, n_ff_exp,
+                    np + 512, n_embd, n_ff_exp, np, k);
+        else
+            ok = moe_dpas_ocl_gate_up_iq4xs_layer_launch(
+                    qd, (const uint8_t *)bank->g, bank->sg, (const uint8_t *)bank->u, bank->su,
+                    smap, A.off, n_expert, A.pair, A.xq, A.asa, A.xs, gu_arg, A.h, n_ff_exp,
+                    np + 512, n_embd, n_ff_exp, np, k);
+    }
     // Raw Q4_K gate/up: prefill reads the raw 144-byte superblocks with int8
     // DPAS directly.  Keeping the raw bank is what preserves the fast raw decode
     // bank, unlike the fused-u4 DPAS path which needs the u4 repack.  Decode
@@ -908,6 +933,37 @@ void engine::q4_moe_gate_up(const q4_expert_ctx & c, const q4_moe_plan & p, cons
                                             A.active, A.nact, n_act, n_expert, np, A.xq, A.asa, A.xs,
                                             A.csr_xq, A.csr_asa, A.csr_xs, guq_h, n_embd, n_ff_exp, k,
                                             13, 13, dec)) {
+            ok = true;
+            used_fused_guq = true;
+            if (h_quantized) {
+                *h_quantized = true;
+            }
+            if (h_in_csr) {
+                *h_in_csr = true;
+            }
+        }
+    }
+    // Native raw Q4_K / IQ4_XS decode gate/up + silu + quantize in one launch
+    // (moe_raw_gemv.cpp): reads separate raw gate/up planes directly, same
+    // quantized-hidden CSR contract as the u4 fused decode kernel.  Default on
+    // for the A770 DPAS-OCL profile; PF_Q4_RAW_DEC=0 / PF_Q4_FUSE_GUQ=0 restore
+    // the grouped raw path.
+    if (!ok && dec && p.bank_kind == q4_moe_bank_kind::raw &&
+        (p.gate_type == 12 || p.gate_type == 23) && p.up_type == p.gate_type &&
+        fuse_guq && fuse_siluq && bank->g && bank->u && bank->sg && bank->su && A.csr_xq &&
+        A.csr_asa && A.csr_xs && A.xq && A.asa && A.xs && A.off && A.pair && A.active && A.nact &&
+        c.ids_out &&
+        si::dev::profile_flag(qd, "PF_Q4_RAW_DEC",
+                              si::dev::profile_flag(qd, "PF_Q4_DPAS_OCL",
+                                                    si::dev::for_queue(qd).moe.dpas_ocl != 0)) &&
+        si::dev::profile_flag(qd, "PF_Q4_DPAS_OCL", si::dev::for_queue(qd).moe.dpas_ocl != 0)) {
+        const bool gu_ord = dec && np > k && A.pair &&
+                            si::dev::profile_flag(qd, "PF_Q4_VERIFY_GU_ORD",
+                                                  si::dev::for_queue(qd).moe.vfy_gu_ord != 0);
+        if (moe_raw_gateup_siluq_launch(qd, (const uint8_t *)bank->g, (const uint8_t *)bank->u,
+                                        bank->sg, bank->su, smap, c.ids_out, gu_ord ? A.pair : nullptr,
+                                        np, A.xq, A.asa, A.xs, n_embd, n_ff_exp, A.csr_xq, A.csr_asa,
+                                        A.csr_xs, guq_h, n_ff_exp, k, p.gate_type)) {
             ok = true;
             used_fused_guq = true;
             if (h_quantized) {
@@ -1088,7 +1144,27 @@ bool engine::q4_moe_down(const q4_expert_ctx & c, const q4_moe_plan & p, const i
                         qd, (const uint8_t *)bank->d_i8, bank->sd_i8, A.off, n_expert, A.pair, A.xq,
                         A.asa, A.xs, A.acc, n_embd, np + 512, n_ff_exp, n_embd, np, A.h, n_ff_exp);
             }
-            if (!f32_ok && bank->d && bank->sd && smap) {
+            // Native SYCL N8 DPAS down with fused f32 activation quant/AP pack.
+            // Measured on the A770 (isolated + full-model 512k): Q6_K N8 DPAS is
+            // 0.24-0.40 ms/layer faster than the raw OCL DPAS kernel while Q5_K
+            // is 0.16-0.58 ms/layer slower, so the default (PF_Q4_DN_NATIVE
+            // unset/1) selects the fused path for Q6_K only and keeps raw OCL
+            // Q5_K; =2 forces both for A/B, =0 restores raw OCL for both.
+            static const int dn_native = si::env::i32("PF_Q4_DN_NATIVE", 1);
+            if (!f32_ok && bank->d && bank->sd && smap && A.active && A.nact &&
+                dn_native != 0 && (p.down_type == 14 || dn_native >= 2)) {
+                if (p.down_type == 13) {
+                    f32_ok = moe_dpas_down_q5_f32_layer_launch(
+                            qd, bank->d, bank->sd, smap, A.off, A.pair, A.active, A.nact, n_act,
+                            A.h, n_ff_exp, A.acc, n_embd, n_ff_exp, n_embd, np);
+                } else if (p.down_type == 14) {
+                    f32_ok = moe_dpas_down_q6_f32_layer_launch(
+                            qd, bank->d, bank->sd, smap, A.off, A.pair, A.active, A.nact, n_act,
+                            A.h, n_ff_exp, A.acc, n_embd, n_ff_exp, n_embd, np);
+                }
+            }
+            if (!f32_ok && bank->d && bank->sd && smap &&
+                !(p.down_type == 13 && dn_native >= 2)) {
                 if (p.down_type == 13) {
                     f32_ok = moe_dpas_ocl_down_q5_layer_launch(
                             qd, (const uint8_t *)bank->d, bank->sd, smap, A.off, n_expert, A.pair,
