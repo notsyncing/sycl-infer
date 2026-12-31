@@ -519,10 +519,11 @@ Neutral / negative (keep off unless a new measurement overrides):
   ~5.1 GiB total; the deployment (`docker/router.qwen4-35b.json`) uses the
   balanced `0-19/20-39` split with `--max-slots 4` (`kv_cap_mb 6144`,
   `PF_HEAD_U4=0`, `PF_MOE_DOWN_I8=0`) and the hot bank holds ~251/256 experts
-  per layer; the u4 gate/up bank is declined because its ~1 GiB extra does not
-  fit.  Measured 1M at one slot: a 1,032,505-token prefill completes at
-  106.6 tok/s average (~2.6 h), a 301k prompt at 222 tok/s, a 98k prompt at
-  381 tok/s.
+  per layer; trimming `kv_cap_mb` to 5184 with the native raw Q4_K/IQ4_XS
+  gate/up default (no u4 store) recovers 40/40 experts + PP auto-on, measured
+  cold 4096 prefill 2578 tok/s with QSA staged.  Measured 1M at one slot: a
+  1,032,505-token prefill completes at 106.6 tok/s average (~2.6 h), a 301k
+  prompt at 222 tok/s, a 98k prompt at 381 tok/s.
 * **QSA selector must be on device at depth.**  `policy.qsa_sel_dev_depth =
   2048` (the dense-equivalence boundary) puts every sparse decode position on
   the recorded device-selector graph; the host selector is O(depth), runs
@@ -675,6 +676,21 @@ authoritative.
   (32-row tile) and unpacks weights once per 32 rows; MT8/NT2 and MT4/NT8 were
   slower from register pressure/spills. `-cl-fast-relaxed-math` helps only
   marginally; f16-DPAS u4 (B scaled in f16) is slower (~7.8 vs ~9.6 T-MAC/s).
+  **Native raw GGUF gate/up (`moe_dpas_raw4_ocl.cl`, 2026-12-30):** Q4_K's
+  shared 32-byte qs chunk makes low/high nibble extraction a single mask; MT4/NT4
+  at 256-GRF spills 14048 B (rejected), MT4/NT2 and MT2/NT4 are 0 spill, and
+  MT2/NT4 256-GRF is the fastest (isolated np=8192: 2.090 ms, 8.22 T-MAC/s,
+  ~303 GB/s weight read vs ~310 GB/s ceiling; MT4/NT2 ~2.07-2.1 ms). IQ4_XS
+  expands its split-half codebook through a packed two-value LUT; MT4/NT4
+  256-GRF is 0 spill (2.86 ms), while MT4/NT2 128-GRF keeps 1504 B spill but
+  doubles occupancy 8->4 warps/EU and wins (2.93 ms, 5.87 T-MAC/s). The old raw
+  fallback (tiled/grouped DP4A) is 12.23 ms / 1.41 T-MAC/s; the fused u4/cb4
+  bank OCL kernels are 2.33 / 2.99 ms (7.38 / 5.75 T-MAC/s). Raw gate/up stores
+  exact GGUF bytes (no expansion copy): 5635/3459 MiB dev0/dev1 at the 20/20
+  split vs 6400/3840 MiB for u4, saving 1146 MiB. Decode raw fused
+  gate/up+silu+quant (`moe_raw_gemv.cpp`, 1024 threads) is 0 spill after
+  streaming one dp4a word pair at a time; M=1 top-8 is 0.032 ms/layer Q4_K
+  (~295 GB/s weight read) and 0.0495 ms IQ4_XS.
   A770 Xe-HPG XMX does support INT4/INT2 DPAS datatypes (512 INT4/INT2 ops/clock
   vs 256 INT8; DPAS K=64 for INT4) and IGC/OpenCL exposes the mixed
   `intel_sub_group_i8_i4_matrix_mad_k32` builtin.  On this A770 compiler the
@@ -682,8 +698,8 @@ authoritative.
   not the u4 offset encoding some sample docs name, so QSA i4 feeds packed
   two's-complement nibbles directly.  Q4_K/TQ4_K-style block formats still need
   nibble decode/scale handling (source Q4_K re-quant + register unpack, not
-  int8 truncation); the shipped grouped-u4 kernel expands nibbles to int8 for
-  the int8 DPAS builtin, and a second store for prefill is VRAM-tight.
+  int8 truncation); the native raw kernels read the source superblocks directly
+  so the 35B no longer spends ~1 GiB on a second prefill store.
 * **f16 DPAS attention.** The 32x16 tile at 128-GRF occupancy with fused
   softmax + DPAS-A pack (no intermediate p16) and 32x33 SLM padding cut dense
   attention ~2.08 -> ~1.60 ms/layer (~24%); `PF_XMX_F16_MIN_KEYS=512` enables
@@ -769,8 +785,10 @@ authoritative.
   a full-residency bank uses a static identity slot map uploaded once, so
   prefill/decode skip per-chunk expert re-uploads (7 GB/chunk, `enq` 2.4 s +
   `dma` 1.4 s) and per-layer id D2H.  The 32-slot pinned upload ring handles
-  misses.  At 1M the raw bank still covers all 40 layers and holds ~251/256
-  experts per layer with the deployment's 4 slots; the u4 bank is declined.
+  misses.  At 1M the raw bank still covers all 40 layers; with the native raw gate/up
+  default and `--kv-cap-mb 5184` (down from 6144) it holds all 256 experts
+  (40/40 full residency) and PP auto-on, 2578 tok/s cold 4096 prefill with the
+  QSA selector staged.  The u4 bank is declined there.
 * **`--moe-vram-mb` is a ceiling, not a guarantee.**  The KV pool and
   activation sets are allocated before the bank is sized; `q4_alloc_banks`
   clamps each card to actually free memory (`PF_Q4_BANK_CLAMP=0` restores the
@@ -781,8 +799,9 @@ authoritative.
   whole expert set's packed planes plus KV/QSA scratch: the 104 GiB model's
   full set needs 19–28 GiB/device and does not fit on 2×16 GB (it skips and
   logs `[moe] u4 gate/up bank ... keeping the raw routed experts`); the 35B
-  packs (~5.4 + 4.8 GiB) and is the shipped prefill path.  This is deliberately
-  not a profile size tier — fit depends on card count and KV pool.
+  packs (~5.4 + 4.8 GiB) but A770 now defaults to the native raw Q4_K/IQ4_XS
+  kernels (`PF_Q4_U4BANK=1` forces the fused store for A/B).  This is
+  deliberately not a profile size tier — fit depends on card count and KV pool.
 * **Account bytes in the component that allocates them.**  `PF_MEM_REPORT=1`
   prints deterministic engine accounting (`dev_used_bytes_`); the Level Zero
   driver `free_memory` aspect ignores or misreports SYCL allocations and is
@@ -886,6 +905,7 @@ Audit inventory (qwen4exp-relevant TUs, 2026-12-28, all 128-GRF unless noted):
 `moe_batch` 0/4, `moe_dpas` 0/10, `rmsnorm`/`embed`/`mtp`/`conv`/`gated_norm`/`copy_row`
 0; `moe_dpas_ocl` CL 0 at 256-GRF (128-GRF mt4 would spill 112/16 B); `attn_dpas_f16`
 CL `gemm_f16_dpas` 64 B, `qsa_i4_dpas`/`qsa_i4_dense_dpas` CL 0 B at 128-GRF; `moe_grp_u4` 4/19 max 256 B; `moe_q5_dp4a` 2/6 max 128 B;
+raw gate/up (`moe_dpas_raw4_ocl.cl`, 12 zebins): Q4_K MT2/NT4 256-GRF 0 B, Q4_K MT4/NT4 14048 B (rejected), IQ4_XS MT4/NT4 256-GRF 0 B, IQ4_XS MT4/NT2 128-GRF 1504 B (occupancy win, kept default); raw decode `moe_raw_gemv` 0 B at 1024 threads after streaming dp4a words (was 126 B IQ4_XS);
 `dense_ocl.cl` wide 0/17 and wide-tail 0/17 at 256-GRF (all `//.spill size` absent,
 no `spilled -> Scratch`); compact `dense_k5_gemm_sb` 64 B at 128-GRF (2×32B vectors,
 4 scratch send/fill ops in the group loop; 0 B at 256-GRF but throughput drops

@@ -12,9 +12,13 @@ attention (QSA) and a routed MoE FFN.  One architecture key covers two files:
 * **`Qwen4-35B-A3B`** — the 35B variant (two shards, 40 trunk layers plus a
   bundled `blk.40.nextn.*` block, 256 routed experts top-8, `n_embd` 2048).
   On 2x16 GB all 40 layers are resident and the hot expert bank fills to nearly
-  all 256 experts per layer at short context; the 1M i4-KV deployment holds
-  ~251/256 experts per layer with `--max-slots 4`.  The u4 gate/up bank is
-  capacity-gated.  This is the model that uses the model-owned MTP/NextN path.
+  all 256 experts per layer at short context; with the native raw gate/up bank
+  and `--kv-cap-mb 5184`, the 1M i4-KV deployment reaches 40/40 × 256 experts
+  with `--max-slots 4` and PP auto-on (measured 2026-12-30: 2578 tok/s cold
+  4096 prefill, QSA selector staged).  The native raw Q4_K/IQ4_XS gate/up
+  kernels are the A770 default; the fused u4 gate/up bank remains
+  capacity-gated and opt-in (`PF_Q4_U4BANK=1`).  This is the model that uses
+  the model-owned MTP/NextN path.
 
 The forward is model-owned (`arch_ops` row `hc_ple_qsa`): the generic
 `seg_plan`/`record_forward` machinery cannot express HC/PLE/QSA, so the walk,
@@ -220,8 +224,9 @@ allocated before the bank is sized, so `q4_alloc_banks` clamps each card to
 what is free and logs the fit (`PF_Q4_BANK_RESERVE_MB`, default 128).
 `--max-slots` bounds recurrent state and QSA per-slot pools as well as
 sequences; the 1M deployment (`docker/router.qwen4-35b.json`) uses
-`--max-slots 4` with the balanced `0-19/20-39` split (hot bank ~251/256 experts
-per layer).
+`--max-slots 4` with the balanced `0-19/20-39` split (~251/256 experts per
+layer at `--kv-cap-mb 6144`; trimming to 5184 with the native raw gate/up
+bank reaches 40/40 experts and PP auto-on, see §6.3/PERFORMANCE §5.7).
 
 ### 4.2 Prefill chunking and dense path
 
@@ -477,22 +482,30 @@ idle): 4k pinned split=0 vs split=1 MoE 14.62 -> 10.77 s and wall 19.43 ->
 override disables the split schedule because the prefix assumes BM=64.
 
 **Current A770 routed prefill path.** The shipped A770 profile uses
-`moe.dpas_ocl=1`: routed gate/up runs grouped OpenCL int8 DPAS over the u4/cb4
-bank (or raw Q5_K layers 32-39), with token-permute/CSR constructed by
+`moe.dpas_ocl=1`: routed gate/up runs native raw GGUF Q4_K/IQ4_XS OpenCL int8
+DPAS over the raw bank by default (`moe_dpas_raw4_ocl.cl`: fused gate/up+SiLU
+to pair rows, Q4_K MT2/NT4 256-GRF 0-spill, IQ4_XS MT4/NT2 128-GRF) plus raw
+Q5_K layers 32-39, with token-permute/CSR constructed by
 `moe_csr_build_actq_launch` (fused build + activation quantization,
-`PF_Q4_CSR_ACTQ_FUSE=0` fallback) and gate/up+SiLU+quant fused in one launch.
-u4/cb4 gate/up uses MT4/NT4 (32-row) tiles; the cb4 fused kernel selects the
+`PF_Q4_CSR_ACTQ_FUSE=0` fallback); routed down fuses the f32 activation
+quantization/AP packing.  The fused u4/cb4 bank kernels remain selectable with
+`PF_Q4_U4BANK=1` (raw defaults to `PF_Q4_DPAS_OCL_Q4_V=2`/`_IQ4_V=4`; u4/cb4
+gate/up uses MT4/NT4 32-row tiles; the cb4 fused kernel selects the
 offset-free zebin (`cb4_fuse_nooff`, offsets are structurally zero for the
-IQ4_XS/IQ4_NL codebook; `PF_Q4_DPAS_OCL_CB4_NOOFF=0` restores WITH_OFF=1).
+IQ4_XS/IQ4_NL codebook; `PF_Q4_DPAS_OCL_CB4_NOOFF=0` restores WITH_OFF=1)).
 Raw Q5_K gate/up/down uses MT4/NT2 tiles (`PF_Q4_DPAS_OCL_Q5_TILE4=0` restores
 the older MT8/NT2 variant) and loads each block's two 16-byte `qs` halves once
 for both the low- and high-nibble 32-value sub-blocks. Q5_K/Q6_K down
-projections use a predecoded signed-int8 store beside the raw bank when free
-memory allows (`PF_Q4_DN_I8=1`, default; 512 MiB reserve; 17/17/13/11 layers
-fit at 4k/16k/64k/128k), otherwise the raw DP4A/OCL path.  Dense shared
+projections use a predecoded signed-int8 store beside the raw bank only below
+`max_seq < 262144` (default off at 512k/1M; `PF_Q4_DN_I8=0/1` override; 512 MiB
+reserve), with the native/fused path otherwise: `moe_dpas_down_q6_f32_layer_launch`
+(fused f32 activation quant+AP pack into N8 DPAS, Q6_K) and default hybrid
+`PF_Q4_DN_NATIVE` unset/1 = Q6_K native fused + Q5_K raw OCL (`=2` both native,
+`=0` both OCL).  Measured 512k default (store off, hybrid) cold prefill
+**3744 tok/s** vs forced store 3749 (noise) and frees 1088 MiB; 8k keeps store
+default on (+1.5% cold).  Dense shared
 prefill reuses the routed activation `A.xq/A.asa/A.xs` via
-`dnnl_gemm::gemm_i8_csr` (`PF_Q4_SH_REUSE=0` fallback), and routed down fuses
-f32 activation quantization/AP packing (`PF_Q4_DOWN_F32=0` fallback).  The
+`dnnl_gemm::gemm_i8_csr` (`PF_Q4_SH_REUSE=0` fallback).  The
 DP4A kernels below remain the native fallback/raw path:
 
 Prefill-specific routed kernels, all profile-defaulted on the A770 and
@@ -684,7 +697,8 @@ reduction-order changes.  Current defaults:
   selection WG when not fused.  The shared expert uses the fast grouped-int8
   GEMVs (`decode.i8q_fast`, `PF_Q4_SHOVER`, `PF_Q4_SHPREF`), and the FFN tail
   fuses routed reduce + shared gate add with the next HC combine/norm
-  (`PF_Q4_FUSE_FFN`).  Routed decode gate/up+silu+quant is fused for u4/cb4
+  (`PF_Q4_FUSE_FFN`).  Routed decode gate/up+silu+quant is fused for raw native
+  Q4_K/IQ4_XS (`moe_raw_gemv.cpp`, `PF_Q4_RAW_DEC=1`), u4/cb4
   (`moe.gu_siluq_wg=1024` on A770: 32 warps, one channel/warp, full 4096-warp
   occupancy) and Q5_K (`PF_Q4_FUSE_GUQ5`); the down+reduce+shared-gate tail
   is one launch (`moe.down_tail`).  Routed down uses the case-61 M=1 tile
@@ -1092,15 +1106,15 @@ QSA pools.
 The 1M-context 35B deployment (`docker/router.qwen4-35b.json`) uses i4 KV
 (`kv_cap_mb 6144`; ~5.1 GiB total KV), the balanced
 `0-19:gpu.0,20-39:gpu.1` split, `--max-slots 4`, `--engram-ram-mb 65536`, and
-`PF_HEAD_U4=0`/`PF_MOE_DOWN_I8=0` to leave VRAM for the hot expert bank.  All
-40 layers are resident and the 4 slots still leave the hot bank at ~251/256
-experts per layer; more slots push the tighter card below that.  The u4 gate/up
-bank is capacity-gated and declined at 1M because its ~1.0 GiB extra does not
-fit beside the exact 6 GB KV and 4-slot state.  QSA decode selector/attention
-buffers are allocated before the expert bank is sized (allocating them after
-bank sizing OOMs at long context).  The split LM head and model-owned MTP draft
-state are now prewarmed **before** the bank is sized so the bank sees their real
-footprint.
+`PF_HEAD_U4=0`/`PF_MOE_DOWN_I8=0` to leave VRAM for the hot expert bank.  With
+the A770 native raw Q4_K/IQ4_XS gate/up default (no fused u4 store) all 40
+layers are resident; trimming `--kv-cap-mb 5184` frees enough for the 4 slots to
+hold all 256 experts/layer and PP auto-on (see §6.3; measured cold 4096
+prefill 2578 tok/s, device free memory 724 MB).  At 6144 the hot bank holds
+~251/256 per layer.  QSA decode selector/attention buffers are allocated before
+the expert bank is sized (allocating them after bank sizing OOMs at long
+context).  The split LM head and model-owned MTP draft state are now prewarmed
+**before** the bank is sized so the bank sees their real footprint.
 If the selected/auto KV type (including explicit `--kv-type f32/bf16/f16`)
 leaves too little room for the full bank plus draft, `kv_downgrade_for_mtp()`
 steps K/V down (f32 -> f16 -> i8 -> i4, bf16 -> i8) before bank allocation,
@@ -1175,6 +1189,23 @@ forward allocates its own banks:
   turned the 104 GiB default 24/24 into 17/31 and improved the measured
   prefill/decode cells (see [`../PERFORMANCE.md`](../PERFORMANCE.md) §4.4,
   conditions there).
+* **Native raw gate/up (A770 default)** (`moe_dpas_raw4_ocl.cl`,
+  `moe_raw_gemv.cpp`): raw 144-byte Q4_K and 136-byte IQ4_XS superblocks are
+  read directly, with no fused-u4 expansion copy.  Prefill runs the OpenCL/L0
+  SG8 DPAS fused gate/up+SiLU kernel (`moe_dpas_ocl_gate_up_q4_layer_launch` /
+  `_iq4xs_`): Q4_K reads the shared 32-byte qs chunk with low/high nibble
+  groups, IQ4_XS expands its split-half codebook through a packed two-value
+  LUT; defaults are Q4_K MT2/NT4 256-GRF (0 spill) and IQ4_XS MT4/NT2
+  128-GRF (1504 B spill, 2× occupancy tradeoff).  Decode runs the fused raw
+  GEMV+silu+per-32 quant kernel `moe_raw_gateup_siluq_launch` (bit-compatible
+  CSR output contract with the u4 decode kernel, optional router-ordered grid).
+  Raw gate/up device bytes are exact GGUF bytes: 9094 MiB total (5635 dev0 /
+  3459 dev1 at the 20/20 map) versus 10240 MiB (6400/3840) for the fused u4
+  bank — 1146 MiB saved, with no offset/scale plane duplication.  Measured
+  512k/4-slot cold 4096 prefill is 3775 tok/s raw vs 3704 tok/s u4-bank
+  (warm 6997 vs 6651), and the freed memory lets the 1M/4-slot configuration
+  recover 40/40 residency + PP with `--kv-cap-mb 5184`.  `PF_Q4_DPAS_OCL_Q4`
+  / `_IQ4=0` and `PF_Q4_RAW_DEC=0` restore the legacy raw fallbacks for A/B.
 * **u4 gate/up bank** (`policy.u4_expert_bank`, `PF_Q4_U4BANK`): Q4_K or
   IQ4_XS gate/up planes repack into the fused u4 device store (15-bit nibble /
   codebook indices).  It is **capacity-gated per device** in
@@ -1182,9 +1213,11 @@ forward allocates its own banks:
   free memory after KV/activation; the 35B packs (~5.4 + 4.8 GiB), the 104 GiB
   file on 2x16 GB does not (needs ~19/28 GiB) and keeps raw routed experts
   with a log line.  This is not a size tier: the same file can pack on a box
-  with more per-device memory.  IQ4_XS layers 0-7 use the signed codebook
-  grouped-DP4A path (`dp4a_s8s8`, `dmin=0`, `d*(ls-32)` scale) rather than
-  the fp32-lane fallback.  On-demand u4 (`PF_Q4_U4_STAGE=1`) is an
+  with more per-device memory.  A770 now defaults to the native raw bank;
+  `PF_Q4_U4BANK=1` forces this fused store for A/B (and stays the default on
+  profiles without the DPAS OCL raw kernels).  IQ4_XS layers 0-7 use the
+  signed codebook grouped-DP4A path (`dp4a_s8s8`, `dmin=0`, `d*(ls-32)` scale)
+  rather than the fp32-lane fallback.  On-demand u4 (`PF_Q4_U4_STAGE=1`) is an
   experimental, default-off slot-bank path for high-bandwidth links; it packs
   raw gate/up on the CPU during H2D and is bit-identical on the 35B but uses
   a different accumulation order on the 104 GiB raw-dp4a path.
@@ -1638,6 +1671,37 @@ non-memory init failure, or lowest-tier allocation failure falls back to plain
 decode with one log line; all blocks release through the `block_guard` on every
 return (64k repeat-2 leak fixed).
 
+**Long-context MTP: draft QSA, quantized ring and adaptive policy.** Above
+`PF_Q4_MTP_DRAFT_QSA_MIN` (default `max(4096, idx_top_k)`) the draft block uses
+its own QSA indexer pool/ring + sparse direct attention; below it keeps the
+dense draft graph and skips indexer work.  Prewarm ring is clamped to
+`PF_Q4_MTP_PREWARM_CAP` > `PF_Q4_MTP_CAP` > 32768 and grows on demand
+(`mtp_ring_ensure`).  `PF_Q4_MTP_DRAFT_KV=f16|i8|i4` (auto i8 <=256k, i4 >256k
+on QSA-i4-DPAS) uses shared KV scales/rotation; draft indexer stays f16; cache
+key includes ring type.  `PF_Q4_MTP_AUTO=1` exits to plain before capture when
+staging cannot amortise, `PF_Q4_MTP_ADAPT_K=1` drops k 4->2->1 on low
+acceptance, `PF_Q4_MTP_FALLBACK=1` continues plain below break-even; ring-grow
+failure after prefill continues plain from existing KV without re-prefill.
+If draft prewarm/full-bank fit fails even at i4, startup sets no-MTP
+(`q4_mtp_no_mem_`) and requests remain plain by default.  Measured ctx512
+acceptance f16 84.8% / i8 85.1% / i4 69.7%; i8/i4 512k ring-grow 502.8/280.3 MiB
+succeeds where f16 919.9 MiB fails.  At 512k/1 slot full bank MTP fits with i8/i4;
+at 1M full bank draft prewarm still does not fit (plain).  Long-context draft
+QSA cut draft cost ~140->7.8 ms/cycle at 176k while verify ~39-41 ms and prompt
+staging (~68 us/token) limit short-generation end-to-end (auto gate rejects);
+cycle-only wins for sufficient generation.  Tooling: `[tg] N tokens, T s, rate
+tok/s` cumulative decode log (`PF_TG_PROGRESS`, `PF_TG_PROGRESS_TOKENS`=32).
+
+**Native raw down (Q5_K/Q6_K) and fusion (2026-12-30).** Raw Q5_K/Q6_K down
+prefill has an ESIMD N8 DPAS kernel (`moe_dpas.cpp`, transposed activation
+staging, SWAR decode, 128-GRF; Q5 0 spill / Q6 128 B) and DP4A kernels in
+`moe_q5/q6_dp4a.cpp`; standalone Q6 N8 2.044 ms/layer beats raw OCL 2.502 ms,
+Q5 OCL raw 1.592 beats N8 1.748 (N8 column strips re-read activation).  The
+fused f32 launchers quantize the hidden tile directly into pair-major int8 AP +
+transposed scales/xsum, removing the separate `moe_actq_launch`; default
+hybrid keeps Q6 native fused and Q5 OCL raw.  `test_moe_tiled` covers full/cap/
+0-pair f32 cases (0.00 diff).
+
 ## 8. Flags
 
 The load-bearing current switches (unset/`0` = profile default unless noted;
@@ -1659,7 +1723,9 @@ meaningful value reads the raw env with a `-1` sentinel.
 | `--max-slots N`, `--kv-type K:V` | profile | concurrent slots/state sizing; explicit KV type overrides auto tiers |
 | `PF_Q4_BANK=0` / `PF_Q4_BANK_LAYER=1` | bank on | all-host or whole-layer bank A/B |
 | `PF_Q4_BANK_Q5K=0` | profile true | keep Q5_K gate/up layers banked; `=0` reverts to the host path |
-| `PF_Q4_U4BANK=0` | profile true | disable the fused u4 gate/up store (capacity gate still applies) |
+| `PF_Q4_U4BANK=0/1` (unset profile) | A770 raw native default | fused u4 gate/up store: `=1` force A/B, `=0` raw; unset selects raw on DPAS OCL profiles and the capacity-gated u4 default elsewhere |
+| `PF_Q4_DPAS_OCL_Q4` / `_IQ4` (default on), `_Q4_V` / `_IQ4_V` (2 / 4), `PF_Q4_DPAS_OCL_RAW4_W` | raw native gate/up | A/B disable / variant select for raw Q4_K/IQ4_XS prefill OCL DPAS; work-group thread override |
+| `PF_Q4_RAW_DEC` (on A770), `PF_Q4_RAW_GUQ_WG` | raw fused decode | A/B disable / work-group width for raw Q4_K/IQ4_XS gate/up+silu+quant GEMV |
 | `PF_Q4_U4_STAGE=1` | off | experimental on-demand u4 slot bank (35B bit-identical; 104 GiB different order) |
 | `PF_Q4_U4_ALL=1` | off | experimental uniform 4-bit gate/up+down device store for all routed experts (35B 18.75 GiB; re-quantizes Q5_K/Q6_K; near-tie stream flips; default off) |
 | `PF_Q4_U4_ALL_LS=1` | off | with `PF_Q4_U4_ALL`: least-squares affine per-group fit instead of min/max (better sampled weight L2, ~2.3x uniform startup pack, same observed near-tie behavior) |

@@ -105,7 +105,7 @@ compare builds with; the server's is the number a user feels.
 | Qwen3.8-27B | `Qwen3.8-27B-UD-Q4_K_M.gguf` | `qwen35` - dense | two cards: `--layer-map 0-31:gpu.0,32-63:gpu.1` |
 | Qwen3.6-35B-A3B | `Qwen3.6-35B-A3B-UD-Q4_K_M.gguf` | `qwen35moe` - routed MoE, 256 experts, 8 active | two cards: `--layer-map 0-19:gpu.0,20-39:gpu.1` |
 | Qwen3.8-Flash-Next | `Qwen3.8-Flash-Next-UD-Q4_K_XL-0000N-of-00004.gguf` | `qwen4exp` - HC + PLE + QSA, 512 routed experts (top-10) | two cards; host-resident expert bank (§4.4) |
-| Qwen4-35B-A3B | `Qwen4-35B-A3B-UD-Q4_K_M-0000N-of-00002.gguf` | `qwen4exp` - HC + PLE + QSA, 40 layers + bundled NextN, 256 experts (top-8), merged tensors | two cards; all 40 layers resident, ~251/256 experts/layer at 1M i4 KV (`--max-slots 4`, balanced 20/20 split) — see §5 |
+| Qwen4-35B-A3B | `Qwen4-35B-A3B-UD-Q4_K_M-0000N-of-00002.gguf` | `qwen4exp` - HC + PLE + QSA, 40 layers + bundled NextN, 256 experts (top-8), merged tensors | two cards; all 40 layers resident, native raw gate/up bank, 40/40 experts/layer with `--kv-cap-mb 5184` (native raw default; ~251/256 at 6144) at 1M i4 KV — see §5 |
 | DeepSeek-V4.1-Flash | `DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-0000N-of-00007.gguf` (+ Engram) | `deepseek41` - all-MoE, MLA/DSA, mHC, Engram, DSpark sidecar | two cards + host Engram bank (§6.4) |
 | Inkling-2-Mini | `Inkling-2-Mini-UD-Q4_K_M.gguf` | `inkling2_loop` - looped-MoE, no RoPE, DSpark sidecar | two cards (§12) |
 | MinerU2.5-Pro-2605-1.2B | `MinerU2.5-Pro-2605-1.2B-*.gguf` + mmproj | `qwen2vl` - dense Qwen2-VL decoder | one card (§8.4) |
@@ -699,36 +699,126 @@ register budget), and Q6/Q3 pay two DPAS per K=32 group for per-16 scales
 28–33, BF16 26–30, u4 17–19 T-MAC/s. A 2-D SLM A+B tile was slower (6.5–8.3
 T-MAC/s) from reduced residency and is not enabled.
 
-### 5.7 512k context / 4 slots combined check (2026-12-30)
+### 5.7 512k / 1M context / 4 slots combined check (2026-12-30)
 
 This is the current 2×A770 deployment cell with all native-width dense stores,
 i4 dense-prefix/short full-attention DPAS, i4 sparse direct DPAS K+f16-PV, native
-two-stage PP, dynamic QSA per-layer selector and u4 gate/up bank enabled.
-Conditions: `Qwen4-35B-A3B` UD-Q4_K_M + Q8_0 MTP sidecar, AOT Release
-(oneAPI 2026.3, oneDNN 2026.1), `--layer-map 0-19:gpu.0,20-39:gpu.1`,
-`--ctx 524288 --kv-cap-mb 3072 --max-slots 4`, `kv_type=i4:i4` (5 KB/token),
-`PF_PREFIX_CACHE=1`, `PF_HEAD_U4=0`, `PF_MOE_DOWN_I8=0`, greedy, one process,
-GPU idle before the cell.  QSA layout is per-layer (dynamic +1793/+1226 MB
-margin); full-residency bank is 40/40 × 256 experts, u4 gate/up bank 20+12
-layers, PP auto-on (`[q4pp] split=20+20 chunks=4`); MTP draft remains disabled
-(full bank+u4 does not fit beside the 1.9 GiB draft), so decode is plain.
+two-stage PP, dynamic QSA per-layer/staged selector, and the **native raw
+Q4_K/IQ4_XS gate/up kernels** (A770 default: raw 144/136-byte GGUF superblocks
+read in place, no fused-u4 expansion copy). Conditions: `Qwen4-35B-A3B`
+UD-Q4_K_M + Q8_0 MTP sidecar, AOT Release (oneAPI 2026.3, oneDNN 2026.1),
+`--layer-map 0-19:gpu.0,20-39:gpu.1`, 512k cell `--ctx 524288 --kv-cap-mb 3072
+--max-slots 4`, `kv_type=i4:i4` (5 KB/token), `PF_PREFIX_CACHE=1`,
+`PF_HEAD_U4=0`, `PF_MOE_DOWN_I8=0`, greedy, one process, GPU idle before the
+cell.  QSA layout is per-layer at 512k (dynamic +1745/+1146 MB margin);
+full-residency bank is 40/40 × 256 experts; raw gate/up device bytes are
+5635 MiB (dev0) / 3459 MiB (dev1) = 9094 MiB versus 6400/3840 = 10240 MiB for
+the fused-u4 bank (−1146 MiB); PP auto-on (`[q4pp] split=20+20 chunks=4`); MTP
+draft remains disabled (full bank + raw does not fit beside the 1.9 GiB draft),
+so decode is plain.  The freed memory is reinvested by the down-i8 governor: 7
+Q5_K/Q6_K down layers (1904 MiB) at 512k vs 3 layers (816 MiB) under u4.
 
 Command:
-`./build-aot/sycl-infer <model> --device gpu --layer-map ... --ctx 524288
+`./build-aot/sycl-infer --model <gguf> --device gpu --layer-map ... --ctx 524288
 --max-slots 4 --kv-cap-mb 3072 --pc-vram-mb 128 --pc-ram-mb 16384
 --pc-disk-mb 65536 --engram-ram-mb 65536 --mtp 4 bench --pp 4096 --tg 32
 --depths 4096 --reps 1 --warmup 1 --prefix-cache on --json`
 
 | cell | result |
 |---|---:|
-| cold prefill 4096 | **3692.3 tok/s** (0.2708 ms/token; pre-optimization 3008, +23%) |
-| warm PC hit 3072 + suffix 1024 | suffix effective **1707.3 tok/s** (bench reports 6829.1 = 4096 total tokens / 0.600 s) |
-| decode at depth 4096 | **47.8 tok/s** (MTP off) |
+| cold prefill 4096 | **3775.1 tok/s** (1.085 s; u4-bank A/B 3703.8) |
+| warm PC hit 3072 + suffix 1024 | bench total **6997.1 tok/s** (suffix effective ~1749 tok/s; u4-bank A/B 6650.7 total) |
+| decode at depth 4096 | **47.53 tok/s** (warm 47.84; u4-bank A/B 47.90) |
 | GPU used / free_bytes / driver_free | 15.466/15.311 GB / 1.613/1.768 GB / 0.546/0.661 GB |
 
 The `[prefill]` cumulative log lines for the cold cell progress from sparse
-entries to 3693.7/3709.7 tok/s; warm-suffix lines are depth-3072 sparse QSA at
-1707.3 tok/s.  This cell is not a substitute for §5.1 depth/concurrency tables.
+entries to 3775 tok/s; the 2k cell (`--pp 2048 --depths 2048 --reps 2`) gives
+cold prefill 2607.4 / warm total 5168.8 tok/s versus u4-bank 2673.7 / 4997.6
+(within ±3%, no measurable regression).
+
+**1M/4-slot recovery with the native raw bank (2026-12-30).** Same command with
+`--ctx 1048576 --kv-cap-mb 5184`, `PF_Q4_U4BANK` unset (raw default): the raw
+gate/up bank removes the ~1.1 GiB u4 store and the trimmed KV pool brings back
+40/40 × 256 experts and PP auto-on (`[q4pp] split=20+20 chunks=4`) with
+`[ctx] device free memory 724 MB`; QSA selector is staged at 1M.  Measured
+cold 4096 prefill **2578.1 tok/s** (warm PC hit 3072+1024 total **4580.4**),
+decode at depth 4096 **48.0 tok/s**; startup log confirms `[q4] full-residency
+bank: 40/40 layer(s) hold all 256 experts`.  This is the documented 1M
+configuration (before this change the u4 bank was capacity-rejected and the raw
+bank held 251/256 with PP serial).
+
+### 5.8 Native raw Q4_K/IQ4_XS gate/up expert kernels (model-free A/B, 2026-12-30)
+
+Isolated routed-expert shapes: real Qwen4-35B geometry K=2048, N=512,
+E=256 experts top-8; `test_moe_raw_native --bench` on one A770 (AOT Release
+`acm-g10`), synthetic skewed routing (`e%37==0` 8x, `e%7==0` 3x), one process.
+`old` = pre-existing raw fallback (Q4_K/IQ4_XS grouped/tiled DP4A prefill;
+grouped DP4A + separate actq decode); `u4` = fused u4/cb4 bank kernel
+(OCL DPAS prefill, fused u4/cb4 GEMV decode); `native` = raw GGUF-layout
+`moe_dpas_raw4_ocl.cl` OCL DPAS gate/up+SiLU prefill (Q4_K MT2/NT4 256-GRF,
+IQ4_XS MT4/NT2 128-GRF) and `moe_raw_gemv.cpp` fused raw GEMV+silu+quant
+decode.  T-MAC/s uses the logical 2N gate/up MAC count.
+
+| prefill tokens (np) | Q4_K old | Q4_K u4 | Q4_K native | IQ4_XS old | IQ4_XS u4 | IQ4_XS native |
+|---:|---:|---:|---:|---:|---:|---:|
+| 100 (800) | 0.79 | 1.08 | **1.47** | 0.73 | 0.85 | **0.94** |
+| 200 (1600) | 1.11 | 2.16 | **2.84** | 1.04 | 1.63 | **1.78** |
+| 400 (3200) | 1.32 | 4.05 | **5.15** | 1.23 | 3.13 | **3.30** |
+| 800 (6400) | 1.46 | 6.32 | **7.97** | 1.36 | 4.91 | **5.07** |
+| 1024 (8192) | 1.41 | 7.38 | **8.22** | 1.26 | 5.75 | **5.87** |
+
+Wall ms/layer at np=8192: Q4_K old 12.227 / u4 2.326 / native **2.090**;
+IQ4_XS old 13.609 / u4 2.987 / native **2.928**.  Q4_K native at np=8192 is
+~303 GB/s of weight read (near the A770 ~310 GB/s read ceiling); IQ4_XS is
+codebook/LUT-bound at ~6 T-MAC/s.
+
+| decode pairs (tokens×top-8) | Q4_K old ms | Q4_K u4 ms | Q4_K native ms | IQ4_XS old | IQ4_XS u4 | IQ4_XS native |
+|---:|---:|---:|---:|---:|---:|---:|
+| 8 (1) | 0.0579 | 0.0355 | **0.0324** | 0.0626 | 0.0525 | **0.0495** |
+| 16 (2) | 0.0917 | 0.0612 | **0.0565** | 0.0994 | 0.0949 | **0.0895** |
+| 24 (3) | 0.1534 | 0.0869 | **0.0812** | 0.1322 | 0.1369 | **0.1282** |
+| 32 (4) | 0.1674 | 0.1119 | **0.1056** | 0.1757 | 0.1765 | **0.1660** |
+| 64 (8) | 0.2965 | 0.2120 | **0.1995** | 0.3124 | 0.3343 | **0.3171** |
+
+Q4_K native M=1 top-8 is ~295 GB/s weight read; correctness in
+`test_moe_raw_native` matches the dequant reference to max rel 1.8e-7 (decode)
+/ 1.7e-7 (prefill) with `max_qdiff=0` across all six prefill variants, permuted
+CSR pairs and inactive slots.  Memory: raw gate/up is 9094 MiB total
+(5635/3459 dev0/dev1) versus 10240 MiB (6400/3840) for fused u4 at 20/20,
+with no offset/scale expansion copy.  Backing files and test: `moe_dpas_raw4_ocl.cl`,
+`moe_raw_gemv.cpp`, `test_moe_raw_native.cpp`.
+
+### 5.9 Down fusion and MTP draft ring (2026-12-30)
+
+Down prefill fusion (`moe_dpas.cpp`; default hybrid `PF_Q4_DN_NATIVE` unset/1 =
+Q6_K native fused N8 DPAS + Q5_K raw OCL, `=2` both native, `=0` both OCL):
+`moe_dpas_down_q{5,6}_f32_layer_launch` quantizes f32 hidden into pair-major
+int8 AP + transposed scales/xsum in one launch, removing `moe_actq_launch`.
+Isolated E=256 K=512 N=2048 np=8192 ms/layer: Q6_K **2.044** fused vs 2.502
+OCL raw and 1.176 lossy store; Q5_K 1.592 OCL raw vs 1.748 native (kept OCL).
+Full-model 512k/4 slots default (store auto-off, hybrid): cold prefill
+**3744.1 tok/s**, warm PC 6868.2 total, decode@4096 **47.92 tok/s**, 0 store
+layers/0 MiB (store forced `PF_Q4_DN_I8=1`: 3748.9 / 6720.5 / 48.19, 4 layers
+1088 MiB; cold within 0.13%, warm +2.2% without store). 1M (`--ctx 1048576
+--kv-cap-mb 5184`, raw gate/up default): cold **2585.3 tok/s**, warm 4553.6,
+decode 47.95, 40/40 bank, PP on, free 996 MB. Store default remains on below
+256k ctx (8k cold +1.5% vs off). Coverage 315/315.
+
+MTP (`mtp.cpp/.h`; confirms `mtp` remains opt-in and plain when i4 draft
+prewarm/full-bank cannot fit, e.g. 1M full bank): draft QSA sparse above
+`max(4096,idx_top_k)`, ring prewarm clamp (`PF_Q4_MTP_PREWARM_CAP`/`PF_Q4_MTP_CAP`/32k),
+`PF_Q4_MTP_DRAFT_KV=f16|i8|i4` auto i8 <=256k / i4 >256k, adaptive auto gate/
+k/fallback. Controlled acceptance ctx512 f16 84.8% / i8 85.1% / i4 69.7%;
+512k/1-slot full-bank ring grow f16 919.9 MiB fails vs i8 502.8 / i4 280.3 MiB
+succeeds (total draft 1648.5/1426.0 MiB); 512k/4-slot `--kv-cap-mb 3072` auto
+i4 fits 524288 positions (ring 322.5 MiB, total draft 1468.2 MiB, dev1 free 277
+MiB before grow). Cycle-only draft cost drops from ~140 to 7.8 ms/cycle at176k
+with draft QSA, verify ~39-41 ms/cycle; prompt staging (~68 us/token, GPU-bound)
+still dominates short-generation end-to-end, auto gate falls back plain. As
+measured with 64 docs-prompt tokens fixed k4: 4k plain 49.2 vs MTP cycle-only
+81.6 / e2e incl stage 61.7 tok/s; 64k 48.3 vs 48.1 cycle-only / 11.3 e2e;
+128k 45.0 vs 74.4 / 7.1; 512k 42.8 vs i4 76.7 / 2.0 (stage 31.8 s vs cycles
+0.83 s).  `[tg]` logs cumulative decode `N tokens, T s, rate tok/s` no total.
 
 ## 6. Qwen3.8-27B — the dense model
 

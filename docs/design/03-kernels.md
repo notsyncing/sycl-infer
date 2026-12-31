@@ -185,6 +185,7 @@ nsp 64/128/144/160/168/176 → 3.05/2.18/1.75/1.70/1.74/2.68 ms 等）。`iris_x
 | `PF_MOE_DP4A` / `PF_MOE_DP4A_DEC` | profile `moe.dp4a`/`dp4a_dec` (1/1) | 分组 dp4a expert GEMM（prefill / decode） |
 | `PF_MOE_CFG_DEC_MULTI` / `PF_Q4_GUQ5_HLOAD` | profile `moe.cfg_dec_multi` (62) / `moe.guq5_hload` (1) | 多对 decode 的两行 HLOAD tile / Q5_K gate/up FUSE2 superblock hoist |
 | `PF_MOE_Q5_DP4A` / `_BM` / `_BN` / `PF_MOE_Q6_DP4A` / `PF_MOE_U4_FUSE` | profile `moe.q5_dp4a*` / `q6_dp4a` / `u4_fuse`（A770 1/64/128、1、1） | raw Q5_K/Q6_K 分块 DP4A prefill 与融合 u4/cb4 gate+up（§5.11） |
+| `PF_Q4_DPAS_OCL_Q4` / `_IQ4` / `_Q4_V` / `_IQ4_V` / `PF_Q4_DPAS_OCL_RAW4_W` / `PF_Q4_RAW_DEC` / `PF_Q4_RAW_GUQ_WG` / `PF_Q4_U4BANK` | on / on / 2 / 4 / 自动 / on / profile / A770 raw | 原生 raw GGUF Q4_K/IQ4_XS gate/up OCL DPAS prefill 与 raw 融合 decode GEMV；`PF_Q4_U4BANK=1` 强制 fused u4 bank A/B |
 | `PF_Q4_VERIFY_GU_ORD` / `PF_Q4_VERIFY_RTQ` / `PF_Q4_VERIFY_FUSE` / `PF_Q4_VERIFY_SG` | profile `moe.vfy_gu_ord` (1) / 1 / 1 / `decode.verify_sg` (16) | MTP verify 的 CSR 对序、router logits 量化折叠、GDN/attention M 行融合与 SG16 几何（§5.11、§15） |
 | `PF_QSA_DIRECT` / `PF_QSA_I8_DP4A` / `PF_QSA_I4_DPAS` / `PF_QSA_I4_HPT` / `PF_QSA_SCORE_P` / `PF_QSA_SEL_DEV` / `PF_QSA_PF_SEL_DEV` / `PF_QSA_TOPK_PAR` | 1 / profile 1 A770 / profile 1 A770 (0 else) / profile 2 A770 (1 else) / profile 32 A770 (64 else) / 自动（`sel_dev_depth`） / 1 / 1 | QSA 直接稀疏/i4 dense-prefix attention、i8 query-quantized dp4a K dot、i4 mixed DPAS K + f16 DPAS P×V 与 HPT 回退、score tile 宽度、设备 decode/prefill 选择器与 top-k 形式（§5.11、§7.5） |
 | `PF_ATTN_I4_DPAS` / `PF_ATTN_COMBINE_VEC` | profile `attn.qsa_i4_dpas` (1 A770) / 0 opt-in | i4 hpg=8 dense-prefix DPAS kernel；opt-in float2 flat combine（1.5%，默认保持精确） |
@@ -712,6 +713,26 @@ qwen4exp 的 K=640 时后者是 2（384 字节），而一行实际是 480 字�
   否则整行静默读错。这两条路径把 fp32-SLM 的逐元素 FMA 改成逐组整数点积，累加顺序变化，
   属于 near-tie 契约（top-1/输出流以 `test_moe_tiled` / `test_kernel_units_moe2` 和 margin
   oracle 判定，不要求逐位相同）。
+* **native raw Q4_K / IQ4_XS gate/up prefill（`moe_dpas_raw4_ocl.cl`，A770 默认）**：直接从原始
+  GGUF 144-byte Q4_K / 136-byte IQ4_XS superblock 读权重，不做 fused-u4 展开拷贝。SG8 int8
+  DPAS K32 与 `moe_dpas_ocl` 的 AP/asa/axT 激活布局一致，gate/up 融合并写 `silu(gate)*up` 到
+  pair 行（与 fused u4/Q5 路径同一输出契约）。Q4_K 用共用 32-byte qs chunk 的低/高 nibble 组
+  （mask `0x0F0F0F0F`）和 fp32 epilogue `asa*d*sc*dot - (asa*sumx)*dmin*mi`；IQ4_XS 的 split-half
+  nibble 经 packed 双值 constant LUT 展开，epilogue `asa*d*(ls-32)*dot`。默认 Q4_K MT2/NT4
+  256-GRF（0 spill），IQ4_XS MT4/NT2 128-GRF（1504 B spill 换 2× occupancy，比 256-GRF 0-spill
+  快约 3%）；`PF_Q4_DPAS_OCL_Q4_V`/`_IQ4_V` 选 0..5 变体，`PF_Q4_DPAS_OCL_Q4=0`/`_IQ4=0` 关。
+  孤立实测（K=2048,N=512,E=256,top-8,np=8192）Q4_K 2.090 ms / 8.22 T-MAC/s（≈303 GB/s 权重读，
+  接近 A770 ~310 GB/s 读上限），IQ4_XS 2.928 ms / 5.87 T-MAC/s；旧 grouped DP4A 为 12.23 ms /
+  1.41 T-MAC/s（IQ4_XS 13.61 / 1.26），u4 bank OCL 为 2.33 / 2.99 ms（7.38 / 5.75 T-MAC/s）。内存由 exact raw bank
+  (`bank->g/u`) 承载，不复制 offset/scale plane。
+* **native raw Q4_K / IQ4_XS decode fused gate/up+silu+quant（`moe_raw_gemv.cpp`）**：
+  `moe_raw_gateup_siluq_launch` 每 work-group 处理一个 (pair, 32-channel block)，1024 threads
+  下每 warp 一条通道；SLM 以转置 `[8][ng]` dp4a-word 布局缓存激活行，Q4_K 用 mask 提取 nibble，
+  IQ4_XS 用 codebook pack 展开；输出与 `moe_u4_gateup_siluq_launch` 相同的 pair-row CSR
+  量化隐藏契约（可选 `pair` 有序网格用于 verify），1024 threads 下 0 spill。A770 默认开启
+  (`PF_Q4_RAW_DEC=1`，`PF_Q4_RAW_GUQ_WG` 覆盖宽度)。孤立 M=1 top-8 实测 Q4_K 0.032 ms/layer
+  (≈295 GB/s 权重读) / IQ4_XS 0.0495 ms，略快于 u4/cb4 decode（0.0355 / 0.0525 ms），旧 raw
+  grouped+actq 为 0.0579 / 0.0626 ms。
 * **融合 u4/cb4 gate+up prefill**（`moe_grp_u4_fused_launch`，`moe.u4_fuse`，A770 1，
   `PF_MOE_U4_FUSE`）：仅窄形状 BM32/BN64/TC2；一次 launch 把激活与两个权重平面各 staged 一次，
   先算 gate 再算 up，沿用两次调用的相同逐组算术，直接写 `silu(gate)*up`，与两次发射**逐位相同**。
