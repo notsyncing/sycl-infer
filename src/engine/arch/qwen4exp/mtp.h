@@ -68,7 +68,7 @@ struct q4_mtp_state {
 // Phase 2: the draft step on the device.  It runs the same one-block arithmetic
 // as the host reference above through the shared GPU kernels (HC norm/mix/
 // combine, the raw GEMV, dense paged attention, the router/CSR/grouped expert
-// GEMMs and the shared expert), with a private f16 KV ring, and reads the shared
+// GEMMs and the shared expert), with a private f16/i8/i4 KV ring, and reads the shared
 // LM head on the primary device.  The draft block's tensors are uploaded once
 // (they live outside `model::layers`, so the generic upload never sees them).
 //
@@ -103,9 +103,42 @@ struct q4_mtp_gpu_state {
     int n_vocab = 0, n_rot = 0, n_ff = 0, n_expert = 0, top_k = 0, n_ff_exp = 0;
     float attn_scale = 0, eps = 0, rope_base = 0;
 
-    // private f16 KV ring + identity block table
-    sycl::half * kv_k = nullptr, * kv_v = nullptr;
+    // Private KV ring + identity block table.  Storage type is selected by
+    // PF_Q4_MTP_DRAFT_KV (f16|i8|i4; unset = auto: i8, or i4 above a 256k
+    // configured context on a profile with the QSA i4 DPAS path).  f16 stores half rows; i8 stores int8 rows
+    // and i4 packed nibble rows (head_dim/2 bytes), both with one fp16 scale per
+    // 32 head dims in the separate ksc/vsc planes (same layout as the shared
+    // paged KV).  The k/v pointers hold whichever row width kv_type selects.
+    kv_dtype_t kv_type = kv_dtype_t::f16;
+    void * kv_k = nullptr, * kv_v = nullptr;
+    sycl::half * kv_ksc = nullptr, * kv_vsc = nullptr;
     int32_t * tables = nullptr;
+    // Draft QSA indexer state (the draft block is itself a QSA layer above the
+    // dense-equivalence budget): private f16 pool/ring for the draft layer's
+    // indexer, selector scratch, and the uploaded BF16 indexer projections.  The
+    // draft attention falls back to dense when the indexer weights are absent or
+    // pos+1 is within the dense budget.
+    bool idx_ok = false;
+    int idx_inh = 0, idx_id = 0, idx_top_k = 0, idx_kp = 0, idx_n_pool_max = 0;
+    const void *idx_q_proj = nullptr, *idx_k_proj = nullptr;
+    const float *idx_q_norm = nullptr, *idx_k_norm = nullptr;
+    float *idx_qact = nullptr;    // [inh*id]
+    float *idx_kraw = nullptr;    // [commit_max*id]
+    float *idx_poolf = nullptr;   // [commit_max*id]
+    float *idx_scores = nullptr;  // [cap/kp+2]
+    sycl::half *idx_pool = nullptr;
+    sycl::half *idx_ring = nullptr;
+    int32_t *idx_pools = nullptr; // [512]
+    int32_t *idx_sel = nullptr;   // [top_k+kp]
+    uint32_t *idx_hist = nullptr; // [512]
+    uint64_t *idx_pref = nullptr;
+    int32_t *idx_rem = nullptr, *idx_cnt = nullptr;
+    int idx_sel_cap = 0;
+    int idx_kraw_cap = 0;
+    // Set by q4_mtp_generate when the request can actually reach the sparse
+    // draft selector budget; otherwise the indexer state is never maintained
+    // (the dense short-context path pays nothing extra).
+    bool idx_used = false;
     // host USM step_info (kernels read it)
     step_info * info = nullptr;
 

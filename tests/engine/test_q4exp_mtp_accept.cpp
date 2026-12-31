@@ -196,6 +196,9 @@ int main(int argc, char ** argv) {
         }
         CHECK(gst.i8_dense);
         CHECK(gst.k5_dense == all_k5);
+        CHECK(gst.kv_k && gst.kv_v);
+        CHECK(kv_dtype_has_scales(gst.kv_type) == (gst.kv_ksc != nullptr && gst.kv_vsc != nullptr));
+        CHECK(gst.kv_type == kv_dtype_t::f16 || gst.kv_type == kv_dtype_t::i8 || gst.kv_type == kv_dtype_t::i4);
         if (all_k5) {
             CHECK(gst.k5_xq && gst.k5_asa && gst.k5_xs);
             CHECK(gst.i8_wq.is_k5() && !gst.i8_wq.is_q8());

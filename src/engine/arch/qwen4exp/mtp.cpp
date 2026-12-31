@@ -26,6 +26,7 @@
 // that the CPU attention kernels consume unchanged.  At the contexts measured
 // here QSA selects every key, so the dense path is the block's own arithmetic.
 #include "arch/qwen4exp/mtp.h"
+#include "engine/tg_progress.h"
 
 #include <algorithm>
 #include <chrono>
@@ -369,6 +370,166 @@ int32_t *mtp_i32(engine & e, q4_mtp_gpu_state & st, int dev, size_t n) {
 }
 
 compute_backend &mtp_be(engine & e, int dev) { return e.multi_dev ? *e.backends_[(size_t)dev] : e.backend(); }
+
+// Draft KV ring storage type.  PF_Q4_MTP_DRAFT_KV=f16|i8|i4 forces the type
+// for A/B; unset (or "auto") picks i4 when the device profile has the i4 QSA
+// DPAS fast path and the draft head geometry is its 256-wide 8:1 GQA shape,
+// otherwise i8.  f16 restores the historical ring byte-for-byte.
+static kv_dtype_t mtp_draft_kv_type(engine & e, int dev) {
+    const si::dev::profile & dp = si::dev::for_queue(e.dev_queue(dev));
+    static const char * spec = si::env::str("PF_Q4_MTP_DRAFT_KV");
+    if (spec && *spec && std::strcmp(spec, "auto") != 0) {
+        kv_dtype_t t;
+        if (kv_dtype_parse(spec, t) && (t == kv_dtype_t::f16 || t == kv_dtype_t::i8 || t == kv_dtype_t::i4)) {
+            return t;
+        }
+        static bool warned = false;
+        if (!warned) {
+            warned = true;
+            si::logf("[q4mtp] unknown PF_Q4_MTP_DRAFT_KV='%s' (f16|i8|i4) - using auto\n", spec);
+        }
+    }
+    // Auto: i8 preserves f16-level draft acceptance (measured teacher-forced
+    // 85.1% vs 84.8% at 512 tokens) while halving the ring; switch to i4 only
+    // when the configured context exceeds 256k, where the i8 ring at 512k /
+    // 1M crowds out full-residency MTP (measured 512k/1 slot: i8 ring 502.8
+    // MiB fits with 176 MiB free, f16 ring 919.9 MiB fails; i4 ring 280.3
+    // MiB leaves ~397 MiB free).
+    const bool i4_geom = dp.attn.qsa_i4_dpas != 0 && e.m.hp.head_dim == 256
+                         && e.m.hp.n_head == 8 * e.m.hp.n_head_kv;
+    if (i4_geom && e.max_seq > 262144) {
+        return kv_dtype_t::i4;
+    }
+    return kv_dtype_t::i8;
+}
+
+// Bytes of the KV value pool (K or V) for `blocks` 32-token blocks.  i4 packs
+// two dimensions per byte; i8 one; f16 two.
+static size_t mtp_kv_pool_bytes(size_t blocks, int n_head_kv, int head_dim, kv_dtype_t t) {
+    const size_t elems = blocks * (size_t)n_head_kv * (size_t)kDraftBlkGpu * (size_t)head_dim;
+    if (t == kv_dtype_t::i4) {
+        return elems / 2;
+    }
+    if (t == kv_dtype_t::i8) {
+        return elems;
+    }
+    return elems * sizeof(sycl::half);
+}
+
+// Elements (fp16 halves) of one scale plane: one scale per 32 head dims per
+// (block, kv head, row), matching kv_row_scales()'s layout.
+static size_t mtp_kv_scale_elems(size_t blocks, int n_head_kv, int head_dim) {
+    return blocks * (size_t)n_head_kv * (size_t)kDraftBlkGpu * (size_t)(head_dim / 32);
+}
+
+// Draft QSA selector state updates.  The draft block is itself a qwen4exp
+// attention layer with an indexer (the sidecar ships blk.40.indexer.*), so its
+// intended sparse attention selects the same `top_k` pooled keys as the trunk.
+// The indexer pool/ring must be fed every committed prompt token and every
+// draft token in order; the draft KV ring uses the same overwrite-on-accept
+// semantics, so a partial accept needs no separate rollback (positions past the
+// accepted prefix are rewritten before they are ever visible).
+static bool mtp_draft_qsa_enabled() {
+    static const bool on = si::env::i32("PF_Q4_MTP_DRAFT_QSA", 1) != 0;
+    return on;
+}
+
+static int mtp_draft_qsa_min_keys(const q4_mtp_gpu_state & st) {
+    static const int env_min = si::env::i32("PF_Q4_MTP_DRAFT_QSA_MIN", -1);
+    if (env_min >= 0) {
+        return env_min;
+    }
+    const int top = st.idx_top_k > 0 ? st.idx_top_k : 2048;
+    return std::max(4096, top);
+}
+
+static bool mtp_draft_qsa_sparse_at(const q4_mtp_gpu_state & st, int pos) {
+    if (!st.idx_ok || !st.idx_used || !mtp_draft_qsa_enabled() || pos < 0) {
+        return false;
+    }
+    return pos + 1 > mtp_draft_qsa_min_keys(st);
+}
+
+static void mtp_idx_commit_rows(q4_mtp_gpu_state & st, sycl::queue & q, const float * mixed, int pos0, int T) {
+    if (!st.idx_ok || !st.idx_used || !mtp_draft_qsa_enabled() || T <= 0 || T > st.idx_kraw_cap) {
+        return;
+    }
+    qsa_indexer_batch_launch(q, mixed, nullptr, st.idx_k_proj, st.n_embd, 0, st.idx_id, 0, 0.f, 0, nullptr,
+                             nullptr, st.idx_kraw, st.eps, T);
+    qsa_idx_update_batch_launch(q, st.idx_kraw, pos0, st.idx_ring, st.idx_pool, st.idx_poolf, st.idx_k_norm,
+                                st.idx_id, st.idx_kp, st.n_rot, st.rope_base, st.eps, T);
+}
+
+// One draft-row indexer update when the dense attention path is still active:
+// only the raw key is required so the pool is ready when the depth crosses the
+// selector budget.  Uses the batched k-only projection (no q rows, no RoPE).
+static void mtp_idx_step_update(q4_mtp_gpu_state & st, sycl::queue & q, int pos) {
+    if (!st.idx_ok || !st.idx_used || !mtp_draft_qsa_enabled()) {
+        return;
+    }
+    qsa_indexer_batch_launch(q, st.mixed, nullptr, st.idx_k_proj, st.n_embd, 0, st.idx_id, 0, 0.f, 0, nullptr,
+                             nullptr, st.idx_kraw, st.eps, 1);
+    qsa_idx_update_batch_launch(q, st.idx_kraw, pos, st.idx_ring, st.idx_pool, st.idx_poolf, st.idx_k_norm,
+                                st.idx_id, st.idx_kp, st.n_rot, st.rope_base, st.eps, 1);
+}
+
+// Draft sparse attention at `pos`.  Returns true when it launched the direct
+// selected-key attention + flat combine (caller skips dense attention);
+// returns false when dense attention must run (still keeping the indexer state
+// current when `update_idx` is true).  `update_idx` is false only while a dense
+// draft command graph is being recorded: the graph cannot carry the per-step
+// host position into the indexer kernel, so the caller enqueues the update after
+// each replay instead.
+static bool mtp_draft_try_qsa(engine & e, q4_mtp_gpu_state & st, int pos, bool update_idx) {
+    if (!st.idx_ok || !mtp_draft_qsa_enabled()) {
+        return false;
+    }
+    sycl::queue & q = e.dev_queue(st.dev);
+    if (!mtp_draft_qsa_sparse_at(st, pos)) {
+        if (update_idx) {
+            mtp_idx_step_update(st, q, pos);
+        }
+        return false;
+    }
+    if (!update_idx) {
+        return false;
+    }
+    qsa_indexer_launch(q, st.mixed, st.idx_q_proj, st.idx_k_proj, st.n_embd, st.idx_inh, st.idx_id, st.n_rot,
+                       st.rope_base, pos, st.idx_q_norm, st.idx_qact, st.idx_kraw, st.eps, nullptr);
+    qsa_idx_update_launch(q, st.idx_kraw, pos, st.idx_ring, st.idx_pool, st.idx_k_norm, st.idx_id, st.idx_kp,
+                          st.n_rot, st.rope_base, st.eps, nullptr);
+    const int n_vis = pos + 1;
+    const int n_pool_vis = n_vis / st.idx_kp;
+    const int n_top = std::min(n_pool_vis, st.idx_n_pool_max);
+    if (n_pool_vis <= 0 || n_top <= 0) {
+        return false;
+    }
+    const float inv = 1.0f / std::sqrt((float)st.idx_id);
+    qsa_score_launch(q, st.idx_qact, st.idx_pool, n_pool_vis, st.idx_id, st.idx_inh, inv, st.idx_scores, nullptr);
+    static const int par_env = si::env::i32("PF_QSA_TOPK_PAR", 1);
+    static const int single_env = si::env::i32("PF_QSA_TOPK_SINGLE_MAX", -1);
+    const int single_max = single_env >= 0 ? single_env : si::dev::for_queue(q).attn.qsa_topk_single_max_pools;
+    const bool par = par_env != 0 && st.idx_hist && st.idx_pref && st.idx_rem && st.idx_cnt
+                     && (single_max <= 0 || n_pool_vis > single_max);
+    if (par) {
+        qsa_topk_par_launch(q, st.idx_scores, n_pool_vis, n_top, st.idx_kp, n_vis, st.idx_pools, st.idx_sel, 1,
+                            st.idx_hist, st.idx_pref, st.idx_rem, st.idx_cnt, nullptr);
+    } else {
+        qsa_topk_launch(q, st.idx_scores, n_pool_vis, n_top, st.idx_kp, n_vis, st.idx_pools, st.idx_sel, 1,
+                        nullptr);
+    }
+    const int nsel = n_top * st.idx_kp + (n_vis - n_pool_vis * st.idx_kp);
+    static const int nsp_env = si::env::i32("PF_Q4_MTP_DRAFT_QSA_NSP", 0);
+    int nsp = nsp_env > 0 ? nsp_env : std::max(1, std::min(32, (nsel + 63) / 64));
+    nsp = std::max(1, std::min(nsp, 64));
+    if (!qsa_attn_direct_launch(q, st.qbuf, st.kv_k, st.kv_v, st.kv_ksc, st.kv_vsc, st.partials, st.tables, st.idx_sel,
+                                nullptr, st.idx_sel_cap, st.n_head, st.n_head_kv, st.head_dim, nsp, 1, st.attn_scale,
+                                nullptr, nullptr, nsel)) {
+        return false;
+    }
+    attn_combine_flat_launch(q, st.partials, st.qbuf, st.attn_out, st.n_head, st.head_dim, nsp, 1);
+    return true;
+}
 
 // Pinned-staged weight upload.  The old path allocated and did a blocking
 // pageable->device copy under a wait per tensor: 28 serialized copies of ~0.9 GB
@@ -889,16 +1050,19 @@ int mtp_run_block(engine & e, q4_mtp_gpu_state & st, int32_t tok, const float * 
         st.info->active[0] = 1;
         st.info->pc_active = 0;
         st.info->mrope_on = 0;
-        const int nkv = pos + 1;
-        const int nsp = mtp_draft_attn_nsp(e, dev, nkv);
-        kv_scope ks(kv_dtype_t::f16, kv_dtype_t::f16);
+        kv_scope ks(st.kv_type, st.kv_type);
         be.qk_norm_rope(st.qbuf, st.kbuf, st.vbuf, st.q_norm, st.k_norm, st.kv_k, st.kv_v, st.tables, st.info,
                         st.n_head, st.n_head_kv, st.head_dim, st.n_rot, st.rope_base, e.rope_freqs_for(dev), 1.0f,
-                        hp.rms_eps, st.max_blocks, 1, 1, nullptr, nullptr);
-        be.attn(st.qbuf, st.qbuf, st.kv_k, st.kv_v, st.partials, st.tables, st.n_head, st.n_head_kv, st.head_dim, nsp,
-                st.info, st.attn_scale, st.max_blocks, 1, 1, nsp == 1 ? st.attn_out : nullptr, -1, nullptr, nullptr);
-        if (nsp > 1) {
-            be.attn_combine(st.partials, st.qbuf, st.attn_out, st.info, st.n_head, st.head_dim, nsp, 1, 1);
+                        hp.rms_eps, st.max_blocks, 1, 1, st.kv_ksc, st.kv_vsc);
+        if (!mtp_draft_try_qsa(e, st, pos, true)) {
+            const int nkv = pos + 1;
+            const int nsp = mtp_draft_attn_nsp(e, dev, nkv);
+            be.attn(st.qbuf, st.qbuf, st.kv_k, st.kv_v, st.partials, st.tables, st.n_head, st.n_head_kv,
+                    st.head_dim, nsp, st.info, st.attn_scale, st.max_blocks, 1, 1,
+                    nsp == 1 ? st.attn_out : nullptr, -1, st.kv_ksc, st.kv_vsc);
+            if (nsp > 1) {
+                be.attn_combine(st.partials, st.qbuf, st.attn_out, st.info, st.n_head, st.head_dim, nsp, 1, 1);
+            }
         }
     }
     dbg_rms("attn_out", st.attn_out, odim);
@@ -1236,7 +1400,7 @@ static void mtp_gemv_segs_g(engine & e, q4_mtp_gpu_state & st, int dev, const ge
     mtp_be(e, dev).gemv_group(src[0].type, st.gsegs + si, nsegs, total_rows, 1, 0, 0);
 }
 
-static void mtp_chain_body(engine & e, q4_mtp_gpu_state & st, int nsp) {
+static void mtp_chain_body(engine & e, q4_mtp_gpu_state & st, int nsp, int pos_host, bool update_idx) {
     const hparams & hp = e.m.hp;
     const int dev = st.dev;
     const int n_embd = st.n_embd, hc = st.hc, hc_dim = st.hc_dim, lr = st.low_rank;
@@ -1323,15 +1487,18 @@ static void mtp_chain_body(engine & e, q4_mtp_gpu_state & st, int nsp) {
         mtp_gemv_g(e, st, dev, st.wv, st.gt, n_embd, kdim, st.mixed, n_embd, st.vbuf, kdim);
     }
     {
-        kv_scope ks(kv_dtype_t::f16, kv_dtype_t::f16);
+        kv_scope ks(st.kv_type, st.kv_type);
         be.qk_norm_rope(st.qbuf, st.kbuf, st.vbuf, st.q_norm, st.k_norm, st.kv_k, st.kv_v, st.tables, st.info_dev,
                         st.n_head, st.n_head_kv, st.head_dim, st.n_rot, st.rope_base, e.rope_freqs_for(dev), 1.0f,
-                        hp.rms_eps, st.max_blocks, 1, 1, nullptr, nullptr);
-        be.attn(st.qbuf, st.qbuf, st.kv_k, st.kv_v, st.partials, st.tables, st.n_head, st.n_head_kv, st.head_dim, nsp,
-                st.info_dev, st.attn_scale, st.max_blocks, 1, 1, nsp == 1 ? st.attn_out : nullptr, -1, nullptr,
-                nullptr);
-        if (nsp > 1) {
-            be.attn_combine(st.partials, st.qbuf, st.attn_out, st.info_dev, st.n_head, st.head_dim, nsp, 1, 1);
+                        hp.rms_eps, st.max_blocks, 1, 1, st.kv_ksc, st.kv_vsc);
+        if (!mtp_draft_try_qsa(e, st, pos_host, update_idx)) {
+            be.attn(st.qbuf, st.qbuf, st.kv_k, st.kv_v, st.partials, st.tables, st.n_head, st.n_head_kv,
+                    st.head_dim, nsp, st.info_dev, st.attn_scale, st.max_blocks, 1, 1,
+                    nsp == 1 ? st.attn_out : nullptr, -1, st.kv_ksc, st.kv_vsc);
+            if (nsp > 1) {
+                be.attn_combine(st.partials, st.qbuf, st.attn_out, st.info_dev, st.n_head, st.head_dim, nsp, 1,
+                                1);
+            }
         }
     }
     if (st.k5_dense) {
@@ -1457,7 +1624,7 @@ static mtp_draft_graph_entry * mtp_chain_get_graph(engine & e, q4_mtp_gpu_state 
         q.memcpy((char *)st.info_dev + offsetof(step_info, tokens), &st.h_fields[1], sizeof(int32_t));
         q.memcpy(st.emb_norm_dev, st.h_emb_norm, (size_t)st.n_embd * sizeof(float));
         st.gseg_used = 0;
-        mtp_chain_body(e, st, nsp);
+        mtp_chain_body(e, st, nsp, 0, false);
         en.g->end_recording();
         en.e = std::make_unique<sx::command_graph<sx::graph_state::executable>>(en.g->finalize());
         G->entries.push_back(std::move(en));
@@ -1593,17 +1760,21 @@ static int mtp_chain_step(engine & e, q4_mtp_gpu_state & st, int32_t tok, int po
     const int nkv = pos + 1;
     const int nsp = mtp_draft_attn_nsp(e, st.dev, nkv);
     sycl::queue & q = e.dev_queue(st.dev);
-    mtp_draft_graph_entry * en = (si::env::i32("PF_Q4_MTP_CHAIN_GRAPH", 1) != 0)
+    const bool sparse_step = mtp_draft_qsa_sparse_at(st, pos);
+    mtp_draft_graph_entry * en = (!sparse_step && si::env::i32("PF_Q4_MTP_CHAIN_GRAPH", 1) != 0)
                                      ? mtp_chain_get_graph(e, st, nsp)
                                      : nullptr;
     if (en) {
         q.ext_oneapi_graph(*en->e);
+        if (st.idx_ok && mtp_draft_qsa_enabled()) {
+            mtp_idx_step_update(st, q, pos);
+        }
     } else {
         q.memcpy((char *)st.info_dev + offsetof(step_info, pos), &st.h_fields[0], sizeof(int32_t));
         q.memcpy((char *)st.info_dev + offsetof(step_info, tokens), &st.h_fields[1], sizeof(int32_t));
         q.memcpy(st.emb_norm_dev, st.h_emb_norm, (size_t)st.n_embd * sizeof(float));
         st.gseg_used = 0;
-        mtp_chain_body(e, st, nsp);
+        mtp_chain_body(e, st, nsp, pos, true);
     }
     const auto t2 = clk_t::now();
     const int am = mtp_chain_head_readout(e, st, pos);
@@ -1663,18 +1834,29 @@ bool q4_mtp_gpu_init(engine & e, q4_mtp_gpu_state & st, int cap, int dev) {
     const int devi = st.dev;
     sycl::queue & q = e.dev_queue(devi);
     sycl::queue & q0 = e.dev_queue(0);
+    size_t kv_bytes = 0, kv_sc_elems = 0;
     try {
         mtp_uploader up(e, st, devi);
         st.hstage_host = (float *)sycl::malloc_host((size_t)st.n_embd * sizeof(float), q0);
         st.hnext_host = (float *)sycl::malloc_host((size_t)st.hc_dim * sizeof(float), q0);
 
-        // KV ring (f16), identity block table, host-USM step_info.
+        // KV ring (PF_Q4_MTP_DRAFT_KV), identity block table, host-USM step_info.
         {
-        const size_t kv_n = (size_t)st.max_blocks * (size_t)st.n_head_kv * (size_t)kDraftBlkGpu * (size_t)st.head_dim;
-        st.kv_k = (sycl::half *)mtp_alloc(e, st, devi, kv_n * sizeof(sycl::half));
-        st.kv_v = (sycl::half *)mtp_alloc(e, st, devi, kv_n * sizeof(sycl::half));
-        q.memset(st.kv_k, 0, kv_n * sizeof(sycl::half));
-        q.memset(st.kv_v, 0, kv_n * sizeof(sycl::half));
+        st.kv_type = mtp_draft_kv_type(e, devi);
+        kv_bytes = mtp_kv_pool_bytes((size_t)st.max_blocks, st.n_head_kv, st.head_dim, st.kv_type);
+        kv_sc_elems = kv_dtype_has_scales(st.kv_type)
+                              ? mtp_kv_scale_elems((size_t)st.max_blocks, st.n_head_kv, st.head_dim)
+                              : 0;
+        st.kv_k = mtp_alloc(e, st, devi, kv_bytes);
+        st.kv_v = mtp_alloc(e, st, devi, kv_bytes);
+        q.memset(st.kv_k, 0, kv_bytes);
+        q.memset(st.kv_v, 0, kv_bytes);
+        if (kv_sc_elems) {
+            st.kv_ksc = (sycl::half *)mtp_alloc(e, st, devi, kv_sc_elems * sizeof(sycl::half));
+            st.kv_vsc = (sycl::half *)mtp_alloc(e, st, devi, kv_sc_elems * sizeof(sycl::half));
+            q.memset(st.kv_ksc, 0, kv_sc_elems * sizeof(sycl::half));
+            q.memset(st.kv_vsc, 0, kv_sc_elems * sizeof(sycl::half));
+        }
         st.tables = mtp_i32(e, st, devi, (size_t)kMaxB * (size_t)st.max_blocks);
         std::vector<int32_t> tab((size_t)kMaxB * (size_t)st.max_blocks, 0);
         for (int i = 0; i < st.max_blocks; i++) {
@@ -1957,6 +2139,54 @@ bool q4_mtp_gpu_init(engine & e, q4_mtp_gpu_state & st, int cap, int dev) {
         }
     }
     st.eh_proj_wt = MX.draft_eh_proj;
+    // Draft QSA indexer: the NextN block is a QSA attention layer (the sidecar
+    // ships blk.40.indexer.*), so above the dense-equivalence budget its
+    // attention should select the top_k pooled keys instead of scanning the
+    // entire KV ring.  The indexer pool/ring live beside the draft KV ring and
+    // grow with it; the weights are tiny compared with the draft block.
+    {
+        const int inh = qh.idx_n_head, id = qh.idx_head_dim, topk = qh.idx_top_k;
+        const int kp = qh.idx_kpool > 1 ? qh.idx_kpool : 4;
+        const bool geom_ok = X.idx.ok() && X.idx.q_proj.data && X.idx.k_proj.data && X.idx.q_proj.type == 30
+                             && X.idx.k_proj.type == 30 && X.idx.q_proj.K == st.n_embd && X.idx.k_proj.K == st.n_embd
+                             && X.idx.q_proj.N == inh * id && X.idx.k_proj.N == id && inh > 0 && id > 0
+                             && id <= 256 && topk > 0 && kp > 1 && st.head_dim == 256 && st.n_head_kv > 0
+                             && st.n_head % st.n_head_kv == 0 && mtp_draft_qsa_enabled();
+        if (geom_ok) {
+            st.idx_inh = inh;
+            st.idx_id = id;
+            st.idx_top_k = topk;
+            st.idx_kp = kp;
+            st.idx_n_pool_max = topk / kp;
+            st.idx_kraw_cap = 32;
+            const size_t qbytes = quant_row_bytes(X.idx.q_proj.type, X.idx.q_proj.K) * (size_t)X.idx.q_proj.N;
+            const size_t kbytes = quant_row_bytes(X.idx.k_proj.type, X.idx.k_proj.K) * (size_t)X.idx.k_proj.N;
+            st.idx_q_proj = up.up(X.idx.q_proj.data, qbytes);
+            st.idx_k_proj = up.up(X.idx.k_proj.data, kbytes);
+            st.idx_q_norm = (const float *)up.up(X.idx.q_norm, (size_t)id * sizeof(float));
+            st.idx_k_norm = (const float *)up.up(X.idx.k_norm, (size_t)id * sizeof(float));
+            if (st.idx_q_proj && st.idx_k_proj && st.idx_q_norm && st.idx_k_norm) {
+                const int npool = std::max(2, cap / kp + 2);
+                st.idx_qact = mtp_f32(e, st, devi, (size_t)inh * (size_t)id);
+                st.idx_kraw = mtp_f32(e, st, devi, (size_t)st.idx_kraw_cap * (size_t)id);
+                st.idx_poolf = mtp_f32(e, st, devi, (size_t)st.idx_kraw_cap * (size_t)id);
+                st.idx_scores = mtp_f32(e, st, devi, (size_t)npool);
+                st.idx_pool = (sycl::half *)mtp_alloc(e, st, devi, (size_t)npool * (size_t)id * sizeof(sycl::half));
+                st.idx_ring = (sycl::half *)mtp_alloc(e, st, devi, (size_t)kp * (size_t)id * sizeof(sycl::half));
+                st.idx_pools = mtp_i32(e, st, devi, 512);
+                st.idx_sel_cap = topk + kp + 4;
+                st.idx_sel = mtp_i32(e, st, devi, (size_t)st.idx_sel_cap);
+                st.idx_hist = (uint32_t *)mtp_alloc(e, st, devi, 512 * sizeof(uint32_t));
+                st.idx_pref = (uint64_t *)mtp_alloc(e, st, devi, sizeof(uint64_t));
+                st.idx_rem = mtp_i32(e, st, devi, 1);
+                st.idx_cnt = mtp_i32(e, st, devi, 1);
+                q.memset(st.idx_pool, 0, (size_t)npool * (size_t)id * sizeof(sycl::half));
+                q.memset(st.idx_ring, 0, (size_t)kp * (size_t)id * sizeof(sycl::half));
+                st.idx_ok = st.idx_qact && st.idx_kraw && st.idx_poolf && st.idx_scores && st.idx_pool && st.idx_ring
+                            && st.idx_pools && st.idx_sel && st.idx_hist && st.idx_pref && st.idx_rem && st.idx_cnt;
+            }
+        }
+    }
     if (cb_max > 1) {
         // Batched prompt staging scratch: the draft attention prefix runs as
         // M-row verify-shaped kernels over up to cb_max positions at once, so
@@ -2089,8 +2319,10 @@ bool q4_mtp_gpu_init(engine & e, q4_mtp_gpu_state & st, int cap, int dev) {
         if (devi != 0) {
             q0.wait();
         }
-        si::logf("[q4mtp] GPU draft on device %d: %d positions, %zu weight allocations, %.1f MiB device\n", devi,
-                 cap, st.owned.size(), (double)q4_mtp_gpu_state_bytes(st) / 1048576.0);
+        si::logf("[q4mtp] GPU draft on device %d: %d positions, kv=%s ring %.1f MiB, %zu weight allocations, %.1f MiB device\n",
+                 devi, cap, kv_dtype_name(st.kv_type),
+                 (double)(2.0 * kv_bytes + 2.0 * kv_sc_elems * sizeof(sycl::half)) / 1048576.0, st.owned.size(),
+                 (double)q4_mtp_gpu_state_bytes(st) / 1048576.0);
         return true;
     } catch (const std::exception & ex) {
         e.q4x_.q4_mtp_mem_fail_ = true;
@@ -2143,7 +2375,21 @@ void q4_mtp_gpu_free(engine & e, q4_mtp_gpu_state & st) {
     fr(st.hgsegs, q);
     fr(st.kv_k, q);
     fr(st.kv_v, q);
+    fr(st.kv_ksc, q);
+    fr(st.kv_vsc, q);
     fr(st.tables, q);
+    fr(st.idx_qact, q);
+    fr(st.idx_kraw, q);
+    fr(st.idx_poolf, q);
+    fr(st.idx_scores, q);
+    fr(st.idx_pool, q);
+    fr(st.idx_ring, q);
+    fr(st.idx_pools, q);
+    fr(st.idx_sel, q);
+    fr(st.idx_hist, q);
+    fr(st.idx_pref, q);
+    fr(st.idx_rem, q);
+    fr(st.idx_cnt, q);
     fr(st.info, q);
     fr(st.cat, q);
     fr(st.res, q);
@@ -2475,14 +2721,14 @@ static bool mtp_verify_ensure(engine & e, q4_mtp_gpu_state & st, int rows) {
 static std::string mtp_cache_key(engine & e, int dev) {
     const qwen4exp_model_extras & MX = q4_model(e.m);
     const char * path = MX.draft_path.empty() ? si::env::str("PF_Q4_MTP_DRAFT_FILE") : MX.draft_path.c_str();
-    char buf[192];
-    std::snprintf(buf, sizeof(buf), "|dev=%d|embd=%d|hc=%d|lr=%d|layer=%p|i8=%d", dev, e.m.hp.n_embd,
+    char buf[256];
+    std::snprintf(buf, sizeof(buf), "|dev=%d|embd=%d|hc=%d|lr=%d|layer=%p|i8=%d|dkv=%s", dev, e.m.hp.n_embd,
                   q4_hp(e.m.hp).hc_mult, q4_hp(e.m.hp).hc_low_rank, (const void *)MX.draft_layer.get(),
-                  si::env::i32("PF_Q4_MTP_I8GEMV", 1));
+                  si::env::i32("PF_Q4_MTP_I8GEMV", 1), kv_dtype_name(mtp_draft_kv_type(e, dev)));
     return std::string(path ? path : "") + buf;
 }
 
-// Grow the draft's private f16 KV ring to hold at least `cap` positions.  The
+// Grow the draft's private quantized/f16 KV ring to hold at least `cap` positions.  The
 // ring is the only part of the cached draft state that scales with the request
 // length: keeping the weights resident and reallocating just K/V + the identity
 // block table (and invalidating the recorded draft graphs, whose kernels carry
@@ -2501,43 +2747,88 @@ static bool mtp_ring_ensure(engine & e, q4_mtp_gpu_state & st, int cap) {
     if (st.graphs) {
         static_cast<q4_mtp_draft_graphs *>(st.graphs)->entries.clear();
     }
-    const size_t kv_elems = (size_t)new_mb * (size_t)st.n_head_kv * (size_t)kDraftBlkGpu * (size_t)st.head_dim;
-    const size_t kv_bytes = kv_elems * sizeof(sycl::half);
+    const size_t kv_bytes = mtp_kv_pool_bytes((size_t)new_mb, st.n_head_kv, st.head_dim, st.kv_type);
+    const size_t sc_elems =
+            kv_dtype_has_scales(st.kv_type) ? mtp_kv_scale_elems((size_t)new_mb, st.n_head_kv, st.head_dim) : 0;
+    const size_t sc_bytes = sc_elems * sizeof(sycl::half);
     const size_t tab_elems = (size_t)kMaxB * (size_t)new_mb;
     const size_t tab_bytes = tab_elems * sizeof(int32_t);
-    sycl::half * nk = nullptr, * nv = nullptr;
+    const int old_npool = st.idx_ok ? std::max(2, st.cap / st.idx_kp + 2) : 0;
+    const int new_npool = st.idx_ok ? std::max(2, cap / st.idx_kp + 2) : 0;
+    const bool grow_idx = st.idx_ok && new_npool > old_npool;
+    const size_t old_idx_bytes =
+            st.idx_ok ? ((size_t)old_npool * (size_t)st.idx_id * sizeof(sycl::half)
+                         + (size_t)old_npool * sizeof(float))
+                      : 0;
+    const size_t new_idx_bytes =
+            st.idx_ok ? ((size_t)new_npool * (size_t)st.idx_id * sizeof(sycl::half)
+                         + (size_t)new_npool * sizeof(float))
+                      : 0;
+    unsigned char * nk = nullptr, * nv = nullptr;
+    sycl::half * nksc = nullptr, * nvsc = nullptr, * nidxp = nullptr;
     int32_t * nt = nullptr;
+    float * nidxs = nullptr;
     try {
-        nk = sycl::malloc_device<sycl::half>(kv_elems, q);
-        nv = sycl::malloc_device<sycl::half>(kv_elems, q);
+        nk = sycl::malloc_device<unsigned char>(kv_bytes, q);
+        nv = sycl::malloc_device<unsigned char>(kv_bytes, q);
+        if (sc_bytes) {
+            nksc = sycl::malloc_device<sycl::half>(sc_elems, q);
+            nvsc = sycl::malloc_device<sycl::half>(sc_elems, q);
+        }
         nt = sycl::malloc_device<int32_t>(tab_elems, q);
+        if (grow_idx) {
+            nidxp = sycl::malloc_device<sycl::half>((size_t)new_npool * (size_t)st.idx_id, q);
+            nidxs = sycl::malloc_device<float>((size_t)new_npool, q);
+        }
     } catch (const std::exception &) {
     }
-    if (!nk || !nv || !nt) {
+    if (!nk || !nv || (sc_bytes && (!nksc || !nvsc)) || !nt || (grow_idx && (!nidxp || !nidxs))) {
         if (nk) {
             sycl::free(nk, q);
         }
         if (nv) {
             sycl::free(nv, q);
         }
+        if (nksc) {
+            sycl::free(nksc, q);
+        }
+        if (nvsc) {
+            sycl::free(nvsc, q);
+        }
         if (nt) {
             sycl::free(nt, q);
         }
+        if (nidxp) {
+            sycl::free(nidxp, q);
+        }
+        if (nidxs) {
+            sycl::free(nidxs, q);
+        }
         e.q4x_.q4_mtp_mem_fail_ = true;
-        si::logf("[q4mtp] draft ring grow to %d positions failed (%.1f MiB) - keeping %d positions\n", cap,
-                 (double)(2 * kv_bytes + tab_bytes) / 1048576.0, st.cap);
+        si::logf("[q4mtp] draft %s ring grow to %d positions failed (%.1f MiB) - keeping %d positions\n",
+                 kv_dtype_name(st.kv_type), cap,
+                 (double)(2 * kv_bytes + 2 * sc_bytes + tab_bytes + new_idx_bytes) / 1048576.0, st.cap);
         return false;
     }
     q.memset(nk, 0, kv_bytes);
     q.memset(nv, 0, kv_bytes);
+    if (sc_bytes) {
+        q.memset(nksc, 0, sc_bytes);
+        q.memset(nvsc, 0, sc_bytes);
+    }
+    if (grow_idx) {
+        q.memset(nidxp, 0, (size_t)new_npool * (size_t)st.idx_id * sizeof(sycl::half));
+    }
     std::vector<int32_t> tab((size_t)tab_elems, 0);
     for (int i = 0; i < new_mb; i++) {
         tab[(size_t)i] = i;
     }
     q.memcpy(nt, tab.data(), tab_bytes).wait();
-    const size_t old_kv_bytes = st.kv_k
-                                        ? (size_t)st.max_blocks * (size_t)st.n_head_kv * (size_t)kDraftBlkGpu
-                                                          * (size_t)st.head_dim * sizeof(sycl::half)
+    const size_t old_kv_bytes =
+            st.kv_k ? mtp_kv_pool_bytes((size_t)st.max_blocks, st.n_head_kv, st.head_dim, st.kv_type) : 0;
+    const size_t old_sc_bytes = (st.kv_k && sc_bytes)
+                                        ? mtp_kv_scale_elems((size_t)st.max_blocks, st.n_head_kv, st.head_dim)
+                                                  * sizeof(sycl::half)
                                         : 0;
     const size_t old_tab_bytes = st.tables ? (size_t)kMaxB * (size_t)st.max_blocks * sizeof(int32_t) : 0;
     if (st.kv_k) {
@@ -2546,11 +2837,25 @@ static bool mtp_ring_ensure(engine & e, q4_mtp_gpu_state & st, int cap) {
     if (st.kv_v) {
         sycl::free(st.kv_v, q);
     }
+    if (st.kv_ksc) {
+        sycl::free(st.kv_ksc, q);
+    }
+    if (st.kv_vsc) {
+        sycl::free(st.kv_vsc, q);
+    }
     if (st.tables) {
         sycl::free(st.tables, q);
     }
-    const size_t old_total = 2 * old_kv_bytes + old_tab_bytes;
-    const size_t new_total = 2 * kv_bytes + tab_bytes;
+    if (grow_idx) {
+        if (st.idx_pool) {
+            sycl::free(st.idx_pool, q);
+        }
+        if (st.idx_scores) {
+            sycl::free(st.idx_scores, q);
+        }
+    }
+    const size_t old_total = 2 * old_kv_bytes + 2 * old_sc_bytes + old_tab_bytes + old_idx_bytes;
+    const size_t new_total = 2 * kv_bytes + 2 * sc_bytes + tab_bytes + new_idx_bytes;
     if ((size_t)dev >= st.alloc_dev.size()) {
         st.alloc_dev.resize((size_t)dev + 1, 0);
     }
@@ -2564,22 +2869,41 @@ static bool mtp_ring_ensure(engine & e, q4_mtp_gpu_state & st, int cap) {
     e.dev_used_bytes_[(size_t)dev] += new_total;
     st.kv_k = nk;
     st.kv_v = nv;
+    st.kv_ksc = nksc;
+    st.kv_vsc = nvsc;
     st.tables = nt;
+    if (grow_idx) {
+        st.idx_pool = nidxp;
+        st.idx_scores = nidxs;
+    }
     st.cap = cap;
     st.max_blocks = new_mb;
     if (si::env::flag("PF_Q4_MTP_TIME")) {
-        si::logf("[q4mtp] draft ring grown to %d positions (%.1f MiB), %.1f MiB draft total\n", cap,
-                 (double)(2 * kv_bytes + tab_bytes) / 1048576.0, (double)q4_mtp_gpu_state_bytes(st) / 1048576.0);
+        si::logf("[q4mtp] draft %s ring grown to %d positions (%.1f MiB), %.1f MiB draft total\n",
+                 kv_dtype_name(st.kv_type), cap,
+                 (double)(2 * kv_bytes + 2 * sc_bytes + tab_bytes + (grow_idx ? new_idx_bytes : 0)) / 1048576.0,
+                 (double)q4_mtp_gpu_state_bytes(st) / 1048576.0);
     }
     return true;
 }
 
 static void mtp_gpu_reset_mutable(engine & e, q4_mtp_gpu_state & st) {
     sycl::queue & q = e.dev_queue(st.dev);
-    const size_t kv_n = (size_t)st.max_blocks * (size_t)st.n_head_kv * (size_t)kDraftBlkGpu * (size_t)st.head_dim;
+    const size_t kv_bytes = mtp_kv_pool_bytes((size_t)st.max_blocks, st.n_head_kv, st.head_dim, st.kv_type);
     if (st.kv_k && st.kv_v) {
-        q.memset(st.kv_k, 0, kv_n * sizeof(sycl::half));
-        q.memset(st.kv_v, 0, kv_n * sizeof(sycl::half));
+        q.memset(st.kv_k, 0, kv_bytes);
+        q.memset(st.kv_v, 0, kv_bytes);
+    }
+    if (st.kv_ksc && st.kv_vsc) {
+        const size_t sc_bytes =
+                mtp_kv_scale_elems((size_t)st.max_blocks, st.n_head_kv, st.head_dim) * sizeof(sycl::half);
+        q.memset(st.kv_ksc, 0, sc_bytes);
+        q.memset(st.kv_vsc, 0, sc_bytes);
+    }
+    if (st.idx_ok && st.idx_pool && st.idx_ring) {
+        const int npool = std::max(2, st.cap / st.idx_kp + 2);
+        q.memset(st.idx_pool, 0, (size_t)npool * (size_t)st.idx_id * sizeof(sycl::half));
+        q.memset(st.idx_ring, 0, (size_t)st.idx_kp * (size_t)st.idx_id * sizeof(sycl::half));
     }
     st.seg_used = 0;
     st.gseg_used = 0;
@@ -2636,8 +2960,21 @@ bool q4_mtp_gpu_cache_acquire(engine & e, q4_mtp_gpu_state *& out, int cap, int 
 }
 
 bool q4_mtp_gpu_cache_prewarm(engine & e, int cap, int dev, int verify_rows) {
+    // The prewarm pass is only a memory-footprint probe before the expert-bank
+    // governor sizes its layers; it must not materialise the full maximum
+    // context ring (2 GiB at 1M, ~1.9 GiB at 512k) when a request will only use
+    // a smaller prefix or when many slots share the card.  Clamp it to the
+    // configured MTP ceiling (PF_Q4_MTP_CAP) or a sensible 32k ring and let
+    // mtp_ring_ensure grow on demand.
+    const int env_pre = si::env::i32("PF_Q4_MTP_PREWARM_CAP", 0);
+    const int env_cap = si::env::i32("PF_Q4_MTP_CAP", 0);
+    const int limit = env_pre > 0 ? env_pre : (env_cap > 0 ? env_cap : 32768);
+    const int pc = std::max(1, std::min(cap, limit));
+    if (pc < cap && si::env::flag("PF_Q4_MTP_TIME")) {
+        si::logf("[q4mtp] prewarm ring clamped to %d positions (ctx %d, limit %d)\n", pc, cap, limit);
+    }
     q4_mtp_gpu_state * st = nullptr;
-    return q4_mtp_gpu_cache_acquire(e, st, cap, dev, verify_rows);
+    return q4_mtp_gpu_cache_acquire(e, st, pc, dev, verify_rows);
 }
 
 void q4_mtp_gpu_cache_free(engine & e) {
@@ -2933,10 +3270,11 @@ static void q4_mtp_gpu_commit_batch(engine & e, q4_mtp_gpu_state & st, const int
         }
     }
     tgroup(tp_ph, g_mtp_stage_prof.qkv);
-    kv_scope ks(kv_dtype_t::f16, kv_dtype_t::f16);
+    kv_scope ks(st.kv_type, st.kv_type);
     be.qk_norm_rope(st.cb_q, st.cb_k, st.cb_v, st.q_norm, st.k_norm, st.kv_k, st.kv_v, st.tables, inf, st.n_head,
                     st.n_head_kv, st.head_dim, st.n_rot, st.rope_base, e.rope_freqs_for(dev), 1.0f, hp.rms_eps,
-                    st.max_blocks, 1, T, nullptr, nullptr);
+                    st.max_blocks, 1, T, st.kv_ksc, st.kv_vsc);
+    mtp_idx_commit_rows(st, q, st.cb_mixed, pos0, T);
     tgroup(tp_ph, g_mtp_stage_prof.rope);
     st.commit_ev[sl] = q.ext_oneapi_submit_barrier();
     st.commit_ev_v[sl] = true;
@@ -3019,10 +3357,11 @@ void q4_mtp_gpu_commit(engine & e, q4_mtp_gpu_state & st, int32_t tok, const flo
                                 mtp_i8seg(st.i8_wv, st.vbuf)};
             i8_grp_quant_gemv_fast_launch(q, sv, 3, qdim + 2 * kdim, st.mixed, nullptr, n_embd, 0.f);
         }
-        kv_scope ks(kv_dtype_t::f16, kv_dtype_t::f16);
+        kv_scope ks(st.kv_type, st.kv_type);
         be.qk_norm_rope(st.qbuf, st.kbuf, st.vbuf, st.q_norm, st.k_norm, st.kv_k, st.kv_v, st.tables, inf,
                         st.n_head, st.n_head_kv, st.head_dim, st.n_rot, st.rope_base, e.rope_freqs_for(dev), 1.0f,
-                        hp.rms_eps, st.max_blocks, 1, 1, nullptr, nullptr);
+                        hp.rms_eps, st.max_blocks, 1, 1, st.kv_ksc, st.kv_vsc);
+        mtp_idx_commit_rows(st, q, st.mixed, pos, 1);
         st.commit_ev[sl] = q.ext_oneapi_submit_barrier();
         st.commit_ev_v[sl] = true;
         st.commit_slot = sl ^ 1;
@@ -3110,10 +3449,11 @@ void q4_mtp_gpu_commit(engine & e, q4_mtp_gpu_state & st, int32_t tok, const flo
     st.info->active[0] = 1;
     st.info->pc_active = 0;
     st.info->mrope_on = 0;
-    kv_scope ks(kv_dtype_t::f16, kv_dtype_t::f16);
+    kv_scope ks(st.kv_type, st.kv_type);
     be.qk_norm_rope(st.qbuf, st.kbuf, st.vbuf, st.q_norm, st.k_norm, st.kv_k, st.kv_v, st.tables, st.info,
                     st.n_head, st.n_head_kv, st.head_dim, st.n_rot, st.rope_base, e.rope_freqs_for(dev), 1.0f,
-                    hp.rms_eps, st.max_blocks, 1, 1, nullptr, nullptr);
+                    hp.rms_eps, st.max_blocks, 1, 1, st.kv_ksc, st.kv_vsc);
+    mtp_idx_commit_rows(st, q, st.mixed, pos, 1);
     // A commit shares the host step_info and gemv descriptor ring with the next
     // commit; drain so a later host write cannot tear an in-flight pos/descriptor.
     q.wait();
@@ -3662,7 +4002,8 @@ std::vector<int> q4_mtp_generate(engine & e, const std::vector<int> & prompt, co
         return {};
     }
     // The draft's private KV ring scales with the request length (~2 KB per
-    // position for f16 K+V).  It is grown on demand (mtp_ring_ensure) while the
+    // position for f16 K+V, ~1.1 KB i8, ~0.6 KB i4 with scales).  It is grown
+    // on demand (mtp_ring_ensure) while the
     // weights stay cached, so a long request pays only the ring allocation and
     // an allocation failure still falls back to plain decode.  An explicit
     // PF_Q4_MTP_CAP keeps the old hard ceiling; the default has none.
@@ -3671,6 +4012,30 @@ std::vector<int> q4_mtp_generate(engine & e, const std::vector<int> & prompt, co
             si::logf("[q4mtp] sequence %d+%d exceeds the MTP ring (%d positions) - plain decode\n", nprompt,
                      std::max(0, gp.max_tokens), env_cap);
             return e.generate(prompt, gp, cb, first_logits);
+        }
+    }
+    // Adaptive entry gate: prompt residual capture plus draft prefix staging
+    // costs ~115 us per prompt token (measured at 16k..110k), paid before the
+    // first cycle.  At long context a short generation cannot amortise that
+    // even under optimistic k=4 acceptance, so fall back to plain decode before
+    // the capture/prefill+temperature work.  `PF_Q4_MTP_AUTO=0` forces the
+    // speculative path for profiling/A-B; `PF_Q4_MTP_STAGE_US` and
+    // `PF_Q4_MTP_EXPECT_ACC` tune the break-even estimate.
+    if (!selftest && !force_reject && si::env::i32("PF_Q4_MTP_AUTO", 1) != 0 && gp.max_tokens > 0) {
+        const double us = si::env::f32("PF_Q4_MTP_STAGE_US", 115.f);
+        const double exp_acc = si::env::f32("PF_Q4_MTP_EXPECT_ACC", 2.5f);
+        const double plain_ms = si::env::f32("PF_Q4_MTP_PLAIN_MS", 20.0f);
+        const double cycle_ms = si::env::f32("PF_Q4_MTP_CYCLE_MS", 47.0f);
+        const double save = plain_ms - cycle_ms / (1.0 + std::max(0.0, exp_acc));
+        if (save > 0.05) {
+            const double need = (double)nprompt * us / 1000.0 / save;
+            if ((double)g.max_tokens < need) {
+                si::logf("[q4mtp] auto gate: prompt=%d x %.0f us overhead vs max_tokens=%d (need ~%.0f at "
+                         "expected acc %.1f) - plain decode\n",
+                         nprompt, us, g.max_tokens, need, exp_acc);
+                e.q4x_.q4_mtp_runs_++;
+                return e.generate(prompt, gp, cb, first_logits);
+            }
         }
     }
 
@@ -3833,6 +4198,7 @@ std::vector<int> q4_mtp_generate(engine & e, const std::vector<int> & prompt, co
     const auto t_rh0 = std::chrono::steady_clock::now();
     std::vector<float> logits;
     std::vector<int> out;
+    si::tg_progress tgp(si::env::i32("PF_TG_PROGRESS", 1) != 0);
     sampler_state ss;
     ss.seed(g.seed ? g.seed : 1234);
     int tok = -1;
@@ -3873,7 +4239,9 @@ std::vector<int> q4_mtp_generate(engine & e, const std::vector<int> & prompt, co
         *first_logits = logits;
     }
     out.push_back(tok);
+    tgp.report((int)out.size(), false);
     if (e.is_eos(tok) || !cb(tok)) {
+        tgp.report((int)out.size(), true);
         return out;
     }
     if (si::env::flag("PF_Q4_MTP_DBG2")) {
@@ -3946,6 +4314,41 @@ std::vector<int> q4_mtp_generate(engine & e, const std::vector<int> & prompt, co
         q4_mtp_state_load(e, st);
         e.qsa_selftest_restore();
     }
+    // Plain continuation from the state the chunked prefill capture just left
+    // (prompt KV/QSA at nprompt, `tok` already emitted).  Used when the draft
+    // cannot be staged for this request's ring (e.g. a long-context drain that
+    // exceeds free device memory): `e.generate` would reset and re-prefill the
+    // whole prompt, measured at ~150 s for 455k tokens.  The greedy stream and
+    // sampling path match the plain CLI/fallback loop below.
+    int emitted = 1;
+    auto plain_continue = [&](int &tok_r, int &pos_r) {
+        while ((int)out.size() < g.max_tokens && pos_r < e.max_seq) {
+            if (!e.ensure_block_headroom(blocks, pos_r, 1)) {
+                break;
+            }
+            int32_t tk = tok_r, ps = pos_r, sl = 0;
+            e.decode_batch(&tk, &ps, &sl, 1);
+            pos_r++;
+            int nt = e.fetch_greedy_argmax(0);
+            if (nt < 0) {
+                std::vector<float> lg = e.run_head();
+                int a = 0;
+                for (int z = 1; z < nv; z++) {
+                    if (lg[(size_t)z] > lg[(size_t)a]) {
+                        a = z;
+                    }
+                }
+                nt = a;
+            }
+            out.push_back(nt);
+            emitted++;
+            tgp.report((int)out.size(), false);
+            if (e.is_eos(nt) || !cb(nt)) {
+                break;
+            }
+            tok_r = nt;
+        }
+    };
     // The trunk prefill is complete; now stage the draft block and teach it
     // the committed prefix (token t: (emb(t), residual(t-1))).
     const auto t_init0 = std::chrono::steady_clock::now();
@@ -3955,15 +4358,21 @@ std::vector<int> q4_mtp_generate(engine & e, const std::vector<int> & prompt, co
     if (mtp_cache_on ? !q4_mtp_gpu_cache_acquire(e, st_cached, ring_need, gdev, k + 1)
                      : !q4_mtp_gpu_init(e, st, ring_need, gdev)) {
         si::logf("[q4mtp] draft init for %d positions failed - plain decode\n", ring_need);
-        bguard.release();
+        int ppos = nprompt;
+        plain_continue(tok, ppos);
+        tgp.report((int)out.size(), true);
         qsa_guard.restore();
-        return e.generate(prompt, g, cb, first_logits);
+        return out;
     }
     if (!mtp_cache_on && !mtp_verify_ensure(e, st, k + 1)) {
         q4_mtp_gpu_free(e, st);
-        bguard.release();
         qsa_guard.restore();
-        return e.generate(prompt, g, cb, first_logits);
+        int ppos = nprompt;
+        // q4_mtp_gpu_free cleared q4_verify buffers; engine prefill state and
+        // blocks are still live, so continue plain from here too.
+        plain_continue(tok, ppos);
+        tgp.report((int)out.size(), true);
+        return out;
     }
     const auto t_init1 = std::chrono::steady_clock::now();
     t_init_ms = gen_ms(t_init0, t_init1);
@@ -3982,6 +4391,7 @@ std::vector<int> q4_mtp_generate(engine & e, const std::vector<int> & prompt, co
     } gd{&e, mtp_cache_on ? st_cached : &st, !mtp_cache_on};
     (void)gd;
     q4_mtp_gpu_state & stc = mtp_cache_on ? *st_cached : st;
+    stc.idx_used = stc.idx_ok && mtp_draft_qsa_enabled() && ring_need > mtp_draft_qsa_min_keys(stc);
     {
     q4_mtp_gpu_state & st = stc;
     const auto t_stage0 = std::chrono::steady_clock::now();
@@ -4089,7 +4499,15 @@ std::vector<int> q4_mtp_generate(engine & e, const std::vector<int> & prompt, co
     std::vector<float> hprev((size_t)hc_dim);
     std::memcpy(hprev.data(), prev_row.data(), (size_t)hc_dim * sizeof(float));
     std::vector<int> cand((size_t)k + 1);
-    int cyc = 0, acc = 0, emitted = 1;
+    int cyc = 0, acc = 0;
+    int k_cur = k;
+    const bool adapt_k = si::env::i32("PF_Q4_MTP_ADAPT_K", 1) != 0;
+    const bool auto_fb = si::env::i32("PF_Q4_MTP_FALLBACK", 1) != 0;
+    const int warm_cycles = std::max(4, si::env::i32("PF_Q4_MTP_ADAPT_WARM", 16));
+    const int win_cycles = std::max(4, si::env::i32("PF_Q4_MTP_ADAPT_WIN", 8));
+    const double min_acc_env = si::env::f32("PF_Q4_MTP_MIN_ACC", -1.0f);
+    int win_acc = 0, win_cyc = 0;
+    bool fallback_plain = false;
     long st_row_ok = 0, st_row_bad = 0, st_row_neartie = 0;
     float st_row_margin = 0.f;
     const int tmode = si::env::i32("PF_Q4_MTP_TIME", 0);
@@ -4100,22 +4518,23 @@ std::vector<int> q4_mtp_generate(engine & e, const std::vector<int> & prompt, co
         return std::chrono::duration<double, std::milli>(b - a).count();
     };
     std::vector<float> dh((size_t)hc_dim), rr((size_t)hc_dim);
-    while ((int)out.size() < g.max_tokens && pos + k < e.max_seq) {
-        if (!e.ensure_block_headroom(blocks, pos, k + 1)) {
+    while ((int)out.size() < g.max_tokens && pos + k_cur < e.max_seq) {
+        if (!e.ensure_block_headroom(blocks, pos, k_cur + 1)) {
             si::logf("[q4mtp] KV pool exhausted at pos=%d (%d blocks, cap %d) - stopping generation\n", pos,
                      (int)blocks.size(), block_limit);
             break;
         }
         const auto c0 = std::chrono::steady_clock::now();
+        cand.resize((size_t)k_cur + 1);
         cand[0] = tok;
         if (chain_on) {
-            for (int i = 0; i < k; i++) {
+            for (int i = 0; i < k_cur; i++) {
                 const int t = (i == 0) ? tok : cand[(size_t)i];
                 cand[(size_t)i + 1] = mtp_chain_step(e, st, t, pos + i);
             }
         } else {
             const float * hp_chain = hprev.data();
-            for (int i = 0; i < k; i++) {
+            for (int i = 0; i < k_cur; i++) {
                 const int t = (i == 0) ? tok : cand[(size_t)i];
                 cand[(size_t)i + 1] = q4_mtp_gpu_step(e, st, t, hp_chain, pos + i, dh.data());
                 hp_chain = dh.data();
@@ -4140,23 +4559,23 @@ std::vector<int> q4_mtp_generate(engine & e, const std::vector<int> & prompt, co
         const auto c2 = std::chrono::steady_clock::now();
         int j = 0;
         if (!force_reject) {
-            while (j < k && q4_mtp_verify_argmax(e, st, j) == cand[(size_t)j + 1]) {
+            while (j < k_cur && q4_mtp_verify_argmax(e, st, j) == cand[(size_t)j + 1]) {
                 j++;
             }
         }
         if (si::env::flag("PF_Q4_MTP_DBG")) {
             si::logf("[q4mtp] pos=%d drafts:", pos);
-            for (int i = 1; i <= k; i++) {
+            for (int i = 1; i <= k_cur; i++) {
                 si::logf(" %d", cand[(size_t)i]);
             }
             si::logf("  target:");
-            for (int t = 0; t <= k; t++) {
+            for (int t = 0; t <= k_cur; t++) {
                 si::logf(" %d", q4_mtp_verify_argmax(e, st, t));
             }
             si::logf("  j=%d\n", j);
         }
         const auto r0 = std::chrono::steady_clock::now();
-        if (j < k) {
+        if (j < k_cur) {
             q4_mtp_rollback(e, st, j, cand);
             e.qsa_mtp_verify_rollback(j + 1);
             n_roll++;
@@ -4302,6 +4721,7 @@ std::vector<int> q4_mtp_generate(engine & e, const std::vector<int> & prompt, co
             }
             out.push_back(cand[(size_t)i]);
             emitted++;
+            tgp.report((int)out.size(), false);
             if (e.is_eos(cand[(size_t)i]) || !cb(cand[(size_t)i])) {
                 stop = true;
             }
@@ -4328,8 +4748,88 @@ std::vector<int> q4_mtp_generate(engine & e, const std::vector<int> & prompt, co
         }
         out.push_back(tok);
         emitted++;
+        tgp.report((int)out.size(), false);
         if (e.is_eos(tok) || !cb(tok)) {
             break;
+        }
+        // Adaptive k/fallback: judge on accepted drafts per cycle (deterministic
+        // token behaviour, not wall-clock flakiness).  A k=4 cycle that accepts
+        // only ~1.5 drafts pays the 5-row verify for no gain; k=2 halves draft
+        // work and trims the verify to 3 rows at equal effective throughput
+        // when acceptance is moderate.  Below the plain-decode break-even
+        // acceptance the loop hands the rest of the request to plain decode
+        // instead of limping at ~0.5x.
+        if ((adapt_k || auto_fb) && !stop) {
+            win_acc += j;
+            win_cyc++;
+            if (cyc >= warm_cycles && win_cyc >= win_cycles) {
+                const double mean = (double)win_acc / (double)win_cyc;
+                if (adapt_k) {
+                    int nk = k_cur;
+                    if (k_cur > 2 && mean < 1.5) {
+                        nk = 2;
+                    } else if (k_cur == 2 && mean < 0.75) {
+                        nk = 1;
+                    }
+                    if (nk != k_cur) {
+                        si::logf("[q4mtp] adaptive k %d -> %d at cycle=%d pos=%d (mean acc %.2f)\n", k_cur, nk,
+                                 cyc, pos, mean);
+                        k_cur = nk;
+                    }
+                }
+                if (auto_fb) {
+                    const double plain_ms = si::env::f32("PF_Q4_MTP_PLAIN_MS", 21.0f);
+                    const double req = min_acc_env >= 0.0
+                                               ? min_acc_env
+                                               : std::max(0.45, (29.0 + 4.0 * (double)k_cur) / plain_ms - 1.0);
+                    if (mean < req) {
+                        si::logf("[q4mtp] adaptive fallback to plain decode at cycle=%d pos=%d (mean acc %.2f "
+                                 "< %.2f)\n",
+                                 cyc, pos, mean, req);
+                        fallback_plain = true;
+                    }
+                }
+                win_acc = 0;
+                win_cyc = 0;
+            }
+        }
+        if (fallback_plain) {
+            break;
+        }
+    }
+    if (fallback_plain && (int)out.size() < g.max_tokens && pos < e.max_seq) {
+        const auto tf0 = std::chrono::steady_clock::now();
+        int nfb = 0;
+        while ((int)out.size() < g.max_tokens && pos < e.max_seq) {
+            if (!e.ensure_block_headroom(blocks, pos, 1)) {
+                break;
+            }
+            int32_t tk = tok, ps = pos, sl = 0;
+            e.decode_batch(&tk, &ps, &sl, 1);
+            pos++;
+            int nt = e.fetch_greedy_argmax(0);
+            if (nt < 0) {
+                std::vector<float> lg = e.run_head();
+                int a = 0;
+                for (int z = 1; z < nv; z++) {
+                    if (lg[(size_t)z] > lg[(size_t)a]) {
+                        a = z;
+                    }
+                }
+                nt = a;
+            }
+            out.push_back(nt);
+            emitted++;
+            nfb++;
+            tgp.report((int)out.size(), false);
+            if (e.is_eos(nt) || !cb(nt)) {
+                break;
+            }
+            tok = nt;
+        }
+        if (tstat) {
+            si::logf("[q4mtp] fallback plain tokens=%d %.1f ms\n", nfb,
+                     tms(tf0, std::chrono::steady_clock::now()));
         }
     }
     if (tstat) {
@@ -4341,6 +4841,7 @@ std::vector<int> q4_mtp_generate(engine & e, const std::vector<int> & prompt, co
         si::logf("[q4mtp] breakdown: prompt=%d prefill=%.1f (fwd=%.1f cap=%.1f) head=%.1f init=%.1f stage=%.1f cycles=%.1f total=%.1f ms\n",
                  nprompt, t_prefill_ms, t_pre_fwd, t_pre_cap, t_runhead_ms, t_init_ms, t_stage_ms, t_cyc, total_ms);
     }
+    tgp.report((int)out.size(), true);
     if (selftest) {
         const int n = (int)std::min(out.size(), ref.size());
         int sm = 0;
