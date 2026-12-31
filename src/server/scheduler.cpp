@@ -264,10 +264,23 @@ void scheduler::retire(std::shared_ptr<sequence> & s, const char * reason) {
         // request, and the engine is torn down with the model.
     }
     s->blocks.clear();
+    int tg_n = 0;
+    double tg_el = 0.0;
+    bool tg_emit = false;
     {
         std::lock_guard<std::mutex> lk(s->m);
         s->finished = true;
         s->t_done = std::chrono::steady_clock::now();
+        if (si::env::i32("PF_TG_PROGRESS", 1) != 0 && s->n_generated > 0
+            && s->t_first.time_since_epoch().count() != 0 && s->tg_printed != s->n_generated) {
+            tg_n = s->n_generated;
+            tg_el = std::chrono::duration<double>(s->t_done - s->t_first).count();
+            tg_emit = true;
+        }
+    }
+    if (tg_emit) {
+        si::logf("[tg] %d tokens, %.3f s, %.1f tok/s (seq=%d)\n", tg_n, tg_el,
+                tg_el > 1e-9 ? (double)tg_n / tg_el : 0.0, s->id);
     }
     s->cv.notify_all();
 }
@@ -312,6 +325,18 @@ static sample_outcome sample_and_emit(engine & e, std::shared_ptr<sequence> & s,
     }
     s->recent.push_back(tok);
     s->n_generated++;
+    if (s->t_first.time_since_epoch().count() == 0) {
+        s->t_first = std::chrono::steady_clock::now();
+    }
+    if (si::env::i32("PF_TG_PROGRESS", 1) != 0) {
+        const int step = std::max(1, si::env::i32("PF_TG_PROGRESS_TOKENS", 32));
+        if (s->n_generated > 0 && (s->n_generated % step) == 0 && s->tg_printed != s->n_generated) {
+            const double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - s->t_first).count();
+            si::logf("[tg] %d tokens, %.3f s, %.1f tok/s (seq=%d)\n", s->n_generated, el,
+                    el > 1e-9 ? (double)s->n_generated / el : 0.0, s->id);
+            s->tg_printed = s->n_generated;
+        }
+    }
     // don't stream the EOS token itself: it is a control token, not content
     const bool eos = !s->gp.ignore_eos && (tok == e.tk.eos_id || tok == e.tk.eot_id);
     std::string piece;
@@ -345,9 +370,6 @@ static sample_outcome sample_and_emit(engine & e, std::shared_ptr<sequence> & s,
         }
         if (s->collect_all) {
             std::lock_guard<std::mutex> lk(s->m);
-            if (s->t_first.time_since_epoch().count() == 0) {
-                s->t_first = std::chrono::steady_clock::now();
-            }
             s->text += t.text;
             s->tokens.push_back(std::move(t));
             s->cv.notify_all();

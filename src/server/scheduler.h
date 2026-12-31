@@ -65,6 +65,7 @@ struct sequence {
     bool timed_out = false;
     std::chrono::steady_clock::time_point t_first{};
     std::chrono::steady_clock::time_point t_done{};
+    int tg_printed = 0;
     // Request-level deadline (0 = none).  Set before the sequence enters the
     // waiting queue, so the loop never races the submitter.
     int64_t timeout_ms = 0;

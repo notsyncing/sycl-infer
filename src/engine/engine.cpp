@@ -2,6 +2,7 @@
 
 #include "engine.h"
 #include "prefill_progress.h"
+#include "tg_progress.h"
 #include "device/device_profile.h"
 #include "device/h2d_probe.h"
 #include "device/device_select.h"
@@ -5689,6 +5690,7 @@ std::vector<int> engine::generate_impl(const std::vector<int> & prompt, const mm
     double arg_ms = 0.0, fetch_ms = 0.0;
     int arg_n = 0;
     const auto t_loop = arg_time ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    si::tg_progress tgp(si::env::i32("PF_TG_PROGRESS", 1) != 0);
     for (int step = 0; step < gp.max_tokens; step++) {
         if (dbg_lg) {
             char path[512];
@@ -5710,6 +5712,7 @@ std::vector<int> engine::generate_impl(const std::vector<int> & prompt, const mm
             arg_n++;
         }
         out.push_back(tok);
+        tgp.report((int)out.size(), false);
         if (dbg_gen) {
             si::logf("[gen] step=%d pos=%d id=%d eos=%d\n", step, pos, tok, (int)is_eos(tok));
         }
@@ -5751,6 +5754,7 @@ std::vector<int> engine::generate_impl(const std::vector<int> & prompt, const mm
             }
         }
     }
+    tgp.report((int)out.size(), true);
     if (arg_time) {
         const double loop_ms =
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_loop).count();
