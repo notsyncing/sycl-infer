@@ -623,11 +623,16 @@ void engine::q4_alloc() {
             const size_t need_keys = (size_t)q4_hp(hp).idx_top_k + (size_t)per + 1;
             const size_t cap_keys = ((need_keys + (size_t)kBlockSize - 1) / (size_t)kBlockSize) * (size_t)kBlockSize;
             const int wave = std::max(1, std::min(kMaxB, q4x_.qsa.pf_wave));
-            auto qsa_dev_bytes = [&](size_t dv, bool staged) -> size_t {
+            auto qsa_dev_bytes = [&](size_t dv, bool staged, bool seldev) -> size_t {
                 const size_t maxna_d = dv < na.size() ? (size_t)na[dv] : 0;
                 size_t bytes = 0;
                 if (q4x_.qsa.devattn) {
-                    if (staged && !q4x_.qsa.sel_dev) {
+                    if (seldev) {
+                        // Every state slot gets a per-layer f16 selector pool;
+                        // slot0 is preallocated and the rest are lazy on first
+                        // use, so reserve all of them before sizing the bank.
+                        bytes += (size_t)std::max(1, state_slots_) * maxna_d * one_pool;
+                    } else if (staged) {
                         bytes += one_pool;
                     } else {
                         bytes += maxna_d * one_pool;
@@ -690,6 +695,43 @@ void engine::q4_alloc() {
                     return (size_t)0;
                 }
             };
+            // The device decode selector needs one per-layer f16 selector pool
+            // per state slot.  At 1M/4 slots those lazy slot pools would exceed
+            // the VRAM left beside the full expert bank and previously failed
+            // mid-request after prefill; gate the auto selector on the same
+            // full-bank+reserve headroom and fall back to the host selector
+            // (and shared staged prefill pool) when the slots cannot fit.
+            // PF_QSA_SEL_DEV=0/1 still forces off/on.
+            if (q4x_.qsa.sel_dev && sel_env < 0) {
+                bool sel_fit = true;
+                bool sel_checked = false;
+                for (size_t dv = 0; dv < ndv; dv++) {
+                    if (na[dv] <= 0) {
+                        continue;
+                    }
+                    if (multi_dev && dv < dev_kind_.size() && dev_kind_[dv] == 1) {
+                        continue;
+                    }
+                    sel_checked = true;
+                    const size_t avail = dev_avail((int)dv);
+                    const size_t need = qsa_dev_bytes(dv, true, true) + bank_need[dv] + head_need[dv] + reserve;
+                    const bool fit = avail != 0 && avail >= need;
+                    sel_fit = sel_fit && fit;
+                    si::logf("[q4] QSA: sel_dev check dev %zu: avail %.0f MB, slot pools+qsa %.0f MB, "
+                             "full bank %.0f MB, head %.0f MB, reserve %.0f MB -> %s (margin %.0f MB)\n",
+                            dv, (double)avail / 1048576.0, (double)qsa_dev_bytes(dv, true, true) / 1048576.0,
+                            (double)bank_need[dv] / 1048576.0, (double)head_need[dv] / 1048576.0,
+                            (double)reserve / 1048576.0, fit ? "fits" : "host",
+                            ((double)avail - (double)need) / 1048576.0);
+                }
+                if (!(sel_fit && sel_checked)) {
+                    q4x_.qsa.sel_dev = false;
+                    q4x_.qsa.sel_dev_depth = 0x7fffffff;
+                    si::logf("[q4] QSA: device decode selector disabled (PF_QSA_SEL_DEV auto; "
+                             "per-slot pools for %d slots do not fit beside full bank) - using host selector\n",
+                            state_slots_);
+                }
+            }
             const int forced = si::env::i32("PF_QSA_PF_STAGED", -1);
             bool use_staged = true;
             if (forced >= 0) {
@@ -706,7 +748,7 @@ void engine::q4_alloc() {
                     }
                     checked = true;
                     const size_t avail = dev_avail((int)dv);
-                    const size_t qsa_b = qsa_dev_bytes(dv, false);
+                    const size_t qsa_b = qsa_dev_bytes(dv, false, q4x_.qsa.sel_dev);
                     const size_t need = qsa_b + bank_need[dv] + head_need[dv] + reserve;
                     const bool fit = avail != 0 && avail >= need;
                     per_layer_ok = per_layer_ok && fit;

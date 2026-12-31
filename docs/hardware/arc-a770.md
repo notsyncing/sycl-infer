@@ -215,7 +215,11 @@ f16/i8/i4 (`qsa_attn_direct_launch`; A770 i4 defaults to the mixed-DPAS K path).
   and saves 17 launches/layer; the single/per-layer top-k decision is
   `attn.qsa_topk_single_max_pools = 32768`.
 * The device decode selector is used for every sparse decode position
-  (`pos+1 > idx_top_k`, `policy.qsa_sel_dev_depth = 2048`).  The older 8192
+  (`pos+1 > idx_top_k`, `policy.qsa_sel_dev_depth = 2048`) only when the
+  per-slot f16 selector pools for all `max_slots` fit beside the full bank,
+  head split and reserve; at 1M/4 slots it auto-disables to the host selector
+  (staged shared pool, saves the lazy per-slot pools; `PF_QSA_SEL_DEV=1`
+  forces).  The older 8192
   crossover only compared device-selector kernel time to host selection while
   ignoring host submission: on a CPU-contended host the ungraphed host-selector
   path measured 27–28 ms/token at 4290 tokens vs 18.7–19.1 ms with the recorded

@@ -585,7 +585,7 @@ faults inside `q4_replay_decode_graphs` on the following short request.
 
 **Sparse QSA decode graph** (`PF_Q4_DEC_GRAPH_SPARSE`, default on) is the
 recorded form at every sparse decode position (`pos+1 > idx_top_k`, i.e.
-`pos >= policy.qsa_sel_dev_depth = 2048`) once the device selector is active
+`pos >= policy.qsa_sel_dev_depth = 2048`) once the device selector is active; automatic use also requires the per-slot f16 selector pools for all `max_slots` to fit beside the full raw expert bank + head split + bank reserve (at 1M/4 slots it falls back to the host selector and staged shared pool, saving the lazy slot pools)
 and the KV type/geometry qualifies (§5.3).  It carries the per-token QSA
 geometry through a per-device `qsa_dyn_info` H2D copy node and fixed kernel
 grids; the graph is dropped and re-recorded on a slot change, sparse/dense
@@ -1777,7 +1777,7 @@ meaningful value reads the raw env with a `-1` sentinel.
 | `PF_QSA_DEVATTN=0` | on | force the host sparse decode/prefill attention |
 | `PF_QSA_IDX_DEV=0` | on | host indexer projection instead of the device indexer |
 | `PF_QSA_EARLY=0`, `PF_QSA_DEFER=0` | on | old copy placement/blocking waits; inline dense indexer update |
-| `PF_QSA_SEL_DEV=0/1`, `PF_QSA_SEL_DEV_DEPTH=N` | auto, profile 2048 | host/device decode selector selection and crossover (2048 = every sparse position; host fallback explicit) |
+| `PF_QSA_SEL_DEV=0/1`, `PF_QSA_SEL_DEV_DEPTH=N` | auto memory-gated, profile 2048 | host/device decode selector (auto needs all `max_slots` per-slot selector pools to fit beside full bank/head/reserve; 1M/4 slots falls back host; =0/1 forces) |
 | `PF_QSA_PF_SEL_DEV=0`, `PF_QSA_PF_DEV=0` | on | host sparse-prefill selector / host sparse-prefill attention |
 | `PF_QSA_PF_STAGED=0/1`, `PF_QSA_PF_WAVE=N`, `PF_QSA_PF_NSP=N` | auto dynamic, 8, profile | staged/ per-layer pool chosen from free memory vs full bank+reserve, prefill wave and split count |
 | `PF_QSA_DIRECT_V2=0/1`, `PF_QSA_DIRECT_ORDER=0/1`, `PF_QSA_I4_V2=0/1` | profile: f16/i8 V2 on, i4 V2 off; order on | direct-v2 online softmax, GQA-head-adjacent grid, i4 scalar fallback V2 arm |
